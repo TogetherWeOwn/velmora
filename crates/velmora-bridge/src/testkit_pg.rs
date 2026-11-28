@@ -54,6 +54,10 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
         "0008_tenant_indexes.sql",
         include_str!("../../../workers/s3-bridge/pg/0008_tenant_indexes.sql"),
     ),
+    (
+        "0009_bucket_ref_indexes.sql",
+        include_str!("../../../workers/s3-bridge/pg/0009_bucket_ref_indexes.sql"),
+    ),
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";
 
@@ -549,7 +553,7 @@ mod tests {
         assert!(seed > fresh.find(STAGES[0].1).unwrap() && seed < fresh.find(STAGES[1].1).unwrap());
         assert!(fresh.contains(STAGES[2].1));
         assert!(!schema_script("0002").unwrap().contains(STAGES[2].1));
-        assert!(schema_script("0009").is_err());
+        assert!(schema_script("9999").is_err());
     }
 
     #[test]
