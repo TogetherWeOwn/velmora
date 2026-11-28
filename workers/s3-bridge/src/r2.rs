@@ -427,7 +427,10 @@ impl BlobStore for R2Blobs {
 
     /// R2's own condition: the put runs only if no object has the key
     /// (`etagDoesNotMatch: "*"`, `If-None-Match: *`), and answers no
-    /// object when one has it.
+    /// object when one has it. Drilled on live R2 through the binding
+    /// (2026-11-28): a second put under the condition answered `null`
+    /// and left the first object as it was, and of ten concurrent puts
+    /// exactly one stored, in every round.
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         let stored = self
             .bucket
