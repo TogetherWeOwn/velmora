@@ -566,8 +566,16 @@ pub const DEFAULT_SCRUB_EXTENTS_PER_RUN: u32 = 96;
 pub const DEFAULT_SCRUB_SOCKETS: u32 = 2;
 /// Days between STAT passes of each copy (`SCRUB_INTERVAL_DAYS`).
 pub const DEFAULT_SCRUB_INTERVAL_DAYS: u32 = 30;
-/// Days between full read-backs of each copy (`SCRUB_FULL_INTERVAL_DAYS`).
+/// Days between full read-backs of each copy (`SCRUB_FULL_INTERVAL_DAYS`;
+/// `off`: none on a schedule).
 pub const DEFAULT_SCRUB_FULL_INTERVAL_DAYS: u32 = 90;
+/// Extents of each counting backbone the weekly age sample reads in full
+/// (`SCRUB_AGE_SAMPLE_PER_WEEK`; 0: no sample): the oldest live ones,
+/// so the scrub learns what retention the backbones keep for this data.
+/// 16 extents of 8 MiB on two backbones is about 270 MB of reads a week.
+pub const DEFAULT_SCRUB_AGE_SAMPLE_PER_WEEK: u32 = 16;
+/// The most `SCRUB_AGE_SAMPLE_PER_WEEK` accepts: a sample, not a pass.
+pub const MAX_SCRUB_AGE_SAMPLE_PER_WEEK: u32 = 1000;
 /// Seconds before a loss the scrub found is checked again, and repaired
 /// only if it is still there (`SCRUB_CONFIRM_SECS`): the repair-data
 /// design's rule of a second look at least an hour later, which is also
@@ -591,7 +599,12 @@ pub struct ScrubConfig {
     pub extents_per_run: u32,
     pub sockets: u32,
     pub interval_days: u32,
-    pub full_interval_days: u32,
+    /// `None` (`SCRUB_FULL_INTERVAL_DAYS=off`): no full read-back on a
+    /// schedule. A loss still gets its confirming read, and the age
+    /// sample still reads its extents in full.
+    pub full_interval_days: Option<u32>,
+    /// `SCRUB_AGE_SAMPLE_PER_WEEK`: see [`crate::scrub`], the age sample.
+    pub age_sample_per_week: u32,
     pub confirm_secs: u32,
     pub run_secs: u32,
     pub repairs_per_run: u32,
@@ -604,7 +617,8 @@ impl Default for ScrubConfig {
             extents_per_run: DEFAULT_SCRUB_EXTENTS_PER_RUN,
             sockets: DEFAULT_SCRUB_SOCKETS,
             interval_days: DEFAULT_SCRUB_INTERVAL_DAYS,
-            full_interval_days: DEFAULT_SCRUB_FULL_INTERVAL_DAYS,
+            full_interval_days: Some(DEFAULT_SCRUB_FULL_INTERVAL_DAYS),
+            age_sample_per_week: DEFAULT_SCRUB_AGE_SAMPLE_PER_WEEK,
             confirm_secs: DEFAULT_SCRUB_CONFIRM_SECS,
             run_secs: DEFAULT_SCRUB_RUN_SECS,
             repairs_per_run: DEFAULT_SCRUB_REPAIRS_PER_RUN,
@@ -635,11 +649,22 @@ impl ScrubConfig {
             )?,
             sockets: number_or(get, "SCRUB_SOCKETS", d.sockets, (1, MAX_COLD_SOCKETS))?,
             interval_days: number_or(get, "SCRUB_INTERVAL_DAYS", d.interval_days, (1, 3650))?,
-            full_interval_days: number_or(
+            // `off` is the explicit "never": no number of days stands in
+            // for it.
+            full_interval_days: match get("SCRUB_FULL_INTERVAL_DAYS").as_deref().map(str::trim) {
+                Some("off") => None,
+                _ => Some(number_or(
+                    get,
+                    "SCRUB_FULL_INTERVAL_DAYS",
+                    DEFAULT_SCRUB_FULL_INTERVAL_DAYS,
+                    (1, 3650),
+                )?),
+            },
+            age_sample_per_week: number_or(
                 get,
-                "SCRUB_FULL_INTERVAL_DAYS",
-                d.full_interval_days,
-                (1, 3650),
+                "SCRUB_AGE_SAMPLE_PER_WEEK",
+                d.age_sample_per_week,
+                (0, MAX_SCRUB_AGE_SAMPLE_PER_WEEK),
             )?,
             confirm_secs: number_or(
                 get,

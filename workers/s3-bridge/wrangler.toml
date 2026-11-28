@@ -257,7 +257,11 @@ PERMITS = "do"
 #   SCRUB_EXTENTS_PER_RUN (96, 8 to 10000): extents one run checks at most; at least what the breaker needs.
 #   SCRUB_SOCKETS (2, 1 to COLD_SOCKETS): drill connections the repair-source reader can use.
 #   SCRUB_INTERVAL_DAYS (30): days between STAT checks of a copy.
-#   SCRUB_FULL_INTERVAL_DAYS (90): days between full read-backs of a copy.
+#   SCRUB_FULL_INTERVAL_DAYS (90, 1 to 3650, or off): days between full read-backs of a copy. off: none on a
+#     schedule; a loss still gets its confirming read, and the age sample still reads its extents in full.
+#   SCRUB_AGE_SAMPLE_PER_WEEK (16, 0 to 1000): each week, the oldest live released extents by post time read in full on each
+#     counting backbone, with the articles' posted age logged (scrub: sample ...). A copy found lacking is an alert
+#     (scrub-sample-miss) and a loss, confirmed and repaired as any other. 0: no sample.
 #   SCRUB_CONFIRM_SECS (3600, at least 3600 outside dev): wait before a loss is looked at again, and repaired only if it is still there.
 #   SCRUB_RUN_SECS (240, 30 to 290): wall time a run takes new extents for; under the cron interval, so runs never overlap.
 #   SCRUB_REPAIRS_PER_RUN (8): extents one run re-pins at most; 0 means detect only.

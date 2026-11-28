@@ -66,6 +66,31 @@
 //!   checks in a row, across runs, find nothing lacking there. A BODY
 //!   incident requires clean BODY checks.
 //! - At most `SCRUB_REPAIRS_PER_RUN` re-pins per run.
+//!
+//! # Schedules
+//!
+//! - `SCRUB_INTERVAL_DAYS`: the STAT check of every copy.
+//! - `SCRUB_FULL_INTERVAL_DAYS`: the full read-back of every copy, or
+//!   `off`: none on a schedule. A loss still gets its confirming read in
+//!   full, and the age sample still reads its extents in full.
+//! - `SCRUB_AGE_SAMPLE_PER_WEEK` (the age sample): each week, each
+//!   counting backbone's copies of that many of the oldest live released
+//!   extents by first post are read in full, through the same check as a
+//!   scheduled full read-back. The first post is set on each copy when it
+//!   is enrolled, for every plan kind, and never moves. Passed over,
+//!   uncounted: a copy not enrolled or with no post time on record, one
+//!   with a loss already on record (confirmed at its own deadline) or a
+//!   legacy recheck pending, an extent no longer released, and one
+//!   re-posted (its fresh copy says nothing of retention). The sample waits while
+//!   extents wait for enrollment. A copy found lacking is an alert
+//!   (`scrub-sample-miss`) and a loss on record, confirmed and repaired as
+//!   any other. Each read is logged with the age of its newest post
+//!   (`unknown` without one), and the week's counts are kept in
+//!   `scan_cursors` (`scrub-sample:<backbone>`): the retention the
+//!   backbones keep for this data, measured. The count is taken before
+//!   each read and a run stops its sample at the week's end, so a week
+//!   never reads more, whatever runs die; a run reads at most
+//!   [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
 
 use futures_util::future::{select, Either};
 use sha2::{Digest, Sha256};
@@ -164,9 +189,29 @@ enum Presence {
     },
     /// No slot, or it could not be asked: nothing is known.
     Unknown,
+    /// Not read: the age sample's week ended before its read began. The
+    /// copy's schedule stays as it is.
+    Unread,
 }
 
 const DAY_MS: i64 = 86_400_000;
+/// The age sample's week.
+pub const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// The deadline of a check that has none: a full read-back with
+/// `SCRUB_FULL_INTERVAL_DAYS=off`. 2^53 - 1, exact wherever a number
+/// travels, and some 285,000 years away.
+pub const NEVER_MS: i64 = (1 << 53) - 1;
+
+/// The full phase of a deadline asked for once, under
+/// `SCRUB_FULL_INTERVAL_DAYS=off`: a pending loss of a legacy result,
+/// rechecked in full at enrollment. Read when due, then never again.
+pub const RETRY_PHASE_MS: i64 = 0;
+
+/// Pages of the age sample one run reads per backbone at most: dead or
+/// not yet enrolled extents at the head of the order are passed over a
+/// bounded number at a time.
+const SAMPLE_PAGES_PER_RUN: u32 = 8;
 
 /// Keep the healthy phases aligned even if workers begin late or the
 /// checks of one extent finish at different times.
@@ -175,11 +220,22 @@ fn next_cadence(due: UnixMs, now: UnixMs, interval: i64) -> UnixMs {
     now.plus_ms(interval - elapsed)
 }
 
+/// The STAT and full cadences in ms; a full cadence of 0 is none
+/// (`SCRUB_FULL_INTERVAL_DAYS=off`).
 fn intervals(cfg: &crate::config::ScrubConfig) -> [i64; 2] {
     [
         i64::from(cfg.interval_days) * DAY_MS,
-        i64::from(cfg.full_interval_days) * DAY_MS,
+        cfg.full_interval_days
+            .map_or(0, |days| i64::from(days) * DAY_MS),
     ]
+}
+
+/// One interval after `now`, or never for a cadence of 0.
+fn after_interval(now: UnixMs, interval: i64) -> UnixMs {
+    match interval {
+        0 => UnixMs(NEVER_MS),
+        _ => now.plus_ms(interval),
+    }
 }
 
 /// What a check of a released extent found.
@@ -249,6 +305,15 @@ struct Walk<'w, 's, C: Catalog, N: NntpConnector, T: Clock> {
     /// the extent that names none, until a re-pin (the run's `repaired`
     /// count when it began).
     retry: Option<(UnixMs, u64)>,
+    /// The extent is checked for the age sample: its full check is read
+    /// whatever `SCRUB_FULL_INTERVAL_DAYS` says.
+    sampling: bool,
+    /// What the age sample's full check found: intact or not, and the
+    /// oldest posted time of the extent's articles.
+    sampled: Option<(bool, Option<UnixMs>)>,
+    /// The week the age sample's read was counted in: its full read does
+    /// not begin once that week is over.
+    sample_week: Option<i64>,
 }
 
 struct Observation {
@@ -389,6 +454,9 @@ where
             blocked_repins: 0,
             clean,
             retry: None,
+            sampling: false,
+            sampled: None,
+            sample_week: None,
         };
         let ended = self.scrub_pages(started, &mut reader, &mut walk).await;
         let mut blocked = core::mem::take(&mut walk.blocked);
@@ -494,6 +562,7 @@ where
         let backbones = crate::verify::release_labels(&self.cfg.providers);
         // Up to 1,024 pending admissions per run, always in bounded
         // indexed pages. Normal incremental runs stop after the first page.
+        let mut enrolled = false;
         for _ in 0..8 {
             if self.clock.now() >= deadline {
                 return ScrubEnd::Time;
@@ -504,11 +573,25 @@ where
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => {
+                    enrolled = true;
+                    break;
+                }
                 Err(_) => return ScrubEnd::Stopped,
             }
         }
         let mut taken = 0u32;
+        // The sample sees enrolled extents only: while some wait for their
+        // enrollment (the first enable, a change of backbones or of the
+        // full cadence), an older one may be among them, so it waits too.
+        if enrolled {
+            if let Some(ended) = self
+                .scrub_sample(reader, walk, &backbones, deadline, &mut taken)
+                .await
+            {
+                return ended;
+            }
+        }
         // An extent this run has looked at is not looked at again in it,
         // whatever it left on the row (a write that did not land, say).
         let mut seen: Vec<crate::types::ExtentId> = Vec::new();
@@ -566,6 +649,198 @@ where
                     continue 'pages;
                 }
             }
+        }
+    }
+
+    /// The weekly age sample (see the module's docs): before the due
+    /// checks, each counting backbone's next oldest live extents, while
+    /// the week's count, the run's page and its quota and time allow.
+    /// `Some`: the run ends so.
+    async fn scrub_sample<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        backbones: &[String],
+        deadline: UnixMs,
+        taken: &mut u32,
+    ) -> Option<ScrubEnd> {
+        let cfg = &self.cfg.scrub;
+        let per_week = cfg.age_sample_per_week;
+        if per_week == 0 {
+            return None;
+        }
+        for backbone in backbones {
+            let now = self.clock.now();
+            let week = now.0.div_euclid(WEEK_MS);
+            let stored = self.catalog.scrub_sample_state(backbone);
+            let (mut state, mut saved) = match self.idle(reader, walk.stats, stored).await {
+                Ok(stored) => {
+                    let state = stored
+                        .clone()
+                        .filter(|s| s.week == week)
+                        .unwrap_or_default();
+                    (state, stored)
+                }
+                Err(_) => return Some(ScrubEnd::Stopped),
+            };
+            state.week = week;
+            let mut read = 0u32;
+            'pages: for _ in 0..SAMPLE_PAGES_PER_RUN {
+                let want = (per_week - state.taken.min(per_week))
+                    .min(SCRUB_PAGE - read)
+                    .min(cfg.extents_per_run - *taken);
+                if want == 0 || walk.unavailable.contains(backbone) {
+                    break;
+                }
+                let page = self
+                    .catalog
+                    .scrub_sample_page(backbone, state.after.as_ref(), want);
+                let page = match self.idle(reader, walk.stats, page).await {
+                    Ok(page) => page,
+                    Err(_) => return Some(ScrubEnd::Stopped),
+                };
+                let last = page.len() < want as usize;
+                for (key, candidate) in page {
+                    if self.clock.now() >= deadline {
+                        if saved.as_ref() != Some(&state) {
+                            let _ = self.save_sample(reader, walk, backbone, &state).await;
+                        }
+                        return Some(ScrubEnd::Time);
+                    }
+                    let extent = &candidate.extent;
+                    state.after = Some((key, extent.id.as_str().to_owned()));
+                    // Its copy not enrolled yet, a loss of it already on
+                    // record (confirmed and repaired by the scheduled check
+                    // at its own deadline, never sooner), or not held by a
+                    // live object: passed over, and not counted.
+                    // So is an extent no longer released (held for a repair,
+                    // or given up), and a legacy recheck still pending.
+                    if extent.safety_state != SafetyState::Released
+                        || candidate.checks.is_empty()
+                        || candidate
+                            .checks
+                            .iter()
+                            .any(|c| c.loss_at.is_some() || c.phase_at == UnixMs(RETRY_PHASE_MS))
+                    {
+                        continue;
+                    }
+                    let live = self.catalog.scrub_live(&extent.id);
+                    match self.idle(reader, walk.stats, live).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) => return Some(ScrubEnd::Stopped),
+                    }
+                    // Re-posted (a repair, or verify posting what a backbone
+                    // lacked): a copy that may be fresh says nothing of how
+                    // long the backbone keeps old articles. Passed over, and
+                    // not counted; a plan that cannot be read is left to the
+                    // scheduled checks.
+                    let plan = self.catalog.stored_plan(&extent.id);
+                    match self.idle(reader, walk.stats, plan).await {
+                        Ok(plan) if plan.rows.iter().all(|a| a.reposted_at.is_none()) => {}
+                        Ok(_) | Err(BridgeError::Invalid(_)) => continue,
+                        Err(_) => return Some(ScrubEnd::Stopped),
+                    }
+                    // A run that crossed into the next week stops here: the
+                    // next run starts that week's count.
+                    if self.clock.now().0.div_euclid(WEEK_MS) != state.week {
+                        break 'pages;
+                    }
+                    // Counted before the read: no week reads more.
+                    state.taken += 1;
+                    read += 1;
+                    if let Some(ended) = self.save_sample(reader, walk, backbone, &state).await {
+                        return Some(ended);
+                    }
+                    saved = Some(state.clone());
+                    walk.sampling = true;
+                    walk.sample_week = Some(state.week);
+                    walk.sampled = None;
+                    let checked = self.scrub_one(reader, &candidate, backbones, walk).await;
+                    walk.sampling = false;
+                    walk.sample_week = None;
+                    match checked {
+                        Ok(observed) => *taken += u32::from(observed),
+                        Err(Halt::Busy) => return Some(ScrubEnd::Busy),
+                        Err(Halt::Stopped) => return Some(ScrubEnd::Stopped),
+                        Err(Halt::Deferred) => {}
+                    }
+                    if let Some((intact, posted)) = walk.sampled.take() {
+                        // No post time on record: the read counts, its age
+                        // does not.
+                        let age = posted.map(|at| self.clock.now().0 - at.0);
+                        let days = match age {
+                            Some(age) => format!("{:.1}", age as f64 / DAY_MS as f64),
+                            None => "unknown".to_owned(),
+                        };
+                        crate::trace::scrub_run(|| {
+                            format!(
+                                "sample {} backbone={backbone} posted_age_days={days} result={}",
+                                extent.id.as_str(),
+                                if intact { "intact" } else { "lacking" }
+                            )
+                        });
+                        if age.is_none() {
+                            state.unknown_age += 1;
+                        }
+                        if intact {
+                            state.ok += 1;
+                            state.oldest_ok_ms = state.oldest_ok_ms.max(age);
+                        } else {
+                            crate::trace::alert(|| {
+                                format!(
+                                    "scrub-sample-miss {} backbone={backbone} posted_age_days={days}: \
+                                     confirmed and repaired as any loss",
+                                    extent.id.as_str()
+                                )
+                            });
+                            state.missing += 1;
+                            state.youngest_missing_ms = match (state.youngest_missing_ms, age) {
+                                (Some(known), Some(age)) => Some(known.min(age)),
+                                (known, age) => known.or(age),
+                            };
+                        }
+                        if let Some(ended) = self.save_sample(reader, walk, backbone, &state).await
+                        {
+                            return Some(ended);
+                        }
+                        saved = Some(state.clone());
+                    }
+                    if walk.run.incident.is_some() {
+                        return Some(ScrubEnd::Incident);
+                    }
+                    if walk.unavailable.contains(backbone) {
+                        break 'pages;
+                    }
+                }
+                if last {
+                    break;
+                }
+            }
+            // A new week, or extents passed over since the last save. A
+            // run with nothing new writes nothing.
+            if saved.as_ref() != Some(&state) {
+                if let Some(ended) = self.save_sample(reader, walk, backbone, &state).await {
+                    return Some(ended);
+                }
+            }
+        }
+        None
+    }
+
+    /// Stores a backbone's age sample state under the run's lease.
+    /// `Some`: it was not stored, and the run ends.
+    async fn save_sample<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        backbone: &str,
+        state: &crate::types::ScrubSampleState,
+    ) -> Option<ScrubEnd> {
+        let write = self.catalog.scrub_sample_save(walk.token, backbone, state);
+        match self.idle(reader, walk.stats, write).await {
+            Ok(true) => None,
+            _ => Some(ScrubEnd::Stopped),
         }
     }
 
@@ -712,12 +987,23 @@ where
                     // An orphan can still be referenced by a staged copy. Do
                     // not keep it at the head of the confirmation queue while
                     // waiting for GC or for that reference to become live.
-                    let delay = if live {
-                        confirm
+                    let next = if live {
+                        now.plus_ms(confirm)
                     } else {
-                        intervals[usize::from(check.full)]
+                        match (intervals[usize::from(check.full)], check.full) {
+                            // No full cadence: a loss on record, or a
+                            // legacy recheck, is looked at again on the
+                            // STAT cadence, not parked at never.
+                            (0, true)
+                                if check.loss_at.is_some()
+                                    || check.phase_at == UnixMs(RETRY_PHASE_MS) =>
+                            {
+                                now.plus_ms(intervals[0])
+                            }
+                            (interval, _) => after_interval(now, interval),
+                        }
                     };
-                    (check.clone(), now.plus_ms(delay), check.loss_at)
+                    (check.clone(), next, check.loss_at)
                 })
                 .collect();
             self.advance_checks(reader, walk, extent, &updates, None)
@@ -742,6 +1028,15 @@ where
                 .await?;
             return Ok(true);
         }
+        // The newest post of any of its articles, reposts included: an age
+        // from it never overstates how long a backbone kept them.
+        // `None` if any article has no post time on record.
+        let posted = stored
+            .rows
+            .iter()
+            .map(ArticleRow::last_posted_at)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|at| at.into_iter().max());
         let mut plan = stored.rows.clone();
         if let Some(parity) = parity {
             plan.extend(parity.articles);
@@ -754,6 +1049,12 @@ where
             prior_loss,
             confirmed,
         } = self.check_copies(reader, walk, candidate, &plan).await?;
+        if walk.sampling {
+            walk.sampled = observed
+                .iter()
+                .find(|check| check.full)
+                .map(|check| (check.intact, posted));
+        }
         let observed_any = !observed.is_empty();
         walk.deferred_checks |= busy || deferred;
         walk.completed_checks |= observed_any;
@@ -1039,6 +1340,22 @@ where
             else {
                 continue;
             };
+            // No full read-back on a schedule: a full deadline with no
+            // loss on record (one set under a cadence, or a repaired
+            // copy's own pass) is moved to never, unread. A loss on
+            // record still gets its confirming read, and the age sample
+            // reads its extents.
+            if check.full
+                && intervals[1] == 0
+                && check.loss_at.is_none()
+                && check.phase_at != UnixMs(RETRY_PHASE_MS)
+                && !walk.sampling
+            {
+                let mut check = check.clone();
+                check.phase_at = UnixMs(NEVER_MS);
+                updates.push((check, UnixMs(NEVER_MS), None));
+                continue;
+            }
             let _charge = if check.full {
                 let bytes = cold_step_bytes(extent.cipher_size, 1);
                 let charged = self.budget.charge_job(bytes);
@@ -1061,7 +1378,7 @@ where
                     &mut walk.refused,
                     plan,
                     providers,
-                    check.full.then_some(extent),
+                    check.full.then_some((extent, walk.sample_week)),
                 )
                 .await;
             let now = self.clock.now();
@@ -1078,7 +1395,12 @@ where
                             verified = Some(now);
                         }
                         let interval = intervals[usize::from(check.full)];
-                        let next = next_cadence(check.phase_at, now, interval);
+                        let next = match interval {
+                            0 => UnixMs(NEVER_MS),
+                            // A legacy recheck done: the cadence from now.
+                            _ if check.phase_at == UnixMs(RETRY_PHASE_MS) => now.plus_ms(interval),
+                            _ => next_cadence(check.phase_at, now, interval),
+                        };
                         let mut check = check.clone();
                         // The nominal deadline moves only after a pass.
                         // A retry changes due_at, not the cadence anchor.
@@ -1105,6 +1427,7 @@ where
                         ));
                     }
                 }
+                Ok(Presence::Unread) => {}
                 Ok(Presence::Unknown) => {
                     out.busy = true;
                     out.prior_loss = out.prior_loss.into_iter().chain(check.loss_at).min();
@@ -1172,7 +1495,9 @@ where
         refused: &mut Vec<String>,
         plan: &[ArticleRow],
         providers: &[&'s ProviderConfig],
-        full: Option<&ExtentRow>,
+        // A full read of the extent, and the week of the sample's count
+        // that read must begin within.
+        full: Option<(&ExtentRow, Option<i64>)>,
     ) -> core::result::Result<Presence, Halt> {
         let now = self.clock.now();
         // The run's sessions sit unused while the pool is read: they are
@@ -1290,11 +1615,20 @@ where
                         let Some(mut session) = session else {
                             break;
                         };
+                        // The sample's read counted in a week that has
+                        // ended since: not begun.
+                        if full
+                            .and_then(|(_, week)| week)
+                            .is_some_and(|week| self.clock.now().0.div_euclid(WEEK_MS) != week)
+                        {
+                            stats.push(session);
+                            return Ok(Presence::Unread);
+                        }
                         let checked = match full {
                             None => ask_articles_together(&mut session, None, &rows, None)
                                 .await
                                 .map(|tally| (tally.ok as usize == rows.len(), 0)),
-                            Some(extent) => Self::body_copy(&mut session, extent, &rows).await,
+                            Some((extent, _)) => Self::body_copy(&mut session, extent, &rows).await,
                         };
                         match checked {
                             Ok((intact, bytes)) => {

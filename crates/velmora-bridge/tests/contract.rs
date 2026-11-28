@@ -3419,8 +3419,12 @@ fn scrub_settings_are_bounded() {
     assert!(!cfg.scrub.on, "off as shipped");
     assert_eq!(cfg.scrub, velmora_bridge::config::ScrubConfig::default());
     assert_eq!(
-        (cfg.scrub.interval_days, cfg.scrub.full_interval_days),
-        (30, 90)
+        (
+            cfg.scrub.interval_days,
+            cfg.scrub.full_interval_days,
+            cfg.scrub.age_sample_per_week
+        ),
+        (30, Some(90), 16)
     );
     let custom = with(
         &prod,
@@ -3431,10 +3435,46 @@ fn scrub_settings_are_bounded() {
     )
     .unwrap()
     .scrub;
-    assert_eq!((custom.interval_days, custom.full_interval_days), (7, 19));
+    assert_eq!(
+        (custom.interval_days, custom.full_interval_days),
+        (7, Some(19))
+    );
     for name in ["SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS"] {
         assert_eq!(with(&prod, &[(name, "0")]).map(|_| ()), invalid(name));
         assert_eq!(with(&prod, &[(name, "3651")]).map(|_| ()), invalid(name));
+    }
+    // `off` is the explicit "never" of the full read-back, and only for it.
+    let never = with(&prod, &[("SCRUB_FULL_INTERVAL_DAYS", "off")])
+        .unwrap()
+        .scrub;
+    assert_eq!(never.full_interval_days, None);
+    assert_eq!(never.interval_days, 30, "the STAT cadence is its own");
+    for bad in ["never", "OFF", "0", "-1"] {
+        assert_eq!(
+            with(&prod, &[("SCRUB_FULL_INTERVAL_DAYS", bad)]).map(|_| ()),
+            invalid("SCRUB_FULL_INTERVAL_DAYS")
+        );
+    }
+    assert_eq!(
+        with(&prod, &[("SCRUB_INTERVAL_DAYS", "off")]).map(|_| ()),
+        invalid("SCRUB_INTERVAL_DAYS"),
+        "STAT has no off: SCRUB=off is"
+    );
+    // The weekly age sample: 0 is none, at most 1,000 a backbone.
+    for (raw, n) in [("0", 0), ("16", 16), ("1000", 1000)] {
+        assert_eq!(
+            with(&prod, &[("SCRUB_AGE_SAMPLE_PER_WEEK", raw)])
+                .unwrap()
+                .scrub
+                .age_sample_per_week,
+            n
+        );
+    }
+    for bad in ["1001", "-1", "off", "x"] {
+        assert_eq!(
+            with(&prod, &[("SCRUB_AGE_SAMPLE_PER_WEEK", bad)]).map(|_| ()),
+            invalid("SCRUB_AGE_SAMPLE_PER_WEEK")
+        );
     }
     assert!(with(&prod, &[("SCRUB", "on")]).unwrap().scrub.on);
     for bad in ["1", "ON", "true"] {
