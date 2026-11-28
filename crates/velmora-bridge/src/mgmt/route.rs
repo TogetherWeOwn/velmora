@@ -209,6 +209,12 @@ impl Call {
         self.route().0 != "GET" && !matches!(self, Call::ObjectList { .. })
     }
 
+    /// Whether the call needs an `Idempotency-Key`: every write but
+    /// `objects/presign`, which keeps no record.
+    pub fn needs_idempotency_key(&self) -> bool {
+        self.writes() && !matches!(self, Call::Presign { .. })
+    }
+
     /// Whether the call needs `Kofra-Acting-Owner-Ref`: every write but
     /// tenant create, and `objects/list` and `objects/presign`.
     pub fn needs_acting(&self) -> bool {
@@ -221,20 +227,31 @@ impl Call {
 }
 
 /// Why a method and path are no call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoCall {
     /// No served call has this path, an id in it is not of its form, or
     /// the contract does not serve it yet: `404 not_found`.
     NotFound,
-    /// A served path, another method: `405 method_not_allowed`.
-    Method,
+    /// A served path, another method: `405 method_not_allowed`, with the
+    /// methods served on the path (never a `NOT_SERVED` one), in table
+    /// order, for `Allow`.
+    Method(Vec<&'static str>),
 }
 
 impl NoCall {
-    pub fn code(self) -> Code {
+    pub fn code(&self) -> Code {
         match self {
             NoCall::NotFound => Code::NotFound,
-            NoCall::Method => Code::MethodNotAllowed,
+            NoCall::Method(_) => Code::MethodNotAllowed,
+        }
+    }
+
+    /// The value of `Allow` for a `405`: the served methods, joined by
+    /// `, `. `None` for a `404`.
+    pub fn allow(&self) -> Option<String> {
+        match self {
+            NoCall::NotFound => None,
+            NoCall::Method(methods) => Some(methods.join(", ")),
         }
     }
 }
@@ -276,10 +293,15 @@ pub fn route(method: &str, path: &str) -> Result<Call, NoCall> {
     if let Some(call) = Call::of(method, template, ids) {
         return Ok(call);
     }
-    if SERVED.iter().any(|(_, t)| *t == template) {
-        Err(NoCall::Method)
-    } else {
+    let served: Vec<&'static str> = SERVED
+        .iter()
+        .filter(|(_, t)| *t == template)
+        .map(|(m, _)| *m)
+        .collect();
+    if served.is_empty() {
         Err(NoCall::NotFound)
+    } else {
+        Err(NoCall::Method(served))
     }
 }
 
@@ -305,6 +327,21 @@ mod tests {
             assert_eq!(call.tenant().is_none(), *template == TENANTS);
             assert_eq!(call.takes_body(), matches!(*method, "POST" | "PATCH"));
         }
+    }
+
+    #[test]
+    fn another_method_names_the_served_methods_only() {
+        let allow =
+            |method: &str, template: &str| route(method, &path(template)).unwrap_err().allow();
+        assert_eq!(allow("GET", TENANTS).as_deref(), Some("POST"));
+        // DELETE of a tenant is NOT_SERVED: not in `Allow`.
+        assert_eq!(allow("PUT", TENANT).as_deref(), Some("GET"));
+        assert_eq!(allow("DELETE", TENANT), None);
+        assert_eq!(allow("PUT", KEY).as_deref(), Some("GET, PATCH, DELETE"));
+        assert_eq!(allow("PATCH", BUCKET).as_deref(), Some("GET, DELETE"));
+        assert_eq!(allow("GET", OBJECTS_LIST).as_deref(), Some("POST"));
+        // A path with no served method: 404 for every method.
+        assert_eq!(allow("POST", "/v1/tenants/{t}/reach"), None);
     }
 
     #[test]

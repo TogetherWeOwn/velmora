@@ -3,8 +3,32 @@
 import Bridge from "../entry.mjs";
 export * from "../entry.mjs";
 
+// Headers the edge adds to a request from the Internet.
+const EDGE = /^(cf-|x-forwarded-)|^(cdn-loop|x-real-ip|true-client-ip)$/;
+
+// `x-e2e-via: default | mgmt`: the request again, through the Worker's
+// binding to its default entrypoint (SELF, as any binding that names no
+// entrypoint) or to `MgmtEntry` (as a caller of the management plane).
+// A binding's request carries no edge header, so they are dropped, unless
+// `x-e2e-keep-edge: 1` asks for a request that keeps one.
+async function viaBinding(env, request, via) {
+  const binding = { default: env.SELF, mgmt: env.MGMT_PROBE }[via];
+  if (!binding) throw new Error("x-e2e-via");
+  const keepEdge = request.headers.get("x-e2e-keep-edge") === "1";
+  const headers = new Headers();
+  for (const [name, value] of request.headers) {
+    if (name.startsWith("x-e2e-") || (!keepEdge && EDGE.test(name))) continue;
+    headers.set(name, value);
+  }
+  if (keepEdge) headers.set("cf-connecting-ip", "203.0.113.7");
+  const body = ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer();
+  return binding.fetch(new Request(request.url, { method: request.method, headers, body }));
+}
+
 export default class extends Bridge {
   async fetch(request) {
+    const via = request.headers.get("x-e2e-via");
+    if (via) return viaBinding(this.env, request, via);
     const mode = request.headers.get("x-e2e-byob");
     if (!mode) return super.fetch(request);
 

@@ -51,6 +51,8 @@
 #   E2E_PERMITS               local: d1 or do, the PERMITS the Worker runs
 #                             with (default: the dev var in wrangler.toml)
 #   E2E_BODY_PROBE_ONLY       1 runs only the local BYOB body probes
+#   E2E_MGMT_ONLY             1 runs only the local management entry point
+#                             checks (step 0-mgmt)
 #   E2E_SLICED                0 skips step 0c (a 99 MiB PutObject) against a
 #                             remote that runs without MAX_PUT_BYTES
 #
@@ -99,6 +101,8 @@ if [[ $MODE == local ]]; then
   [[ -n $PORT ]] || fail "local base URL" "http(s)://127.0.0.1:<port>" "$BASE"
 elif [[ ${E2E_BODY_PROBE_ONLY:-0} == 1 ]]; then
   fail "E2E_BODY_PROBE_ONLY" "a loopback base URL" "$BASE"
+elif [[ ${E2E_MGMT_ONLY:-0} == 1 ]]; then
+  fail "E2E_MGMT_ONLY" "a loopback base URL" "$BASE"
 fi
 
 for tool in aws curl jq openssl python3; do
@@ -200,7 +204,19 @@ if [[ $MODE == local ]]; then
   KEK=$(openssl rand -base64 32)
   ADMIN_TOKEN=$(openssl rand -hex 32)
   NNTP_PASS=$(openssl rand -hex 16)
-  SECRETS=("$KEK" "$ADMIN_TOKEN" "$NNTP_PASS")
+  # The management plane's service tokens (step 0-mgmt): a standard, a
+  # confirmed and a standard one that is disabled. The Worker gets their
+  # SHA-256 digests as secrets; `sha` reads its value from stdin.
+  MGMT_STANDARD=$(openssl rand -hex 32)
+  MGMT_CONFIRMED=$(openssl rand -hex 32)
+  MGMT_DISABLED=$(openssl rand -hex 32)
+  sha() { printf '%s' "$1" | sha256sum | cut -c1-64; }
+  MGMT_STANDARD_SHA=$(sha "$MGMT_STANDARD")
+  MGMT_CONFIRMED_SHA=$(sha "$MGMT_CONFIRMED")
+  MGMT_DISABLED_SHA=$(sha "$MGMT_DISABLED")
+  MGMT_TENANT=t_00000000000000e2
+  SECRETS=("$KEK" "$ADMIN_TOKEN" "$NNTP_PASS" "$MGMT_STANDARD" "$MGMT_CONFIRMED" "$MGMT_DISABLED"
+    "$MGMT_STANDARD_SHA" "$MGMT_CONFIRMED_SHA" "$MGMT_DISABLED_SHA")
 
   log "starting fakesrv on 127.0.0.1:$FAKESRV_PORT"
   FAKESRV_USER=slice FAKESRV_PASS=$NNTP_PASS \
@@ -218,6 +234,11 @@ if [[ $MODE == local ]]; then
     {
       printf 'VELMORA_KEK_1=%s\n' "$KEK"
       printf 'ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN"
+      # The management entry point, on for step 0-mgmt; .dev.vars values
+      # are secrets to the Worker.
+      printf 'MGMT_ENTRY=on\n'
+      printf 'MGMT_TOKEN_SHA256_STANDARD=%s,%s\n' "$MGMT_STANDARD_SHA" "$MGMT_DISABLED_SHA"
+      printf 'MGMT_TOKEN_SHA256_CONFIRMED=%s\n' "$MGMT_CONFIRMED_SHA"
       printf 'NNTP_PROVIDERS=[{"id":"fake1","host":"127.0.0.1","port":%s,"tls":false,"user":"slice","pass":"%s","backbone":"fake","post":true,"read":true,"max_conns":2,"max_ips":2}]\n' \
         "$FAKESRV_PORT" "$NNTP_PASS"
       # The host clients sign is this run's port, not the default in wrangler.toml.
@@ -237,6 +258,8 @@ if [[ $MODE == local ]]; then
   }
   write_dev_vars 0
   printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" >"$T/admin.hdr"
+  printf '{"standard":"%s","confirmed":"%s","disabled":"%s"}\n' \
+    "$MGMT_STANDARD" "$MGMT_CONFIRMED" "$MGMT_DISABLED" >"$T/mgmt-tokens.json"
 
   cd "$WORKER_DIR"
   log "applying D1 migrations to a throwaway local state"
@@ -244,6 +267,19 @@ if [[ $MODE == local ]]; then
     --persist-to "$T/state" >"$T/migrate.log" 2>&1 </dev/null; then
     redacted_tail "$T/migrate.log"
     fail "d1 migrations apply" "exit 0" "non-zero exit (log above)"
+  fi
+  # Step 0-mgmt's catalogue: the tenant tables (the SQLite twin of the
+  # PostgreSQL stage; D1 is frozen and never gets them), one active tenant
+  # and the disabled token's digest. Through a 0600 file, never argv.
+  {
+    cat "$WORKER_DIR/migrations-local/0007_tenants.sql"
+    printf "INSERT INTO tenants (id, external_ref, state, created_at_ms, updated_at_ms) VALUES ('%s', 'e2e-workspace', 'active', 1, 1);\n" "$MGMT_TENANT"
+    printf "INSERT INTO mgmt_tokens_disabled (token_sha256, token_class, disabled_at_ms, reason) VALUES ('%s', 'standard', 1, 'revoked');\n" "$MGMT_DISABLED_SHA"
+  } >"$T/mgmt-fixture.sql"
+  if ! npx --yes wrangler@4 d1 execute velmora-catalog-dev --local --env dev \
+    --persist-to "$T/state" --file "$T/mgmt-fixture.sql" >"$T/mgmt-fixture.log" 2>&1 </dev/null; then
+    redacted_tail "$T/mgmt-fixture.log"
+    fail "d1 execute (management fixture)" "exit 0" "non-zero exit (log above)"
   fi
 
   wrangler_ready() {
@@ -420,6 +456,12 @@ S3=(aws s3 --endpoint-url "$BASE" --only-show-errors)
 S3API=(aws s3api --endpoint-url "$BASE")
 
 if [[ $MODE == local ]]; then
+  STEP=0-mgmt
+  log "step $STEP"
+  got=$(python3 -I "$HERE/mgmt_probe.py" "$BASE" "$T/mgmt-tokens.json" "$T/admin.hdr" "$T/wrangler.log" \
+    "$MGMT_TENANT" 2>&1) || fail "management entry point through the real Worker" "exit 0" "$got"
+  log "$got"
+  [[ ${E2E_MGMT_ONLY:-0} != 1 ]] || exit 0
   STEP=0-byob
   log "step $STEP"
   got=$(python3 -I "$HERE/body_probe.py" "$BASE" "$SB" "$T/wrangler.log" 2>&1) ||

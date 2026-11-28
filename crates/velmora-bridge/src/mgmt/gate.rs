@@ -7,7 +7,8 @@
 //!    call answers `503 service_unavailable`.
 //! 2. **The request target is bounded** ([`MAX_TARGET_BYTES`]): `400`.
 //! 3. **The path is a served call** ([`route`]): `404` (also for the
-//!    contract's `NOT_SERVED` routes) or `405`.
+//!    contract's `NOT_SERVED` routes) or `405` with `Allow`, the methods
+//!    served on the path.
 //! 4. **The token is of a class** ([`TokenHashes::identify`], constant
 //!    time): `401`.
 //! 5. **The token is not disabled**: a point lookup of its SHA-256 in
@@ -21,15 +22,19 @@
 //!    and present on the calls that need it ([`Call::needs_acting`]):
 //!    `400`. It is not resolved against any principal (the M1 identity
 //!    rule): the handler records it with what the call writes.
-//! 8. **The body** of a `POST` or `PATCH` is at most
+//! 8. **`Idempotency-Key`** is of its form wherever it is sent (`400`),
+//!    and present on every write but `objects/presign`
+//!    ([`Call::needs_idempotency_key`]): `400 idempotency_key_required`.
+//!    `objects/list` is a read sent as a `POST`.
+//! 9. **The body** of a `POST` or `PATCH` is at most
 //!    [`MAX_REQUEST_BYTES`], is JSON, and its top-level value is an
 //!    object: `400 bad_request`, before any handler deserializes it.
 //!    serde would otherwise take a JSON array for a struct, field by
 //!    position. The body of any other call is not read.
-//! 9. **The tenant** the path names exists (`404 tenant_not_found`) and
-//!    is `active` (`409 tenant_read_only` for a write while suspended
-//!    `read_only`, `409 tenant_unavailable` otherwise): a point lookup by
-//!    id (`Catalog::tenant_get`). A lookup that fails: `503`.
+//! 10. **The tenant** the path names exists (`404 tenant_not_found`) and
+//!     is `active` (`409 tenant_read_only` for a write while suspended
+//!     `read_only`, `409 tenant_unavailable` otherwise): a point lookup by
+//!     id (`Catalog::tenant_get`). A lookup that fails: `503`.
 //!
 //! An answer is a status, the contract's `{"code": "<code>"}` and, for a
 //! code that has one, `Retry-After`. Nothing of the request, the token or
@@ -37,8 +42,8 @@
 
 use futures_util::StreamExt;
 use serde_json::Value;
-use velmora_mgmt_types::headers::ACTING_OWNER_REF;
-use velmora_mgmt_types::ids::valid_owner_ref;
+use velmora_mgmt_types::headers::{ACTING_OWNER_REF, IDEMPOTENCY_KEY};
+use velmora_mgmt_types::ids::{valid_idempotency_key, valid_owner_ref};
 use velmora_mgmt_types::wire::MAX_REQUEST_BYTES;
 use velmora_mgmt_types::Code;
 
@@ -75,9 +80,20 @@ impl MgmtConfig {
     /// is refused, never its value. The token secrets are not read while
     /// the switch is off.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<MgmtConfig, &'static str> {
-        match get(SWITCH).as_deref().map(str::trim) {
+        MgmtConfig::from_parts(get(SWITCH), get)
+    }
+
+    /// From the value of [`SWITCH`] (a var) and a reader of the Worker's
+    /// secrets, which the token digests are read from and nothing else:
+    /// a digest set in `[vars]` would sit in the deployed configuration
+    /// in the clear.
+    pub fn from_parts(
+        switch: Option<String>,
+        secret: impl Fn(&str) -> Option<String>,
+    ) -> Result<MgmtConfig, &'static str> {
+        match switch.as_deref().map(str::trim) {
             None | Some("off") => Ok(MgmtConfig::Off),
-            Some("on") => TokenHashes::from_vars(get).map(MgmtConfig::On),
+            Some("on") => TokenHashes::from_vars(secret).map(MgmtConfig::On),
             Some(_) => Err(SWITCH),
         }
     }
@@ -92,6 +108,8 @@ pub struct Answer {
     pub body: Vec<u8>,
     /// `Retry-After`, in seconds.
     pub retry_after: Option<u32>,
+    /// `Allow`, on a `405`: the methods served on the path.
+    pub allow: Option<String>,
 }
 
 impl Answer {
@@ -104,6 +122,7 @@ impl Answer {
             code: code.as_str(),
             body: serde_json::to_vec(&code.body()).unwrap_or_default(),
             retry_after,
+            allow: None,
         }
     }
 
@@ -138,6 +157,9 @@ pub struct Admitted {
     /// `Kofra-Acting-Owner-Ref`, of its form; `None` when absent. Not a
     /// principal: the handler records it with what the call writes.
     pub acting: Option<String>,
+    /// `Idempotency-Key` of a write that keeps one, of its form. `None` on
+    /// a read and on `objects/presign`, which keep no record of it.
+    pub idempotency_key: Option<String>,
     /// The query, without its `?` (empty without one).
     pub query: String,
     /// The body of a `POST` or `PATCH`: JSON whose top-level value is an
@@ -219,7 +241,13 @@ pub async fn admit<C: Catalog>(
         .raw_target
         .split_once('?')
         .unwrap_or((req.raw_target.as_str(), ""));
-    let call = route(req.method.as_str(), path).map_err(|no| refuse(no.code()))?;
+    let call = route(req.method.as_str(), path).map_err(|no| {
+        let answer = Answer {
+            allow: no.allow(),
+            ..Answer::refused(no.code())
+        };
+        (answer, None)
+    })?;
     let at = Some(call.route());
     let refuse = |answer: Answer| (answer, at);
 
@@ -241,6 +269,17 @@ pub async fn admit<C: Catalog>(
         Some(v) if valid_owner_ref(v) => Some(v.to_string()),
         Some(_) => return Err(refuse(Answer::refused(Code::BadRequest))),
         None if call.needs_acting() => return Err(refuse(Answer::refused(Code::BadRequest))),
+        None => None,
+    };
+    let idempotency_key = match req.header(&IDEMPOTENCY_KEY.to_ascii_lowercase()) {
+        Some(v) if !valid_idempotency_key(v) => {
+            return Err(refuse(Answer::refused(Code::BadRequest)))
+        }
+        Some(v) if call.needs_idempotency_key() => Some(v.to_string()),
+        Some(_) => None,
+        None if call.needs_idempotency_key() => {
+            return Err(refuse(Answer::refused(Code::IdempotencyKeyRequired)))
+        }
         None => None,
     };
     let query = query.to_string();
@@ -269,6 +308,7 @@ pub async fn admit<C: Catalog>(
         class,
         tenant,
         acting,
+        idempotency_key,
         query,
         body,
     })
@@ -318,4 +358,27 @@ async fn read_bounded(body: Body, max: usize) -> Result<Vec<u8>, Code> {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
+
+    /// The Worker reads the token digests as secrets only, and no
+    /// configuration sets them as a var.
+    #[test]
+    fn the_token_digests_are_secrets_only() {
+        let worker = include_str!("../../../../workers/s3-bridge/src/mgmt.rs");
+        assert!(worker.contains("MgmtConfig::from_parts(switch, secret)"));
+        assert!(worker.contains("let secret = |name: &str| env.secret(name)"));
+        assert!(worker.contains("let switch = crate::env::lookup(env, SWITCH);"));
+        assert!(
+            !worker.contains("from_vars("),
+            "the Worker must not read them as vars"
+        );
+        let wrangler = include_str!("../../../../workers/s3-bridge/wrangler.toml");
+        for var in [STANDARD_HASHES, CONFIRMED_HASHES] {
+            assert!(!wrangler.contains(var), "{var} in wrangler.toml");
+        }
+    }
 }

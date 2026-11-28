@@ -2,23 +2,20 @@
 //! named entrypoint `MgmtEntry` (`entry.mjs`) is answered here and never
 //! reaches the S3 handler (`velmora_bridge::mgmt`).
 
-use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served};
+use velmora_bridge::entry::{Dispatch, ENTRY_HEADER};
+use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served, SWITCH};
 use worker::{console_error, console_log, Env, Headers, Request, Response, Result};
 
-/// Whether the request came in by the management entry point: exactly
-/// one marker that names it, and no header the edge adds. Read before
-/// anything else of the request; header names arrive in lower case. A
-/// request without the marker (every S3 request) costs one lookup.
-pub fn marked(req: &Request) -> bool {
-    if !req
-        .headers()
-        .has(velmora_bridge::entry::ENTRY_HEADER)
-        .unwrap_or(false)
-    {
-        return false;
+/// What to do with the request, by its entry point
+/// ([`Dispatch::of`]), read before anything else of the request; header
+/// names arrive in lower case. A request without the marker (every S3
+/// request) costs one lookup.
+pub fn dispatch(req: &Request) -> Dispatch {
+    if !req.headers().has(ENTRY_HEADER).unwrap_or(false) {
+        return Dispatch::S3;
     }
     let headers: Vec<(String, String)> = req.headers().entries().collect();
-    velmora_bridge::entry::Entry::of(&headers) == velmora_bridge::entry::Entry::Mgmt
+    Dispatch::of(&headers)
 }
 
 /// Serves a request of the management entry point, from the switch to
@@ -36,8 +33,12 @@ async fn serve(req: Request, env: &Env) -> Served {
         answer,
         route: "-".to_string(),
     };
-    // Vars and secrets: no I/O. A refused value names its variable only.
-    let config = match MgmtConfig::from_vars(|name| crate::env::lookup(env, name)) {
+    // No I/O. The switch is a var; the token digests are read as Worker
+    // secrets only (`env.secret`), never from `[vars]`. A refused value
+    // names its variable only.
+    let switch = crate::env::lookup(env, SWITCH);
+    let secret = |name: &str| env.secret(name).ok().map(|s| s.to_string());
+    let config = match MgmtConfig::from_parts(switch, secret) {
         Ok(config) => config,
         Err(var) => {
             console_error!("mgmt config refused: {var}");
@@ -77,6 +78,9 @@ fn response(answer: &Answer, request_id: &str) -> Result<Response> {
     headers.set("x-request-id", request_id)?;
     if let Some(secs) = answer.retry_after {
         headers.set("retry-after", &secs.to_string())?;
+    }
+    if let Some(allow) = &answer.allow {
+        headers.set("allow", allow)?;
     }
     if answer.status == 401 {
         headers.set("www-authenticate", "Bearer")?;

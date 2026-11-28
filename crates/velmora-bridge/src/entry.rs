@@ -140,6 +140,38 @@ pub fn dropped_header(name: &str) -> bool {
     edge_header(name) || name == ENTRY_HEADER
 }
 
+/// What the Worker does with a request, by its entry point: one of
+/// three outcomes, and a refusal is terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// The S3 handler: no marker (S3), or the WebDAV marker.
+    S3,
+    /// The management plane (`crate::mgmt`), never the S3 handler.
+    Mgmt,
+    /// [`Entry::Refused`]: answered at once with [`refused_response`],
+    /// never handed to the S3 handler or the management plane. Without
+    /// this, an anonymous call (a public bucket's object) would still be
+    /// served to a request that is neither provably S3 nor provably one
+    /// of the named entry points.
+    Refused,
+}
+
+impl Dispatch {
+    pub fn of(headers: &[(String, String)]) -> Dispatch {
+        match Entry::of(headers) {
+            Entry::S3 | Entry::WebDav => Dispatch::S3,
+            Entry::Mgmt => Dispatch::Mgmt,
+            Entry::Refused => Dispatch::Refused,
+        }
+    }
+}
+
+/// The answer to a [`Dispatch::Refused`] request: `400 InvalidRequest`,
+/// naming nothing of the request.
+pub fn refused_response() -> crate::types::S3Response {
+    crate::types::S3Response::error_with(400, "InvalidRequest", "The request is not valid.", &[])
+}
+
 impl Entry {
     /// The entry point of a request with these headers: S3 when there is
     /// no [`ENTRY_HEADER`]; WebDAV or the management plane only when
@@ -269,6 +301,37 @@ mod tests {
             );
         }
         assert_eq!(Entry::of(&h(&[("X-Velmora-Entry", MGMT)])), Entry::S3);
+    }
+
+    #[test]
+    fn dispatch_has_three_outcomes_and_refusal_is_its_own() {
+        assert_eq!(Dispatch::of(&h(&[("host", "s3.test")])), Dispatch::S3);
+        assert_eq!(Dispatch::of(&h(&[(ENTRY_HEADER, WEBDAV)])), Dispatch::S3);
+        assert_eq!(Dispatch::of(&h(&[(ENTRY_HEADER, MGMT)])), Dispatch::Mgmt);
+        for refused in [
+            h(&[(ENTRY_HEADER, MGMT), ("cf-ray", "1")]),
+            h(&[(ENTRY_HEADER, WEBDAV), ("cf-connecting-ip", "1")]),
+            h(&[(ENTRY_HEADER, MGMT), (ENTRY_HEADER, MGMT)]),
+            h(&[(ENTRY_HEADER, "s3")]),
+            h(&[(ENTRY_HEADER, "")]),
+        ] {
+            assert_eq!(Dispatch::of(&refused), Dispatch::Refused, "{refused:?}");
+        }
+        assert_eq!(refused_response().status, 400);
+    }
+
+    /// The Worker answers a refused request at once: it matches all three
+    /// outcomes and never lets `Refused` fall through to the S3 handler.
+    #[test]
+    fn the_worker_answers_a_refused_entry_at_once() {
+        let lib = include_str!("../../../workers/s3-bridge/src/lib.rs");
+        let at = lib
+            .find("Dispatch::Refused =>")
+            .expect("the Worker matches Dispatch::Refused");
+        let arm = &lib[at..at + lib[at..].find("Dispatch::S3").expect("then the S3 arm")];
+        assert!(arm.contains("return"), "{arm}");
+        assert!(arm.contains("refused_response()"), "{arm}");
+        assert!(lib.contains("Dispatch::Mgmt =>"));
     }
 
     #[test]

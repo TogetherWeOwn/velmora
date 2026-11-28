@@ -37,6 +37,7 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use velmora_bridge::copy::Copier;
+use velmora_bridge::entry::Dispatch;
 use velmora_bridge::ingress;
 use velmora_bridge::keepalive;
 use velmora_bridge::metrics::{FailureStage as Stage, Fault, RequestObservation};
@@ -182,12 +183,6 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 (Math::random() * 4_294_967_296.0) as u32,
             )
         });
-    // A request by the management entry point is answered by the
-    // management plane alone, its early failures too, and never reaches
-    // the S3 handler (`mgmt.rs`).
-    if mgmt::marked(&req) {
-        return mgmt::fetch(req, &env, &request_id).await;
-    }
     let early = |resp: S3Response| {
         let mut resp = resp;
         if admin {
@@ -195,6 +190,22 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
         http::to_response(resp.with_request_id(&request_id))
     };
+    // Three outcomes by the entry point (`velmora_bridge::entry`): a
+    // request by the management entry point is answered by the management
+    // plane alone, its early failures too (`mgmt.rs`); a refused entry is
+    // answered here; only the rest reaches the S3 handler.
+    match mgmt::dispatch(&req) {
+        Dispatch::Mgmt => return mgmt::fetch(req, &env, &request_id).await,
+        Dispatch::Refused => {
+            let resp = early(velmora_bridge::entry::refused_response());
+            console_log!(
+                "{}",
+                ingress::log_line(&method, "-", resp.status_code(), &request_id)
+            );
+            return Ok(resp);
+        }
+        Dispatch::S3 => {}
+    }
     // The point of this request, if it gets one. A sub-request of a
     // large GET gets none unless it failed: a 5xx is never left out,
     // whatever headers the request carried.

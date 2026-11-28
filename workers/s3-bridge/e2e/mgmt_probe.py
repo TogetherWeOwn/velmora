@@ -1,0 +1,175 @@
+"""The management entry point through the real Worker (local slice step 0-mgmt).
+
+Drives `wrangler dev` three ways, through the slice's main module
+(`body-probe.mjs`):
+
+- from the edge (plain HTTP to the Worker's default entrypoint);
+- over the Worker's binding to its default entrypoint (`x-e2e-via: default`),
+  as any binding that names no entrypoint;
+- over a binding to the named entrypoint `MgmtEntry` (`x-e2e-via: mgmt`), as
+  the plane's caller does: the positive control, and every gate answer at the
+  HTTP boundary (status, code, `Retry-After`, `Allow`, `WWW-Authenticate`).
+
+It then reads the Worker's own log output and checks that no token, no token
+digest and no part of a digest is in it, on the success and the refusal paths.
+
+Arguments: <base-url> <tokens-file> <admin-header-file> <wrangler-log> <tenant>.
+The tokens file (0600) is JSON {standard, confirmed, disabled}; the admin
+header file is the slice's `Authorization: Bearer ...` line. No value of
+either reaches argv or the output.
+"""
+
+from contextlib import closing
+import hashlib
+import http.client
+import json
+import os
+import ssl
+import sys
+import time
+from urllib.parse import urlsplit
+
+
+def main():
+    base, tokens_file, admin_file, log_path, tenant = sys.argv[1:]
+    with open(tokens_file, encoding="utf-8") as f:
+        tokens = json.load(f)
+    with open(admin_file, encoding="utf-8") as f:
+        admin = f.read().strip().split("Bearer ", 1)[1]
+    std, conf, disabled = tokens["standard"], tokens["confirmed"], tokens["disabled"]
+    url = urlsplit(base)
+    checks = 0
+
+    def send(method, path, *, via=None, token=None, bearer=None, headers=None, body=None, keep_edge=False):
+        sent = {"host": url.netloc, "user-agent": "velmora-slice-mgmt-probe"}
+        if via:
+            sent["x-e2e-via"] = via
+        if keep_edge:
+            sent["x-e2e-keep-edge"] = "1"
+        if token or bearer:
+            sent["authorization"] = f"Bearer {token or bearer}"
+        sent.update(headers or {})
+        data = None if body is None else body.encode()
+        if data is not None:
+            sent["content-type"] = "application/json"
+            sent["content-length"] = str(len(data))
+        if url.scheme == "https":
+            context = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
+            conn = http.client.HTTPSConnection(url.netloc, context=context, timeout=30)
+        else:
+            conn = http.client.HTTPConnection(url.netloc, timeout=30)
+        with closing(conn):
+            conn.request(method, path, body=data, headers=sent)
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read().decode("utf-8", "replace")
+
+    def check(what, ok, got):
+        nonlocal checks
+        if not ok:
+            # The answer only: never a header that was sent.
+            raise SystemExit(f"mgmt probe: {what}: got {got}")
+        checks += 1
+
+    def plane(what, answer, status, code, *, retry_after=None, allow=None):
+        got_status, headers, body = answer
+        shown = (got_status, body[:300], {k: headers.get(k) for k in ("retry-after", "allow", "content-type")})
+        check(what, got_status == status and body == json.dumps({"code": code}, separators=(",", ":")), shown)
+        check(f"{what}: JSON, not stored", headers.get("content-type") == "application/json"
+              and headers.get("cache-control") == "no-store", shown)
+        check(f"{what}: Retry-After", headers.get("retry-after") == retry_after, shown)
+        check(f"{what}: Allow", headers.get("allow") == allow, shown)
+
+    def s3_refusal(what, answer):
+        status, _, body = answer
+        check(what, (400 <= status < 500 or status == 501) and "<Error>" in body and '"code"' not in body,
+              (status, body[:300]))
+
+    t = f"/v1/tenants/{tenant}"
+    write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}
+
+    # Named binding: the positive control, then each answer of the gate.
+    plane("MgmtEntry admits tenant create (confirmed)",
+          send("POST", "/v1/tenants", via="mgmt", token=conf, headers=write, body="{}"),
+          503, "service_unavailable", retry_after="3600")
+    plane("MgmtEntry admits a tenant read (standard)",
+          send("GET", t, via="mgmt", token=std), 503, "service_unavailable", retry_after="3600")
+    plane("standard token on tenant create", send("POST", "/v1/tenants", via="mgmt", token=std, headers=write, body="{}"),
+          403, "insufficient_scope")
+    no_token = send("GET", t, via="mgmt")
+    plane("no token", no_token, 401, "unauthenticated")
+    check("no token: WWW-Authenticate", no_token[1].get("www-authenticate") == "Bearer", no_token[1].get("www-authenticate"))
+    plane("disabled token", send("GET", t, via="mgmt", token=disabled), 401, "unauthenticated")
+    plane("array body", send("POST", f"{t}/buckets", via="mgmt", token=std, headers=write, body="[]"),
+          400, "bad_request")
+    plane("write without Idempotency-Key",
+          send("POST", f"{t}/buckets", via="mgmt", token=std, headers={"kofra-acting-owner-ref": "usr_e2e01"}, body="{}"),
+          400, "idempotency_key_required")
+    plane("presign without Idempotency-Key",
+          send("POST", f"{t}/objects/presign", via="mgmt", token=std, headers={"kofra-acting-owner-ref": "usr_e2e01"},
+               body="{}"),
+          503, "service_unavailable", retry_after="3600")
+    plane("malformed acting ref", send("POST", f"{t}/buckets", via="mgmt", token=std,
+                                       headers={**write, "kofra-acting-owner-ref": "a b"}, body="{}"),
+          400, "bad_request")
+    plane("tenant not found", send("GET", "/v1/tenants/t_00000000000000ff", via="mgmt", token=std),
+          404, "tenant_not_found")
+    for method, path in [("GET", f"{t}/events"), ("DELETE", f"{t}?hold_days=30"), ("POST", f"{t}/principals")]:
+        plane(f"NOT_SERVED {method} {path.replace(tenant, '{t}')}",
+              send(method, path, via="mgmt", token=conf, headers=write, body="{}" if method == "POST" else None),
+              404, "not_found")
+    for method, path, allow in [("PUT", t, "GET"), ("GET", "/v1/tenants", "POST"),
+                                ("PUT", f"{t}/keys/VKEXAMPLE0000001", "GET, PATCH, DELETE")]:
+        plane(f"405 {method} {path.replace(tenant, '{t}')}", send(method, path, via="mgmt", token=conf),
+              405, "method_not_allowed", allow=allow)
+    # The admin API is not reachable through MgmtEntry, with its own token.
+    plane("MgmtEntry with the admin token on /_admin/keys", send("GET", "/_admin/keys", via="mgmt", bearer=admin),
+          404, "not_found")
+    # MgmtEntry's mark beside an edge header: refused at once, never routed.
+    for method, path in [("GET", "/"), ("GET", t)]:
+        status, _, body = send(method, path, via="mgmt", token=conf, keep_edge=True)
+        check(f"MgmtEntry with an edge header: {method} {path.replace(tenant, '{t}')}",
+              status == 400 and "<Code>InvalidRequest</Code>" in body and '"code"' not in body, (status, body[:300]))
+
+    # From the edge, and over the binding to the default entrypoint: an S3
+    # refusal with a valid token of each class, with or without a forged
+    # marker; never an answer of the plane.
+    for via in (None, "default"):
+        where = via or "edge"
+        for token in (std, conf):
+            for forged in (False, True):
+                extra = {**write, "x-velmora-entry": "mgmt"} if forged else write
+                for method, path, body in [("GET", t, None), ("POST", "/v1/tenants", "{}"),
+                                           ("POST", f"{t}/keys", "{}"), ("GET", "/_admin/keys", None),
+                                           ("POST", "/_admin/keys", "{}")]:
+                    s3_refusal(f"{where} {method} {path.replace(tenant, '{t}')} forged={forged}",
+                               send(method, path, via=via, token=token, headers=extra, body=body))
+        # The admin token is no management token either.
+        s3_refusal(f"{where} /v1 with the admin token",
+                   send("POST", "/v1/tenants", via=via, bearer=admin, headers={**write, "x-velmora-entry": "mgmt"},
+                        body="{}"))
+
+    # The Worker's own log: wait until the plane's lines are written, then
+    # look for every token and digest, whole and in part.
+    want = ["mgmt POST /v1/tenants 503 service_unavailable", "mgmt GET /v1/tenants/{t} 401 unauthenticated",
+            "mgmt POST /v1/tenants/{t}/buckets 400 bad_request", "mgmt - 404 not_found"]
+    deadline = time.monotonic() + 60
+    while True:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        missing = [w for w in want if w not in log]
+        if not missing:
+            break
+        if time.monotonic() > deadline:
+            raise SystemExit(f"mgmt probe: the Worker log has no line {missing}")
+        time.sleep(0.5)
+    for name, token in [("standard", std), ("confirmed", conf), ("disabled", disabled), ("admin", admin)]:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        for what, value in [("token", token), ("digest", digest), ("digest prefix", digest[:16]),
+                            ("token prefix", token[:16])]:
+            check(f"no {name} {what} in the Worker log", value not in log, "found")
+    lines = sum(1 for line in log.splitlines() if "mgmt " in line)
+    print(f"mgmt probe: {checks} checks passed; {lines} management log lines scanned")
+
+
+if __name__ == "__main__":
+    main()

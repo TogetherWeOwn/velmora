@@ -23,6 +23,7 @@ const STANDARD: &str = "std-token-0123456789abcdef0123456789abcdef";
 const STANDARD_NEXT: &str = "std-token-next-0123456789abcdef0123456789";
 const CONFIRMED: &str = "conf-token-0123456789abcdef0123456789abcdef";
 const ACTING: &str = "usr_01JD2Q9A7M";
+const IDEM: &str = "req_01JD2R0001";
 const NOW: UnixMs = UnixMs(1_000);
 const BUCKET: &str = "b_00aa11bb22cc33dd";
 const KEY: &str = "VKEXAMPLE0000001";
@@ -101,6 +102,7 @@ struct Call_ {
     target: String,
     token: Option<String>,
     acting: Option<String>,
+    idem: Option<String>,
     body: Option<Vec<u8>>,
 }
 
@@ -111,6 +113,7 @@ fn call(method: &'static str, target: impl Into<String>) -> Call_ {
         target: target.into(),
         token: Some(CONFIRMED.into()),
         acting: Some(ACTING.into()),
+        idem: Some(IDEM.into()),
         body,
     }
 }
@@ -122,6 +125,10 @@ impl Call_ {
     }
     fn acting(mut self, acting: Option<&str>) -> Self {
         self.acting = acting.map(str::to_string);
+        self
+    }
+    fn idem(mut self, idem: Option<&str>) -> Self {
+        self.idem = idem.map(str::to_string);
         self
     }
     fn body(mut self, body: &[u8]) -> Self {
@@ -139,6 +146,9 @@ impl Call_ {
         }
         if let Some(acting) = &self.acting {
             headers.push(("kofra-acting-owner-ref".into(), acting.clone()));
+        }
+        if let Some(idem) = &self.idem {
+            headers.push(("idempotency-key".into(), idem.clone()));
         }
         let body = match &self.body {
             None => Body::Empty,
@@ -765,14 +775,16 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
             assert_eq!(served.answer.code, "not_found", "{method} {target}");
         }
     }
-    for (method, template) in [
-        ("GET", "/v1/tenants"),
-        ("PUT", "/v1/tenants/{t}"),
-        ("PATCH", "/v1/tenants/{t}/buckets/{b}"),
-        ("DELETE", "/v1/tenants/{t}/keys"),
-        ("POST", "/v1/tenants/{t}/usage"),
-        ("GET", "/v1/tenants/{t}/objects/list"),
-        ("HEAD", "/v1/tenants/{t}"),
+    for (method, template, allow) in [
+        ("GET", "/v1/tenants", "POST"),
+        // DELETE of a tenant is NOT_SERVED: never in `Allow`.
+        ("PUT", "/v1/tenants/{t}", "GET"),
+        ("PATCH", "/v1/tenants/{t}/buckets/{b}", "GET, DELETE"),
+        ("DELETE", "/v1/tenants/{t}/keys", "GET, POST"),
+        ("PUT", "/v1/tenants/{t}/keys/{k}", "GET, PATCH, DELETE"),
+        ("POST", "/v1/tenants/{t}/usage", "GET"),
+        ("GET", "/v1/tenants/{t}/objects/list", "POST"),
+        ("HEAD", "/v1/tenants/{t}", "GET"),
     ] {
         let served = call(method, fx.path(template)).serve(&fx).await;
         assert_eq!(
@@ -780,7 +792,18 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
             (405, "method_not_allowed"),
             "{method} {template}"
         );
+        assert_eq!(
+            served.answer.allow.as_deref(),
+            Some(allow),
+            "{method} {template}"
+        );
     }
+    // A 404 has no `Allow`, a NOT_SERVED method included.
+    let served = call("DELETE", fx.path("/v1/tenants/{t}")).serve(&fx).await;
+    assert_eq!(
+        (served.answer.code, served.answer.allow),
+        ("not_found", None)
+    );
     // A path of which no method is served: 404 for every method.
     for method in ["GET", "POST", "PUT"] {
         let served = call(method, fx.path("/v1/tenants/{t}/reach"))
@@ -788,6 +811,87 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
             .await;
         assert_eq!(served.answer.code, "not_found", "{method}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency-Key: required on every write but objects/presign
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_covered_write_without_an_idempotency_key_is_refused() {
+    let fx = fx().await;
+    let mut covered = Vec::new();
+    for (method, template) in SERVED {
+        let path = fx.path(template);
+        let result = call(method, &path).idem(None).admit(&fx).await;
+        let needs = velmora_bridge::mgmt::route::route(method, &path)
+            .unwrap()
+            .needs_idempotency_key();
+        if needs {
+            covered.push((*method, *template));
+            refused(result, 400, "idempotency_key_required");
+            // With a key: admitted, and the key is handed on.
+            let got = admitted(call(method, &path).admit(&fx).await);
+            assert_eq!(got.idempotency_key.as_deref(), Some(IDEM));
+        } else {
+            assert_eq!(
+                admitted(result).idempotency_key,
+                None,
+                "{method} {template}"
+            );
+        }
+    }
+    assert_eq!(
+        covered,
+        [
+            ("POST", "/v1/tenants"),
+            ("POST", "/v1/tenants/{t}/buckets"),
+            ("DELETE", "/v1/tenants/{t}/buckets/{b}"),
+            ("POST", "/v1/tenants/{t}/keys"),
+            ("PATCH", "/v1/tenants/{t}/keys/{k}"),
+            ("DELETE", "/v1/tenants/{t}/keys/{k}"),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn objects_list_and_presign_need_no_idempotency_key() {
+    let fx = fx().await;
+    for template in [
+        "/v1/tenants/{t}/objects/list",
+        "/v1/tenants/{t}/objects/presign",
+    ] {
+        let got = admitted(call("POST", fx.path(template)).idem(None).admit(&fx).await);
+        assert_eq!(got.idempotency_key, None, "{template}");
+        // Sent anyway: of its form, and not kept.
+        let got = admitted(call("POST", fx.path(template)).admit(&fx).await);
+        assert_eq!(got.idempotency_key, None, "{template}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_idempotency_key_is_bad_request_wherever_it_is_sent() {
+    let fx = fx().await;
+    let long = "k".repeat(256);
+    for (method, template) in SERVED {
+        for bad in ["", "has space", "caf\u{e9}", "tab\tkey", long.as_str()] {
+            refused(
+                call(method, fx.path(template))
+                    .idem(Some(bad))
+                    .admit(&fx)
+                    .await,
+                400,
+                "bad_request",
+            );
+        }
+    }
+    let longest = "k".repeat(255);
+    admitted(
+        call("POST", fx.path("/v1/tenants/{t}/buckets"))
+            .idem(Some(&longest))
+            .admit(&fx)
+            .await,
+    );
 }
 
 // ---------------------------------------------------------------------------
