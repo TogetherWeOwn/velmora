@@ -27,21 +27,8 @@ pub(super) fn bucket_row(row: Row) -> Result<Bucket> {
 
 /// `Lost` = the name is taken (the row is left untouched).
 pub(super) async fn create_bucket<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Result<Guard<()>> {
-    let changed = c
-        .sql
-        .exec(
-            CREATE_BUCKET,
-            &[
-                text(b.id.as_str()),
-                text(&b.name),
-                text(&b.owner),
-                SqlValue::Blob(b.bdk_wrapped.clone()),
-                SqlValue::Int(i64::from(b.kek_version)),
-                SqlValue::Int(i64::from(b.disposable)),
-                ms(b.created_at),
-            ],
-        )
-        .await?;
+    let (sql, params) = create_bucket_stmt(b);
+    let changed = c.sql.exec(sql, &params).await?;
     Ok(if changed == 1 {
         Guard::Applied(())
     } else {
@@ -170,6 +157,22 @@ pub(super) async fn delete_bucket_guarded<S: Sql>(
     }
     stmts.push((DELETE_BUCKET, id()));
     guarded(c, stmts).await
+}
+
+/// The insert of a new bucket; it changes nothing when the name is taken.
+pub(super) fn create_bucket_stmt(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
+    (
+        CREATE_BUCKET,
+        vec![
+            text(b.id.as_str()),
+            text(&b.name),
+            text(&b.owner),
+            SqlValue::Blob(b.bdk_wrapped.clone()),
+            SqlValue::Int(i64::from(b.kek_version)),
+            SqlValue::Int(i64::from(b.disposable)),
+            ms(b.created_at),
+        ],
+    )
 }
 
 pub(super) fn guard_bucket_id(b: &Bucket) -> (&'static str, Vec<SqlValue>) {

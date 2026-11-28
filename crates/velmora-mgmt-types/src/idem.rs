@@ -15,27 +15,29 @@
 //! What keeps the key, per call class:
 //!
 //! 1. **Capped opening calls** (create a bucket, a key or a principal; a
-//!    widening grant change): the reservation holds the
-//!    scope, the fingerprint, the state (`reserved` or `applied`) and,
-//!    once applied, the answer (status and body, at most
-//!    [`MAX_STORED_ANSWER_BYTES`], **never a secret**). It is kept 24 h
-//!    after the apply; an unapplied reservation is released after 1 h.
+//!    widening grant change): the reservation holds the scope, the
+//!    fingerprint, the random 128-bit `rid` of the attempt that applied,
+//!    and the answer (status and body, at most
+//!    [`MAX_STORED_ANSWER_BYTES`], **never a secret**). The plane writes
+//!    it in the same transaction as the call's effect, so a reservation
+//!    exists only once its call applied (`applied`). The `reserved` state
+//!    lasts only while an attempt runs and is never stored. A reservation
+//!    is kept 24 h after the apply.
 //!    - same scope and fingerprint, `applied`: the stored answer, with
 //!      `secret_access_key: null` for a key;
-//!    - same scope and fingerprint, `reserved`: each reservation gets a
-//!      random 128-bit `rid` at its first admit, kept by every re-ask,
-//!      and every record of a reserved call carries it in its door part.
-//!      If a record above the reservation's `keys_seq` carries its `rid`:
-//!      `409 idempotency_key_in_use` with `Retry-After: 30` (the finisher
-//!      applies it); otherwise the call is admitted again under the same
-//!      reservation. A put that loses to a
-//!      record of its own reservation answers from that record (with
+//!    - same scope and fingerprint, not applied (an attempt that failed,
+//!      or one still running): the call is admitted again. At most one
+//!      apply of a scope commits. An attempt that loses to another attempt
+//!      of its own request answers from the stored answer (with
 //!      `secret_access_key: null` for a key) and never applies its own
-//!      bytes;
+//!      bytes. So the plane does not answer `409 idempotency_key_in_use`
+//!      for these calls; a caller still handles that code as a "not now";
 //!    - same scope, another fingerprint: `422 idempotency_key_reused`,
 //!      with no reservation and no record.
 //!
-//!    A refused call (`4xx`) leaves no row.
+//!    A refused call (`4xx`) leaves no row: the effect and the reservation
+//!    commit together or not at all, so no unapplied reservation is ever
+//!    held or released.
 //! 2. **Tenant create:** create or adopt by `external_ref`.
 //! 3. **Closing calls** (revoke, disable, narrowing, bucket delete, the
 //!    tenant delete request): use the existing result when applicable.
@@ -50,10 +52,9 @@
 //! 5. **Rename and grant changes that set what the key already has:** the
 //!    state. `200`, and nothing is written.
 //!
-//! **Known limit:** if a reservation's apply is delayed past the 1 h
-//! release, a retry after that can make a second key or bucket. The extra
-//! key has a secret nobody holds and counts against the key cap; nothing
-//! opens.
+//! **Known limit:** a retry more than 24 h after the apply is a new call
+//! and can make a second key or bucket. The extra key has a secret nobody
+//! holds and counts against the key cap; nothing opens.
 //!
 //! [`KeyUpdate::fingerprint_body`]: crate::wire::KeyUpdate::fingerprint_body
 //! [`MAX_STORED_ANSWER_BYTES`]: crate::wire::MAX_STORED_ANSWER_BYTES
@@ -129,6 +130,8 @@ mod tests {
     use super::*;
 
     const PATH: &str = "/v1/tenants/t_1a2b3c4d5e6f7a8b/keys";
+    const PINNED_BUCKET_CREATE: &str =
+        "4502981dd6776212c321be23d8c8e823103efbc00785e8fb8c6d4c8493bb2544";
 
     #[test]
     fn the_fingerprint_is_fixed() {
@@ -145,6 +148,21 @@ mod tests {
             hex(&f),
             "02713e03b35d0b1fb2f84ebc1ef2281ed80405d5a8bb5cef608cd659ec394d75"
         );
+    }
+
+    #[test]
+    fn the_fingerprint_of_a_fixed_request_is_unchanged() {
+        // Pinned when the reservation text took its transactional form:
+        // the wording changed, the bytes did not. Computed independently
+        // over the length-prefixed fields.
+        let f = fingerprint(
+            TokenClass::Confirmed,
+            "POST",
+            "/v1/tenants/t_1a2b3c4d5e6f7a8b/buckets",
+            None,
+            br#"{"name":"photos"}"#,
+        );
+        assert_eq!(hex(&f), PINNED_BUCKET_CREATE);
     }
 
     #[test]

@@ -820,6 +820,34 @@ impl Catalog for MemCatalog {
     ) -> Result<()> {
         unused()
     }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(
+        &self,
+        _scope: &velmora_bridge::idem::Scope,
+        _now: UnixMs,
+    ) -> Result<Option<velmora_bridge::idem::IdemRow>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        _once: &velmora_bridge::idem::Once,
+        _effect: velmora_bridge::idem::Effect,
+    ) -> Result<velmora_bridge::idem::OnceOutcome> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        _once: &velmora_bridge::idem::Once,
+        _bucket: &Bucket,
+    ) -> Result<velmora_bridge::idem::OnceOutcome> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, _now: UnixMs, _limit: u32) -> Result<u64> {
+        unused()
+    }
 
     async fn claim(
         &self,

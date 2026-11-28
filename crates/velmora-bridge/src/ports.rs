@@ -832,6 +832,39 @@ pub trait Catalog {
     /// changes the first row. No call removes one.
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()>;
+    /// The applied row of `scope`, unless it has expired at `now`. A point
+    /// lookup on the primary key; it writes nothing.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(
+        &self,
+        scope: &crate::idem::Scope,
+        now: UnixMs,
+    ) -> Result<Option<crate::idem::IdemRow>>;
+    /// Applies `effect` under `once` in one batch: the idempotency row
+    /// first, a guard that the row is this attempt's, then the effect. See
+    /// [`crate::idem`]. After an apply it sweeps at most
+    /// [`crate::idem::SWEEP_LIMIT`] expired rows; a failed sweep does not
+    /// change the outcome.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        once: &crate::idem::Once,
+        effect: crate::idem::Effect,
+    ) -> Result<crate::idem::OnceOutcome>;
+    /// [`Self::create_once`] with the effect of [`Self::create_bucket`]:
+    /// [`crate::idem::OnceOutcome::Refused`] when the name is taken, or
+    /// while a replay of the recovery records is under way.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        once: &crate::idem::Once,
+        bucket: &Bucket,
+    ) -> Result<crate::idem::OnceOutcome>;
+    /// Deletes at most `limit` (capped at [`crate::idem::MAX_SWEEP`])
+    /// rows that expired at `now`, oldest first, by the expiry index.
+    /// Returns how many it deleted.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, now: UnixMs, limit: u32) -> Result<u64>;
 
     // admin + auth
     /// `Lost` = name taken.

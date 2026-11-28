@@ -323,6 +323,8 @@ pub const MIGRATION_BUCKET_REF_INDEXES: &str =
 /// The scrub age sample's index: the twin of PostgreSQL stage 0010.
 pub const MIGRATION_SCRUB_AGE_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0010_scrub_age_index.sql");
+const MIGRATION_MGMT_IDEMPOTENCY: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0011_mgmt_idempotency.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.
 pub const MIGRATION_BUCKET_CORS: &str =
@@ -567,7 +569,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_TENANTS)?;
         self.apply(MIGRATION_TENANT_INDEXES)?;
         self.apply(MIGRATION_BUCKET_REF_INDEXES)?;
-        self.apply(MIGRATION_SCRUB_AGE_INDEX)
+        self.apply(MIGRATION_SCRUB_AGE_INDEX)?;
+        self.apply(MIGRATION_MGMT_IDEMPOTENCY)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the

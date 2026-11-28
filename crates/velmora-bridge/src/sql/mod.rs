@@ -72,6 +72,8 @@ mod gc;
 mod health;
 mod hot;
 mod hotctl;
+#[cfg(feature = "tenancy-catalogue")]
+mod idem;
 mod intents;
 #[cfg(feature = "tenancy-catalogue")]
 pub(crate) mod mgmt;
@@ -261,6 +263,38 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()> {
         tenancy::mgmt_token_disable(self, recorded).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(
+        &self,
+        scope: &crate::idem::Scope,
+        now: UnixMs,
+    ) -> Result<Option<crate::idem::IdemRow>> {
+        idem::idem_find(self, scope, now).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        once: &crate::idem::Once,
+        effect: crate::idem::Effect,
+    ) -> Result<crate::idem::OnceOutcome> {
+        idem::create_once(self, once, effect).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        once: &crate::idem::Once,
+        bucket: &Bucket,
+    ) -> Result<crate::idem::OnceOutcome> {
+        let result = idem::create_once(self, once, idem::bucket_effect(bucket)).await;
+        if self.cors_enabled {
+            self.cors_cache.invalidate(&bucket.name);
+        }
+        result
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, now: UnixMs, limit: u32) -> Result<u64> {
+        idem::idem_sweep(self, now, limit).await
     }
 
     // admin + auth
@@ -1443,6 +1477,8 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         publish::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        idem::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         tenancy::pg_statements(),
         uploads::pg_statements(),
