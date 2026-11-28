@@ -213,6 +213,31 @@ fn every_example_parses_into_its_types_and_back() {
 }
 
 #[test]
+fn object_list_examples_mark_the_last_entry_in_byte_order() {
+    for ex in EXAMPLES
+        .iter()
+        .filter(|ex| ex.path.ends_with("/objects/list"))
+    {
+        let page: ObjectPage = serde_json::from_str(ex.answer.unwrap()).unwrap();
+        if let Some(next) = page.next {
+            let (entry, is_prefix) = page
+                .objects
+                .iter()
+                .map(|object| (object.key.as_str(), false))
+                .chain(page.prefixes.iter().map(|prefix| (prefix.as_str(), true)))
+                .max_by_key(|(entry, _)| entry.as_bytes())
+                .unwrap_or_else(|| panic!("{}: next on an empty page", ex.path));
+            let last = if is_prefix {
+                ObjectPosition::Prefix(entry.into())
+            } else {
+                ObjectPosition::Key(entry.into())
+            };
+            assert_eq!(next, last.encode(), "{}", ex.path);
+        }
+    }
+}
+
+#[test]
 fn the_confirmed_token_is_used_where_the_contract_says() {
     for ex in EXAMPLES {
         let confirmed = matches!(
