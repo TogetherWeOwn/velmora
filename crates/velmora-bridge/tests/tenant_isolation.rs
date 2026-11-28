@@ -29,6 +29,11 @@ const A_PLAIN_KEY: &str = "AKIDTENANTA000000002";
 const SECRET_OBJECT: &str = "secret/plan.txt";
 const SECRET_BODY: &[u8] = b"tenant b only";
 const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
+/// Catalogue round trips of a CopyObject refused for a source in another
+/// bucket, and of such an UploadPartCopy: what the request costs before
+/// the source is looked at (measured on the source before the rule).
+const COPY_REFUSAL_TRIPS: u32 = 4;
+const PART_COPY_REFUSAL_TRIPS: u32 = 5;
 
 struct World {
     rig: Rig,
@@ -45,7 +50,21 @@ struct World {
 /// forged `rw` grant row on B's bucket. B stores one object and opens
 /// one multipart upload.
 async fn world() -> World {
-    let rig = rig_selected();
+    world_with(rig_selected()).await
+}
+
+/// [`world`] over a rig with bucket CORS switched on.
+async fn cors_world() -> World {
+    let mut rig = rig_selected();
+    std::rc::Rc::get_mut(&mut rig.bridge)
+        .unwrap()
+        .catalog
+        .enable_bucket_cors()
+        .unwrap();
+    world_with(rig).await
+}
+
+async fn world_with(rig: Rig) -> World {
     let a_bucket = rig.bucket_owned(A_BUCKET, true, TENANT_A).await;
     let b_bucket = rig.bucket_owned(B_BUCKET, true, TENANT_B).await;
     let a = rig
@@ -280,6 +299,44 @@ async fn object_reads_and_writes_across_owners_are_access_denied() {
         "DeleteObjects",
     );
     b_untouched(&w).await;
+
+    // The same requests by B's own key, on B's bucket, do what they say.
+    let b = &w.b;
+    rig.put(b, B_BUCKET, "second", b"second").await.expect(200);
+    rig.call(b, Method::Delete, &object, &[], &[], b"")
+        .await
+        .expect(204);
+    rig.call(b, Method::Get, &object, &[], &[], b"")
+        .await
+        .expect_error(404, "NoSuchKey");
+    assert!(rig.live(&w.b_bucket, SECRET_OBJECT).await.is_none());
+    let (xml, md5) = delete_xml(&["second"]);
+    let deleted = rig
+        .call(
+            b,
+            Method::Post,
+            &format!("/{B_BUCKET}"),
+            &[("delete", "")],
+            &[("content-md5", &md5)],
+            xml.as_bytes(),
+        )
+        .await;
+    deleted.expect(200);
+    assert_eq!(deleted.values("Key"), ["second"]);
+    assert!(deleted.values("Error").is_empty(), "{}", deleted.text());
+    assert!(rig.live(&w.b_bucket, "second").await.is_none());
+    let listed = rig
+        .call(
+            b,
+            Method::Get,
+            &format!("/{B_BUCKET}"),
+            &[("list-type", "2")],
+            &[],
+            b"",
+        )
+        .await;
+    listed.expect(200);
+    assert!(listed.values("Key").is_empty(), "{}", listed.text());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -402,6 +459,120 @@ async fn multipart_across_owners_is_access_denied() {
         "ListMultipartUploads",
     );
     b_untouched(&w).await;
+
+    // The same calls by B's own key list and abort B's upload.
+    let b = &w.b;
+    let uploads = rig
+        .call(
+            b,
+            Method::Get,
+            &format!("/{B_BUCKET}"),
+            &[("uploads", "")],
+            &[],
+            b"",
+        )
+        .await;
+    uploads.expect(200);
+    assert_eq!(
+        uploads.values("UploadId"),
+        std::slice::from_ref(&w.b_upload)
+    );
+    assert_eq!(uploads.values("Key"), ["b-upload"]);
+    rig.call(
+        b,
+        Method::Delete,
+        &upload,
+        &[("uploadId", &w.b_upload)],
+        &[],
+        b"",
+    )
+    .await
+    .expect(204);
+    rig.call(
+        b,
+        Method::Get,
+        &upload,
+        &[("uploadId", &w.b_upload)],
+        &[],
+        b"",
+    )
+    .await
+    .expect_error(404, "NoSuchUpload");
+    let uploads = rig
+        .call(
+            b,
+            Method::Get,
+            &format!("/{B_BUCKET}"),
+            &[("uploads", "")],
+            &[],
+            b"",
+        )
+        .await;
+    uploads.expect(200);
+    assert!(uploads.values("UploadId").is_empty(), "{}", uploads.text());
+}
+
+const CORS_DOC: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <CORSRule><AllowedOrigin>https://app.example.test</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule>
+</CORSConfiguration>"#;
+
+async fn cors_call(rig: &Rig, signer: &Signer, method: Method, doc: &[u8]) -> Resp {
+    let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(doc).0);
+    let headers: &[(&str, &str)] = if doc.is_empty() {
+        &[]
+    } else {
+        &[("content-md5", &md5)]
+    };
+    rig.call(
+        signer,
+        method,
+        &format!("/{B_BUCKET}"),
+        &[("cors", "")],
+        headers,
+        doc,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bucket_cors_across_owners_is_access_denied_and_works_for_the_owner() {
+    let w = cors_world().await;
+    let (rig, a, b) = (&w.rig, &w.a, &w.b);
+    // B's own key sets the configuration.
+    cors_call(rig, b, Method::Put, CORS_DOC).await.expect(200);
+    let stored = cors_call(rig, b, Method::Get, b"").await;
+    stored.expect(200);
+    assert!(stored.text().contains("https://app.example.test"));
+
+    // A's key with its forged grant: refused for every method, and B's
+    // configuration is unchanged.
+    refused(&cors_call(rig, a, Method::Get, b"").await, "GetBucketCors");
+    refused(
+        &cors_call(rig, a, Method::Put, CORS_DOC).await,
+        "PutBucketCors",
+    );
+    refused(
+        &cors_call(rig, a, Method::Delete, b"").await,
+        "DeleteBucketCors",
+    );
+    // A's key with no grant: the bucket does not exist to it.
+    for method in [Method::Get, Method::Put, Method::Delete] {
+        let doc: &[u8] = if method == Method::Put { CORS_DOC } else { b"" };
+        cors_call(rig, &w.a_plain, method, doc)
+            .await
+            .expect_error(404, "NoSuchBucket");
+    }
+    let got = cors_call(rig, b, Method::Get, b"").await;
+    got.expect(200);
+    assert_eq!(got.body, stored.body);
+
+    // B's own key reads, deletes, and then finds none.
+    cors_call(rig, b, Method::Delete, b"").await.expect(204);
+    cors_call(rig, b, Method::Get, b"")
+        .await
+        .expect_error(404, "NoSuchCORSConfiguration");
+    b_untouched(&w).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -423,41 +594,7 @@ async fn copies_never_read_a_source_of_another_owner() {
         .await,
         "CopyObject within B's bucket",
     );
-    // Into A's bucket from B's: a source in another bucket is refused
-    // for every key before any lookup (`501`, as for an `admin` key), so
-    // the answer is the same whether the bucket exists, and nothing of
-    // it is read.
-    let cross = rig
-        .call(
-            a,
-            Method::Put,
-            &path(A_BUCKET, "copied"),
-            &[],
-            &[("x-amz-copy-source", &source)],
-            b"",
-        )
-        .await;
-    cross.expect_error(501, "NotImplemented");
-    let absent = rig
-        .call(
-            a,
-            Method::Put,
-            &path(A_BUCKET, "copied"),
-            &[],
-            &[(
-                "x-amz-copy-source",
-                &copy_source("no-such-bucket", SECRET_OBJECT),
-            )],
-            b"",
-        )
-        .await;
-    assert_eq!(
-        (cross.status, cross.body.clone()),
-        (absent.status, absent.body)
-    );
-    assert!(rig.live(&w.a_bucket, "copied").await.is_none());
-
-    // UploadPartCopy: into B's upload, and into A's own upload from B.
+    // UploadPartCopy into B's upload.
     refused(
         &rig.call(
             a,
@@ -470,17 +607,75 @@ async fn copies_never_read_a_source_of_another_owner() {
         .await,
         "UploadPartCopy into B's upload",
     );
+    b_untouched(&w).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_source_in_another_bucket_is_refused_before_any_lookup() {
+    let w = world().await;
+    let (rig, a) = (&w.rig, &w.a);
+    // Into A's bucket from B's. The `501` here is not the owner rule: it
+    // is the uniform refusal of a source in any other bucket, given to
+    // every key (an `admin` key too) before any lookup. So the answer is
+    // the same whether the source bucket exists, and nothing of it is
+    // read: any catalogue read keyed by B's bucket name fails the request,
+    // and the request costs exactly the round trips of a copy from a
+    // bucket that does not exist.
+    *rig.bridge.catalog.sql.fail_read_for.borrow_mut() = Some(("buckets", B_BUCKET.to_string()));
+    let copy_from = |bucket: &str| {
+        a.sign(
+            rig.now(),
+            Method::Put,
+            &path(A_BUCKET, "copied"),
+            &[],
+            &[("x-amz-copy-source", &copy_source(bucket, SECRET_OBJECT))],
+            Vec::new(),
+        )
+    };
+    let before = rig.round_trips();
+    let cross = rig.send(copy_from(B_BUCKET)).await;
+    let cross_trips = rig.round_trips() - before;
+    cross.expect_error(501, "NotImplemented");
+    let before = rig.round_trips();
+    let absent = rig.send(copy_from("no-such-bucket")).await;
+    let absent_trips = rig.round_trips() - before;
+    eprintln!("round trips: CopyObject refusal {cross_trips} / {absent_trips}");
+    assert_eq!(
+        (cross.status, cross.body.clone()),
+        (absent.status, absent.body)
+    );
+    assert_eq!(
+        (cross_trips, absent_trips),
+        (COPY_REFUSAL_TRIPS, COPY_REFUSAL_TRIPS)
+    );
+    assert!(rig.live(&w.a_bucket, "copied").await.is_none());
+
+    // UploadPartCopy into A's own upload, from B's bucket: the same.
     let own = create_upload(rig, a, A_BUCKET, "a-upload").await;
-    rig.call(
-        a,
-        Method::Put,
-        &path(A_BUCKET, "a-upload"),
-        &[("partNumber", "1"), ("uploadId", &own)],
-        &[("x-amz-copy-source", &source)],
-        b"",
-    )
-    .await
-    .expect_error(501, "NotImplemented");
+    let part_copy_from = |bucket: &str| {
+        a.sign(
+            rig.now(),
+            Method::Put,
+            &path(A_BUCKET, "a-upload"),
+            &[("partNumber", "1"), ("uploadId", &own)],
+            &[("x-amz-copy-source", &copy_source(bucket, SECRET_OBJECT))],
+            Vec::new(),
+        )
+    };
+    let before = rig.round_trips();
+    let cross = rig.send(part_copy_from(B_BUCKET)).await;
+    let cross_trips = rig.round_trips() - before;
+    cross.expect_error(501, "NotImplemented");
+    let before = rig.round_trips();
+    let absent = rig.send(part_copy_from("no-such-bucket")).await;
+    let absent_trips = rig.round_trips() - before;
+    eprintln!("round trips: UploadPartCopy refusal {cross_trips} / {absent_trips}");
+    assert_eq!((cross.status, &cross.body), (absent.status, &absent.body));
+    assert_eq!(
+        (cross_trips, absent_trips),
+        (PART_COPY_REFUSAL_TRIPS, PART_COPY_REFUSAL_TRIPS)
+    );
+    *rig.bridge.catalog.sql.fail_read_for.borrow_mut() = None;
     b_untouched(&w).await;
 }
 
@@ -624,9 +819,23 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
     assert_eq!(listed.values("Key"), ["big", "doc", "doc-copy"]);
 }
 
-/// The rule reads only what every request already reads: a request
-/// costs the same catalogue round trips with tenant rows as with legacy
-/// rows, and a refusal costs no more than an answer.
+/// Catalogue round trips of each measured request, pinned to what the
+/// same request cost on the source before the rule (#339's head, the
+/// same tests, measured with the same counter).
+///
+/// HeadBucket is authentication alone: the key row, the bucket row and
+/// the grant row, one read each. A request refused at authentication
+/// costs exactly that too.
+const AUTH_TRIPS: u32 = 3;
+const HEAD_BUCKET_TRIPS: u32 = 3;
+const GET_TRIPS: u32 = 6;
+const CREATE_UPLOAD_TRIPS: u32 = 5;
+const LIST_BUCKETS_TRIPS: u32 = 2;
+
+/// The rule reads only what every request already reads: each measured
+/// request costs, for legacy rows and for tenant rows alike, the round
+/// trips it cost before the rule, and a refusal costs no more than
+/// authentication.
 #[tokio::test(flavor = "current_thread")]
 async fn the_rule_adds_no_catalogue_round_trip() {
     let w = world().await;
@@ -661,21 +870,6 @@ async fn the_rule_adds_no_catalogue_round_trip() {
     let get = |s: &Signer, bucket: &str| {
         s.sign(now, Method::Get, &path(bucket, "doc"), &[], &[], Vec::new())
     };
-
-    // HeadBucket is authentication alone: the key row, the bucket row
-    // and the grant row, one read each.
-    assert_eq!(trips(head(&legacy, "legacy-files")).await, (200, 3));
-    assert_eq!(trips(head(&w.a, A_BUCKET)).await, (200, 3));
-    assert_eq!(trips(head(&w.a, B_BUCKET)).await, (403, 3));
-
-    let (status, legacy_get) = trips(get(&legacy, "legacy-files")).await;
-    assert_eq!(status, 200);
-    assert_eq!(trips(get(&w.a, A_BUCKET)).await, (200, legacy_get));
-    // Refused at authentication: nothing past the three reads.
-    assert_eq!(trips(get(&w.a, B_BUCKET)).await, (403, 3));
-
-    // Multipart authenticates on its own path, with the same three reads
-    // (and the restore check once authorized).
     let create = |s: &Signer, bucket: &str| {
         s.sign(
             now,
@@ -686,16 +880,48 @@ async fn the_rule_adds_no_catalogue_round_trip() {
             Vec::new(),
         )
     };
-    let (status, legacy_create) = trips(create(&legacy, "legacy-files")).await;
-    assert_eq!(status, 200);
-    assert_eq!(trips(create(&w.a, A_BUCKET)).await, (200, legacy_create));
-    assert_eq!(trips(create(&w.a, B_BUCKET)).await, (403, 3));
-
-    // ListBuckets: one read after authentication, for either kind of row.
     let root = |s: &Signer| s.sign(now, Method::Get, "/", &[], &[], Vec::new());
-    let (status, legacy_root) = trips(root(&legacy)).await;
-    assert_eq!(status, 200);
-    assert_eq!(trips(root(&w.a)).await, (200, legacy_root));
+
+    let mut measured = Vec::new();
+    for (label, signer, bucket) in [
+        ("legacy", &legacy, "legacy-files"),
+        ("tenant", &w.a, A_BUCKET),
+    ] {
+        measured.push((
+            label,
+            "HeadBucket",
+            trips(head(signer, bucket)).await,
+            HEAD_BUCKET_TRIPS,
+        ));
+        measured.push((
+            label,
+            "GetObject",
+            trips(get(signer, bucket)).await,
+            GET_TRIPS,
+        ));
+        measured.push((
+            label,
+            "CreateMultipartUpload",
+            trips(create(signer, bucket)).await,
+            CREATE_UPLOAD_TRIPS,
+        ));
+        measured.push((
+            label,
+            "ListBuckets",
+            trips(root(signer)).await,
+            LIST_BUCKETS_TRIPS,
+        ));
+    }
+    for (label, op, got, _) in &measured {
+        eprintln!("round trips: {label} {op} {got:?}");
+    }
+    for (label, op, got, pinned) in &measured {
+        assert_eq!(*got, (200, *pinned), "{label} {op}");
+    }
+    // Refused at authentication: nothing past its three reads.
+    assert_eq!(trips(head(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
+    assert_eq!(trips(get(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
+    assert_eq!(trips(create(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
 }
 
 // ---------------------------------------------------------------------------
