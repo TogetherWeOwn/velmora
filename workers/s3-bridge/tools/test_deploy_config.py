@@ -921,6 +921,41 @@ class ScrubSettingsTest(GeneratorCase):
                 with self.subTest(name=name, value=value):
                     self.refused({name: value}, message)
 
+    def test_the_numeric_bounds_are_the_bridges(self):
+        # The bounds `ScrubConfig::from_vars` parses each number with
+        # (`number_or(get, "NAME", default, (min, max))`), read from the
+        # bridge's config.rs, against what the generator accepts. A name
+        # the bridge of this tree does not parse yet (the sample's count
+        # before the bridge knows it) is ignored by that Worker; once it
+        # parses it, its bounds are held here too.
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        consts = dict(re.findall(r"^pub const ([A-Z_]+): u32 = ([0-9_]+);$", config, re.M))
+
+        def number(word):
+            word = consts.get(word, word)
+            return int(word.replace("_", ""))
+
+        bounds = {
+            name: tuple(map(number, m.groups()))
+            for name in ("SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
+                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN")
+            for m in [re.search(
+                rf'number_or\(\s*get,\s*"{name}",\s*[^,]+,\s*\(\s*([A-Z_0-9]+),\s*([A-Z_0-9]+)\s*\)',
+                config)]
+            if m
+        }
+        for name in ("SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS", "SCRUB_REPAIRS_PER_RUN"):
+            self.assertIn(name, bounds, "the bridge parses it with number_or")
+        for name, (low, high) in bounds.items():
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                for ok in (low, high):
+                    found, _ = self.settings_of(self.ok({var: str(ok)})[1])
+                    self.assertEqual(found, {name: str(ok)})
+                if low > 0:
+                    self.refused({var: str(low - 1)}, f"{var} must be unset, or a whole number from")
+                self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
+
     def test_scrub_on_needs_postgres_and_the_d1_rollback_retired(self):
         no_retired = {**self.on, "VELMORA_D1_ROLLBACK_RETIRED": None}
         self.refused(no_retired, "VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
