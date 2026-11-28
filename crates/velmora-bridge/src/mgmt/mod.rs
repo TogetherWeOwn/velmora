@@ -13,10 +13,13 @@
 //! `/v1` router: there `/v1/...` is an S3 path (`v1` is no valid bucket
 //! name) and is refused as one, whatever token it carries.
 //!
-//! **Off until switched on.** `MGMT_ENTRY` absent or `off` answers every
-//! call `503` ([`gate::MgmtConfig`]). It stays off in production until
-//! tenant and token-disable records can be replayed after a catalogue
-//! restore: until then a restore could bring back a disabled token.
+//! **Off until switched on, closed while a restore is unfinished.**
+//! `MGMT_ENTRY` absent or `off` answers every call `503`
+//! ([`gate::MgmtConfig`]). Switched on, the entry point still answers
+//! `503` under `MAINTENANCE=restore` and until the replay of a restore has
+//! ended (`crate::tenancy::management_open`), and a token is refused when
+//! its disable is in the catalogue or only in its recovery record
+//! (`crate::tenancy::management_token_disabled`). Disable wins.
 //!
 //! - [`token`]: the two token classes, their scopes, and the
 //!   constant-time check of a presented token.

@@ -64,7 +64,12 @@ async fn serve(req: Request, env: &Env) -> Served {
         }
         Err(_) => return unrouted(gate::misconfigured()),
     };
-    gate::serve(&bridge.catalog, &config, incoming.req).await
+    let plane = gate::Plane {
+        catalog: &bridge.catalog,
+        safety: &bridge.safety,
+        maintenance: bridge.cfg.maintenance,
+    };
+    gate::serve(&plane, &config, incoming.req).await
 }
 
 /// The answer as a response: JSON, never stored by a cache.

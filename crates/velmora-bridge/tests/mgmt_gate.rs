@@ -1,23 +1,27 @@
 //! The management entry point's gate on the selected SQLite or PostgreSQL
-//! catalogue: the switch, the token classes, the disabled-token lookup,
+//! catalogue: the switch, the restore closure, the token classes, the
+//! disabled-token check (catalogue row or recovery record),
 //! the scopes, the M1 identity rule, the request bounds, the object-only
 //! body, and the contract's `NOT_SERVED` routes.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
+use velmora_bridge::config::Maintenance;
 use velmora_bridge::mgmt::contract::paths::NOT_SERVED;
 use velmora_bridge::mgmt::gate::{
-    self, admit, Admitted, Answer, MgmtConfig, Served, MAX_TARGET_BYTES, NOT_NOW_RETRY_AFTER_SECS,
-    RETRY_AFTER_SECS, SWITCH,
+    self, admit, Admitted, Answer, MgmtConfig, Plane, Served, CLOSED_RETRY_AFTER_SECS,
+    MAX_TARGET_BYTES, NOT_NOW_RETRY_AFTER_SECS, RETRY_AFTER_SECS, SWITCH,
 };
 use velmora_bridge::mgmt::route::{Call, SERVED};
 use velmora_bridge::mgmt::token::{Scope, TokenClass, CONFIRMED_HASHES, STANDARD_HASHES};
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{Body, Catalog, Method, S3Request, SqlValue, UnixMs};
+use velmora_bridge::tenancy::{create_tenant, disable_management_token, disable_record_key};
+use velmora_bridge::testkit::{MemBlobStore, TestKek, TestSql};
+use velmora_bridge::{BlobStore, Body, Method, S3Request, SqlValue, UnixMs};
 
 const STANDARD: &str = "std-token-0123456789abcdef0123456789abcdef";
 const STANDARD_NEXT: &str = "std-token-next-0123456789abcdef0123456789";
@@ -57,21 +61,55 @@ fn hashes() -> velmora_bridge::mgmt::token::TokenHashes {
 
 struct Fx {
     cat: SqlCatalog<TestSql>,
-    /// An active tenant.
+    /// The recovery records (`SAFETY`).
+    safety: MemBlobStore,
+    kek: TestKek,
+    maintenance: RefCell<Maintenance>,
+    /// An active tenant, created record first.
     tenant: String,
 }
 
 async fn fx() -> Fx {
     let cat = SqlCatalog::new(TestSql::with_schema().unwrap());
-    let tenant = cat
-        .tenant_create("workspace-a", None, NOW)
+    let (safety, kek) = (MemBlobStore::new(), TestKek::new());
+    let tenant = create_tenant(&cat, &safety, &kek, "workspace-a", None, NOW)
         .await
         .unwrap()
+        .into_tenant()
         .id;
-    Fx { cat, tenant }
+    Fx {
+        cat,
+        safety,
+        kek,
+        maintenance: RefCell::new(Maintenance::Off),
+        tenant,
+    }
 }
 
 impl Fx {
+    fn plane(&self) -> Plane<'_, SqlCatalog<TestSql>, MemBlobStore> {
+        Plane {
+            catalog: &self.cat,
+            safety: &self.safety,
+            maintenance: *self.maintenance.borrow(),
+        }
+    }
+
+    /// Disables a token as the plane will: record, then row.
+    async fn disable(&self, token: &str, class: &str, reason: &str) {
+        disable_management_token(
+            &self.cat,
+            &self.safety,
+            &self.kek,
+            &digest(token),
+            class,
+            reason,
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+
     /// `template` with this fixture's tenant and the example ids.
     fn path(&self, template: &str) -> String {
         template
@@ -169,13 +207,13 @@ impl Call_ {
     }
 
     async fn admit(&self, fx: &Fx) -> Result<Admitted, Answer> {
-        admit(&fx.cat, &hashes(), self.request())
+        admit(&fx.plane(), &hashes(), self.request())
             .await
             .map_err(|(answer, _)| answer)
     }
 
     async fn serve(&self, fx: &Fx) -> Served {
-        gate::serve(&fx.cat, &on(), self.request()).await
+        gate::serve(&fx.plane(), &on(), self.request()).await
     }
 }
 
@@ -211,7 +249,7 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
         })
         .unwrap();
         assert!(matches!(config, MgmtConfig::Off), "{switch:?}");
-        let served = gate::serve(&fx.cat, &config, call("POST", "/v1/tenants").request()).await;
+        let served = gate::serve(&fx.plane(), &config, call("POST", "/v1/tenants").request()).await;
         assert_eq!(served.answer, gate::off());
         assert_eq!(
             (
@@ -343,18 +381,18 @@ async fn a_missing_or_unknown_token_is_unauthenticated() {
     let mut req = call("GET", &path).token(None).request();
     req.headers
         .push(("authorization".into(), format!("Basic {STANDARD}")));
-    let answer = admit(&fx.cat, &hashes(), req).await.unwrap_err().0;
+    let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "unauthenticated");
     let mut req = call("GET", &path).token(None).request();
     req.headers.push((
         "authorization".into(),
         format!("Bearer {STANDARD}, Bearer {STANDARD}"),
     ));
-    let answer = admit(&fx.cat, &hashes(), req).await.unwrap_err().0;
+    let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "unauthenticated");
     // No class configured: nothing is admitted.
     let none = MgmtConfig::from_vars(|name| (name == SWITCH).then(|| "on".into())).unwrap();
-    let served = gate::serve(&fx.cat, &none, call("GET", &path).request()).await;
+    let served = gate::serve(&fx.plane(), &none, call("GET", &path).request()).await;
     assert_eq!(served.answer.code, "unauthenticated");
 }
 
@@ -363,10 +401,7 @@ async fn a_disabled_token_is_refused_on_the_next_call() {
     let fx = fx().await;
     let path = fx.path("/v1/tenants/{t}");
     admitted(call("GET", &path).token(Some(STANDARD)).admit(&fx).await);
-    fx.cat
-        .mgmt_token_disable(&digest(STANDARD), "standard", "revoked", NOW)
-        .await
-        .unwrap();
+    fx.disable(STANDARD, "standard", "revoked").await;
     refused(
         call("GET", &path).token(Some(STANDARD)).admit(&fx).await,
         401,
@@ -380,10 +415,7 @@ async fn a_disabled_token_is_refused_on_the_next_call() {
             .await,
     );
     admitted(call("GET", &path).token(Some(CONFIRMED)).admit(&fx).await);
-    fx.cat
-        .mgmt_token_disable(&digest(CONFIRMED), "confirmed", "leaked", NOW)
-        .await
-        .unwrap();
+    fx.disable(CONFIRMED, "confirmed", "leaked").await;
     // Disabled wins over every route and scope.
     for (method, template) in SERVED {
         refused(
@@ -410,6 +442,104 @@ async fn a_failed_disabled_lookup_fails_closed() {
         "service_unavailable",
     );
     assert_eq!(answer.retry_after, Some(RETRY_AFTER_SECS));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_disable_only_its_record_holds_is_refused() {
+    let fx = fx().await;
+    let path = fx.path("/v1/tenants/{t}");
+    fx.disable(STANDARD, "standard", "leaked").await;
+    // A catalogue restored to before the disable: the row is gone, the
+    // record is not.
+    fx.cat
+        .sql
+        .fixture_exec(
+            "DELETE FROM mgmt_tokens_disabled WHERE token_sha256 = ?1",
+            &[SqlValue::Text(digest(STANDARD))],
+        )
+        .await
+        .unwrap();
+    let record = disable_record_key(&digest(STANDARD));
+    assert!(fx.safety.head(&record).await.unwrap().is_some());
+    refused(
+        call("GET", &path).token(Some(STANDARD)).admit(&fx).await,
+        401,
+        "unauthenticated",
+    );
+    // The other digest of the class still passes.
+    admitted(
+        call("GET", &path)
+            .token(Some(STANDARD_NEXT))
+            .admit(&fx)
+            .await,
+    );
+}
+
+/// Every route, served or not, answers `503` with the closed `Retry-After`.
+async fn assert_closed(fx: &Fx, why: &str) {
+    for (method, template) in SERVED.iter().chain(NOT_SERVED) {
+        let served = call(method, fx.path(template)).serve(fx).await;
+        assert_eq!(
+            (
+                served.answer.status,
+                served.answer.code,
+                served.answer.retry_after
+            ),
+            (503, "service_unavailable", Some(CLOSED_RETRY_AFTER_SECS)),
+            "{why}: {method} {template}"
+        );
+        assert_eq!(served.route, "-");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_entry_point_is_closed_while_a_restore_is_unfinished() {
+    let fx = fx().await;
+    let path = fx.path("/v1/tenants/{t}");
+    admitted(call("GET", &path).admit(&fx).await);
+    *fx.maintenance.borrow_mut() = Maintenance::Restore;
+    assert_closed(&fx, "MAINTENANCE=restore").await;
+    *fx.maintenance.borrow_mut() = Maintenance::Off;
+    admitted(call("GET", &path).admit(&fx).await);
+    fx.cat
+        .sql
+        .fixture_exec(
+            "INSERT INTO restore_state(id,state,since_ms,started_at) VALUES (1,'replaying',0,1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_closed(&fx, "a replay pending").await;
+    fx.cat
+        .sql
+        .fixture_exec("DELETE FROM restore_state", &[])
+        .await
+        .unwrap();
+    admitted(call("GET", &path).admit(&fx).await);
+    fx.cat
+        .sql
+        .fixture_exec(
+            "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) VALUES (1, 0, 'c', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_closed(&fx, "a rollback found").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_open_check_fails_closed() {
+    let fx = fx().await;
+    fx.cat
+        .sql
+        .fixture_script("DROP TABLE restore_state;")
+        .unwrap();
+    let answer = refused(
+        call("GET", fx.path("/v1/tenants/{t}")).admit(&fx).await,
+        503,
+        "service_unavailable",
+    );
+    assert_eq!(answer.retry_after, Some(CLOSED_RETRY_AFTER_SECS));
 }
 
 // ---------------------------------------------------------------------------
@@ -681,11 +811,11 @@ async fn a_body_is_bounded_and_must_be_json() {
         req
     };
     let req = watched(Some(max as u64 + 1), vec![b"{}".to_vec()]);
-    let answer = admit(&fx.cat, &hashes(), req).await.unwrap_err().0;
+    let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "bad_request");
     assert_eq!(polled.get(), 0);
     let req = watched(None, vec![vec![b' '; max], vec![b' '; 1], vec![b' '; 1]]);
-    let answer = admit(&fx.cat, &hashes(), req).await.unwrap_err().0;
+    let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "bad_request");
     assert_eq!(polled.get(), 2);
 
@@ -694,7 +824,7 @@ async fn a_body_is_bounded_and_must_be_json() {
     let mut req = watched(None, vec![b"[]".to_vec()]);
     req.method = Method::Get;
     req.raw_target = fx.path("/v1/tenants/{t}");
-    let got = admit(&fx.cat, &hashes(), req).await.map_err(|e| e.0);
+    let got = admit(&fx.plane(), &hashes(), req).await.map_err(|e| e.0);
     assert!(admitted(got).body.is_empty());
     assert_eq!(polled.get(), 0);
 }
@@ -901,10 +1031,7 @@ async fn a_malformed_idempotency_key_is_bad_request_wherever_it_is_sent() {
 #[tokio::test(flavor = "current_thread")]
 async fn no_token_digest_or_request_value_in_a_log_line() {
     let fx = fx().await;
-    fx.cat
-        .mgmt_token_disable(&digest(STANDARD_NEXT), "standard", "rotated", NOW)
-        .await
-        .unwrap();
+    fx.disable(STANDARD_NEXT, "standard", "rotated").await;
     let mut lines = Vec::new();
     let mut shown = Vec::new();
     for (method, template) in SERVED.iter().chain(NOT_SERVED) {

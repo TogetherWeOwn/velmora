@@ -5,33 +5,41 @@
 //!
 //! 1. **The switch** ([`MgmtConfig`]): with `MGMT_ENTRY` not `on`, every
 //!    call answers `503 service_unavailable`.
-//! 2. **The request target is bounded** ([`MAX_TARGET_BYTES`]): `400`.
-//! 3. **The path is a served call** ([`route`]): `404` (also for the
+//! 2. **The entry point is open** (`tenancy::management_open`): not under
+//!    `MAINTENANCE=restore`, and no replay unfinished or rollback found
+//!    since the last replay ended, when the catalogue can lack tenants
+//!    and disables that the recovery records hold. Closed, or a check
+//!    that fails: `503` with `Retry-After` ([`CLOSED_RETRY_AFTER_SECS`]).
+//! 3. **The request target is bounded** ([`MAX_TARGET_BYTES`]): `400`.
+//! 4. **The path is a served call** ([`route`]): `404` (also for the
 //!    contract's `NOT_SERVED` routes) or `405` with `Allow`, the methods
 //!    served on the path.
-//! 4. **The token is of a class** ([`TokenHashes::identify`], constant
+//! 5. **The token is of a class** ([`TokenHashes::identify`], constant
 //!    time): `401`.
-//! 5. **The token is not disabled**: a point lookup of its SHA-256 in
-//!    `mgmt_tokens_disabled` (`Catalog::mgmt_token_is_disabled`), on
-//!    every call. Disabled: `401`, the same answer as an unknown token. A
-//!    lookup that fails: `503` with `Retry-After`; the plane fails closed.
-//! 6. **The class carries the call's least scope** ([`Call::scope`]):
+//! 6. **The token is not disabled** (`tenancy::management_token_disabled`),
+//!    on every call: a point lookup of its SHA-256 in `mgmt_tokens_disabled`
+//!    and, when there is no row, a head of its disable record in `SAFETY`,
+//!    so a disable that only its record holds (a catalogue restored to
+//!    before it) still refuses. Disabled: `401`, the same answer as an
+//!    unknown token. A check that fails: `503` with `Retry-After`; the
+//!    plane fails closed.
+//! 7. **The class carries the call's least scope** ([`Call::scope`]):
 //!    `403 insufficient_scope`. A handler whose body asks for more checks
 //!    the wider scope itself ([`Admitted::require`]).
-//! 7. **`Kofra-Acting-Owner-Ref`** is of its form wherever it is sent,
+//! 8. **`Kofra-Acting-Owner-Ref`** is of its form wherever it is sent,
 //!    and present on the calls that need it ([`Call::needs_acting`]):
 //!    `400`. It is not resolved against any principal (the M1 identity
 //!    rule): the handler records it with what the call writes.
-//! 8. **`Idempotency-Key`** is of its form wherever it is sent (`400`),
+//! 9. **`Idempotency-Key`** is of its form wherever it is sent (`400`),
 //!    and present on every write but `objects/presign`
 //!    ([`Call::needs_idempotency_key`]): `400 idempotency_key_required`.
 //!    `objects/list` is a read sent as a `POST`.
-//! 9. **The body** of a `POST` or `PATCH` is at most
-//!    [`MAX_REQUEST_BYTES`], is JSON, and its top-level value is an
-//!    object: `400 bad_request`, before any handler deserializes it.
-//!    serde would otherwise take a JSON array for a struct, field by
-//!    position. The body of any other call is not read.
-//! 10. **The tenant** the path names exists (`404 tenant_not_found`) and
+//! 10. **The body** of a `POST` or `PATCH` is at most
+//!     [`MAX_REQUEST_BYTES`], is JSON, and its top-level value is an
+//!     object: `400 bad_request`, before any handler deserializes it.
+//!     serde would otherwise take a JSON array for a struct, field by
+//!     position. The body of any other call is not read.
+//! 11. **The tenant** the path names exists (`404 tenant_not_found`) and
 //!     is `active` (`409 tenant_read_only` for a write while suspended
 //!     `read_only`, `409 tenant_unavailable` otherwise): a point lookup by
 //!     id (`Catalog::tenant_get`). A lookup that fails: `503`.
@@ -47,9 +55,11 @@ use velmora_mgmt_types::ids::{valid_idempotency_key, valid_owner_ref};
 use velmora_mgmt_types::wire::MAX_REQUEST_BYTES;
 use velmora_mgmt_types::Code;
 
+use crate::config::Maintenance;
 use crate::mgmt::route::{route, Call};
 use crate::mgmt::token::{allows, Presented, Scope, TokenClass, TokenHashes};
-use crate::ports::Catalog;
+use crate::ports::{BlobStore, Catalog};
+use crate::tenancy::{management_open, management_token_disabled};
 use crate::types::{Body, S3Request, Tenant, TenantState, TenantSuspensionMode};
 
 /// The switch of the entry point: `on` serves; absent or `off` answers
@@ -65,6 +75,18 @@ pub const RETRY_AFTER_SECS: u32 = 5;
 /// Seconds a `503` asks the caller to wait while the entry point is off,
 /// or the call's handler is not built.
 pub const NOT_NOW_RETRY_AFTER_SECS: u32 = 3600;
+
+/// Seconds a `503` asks the caller to wait while the entry point is closed
+/// for a restore or its replay.
+pub const CLOSED_RETRY_AFTER_SECS: u32 = 60;
+
+/// What the gate reads: the catalogue, the recovery records (`SAFETY`)
+/// and the Worker's `MAINTENANCE` mode.
+pub struct Plane<'a, C, B> {
+    pub catalog: &'a C,
+    pub safety: &'a B,
+    pub maintenance: Maintenance,
+}
 
 /// The configuration of the entry point, read per request (vars and
 /// secrets; no I/O).
@@ -203,14 +225,18 @@ impl Served {
 /// gate, then the call's handler. **No handler is built yet** (they come
 /// with the tenant, bucket and key packages): a call that passes the gate
 /// answers `503 service_unavailable` with a long `Retry-After`.
-pub async fn serve<C: Catalog>(catalog: &C, config: &MgmtConfig, req: S3Request) -> Served {
+pub async fn serve<C: Catalog, B: BlobStore>(
+    plane: &Plane<'_, C, B>,
+    config: &MgmtConfig,
+    req: S3Request,
+) -> Served {
     let MgmtConfig::On(hashes) = config else {
         return Served {
             answer: off(),
             route: "-".to_string(),
         };
     };
-    match admit(catalog, hashes, req).await {
+    match admit(plane, hashes, req).await {
         Ok(admitted) => {
             let (method, template) = admitted.call.route();
             Served {
@@ -228,11 +254,16 @@ pub async fn serve<C: Catalog>(catalog: &C, config: &MgmtConfig, req: S3Request)
 type Refusal = (Answer, Option<(&'static str, &'static str)>);
 
 /// Runs the gate for one request. See the [module](self).
-pub async fn admit<C: Catalog>(
-    catalog: &C,
+pub async fn admit<C: Catalog, B: BlobStore>(
+    plane: &Plane<'_, C, B>,
     hashes: &TokenHashes,
     req: S3Request,
 ) -> Result<Admitted, Refusal> {
+    let catalog = plane.catalog;
+    match management_open(catalog, plane.maintenance).await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err((Answer::unavailable(CLOSED_RETRY_AFTER_SECS), None)),
+    }
     let refuse = |code: Code| (Answer::refused(code), None);
     if req.raw_target.len() > MAX_TARGET_BYTES {
         return Err(refuse(Code::BadRequest));
@@ -256,7 +287,7 @@ pub async fn admit<C: Catalog>(
     let Some((class, token)) = class else {
         return Err(refuse(Answer::refused(Code::Unauthenticated)));
     };
-    match catalog.mgmt_token_is_disabled(&token.digest_hex()).await {
+    match management_token_disabled(catalog, plane.safety, &token.digest_hex()).await {
         Ok(false) => {}
         Ok(true) => return Err(refuse(Answer::refused(Code::Unauthenticated))),
         Err(_) => return Err(refuse(Answer::unavailable(RETRY_AFTER_SECS))),

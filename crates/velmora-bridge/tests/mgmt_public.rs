@@ -17,9 +17,9 @@ use service_support::*;
 use sha2::{Digest, Sha256};
 use velmora_bridge::config::{HostClass, S3Host};
 use velmora_bridge::entry::{Entry, ENTRY_HEADER, MGMT};
-use velmora_bridge::mgmt::gate::{admit, MgmtConfig, SWITCH};
+use velmora_bridge::mgmt::gate::{admit, MgmtConfig, Plane, SWITCH};
 use velmora_bridge::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
-use velmora_bridge::{Catalog, Method, Secret, UnixMs};
+use velmora_bridge::{Method, Secret, UnixMs};
 
 const ADMIN: &str = "admin-token-fixture-admin-token-fixture";
 const STANDARD: &str = "std-token-0123456789abcdef0123456789abcdef";
@@ -63,13 +63,18 @@ const EDGE: &[(&str, &str)] = &[
 #[tokio::test(flavor = "current_thread")]
 async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
     let rig = rig_two_hosts();
-    let tenant = rig
-        .bridge
-        .catalog
-        .tenant_create("workspace-a", None, UnixMs(1))
-        .await
-        .unwrap()
-        .id;
+    let tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "workspace-a",
+        None,
+        UnixMs(1),
+    )
+    .await
+    .unwrap()
+    .into_tenant()
+    .id;
     let tenants_before = rig.count("tenants");
     let buckets_before = rig.count("buckets");
     let keys_before = rig.count("access_keys");
@@ -174,7 +179,12 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
         let MgmtConfig::On(hashes) = mgmt_on() else {
             unreachable!()
         };
-        let got = admit(&rig.bridge.catalog, &hashes, req.into_request()).await;
+        let plane = Plane {
+            catalog: &rig.bridge.catalog,
+            safety: &rig.bridge.safety,
+            maintenance: rig.bridge.cfg.maintenance,
+        };
+        let got = admit(&plane, &hashes, req.into_request()).await;
         assert!(got.is_ok(), "{token}");
     }
 }
