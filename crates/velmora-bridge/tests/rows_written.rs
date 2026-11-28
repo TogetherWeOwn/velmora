@@ -250,9 +250,17 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
         let metered = db.writes().since(&before).billed();
         match (measured, ran) {
             (Some(d1), Ok(_)) => {
-                // Stage 0008 adds one buckets_owner_name index entry per insert:
-                // the local fixture now writes 4, while the D1 observation was 3.
-                let extra = u64::from(sql.starts_with("INSERT INTO buckets("));
+                // Local stages 0008 and 0009 add one index entry per insert
+                // into these tables; the frozen D1 observations stay unchanged.
+                let extra = u64::from(
+                    [
+                        "INSERT INTO buckets(",
+                        "INSERT INTO extents(",
+                        "INSERT INTO uploads(",
+                    ]
+                    .into_iter()
+                    .any(|prefix| sql.starts_with(prefix)),
+                );
                 let want = figure(sql, *d1) + extra;
                 total += want;
                 if metered != want {

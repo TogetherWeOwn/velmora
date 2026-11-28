@@ -389,3 +389,147 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (DELETE_KEYS_PG, "T"),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TestSql;
+
+    const EMPTY_BUCKET: &str = "empty";
+    const CHILDREN: [&str; 2] = ["extents", "uploads"];
+    const BUCKET_DELETE_STATEMENTS: [(&str, &str); 3] = [
+        ("GUARD_EMPTY_BUCKET", GUARD_EMPTY_BUCKET),
+        ("BUCKET_IN_USE", BUCKET_IN_USE),
+        ("DELETE_BUCKET", DELETE_BUCKET),
+    ];
+
+    #[tokio::test]
+    async fn empty_bucket_delete_uses_bucket_indexes_on_child_tables() {
+        let db = TestSql::with_schema_unarmed().unwrap();
+        // Spread unrelated rows across populated buckets so that the bucket key
+        // is selective even for planners using average rather than literal stats.
+        let blob = [SqlValue::Blob(vec![0])];
+        for sql in [
+            "INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
+             VALUES ('empty', 'empty', 'owner', ?1, 1, 0)",
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
+             SELECT 'other-' || i, 'other-' || i, 'owner', ?1, 1, 0 FROM n",
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 50000) \
+             INSERT INTO extents(id, bucket_id, state, plain_size, cipher_size, media_header, \
+                                 plain_md5, plain_sha256, cipher_sha256, safety_state, created_at) \
+             SELECT 'extent-' || i, 'other-' || (1 + i % 100), 'staged', 1, 1, ?1, \
+                    ?1, ?1, ?1, 'released', 0 FROM n",
+        ] {
+            db.fixture_exec(sql, &blob).await.unwrap();
+        }
+        db.fixture_exec(
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+             INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, initiated_at) \
+             SELECT 'upload-' || i, 'other-' || (1 + i % 100), 'key', '{}', '{}', 'completed', 0 FROM n",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        #[cfg(feature = "testkit-pg")]
+        if let Some(pg) = db.postgres() {
+            assert_postgres_bucket_delete_plans(pg).await;
+            return;
+        }
+
+        let mut failures = Vec::new();
+        for child in CHILDREN {
+            db.fixture_exec(&format!("ANALYZE {child}"), &[])
+                .await
+                .unwrap();
+        }
+        for (name, sql) in BUCKET_DELETE_STATEMENTS {
+            let plan = db
+                .fixture_query(&format!("EXPLAIN QUERY PLAN {sql}"), &[text(EMPTY_BUCKET)])
+                .await
+                .unwrap();
+            for child in CHILDREN {
+                // SQLite includes the foreign-key lookups in the DELETE plan.
+                let indexed = plan.iter().any(|row| {
+                    matches!(row.last(), Some(SqlValue::Text(line))
+                        if line.starts_with(&format!("SEARCH {child} "))
+                            && line.contains(&format!("{child}_by_bucket (bucket_id=?)")))
+                });
+                let scanned = plan.iter().any(|row| {
+                    matches!(row.last(), Some(SqlValue::Text(line))
+                        if line == &format!("SCAN {child}")
+                            || line.starts_with(&format!("SCAN {child} ")))
+                });
+                if !indexed || scanned {
+                    failures.push(format!("{name}: no bounded {child} lookup in {plan:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[cfg(feature = "testkit-pg")]
+    async fn assert_postgres_bucket_delete_plans(pg: &crate::testkit::TestPostgres) {
+        let mut client = pg.client().await.unwrap();
+        client
+            .batch_execute("ANALYZE extents, uploads")
+            .await
+            .unwrap();
+        let mut failures = Vec::new();
+        for (name, sql) in BUCKET_DELETE_STATEMENTS {
+            let sql = crate::pg::normalize_statement(sql).unwrap();
+            // PostgreSQL's DELETE plan does not show the queries inside the
+            // foreign-key triggers. Run the real DELETE in an isolated
+            // transaction and inspect its per-transaction child scan counts.
+            let tx = client.transaction().await.unwrap();
+            let options = if name == "DELETE_BUCKET" {
+                "ANALYZE, COSTS OFF, TIMING OFF"
+            } else {
+                "COSTS OFF"
+            };
+            let plan: Vec<String> = tx
+                .query(&format!("EXPLAIN ({options}) {sql}"), &[&EMPTY_BUCKET])
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            for child in CHILDREN {
+                let scanned = plan
+                    .iter()
+                    .any(|line| line.contains(&format!("Seq Scan on {child}")));
+                let indexed = plan.windows(2).any(|lines| {
+                    lines[0].contains(&format!("{child}_by_bucket"))
+                        && lines[1]
+                            .trim_start()
+                            .starts_with("Index Cond: (bucket_id = ")
+                });
+                if scanned || (name != "DELETE_BUCKET" && !indexed) {
+                    failures.push(format!("{name}: no bounded {child} lookup in {plan:?}"));
+                }
+            }
+            if name == "DELETE_BUCKET" {
+                for child in CHILDREN {
+                    let row = tx
+                        .query_one(
+                            "SELECT seq_scan, idx_scan FROM pg_stat_xact_user_tables \
+                             WHERE schemaname = current_schema() AND relname::text = $1",
+                            &[&child],
+                        )
+                        .await
+                        .unwrap();
+                    let seq: i64 = row.get(0);
+                    let index: i64 = row.get(1);
+                    if seq != 0 || index == 0 {
+                        failures.push(format!(
+                            "{name}: {child} foreign-key check: seq_scan={seq}, idx_scan={index}"
+                        ));
+                    }
+                }
+            }
+            tx.rollback().await.unwrap();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
