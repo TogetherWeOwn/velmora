@@ -956,6 +956,20 @@ class ScrubSettingsTest(GeneratorCase):
                     self.refused({var: str(low - 1)}, f"{var} must be unset, or a whole number from")
                 self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
 
+    def test_off_is_accepted_only_where_the_bridge_parses_it(self):
+        # The generator writes SCRUB_FULL_INTERVAL_DAYS = "off"; a Worker
+        # whose ScrubConfig::from_vars does not map it to no full cadence
+        # refuses its whole configuration. So the bridge of this tree must
+        # parse it, or this generator must not ship.
+        found, _ = self.settings_of(self.ok({"VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off"})[1])
+        self.assertEqual(found, {"SCRUB_FULL_INTERVAL_DAYS": "off"})
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        self.assertRegex(
+            config,
+            r'(?s)get\("SCRUB_FULL_INTERVAL_DAYS"\)[^;]*?Some\("off"\)\s*=>\s*None',
+            "config.rs does not parse SCRUB_FULL_INTERVAL_DAYS=off: merge the bridge change first",
+        )
+
     def test_scrub_on_needs_postgres_and_the_d1_rollback_retired(self):
         no_retired = {**self.on, "VELMORA_D1_ROLLBACK_RETIRED": None}
         self.refused(no_retired, "VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
