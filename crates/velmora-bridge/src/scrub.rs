@@ -75,9 +75,11 @@
 //!   full, and the age sample still reads its extents in full.
 //! - `SCRUB_AGE_SAMPLE_PER_WEEK` (the age sample): each week, each
 //!   counting backbone's copies of that many of the oldest live released
-//!   extents by first post are read in full, through the same check as a
-//!   scheduled full read-back. The first post is set on each copy when it
-//!   is enrolled, for every plan kind, and never moves. Passed over,
+//!   extents by the newest post of their articles are read in full,
+//!   through the same check as a scheduled full read-back. That time is
+//!   set on each copy when it is enrolled, the same for every plan kind,
+//!   and never moves; a copy whose time is unknown is not sampled, and a
+//!   backbone with a copy enrolled before the key existed is refused. Passed over,
 //!   uncounted: a copy not enrolled or with no post time on record, one
 //!   with a loss already on record (confirmed at its own deadline) or a
 //!   legacy recheck pending, an extent no longer released, and one
@@ -670,6 +672,23 @@ where
             return None;
         }
         for backbone in backbones {
+            // Fail closed: a copy with no age key (enrolled before the
+            // catalogue had one) would never come up in the order, so the
+            // sample of this backbone would quietly leave it out.
+            let unkeyed = self.catalog.scrub_sample_unkeyed(backbone);
+            match self.idle(reader, walk.stats, unkeyed).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    crate::trace::alert(|| {
+                        format!(
+                            "scrub-sample-unkeyed backbone={backbone}: a copy was enrolled before \
+                             its age key existed; the sample skips this backbone"
+                        )
+                    });
+                    continue;
+                }
+                Err(_) => return Some(ScrubEnd::Stopped),
+            }
             let now = self.clock.now();
             let week = now.0.div_euclid(WEEK_MS);
             let stored = self.catalog.scrub_sample_state(backbone);

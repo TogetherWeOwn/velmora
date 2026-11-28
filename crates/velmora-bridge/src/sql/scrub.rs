@@ -19,13 +19,16 @@ use crate::types::{
 
 const ENROLL_PAGE: i64 = 128;
 
-/// The first post of extent `e`, for its copies' age order: a packed
-/// plan's post time (0, unknown, is none), else the earliest of its
-/// article rows. Set once, at enrollment.
-macro_rules! first_post {
+/// The newest post of extent `e`'s articles, for its copies' age order:
+/// a packed plan's post time, else the latest of its article rows. 0 (a
+/// time nobody knows, never sampled) when any article has none. The same
+/// definition in both layouts, so packing does not move an extent. Set
+/// once, at enrollment.
+macro_rules! newest_post {
     () => {
-        "COALESCE(NULLIF(e.posted_at, 0), \
-          (SELECT MIN(a.posted_at) FROM articles a WHERE a.extent_id = e.id))"
+        "COALESCE(CASE WHEN e.plan IS NOT NULL THEN NULLIF(e.posted_at, 0) ELSE \
+          (SELECT CASE WHEN COUNT(a.posted_at) = COUNT(*) THEN MAX(a.posted_at) END \
+             FROM articles a WHERE a.extent_id = e.id) END, 0)"
     };
 }
 
@@ -82,7 +85,7 @@ macro_rules! enroll_copies {
     ($projection:literal, $items:literal, $extent:literal) => {
         concat!(
             "INSERT INTO scrub_copies(extent_id, backbone, stat_at, full_at, stat_phase_at, full_phase_at, posted_at) \
-             SELECT e.id, ?1, ", $projection, ", ", first_post!(), " FROM ", $items, " JOIN extents e ON e.id = ", $extent,
+             SELECT e.id, ?1, ", $projection, ", ", newest_post!(), " FROM ", $items, " JOIN extents e ON e.id = ", $extent,
             " WHERE e.safety_state <> 'deleted' AND (e.safety_state = 'released' OR e.scrub_enrolled = 1) AND ",
             run_holds!(),
             // A copy already enrolled keeps its clocks, except a full
@@ -371,23 +374,38 @@ macro_rules! watch_sql {
 const WATCH: &str = watch_sql!(" INDEXED BY extents_scrub_watch");
 const WATCH_PG: &str = watch_sql!("");
 
-// The age sample: one backbone's copies by the first post of their
+// The age sample: one backbone's copies by the newest post of their
 // extent (`scrub_copies_age`), the same order for article-row and packed
 // plans, joined to their extents by key. Each page is at most `?4` index
 // entries; an extent that is no longer released is passed over by the
 // caller, and whether a live object holds one is a point read of its own
-// (`LIVE`). SQLite seeks on the cursor through the expanded keyset (a
-// tuple comparison beside `posted_at > 0` would seek on the literal).
+// (`LIVE`). SQLite seeks on the cursor tuple: its index predicate and
+// this one are written `(posted_at > 0) IS TRUE`, which is no range bound
+// SQLite could prefer to the cursor (a tie of many copies is skipped by
+// the seek, not walked).
 const SAMPLE: &str = concat!(
     "SELECT ",
     extent_cols!(),
     ", scrub_result, last_scrubbed_at, scrub_next_at, \
        s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at \
      FROM scrub_copies s INDEXED BY scrub_copies_age CROSS JOIN extents e ON e.id = s.extent_id \
-     WHERE s.backbone = ?1 AND s.posted_at > 0 \
-       AND (s.posted_at > ?2 OR (s.posted_at = ?2 AND s.extent_id > ?3)) \
+     WHERE s.backbone = ?1 AND (s.posted_at > 0) IS TRUE \
+       AND (s.posted_at, s.extent_id) > (?2, ?3) \
      ORDER BY s.posted_at, s.extent_id LIMIT ?4"
 );
+
+// A copy of `?1` with no age key: one enrolled before stage 0010.
+macro_rules! unkeyed_sql {
+    ($index:literal) => {
+        concat!(
+            "SELECT extent_id FROM scrub_copies",
+            $index,
+            " WHERE backbone = ?1 AND posted_at IS NULL LIMIT 1"
+        )
+    };
+}
+const UNKEYED: &str = unkeyed_sql!(" INDEXED BY scrub_copies_unkeyed");
+const UNKEYED_PG: &str = unkeyed_sql!("");
 // LIMIT the index range before joining to extents.
 const SAMPLE_PG: &str = concat!(
     "SELECT ",
@@ -401,14 +419,25 @@ const SAMPLE_PG: &str = concat!(
      ORDER BY s.posted_at, s.extent_id"
 );
 
-pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 5] {
+pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 6] {
     [
         dialect.pick(DUE, DUE_PG),
         dialect.pick(WATCH, WATCH_PG),
         dialect.pick(PENDING, PENDING_PG),
         dialect.pick(BACKFILL, BACKFILL_PG),
         dialect.pick(SAMPLE, SAMPLE_PG),
+        dialect.pick(UNKEYED, UNKEYED_PG),
     ]
+}
+
+/// Whether `backbone` has a copy with no age key (enrolled before stage
+/// 0010): the sample refuses that backbone, as its order would skip it.
+pub(super) async fn sample_unkeyed<S: Sql>(c: &SqlCatalog<S>, backbone: &str) -> Result<bool> {
+    let rows = c
+        .sql
+        .query(c.sql.dialect().pick(UNKEYED, UNKEYED_PG), &[text(backbone)])
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 /// One page of the age sample on `backbone`: `(first post, candidate)`,
@@ -420,7 +449,7 @@ pub(super) async fn sample_page<S: Sql>(
     limit: u32,
 ) -> Result<Vec<(i64, ScrubCandidate)>> {
     let limit = limit.min(crate::scrub::SCRUB_PAGE);
-    // Before every first post (`posted_at > 0`).
+    // Before every known post time (`posted_at > 0`).
     let (at, id) = after.map_or((0, ""), |(at, id)| (*at, id.as_str()));
     let sql = c.sql.dialect().pick(SAMPLE, SAMPLE_PG);
     let rows = c
@@ -964,6 +993,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (DUE_PG, "TII"),
         (WATCH_PG, "II"),
         (SAMPLE_PG, "TITI"),
+        (UNKEYED_PG, "T"),
         (SAMPLE_STATE, "T"),
         (SAMPLE_SAVE, "TIT"),
         (ADVANCE_GUARD, "I"),

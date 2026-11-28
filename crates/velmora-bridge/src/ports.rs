@@ -1805,8 +1805,8 @@ pub trait Catalog {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// The weekly age sample's next page on `backbone`: up to `limit`
-    /// enrolled copies after `after` (`(first post, id)`), oldest first
-    /// post first, with that time. Each candidate has its copy's full
+    /// enrolled copies after `after` (`(newest post, id)`), oldest first,
+    /// with that time. Each candidate has its copy's full
     /// check due at its stored deadline and no repair watch; the caller
     /// passes over an extent that is not released.
     async fn scrub_sample_page(
@@ -1815,6 +1815,11 @@ pub trait Catalog {
         _after: Option<&(i64, String)>,
         _limit: u32,
     ) -> Result<Vec<(i64, ScrubCandidate)>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Whether `backbone` has a copy with no age key: one enrolled before
+    /// the catalogue had the key. The sample refuses that backbone.
+    async fn scrub_sample_unkeyed(&self, _backbone: &str) -> Result<bool> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Where `backbone`'s age sample stands; `None` if it never ran or its

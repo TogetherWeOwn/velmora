@@ -1529,12 +1529,13 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
             )
             .await
             .unwrap();
-        let binds: [&[&(dyn tokio_postgres::types::ToSql + Sync)]; 5] = [
+        let binds: [&[&(dyn tokio_postgres::types::ToSql + Sync)]; 6] = [
             &[&"alpha", &0i64, &8i64],
             &[&0i64, &8i64],
             &[&"", &128i64],
             &[&"", &128i64],
             &[&"alpha", &19_990i64, &"fixture-19990", &8i64],
+            &[&"alpha"],
         ];
         for ((query, args), index) in velmora_bridge::sql::scrub_range_queries(Dialect::Postgres)
             .into_iter()
@@ -1545,6 +1546,7 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
                 "extents_scrub_pending",
                 "extents_scrub_enrolled",
                 "scrub_copies_age",
+                "scrub_copies_unkeyed",
             ])
         {
             let query = velmora_bridge::pg::normalize_statement(query).unwrap();
@@ -2139,6 +2141,7 @@ async fn scheduler_queries_use_indexed_ranges_without_sorting() {
                 Int(8),
             ],
         ),
+        ("scrub_copies_unkeyed", vec![Text("alpha".into())]),
     ];
     for (query, (index, bind)) in velmora_bridge::sql::scrub_range_queries(Dialect::Sqlite)
         .into_iter()
@@ -2155,6 +2158,12 @@ async fn scheduler_queries_use_indexed_ranges_without_sorting() {
             .unwrap();
         let text = format!("{plan:?}");
         assert!(text.contains("SEARCH ") && text.contains(index), "{text}");
+        if index == "scrub_copies_age" {
+            assert!(
+                text.contains("(backbone=? AND (posted_at,extent_id)>(?,?))"),
+                "the cursor bounds the seek: {text}"
+            );
+        }
         assert!(
             !text.contains("TEMP B-TREE") && !text.contains("SCAN "),
             "{text}"
@@ -3672,7 +3681,7 @@ async fn a_loss_on_a_backbone_that_no_longer_counts_does_not_keep_the_copies() {
             .inner
             .fixture_exec(
                 "INSERT INTO scrub_copies(extent_id, backbone, stat_at, full_at, stat_phase_at, \
-                 full_phase_at, stat_loss_at) VALUES (?1, 'beta', ?2, ?2, ?2, ?2, ?2) \
+                 full_phase_at, stat_loss_at, posted_at) VALUES (?1, 'beta', ?2, ?2, ?2, ?2, ?2, 0) \
                  ON CONFLICT(extent_id, backbone) DO NOTHING",
                 &[
                     SqlValue::Text(o.extent.as_str().to_owned()),
@@ -4070,8 +4079,8 @@ async fn eviction_steps_stay_bounded_past_a_long_protected_prefix() {
     .await
     .unwrap();
     db.fixture_exec(
-        "INSERT INTO scrub_copies(extent_id,backbone,stat_at,full_at,stat_phase_at,full_phase_at,stat_loss_at) \
-         SELECT id, 'alpha', 0, 100, 0, 100, 1 FROM extents WHERE id LIKE 'fixture-%'",
+        "INSERT INTO scrub_copies(extent_id,backbone,stat_at,full_at,stat_phase_at,full_phase_at,stat_loss_at,posted_at) \
+         SELECT id, 'alpha', 0, 100, 0, 100, 1, 0 FROM extents WHERE id LIKE 'fixture-%'",
         &[],
     )
     .await
@@ -7049,9 +7058,8 @@ async fn the_age_sample_reads_the_oldest_first_post_whatever_the_plan() {
 }
 
 /// The age is from the newest post of the extent's articles, never its
-/// upload or its first post. A copy whose articles have no post time at
-/// all is not sampled; one with some unknown is read, logged `unknown`,
-/// and left out of the week's ages.
+/// upload or its first post, and so is the order. An extent with any
+/// article whose post time is unknown is not sampled (nor counted).
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
     let mut w = sampling_world(8).await;
@@ -7075,21 +7083,13 @@ async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
     )
     .await
     .unwrap();
-    // No post time at all.
-    let none = w.released_unenrolled("none", 86).await;
-    db.fixture_exec(
-        "UPDATE articles SET posted_at = NULL WHERE extent_id = ?1",
-        &[SqlValue::Text(none.extent.as_str().into())],
-    )
-    .await
-    .unwrap();
     cfg_mut(&mut w).packed_plans = true;
     let packed = w.released_unenrolled("packed", 83).await;
     w.advance_secs(DAY_SECS);
 
     w.scrub().await;
     let id = |o: &Obj| o.extent.as_str().to_owned();
-    let order = [id(&rows), id(&partly), id(&packed)];
+    let order = [id(&rows), id(&packed)];
     let lines = sample_lines();
     let newest: i64 = w
         .scalar(
@@ -7116,7 +7116,7 @@ async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
             .collect();
         assert_eq!(mine, order, "{backbone}");
         let state = w.sample_state(backbone).await;
-        assert_eq!((state.taken, state.ok, state.unknown_age), (3, 3, 1));
+        assert_eq!((state.taken, state.ok, state.unknown_age), (2, 2, 0));
         let now = w.bridge().clock.now().0;
         assert_eq!(state.oldest_ok_ms, Some(now - newest), "the newest post");
         assert!(
@@ -7124,14 +7124,155 @@ async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
             "not the upload"
         );
     }
-    let partly_line = lines
-        .iter()
-        .find(|l| l.contains(partly.extent.as_str()))
+    assert!(!lines.iter().any(|l| l.contains(partly.extent.as_str())));
+}
+
+/// One age definition in both layouts: packing article rows before their
+/// copies are enrolled gives the same order (by the newest post), and an
+/// extent with an article of unknown post time stays unknown once packed:
+/// not sampled, not counted.
+#[tokio::test(flavor = "current_thread")]
+async fn packing_before_enrollment_keeps_the_age_order() {
+    let mut orders = Vec::new();
+    for pack in [false, true] {
+        let w = sampling_world(8).await;
+        let early = w.released_unenrolled("early-first", 90).await;
+        let late = w.released_unenrolled("late-newest", 91).await;
+        let partly = w.released_unenrolled("partly-unknown", 92).await;
+        let base = w.bridge().clock.now().0;
+        let db = &w.bridge().catalog.sql.inner;
+        // `early` first posted three hours before `late`, but its newest
+        // article an hour after it.
+        for (o, idx0, idx1) in [
+            (&early, base - 3 * 3_600_000, base),
+            (&late, base - 3_600_000, base - 3_600_000),
+        ] {
+            for (idx, at) in [(0, idx0), (1, idx1)] {
+                db.fixture_exec(
+                    "UPDATE articles SET posted_at = ?3 WHERE extent_id = ?1 AND idx = ?2",
+                    &[
+                        SqlValue::Text(o.extent.as_str().into()),
+                        SqlValue::Int(idx),
+                        SqlValue::Int(at),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        db.fixture_exec(
+            "UPDATE articles SET posted_at = NULL WHERE extent_id = ?1 AND idx = 1",
+            &[SqlValue::Text(partly.extent.as_str().into())],
+        )
+        .await
         .unwrap();
-    assert!(
-        partly_line.contains("posted_age_days=unknown"),
-        "{partly_line}"
+        if pack {
+            w.bridge().catalog.pack_plans(100).await.unwrap();
+            let posted = |o: &Obj| {
+                let w = &w;
+                let e = o.extent.clone();
+                async move {
+                    w.scalar("SELECT posted_at FROM extents WHERE id = ?1", &e)
+                        .await
+                }
+            };
+            assert_eq!(posted(&early).await, base.to_string(), "the newest row");
+            assert_eq!(posted(&partly).await, "0", "unknown stays unknown");
+        }
+        w.advance_secs(60);
+        w.scrub().await;
+        let label = |e: &str| {
+            [(&early, "early"), (&late, "late"), (&partly, "partly")]
+                .into_iter()
+                .find(|(o, _)| o.extent.as_str() == e)
+                .map(|(_, l)| l)
+                .unwrap()
+        };
+        let order: Vec<&str> = sampled(&sample_lines())
+            .into_iter()
+            .filter(|(_, b)| b == "alpha")
+            .map(|(e, _)| label(&e))
+            .collect();
+        let state = w.sample_state("alpha").await;
+        assert_eq!((state.taken, state.unknown_age), (2, 0), "pack={pack}");
+        orders.push(order);
+    }
+    assert_eq!(orders[0], ["late", "early"]);
+    assert_eq!(orders[1], orders[0], "packed and unpacked agree");
+}
+
+/// A held extent at the head of the order (here re-pinned for a repair)
+/// is passed over and not counted; the next one is read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_oldest_extent_is_passed_over() {
+    let mut w = sampling_world(1).await;
+    cfg_mut(&mut w).scrub.age_sample_per_week = 0;
+    let held = w.released_unenrolled("held-oldest", 93).await;
+    let next = w.released_unenrolled("next-oldest", 94).await;
+    w.scrub().await;
+    w.bridge()
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'held' WHERE id = ?1",
+            &[SqlValue::Text(held.extent.as_str().into())],
+        )
+        .await
+        .unwrap();
+    cfg_mut(&mut w).scrub.age_sample_per_week = 1;
+    w.advance_secs(60);
+    w.scrub().await;
+    let id = |o: &Obj| o.extent.as_str().to_owned();
+    assert_eq!(
+        sampled(&sample_lines()),
+        [(id(&next), "alpha".into()), (id(&next), "beta".into())]
     );
+    assert_eq!(w.sample_state("alpha").await.taken, 1);
+}
+
+/// With no full read-back on a schedule, a legacy pending recheck on an
+/// extent a visit finds not live is looked at again within the STAT
+/// interval, not parked at never, and read in full when it is due.
+#[tokio::test(flavor = "current_thread")]
+async fn with_full_reads_off_a_legacy_recheck_outlives_a_visit_while_not_live() {
+    let w = world_with(|cfg| cfg.scrub.full_interval_days = None).await;
+    let o = w.released_unenrolled("legacy-not-live", 95).await;
+    let now = w.bridge().clock.now();
+    w.bridge().catalog.sql.inner.fixture_exec(
+        "UPDATE extents SET scrub_result='suspect', last_scrubbed_at=?2, scrub_next_at=?2 WHERE id=?1",
+        &[SqlValue::Text(o.extent.as_str().into()), SqlValue::Int(now.0)],
+    ).await.unwrap();
+    let gen = |state: &'static str| {
+        let w = &w;
+        let g = o.generation.as_str().to_owned();
+        async move {
+            w.bridge()
+                .catalog
+                .sql
+                .inner
+                .fixture_exec(
+                    "UPDATE generations SET state = ?2 WHERE id = ?1",
+                    &[SqlValue::Text(g), SqlValue::Text(state.into())],
+                )
+                .await
+                .unwrap();
+        }
+    };
+    gen("superseded").await;
+    w.scrub().await;
+    assert_eq!(w.result(&o).await, "skipped");
+    let next = w.clocks(&o, "beta").await.1;
+    let stat = i64::from(w.bridge().cfg.scrub.interval_days) * i64::from(DAY_SECS) * 1000;
+    assert!(
+        next > now && next.0 <= w.bridge().clock.now().0 + stat,
+        "within the STAT interval: {next:?}"
+    );
+    gen("live").await;
+    w.servers[1].set_body_gone(true).await;
+    w.bridge().clock.set(next);
+    let run = w.scrub().await;
+    assert_eq!(run.suspect, 1, "read in full when due");
 }
 
 /// With no full read-back on a schedule, a full loss on record survives a
@@ -7300,4 +7441,127 @@ async fn the_age_sample_state_is_written_only_under_the_lease() {
         c.scrub_sample_state("alpha").await.unwrap().unwrap().taken,
         9
     );
+}
+
+/// Stage 0010 needs an empty `scrub_copies` (a catalogue where the scrub
+/// never ran): on a populated one it fails, and no copy is left without
+/// its age key. Here on SQLite, and on PostgreSQL 18 with the stages
+/// through 0009.
+#[tokio::test(flavor = "current_thread")]
+async fn stage_0010_refuses_a_populated_scrub_copies() {
+    use velmora_bridge::testkit::{RusqliteSql, MIGRATION_SCRUB_AGE_INDEX};
+    let copies = "INSERT INTO scrub_copies(extent_id, backbone, stat_at, full_at, stat_phase_at, \
+                  full_phase_at) VALUES ('x_a', 'alpha', 1, 1, 1, 1), ('x_b', 'alpha', 1, 1, 1, 1)";
+    let before = "DROP INDEX scrub_copies_unkeyed; DROP INDEX scrub_copies_age; \
+                  ALTER TABLE scrub_copies DROP COLUMN posted_at;";
+    let db = RusqliteSql::with_schema().unwrap();
+    db.apply(before).unwrap();
+    db.apply(copies).unwrap();
+    let refused = db.apply(MIGRATION_SCRUB_AGE_INDEX).unwrap_err().to_string();
+    assert!(refused.contains("UNIQUE"), "{refused}");
+    let empty = RusqliteSql::with_schema().unwrap();
+    empty.apply(before).unwrap();
+    empty.apply(MIGRATION_SCRUB_AGE_INDEX).unwrap();
+
+    #[cfg(feature = "testkit-pg")]
+    if std::env::var_os("VELMORA_TEST_PG_URL").is_some() {
+        let stage = include_str!("../../../workers/s3-bridge/pg/0010_scrub_age_index.sql");
+        let pg = velmora_bridge::testkit::TestPostgres::through_stage("0009", true).unwrap();
+        let client = pg.client().await.unwrap();
+        client.batch_execute(copies).await.unwrap();
+        let error = client.batch_execute(stage).await.unwrap_err();
+        assert_eq!(
+            error.code().map(|c| c.code()),
+            Some("23505"),
+            "a unique violation"
+        );
+        let pg = velmora_bridge::testkit::TestPostgres::through_stage("0009", true).unwrap();
+        pg.client()
+            .await
+            .unwrap()
+            .batch_execute(stage)
+            .await
+            .unwrap();
+    }
+}
+
+/// A copy left without its age key (one copy per backbone passes the
+/// stage) is caught at run time: the sample refuses that backbone, with
+/// an alert, and goes on with the others.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backbone_with_an_unkeyed_copy_is_refused_by_the_sample() {
+    let w = sampling_world(1).await;
+    let o = w.released_unenrolled("unkeyed", 96).await;
+    w.released_unenrolled("keyed", 97).await;
+    // Enrolled by the first run; then the key is taken off one alpha copy.
+    w.scrub().await;
+    sample_lines();
+    w.bridge()
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE scrub_copies SET posted_at = NULL WHERE extent_id = ?1 AND backbone = 'alpha'",
+            &[SqlValue::Text(o.extent.as_str().into())],
+        )
+        .await
+        .unwrap();
+    w.to_next_week();
+    w.scrub().await;
+    let reads = sampled(&sample_lines());
+    assert!(reads.iter().all(|(_, b)| b != "alpha"), "{reads:?}");
+    assert!(reads.iter().any(|(_, b)| b == "beta"), "{reads:?}");
+    assert!(alerts()
+        .iter()
+        .any(|a| a.starts_with("scrub-sample-unkeyed backbone=alpha")));
+}
+
+/// SQLite seeks past a tie of 40,000 copies posted at one time: a page
+/// deep in the tie reads one page, not the tie up to the cursor.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sample_page_seeks_past_a_tie_of_many_copies() {
+    let w = world().await;
+    let c = &w.bridge().catalog;
+    let db = &c.sql.inner;
+    let seed = db.fixture(
+        "WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x+1 FROM n WHERE x < 40000) \
+         INSERT INTO extents(id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,plain_sha256,cipher_sha256,safety_state,created_at) \
+         SELECT printf('fixture-%05d', x), ?1, 'committed', 1, 65, zeroblob(48), zeroblob(16), zeroblob(32), zeroblob(32), 'released', 0 FROM n",
+        "INSERT INTO extents(id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,plain_sha256,cipher_sha256,safety_state,created_at) \
+         SELECT 'fixture-' || lpad(CAST(x AS text), 5, '0'), ?1, 'committed', 1, 65, \
+           decode(repeat('00', 48), 'hex'), decode(repeat('00', 16), 'hex'), \
+           decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'), 'released', 0 \
+         FROM generate_series(1, 40000) x",
+    );
+    db.fixture_exec(seed, &[SqlValue::Text(w.bucket.id.as_str().to_owned())])
+        .await
+        .unwrap();
+    db.fixture_exec(
+        "INSERT INTO scrub_copies(extent_id,backbone,stat_at,full_at,stat_phase_at,full_phase_at,posted_at) \
+         SELECT id, 'alpha', 0, 100, 0, 100, 7 FROM extents WHERE id LIKE 'fixture-%'",
+        &[],
+    )
+    .await
+    .unwrap();
+    if db.dialect() == Dialect::Sqlite {
+        db.sqlite().reset_read_stats();
+    }
+    let page = c
+        .scrub_sample_page("alpha", Some(&(7, "fixture-39990".to_owned())), 8)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page.iter().map(|(_, c)| c.extent.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        (39991..=39998)
+            .map(|n| format!("fixture-{n:05}"))
+            .collect::<Vec<_>>()
+    );
+    if db.dialect() == Dialect::Sqlite {
+        let reads = db.sqlite().read_stats();
+        assert!(
+            reads.vm_steps < 1000,
+            "a seek into the tie, not a walk through it: {reads:?}"
+        );
+    }
 }

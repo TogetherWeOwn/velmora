@@ -321,7 +321,7 @@ const MIGRATION_TENANT_INDEXES: &str =
 pub const MIGRATION_BUCKET_REF_INDEXES: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0009_bucket_ref_indexes.sql");
 /// The scrub age sample's index: the twin of PostgreSQL stage 0010.
-const MIGRATION_SCRUB_AGE_INDEX: &str =
+pub const MIGRATION_SCRUB_AGE_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0010_scrub_age_index.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.

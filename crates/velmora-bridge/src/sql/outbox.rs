@@ -1750,9 +1750,14 @@ const PACK_CURSOR: &str = "SELECT v FROM scan_cursors WHERE k = 'pack'";
 const PACK_WINDOW: &str = "SELECT extent_id FROM articles WHERE extent_id > ?1 AND idx = 0 \
              ORDER BY extent_id LIMIT ?2";
 
+// A plan is posted as a whole: its post time is the newest of its rows',
+// or `?5` (POSTED_AT_UNKNOWN: posted, at a time nobody knows) if any row
+// has none, so packing never makes an unknown age known.
 const STORE_PACKED_FROM_ROWS: &str = "UPDATE extents SET plan = ?2, \
-                       posted_at = COALESCE((SELECT MAX(posted_at) FROM articles \
-                                              WHERE extent_id = ?1), ?5), \
+                       posted_at = CASE WHEN EXISTS (SELECT 1 FROM articles \
+                                              WHERE extent_id = ?1 AND posted_at IS NULL) \
+                                   THEN ?5 ELSE COALESCE((SELECT MAX(posted_at) FROM articles \
+                                              WHERE extent_id = ?1), ?5) END, \
                        reposted_at = (SELECT MAX(reposted_at) FROM articles \
                                        WHERE extent_id = ?1) \
                      WHERE id = ?1 AND plan IS NULL AND cipher_size = ?3 \
