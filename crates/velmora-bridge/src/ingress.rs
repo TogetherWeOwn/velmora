@@ -100,6 +100,10 @@ pub const MAX_DELETE_BODY_BYTES: u64 = 2 * 1024 * 1024;
 pub enum IngressError {
     /// Target with control bytes, no scheme or no path: `400 InvalidRequest`.
     InvalidTarget,
+    /// An entry marker that contradicts itself or its headers
+    /// (`crate::entry::Dispatch::Refused`): `400 InvalidRequest`, before
+    /// any router.
+    EntryRefused,
     /// Plain `http` without `DEV_TRUST_HTTP`: `403 AccessDenied`.
     InsecureTransport,
     /// S3 request with no SigV4 credential at all: `403 AccessDenied`.
@@ -137,6 +141,7 @@ impl IngressError {
             IngressError::SlowDown => 503,
             IngressError::Internal => 500,
             IngressError::InvalidTarget
+            | IngressError::EntryRefused
             | IngressError::InvalidContentLength
             | IngressError::EntityTooLarge
             | IngressError::IncompleteBody => 400,
@@ -145,7 +150,9 @@ impl IngressError {
 
     pub fn code(self) -> &'static str {
         match self {
-            IngressError::InvalidTarget | IngressError::InvalidContentLength => "InvalidRequest",
+            IngressError::InvalidTarget
+            | IngressError::EntryRefused
+            | IngressError::InvalidContentLength => "InvalidRequest",
             IngressError::InsecureTransport
             | IngressError::AccessDenied
             | IngressError::AdminForbidden => "AccessDenied",
@@ -162,6 +169,7 @@ impl IngressError {
     fn message(self) -> &'static str {
         match self {
             IngressError::InvalidTarget => "The request target is not valid.",
+            IngressError::EntryRefused => "The request is not valid.",
             IngressError::InsecureTransport => "Requests must use HTTPS.",
             IngressError::AccessDenied => "Access Denied",
             IngressError::AdminUnauthenticated => "A bearer token is required.",

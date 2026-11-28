@@ -193,18 +193,11 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // Three outcomes by the entry point (`velmora_bridge::entry`): a
     // request by the management entry point is answered by the management
     // plane alone, its early failures too (`mgmt.rs`); a refused entry is
-    // answered here; only the rest reaches the S3 handler.
-    match mgmt::dispatch(&req) {
-        Dispatch::Mgmt => return mgmt::fetch(req, &env, &request_id).await,
-        Dispatch::Refused => {
-            let resp = early(velmora_bridge::entry::refused_response());
-            console_log!(
-                "{}",
-                ingress::log_line(&method, "-", resp.status_code(), &request_id)
-            );
-            return Ok(resp);
-        }
-        Dispatch::S3 => {}
+    // answered below as a request that does not convert, before any
+    // router; only the rest reaches the S3 handler.
+    let dispatch = mgmt::dispatch(&req);
+    if dispatch == Dispatch::Mgmt {
+        return mgmt::fetch(req, &env, &request_id).await;
     }
     // The point of this request, if it gets one. A sub-request of a
     // large GET gets none unless it failed: a 5xx is never left out,
@@ -258,7 +251,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
     };
     let cors_enabled = bridge.catalog.bucket_cors_enabled();
-    let incoming = match http::to_s3_request(req) {
+    let converted = match dispatch {
+        // `Mgmt` was answered above; were it ever here, it is refused,
+        // never routed.
+        Dispatch::Refused | Dispatch::Mgmt => Err(ingress::IngressError::EntryRefused),
+        Dispatch::S3 => http::to_s3_request(req),
+    };
+    let incoming = match converted {
         Ok(incoming) => incoming,
         Err(e) => {
             // The answer first: the line has the status the client got.
@@ -268,7 +267,11 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
             let out = early(response);
             let mut observed = initial();
-            observed.mark_fault(Stage::Other, Fault::named("RequestConversion"));
+            let fault = match e {
+                ingress::IngressError::EntryRefused => "EntryRefused",
+                _ => "RequestConversion",
+            };
+            observed.mark_fault(Stage::Other, Fault::named(fault));
             let status = request_log::Answered {
                 method: &method,
                 target: "-",

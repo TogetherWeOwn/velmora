@@ -167,9 +167,9 @@ impl Dispatch {
 }
 
 /// The answer to a [`Dispatch::Refused`] request: `400 InvalidRequest`,
-/// naming nothing of the request.
+/// naming nothing of the request ([`crate::ingress::IngressError::EntryRefused`]).
 pub fn refused_response() -> crate::types::S3Response {
-    crate::types::S3Response::error_with(400, "InvalidRequest", "The request is not valid.", &[])
+    crate::ingress::IngressError::EntryRefused.response()
 }
 
 impl Entry {
@@ -320,18 +320,18 @@ mod tests {
         assert_eq!(refused_response().status, 400);
     }
 
-    /// The Worker answers a refused request at once: it matches all three
-    /// outcomes and never lets `Refused` fall through to the S3 handler.
+    /// The Worker answers a refused request at once, through the request
+    /// log like any early refusal: `Dispatch::Refused` takes the place of
+    /// the request's conversion, so it never reaches a router.
     #[test]
     fn the_worker_answers_a_refused_entry_at_once() {
         let lib = include_str!("../../../workers/s3-bridge/src/lib.rs");
-        let at = lib
-            .find("Dispatch::Refused =>")
-            .expect("the Worker matches Dispatch::Refused");
-        let arm = &lib[at..at + lib[at..].find("Dispatch::S3").expect("then the S3 arm")];
-        assert!(arm.contains("return"), "{arm}");
-        assert!(arm.contains("refused_response()"), "{arm}");
-        assert!(lib.contains("Dispatch::Mgmt =>"));
+        assert!(lib.contains("if dispatch == Dispatch::Mgmt {"));
+        assert!(lib.contains(
+            "Dispatch::Refused | Dispatch::Mgmt => Err(ingress::IngressError::EntryRefused),"
+        ));
+        assert!(lib.contains("Dispatch::S3 => http::to_s3_request(req),"));
+        assert!(!lib.contains("Dispatch::Refused => {}"));
     }
 
     #[test]
