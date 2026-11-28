@@ -1064,6 +1064,31 @@ jobs:
       # Check the rendered binding names and IDs without opening a database
       # connection. An unset CATALOG_BACKEND uses D1; explicit modes are
       # selected in the committed production [vars] for cutover and rollback.
+      #
+      # The scrub and its durability fence (workers/s3-bridge/ops/README.md,
+      # Scrub) are switched with seven variables. Unset or empty, each adds
+      # nothing and the Worker's default holds: the scrub off, eviction on,
+      # and the file is the one this step wrote before them, byte for byte.
+      # VELMORA_SCRUB: off (adds nothing) | on -> SCRUB = "on".
+      # VELMORA_EVICTION: on (adds nothing) | paused -> EVICTION = "paused".
+      # VELMORA_SCRUB_INTERVAL_DAYS: 1 to 3650 -> SCRUB_INTERVAL_DAYS.
+      # VELMORA_SCRUB_FULL_INTERVAL_DAYS: 1 to 3650, or off (no full
+      # read-back on a schedule; needs a Worker that knows it) ->
+      # SCRUB_FULL_INTERVAL_DAYS.
+      # VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: 0 to 1000 (needs a Worker that
+      # knows it) -> SCRUB_AGE_SAMPLE_PER_WEEK.
+      # VELMORA_SCRUB_REPAIRS_PER_RUN: 0 to 10000 -> SCRUB_REPAIRS_PER_RUN.
+      # VELMORA_D1_ROLLBACK_RETIRED: 1 -> D1_ROLLBACK_RETIRED = "1"; set it
+      # only once the frozen D1 is no longer a rollback target.
+      # Each one that is set adds one line to the prod [vars] table, after
+      # RELEASE_AT_VERIFY, and any other value fails this step before
+      # Wrangler runs. The shipped prod section must set none of them. As
+      # the Worker would refuse its configuration otherwise, SCRUB on is
+      # refused here unless the prod CATALOG_BACKEND is pg or pg-frozen and
+      # D1_ROLLBACK_RETIRED is 1. The generated text is read back and must
+      # carry exactly the settings asked for. Change them only through the
+      # fence: never create a Worker secret of any of these names (the
+      # Worker reads a secret where the variable is absent).
       - name: Generate the production wrangler config
         if: steps.fresh.outputs.fresh == 'true'
         working-directory: workers/s3-bridge
@@ -1079,6 +1104,13 @@ jobs:
           VELMORA_VERIFY_MODE: ${{ vars.VELMORA_VERIFY_MODE }}
           VELMORA_RECORD_LAYOUT: ${{ vars.VELMORA_RECORD_LAYOUT }}
           VELMORA_RELEASE_AT_VERIFY: ${{ vars.VELMORA_RELEASE_AT_VERIFY }}
+          VELMORA_SCRUB: ${{ vars.VELMORA_SCRUB }}
+          VELMORA_EVICTION: ${{ vars.VELMORA_EVICTION }}
+          VELMORA_SCRUB_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_INTERVAL_DAYS }}
+          VELMORA_SCRUB_FULL_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_FULL_INTERVAL_DAYS }}
+          VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: ${{ vars.VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK }}
+          VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
+          VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
         run: |
           set -euo pipefail
           python3 -I - wrangler.toml wrangler.deploy.toml <<'PY'
@@ -1124,6 +1156,38 @@ jobs:
           release = os.environ.get("VELMORA_RELEASE_AT_VERIFY", "") or "off"
           if release not in ("off", "on"):
               sys.exit("VELMORA_RELEASE_AT_VERIFY must be unset, off or on")
+          # The scrub and its fence: (Worker variable, value) for each one
+          # that is set, in this order.
+          def days(raw, low, high):
+              return re.fullmatch(r"0|[1-9][0-9]{0,4}", raw) is not None and low <= int(raw) <= high
+          scrub_vars = []
+          scrub = os.environ.get("VELMORA_SCRUB", "") or "off"
+          if scrub not in ("off", "on"):
+              sys.exit("VELMORA_SCRUB must be unset, off or on")
+          if scrub == "on":
+              scrub_vars.append(("SCRUB", "on"))
+          eviction = os.environ.get("VELMORA_EVICTION", "") or "on"
+          if eviction not in ("on", "paused"):
+              sys.exit("VELMORA_EVICTION must be unset, on or paused")
+          if eviction == "paused":
+              scrub_vars.append(("EVICTION", "paused"))
+          for name, raw, low, high, word in (
+              ("SCRUB_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_INTERVAL_DAYS", ""), 1, 3650, None),
+              ("SCRUB_FULL_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_FULL_INTERVAL_DAYS", ""), 1, 3650, "off"),
+              ("SCRUB_AGE_SAMPLE_PER_WEEK", os.environ.get("VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK", ""), 0, 1000, None),
+              ("SCRUB_REPAIRS_PER_RUN", os.environ.get("VELMORA_SCRUB_REPAIRS_PER_RUN", ""), 0, 10000, None),
+          ):
+              if not raw:
+                  continue
+              if raw != word and not days(raw, low, high):
+                  also = f" or {word}" if word else ""
+                  sys.exit(f"VELMORA_{name} must be unset, or a whole number from {low} to {high}{also}")
+              scrub_vars.append((name, raw))
+          retired = os.environ.get("VELMORA_D1_ROLLBACK_RETIRED", "")
+          if retired not in ("", "1"):
+              sys.exit("VELMORA_D1_ROLLBACK_RETIRED must be unset or 1")
+          if retired:
+              scrub_vars.append(("D1_ROLLBACK_RETIRED", "1"))
 
           with open(src, encoding="utf-8") as f:
               lines = f.read().split("\n")
@@ -1196,8 +1260,14 @@ jobs:
               sys.exit("the prod section sets VERIFY_MODE a second time")
           if any(re.match(r"\s*RECORD_LAYOUT\b", lines[i]) for i in range(end)):
               sys.exit("the prod section of the shipped file sets RECORD_LAYOUT")
+          scrub_names = ("SCRUB", "EVICTION", "SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
+                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "D1_ROLLBACK_RETIRED")
+          scrub_key = re.compile(r"""\s*["']?(%s)["']?\s*[.=]""" % "|".join(scrub_names))
+          if any(scrub_key.match(lines[i]) for i in range(end)):
+              sys.exit("the prod section of the shipped file sets a scrub or fence setting")
           shipped_release = 'RELEASE_AT_VERIFY = "off"'
-          subs.append((shipped_release, f'RELEASE_AT_VERIFY = "{release}"'))
+          scrub_lines = "".join(f'\n{name} = "{value}"' for name, value in scrub_vars)
+          subs.append((shipped_release, f'RELEASE_AT_VERIFY = "{release}"' + scrub_lines))
           for placeholder, value in subs:
               hits = [i for i in range(end) if lines[i].strip() == placeholder]
               if len(hits) != 1:
@@ -1253,6 +1323,15 @@ jobs:
               sys.exit("the generated config does not carry the release-at-verify setting that was asked for")
           if prod_vars.get("RECOVERY_COPY_PARALLEL_FRESH") != ("on" if parallel_fresh == "on" else None):
               sys.exit("the generated config does not carry the RECOVERY_COPY_PARALLEL_FRESH setting that was asked for")
+          asked = dict(scrub_vars)
+          if any(prod_vars.get(name) != asked.get(name) for name in scrub_names):
+              sys.exit("the generated config does not carry the scrub and fence settings that were asked for")
+          # The Worker refuses SCRUB on unless its catalogue is PostgreSQL
+          # and the frozen D1 is retired as a rollback target.
+          if scrub == "on" and prod_vars.get("CATALOG_BACKEND") not in ("pg", "pg-frozen"):
+              sys.exit("VELMORA_SCRUB is on and the production CATALOG_BACKEND is not pg or pg-frozen")
+          if scrub == "on" and retired != "1":
+              sys.exit("VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
           # The segment writer is on when one object may have more
           # extents than one record holds. Its records must not get
           # flat names. Absent or empty is the Worker's default, which
@@ -1270,6 +1349,8 @@ jobs:
           with open(dst, "w", encoding="utf-8") as f:
               f.write(text)
           print(f"wrangler.deploy.toml: prod placeholders substituted, prod [build] removed, recovery copy {copy}, verify mode {mode}, release-at-verify {release}")
+          settings = ", ".join(f"{name}={value}" for name, value in scrub_vars) or "none (scrub off, eviction on)"
+          print(f"scrub and fence settings in the generated config: {settings}")
           print(f"record layout in the generated config: {layout}")
           class_list = f" ({','.join(classes)})" if classes else ""
           print(f"extra S3 hosts in the generated config: {len(classes)}{class_list}")
