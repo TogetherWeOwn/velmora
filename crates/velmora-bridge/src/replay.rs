@@ -287,6 +287,22 @@ impl ReplayCursor {
     }
 }
 
+/// A build without the tenancy catalogue cannot replay the tenant
+/// state, so it refuses a cursor within it instead of going on to the
+/// objects: the progress it would record would pass over disables and
+/// tenants that no call restored. The replay goes on on a build that
+/// has it.
+pub const ERR_NO_TENANT_STATE: BridgeError =
+    BridgeError::Invalid("this build does not replay tenant state");
+
+fn tenant_phase_supported(phase: ReplayPhase, tenancy: bool) -> Result<()> {
+    if !tenancy && matches!(phase, ReplayPhase::Disables | ReplayPhase::Tenants) {
+        Err(ERR_NO_TENANT_STATE)
+    } else {
+        Ok(())
+    }
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
@@ -442,26 +458,25 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
     /// or the same place when a conflict was found.
     async fn replay_tenant_state(
         &self,
-        mut cursor: ReplayCursor,
+        cursor: ReplayCursor,
         limits: ReplayLimits,
         report: &mut ReplayReport,
     ) -> Result<std::result::Result<ReplayCursor, ReplayCursor>> {
-        let objects = |c: &ReplayCursor| ReplayCursor {
-            run_ms: c.run_ms,
-            ..ReplayCursor::objects(UnixMs(c.since_ms))
-        };
+        tenant_phase_supported(cursor.phase, cfg!(feature = "tenancy-catalogue"))?;
         #[cfg(not(feature = "tenancy-catalogue"))]
         {
             let _ = (limits, report);
-            if matches!(cursor.phase, ReplayPhase::Disables | ReplayPhase::Tenants) {
-                cursor = objects(&cursor);
-            }
             Ok(Ok(cursor))
         }
         #[cfg(feature = "tenancy-catalogue")]
         {
             use crate::recovery::TENANT_CREATED_PREFIX;
             use crate::tenancy::{replay_disables_page, replay_tenants_page};
+            let objects = |c: &ReplayCursor| ReplayCursor {
+                run_ms: c.run_ms,
+                ..ReplayCursor::objects(UnixMs(c.since_ms))
+            };
+            let mut cursor = cursor;
             // One budget of names for the whole call.
             let mut left = limits.records;
             if cursor.phase == ReplayPhase::Disables {
@@ -1687,6 +1702,33 @@ fn finished(cursor: ReplayCursor, flat: &str) -> ReplayCursor {
         extent: 0,
         name: String::new(),
         ..cursor
+    }
+}
+
+#[cfg(test)]
+mod tenant_phase_tests {
+    use super::*;
+
+    /// A build without the tenancy catalogue refuses a cursor within the
+    /// tenant state, which it cannot replay, and goes on with any other.
+    #[test]
+    fn a_build_without_tenancy_refuses_a_tenant_state_cursor() {
+        for phase in [ReplayPhase::Disables, ReplayPhase::Tenants] {
+            assert!(matches!(
+                tenant_phase_supported(phase, false),
+                Err(BridgeError::Invalid(
+                    "this build does not replay tenant state"
+                ))
+            ));
+            assert!(tenant_phase_supported(phase, true).is_ok());
+        }
+        for phase in [
+            ReplayPhase::Manifests,
+            ReplayPhase::Tombstones,
+            ReplayPhase::Held,
+        ] {
+            assert!(tenant_phase_supported(phase, false).is_ok());
+        }
     }
 }
 

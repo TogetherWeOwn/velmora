@@ -1079,6 +1079,58 @@ async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
     assert!(!cat.restore_pending().await.unwrap());
 }
 
+/// Another call writes a tenant's row between a replay page's presence
+/// lookup and the page's insert: it is the record's row, so no
+/// conflict, and the page counts no insert of its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_another_call_writes_meanwhile_is_not_counted_as_replayed() {
+    let rig = rig_selected();
+    let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
+    roll_back_tenant(&rig, &t.id).await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.stall_exec_matching.set(Some("INSERT INTO tenants"));
+    let limits = ReplayLimits {
+        records: 50,
+        extents: 100,
+    };
+    let mut step = pin!(rig
+        .bridge
+        .replay_step_within(ReplayCursor::start(UnixMs(0)), limits));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            assert!(
+                step.as_mut().poll(cx).is_pending(),
+                "the step ran past its insert"
+            );
+            if sql.stall_exec_matching.get().is_none() {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("the step reached its insert");
+    sql.inner
+        .fixture_exec(
+            "INSERT INTO tenants (id, external_ref, display_name, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, NULL, ?3, ?3)",
+            &[
+                SqlValue::Text(t.id.clone()),
+                SqlValue::Text(REF_A.into()),
+                SqlValue::Int(t.created_at.0),
+            ],
+        )
+        .await
+        .unwrap();
+    sql.selected_exec.release();
+    let r = step.await.unwrap();
+    assert_eq!((r.tenants, r.tenant_conflicts.len()), (0, 0));
+    assert_eq!(rig.bridge.catalog.tenant_get(&t.id).await.unwrap(), Some(t));
+}
+
 /// The drill: a catalogue restored to a point before a tenant create
 /// and before a token disable, then the restore runbook's replay. After
 /// it the tenant is back under its id and the token is refused.

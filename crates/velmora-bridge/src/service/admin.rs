@@ -794,7 +794,20 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
         return Ok(ok(&value));
     }
-    let report = bridge.replay_step(cursor).await.or_internal()?;
+    let report = match bridge.replay_step(cursor).await {
+        Ok(report) => report,
+        Err(BridgeError::Invalid(why)) if matches!(crate::replay::ERR_NO_TENANT_STATE, BridgeError::Invalid(w) if w == why) =>
+        {
+            // Nothing is recorded: the replay goes on on a build that
+            // replays the tenant state.
+            return Err(fail(
+                409,
+                "OperationAborted",
+                "This build does not replay tenant state. Send this cursor to a build with the tenancy catalogue.",
+            ));
+        }
+        Err(e) => return Err(internal(&e)),
+    };
     if !report.tenant_conflicts.is_empty() {
         // No progress is recorded: the replay stays unfinished, and the
         // catalogue closed, until the catalogue is put right.

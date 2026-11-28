@@ -299,7 +299,10 @@ from the tenant's external reference, so a replay gives each tenant back
 the id its buckets are owned by. The management entrypoint serves
 nothing under `MAINTENANCE = "restore"` or while a replay is unfinished.
 This holds for a PostgreSQL point-in-time restore as for D1 (Restore,
-step 2).
+step 2). Start the replay (`since_ms`) and run it to its end on builds
+with the tenancy catalogue: a build without it begins at the objects
+and restores no tenant state, and it answers `409` to a cursor within
+the tenant state, recording nothing.
 
 ## Routine: export
 
@@ -445,12 +448,14 @@ older Worker cannot enforce it on a direct replay call.
         migration role on the branch.
      5. Point both catalogue bindings, `CATALOG_PG_W` (writes) and
         `CATALOG_PG_R` (reads), at the restored branch, the same branch
-        for both, and deploy with maintenance still on. Then step 4 from `T`, to its end
-        with exit status 0 (0 is required here: a `409` with
-        `tenant_conflicts` or any damage stops the procedure with
-        maintenance on).
-     6. Before step 6: for each tenant created after `T`, its
-        reference has its row
+        for both, and deploy with maintenance still on.
+     6. Go on with step 3 (the KEK, if the secret is gone too: the
+        records do not open without it), then step 4 from `T`. Here
+        step 4 must end with exit status 0: a `409` with
+        `tenant_conflicts`, or any damage, stops the procedure with
+        maintenance on.
+     7. After step 4 and before step 6: for each tenant created after
+        `T`, its reference has its row
         (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
         for each management token disabled after `T` its digest has its
         row (`SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 =

@@ -706,7 +706,10 @@ pub async fn replay_tenants_page<C: Catalog, B: BlobStore, K: Kek>(
         // Whether this insert or another wrote the row does not matter
         // here: only whose id the reference has.
         match catalog.tenant_create(&TenantRecorded { record }).await? {
-            Some(outcome) if outcome.tenant().id == *id => page.inserted += 1,
+            // Only this call's insert counts; a row another call wrote
+            // after the lookup is fine, but no work of this one.
+            Some(TenantCreate::Created(t)) if t.id == *id => page.inserted += 1,
+            Some(outcome) if outcome.tenant().id == *id => {}
             _ => page.conflicts.push(id.clone()),
         }
     }
