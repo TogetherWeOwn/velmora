@@ -524,20 +524,6 @@ impl RusqliteSql {
     /// As [`Self::with_schema`], with the usage counters as the migration
     /// leaves them: off, until a recount has run.
     pub fn with_schema_unarmed() -> Result<Self> {
-        let db = Self::with_cutover_schema_unarmed()?;
-        db.apply_local_migrations()?;
-        Ok(db)
-    }
-
-    /// Historical write-meter fixture, including the local twins through
-    /// stage 0006 but not indexes added after the reference measurements.
-    pub fn with_meter_reference_schema_unarmed() -> Result<Self> {
-        let db = Self::with_cutover_schema_unarmed()?;
-        db.apply_meter_reference_twins()?;
-        Ok(db)
-    }
-
-    fn with_cutover_schema_unarmed() -> Result<Self> {
         let db = Self::open_in_memory()?;
         db.apply(MIGRATION_0001)?;
         db.apply(MIGRATION_0002)?;
@@ -563,20 +549,17 @@ impl RusqliteSql {
         db.apply(MIGRATION_0022)?;
         db.apply(MIGRATION_0025)?;
         db.apply(MIGRATION_0026)?;
+        db.apply_local_migrations()?;
         Ok(db)
     }
 
     /// Apply the post-cutover SQLite test twins in order.
     pub fn apply_local_migrations(&self) -> Result<()> {
-        self.apply_meter_reference_twins()?;
-        self.apply(MIGRATION_TENANTS)?;
-        self.apply(MIGRATION_TENANT_INDEXES)
-    }
-
-    fn apply_meter_reference_twins(&self) -> Result<()> {
         self.apply(MIGRATION_BUCKET_CORS)?;
         self.apply(MIGRATION_SCRUB)?;
-        self.apply(MIGRATION_SCRUB_INDEXES)
+        self.apply(MIGRATION_SCRUB_INDEXES)?;
+        self.apply(MIGRATION_TENANTS)?;
+        self.apply(MIGRATION_TENANT_INDEXES)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the

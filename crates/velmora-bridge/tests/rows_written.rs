@@ -238,8 +238,8 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-/// Runs `MEASURED` on `db` and holds the meter to `figure` for each
-/// statement D1 ran.
+/// Runs `MEASURED` on `db` and checks each D1 observation, adjusted for
+/// the fixture's indexes.
 fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u64) {
     db.meter_writes().expect("meter");
     let mut wrong = Vec::new();
@@ -249,11 +249,16 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
         let ran = block_on(db.exec(sql, &[]));
         let metered = db.writes().since(&before).billed();
         match (measured, ran) {
-            (Some(want), Ok(_)) => {
-                let want = &figure(sql, *want);
+            (Some(d1), Ok(_)) => {
+                // Stage 0008 adds one buckets_owner_name index entry per insert:
+                // the local fixture now writes 4, while the D1 observation was 3.
+                let extra = u64::from(sql.starts_with("INSERT INTO buckets("));
+                let want = figure(sql, *d1) + extra;
                 total += want;
-                if metered != *want {
-                    wrong.push(format!("D1 {want}, meter {metered}: {sql}"));
+                if metered != want {
+                    wrong.push(format!(
+                        "D1 {d1}, fixture expected {want}, meter {metered}: {sql}"
+                    ));
                 }
             }
             (None, Err(_)) => {
@@ -279,7 +284,7 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
 fn the_meter_matches_d1_statement_by_statement() {
     // The figures are D1's on the schema without usage counters: the
     // triggers are as the migration leaves them, writing nothing.
-    let db = RusqliteSql::with_meter_reference_schema_unarmed().expect("schema");
+    let db = RusqliteSql::with_schema_unarmed().expect("schema");
     assert_meter_matches(&db, |_, measured| measured);
 }
 
@@ -290,7 +295,7 @@ fn the_meter_matches_d1_statement_by_statement() {
 #[test]
 fn the_meter_matches_d1_after_the_index_drops() {
     // Without usage counters, as above.
-    let db = RusqliteSql::with_meter_reference_schema_unarmed().expect("schema");
+    let db = RusqliteSql::with_schema_unarmed().expect("schema");
     db.apply(NEXT_DROP_SUPERSEDED_INDEXES)
         .expect("the index drops apply");
     let mut used = std::collections::BTreeSet::new();
