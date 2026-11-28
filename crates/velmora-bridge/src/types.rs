@@ -874,6 +874,34 @@ pub struct Tenant {
     pub updated_at: UnixMs,
 }
 
+/// What a tenant create did: inserted the row (`Created`, the
+/// contract's `201`) or found the reference's row there (`Existing`,
+/// `200`). Decided by the insert's own count of changed rows, so of
+/// concurrent creates of one reference exactly one is `Created`.
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TenantCreate {
+    Created(Tenant),
+    Existing(Tenant),
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+impl TenantCreate {
+    pub fn tenant(&self) -> &Tenant {
+        match self {
+            TenantCreate::Created(t) | TenantCreate::Existing(t) => t,
+        }
+    }
+    pub fn into_tenant(self) -> Tenant {
+        match self {
+            TenantCreate::Created(t) | TenantCreate::Existing(t) => t,
+        }
+    }
+    pub fn created(&self) -> bool {
+        matches!(self, TenantCreate::Created(_))
+    }
+}
+
 /// `buckets` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bucket {

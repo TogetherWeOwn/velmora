@@ -216,7 +216,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn tenant_create(
         &self,
         recorded: &crate::tenancy::TenantRecorded,
-    ) -> Result<Option<crate::types::Tenant>> {
+    ) -> Result<Option<crate::types::TenantCreate>> {
         tenancy::tenant_create(self, recorded).await
     }
     #[cfg(feature = "tenancy-catalogue")]

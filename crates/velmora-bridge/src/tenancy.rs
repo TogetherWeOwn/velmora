@@ -50,7 +50,7 @@ use sha2::{Digest, Sha256};
 use crate::config::Maintenance;
 use crate::ports::{BlobStore, Catalog, Kek};
 use crate::recovery::{read, write, TENANT_CREATED_PREFIX, TOKEN_DISABLED_PREFIX};
-use crate::types::{BridgeError, BucketId, Result, Tenant, UnixMs};
+use crate::types::{BridgeError, BucketId, Result, Tenant, TenantCreate, UnixMs};
 
 /// Format version of both records.
 const RECORD_VERSION: u32 = 1;
@@ -366,7 +366,8 @@ pub async fn read_disable_record<B: BlobStore, K: Kek>(
 // ---------------------------------------------------------------------------
 
 /// Creates the tenant of `external_ref`, or adopts the one there is:
-/// the record first, then the row.
+/// the record first, then the row. `Created` only when this call's
+/// insert wrote the row; every other answer is `Existing`.
 ///
 /// - A tenant that the catalogue already holds is answered unchanged.
 ///   Its record is stored again when it is missing or says something
@@ -392,7 +393,7 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
     external_ref: &str,
     display_name: Option<&str>,
     now: UnixMs,
-) -> Result<Tenant> {
+) -> Result<TenantCreate> {
     check_external_ref(external_ref)?;
     check_display_name(display_name)?;
     if catalog.is_frozen() {
@@ -400,7 +401,7 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
     }
     if let Some(row) = catalog.tenant_by_external_ref(external_ref).await? {
         sync_tenant_record(safety, kek, &row).await?;
-        return Ok(row);
+        return Ok(TenantCreate::Existing(row));
     }
     let id = tenant_id_for(external_ref)?;
     let record = match read_tenant_record(safety, kek, &id).await? {
@@ -419,14 +420,14 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
         }
     };
     let recorded = TenantRecorded { record };
-    let row = catalog
+    let outcome = catalog
         .tenant_create(&recorded)
         .await?
         .ok_or(BridgeError::Invalid("tenant id is taken"))?;
-    if TenantCreated::of(&row) != recorded.record {
-        sync_tenant_record(safety, kek, &row).await?;
+    if TenantCreated::of(outcome.tenant()) != recorded.record {
+        sync_tenant_record(safety, kek, outcome.tenant()).await?;
     }
-    Ok(row)
+    Ok(outcome)
 }
 
 /// Stores the record of `row` unless the stored one already says the
@@ -610,8 +611,10 @@ pub async fn replay_tenant_records<C: Catalog, B: BlobStore, K: Kek>(
             let record = read_tenant_record(safety, kek, id)
                 .await?
                 .ok_or(BridgeError::Invalid("tenant record is missing"))?;
+            // Whether this insert or another wrote the row does not
+            // matter here: only whose id the reference has.
             match catalog.tenant_create(&TenantRecorded { record }).await? {
-                Some(row) if row.id == id => out.tenants += 1,
+                Some(outcome) if outcome.tenant().id == id => out.tenants += 1,
                 _ => out.conflicts.push(id.to_owned()),
             }
         }

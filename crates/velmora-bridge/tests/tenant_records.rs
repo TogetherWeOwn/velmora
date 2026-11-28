@@ -5,6 +5,11 @@
 
 mod service_support;
 
+use std::future::Future;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
 use serde_json::{json, Value};
 use service_support::*;
 use velmora_bridge::config::Maintenance;
@@ -25,6 +30,17 @@ fn digest(c: char) -> String {
 }
 
 async fn create(rig: &Rig, external_ref: &str, name: Option<&str>, at: UnixMs) -> Result<Tenant> {
+    Ok(create_outcome(rig, external_ref, name, at)
+        .await?
+        .into_tenant())
+}
+
+async fn create_outcome(
+    rig: &Rig,
+    external_ref: &str,
+    name: Option<&str>,
+    at: UnixMs,
+) -> Result<TenantCreate> {
     let b = &rig.bridge;
     create_tenant(&b.catalog, &b.safety, &b.kek, external_ref, name, at).await
 }
@@ -227,6 +243,94 @@ async fn concurrent_creates_leave_one_tenant_and_a_record_that_matches_it() {
     assert_eq!(a, b);
     assert_eq!(rig.count("tenants"), 1);
     assert_eq!(tenant_record(&rig, &a.id).await, Some(record_of(&a)));
+}
+
+// The contract answers 201 for `Created` and 200 for `Existing`.
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_tenant_is_created_and_a_retry_is_existing() {
+    let rig = rig_selected();
+    let first = create_outcome(&rig, REF_A, Some("Alpha"), rig.now())
+        .await
+        .unwrap();
+    assert!(first.created());
+    let retry = create_outcome(&rig, REF_A, Some("Alpha"), rig.now())
+        .await
+        .unwrap();
+    assert_eq!(retry, TenantCreate::Existing(first.into_tenant()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn of_concurrent_creates_exactly_one_is_created() {
+    let rig = rig_selected();
+    let (a, b, c) = tokio::join!(
+        create_outcome(&rig, REF_A, Some("One"), rig.now()),
+        create_outcome(&rig, REF_A, Some("Two"), UnixMs(rig.now().0 + 7)),
+        create_outcome(&rig, REF_A, None, UnixMs(rig.now().0 + 9)),
+    );
+    let all = [a.unwrap(), b.unwrap(), c.unwrap()];
+    assert_eq!(all.iter().filter(|o| o.created()).count(), 1);
+    assert!(all.iter().all(|o| o.tenant() == all[0].tenant()));
+    assert_eq!(rig.count("tenants"), 1);
+}
+
+/// The race itself: A has passed its lookup and stored the record, and
+/// is held just before its insert; B runs the whole create meanwhile.
+/// B's insert wrote the row, so B is `Created` and A, whose insert then
+/// changes nothing, is `Existing`, although both name the same id.
+#[tokio::test(flavor = "current_thread")]
+async fn the_create_whose_insert_lost_the_race_is_existing() {
+    let rig = rig_selected();
+    let sql = &rig.bridge.catalog.sql;
+    sql.stall_exec_matching.set(Some("INSERT INTO tenants"));
+    let mut a = pin!(create_outcome(&rig, REF_A, Some("A"), rig.now()));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            assert!(a.as_mut().poll(cx).is_pending(), "A ran past its insert");
+            if sql.stall_exec_matching.get().is_none() {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("A reached its insert");
+    assert_eq!(rig.count("tenants"), 0);
+
+    let b = create_outcome(&rig, REF_A, Some("B"), UnixMs(rig.now().0 + 3))
+        .await
+        .unwrap();
+    assert!(b.created());
+
+    sql.selected_exec.release();
+    let a = a.await.unwrap();
+    assert_eq!(a, TenantCreate::Existing(b.tenant().clone()));
+    // A stored its record before B; it now says what B's row says.
+    assert_eq!(
+        tenant_record(&rig, &b.tenant().id).await,
+        Some(record_of(b.tenant()))
+    );
+}
+
+/// The record was stored and the insert never ran (the call failed in
+/// between): the next call inserts the row, so it is the one that
+/// created the tenant.
+#[tokio::test(flavor = "current_thread")]
+async fn the_call_after_a_crash_between_record_and_insert_is_created() {
+    let rig = rig_selected();
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("INSERT INTO tenants", 0));
+    assert!(create_outcome(&rig, REF_A, None, rig.now()).await.is_err());
+    assert!(tenant_record(&rig, &tenant_id_for(REF_A).unwrap())
+        .await
+        .is_some());
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
+    assert!(create_outcome(&rig, REF_A, None, rig.now())
+        .await
+        .unwrap()
+        .created());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -434,6 +538,13 @@ async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
         .mgmt_token_is_disabled(&d2)
         .await
         .unwrap());
+
+    // The replay did not need to know who created the row; a create
+    // of the reference now finds it.
+    assert!(!create_outcome(&rig, REF_B, None, rig.now())
+        .await
+        .unwrap()
+        .created());
 
     // A second replay changes nothing.
     assert_eq!(replay(&rig, 100).await.tenants, 0);

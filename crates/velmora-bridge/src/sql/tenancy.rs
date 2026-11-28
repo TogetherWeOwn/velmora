@@ -8,7 +8,9 @@ use crate::tenancy::{
     check_digest, check_disable_reason, check_display_name, check_external_ref, check_tenant_id,
     check_token_class, DisableRecorded, TenantRecorded,
 };
-use crate::types::{BridgeError, Bucket, Result, Tenant, TenantState, TenantSuspensionMode};
+use crate::types::{
+    BridgeError, Bucket, Result, Tenant, TenantCreate, TenantState, TenantSuspensionMode,
+};
 
 fn tenant_row(row: Row) -> Result<Tenant> {
     let mut cols = Cols::new(row);
@@ -43,11 +45,11 @@ fn tenant_row(row: Row) -> Result<Tenant> {
 pub(super) async fn tenant_create<S: Sql>(
     catalogue: &SqlCatalog<S>,
     recorded: &TenantRecorded,
-) -> Result<Option<Tenant>> {
+) -> Result<Option<TenantCreate>> {
     check_tenant_id(recorded.id())?;
     check_external_ref(recorded.external_ref())?;
     check_display_name(recorded.display_name())?;
-    catalogue
+    let inserted = catalogue
         .sql
         .exec(
             TENANT_CREATE,
@@ -61,7 +63,19 @@ pub(super) async fn tenant_create<S: Sql>(
         .await?;
     // This is a separate statement so it sees the committed winner even
     // when a unique constraint made this insert wait on another create.
-    tenant_lookup(catalogue, TENANT_BY_EXTERNAL_REF, recorded.external_ref()).await
+    let row = tenant_lookup(catalogue, TENANT_BY_EXTERNAL_REF, recorded.external_ref()).await?;
+    Ok(match (inserted, row) {
+        // This insert wrote the reference's row: no other create can
+        // have changed a row of the same reference.
+        (1, Some(row)) => Some(TenantCreate::Created(row)),
+        (0, Some(row)) => Some(TenantCreate::Existing(row)),
+        (0, None) => None,
+        _ => {
+            return Err(BridgeError::Sql(
+                "tenant insert changed an unexpected number of rows".into(),
+            ))
+        }
+    })
 }
 
 pub(super) async fn tenant_get<S: Sql>(

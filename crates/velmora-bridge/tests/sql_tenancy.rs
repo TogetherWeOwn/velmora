@@ -4,7 +4,7 @@ use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::tenancy::{DisableRecorded, TenantRecorded};
 use velmora_bridge::testkit::TestSql;
 use velmora_bridge::{
-    BridgeError, Bucket, BucketId, Catalog, Guard, SqlValue, TenantState, UnixMs,
+    BridgeError, Bucket, BucketId, Catalog, Guard, SqlValue, TenantCreate, TenantState, UnixMs,
 };
 
 const NOW: UnixMs = UnixMs(100);
@@ -23,6 +23,18 @@ async fn create(
     display_name: Option<&str>,
     at: UnixMs,
 ) -> velmora_bridge::Result<Option<velmora_bridge::Tenant>> {
+    Ok(outcome(cat, id, external_ref, display_name, at)
+        .await?
+        .map(TenantCreate::into_tenant))
+}
+
+async fn outcome(
+    cat: &SqlCatalog<TestSql>,
+    id: &str,
+    external_ref: &str,
+    display_name: Option<&str>,
+    at: UnixMs,
+) -> velmora_bridge::Result<Option<TenantCreate>> {
     cat.tenant_create(&TenantRecorded::for_test(
         id,
         external_ref,
@@ -30,6 +42,36 @@ async fn create(
         at,
     ))
     .await
+}
+
+/// The insert's own count of changed rows decides `Created`: the first
+/// insert of a reference, and no other, on either backend.
+#[tokio::test]
+async fn only_the_insert_that_wrote_the_row_is_created() {
+    let cat = catalogue();
+    let first = outcome(&cat, OWNER, "workspace-o", None, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.created());
+    let again = outcome(&cat, OWNER, "workspace-o", Some("Retry"), LATER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, TenantCreate::Existing(first.tenant().clone()));
+    let other_id = outcome(&cat, OTHER_OWNER, "workspace-o", None, LATER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other_id, TenantCreate::Existing(first.into_tenant()));
+
+    let (a, b) = tokio::join!(
+        outcome(&cat, OTHER_OWNER, "workspace-p", Some("A"), NOW),
+        outcome(&cat, OTHER_OWNER, "workspace-p", Some("B"), LATER),
+    );
+    let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
+    assert_eq!(a.tenant(), b.tenant());
+    assert_eq!(usize::from(a.created()) + usize::from(b.created()), 1);
 }
 
 async fn disable(

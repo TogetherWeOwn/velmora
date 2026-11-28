@@ -781,7 +781,7 @@ impl Catalog for MemCatalog {
     async fn tenant_create(
         &self,
         _recorded: &velmora_bridge::tenancy::TenantRecorded,
-    ) -> Result<Option<Tenant>> {
+    ) -> Result<Option<TenantCreate>> {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]

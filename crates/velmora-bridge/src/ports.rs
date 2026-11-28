@@ -768,14 +768,14 @@ pub trait Catalog {
     /// Inserts the tenant its stored record names
     /// ([`crate::tenancy::create_tenant`]), or nothing when a row of
     /// its id or of its reference exists. Answers the row of the
-    /// reference afterwards: the one inserted, the one a concurrent or
-    /// earlier create left, or `None` when another reference holds the
-    /// id.
+    /// reference afterwards, `Created` when this insert changed a row
+    /// and `Existing` when a concurrent or earlier create left it, or
+    /// `None` when another reference holds the id.
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_create(
         &self,
         recorded: &crate::tenancy::TenantRecorded,
-    ) -> Result<Option<crate::types::Tenant>>;
+    ) -> Result<Option<crate::types::TenantCreate>>;
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>>;
     #[cfg(feature = "tenancy-catalogue")]
