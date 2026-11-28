@@ -279,7 +279,7 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
 fn the_meter_matches_d1_statement_by_statement() {
     // The figures are D1's on the schema without usage counters: the
     // triggers are as the migration leaves them, writing nothing.
-    let db = RusqliteSql::with_schema_unarmed().expect("schema");
+    let db = RusqliteSql::with_meter_reference_schema_unarmed().expect("schema");
     assert_meter_matches(&db, |_, measured| measured);
 }
 
@@ -290,7 +290,7 @@ fn the_meter_matches_d1_statement_by_statement() {
 #[test]
 fn the_meter_matches_d1_after_the_index_drops() {
     // Without usage counters, as above.
-    let db = RusqliteSql::with_schema_unarmed().expect("schema");
+    let db = RusqliteSql::with_meter_reference_schema_unarmed().expect("schema");
     db.apply(NEXT_DROP_SUPERSEDED_INDEXES)
         .expect("the index drops apply");
     let mut used = std::collections::BTreeSet::new();
