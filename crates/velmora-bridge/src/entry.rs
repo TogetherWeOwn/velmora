@@ -28,6 +28,15 @@
 //! unknown key (`InvalidAccessKeyId`): it says nothing about whether the
 //! key exists.
 //!
+//! **The management entry point.** `MgmtEntry` in `entry.mjs` sets the
+//! marker to [`MGMT`]. The Worker hands a request that is
+//! [`Entry::Mgmt`] to the management plane (`crate::mgmt`) and never to
+//! the S3 handler; every other request goes to the S3 handler, which has
+//! no `/v1` router. The same two tests apply: the default entrypoint
+//! deletes the marker, and a marker beside an edge header is
+//! [`Entry::Refused`]. [`Entry::Mgmt`] admits no access key: its caller
+//! holds a service token.
+//!
 //! **After a rollback.** An app password's secret is wrapped under its own
 //! AAD domain (`crate::crypto`), which a build from before key kinds
 //! cannot open: on such a build an app password fails closed instead of
@@ -38,6 +47,9 @@ pub const ENTRY_HEADER: &str = "x-velmora-entry";
 
 /// The value of [`ENTRY_HEADER`] that names the WebDAV entry point.
 pub const WEBDAV: &str = "webdav";
+
+/// The value of [`ENTRY_HEADER`] that names the management entry point.
+pub const MGMT: &str = "mgmt";
 
 /// Id prefix of an S3 key minted by the admin API.
 pub const S3_KEY_PREFIX: &str = "AKVL";
@@ -93,6 +105,9 @@ pub enum Entry {
     S3,
     /// The named entrypoint the WebDAV gateway is bound to.
     WebDav,
+    /// The named entrypoint of the management plane (`MgmtEntry`). Served
+    /// by `crate::mgmt` alone; admits no access key.
+    Mgmt,
     /// A request whose marker contradicts itself or its other headers
     /// (a marker beside an edge header, two markers, another value). No
     /// honest request looks like this: the default entrypoint deletes the
@@ -127,14 +142,16 @@ pub fn dropped_header(name: &str) -> bool {
 
 impl Entry {
     /// The entry point of a request with these headers: S3 when there is
-    /// no [`ENTRY_HEADER`]; WebDAV only when exactly one says so and
-    /// nothing says the request came from the edge; [`Entry::Refused`]
-    /// for any other request that carries the marker.
+    /// no [`ENTRY_HEADER`]; WebDAV or the management plane only when
+    /// exactly one says so and nothing says the request came from the
+    /// edge; [`Entry::Refused`] for any other request that carries the
+    /// marker.
     pub fn of(headers: &[(String, String)]) -> Entry {
         let mut marks = headers.iter().filter(|(name, _)| name == ENTRY_HEADER);
         match (marks.next(), marks.next()) {
             (None, _) => Entry::S3,
             (Some((_, value)), None) if value == WEBDAV && !from_edge(headers) => Entry::WebDav,
+            (Some((_, value)), None) if value == MGMT && !from_edge(headers) => Entry::Mgmt,
             _ => Entry::Refused,
         }
     }
@@ -211,6 +228,50 @@ mod tests {
     }
 
     #[test]
+    fn mgmt_only_by_the_marker_and_never_from_the_edge() {
+        assert_eq!(Entry::of(&h(&[(ENTRY_HEADER, MGMT)])), Entry::Mgmt);
+        assert_eq!(
+            Entry::of(&h(&[("host", "mgmt.internal"), (ENTRY_HEADER, MGMT)])),
+            Entry::Mgmt
+        );
+        for edge in [
+            "cf-connecting-ip",
+            "cf-ray",
+            "x-forwarded-for",
+            "cdn-loop",
+            "x-real-ip",
+            "true-client-ip",
+        ] {
+            assert_eq!(
+                Entry::of(&h(&[(ENTRY_HEADER, MGMT), (edge, "1")])),
+                Entry::Refused,
+                "{edge}"
+            );
+        }
+        for value in [
+            "MGMT",
+            " mgmt",
+            "mgmt ",
+            "mgmt, mgmt",
+            "webdav,mgmt",
+            "management",
+        ] {
+            assert_eq!(
+                Entry::of(&h(&[(ENTRY_HEADER, value)])),
+                Entry::Refused,
+                "{value}"
+            );
+        }
+        for pair in [[MGMT, MGMT], [MGMT, WEBDAV], [WEBDAV, MGMT]] {
+            assert_eq!(
+                Entry::of(&h(&[(ENTRY_HEADER, pair[0]), (ENTRY_HEADER, pair[1])])),
+                Entry::Refused
+            );
+        }
+        assert_eq!(Entry::of(&h(&[("X-Velmora-Entry", MGMT)])), Entry::S3);
+    }
+
+    #[test]
     fn each_entry_admits_its_own_kind_only() {
         assert!(Entry::S3.admits("AKVL0000000000000000"));
         assert!(!Entry::S3.admits("APVL0000000000000000"));
@@ -220,6 +281,14 @@ mod tests {
         assert!(!Entry::Refused.admits("AKVL0000000000000000"));
         assert!(!Entry::Refused.admits("APVL0000000000000000"));
         assert!(!Entry::Refused.admits("AKIDTESTKEY000000001"));
+        for akid in [
+            "AKVL0000000000000000",
+            "APVL0000000000000000",
+            "AKIDTESTKEY000000001",
+            "",
+        ] {
+            assert!(!Entry::Mgmt.admits(akid), "{akid}");
+        }
     }
 
     /// The Worker's main module is the wrapper (a revert to the generated
@@ -233,9 +302,12 @@ mod tests {
         assert!(main.contains("export class DavEntry extends WorkerEntrypoint"));
         assert!(main.contains("marked(request, null)"));
         assert!(main.contains("marked(request, WEBDAV)"));
+        assert!(main.contains("export class MgmtEntry extends WorkerEntrypoint"));
+        assert!(main.contains("marked(request, MGMT)"));
         let module = include_str!("../../../workers/s3-bridge/entry-marker.mjs");
         assert!(module.contains(&format!("ENTRY_HEADER = \"{ENTRY_HEADER}\";")));
         assert!(module.contains(&format!("WEBDAV = \"{WEBDAV}\";")));
+        assert!(module.contains(&format!("MGMT = \"{MGMT}\";")));
     }
 
     #[test]

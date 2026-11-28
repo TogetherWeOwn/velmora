@@ -24,6 +24,8 @@ pub mod intents;
 pub mod jobs;
 pub mod jobtable;
 pub mod keepalive;
+#[cfg(feature = "tenancy-catalogue")]
+pub mod mgmt;
 pub mod parity;
 #[cfg(feature = "pg")]
 pub mod pg;

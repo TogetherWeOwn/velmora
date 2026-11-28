@@ -1,5 +1,6 @@
 //! Worker entry: `fetch` -> headers-only precheck -> `Bridge::handle` (S3
-//! and `/_admin`), `queue` -> `Bridge::run_job`, `scheduled` ->
+//! and `/_admin`), or the management plane for a request that came in by
+//! `MgmtEntry` (`mgmt.rs`), `queue` -> `Bridge::run_job`, `scheduled` ->
 //! the start of a pass of the recovery copy when one is due, then
 //! `Bridge::dispatch` (the bounded dispatcher), then, once every 15
 //! minutes, `Bridge::probe_providers` (a provider whose strikes no session
@@ -20,6 +21,7 @@ mod gate;
 mod http;
 mod jobs;
 mod metrics;
+mod mgmt;
 mod nntp;
 mod pgsql;
 mod queue_attempt;
@@ -180,6 +182,12 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 (Math::random() * 4_294_967_296.0) as u32,
             )
         });
+    // A request by the management entry point is answered by the
+    // management plane alone, its early failures too, and never reaches
+    // the S3 handler (`mgmt.rs`).
+    if mgmt::marked(&req) {
+        return mgmt::fetch(req, &env, &request_id).await;
+    }
     let early = |resp: S3Response| {
         let mut resp = resp;
         if admin {

@@ -5,13 +5,14 @@
 //! - [`ACTING_OWNER_REF`]: the member who acts, by `owner_ref`
 //!   ([`crate::ids::valid_owner_ref`]). Required on every write except
 //!   tenant create and a principal create with an empty grant list, and
-//!   on `objects/list` and `objects/presign`. The plane resolves it to a
-//!   principal in the addressed tenant as part of the call: none answers
-//!   `403 acting_principal_unknown`; one that is not `active` answers
-//!   `403 acting_principal_inactive`. If the principal's opening change
-//!   is not yet ready, the plane answers `503 service_unavailable` for an
-//!   opening write, `objects/list` or `objects/presign`, and lets a closing
-//!   call proceed.
+//!   on `objects/list` and `objects/presign`. A value of another form
+//!   answers `400 bad_request` wherever it is sent. The plane records it
+//!   with what the call writes. In the initial release it is not resolved
+//!   to a principal: the plane authorizes per tenant (the tenant in the
+//!   path exists and is `active`, and the token class is the call's), and
+//!   `acting_principal_unknown` and `acting_principal_inactive` are not
+//!   answered. The caller has authenticated the member and chosen the
+//!   tenant they act for.
 //! - [`IDEMPOTENCY_KEY`]: required on every write except
 //!   `objects/presign` ([`crate::ids::valid_idempotency_key`]); missing,
 //!   it answers `400 idempotency_key_required`. See [`crate::idem`].
