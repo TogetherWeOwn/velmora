@@ -512,7 +512,7 @@ impl Rig {
             let bucket = Bucket {
                 id,
                 name: name.to_string(),
-                owner: "owner".to_string(),
+                owner: "admin".to_string(),
                 bdk_wrapped: wrapped.to_vec(),
                 kek_version,
                 disposable: true,
@@ -536,7 +536,7 @@ impl Rig {
             catalog
                 .create_access_key(&AccessKeyRow {
                     access_key_id: akid.to_string(),
-                    principal: format!("principal-{akid}"),
+                    principal: "admin".to_string(),
                     secret_wrapped,
                     kek_version,
                     status: KeyStatus::Active,

@@ -722,6 +722,9 @@ pub enum GrantPut {
     Narrowing,
     /// Nothing was written: the key or the bucket does not exist.
     Lost,
+    /// Nothing was written: the bucket's `owner` is not the key's
+    /// `principal`. A grant never crosses owners.
+    CrossOwner,
 }
 
 /// Outcome of a publication batch. The batch takes the proof of the
@@ -807,8 +810,10 @@ pub trait Catalog {
     async fn create_access_key(&self, k: &AccessKeyRow) -> Result<()>;
     async fn put_grant(&self, akid: &str, bucket: &BucketId, perm: Perm) -> Result<()>;
     /// Sets the key's permission on the bucket in one statement that
-    /// writes only while both the key row and the bucket row exist, and
-    /// never narrows a grant: an `rw` grant is not replaced by `ro`.
+    /// writes only while both the key row and the bucket row exist and
+    /// the bucket's `owner` is the key's `principal` (`CrossOwner`
+    /// otherwise), and never narrows a grant: an `rw` grant is not
+    /// replaced by `ro`.
     /// Revocation and bucket deletion each remove their row and its
     /// grants in one batch, so a grant stored through this is never left
     /// behind by either, whichever commits first.
@@ -862,6 +867,9 @@ pub trait Catalog {
     /// floor is only taken away by the publication that leaves a
     /// generation row.
     async fn delete_bucket(&self, bucket: &Bucket) -> Result<Guard<()>>;
+    /// The buckets an active key holds a grant on whose `owner` is the
+    /// key's `principal` (ListBuckets). A grant across owners is not
+    /// listed: it gives no access.
     async fn buckets_for(&self, akid: &str) -> Result<Vec<Bucket>>;
     async fn access_key(&self, akid: &str) -> Result<Option<AccessKeyRow>>;
     async fn grant(&self, akid: &str, bucket: &BucketId) -> Result<Option<Perm>>;

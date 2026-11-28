@@ -26,6 +26,9 @@ pub const HOST: &str = "s3.test";
 pub const REGION: &str = "auto";
 pub const AKID: &str = "AKIDTESTKEY000000001";
 pub const MIB: usize = 1024 * 1024;
+/// The `owner` of every bucket and the `principal` of every key the rig
+/// makes: the value production rows hold before tenancy (`admin`).
+pub const LEGACY_OWNER: &str = "admin";
 
 /// A secret access key drawn fresh for each test thread, so no test
 /// depends on a fixed credential.
@@ -678,6 +681,8 @@ pub struct FailSql {
     pub overloaded: Cell<u32>,
     /// Every call crosses it first.
     pub trip: Tripwire,
+    /// Catalogue round trips: every `query`, `exec` and `batch` call.
+    pub round_trips: Cell<u32>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -763,6 +768,7 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.round_trips.set(self.round_trips.get() + 1);
         if sql.contains("FROM bucket_cors") || sql.contains("JOIN bucket_cors") {
             self.cors_queries.set(self.cors_queries.get() + 1);
         }
@@ -807,6 +813,7 @@ impl Sql for FailSql {
         call.await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() {
             self.frozen_write_attempts
                 .set(self.frozen_write_attempts.get() + 1);
@@ -829,6 +836,7 @@ impl Sql for FailSql {
         call.await
     }
     async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() && !stmts.is_empty() {
             self.frozen_write_attempts
                 .set(self.frozen_write_attempts.get() + 1);
@@ -1035,6 +1043,7 @@ fn rig_on<N: NntpConnector + 'static>(
                 before_matching: RefCell::new(None),
                 fail_batches: Cell::new(0),
                 overloaded: Cell::new(0),
+                round_trips: Cell::new(0),
             }),
             safety: Blobs {
                 trip,
@@ -1052,8 +1061,13 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
-    /// Creates a bucket with a fresh data key.
+    /// Creates a bucket with a fresh data key, owned by [`LEGACY_OWNER`].
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
+        self.bucket_owned(name, disposable, LEGACY_OWNER).await
+    }
+
+    /// [`Self::bucket`] with another `owner`.
+    pub async fn bucket_owned(&self, name: &str, disposable: bool, owner: &str) -> Bucket {
         let mut rng = SystemRng;
         let seed = sha256(name.as_bytes());
         let id = BucketId::mint(seed[..8].try_into().unwrap());
@@ -1062,7 +1076,7 @@ impl<N: NntpConnector + 'static> Rig<N> {
         let bucket = Bucket {
             id,
             name: name.to_string(),
-            owner: "owner".to_string(),
+            owner: owner.to_string(),
             bdk_wrapped: wrapped.to_vec(),
             kek_version,
             disposable,
@@ -1075,15 +1089,26 @@ impl<N: NntpConnector + 'static> Rig<N> {
         bucket
     }
 
-    /// Stores an access key and returns its signer.
+    /// Stores an access key of [`LEGACY_OWNER`] and returns its signer.
     pub async fn key(&self, akid: &str, secret: &str, status: KeyStatus) -> Signer {
+        self.key_of(akid, secret, status, LEGACY_OWNER).await
+    }
+
+    /// [`Self::key`] with another `principal`.
+    pub async fn key_of(
+        &self,
+        akid: &str,
+        secret: &str,
+        status: KeyStatus,
+        principal: &str,
+    ) -> Signer {
         let (kek_version, secret_wrapped) =
             wrap_secret(&self.bridge.kek, akid, secret.as_bytes(), &mut SystemRng).unwrap();
         self.bridge
             .catalog
             .create_access_key(&AccessKeyRow {
                 access_key_id: akid.to_string(),
-                principal: format!("principal-{akid}"),
+                principal: principal.to_string(),
                 secret_wrapped,
                 kek_version,
                 status,
@@ -1189,6 +1214,11 @@ impl<N: NntpConnector + 'static> Rig<N> {
             .unwrap()
     }
 
+    /// Catalogue round trips made so far (`query`, `exec` and `batch`).
+    pub fn round_trips(&self) -> u32 {
+        self.bridge.catalog.sql.round_trips.get()
+    }
+
     /// Rows in a catalogue table.
     pub fn count(&self, table: &str) -> i64 {
         let rows = self
@@ -1286,6 +1316,20 @@ pub fn presign(signer: &Signer, now: UnixMs, raw_path: &str) -> Req {
 
 /// [`presign`] for another host: the URL is signed for, and sent to, `host`.
 pub fn presign_for(signer: &Signer, now: UnixMs, raw_path: &str, host: &str) -> Req {
+    presign_request(signer, now, Method::Get, raw_path, &[], host)
+}
+
+/// A presigned `method` of `raw_path` with the extra (decoded) query
+/// pairs `extra`, signed at `now` for `host` and valid for an hour. The
+/// payload is unsigned, as a browser upload sends it.
+pub fn presign_request(
+    signer: &Signer,
+    now: UnixMs,
+    method: Method,
+    raw_path: &str,
+    extra: &[(&str, &str)],
+    host: &str,
+) -> Req {
     let (stamp, scope, key) = signer.scope(now);
     let credential = format!("{}/{scope}", signer.akid);
     let mut q: Vec<(String, String)> = [
@@ -1296,6 +1340,7 @@ pub fn presign_for(signer: &Signer, now: UnixMs, raw_path: &str, host: &str) -> 
         ("X-Amz-SignedHeaders", "host"),
     ]
     .iter()
+    .chain(extra)
     .map(|(k, v)| (uri_encode(k, false), uri_encode(v, false)))
     .collect();
     q.sort();
@@ -1304,14 +1349,22 @@ pub fn presign_for(signer: &Signer, now: UnixMs, raw_path: &str, host: &str) -> 
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
-    let canonical = format!("GET\n{raw_path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let verb = match method {
+        Method::Get => "GET",
+        Method::Put => "PUT",
+        Method::Post => "POST",
+        Method::Delete => "DELETE",
+        Method::Head => "HEAD",
+        _ => panic!("presign_request: unsupported method"),
+    };
+    let canonical = format!("{verb}\n{raw_path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
         hex(&sha256(canonical.as_bytes()))
     );
     let signature = hex(&hmac(&key, to_sign.as_bytes()));
     Req {
-        method: Method::Get,
+        method,
         target: format!("{raw_path}?{query}&X-Amz-Signature={signature}"),
         headers: vec![("host".to_string(), host.to_string())],
         body: Vec::new(),

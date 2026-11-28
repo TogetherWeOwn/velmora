@@ -368,6 +368,9 @@ struct OneKey {
     principal: String,
     secret: Option<Zeroizing<Vec<u8>>>,
     perm: Option<Perm>,
+    /// The addressed bucket belongs to another owner than the key's
+    /// principal ([`owned_by`]).
+    foreign: bool,
     /// Set when `authorize` refused a bucket this key has no grant on.
     /// The verifier asks `authorize` only once the signature has
     /// verified, so this is only ever set for an authenticated caller.
@@ -392,14 +395,28 @@ impl Authority for OneKey {
             return method == "GET";
         }
         match self.perm {
-            Some(Perm::Rw) => true,
-            Some(Perm::Ro) => matches!(method, "GET" | "HEAD"),
+            // No grant comes first: to a key without one, a bucket of
+            // another owner does not exist, as any other bucket it holds
+            // no grant on.
             None => {
                 self.no_bucket.set(true);
                 false
             }
+            // A grant across owners gives nothing: `AccessDenied`.
+            Some(_) if self.foreign => false,
+            Some(Perm::Rw) => true,
+            Some(Perm::Ro) => matches!(method, "GET" | "HEAD"),
         }
     }
+}
+
+/// The isolation rule of the S3 path: a key acts only on buckets whose
+/// `owner` is the key's `principal`, whatever grants it holds. Both
+/// values come from rows every request reads anyway (the key row and the
+/// bucket row), so the rule costs no catalogue query. Legacy rows hold
+/// the same value in both (`admin`) and pass as before.
+pub(super) fn owned_by(bucket: &Bucket, principal: &str) -> bool {
+    bucket.owner == principal
 }
 
 /// The access key id the request claims, from the `Authorization` header
@@ -431,7 +448,9 @@ fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
 /// too: signature, then bucket, then permission). To a key, a bucket it
 /// has no grant on does not exist, so no key can probe for the names of
 /// buckets that are not its own. A key that holds a grant too weak for
-/// the operation (read-only, on a write) is `AccessDenied`.
+/// the operation (read-only, on a write) is `AccessDenied`, and so is a
+/// key whose grant names a bucket of another owner ([`owned_by`]): only
+/// a stale or forged grant row gets there, and it gives no access.
 ///
 /// This form is for a request whose failure is not observed; see
 /// [`authenticate_observed`].
@@ -547,6 +566,7 @@ where
         principal: String::new(),
         secret: None,
         perm: None,
+        foreign: false,
         no_bucket: Cell::new(false),
     };
     let mut bucket = None;
@@ -589,6 +609,7 @@ where
                     .map_err(|e| noted(fault, e))?;
             }
             if let Some(b) = &bucket {
+                authority.foreign = !owned_by(b, &authority.principal);
                 authority.perm = bridge
                     .catalog
                     .grant(&authority.akid, &b.id)
