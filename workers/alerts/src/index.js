@@ -62,7 +62,10 @@ function dailyCap(env) {
  * is given back, the next tick retries) or "held" (not due, or capped).
  */
 export async function maybeSend(env, row, now, forMs) {
-  const claim = await store.claimSend(env.STATE, row, now, { forMs, dailyCap: dailyCap(env) });
+  const mailCap = Number(env.MAIL_DAILY_EMAIL_CAP);
+  const claim = await store.claimSend(env.STATE, row, now, {
+    forMs, dailyCap: dailyCap(env), mailDailyCap: Number.isSafeInteger(mailCap) && mailCap > 0 ? mailCap : 10,
+  });
   if (!claim) return "held";
   try {
     await send(env, alertMessage(claim, now, store.gapFor(row, Number(row.sent_in_run ?? 0) + 1)));

@@ -115,11 +115,11 @@ export function reminderGap(sentInRun) {
 
 /**
  * The wait after the `sentInRun`-th email of a row: reminder backoff for
- * cron conditions; one hour for reports (host, ci), each a new event.
+ * cron and mail conditions; one hour for reports (host, ci), each a new event.
  */
 export function gapFor(row, sentInRun) {
   if (row.source === "cron" && row.key.startsWith("recovery-copy-")) return sentInRun <= 0 ? HOUR : DAY;
-  return row.source === "cron" ? reminderGap(sentInRun) : HOUR;
+  return row.source === "cron" || row.source.startsWith("mail:") ? reminderGap(sentInRun) : HOUR;
 }
 
 /**
@@ -128,14 +128,16 @@ export function gapFor(row, sentInRun) {
  * UPDATE, so a cron tick and a report racing for the same key send once.
  * Returns the claimed row (with the number of reports it covers), or null.
  */
-export async function claimSend(db, row, now, { forMs = 0, dailyCap = 30 } = {}) {
+export async function claimSend(db, row, now, { forMs = 0, dailyCap = 30, mailDailyCap = 10 } = {}) {
   if (row.severity !== "page") return null;
   if (now - Number(row.active_since) < forMs) return null;
   const gap = gapFor(row, Number(row.sent_in_run ?? 0));
   // Not due for this key: nothing is held back, whatever the cap.
   if (row.last_sent_at != null && Number(row.last_sent_at) > now - gap) return null;
-  if ((await sentSince(db, now - DAY)) >= dailyCap) {
-    await setMeta(db, "cap_hit_at", now);
+  const isMail = row.source.startsWith("mail:");
+  const kind = isMail ? "mail" : "alert";
+  if ((await sentSince(db, now - DAY, kind)) >= (isMail ? mailDailyCap : dailyCap)) {
+    if (!isMail) await setMeta(db, "cap_hit_at", now);
     return null;
   }
   const claimed = await db
@@ -148,10 +150,10 @@ export async function claimSend(db, row, now, { forMs = 0, dailyCap = 30 } = {})
     )
     // An aggregated mail row can gain occurrences between observation and
     // claim. Leave those pending rather than clearing an uncounted report.
-    .bind(row.key, now, now - gap, row.source.startsWith("mail:") ? Number(row.seen_unsent) : null)
+    .bind(row.key, now, now - gap, isMail ? Number(row.seen_unsent) : null)
     .first();
   if (!claimed) return null;
-  await db.prepare("INSERT INTO sends(at, key, kind) VALUES (?1, ?2, 'alert')").bind(now, row.key).run();
+  await db.prepare("INSERT INTO sends(at, key, kind) VALUES (?1, ?2, ?3)").bind(now, row.key, kind).run();
   // The email carries what the row says now (a report may have replaced
   // the detail after `row` was read), not the older copy.
   return { ...row, ...claimed, covered: Number(row.seen_unsent), prevSentAt: row.last_sent_at ?? null };
@@ -164,7 +166,7 @@ export async function unclaimSend(db, claim, now) {
         "WHERE key = ?1 AND last_sent_at = ?4")
     .bind(claim.key, claim.prevSentAt, claim.covered, now)
     .run();
-  await db.prepare("DELETE FROM sends WHERE key = ?1 AND at = ?2 AND kind = 'alert'").bind(claim.key, now).run();
+  await db.prepare("DELETE FROM sends WHERE key = ?1 AND at = ?2 AND kind IN ('alert', 'mail')").bind(claim.key, now).run();
 }
 
 export async function recordDlq(db, queue, count, sample, now, msgId = null) {
@@ -205,7 +207,7 @@ export async function digestData(db, now) {
       "SELECT key, title, detail, last_seen_at FROM alerts WHERE severity = 'info' AND last_seen_at >= ?1 ORDER BY last_seen_at",
       since,
     ),
-    emailsSent: await sentSince(db, since),
+    emailsSent: (await sentSince(db, since, "alert")) + (await sentSince(db, since, "mail")),
     dlq24h: await dlqSince(db, since),
     dlqSample: (await db.prepare("SELECT sample FROM dlq WHERE at >= ?1 ORDER BY at DESC LIMIT 1").bind(since).first())
       ?.sample,

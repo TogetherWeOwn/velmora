@@ -21,6 +21,7 @@ function fixture(enabled = "on") {
     ALERT_FROM: "alerts@example.invalid",
     INGEST_TOKEN: "fixture-token",
     DAILY_EMAIL_CAP: "1",
+    MAIL_DAILY_EMAIL_CAP: "1",
     MAIL_ALERTS_ENABLED: enabled,
   };
 }
@@ -43,7 +44,7 @@ function entrypoint(env, ctx = { waitUntil() {} }) {
   return new MailAlerts(ctx, env);
 }
 
-test("MailAlerts stores and emails a mail event, sharing the existing cap", async () => {
+test("MailAlerts stores and emails a mail event within its own cap", async () => {
   const env = fixture();
   const service = entrypoint(env);
   const first = await service.fetch(request(event, { "idempotency-key": event.key }));
@@ -72,6 +73,56 @@ test("100 distinct DLQ events coalesce and leave room for a host page", async ()
   assert.equal(host.status, 200);
   assert.equal((await host.json()).emailed, true, "the mail burst must not consume the host page's daily budget");
   assert.equal(env.ALERT_EMAIL.sent.length, 2);
+});
+
+test("mail codes recurring hourly for a day cannot mute a host page", async (t) => {
+  const start = 11 * DAY;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const env = { ...fixture(), DAILY_EMAIL_CAP: "30", MAIL_DAILY_EMAIL_CAP: undefined };
+  const service = entrypoint(env);
+  for (let hour = 0; hour < 24; hour++) {
+    now = start + hour * HOUR;
+    for (const code of ["send_outage", "send_stalled", "send_unknown_error", "send_dlq"]) {
+      const key = `hour-${hour}`;
+      assert.equal((await service.fetch(request({ ...event, source: `mail:${code}`, key }, { "idempotency-key": key }))).status, 200);
+    }
+  }
+  const host = await worker.fetch(request({ ...event, source: "host", key: "after-mail" }, { authorization: `Bearer ${env.INGEST_TOKEN}` }), env);
+  assert.equal((await host.json()).emailed, true, "mail reports cannot spend the host's email budget");
+  assert.equal(await store.sentSince(env.STATE, start, "mail"), 10);
+  assert.equal(await store.sentSince(env.STATE, start, "alert"), 1);
+  assert.equal((await store.digestData(env.STATE, now)).emailsSent, 11);
+});
+
+test("recurring mail reports back off at one, two, four and eight hours", async (t) => {
+  const start = 11 * DAY;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const env = { ...fixture(), DAILY_EMAIL_CAP: "30", MAIL_DAILY_EMAIL_CAP: "100" };
+  const service = entrypoint(env);
+  const emailedAt = [];
+  for (let hour = 0; hour < 24; hour++) {
+    now = start + hour * HOUR;
+    const response = await service.fetch(request({ ...event, key: `hour-${hour}` }));
+    if ((await response.json()).emailed) emailedAt.push(hour);
+  }
+  assert.deepEqual(emailedAt, [0, 1, 3, 7, 15]);
+});
+
+test("failed mail sends give back the mail budget without charging a host page", async (t) => {
+  const now = 11 * DAY;
+  t.mock.method(Date, "now", () => now);
+  const env = { ...fixture(), MAIL_DAILY_EMAIL_CAP: "1" };
+  const service = entrypoint(env);
+  env.ALERT_EMAIL.fail = "FIXTURE_SEND_FAILURE";
+  assert.equal((await (await service.fetch(request())).json()).emailed, false);
+  assert.deepEqual(env.STATE.db.prepare("SELECT kind FROM sends").all(), []);
+  assert.equal((await unsentEvents(env.STATE)).length, 1);
+  env.ALERT_EMAIL.fail = null;
+  assert.equal((await (await service.fetch(request())).json()).emailed, true);
+  assert.equal(env.STATE.db.prepare("SELECT kind FROM sends").get().kind, "mail");
+  assert.equal(await store.sentSince(env.STATE, now, "alert"), 0);
 });
 
 test("concurrent mail occurrences are either covered by the page or remain pending", async () => {
