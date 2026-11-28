@@ -28,6 +28,8 @@ const MAIL_TITLES = new Map(Object.entries({
   delivery_failed: "Mail delivery exhausted its retries",
   delivery_stuck: "Mail delivery is still retrying",
   restore_skipped: "Mailbox restore skipped deliveries with missing mail",
+  restore_refused: "Mailbox restore could not reindex messages within the parser memory bounds",
+  view_refused: "A stored message cannot be shown within the parser memory bounds",
   backup_stale: "Mailbox backup is stale",
   restore_blocked: "Mailbox restore is blocked",
   backup_conflict: "Mailbox state diverged from its backup",

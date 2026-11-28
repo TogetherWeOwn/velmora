@@ -60,6 +60,25 @@ test("MailAlerts stores and emails a mail event within its own cap", async () =>
   assert.equal(env.ALERT_EMAIL.sent.length, 1);
 });
 
+for (const body of [
+  {
+    source: "mail:restore_refused",
+    key: "a".repeat(64),
+    title: "Mailbox restore could not reindex messages within the parser memory bounds",
+  },
+  {
+    source: "mail:view_refused",
+    key: "qp_unsplittable:Message_123",
+    title: "A stored message cannot be shown within the parser memory bounds",
+  },
+]) {
+  test(`MailAlerts accepts ${body.source} from the mail sender`, async () => {
+    const response = await entrypoint(fixture()).fetch(request(body));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { key: body.source, emailed: true });
+  });
+}
+
 test("100 distinct DLQ events coalesce and leave room for a host page", async () => {
   const env = { ...fixture(), DAILY_EMAIL_CAP: "30" };
   const service = entrypoint(env);
@@ -146,8 +165,6 @@ test("mail alert text comes from a fixed event code, never from the request", as
   assert.equal(row.detail, "");
   assert.equal(env.ALERT_EMAIL.sent[0].subject, "[velmora] Outbound mail queue message dead-lettered");
   assert.doesNotMatch(env.ALERT_EMAIL.sent[0].text, /Caller detail/);
-  const unknown = await entrypoint(env).fetch(request({ ...event, source: "mail:not_a_known_event" }));
-  assert.equal(unknown.status, 400);
 });
 
 test("a failed alert write rolls the occurrence key back so a retry can count it", async () => {
@@ -240,6 +257,7 @@ test("MailAlerts refuses the wrong route, source, or idempotency key before writ
     [request(event, {}, "GET"), 404, null],
     [request({ ...event, source: "host" }), 400, "source must be mail:<event>"],
     [request({ ...event, source: "mail:" }), 400, "source must be mail:<event>"],
+    [request({ ...event, source: "mail:not_a_known_event" }), 400, "source must be mail:<event>"],
     [request(event, { "idempotency-key": "different" }), 400, "idempotency key must match key"],
   ];
   for (const [input, status, error] of cases) {
