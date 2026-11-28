@@ -3696,8 +3696,9 @@ async fn rows_written_per_extent() {
         "rows written per packed extent: {}",
         uncounted.0
     );
+    // 22 with the bucket lookup index entry written by the extent insert.
     assert!(
-        uncounted.1 <= 21,
+        uncounted.1 <= 22,
         "rows written per object: {}",
         uncounted.1
     );
@@ -3740,7 +3741,7 @@ async fn rows_written_per_extent_after_the_index_drops() {
         "rows written per packed extent: {}",
         packed.0
     );
-    assert!(packed.1 <= 21, "rows written per object: {}", packed.1);
+    assert!(packed.1 <= 22, "rows written per object: {}", packed.1);
 }
 
 /// Rows written by one PutObject of one extent, the common upload.
@@ -3770,13 +3771,12 @@ async fn rows_written_per_put(dropped: bool) -> u64 {
     written.billed()
 }
 
-/// What an upload writes: 16 rows before this release, 17 while the old
-/// and the new index of the pinned set exist side by side, 14 once the
-/// old ones are dropped.
+/// A PutObject writes 18 rows, including the extent's bucket index entry,
+/// or 15 after the superseded indexes are dropped.
 #[tokio::test(flavor = "current_thread")]
 async fn rows_written_per_put_object() {
-    assert_eq!(rows_written_per_put(false).await, 17);
-    assert_eq!(rows_written_per_put(true).await, 14);
+    assert_eq!(rows_written_per_put(false).await, 18);
+    assert_eq!(rows_written_per_put(true).await, 15);
 }
 
 #[test]

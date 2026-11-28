@@ -396,11 +396,13 @@ mod tests {
     use crate::testkit::TestSql;
 
     const EMPTY_BUCKET: &str = "empty";
-    const CHILDREN: [&str; 2] = ["extents", "uploads"];
-    const BUCKET_DELETE_STATEMENTS: [(&str, &str); 3] = [
-        ("GUARD_EMPTY_BUCKET", GUARD_EMPTY_BUCKET),
-        ("BUCKET_IN_USE", BUCKET_IN_USE),
-        ("DELETE_BUCKET", DELETE_BUCKET),
+    const OBJECT_CHILDREN: &[&str] = &["extents", "uploads"];
+    const CHILDREN: &[&str] = &["extents", "uploads", "grants"];
+    const BUCKET_DELETE_STATEMENTS: [(&str, &str, &[&str]); 4] = [
+        ("GUARD_EMPTY_BUCKET", GUARD_EMPTY_BUCKET, OBJECT_CHILDREN),
+        ("BUCKET_IN_USE", BUCKET_IN_USE, OBJECT_CHILDREN),
+        ("DELETE_BUCKET_GRANTS", DELETE_BUCKET_GRANTS, &["grants"]),
+        ("DELETE_BUCKET", DELETE_BUCKET, CHILDREN),
     ];
 
     #[tokio::test]
@@ -419,7 +421,10 @@ mod tests {
              INSERT INTO extents(id, bucket_id, state, plain_size, cipher_size, media_header, \
                                  plain_md5, plain_sha256, cipher_sha256, safety_state, created_at) \
              SELECT 'extent-' || i, 'other-' || (1 + i % 100), 'staged', 1, 1, ?1, \
-                    ?1, ?1, ?1, 'released', 0 FROM n",
+                    ?1, ?1, ?1, 'held', 0 FROM n",
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 2048) \
+             INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, created_at) \
+             SELECT 'key-' || i, 'owner', ?1, 1, 'active', 0 FROM n",
         ] {
             db.fixture_exec(sql, &blob).await.unwrap();
         }
@@ -427,6 +432,14 @@ mod tests {
             "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
              INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, initiated_at) \
              SELECT 'upload-' || i, 'other-' || (1 + i % 100), 'key', '{}', '{}', 'completed', 0 FROM n",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.fixture_exec(
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 2048) \
+             INSERT INTO grants(access_key_id, bucket_id, perm) \
+             SELECT 'key-' || i, 'other-' || (1 + i % 100), 'ro' FROM n",
             &[],
         )
         .await
@@ -439,17 +452,17 @@ mod tests {
         }
 
         let mut failures = Vec::new();
-        for child in CHILDREN {
+        for &child in CHILDREN {
             db.fixture_exec(&format!("ANALYZE {child}"), &[])
                 .await
                 .unwrap();
         }
-        for (name, sql) in BUCKET_DELETE_STATEMENTS {
+        for (name, sql, children) in BUCKET_DELETE_STATEMENTS {
             let plan = db
                 .fixture_query(&format!("EXPLAIN QUERY PLAN {sql}"), &[text(EMPTY_BUCKET)])
                 .await
                 .unwrap();
-            for child in CHILDREN {
+            for &child in children {
                 // SQLite includes the foreign-key lookups in the DELETE plan.
                 let indexed = plan.iter().any(|row| {
                     matches!(row.last(), Some(SqlValue::Text(line))
@@ -473,11 +486,11 @@ mod tests {
     async fn assert_postgres_bucket_delete_plans(pg: &crate::testkit::TestPostgres) {
         let mut client = pg.client().await.unwrap();
         client
-            .batch_execute("ANALYZE extents, uploads")
+            .batch_execute("ANALYZE extents, uploads, grants")
             .await
             .unwrap();
         let mut failures = Vec::new();
-        for (name, sql) in BUCKET_DELETE_STATEMENTS {
+        for (name, sql, children) in BUCKET_DELETE_STATEMENTS {
             let sql = crate::pg::normalize_statement(sql).unwrap();
             // PostgreSQL's DELETE plan does not show the queries inside the
             // foreign-key triggers. Run the real DELETE in an isolated
@@ -495,7 +508,7 @@ mod tests {
                 .iter()
                 .map(|row| row.get(0))
                 .collect();
-            for child in CHILDREN {
+            for &child in children {
                 let scanned = plan
                     .iter()
                     .any(|line| line.contains(&format!("Seq Scan on {child}")));
@@ -510,7 +523,7 @@ mod tests {
                 }
             }
             if name == "DELETE_BUCKET" {
-                for child in CHILDREN {
+                for &child in children {
                     let row = tx
                         .query_one(
                             "SELECT seq_scan, idx_scan FROM pg_stat_xact_user_tables \
