@@ -29,7 +29,10 @@
 
 pub mod gate;
 pub mod route;
+mod routes;
 pub mod token;
+
+pub use routes::MAX_ACTIVE_KEYS;
 
 /// The wire contract the plane serves.
 pub use velmora_mgmt_types as contract;

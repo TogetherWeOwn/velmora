@@ -150,9 +150,17 @@ pub(super) async fn bucket_in_use<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) 
 /// are one batch: a write commits before it (and this batch either cleans
 /// up CORS or refuses a nonempty bucket) or after it (and finds no bucket).
 pub(super) async fn delete_bucket<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Result<Guard<()>> {
-    let id = || vec![text(b.id.as_str())];
+    delete_bucket_guarded(c, &b.id, guard_bucket_id(b)).await
+}
+
+pub(super) async fn delete_bucket_guarded<S: Sql>(
+    c: &SqlCatalog<S>,
+    bucket: &BucketId,
+    identity_guard: (&'static str, Vec<SqlValue>),
+) -> Result<Guard<()>> {
+    let id = || vec![text(bucket.as_str())];
     let mut stmts = vec![
-        guard_bucket_id(b),
+        identity_guard,
         guard_no_replay(),
         (GUARD_EMPTY_BUCKET, id()),
         (DELETE_BUCKET_GRANTS, id()),

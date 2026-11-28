@@ -73,6 +73,8 @@ mod health;
 mod hot;
 mod hotctl;
 mod intents;
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) mod mgmt;
 mod objects;
 mod outbox;
 mod permits;
@@ -1408,6 +1410,8 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         auth::pg_statements(),
         cors::pg_statements(),
         intents::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        mgmt::pg_statements(),
         objects::pg_statements(),
         publish::pg_statements(),
         reassign::pg_statements(),

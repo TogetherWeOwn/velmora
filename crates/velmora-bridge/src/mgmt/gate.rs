@@ -225,13 +225,13 @@ impl Served {
 }
 
 /// Serves one request that came in by the management entry point: the
-/// gate, then the call's handler. **No handler is built yet** (they come
-/// with the tenant, bucket and key packages): a call that passes the gate
-/// answers `503 service_unavailable` with a long `Retry-After`.
-pub async fn serve<C: Catalog, B: BlobStore>(
-    plane: &Plane<'_, C, B>,
+/// gate, then the call's handler.
+pub async fn serve<S: crate::ports::Sql, B: BlobStore>(
+    plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,
     req: S3Request,
+    now: crate::UnixMs,
+    create: impl AsyncFn(&str, crate::UnixMs) -> crate::Result<(Tenant, bool)>,
 ) -> Served {
     let MgmtConfig::On(hashes) = config else {
         return Served {
@@ -243,7 +243,7 @@ pub async fn serve<C: Catalog, B: BlobStore>(
         Ok(admitted) => {
             let (method, template) = admitted.call.route();
             Served {
-                answer: Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS),
+                answer: super::routes::dispatch(plane.catalog, admitted, now, create).await,
                 route: format!("{method} {template}"),
             }
         }

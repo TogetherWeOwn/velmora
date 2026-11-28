@@ -88,11 +88,14 @@ def main():
     write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}
 
     # Named binding: the positive control, then each answer of the gate.
-    plane("MgmtEntry admits tenant create (confirmed)",
+    plane("MgmtEntry validates tenant create after confirmed admission",
           send("POST", "/v1/tenants", via="mgmt", token=conf, headers=write, body="{}"),
-          503, "service_unavailable", retry_after="3600")
-    plane("MgmtEntry admits a tenant read (standard)",
-          send("GET", t, via="mgmt", token=std), 503, "service_unavailable", retry_after="3600")
+          400, "bad_request")
+    status, headers, body = send("GET", t, via="mgmt", token=std)
+    check("MgmtEntry serves a tenant read (standard)", status == 200 and json.loads(body)["id"] == tenant,
+          (status, body[:300]))
+    check("tenant read: JSON, not stored", headers.get("content-type") == "application/json"
+          and headers.get("cache-control") == "no-store", status)
     plane("standard token on tenant create", send("POST", "/v1/tenants", via="mgmt", token=std, headers=write, body="{}"),
           403, "insufficient_scope")
     no_token = send("GET", t, via="mgmt")
@@ -150,7 +153,8 @@ def main():
 
     # The Worker's own log: wait until the plane's lines are written, then
     # look for every token and digest, whole and in part.
-    want = ["mgmt POST /v1/tenants 503 service_unavailable", "mgmt GET /v1/tenants/{t} 401 unauthenticated",
+    want = ["mgmt POST /v1/tenants 400 bad_request", "mgmt GET /v1/tenants/{t} 200 ",
+            "mgmt GET /v1/tenants/{t} 401 unauthenticated",
             "mgmt POST /v1/tenants/{t}/buckets 400 bad_request", "mgmt - 404 not_found"]
     deadline = time.monotonic() + 60
     while True:
