@@ -38,6 +38,8 @@ const MAIL_TITLES = new Map(Object.entries({
   send_invariant: "A send is held after a release invariant failed",
   handoff_stuck: "An internal delivery handoff keeps failing",
   link_reported: "A file link was reported for abuse",
+  link_confirm_stale: "A file link upload is still unconfirmed",
+  delete_failed: "A file link object could not be deleted for 24 hours",
   send_dlq: "Outbound mail queue message dead-lettered",
   send_outage: "The outbound mail provider is unavailable",
   send_unknown_error: "The outbound mail provider returned an unknown error",

@@ -71,6 +71,16 @@ for (const body of [
     key: "qp_unsplittable:Message_123",
     title: "A stored message cannot be shown within the parser memory bounds",
   },
+  {
+    source: "mail:link_confirm_stale",
+    key: "11111111-1111-4111-8111-111111111111",
+    title: "A file link upload is still unconfirmed",
+  },
+  {
+    source: "mail:delete_failed",
+    key: "22222222-2222-4222-8222-222222222222",
+    title: "A file link object could not be deleted for 24 hours",
+  },
 ]) {
   test(`MailAlerts accepts ${body.source} from the mail sender`, async () => {
     const response = await entrypoint(fixture()).fetch(request(body));
