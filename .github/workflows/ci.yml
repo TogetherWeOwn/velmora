@@ -405,9 +405,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
-    # Measured local suite time and hosted test slowdown imply ~47 minutes plus build,
-    # plus the write-transport comparison step (4.5 min locally at 8 threads).
     timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
       postgres:
         image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
@@ -428,17 +428,6 @@ jobs:
           persist-credentials: false
       - name: Check D1 baseline migration coverage
         run: workers/s3-bridge/ops/pg-migrate.sh --check-migrations
-      # Fresh and import-mode migrations, the D1 parity gate (--verify) and
-      # the shared SQLite/PostgreSQL trigger fixture (--test), each in a
-      # disposable schema of the service database.
-      - name: Migrate, verify and run the trigger fixture on PostgreSQL
-        env:
-          PGHOST: 127.0.0.1
-          PGPORT: ${{ job.services.postgres.ports[5432] }}
-          PGUSER: postgres
-          PGDATABASE: velmora_test
-          VELMORA_TEST_PG_MIGRATE: "1"
-        run: python3 -I workers/s3-bridge/tools/test_pg_migrate.py -v
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -446,10 +435,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-bridge-postgres
+          shared-key: bridge-postgres
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Exercise the PostgreSQL catalogue and check SQL coverage
         env:
-          VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/velmora_test?sslmode=disable
+          VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
         run: |
           set -euo pipefail
           VELMORA_PG_STATEMENTS_DIR="$(mktemp -d "${RUNNER_TEMP}/velmora-pg-statements.XXXXXX")"
@@ -458,20 +448,103 @@ jobs:
           coverage=0
           cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --tests --no-fail-fast -- --test-threads=4 || suite=$?
           cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --test pg_statements catalog_statement_coverage -- --ignored --exact --nocapture || coverage=$?
+          (( suite == 0 && coverage == 0 ))
+
+  bridge-postgres-differential:
+    name: bridge PostgreSQL differential
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    services:
+      postgres:
+        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
+        env:
+          # Disposable service for untrusted PRs; no repository credentials.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: velmora_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d velmora_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-bridge-postgres
+          shared-key: bridge-postgres
+          save-if: false
+      - name: Compare PostgreSQL write transports
+        env:
+          VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
+        run: |
+          : "${VELMORA_TEST_PG_URL:?}"
+          set -euo pipefail
+          VELMORA_PG_STATEMENTS_DIR="$(mktemp -d "${RUNNER_TEMP}/velmora-pg-statements.XXXXXX")"
+          export VELMORA_PG_STATEMENTS_DIR
           # Every write of these suites also runs, rolled back, on both write
           # transports (typed and one message), with its own values and with
           # NULL in every position; any difference fails. Three tests compare
           # identity-sequence order between two fixtures, which the extra
-          # rolled-back inserts shift; they run in the suite above.
-          differential=0
+          # rolled-back inserts shift; they run in bridge PostgreSQL tests.
           VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record \
             --test sql_objects --test sql_outbox --test sql_permits --test sql_uploads --test sql_publish \
             --test sql_hot --test multipart --test conditional_writes --test usage --test gate_permits \
             --no-fail-fast -- --test-threads=4 \
             --skip a_replay_leaves_the_rows_the_per_extent_statements_left \
             --skip complete_leaves_the_rows_the_per_extent_statements_left \
-            --skip unread_plans_are_read_in_runs_bounded_by_their_bytes || differential=$?
-          (( suite == 0 && coverage == 0 && differential == 0 ))
+            --skip unread_plans_are_read_in_runs_bounded_by_their_bytes
+          if ! compgen -G "$VELMORA_PG_STATEMENTS_DIR/*.jsonl" > /dev/null; then
+            echo "PostgreSQL differential tests did not record any statements" >&2
+            exit 1
+          fi
+
+  bridge-postgres-migrations:
+    name: bridge PostgreSQL migrations
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
+        env:
+          # Disposable service for untrusted PRs; no repository credentials.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: velmora_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d velmora_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Fresh and import-mode migrations, the D1 parity gate (--verify) and
+      # the shared SQLite/PostgreSQL trigger fixture (--test), each in a
+      # disposable schema of the service database.
+      - name: Migrate, verify and run the trigger fixture on PostgreSQL
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGUSER: postgres
+          PGDATABASE: velmora_test
+          VELMORA_TEST_PG_MIGRATE: "1"
+        run: python3 -I workers/s3-bridge/tools/test_pg_migrate.py -v
 
   # The S3 Worker bundle: wasm clippy with the request-target lint
   # (workers/s3-bridge/clippy.toml bans worker::Request::url), worker-build,
@@ -735,7 +808,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [rust-test, rust-test-features, rust-wasm, rust-worker-pinned-tls, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, worker-build, worker-e2e, console-test, alerts-test]
+    needs: [rust-test, rust-test-features, rust-wasm, rust-worker-pinned-tls, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -748,7 +821,7 @@ jobs:
           # says bridge=false; the filter job itself must succeed.
           if ! jq -e --arg event "$CI_EVENT_NAME" --arg bridge "$BRIDGE" '
             . as $n |
-            ["bridge-native", "bridge-postgres", "worker-build", "worker-e2e"] as $filtered |
+            ["bridge-native", "bridge-postgres", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build", "worker-e2e"] as $filtered |
             ($n | length) > 1 and
             $n["public-pr-security"].result == (if $event == "pull_request" then "success" else "skipped" end) and
             $n.changes.result == "success" and
