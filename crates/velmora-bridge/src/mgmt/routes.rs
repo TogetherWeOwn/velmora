@@ -1,7 +1,13 @@
 //! Management catalogue routes, reached only after the entrypoint gate.
+//!
+//! In the initial release, `DELETE …/buckets/{b}` only removes pristine
+//! buckets. A bucket with retained history answers `409 bucket_not_empty`
+//! even when it has no live objects. The plane keeps that history so a
+//! recovery replay cannot recreate a deleted bucket, as on the S3 path.
 
 use serde::Serialize;
 use velmora_mgmt_types::{
+    ids::MAX_SAFE_INTEGER,
     position::{NamePosition, ObjectPosition},
     query::{BucketQuery, List},
     wire::{self, parse_request},
@@ -38,6 +44,19 @@ async fn run<S: Sql>(
     now: UnixMs,
     create: impl AsyncFn(&str, UnixMs) -> CatalogueResult<(Tenant, bool)>,
 ) -> Result<Answer, Code> {
+    if !admitted.query.is_empty()
+        && matches!(
+            admitted.call,
+            Call::TenantCreate
+                | Call::TenantRead { .. }
+                | Call::BucketRead { .. }
+                | Call::BucketDelete { .. }
+                | Call::Usage { .. }
+                | Call::ObjectList { .. }
+        )
+    {
+        return Err(Code::BadRequest);
+    }
     if admitted.call == Call::TenantCreate {
         let input: wire::TenantCreate = parse_request(&admitted.body)?;
         if input
@@ -87,6 +106,9 @@ async fn run<S: Sql>(
             json(200, &bucket_answer(owned(catalog, owner, &bucket).await?)?)
         }
         Call::BucketDelete { bucket, .. } => {
+            // The initial release deletes only pristine buckets. Retained
+            // history would let a replay recreate a retired bucket, so it
+            // preserves that history and returns bucket_not_empty instead.
             let row = owned(catalog, owner, &bucket).await?;
             match from_store(catalog.mgmt_delete_bucket(owner, &row).await)? {
                 Guard::Applied(()) => Ok(Answer {
@@ -113,20 +135,21 @@ async fn run<S: Sql>(
             let (rows, next) = bucket_page(catalog, owner, &List::parse(&admitted.query)?).await?;
             let items = rows
                 .into_iter()
-                .map(|row| wire::BucketUsage {
-                    bucket_id: row.id.to_string(),
-                    bucket: row.name,
-                    stored_bytes: row.bytes,
-                    object_count: row.objects,
-                    as_of_ms,
+                .map(|row| {
+                    Ok(wire::BucketUsage {
+                        bucket_id: row.id.to_string(),
+                        bucket: row.name,
+                        stored_bytes: safe_integer(row.bytes)?,
+                        object_count: safe_integer(row.objects)?,
+                        as_of_ms,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, Code>>()?;
             json(200, &wire::Page { items, next })
         }
         Call::ObjectList { .. } => {
             let input: wire::ObjectList = parse_request(&admitted.body)?;
-            let bucket = owned(catalog, owner, &input.bucket_id).await?;
-            json(200, &list_objects(catalog, owner, bucket, input).await?)
+            json(200, &list_objects(catalog, owner, input).await?)
         }
         // Bucket create needs durable reservations. Keep the admitted but
         // unimplemented answer until that handler and its port are added.
@@ -138,8 +161,14 @@ fn from_store<T>(result: CatalogueResult<T>) -> Result<T, Code> {
     result.map_err(|_| Code::ServiceUnavailable)
 }
 
+fn safe_integer(value: u64) -> Result<u64, Code> {
+    (value <= MAX_SAFE_INTEGER)
+        .then_some(value)
+        .ok_or(Code::InternalError)
+}
+
 fn timestamp(instant: UnixMs) -> Result<u64, Code> {
-    u64::try_from(instant.0).map_err(|_| Code::ServiceUnavailable)
+    safe_integer(u64::try_from(instant.0).map_err(|_| Code::InternalError)?)
 }
 
 fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> {
@@ -183,8 +212,8 @@ fn bucket_answer(row: OwnedBucket) -> Result<wire::Bucket, Code> {
         id: row.id.to_string(),
         name: row.name,
         created_at_ms: timestamp(row.created_at)?,
-        stored_bytes: row.bytes,
-        object_count: row.objects,
+        stored_bytes: safe_integer(row.bytes)?,
+        object_count: safe_integer(row.objects)?,
     })
 }
 
@@ -230,34 +259,11 @@ async fn tenant_usage<S: Sql>(
     owner: &str,
     now: UnixMs,
 ) -> Result<wire::Usage, Code> {
-    // Exact totals without an operator-wide aggregate or an unbounded SQL
-    // statement. Each batch is a seek on (owner, name) with usage PK probes.
-    const BATCH: u32 = 256;
-    let (mut stored_bytes, mut object_count) = (0u64, 0u64);
-    let mut after = String::new();
-    loop {
-        let rows = from_store(catalog.mgmt_bucket_page(owner, &after, BATCH).await)?;
-        for row in &rows {
-            stored_bytes = stored_bytes
-                .checked_add(row.bytes)
-                .ok_or(Code::ServiceUnavailable)?;
-            object_count = object_count
-                .checked_add(row.objects)
-                .ok_or(Code::ServiceUnavailable)?;
-        }
-        if rows.len() < BATCH as usize {
-            break;
-        }
-        after = rows
-            .into_iter()
-            .last()
-            .ok_or(Code::ServiceUnavailable)?
-            .name;
-    }
+    let (stored_bytes, object_count) = from_store(catalog.mgmt_usage_total(owner).await)?;
     Ok(wire::Usage {
         as_of_ms: timestamp(now)?,
-        stored_bytes,
-        object_count,
+        stored_bytes: safe_integer(stored_bytes)?,
+        object_count: safe_integer(object_count)?,
         storage_limit_bytes: None,
         upload_24h: None,
         downloads: None,
@@ -268,7 +274,6 @@ async fn tenant_usage<S: Sql>(
 async fn list_objects<S: Sql>(
     catalog: &SqlCatalog<S>,
     owner: &str,
-    bucket: OwnedBucket,
     input: wire::ObjectList,
 ) -> Result<wire::ObjectPage, Code> {
     let (after, skip_prefix) = match input
@@ -286,7 +291,7 @@ async fn list_objects<S: Sql>(
         catalog
             .mgmt_list_owned(
                 owner,
-                &bucket.id,
+                &input.bucket_id,
                 &ListQuery {
                     prefix: input.prefix.unwrap_or_default(),
                     delimiter: input.delimiter,
@@ -296,26 +301,22 @@ async fn list_objects<S: Sql>(
                 },
             )
             .await,
-    )?;
-    let next = if page.next.is_some() {
-        match (page.entries.last(), page.common_prefixes.last()) {
-            (Some(entry), Some(prefix)) if entry.key.as_bytes() < prefix.as_bytes() => {
-                Some(ObjectPosition::Prefix(prefix.clone()).encode())
-            }
-            (Some(entry), _) => Some(ObjectPosition::Key(entry.key.clone()).encode()),
-            (None, Some(prefix)) => Some(ObjectPosition::Prefix(prefix.clone()).encode()),
-            (None, None) => return Err(Code::ServiceUnavailable),
-        }
-    } else {
-        None
-    };
+    )?
+    .ok_or(Code::BucketNotFound)?;
+    // The ordered walk records the last item actually returned, not its
+    // lookahead row or the last raw object below a common prefix.
+    let next = page.next.map(|last| {
+        last.skip_prefix
+            .map_or(ObjectPosition::Key(last.after), ObjectPosition::Prefix)
+            .encode()
+    });
     let objects = page
         .entries
         .into_iter()
         .map(|row| {
             Ok(wire::ObjectEntry {
                 key: row.key,
-                size_bytes: row.size,
+                size_bytes: safe_integer(row.size)?,
                 last_modified_ms: timestamp(row.last_modified)?,
             })
         })

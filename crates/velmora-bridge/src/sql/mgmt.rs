@@ -4,7 +4,8 @@ use crate::ports::{Guard, Row, Sql, SqlValue};
 use crate::types::{BucketId, ListPage, ListQuery, Result, UnixMs};
 
 use super::auth;
-use super::objects::{self, text, Cols};
+use super::mgmt_objects;
+use super::objects::{text, Cols};
 use super::SqlCatalog;
 
 pub(crate) struct OwnedBucket {
@@ -74,13 +75,24 @@ impl<S: Sql> SqlCatalog<S> {
         rows.into_iter().map(bucket).collect()
     }
 
+    /// Read the owner range and its counters from one database snapshot.
+    pub(crate) async fn mgmt_usage_total(&self, owner: &str) -> Result<(u64, u64)> {
+        let rows = self.sql.query(USAGE_TOTAL, &[text(owner)]).await?;
+        let mut cols = Cols::new(
+            rows.into_iter()
+                .next()
+                .ok_or_else(|| crate::BridgeError::Sql("mgmt usage total missing".into()))?,
+        );
+        Ok((cols.num()?, cols.num()?))
+    }
+
     pub(crate) async fn mgmt_list_owned(
         &self,
         owner: &str,
-        bucket: &BucketId,
+        bucket: &str,
         query: &ListQuery,
-    ) -> Result<ListPage> {
-        objects::list_owned(self, owner, bucket, query).await
+    ) -> Result<Option<ListPage>> {
+        mgmt_objects::list(self, owner, bucket, query).await
     }
 
     pub(crate) async fn mgmt_delete_bucket(
@@ -124,6 +136,14 @@ const PAGE: &str = "SELECT b.id, b.name, b.created_at, \
     COALESCE((SELECT u.live_objects FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = b.id), 0) \
     FROM (SELECT id, name, created_at FROM buckets WHERE owner = ?1 AND name > ?2 \
           ORDER BY name LIMIT ?3) b ORDER BY b.name";
+// Each aggregate feeds from one owner-index range. The scalar subqueries
+// prevent PostgreSQL choosing a full usage-table hash join, and keep the
+// SUMs (both fields and every bucket) in a single database snapshot.
+const USAGE_TOTAL: &str = "SELECT CAST(COALESCE(SUM((SELECT u.live_bytes FROM usage_buckets u \
+     WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT), \
+     CAST(COALESCE(SUM((SELECT u.live_objects FROM usage_buckets u \
+     WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT) \
+     FROM buckets b WHERE b.owner = ?1";
 const GUARD_OWNER: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
     (SELECT 1 FROM buckets WHERE owner = ?1 AND id = ?2 AND name = ?3)";
 
@@ -133,9 +153,9 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (BY_ID, "TT"),
         (BY_NAME, "TT"),
         (PAGE, "TTI"),
+        (USAGE_TOTAL, "T"),
         (GUARD_OWNER, "TTT"),
-        (objects::LIST_OWNED_OBJECTS_PG, "TTTIT"),
-        (objects::LIST_OWNED_OBJECTS_BELOW_PG, "TTTITT"),
+        (mgmt_objects::OBJECT_PAGE_PG, "TTTTIITTTT"),
     ])
 }
 
@@ -209,9 +229,16 @@ mod tests {
                 skip_prefix: None,
                 max_keys: 3,
             };
-            let vacant = cat.mgmt_list_owned(OWNER, &snapshot.id, &q).await.unwrap();
-            let visible = cat.mgmt_list_owned(OTHER, &snapshot.id, &q).await.unwrap();
-            assert!(vacant.entries.is_empty());
+            let vacant = cat
+                .mgmt_list_owned(OWNER, snapshot.id.as_str(), &q)
+                .await
+                .unwrap();
+            let visible = cat
+                .mgmt_list_owned(OTHER, snapshot.id.as_str(), &q)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(vacant.is_none());
             assert_eq!(visible.entries[0].key, "private/file");
         }
     }
@@ -274,6 +301,13 @@ mod tests {
                 "buckets_owner_name",
             ),
             (
+                "usage-total",
+                USAGE_TOTAL,
+                vec![text("owner-1")],
+                "buckets_owner_name",
+                "buckets_owner_name",
+            ),
+            (
                 "delete-owner-guard",
                 GUARD_OWNER,
                 vec![text("owner-1"), text("bucket-id-1"), text("bucket-name-1")],
@@ -314,58 +348,142 @@ mod tests {
                 assert!(plan.contains(usage_index), "{label}: {plan}");
             }
         }
-        for (label, statement, bind) in [
+        let (explain, statement, indexes) = if TestSql::postgres_selected() {
             (
-                "objects-open-range",
-                if TestSql::postgres_selected() {
-                    objects::LIST_OWNED_OBJECTS_PG
-                } else {
-                    objects::LIST_OWNED_OBJECTS
-                },
-                vec![
-                    text("bucket-id-1"),
-                    text(""),
-                    text(""),
-                    SqlValue::Int(10),
-                    text("owner-1"),
-                ],
-            ),
+                "EXPLAIN (COSTS OFF)",
+                mgmt_objects::OBJECT_PAGE_PG,
+                ["objects_pkey", "generations_pkey", "buckets_pkey"],
+            )
+        } else {
             (
-                "objects-bounded-range",
-                if TestSql::postgres_selected() {
-                    objects::LIST_OWNED_OBJECTS_BELOW_PG
-                } else {
-                    objects::LIST_OWNED_OBJECTS_BELOW
-                },
-                vec![
-                    text("bucket-id-1"),
-                    text("keys/"),
-                    text(""),
-                    SqlValue::Int(10),
-                    text("keys0"),
-                    text("owner-1"),
+                "EXPLAIN QUERY PLAN",
+                mgmt_objects::OBJECT_PAGE,
+                [
+                    "SEARCH o USING PRIMARY KEY (bucket_id=? AND key>",
+                    "sqlite_autoindex_generations_1",
+                    "sqlite_autoindex_buckets_1",
                 ],
-            ),
+            )
+        };
+        let params = mgmt_objects::list_params(
+            "owner-1",
+            "bucket-id-1",
+            &ListQuery {
+                prefix: "keys/".into(),
+                delimiter: Some("/".into()),
+                after: None,
+                skip_prefix: None,
+                max_keys: 10,
+            },
+        );
+        let plan = plan(&db, explain, statement, &params).await;
+        println!("objects-owned-page\n{plan}");
+        assert!(!plan.contains("Seq Scan on objects"), "{plan}");
+        for index in indexes {
+            assert!(
+                plan.contains(index),
+                "objects-owned-page did not use {index}: {plan}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "run against the schema with bucket_id indexes on extents, uploads and grants"]
+    async fn pristine_bucket_delete_requires_bucket_fk_indexes() {
+        let db = TestSql::with_schema().unwrap();
+        db.fixture_exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2048) \
+             INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
+             SELECT 'used-' || i, 'used-name-' || i, 'owner', ?1, 1, 1 FROM n \
+             UNION ALL SELECT 'pristine', 'pristine-name', 'owner', ?1, 1, 1",
+            &[SqlValue::Blob(vec![0])],
+        )
+        .await
+        .unwrap();
+        db.fixture_exec(
+            "INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, initiated_at) \
+             SELECT 'upload-' || id, id, 'old', '{}', '{}', 'aborted', 1 FROM buckets WHERE id <> 'pristine'",
+            &[],
+        ).await.unwrap();
+        db.fixture_exec(
+            "INSERT INTO extents(id, bucket_id, state, plain_size, cipher_size, media_header, \
+              plain_md5, plain_sha256, cipher_sha256, safety_state, created_at) \
+             SELECT 'extent-' || id, id, 'staged', 1, 1, ?1, ?1, ?1, ?1, 'held', 1 \
+             FROM buckets WHERE id <> 'pristine'",
+            &[SqlValue::Blob(vec![0])],
+        )
+        .await
+        .unwrap();
+        db.fixture_exec(
+            "INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, created_at) \
+             SELECT 'key-' || id, 'owner', ?1, 1, 'disabled', 1 FROM buckets WHERE id <> 'pristine'",
+            &[SqlValue::Blob(vec![0])],
+        ).await.unwrap();
+        db.fixture_script(
+            "INSERT INTO grants(access_key_id, bucket_id, perm) \
+            SELECT 'key-' || id, id, 'rw' FROM buckets WHERE id <> 'pristine'; \
+            ANALYZE buckets; ANALYZE extents; ANALYZE uploads; ANALYZE grants;",
+        )
+        .unwrap();
+        let pg = TestSql::postgres_selected();
+        let explain = if pg {
+            "EXPLAIN (COSTS OFF)"
+        } else {
+            "EXPLAIN QUERY PLAN"
+        };
+        let args = [text("pristine")];
+        let guard = plan(&db, explain, auth::GUARD_EMPTY_BUCKET, &args).await;
+        let in_use = plan(&db, explain, auth::BUCKET_IN_USE, &args).await;
+        let delete = plan(&db, explain, auth::DELETE_BUCKET, &args).await;
+        let grants = plan(&db, explain, auth::DELETE_BUCKET_GRANTS, &args).await;
+        let cors = plan(&db, explain, super::super::cors::DELETE_BUCKET_CORS, &args).await;
+        let (replay, params) = super::super::replay::guard_no_replay();
+        let replay = plan(&db, explain, replay, &params).await;
+        let owner = plan(
+            &db,
+            explain,
+            GUARD_OWNER,
+            &[text("owner"), text("pristine"), text("pristine-name")],
+        )
+        .await;
+        for (label, query) in [
+            ("guard-owner", &owner),
+            ("guard-no-replay", &replay),
+            ("guard-empty-bucket", &guard),
+            ("bucket-in-use", &in_use),
+            ("delete-grants", &grants),
+            ("delete-cors", &cors),
+            ("delete-bucket", &delete),
         ] {
-            let (explain, indexes) = if TestSql::postgres_selected() {
-                (
-                    "EXPLAIN (COSTS OFF)",
-                    ["objects_pkey", "generations_pkey", "buckets_pkey"],
-                )
-            } else {
-                (
-                    "EXPLAIN QUERY PLAN",
-                    [
-                        "SEARCH o USING PRIMARY KEY (bucket_id=? AND key>",
-                        "sqlite_autoindex_generations_1",
-                        "sqlite_autoindex_buckets_1",
-                    ],
-                )
-            };
-            let plan = plan(&db, explain, statement, &bind).await;
-            println!("{label}\n{plan}");
-            for index in indexes {
-                assert!(plan.contains(index), "{label} did not use {index}: {plan}");
+            println!("{label}\n{query}");
+            for table in ["extents", "uploads", "grants"] {
+                assert!(!query.contains(&format!("Seq Scan on {table}")), "{query}");
+                assert!(!query.contains(&format!("SCAN {table}")), "{query}");
+            }
+        }
+        for query in [&guard, &in_use] {
+            for index in ["extents_by_bucket", "uploads_by_bucket"] {
+                assert!(query.contains(index), "{query}");
+            }
+        }
+        assert!(grants.contains("grants_by_bucket"), "{grants}");
+        if pg {
+            assert!(delete.contains("buckets_pkey"), "{delete}");
+            // PostgreSQL EXPLAIN DELETE does not expand FK trigger plans.
+            // Explain the same reference probes for each affected table.
+            for (table, sql) in [
+                ("uploads", "SELECT 1 FROM ONLY uploads x WHERE ?1 OPERATOR(pg_catalog.=) x.bucket_id FOR KEY SHARE OF x"),
+                ("extents", "SELECT 1 FROM ONLY extents x WHERE ?1 OPERATOR(pg_catalog.=) x.bucket_id FOR KEY SHARE OF x"),
+                ("grants", "SELECT 1 FROM ONLY grants x WHERE ?1 OPERATOR(pg_catalog.=) x.bucket_id FOR KEY SHARE OF x"),
+            ] {
+                let probe = plan(&db, explain, sql, &args).await;
+                println!("foreign-key-probe-{table}\n{probe}");
+                assert!(!probe.contains(&format!("Seq Scan on {table}")), "{probe}");
+                assert!(probe.contains(&format!("{table}_by_bucket")) && probe.contains("Index Cond:") && probe.contains("bucket_id"), "{probe}");
+            }
+        } else {
+            for index in ["extents_by_bucket", "uploads_by_bucket", "grants_by_bucket"] {
+                assert!(delete.contains(index), "{delete}");
             }
         }
     }

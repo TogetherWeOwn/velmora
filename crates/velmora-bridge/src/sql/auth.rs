@@ -319,7 +319,8 @@ const BUCKET_BY_NAME: &str =
     "SELECT id, name, owner, bdk_wrapped, kek_version, disposable, created_at \
              FROM buckets WHERE name = ?1";
 
-const BUCKET_IN_USE: &str = "SELECT EXISTS (SELECT 1 FROM generations WHERE bucket_id = ?1) \
+pub(super) const BUCKET_IN_USE: &str =
+    "SELECT EXISTS (SELECT 1 FROM generations WHERE bucket_id = ?1) \
                  OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?1) \
                  OR EXISTS (SELECT 1 FROM key_floors WHERE bucket_id = ?1) \
                  OR EXISTS (SELECT 1 FROM uploads WHERE bucket_id = ?1) \
@@ -328,16 +329,16 @@ const BUCKET_IN_USE: &str = "SELECT EXISTS (SELECT 1 FROM generations WHERE buck
 const GUARD_BUCKET_ID: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
                    (SELECT 1 FROM buckets WHERE id = ?1 AND name = ?2)";
 
-const GUARD_EMPTY_BUCKET: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
+pub(super) const GUARD_EMPTY_BUCKET: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                    EXISTS (SELECT 1 FROM generations WHERE bucket_id = ?1) \
                    OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?1) \
                    OR EXISTS (SELECT 1 FROM key_floors WHERE bucket_id = ?1) \
                    OR EXISTS (SELECT 1 FROM uploads WHERE bucket_id = ?1) \
                    OR EXISTS (SELECT 1 FROM extents WHERE bucket_id = ?1)";
 
-const DELETE_BUCKET_GRANTS: &str = "DELETE FROM grants WHERE bucket_id = ?1";
+pub(super) const DELETE_BUCKET_GRANTS: &str = "DELETE FROM grants WHERE bucket_id = ?1";
 
-const DELETE_BUCKET: &str = "DELETE FROM buckets WHERE id = ?1";
+pub(super) const DELETE_BUCKET: &str = "DELETE FROM buckets WHERE id = ?1";
 
 const BUCKETS_FOR: &str =
     "SELECT b.id, b.name, b.owner, b.bdk_wrapped, b.kek_version, b.disposable, \

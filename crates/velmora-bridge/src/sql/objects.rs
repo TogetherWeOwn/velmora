@@ -894,33 +894,6 @@ pub(super) async fn list<S: Sql>(
     bucket: &BucketId,
     q: &ListQuery,
 ) -> Result<ListPage> {
-    list_with(c, bucket, q, [LIST_OBJECTS, LIST_OBJECTS_BELOW], |_| {}).await
-}
-
-#[cfg(feature = "tenancy-catalogue")]
-pub(super) async fn list_owned<S: Sql>(
-    c: &SqlCatalog<S>,
-    owner: &str,
-    bucket: &BucketId,
-    q: &ListQuery,
-) -> Result<ListPage> {
-    let statements = match c.sql.dialect() {
-        crate::ports::Dialect::Sqlite => [LIST_OWNED_OBJECTS, LIST_OWNED_OBJECTS_BELOW],
-        crate::ports::Dialect::Postgres => [LIST_OWNED_OBJECTS_PG, LIST_OWNED_OBJECTS_BELOW_PG],
-    };
-    list_with(c, bucket, q, statements, |params| {
-        params.push(text(owner));
-    })
-    .await
-}
-
-async fn list_with<S: Sql>(
-    c: &SqlCatalog<S>,
-    bucket: &BucketId,
-    q: &ListQuery,
-    [unbounded, bounded]: [&str; 2],
-    scope: impl Fn(&mut Vec<SqlValue>),
-) -> Result<ListPage> {
     let mut page = ListPage::default();
     if q.max_keys == 0 || q.prefix.contains('\0') {
         return Ok(page);
@@ -930,7 +903,11 @@ async fn list_with<S: Sql>(
         .as_deref()
         .filter(|d| !d.is_empty() && !d.contains('\0'));
     let upper = successor(&q.prefix);
-    let sql = if upper.is_some() { bounded } else { unbounded };
+    let sql = if upper.is_some() {
+        LIST_OBJECTS_BELOW
+    } else {
+        LIST_OBJECTS
+    };
 
     let mut from = q.prefix.clone(); // inclusive lower bound
     let mut after = before_nul(q.after.as_deref().unwrap_or_default()).to_owned(); // exclusive lower bound
@@ -953,7 +930,6 @@ async fn list_with<S: Sql>(
             SqlValue::Int(i64::from(limit)),
         ];
         params.extend(upper.as_deref().map(text));
-        scope(&mut params);
         let rows = c.sql.query(sql, &params).await?;
         let full = u32::try_from(rows.len()).ok() == Some(limit);
 
@@ -1426,49 +1402,6 @@ const LIST_OBJECTS_BELOW: &str = "SELECT o.key, g.size, g.etag, g.created_at FRO
          JOIN generations g \
          ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
          WHERE o.bucket_id = ?1 AND o.key >= ?2 AND o.key > ?3 AND o.key < ?5 ORDER BY o.key LIMIT ?4";
-
-#[cfg(feature = "tenancy-catalogue")]
-macro_rules! list_owned_objects {
-    (sqlite, $below:literal, $owner:literal) => {
-        list_owned_objects!(
-            "JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id ",
-            $below,
-            $owner
-        )
-    };
-    (pg, $below:literal, $owner:literal) => {
-        // The lateral subquery makes generation lookup a PK probe for each
-        // selected object, not a scan of all versions of the bucket.
-        list_owned_objects!(
-            "JOIN LATERAL (SELECT size, etag, created_at, bucket_id FROM generations \
-               WHERE id = o.generation_id LIMIT 1) g ON g.bucket_id = o.bucket_id ",
-            $below,
-            $owner
-        )
-    };
-    ($generation:literal, $below:literal, $owner:literal) => {
-        concat!(
-            "SELECT o.key, g.size, g.etag, g.created_at FROM objects o ",
-            $generation,
-            "WHERE o.bucket_id = ?1 AND o.key >= ?2 AND o.key > ?3 ",
-            $below,
-            "AND EXISTS (SELECT 1 FROM buckets WHERE id = ?1 AND owner = ",
-            $owner,
-            ") ORDER BY o.key LIMIT ?4"
-        )
-    };
-}
-
-#[cfg(feature = "tenancy-catalogue")]
-pub(super) const LIST_OWNED_OBJECTS: &str = list_owned_objects!(sqlite, "", "?5");
-#[cfg(feature = "tenancy-catalogue")]
-pub(super) const LIST_OWNED_OBJECTS_BELOW: &str =
-    list_owned_objects!(sqlite, "AND o.key < ?5 ", "?6");
-#[cfg(feature = "tenancy-catalogue")]
-pub(super) const LIST_OWNED_OBJECTS_PG: &str = list_owned_objects!(pg, "", "?5");
-#[cfg(feature = "tenancy-catalogue")]
-pub(super) const LIST_OWNED_OBJECTS_BELOW_PG: &str =
-    list_owned_objects!(pg, "AND o.key < ?5 ", "?6");
 
 macro_rules! heads_plain {
     ($op:literal, $below:literal) => {

@@ -1,5 +1,7 @@
 //! Runs unchanged against the SQLite and PostgreSQL catalogue fixtures.
 
+use std::cell::Cell;
+
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -8,7 +10,9 @@ use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig};
 use velmora_bridge::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{Body, Catalog, Method, S3Request, SqlValue, UnixMs};
+use velmora_bridge::{
+    ports::Dialect, Body, Catalog, Method, Row, S3Request, Sql, SqlValue, UnixMs,
+};
 
 const NOW: UnixMs = UnixMs(1_763_900_000_000);
 
@@ -278,6 +282,48 @@ async fn bucket_read_list_lookup_usage_and_objects_match_examples() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn object_snapshot_distinguishes_empty_and_bounded_unicode_groups() {
+    let cat = fixture().await;
+    let empty = objects(
+        &cat,
+        &json!({"bucket_id":BUCKET,"prefix":"missing/","limit":1}).to_string(),
+    )
+    .await;
+    assert_eq!(empty.status, 200);
+    assert_eq!(
+        body(&empty),
+        json!({"objects":[],"prefixes":[],"next":null})
+    );
+    let largest = "\u{10ffff}";
+    let grouped = format!("high/\u{d7ff}{largest}");
+    for suffix in ['a', 'b', 'c'] {
+        object(&cat, BUCKET, &format!("{grouped}{suffix}"), 1).await;
+    }
+    let next_key = "high/\u{e000}";
+    object(&cat, BUCKET, next_key, 1).await;
+    let first = objects(
+        &cat,
+        &json!({"bucket_id":BUCKET,"prefix":"high/","delimiter":largest,"limit":1}).to_string(),
+    )
+    .await;
+    let cursor = format!("p{grouped}");
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        body(&first),
+        json!({"objects":[],"prefixes":[grouped],"next":cursor})
+    );
+    let rest = objects(
+        &cat,
+        &json!({"bucket_id":BUCKET,"prefix":"high/","delimiter":largest,"limit":1,"after":cursor})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(rest.status, 200);
+    assert_eq!(body(&rest)["objects"][0]["key"], next_key);
+    assert_eq!(body(&rest)["next"], Value::Null);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn owner_boundary_bucket_read() {
     let cat = fixture().await;
     let other = get(&cat, &format!("/buckets/{OTHER_B}")).await;
@@ -542,6 +588,254 @@ async fn delete_requires_confirmed_and_idempotency_and_leaves_nonempty_buckets()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn undefined_queries_are_refused_before_any_effect() {
+    let cat = fixture().await;
+    bucket(&cat, TENANT, EMPTY_B, "empty-bucket").await;
+    let path = format!("/v1/tenants/{TENANT}/buckets/{EMPTY_B}?dry_run=true");
+    let answer = send(
+        &cat,
+        request(
+            "DELETE",
+            &path,
+            CONF,
+            Some(examples::OWNER_REF),
+            Some("confirm-delete"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!((answer.status, answer.code), (400, "bad_request"));
+    assert_eq!(get(&cat, &format!("/buckets/{EMPTY_B}")).await.status, 200);
+    for sub in [
+        "?unused=1",
+        "/usage?unused=1",
+        "/usage/buckets?unused=1",
+        "/buckets?unused=1",
+        "/buckets/b_00aa11bb22cc33dd?unused=1",
+    ] {
+        let answer = get(&cat, sub).await;
+        assert_eq!((answer.status, answer.code), (400, "bad_request"), "{sub}");
+    }
+    let body = json!({"bucket_id":BUCKET,"limit":1}).to_string();
+    let path = format!("/v1/tenants/{TENANT}/objects/list?unused=1");
+    assert_eq!(
+        send(
+            &cat,
+            request(
+                "POST",
+                &path,
+                STD,
+                Some(examples::OWNER_REF),
+                None,
+                Some(&body)
+            )
+        )
+        .await
+        .code,
+        "bad_request"
+    );
+    let create = send(
+        &cat,
+        request(
+            "POST",
+            "/v1/tenants?unused=1",
+            CONF,
+            None,
+            Some("workspace-new"),
+            Some(r#"{"external_ref":"workspace-new"}"#),
+        ),
+    )
+    .await;
+    assert_eq!((create.status, create.code), (400, "bad_request"));
+    assert!(cat
+        .tenant_by_external_ref("workspace-new")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn values_above_the_wire_integer_limit_are_not_returned() {
+    let cat = fixture().await;
+    // SQLite rejects oversized results at the adapter. PostgreSQL can pass
+    // native bigint to the handler, where the wire check must reject it.
+    let expected = if TestSql::postgres_selected() {
+        (500, "internal_error")
+    } else {
+        (503, "service_unavailable")
+    };
+    // Fixtures use literals to represent out-of-contract stored values;
+    // the normal bind path correctly rejects integers above the limit.
+    cat.sql
+        .fixture_exec(
+            "UPDATE usage_buckets SET live_bytes = 9007199254740992 WHERE kind = 1 AND bucket_id = ?1",
+            &[text(BUCKET)],
+        )
+        .await
+        .unwrap();
+    for sub in [
+        "/buckets",
+        "/usage",
+        "/usage/buckets",
+        "/buckets/b_00aa11bb22cc33dd",
+    ] {
+        let answer = get(&cat, sub).await;
+        assert_eq!((answer.status, answer.code), expected, "{sub}");
+    }
+    cat.sql
+        .fixture_exec(
+            "UPDATE tenants SET created_at_ms = 9007199254740992 WHERE id = ?1",
+            &[text(TENANT)],
+        )
+        .await
+        .unwrap();
+    // SQLite's catalogue lookup fails before dispatch; that gate 503 is
+    // an acceptable fail-closed response for a corrupt tenant timestamp.
+    let answer = get(&cat, "").await;
+    assert_eq!((answer.status, answer.code), expected);
+    cat.sql
+        .fixture_exec(
+            "UPDATE generations SET created_at = 9007199254740992 WHERE bucket_id = ?1",
+            &[text(BUCKET)],
+        )
+        .await
+        .unwrap();
+    let answer = objects(&cat, &json!({"bucket_id":BUCKET,"limit":1}).to_string()).await;
+    assert_eq!((answer.status, answer.code), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_refuses_an_empty_bucket_with_retained_history() {
+    let cat = fixture().await;
+    cat.sql
+        .fixture_exec("DELETE FROM objects WHERE bucket_id = ?1", &[text(BUCKET)])
+        .await
+        .unwrap();
+    cat.sql
+        .fixture_exec(
+            "UPDATE generations SET state = 'deleted' WHERE bucket_id = ?1",
+            &[text(BUCKET)],
+        )
+        .await
+        .unwrap();
+    let answer = delete(&cat, BUCKET, CONF, Some("confirm-delete")).await;
+    assert_eq!((answer.status, answer.code), (409, "bucket_not_empty"));
+    assert_eq!(get(&cat, &format!("/buckets/{BUCKET}")).await.status, 200);
+}
+
+struct WriteAfterRead {
+    sql: TestSql,
+    reads: Cell<usize>,
+    matches: fn(&str) -> bool,
+    writes: &'static str,
+}
+
+impl Sql for WriteAfterRead {
+    async fn query(&self, sql: &str, params: &[SqlValue]) -> velmora_bridge::Result<Vec<Row>> {
+        let result = self.sql.query(sql, params).await?;
+        if (self.matches)(sql) {
+            let seen = self.reads.get();
+            self.reads.set(seen + 1);
+            if seen == 0 {
+                self.sql.fixture_script(self.writes)?;
+            }
+        }
+        Ok(result)
+    }
+
+    async fn exec(&self, sql: &str, params: &[SqlValue]) -> velmora_bridge::Result<u64> {
+        self.sql.exec(sql, params).await
+    }
+
+    async fn batch(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> velmora_bridge::Result<Vec<u64>> {
+        self.sql.batch(stmts).await
+    }
+
+    fn dialect(&self) -> Dialect {
+        self.sql.dialect()
+    }
+}
+
+async fn send_read(cat: &SqlCatalog<WriteAfterRead>, req: S3Request) -> Answer {
+    gate::serve(cat, &config(), req, NOW, async |_, _| {
+        panic!("read probe cannot create a tenant")
+    })
+    .await
+    .answer
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn usage_total_comes_from_one_snapshot_during_counter_updates() {
+    let cat = fixture().await;
+    for n in 1000..=1256 {
+        bucket(&cat, TENANT, &format!("b_{n:016x}"), &format!("many-{n}")).await;
+    }
+    cat.sql
+        .fixture_exec(
+            "INSERT INTO usage_buckets(kind, bucket_id, live_objects, live_bytes) \
+         SELECT 1, id, 1, 2 FROM buckets WHERE owner = ?1 AND name LIKE 'many-%'",
+            &[text(TENANT)],
+        )
+        .await
+        .unwrap();
+    let cat = SqlCatalog::new(WriteAfterRead {
+        sql: cat.sql, reads: Cell::new(0), matches: |sql| sql.contains("usage_buckets"),
+        writes: "UPDATE usage_buckets SET live_objects = live_objects + 10, live_bytes = live_bytes + 100;",
+    });
+    let answer = send_read(
+        &cat,
+        request(
+            "GET",
+            &format!("/v1/tenants/{TENANT}/usage"),
+            STD,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let answer = body(&answer);
+    assert_eq!(answer["object_count"], 42 + 257);
+    assert_eq!(answer["stored_bytes"], 52_428_800 + 257 * 2);
+    assert_eq!(cat.sql.reads.get(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn objects_list_and_ownership_come_from_one_snapshot_during_reassignment() {
+    let cat = fixture().await;
+    let cat = SqlCatalog::new(WriteAfterRead {
+        sql: cat.sql,
+        reads: Cell::new(0),
+        matches: |sql| {
+            sql.contains("FROM buckets b LEFT JOIN usage_buckets") || sql.contains("FROM objects")
+        },
+        writes: "UPDATE buckets SET owner = 't_0000000000000002' WHERE id = 'b_00aa11bb22cc33dd';",
+    });
+    let path = format!("/v1/tenants/{TENANT}/objects/list");
+    let payload = json!({"bucket_id":BUCKET,"limit":1,"prefix":"2026/a"}).to_string();
+    let incoming = || {
+        request(
+            "POST",
+            &path,
+            STD,
+            Some(examples::OWNER_REF),
+            None,
+            Some(&payload),
+        )
+    };
+    let answer = send_read(&cat, incoming()).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(body(&answer)["objects"][0]["key"], "2026/a.jpg");
+    assert_eq!(cat.sql.reads.get(), 1);
+    let moved = send_read(&cat, incoming()).await;
+    assert_eq!((moved.status, moved.code), (404, "bucket_not_found"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
     let cat = fixture().await;
     let example = &examples::EXAMPLES[0];
@@ -551,9 +845,16 @@ async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
     let new_body = body(&new);
     let id = new_body["id"].as_str().unwrap();
     assert!(velmora_bridge::mgmt::contract::ids::valid_tenant_id(id));
-    assert_eq!(new_body["state"], "active");
-    assert_eq!(new_body["limits"]["storage_bytes"], Value::Null);
-    let same = send(&cat, create(example.request, example.idempotency_key)).await;
+    let mut expected: Value = serde_json::from_str(example.answer.unwrap()).unwrap();
+    expected["id"] = json!(id);
+    expected["created_at_ms"] = json!(NOW.0);
+    expected["limits"]["storage_bytes"] = Value::Null;
+    assert_eq!(new_body, expected);
+    let same = send(
+        &cat,
+        create(example.request, Some("another-workspace-request")),
+    )
+    .await;
     assert_eq!(same.status, 200);
     assert_eq!(new_body, body(&same));
     assert_eq!(

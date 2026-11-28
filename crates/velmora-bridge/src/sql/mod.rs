@@ -75,6 +75,8 @@ mod hotctl;
 mod intents;
 #[cfg(feature = "tenancy-catalogue")]
 pub(crate) mod mgmt;
+#[cfg(feature = "tenancy-catalogue")]
+mod mgmt_objects;
 mod objects;
 mod outbox;
 mod permits;
