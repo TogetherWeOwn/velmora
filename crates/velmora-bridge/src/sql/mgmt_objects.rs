@@ -121,27 +121,27 @@ pub(super) async fn list<S: Sql>(
 // successor. If the delimiter is all U+10FFFF, trim those same trailing
 // characters from the head and increment its last remaining code point.
 macro_rules! object_page {
-    ($position:literal, $chars:literal, $codepoint:literal, $character:literal, $metadata:literal) => {
+    ($position:literal, $chars:literal, $codepoint:literal, $character:literal, $walk_start:literal, $walk_end:literal, $metadata:literal) => {
         object_page!(@sql
             concat!("substr(w.key, 1, ", $chars, " + ", $position, "(substr(w.key, ", $chars, " + 1), ?7) - 1)"),
             concat!("rtrim(substr(w.key, 1, ", $chars, " + ", $position, "(substr(w.key, ", $chars, " + 1), ?7) - 1), ?10)"),
-            concat!($position, "(substr(w.key, ", $chars, " + 1), ?7)"), $codepoint, $character, $metadata
+            concat!($position, "(substr(w.key, ", $chars, " + 1), ?7)"), $codepoint, $character, $walk_start, $walk_end, $metadata
         )
     };
-    (@sql $head:expr, $trimmed:expr, $position:expr, $codepoint:literal, $character:literal, $metadata:literal) => {
+    (@sql $head:expr, $trimmed:expr, $position:expr, $codepoint:literal, $character:literal, $walk_start:literal, $walk_end:literal, $metadata:literal) => {
         concat!(
             "WITH RECURSIVE owned(id) AS (SELECT id FROM buckets WHERE id = ?1 AND owner = ?2), \
              walk(n, key) AS (SELECT CAST(1 AS BIGINT), (SELECT o.key FROM objects o \
-               WHERE o.bucket_id = owned.id AND o.key >= ?3 AND o.key < ?4 ORDER BY o.key LIMIT 1) FROM owned \
-               UNION ALL SELECT n + 1, (SELECT o.key FROM objects o WHERE o.bucket_id = ?1 AND o.key >= CASE \
+               WHERE o.bucket_id = owned.id AND o.key >= ?3 AND o.key < ?4 ORDER BY o.key LIMIT 1) FROM owned ",
+               $walk_start, "(SELECT o.key FROM objects o WHERE o.bucket_id = ?1 AND o.key >= CASE \
                 WHEN ?7 <> '' AND ", $position, " > 0 THEN CASE \
                   WHEN ?8 <> '' THEN ", $head, " || ?8 \
                   WHEN ", $trimmed, " = '' THEN NULL \
                   ELSE substr(", $trimmed, ", 1, length(", $trimmed, ") - 1) || ", $character,
                   "(CASE ", $codepoint, "(substr(", $trimmed, ", length(", $trimmed, "), 1)) \
                    WHEN 55295 THEN 57344 ELSE ", $codepoint, "(substr(", $trimmed, ", length(", $trimmed, "), 1)) + 1 END) END \
-                ELSE w.key || ?9 END AND o.key < ?4 ORDER BY o.key LIMIT 1) \
-               FROM walk w WHERE w.key IS NOT NULL AND n < ?5) \
+                ELSE w.key || ?9 END AND o.key < ?4 ORDER BY o.key LIMIT 1) ",
+               $walk_end, "WHERE w.key IS NOT NULL AND w.n < ?5) \
              SELECT w.key, CASE WHEN g.bucket_id = b.id THEN g.size END, \
                CASE WHEN g.bucket_id = b.id THEN g.created_at END \
              FROM owned b LEFT JOIN walk w ON w.key IS NOT NULL ",
@@ -155,9 +155,13 @@ pub(super) const OBJECT_PAGE: &str = object_page!(
     "?6",
     "unicode",
     "char",
+    "UNION ALL SELECT w.n + 1, ",
+    "FROM walk w ",
     "LEFT JOIN objects o ON o.bucket_id = b.id AND o.key = w.key \
      LEFT JOIN generations g ON g.id = o.generation_id"
 );
 pub(super) const OBJECT_PAGE_PG: &str = object_page!("strpos", "(CAST(?6 AS BIGINT)::int)", "ascii", "chr",
+    "UNION ALL SELECT w.n + 1, next_key.key FROM walk w LEFT JOIN LATERAL ",
+    "next_key ON TRUE ",
     "LEFT JOIN LATERAL (SELECT generation_id FROM objects WHERE bucket_id = b.id AND key = w.key LIMIT 1) o ON TRUE \
      LEFT JOIN LATERAL (SELECT size, created_at, bucket_id FROM generations WHERE id = o.generation_id LIMIT 1) g ON TRUE");

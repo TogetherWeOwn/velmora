@@ -350,7 +350,7 @@ mod tests {
         }
         let (explain, statement, indexes) = if TestSql::postgres_selected() {
             (
-                "EXPLAIN (COSTS OFF)",
+                "EXPLAIN (COSTS OFF, VERBOSE)",
                 mgmt_objects::OBJECT_PAGE_PG,
                 ["objects_pkey", "generations_pkey", "buckets_pkey"],
             )
@@ -378,7 +378,28 @@ mod tests {
         );
         let plan = plan(&db, explain, statement, &params).await;
         println!("objects-owned-page\n{plan}");
-        assert!(!plan.contains("Seq Scan on objects"), "{plan}");
+        assert!(
+            !plan.lines().any(|line| line.contains("Seq Scan")
+                && (line.contains("on objects ") || line.contains(".objects "))),
+            "{plan}"
+        );
+        if TestSql::postgres_selected() {
+            let (_, worktable) = plan.split_once("WorkTable Scan").expect("recursive step");
+            let step = worktable
+                .split_once("\n  ->")
+                .map_or(worktable, |(step, _)| step);
+            assert!(
+                step.contains("objects_pkey") && step.contains("Index Cond:"),
+                "{step}"
+            );
+        } else {
+            assert_eq!(
+                plan.matches("SEARCH o USING PRIMARY KEY (bucket_id=? AND key>? AND key<?)")
+                    .count(),
+                2,
+                "{plan}"
+            );
+        }
         for index in indexes {
             assert!(
                 plan.contains(index),
