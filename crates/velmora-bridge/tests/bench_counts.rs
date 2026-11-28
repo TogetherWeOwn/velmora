@@ -808,7 +808,7 @@ impl Bench {
         let bucket = Bucket {
             id: id.clone(),
             name: "bench".to_string(),
-            owner: "owner".to_string(),
+            owner: "admin".to_string(),
             bdk_wrapped: wrapped.to_vec(),
             kek_version,
             disposable: true,
@@ -821,7 +821,7 @@ impl Bench {
             .catalog
             .create_access_key(&AccessKeyRow {
                 access_key_id: AKID.to_string(),
-                principal: "bench".to_string(),
+                principal: "admin".to_string(),
                 secret_wrapped,
                 kek_version,
                 status: KeyStatus::Active,

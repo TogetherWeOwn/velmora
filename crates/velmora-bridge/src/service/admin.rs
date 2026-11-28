@@ -7,9 +7,9 @@
 //! | Route | Answer |
 //! |---|---|
 //! | `POST /_admin/buckets` `{name, disposable}` | `200` (a non-disposable bucket only with `"disposable": false`; `403` for one if `REAL_DATA_READY` is unset); `409` name taken |
-//! | `POST /_admin/keys` `{buckets, perm[, kind]}` | `200` with the secret, once. `kind` is `s3` (default) or `app_password`: a key pair for the WebDAV entry point only (`crate::entry`) |
+//! | `POST /_admin/keys` `{buckets, perm[, kind]}` | `200` with the secret, once. `kind` is `s3` (default) or `app_password`: a key pair for the WebDAV entry point only (`crate::entry`); `409` `CrossOwnerGrantRefused` for a bucket of another owner |
 //! | `GET /_admin/keys[?after=<id>]` | `200`: ids, kind, status, created time and grants, never a secret; `next` while more follow |
-//! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `404` unknown key or bucket; `400` bad `perm` |
+//! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `409` `CrossOwnerGrantRefused` when the bucket's owner is not the key's principal; `404` unknown key or bucket; `400` bad `perm` |
 //! | `DELETE /_admin/keys/<access_key_id>` | `204` revoked; `404` unknown (so a second call is `404`) |
 //! | `DELETE /_admin/keys/<access_key_id>/grants` | `405`: grants are not removed one by one |
 //! | `GET /_admin/objects/<bucket>/<key>` | `200` per-extent state |
@@ -43,7 +43,10 @@
 //! commits around it never leaves an orphaned grant. A grant is never
 //! narrowed (`rw` to `ro` answers `409`): the only reduction of a key's
 //! access is revocation, which has a recovery record and so survives a
-//! restore, where a narrowed grant would silently be wide again. Grants,
+//! restore, where a narrowed grant would silently be wide again. A grant
+//! never crosses owners (`409`): the same statement stores it only while
+//! the bucket's owner is the key's principal; the S3 path refuses a grant
+//! across owners anyway (`service::common::owned_by`). Grants,
 //! like keys, are catalogue rows only, never recovery records: a
 //! catalogue restored from an export older than a grant does not have
 //! it (as it does not have a key minted after the export), a widening
@@ -134,6 +137,16 @@ fn no_key() -> S3Response {
 
 fn no_access_key() -> S3Response {
     fail(404, "NoSuchAccessKey", "The access key does not exist.")
+}
+
+/// A grant never crosses owners: a key acts only on buckets whose owner
+/// is its principal (`service::common::owned_by`).
+fn cross_owner() -> S3Response {
+    fail(
+        409,
+        "CrossOwnerGrantRefused",
+        "A key is granted only buckets of its own owner.",
+    )
 }
 
 fn busy() -> S3Response {
@@ -1044,13 +1057,21 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     if body.buckets.is_empty() || body.buckets.len() > MAX_GRANTS {
         return Err(fail(400, "InvalidArgument", "Name 1 to 32 buckets."));
     }
-    // Every bucket must exist before anything is written.
+    // Every bucket must exist, and be owned by the principal of the new
+    // key, before anything is written.
     let mut grants: Vec<BucketId> = Vec::with_capacity(body.buckets.len());
     for name in &body.buckets {
-        let bucket = bridge.catalog.bucket_by_name(name).await.or_internal()?;
-        let id = bucket.ok_or_else(no_bucket)?.id;
-        if !grants.contains(&id) {
-            grants.push(id);
+        let bucket = bridge
+            .catalog
+            .bucket_by_name(name)
+            .await
+            .or_internal()?
+            .ok_or_else(no_bucket)?;
+        if !super::common::owned_by(&bucket, ADMIN_PRINCIPAL) {
+            return Err(cross_owner());
+        }
+        if !grants.contains(&bucket.id) {
+            grants.push(bucket.id);
         }
     }
 
@@ -1195,6 +1216,7 @@ async fn put_grant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
                 "A grant is never narrowed: revoke the key and mint a new one.",
             ));
         }
+        GrantPut::CrossOwner => return Err(cross_owner()),
         // The key or the bucket is gone (or never was); say which.
         GrantPut::Lost => {
             return Err(

@@ -467,8 +467,15 @@ where
                     .inspect_err(observed.on_error(Stage::Auth))?,
                 None => None,
             };
+            // The isolation rule (`common::owned_by`): a grant on a bucket
+            // of another owner writes nothing, and is `AccessDenied` (it is
+            // a grant, so not `NoSuchBucket`).
+            let own = bucket
+                .as_ref()
+                .is_some_and(|b| super::common::owned_by(b, &row.principal));
             authority.granted = perm.is_some();
-            authority.writable_bucket = (perm == Some(Perm::Rw)).then(|| target.bucket.clone());
+            authority.writable_bucket =
+                (perm == Some(Perm::Rw) && own).then(|| target.bucket.clone());
             authority.key = Some(KeyMaterial {
                 access_key_id: row.access_key_id,
                 principal: row.principal,

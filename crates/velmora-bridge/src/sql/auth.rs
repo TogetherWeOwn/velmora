@@ -83,14 +83,16 @@ pub(super) async fn put_grant<S: Sql>(
 }
 
 /// See [`crate::ports::Catalog::put_grant_if_present`]. One statement:
-/// the existence checks, the no-narrowing check and the write commit
-/// together. The `WHERE` of the `SELECT` also keeps SQLite from reading
-/// `ON CONFLICT` as a join constraint. When the `WHERE` of `DO UPDATE`
-/// fails, SQLite (and D1) count no change.
+/// the existence checks, the owner check, the no-narrowing check and the
+/// write commit together. The `WHERE` of the `SELECT` also keeps SQLite
+/// from reading `ON CONFLICT` as a join constraint. When the `WHERE` of
+/// `DO UPDATE` fails, SQLite (and D1) count no change.
 ///
-/// After no change, the grant row tells the two cases apart: it exists
-/// only while the key and the bucket do (their deletes take it along),
-/// so a row there means the write was a narrowing.
+/// After no change, one read tells the cases apart: the key's principal
+/// and the bucket's owner (either missing is `Lost`; two different ones
+/// are `CrossOwner`), then the grant row, which exists only while the key
+/// and the bucket do (their deletes take it along), so a row there means
+/// the write was a narrowing.
 pub(super) async fn put_grant_if_present<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -109,15 +111,18 @@ pub(super) async fn put_grant_if_present<S: Sql>(
     }
     let rows = c
         .sql
-        .query(GRANT_EXISTS, &[text(akid), text(bucket.as_str())])
+        .query(GRANT_STATE, &[text(akid), text(bucket.as_str())])
         .await?;
-    match rows.first().map(Vec::as_slice) {
-        Some([SqlValue::Int(0)]) => Ok(GrantPut::Lost),
-        Some([SqlValue::Int(_)]) => Ok(GrantPut::Narrowing),
-        _ => Err(BridgeError::Sql(
-            "put_grant_if_present: unexpected row".into(),
-        )),
-    }
+    let unexpected = || BridgeError::Sql("put_grant_if_present: unexpected row".into());
+    let mut r = Cols::new(rows.into_iter().next().ok_or_else(unexpected)?);
+    let principal = r.opt_text()?;
+    let owner = r.opt_text()?;
+    let granted = r.num::<i64>()? != 0;
+    Ok(match (principal, owner) {
+        (Some(principal), Some(owner)) if principal != owner => GrantPut::CrossOwner,
+        (Some(_), Some(_)) if granted => GrantPut::Narrowing,
+        _ => GrantPut::Lost,
+    })
 }
 
 pub(super) async fn bucket_by_name<S: Sql>(
@@ -163,7 +168,9 @@ pub(super) fn guard_bucket_id(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
     (GUARD_BUCKET_ID, vec![text(b.id.as_str()), text(&b.name)])
 }
 
-/// Buckets the key holds a grant on, by name. Empty for a disabled key.
+/// Buckets the key holds a grant on and whose owner is the key's
+/// principal, by name. Empty for a disabled key. A grant across owners
+/// gives no access (`service::common::owned_by`), so it lists nothing.
 pub(super) async fn buckets_for<S: Sql>(c: &SqlCatalog<S>, akid: &str) -> Result<Vec<Bucket>> {
     let rows = c.sql.query(BUCKETS_FOR, &[text(akid)]).await?;
     rows.into_iter().map(bucket_row).collect()
@@ -290,13 +297,15 @@ const UPSERT_GRANT: &str = "INSERT INTO grants(access_key_id, bucket_id, perm) V
 
 const UPSERT_PRESENT_GRANT: &str =
     "INSERT INTO grants(access_key_id, bucket_id, perm) SELECT ?1, ?2, ?3 \
-             WHERE EXISTS (SELECT 1 FROM access_keys WHERE access_key_id = ?1) \
-               AND EXISTS (SELECT 1 FROM buckets WHERE id = ?2) \
+             WHERE EXISTS (SELECT 1 FROM access_keys k, buckets b \
+                           WHERE k.access_key_id = ?1 AND b.id = ?2 \
+                             AND b.owner = k.principal) \
              ON CONFLICT(access_key_id, bucket_id) DO UPDATE SET perm = excluded.perm \
              WHERE excluded.perm = 'rw' OR grants.perm = excluded.perm";
 
-const GRANT_EXISTS: &str =
-    "SELECT EXISTS (SELECT 1 FROM grants WHERE access_key_id = ?1 AND bucket_id = ?2)";
+const GRANT_STATE: &str = "SELECT (SELECT principal FROM access_keys WHERE access_key_id = ?1), \
+            (SELECT owner FROM buckets WHERE id = ?2), \
+            EXISTS (SELECT 1 FROM grants WHERE access_key_id = ?1 AND bucket_id = ?2)";
 
 const BUCKET_BY_NAME: &str =
     "SELECT id, name, owner, bdk_wrapped, kek_version, disposable, created_at \
@@ -327,7 +336,8 @@ const BUCKETS_FOR: &str =
                b.created_at \
              FROM grants g JOIN buckets b ON b.id = g.bucket_id \
              JOIN access_keys k ON k.access_key_id = g.access_key_id \
-             WHERE g.access_key_id = ?1 AND k.status = 'active' ORDER BY b.name";
+             WHERE g.access_key_id = ?1 AND k.status = 'active' AND b.owner = k.principal \
+             ORDER BY b.name";
 
 const ACTIVE_KEY: &str =
     "SELECT access_key_id, principal, secret_wrapped, kek_version, status, created_at \
@@ -363,7 +373,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (CREATE_KEY, "TTBITI"),
         (UPSERT_GRANT, "TTT"),
         (UPSERT_PRESENT_GRANT, "TTT"),
-        (GRANT_EXISTS, "TT"),
+        (GRANT_STATE, "TT"),
         (BUCKET_BY_NAME, "T"),
         (BUCKET_IN_USE, "T"),
         (GUARD_BUCKET_ID, "TT"),
