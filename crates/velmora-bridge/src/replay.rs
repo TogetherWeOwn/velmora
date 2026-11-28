@@ -374,8 +374,9 @@ pub struct ReplayReport {
     #[serde(skip_serializing_if = "is_zero")]
     pub tenants: u32,
     /// Ids of tenant records that the catalogue contradicts. A call that
-    /// finds one is refused and records no progress: the catalogue has
-    /// to be put right first.
+    /// finds one is refused and records no progress (other missing rows
+    /// of its page are inserted, and skipped when it is sent again): the
+    /// catalogue has to be put right first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tenant_conflicts: Vec<String>,
     /// `None` = the replay is complete.
@@ -433,10 +434,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         Ok(report)
     }
 
-    /// The phases of tenant state, one page of `limits.records` names
-    /// each. `Ok` = they are done: the cursor of the replay of objects,
-    /// which the same call goes on with. `Err` = the place to go on from
-    /// in the next call (also the same place, when a conflict was found).
+    /// The phases of tenant state: at most `limits.records` names in
+    /// all, across both phases. `Ok` = they are done and took nothing of
+    /// this call: the cursor of the replay of objects, which the same
+    /// call goes on with. `Err` = the place to go on from in the next
+    /// call: within a phase, at a phase boundary once names were taken,
+    /// or the same place when a conflict was found.
     async fn replay_tenant_state(
         &self,
         mut cursor: ReplayCursor,
@@ -459,25 +462,29 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         {
             use crate::recovery::TENANT_CREATED_PREFIX;
             use crate::tenancy::{replay_disables_page, replay_tenants_page};
+            // One budget of names for the whole call.
+            let mut left = limits.records;
             if cursor.phase == ReplayPhase::Disables {
                 let page = replay_disables_page(
                     &self.catalog,
                     &self.safety,
                     &self.kek,
                     &cursor.after,
-                    limits.records,
+                    left,
                 )
                 .await?;
                 report.disables += page.inserted;
-                match page.next {
+                left = left.saturating_sub(page.listed);
+                cursor = match page.next {
                     Some(after) => return Ok(Err(ReplayCursor { after, ..cursor })),
-                    None => {
-                        cursor = ReplayCursor {
-                            phase: ReplayPhase::Tenants,
-                            after: TENANT_CREATED_PREFIX.to_owned(),
-                            ..cursor
-                        };
-                    }
+                    None => ReplayCursor {
+                        phase: ReplayPhase::Tenants,
+                        after: TENANT_CREATED_PREFIX.to_owned(),
+                        ..cursor
+                    },
+                };
+                if left == 0 {
+                    return Ok(Err(cursor));
                 }
             }
             if cursor.phase == ReplayPhase::Tenants {
@@ -486,7 +493,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     &self.safety,
                     &self.kek,
                     &cursor.after,
-                    limits.records,
+                    left,
                 )
                 .await?;
                 report.tenants += page.inserted;
@@ -494,9 +501,15 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     report.tenant_conflicts = page.conflicts;
                     return Ok(Err(cursor));
                 }
-                match page.next {
+                left = left.saturating_sub(page.listed);
+                cursor = match page.next {
                     Some(after) => return Ok(Err(ReplayCursor { after, ..cursor })),
-                    None => cursor = objects(&cursor),
+                    None => objects(&cursor),
+                };
+                // The objects get a call of their own once this one
+                // has taken names.
+                if left < limits.records {
+                    return Ok(Err(cursor));
                 }
             }
             Ok(Ok(cursor))

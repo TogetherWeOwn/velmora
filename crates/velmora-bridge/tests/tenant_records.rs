@@ -739,8 +739,10 @@ async fn a_replay_never_changes_a_present_row() {
 }
 
 /// Every name a step lists counts toward its records, present rows
-/// too, and each step goes on from where the last one stopped: no step
-/// reads more than `records` records, and none is read twice.
+/// too, across both phases, and each step goes on from where the last
+/// one stopped. Every listed name here is read once (each disable is
+/// missing, and every tenant record is read), so the reads of a step
+/// are the names it took: never more than `records`.
 #[tokio::test(flavor = "current_thread")]
 async fn each_replay_step_takes_a_bounded_page_and_goes_on_from_its_place() {
     let rig = rig_selected();
@@ -756,21 +758,62 @@ async fn each_replay_step_takes_a_bounded_page_and_goes_on_from_its_place() {
         disable(&rig, &digest(c), "standard", "revoked", rig.now())
             .await
             .unwrap();
-        if c != '5' {
-            roll_back_disable(&rig, &digest(c)).await;
-        }
+        roll_back_disable(&rig, &digest(c)).await;
     }
     let gets = rig.bridge.safety.inner.gets();
     let r = replay(&rig, 2).await;
-    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (4, 4, 0));
-    // 5 disable names in pages of 2 (the third page ends the phase and
-    // the step goes on into the tenants), then 7 tenant names: 3 + 3.
-    assert_eq!(r.steps, 6);
-    assert!(r.most_reads <= 2 + 2, "{r:?}");
-    // 4 missing disables and 7 tenant records (each is held to its row).
-    assert_eq!(rig.bridge.safety.inner.gets() - gets, 11);
+    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (5, 4, 0));
+    assert!(r.most_reads <= 2, "{r:?}");
+    // 12 names in steps of at most 2, and one more that finds the
+    // tenants listed to their end.
+    assert_eq!(r.steps, 7, "{r:?}");
+    assert_eq!(rig.bridge.safety.inner.gets() - gets, 12);
     assert_eq!(rig.count("tenants"), 7);
     assert_eq!(rig.count("mgmt_tokens_disabled"), 5);
+}
+
+/// A phase that ends within a call hands what is left of the call's
+/// names to the next phase, and the objects never share a call with
+/// tenant names: 49 disables and 49 tenants against a limit of 50 take
+/// 49 + 1 names, then 48, then the objects.
+#[tokio::test(flavor = "current_thread")]
+async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
+    let rig = rig_selected();
+    for i in 0..49 {
+        disable(&rig, &format!("{i:064x}"), "standard", "revoked", rig.now())
+            .await
+            .unwrap();
+        let t = create(&rig, &format!("ws-{i}"), None, rig.now())
+            .await
+            .unwrap();
+        roll_back_tenant(&rig, &t.id).await;
+    }
+    fixture_exec(&rig, "DELETE FROM mgmt_tokens_disabled", &[]).await;
+    let limits = ReplayLimits {
+        records: 50,
+        extents: 100,
+    };
+    let before = rig.bridge.safety.inner.gets();
+    let first = rig
+        .bridge
+        .replay_step_within(ReplayCursor::start(UnixMs(0)), limits)
+        .await
+        .unwrap();
+    assert_eq!((first.disables, first.tenants), (49, 1));
+    assert_eq!(rig.bridge.safety.inner.gets() - before, 50);
+    let next = first.next.unwrap();
+    assert_eq!(next.phase, ReplayPhase::Tenants);
+
+    let before = rig.bridge.safety.inner.gets();
+    let second = rig.bridge.replay_step_within(next, limits).await.unwrap();
+    assert_eq!((second.disables, second.tenants), (0, 48));
+    assert_eq!(rig.bridge.safety.inner.gets() - before, 48);
+    // The tenants are done, and the objects start in a call of their own.
+    let objects = second.next.unwrap();
+    assert_eq!(objects.phase, ReplayPhase::Manifests);
+    assert_eq!(second.manifests, 0);
+    assert_eq!(rig.count("tenants"), 49);
+    assert_eq!(rig.count("mgmt_tokens_disabled"), 49);
 }
 
 /// The presence of a page's rows is one lookup, not one per record.
@@ -912,6 +955,119 @@ async fn after_a_partial_tenant_replay_the_entrypoint_stays_closed() {
     full_restore_from(&rig, json!({ "cursor": v["next"] })).await;
     assert_eq!(rig.count("mgmt_tokens_disabled"), 120);
     assert!(management_open(cat, Maintenance::Off).await.unwrap());
+}
+
+/// A row of another reference holds the id the request derives (a
+/// collision, or a row made without a record): the create is refused
+/// before any record is sealed, and the row's own tenant then gets the
+/// record of its own reference.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_whose_id_another_reference_holds_seals_no_record() {
+    let rig = rig_selected();
+    let id = tenant_id_for(REF_B).unwrap();
+    rig.bridge
+        .catalog
+        .tenant_create(&TenantRecorded::for_test(&id, "ws-legacy", None, rig.now()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(&rig, REF_B, None, rig.now()).await,
+        Err(BridgeError::Invalid("tenant id is taken"))
+    ));
+    assert!(!rig.bridge.safety.inner.contains(&tenant_record_key(&id)));
+
+    let legacy = create_outcome(&rig, "ws-legacy", None, rig.now())
+        .await
+        .unwrap();
+    assert!(matches!(&legacy, TenantCreate::Existing(t) if t.id == id));
+    assert_eq!(
+        tenant_record(&rig, &id).await.map(|r| r.external_ref),
+        Some("ws-legacy".to_string())
+    );
+}
+
+/// The record stored under a present row's id names another reference:
+/// a create of the row's reference is a conflict, never an answer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_present_row_whose_record_names_another_reference_is_refused() {
+    let rig = rig_selected();
+    let t = create(&rig, REF_B, None, rig.now()).await.unwrap();
+    roll_back_tenant(&rig, &t.id).await;
+    rig.bridge
+        .catalog
+        .tenant_create(&TenantRecorded::for_test(
+            &t.id,
+            "ws-legacy",
+            None,
+            rig.now(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(&rig, "ws-legacy", None, rig.now()).await,
+        Err(BridgeError::Invalid("tenant id is taken"))
+    ));
+    assert_eq!(
+        tenant_record(&rig, &t.id).await.map(|r| r.external_ref),
+        Some(REF_B.to_string())
+    );
+}
+
+fn reached_phase(rig: &Rig) -> SqlValue {
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query_now("SELECT reached_phase FROM restore_state WHERE id = 1", &[])
+        .unwrap()[0][0]
+        .clone()
+}
+
+/// A page with a conflict and two tenants that are fine: the two are
+/// inserted, the conflicting one is not, the replay's saved place does
+/// not move and the fence stays up. Sent again, the call changes
+/// nothing more; once the catalogue is put right, the replay ends.
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
+    let rig = restore_rig();
+    let mut ids = Vec::new();
+    for r in ["ws-a1", "ws-b2", "ws-c3"] {
+        let t = create(&rig, r, None, rig.now()).await.unwrap();
+        roll_back_tenant(&rig, &t.id).await;
+        ids.push(t.id);
+    }
+    let other = "t_00000000000000aa";
+    rig.bridge
+        .catalog
+        .tenant_create(&TenantRecorded::for_test(other, "ws-b2", None, rig.now()))
+        .await
+        .unwrap();
+    let cat = &rig.bridge.catalog;
+    for round in 0..2 {
+        let r = restore_call(&rig, json!({ "since_ms": 0 })).await;
+        assert_eq!(r.status, 409, "round {round}: {}", r.text());
+        let v: Value = serde_json::from_str(&r.text()).unwrap();
+        assert_eq!(v["tenant_conflicts"], json!([ids[1]]));
+        assert!(cat.tenant_get(&ids[0]).await.unwrap().is_some());
+        assert!(cat.tenant_get(&ids[2]).await.unwrap().is_some());
+        assert_eq!(cat.tenant_get(&ids[1]).await.unwrap(), None);
+        assert_eq!(rig.count("tenants"), 3);
+        assert_eq!(reached_phase(&rig), SqlValue::Null);
+        assert!(cat.restore_pending().await.unwrap());
+        assert!(!management_open(cat, Maintenance::Off).await.unwrap());
+    }
+    fixture_exec(
+        &rig,
+        "DELETE FROM tenants WHERE id = ?1",
+        &[SqlValue::Text(other.into())],
+    )
+    .await;
+    full_restore(&rig, 0).await;
+    for id in &ids {
+        assert!(cat.tenant_get(id).await.unwrap().is_some());
+    }
+    assert_eq!(rig.count("tenants"), 3);
+    assert!(!cat.restore_pending().await.unwrap());
 }
 
 /// The drill: a catalogue restored to a point before a tenant create

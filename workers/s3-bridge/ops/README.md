@@ -281,14 +281,17 @@ the revoked keys are deleted and the replay is on record as started, and
 before any object. Every `m/td/` and then every `m/tc/` record is read,
 not only those newer than the restore point: a present row is left as it
 is, so the result does not depend on the restore point and a replay can
-be repeated. One call takes one page of names (the replay's record
-limit; every name counts, a present row too), looks up which of them
-have a row in one query, inserts the missing ones, and answers `200`
-with the place to go on from, as every other step does. A tenant record
-is also held to its row: a `409` with `tenant_conflicts` means the
-catalogue holds a tenant's id under another reference, or its reference
-under another id. Nothing of that page is replayed and the replay stays
-unfinished: keep maintenance on and report the ids. A disable is never
+be repeated. One call reads at most the replay's record limit of names
+in all, across the two phases (every name counts, a present row too),
+looks up which of them have a row in one query per page, inserts the
+missing ones, and answers `200` with the place to go on from, as every
+other step does. A tenant record is also held to its row: a `409` with
+`tenant_conflicts` means the catalogue holds a tenant's id under another
+reference, or its reference under another id. The conflicting tenants
+are not written and the saved place of the replay does not move, so the
+replay stays unfinished; other rows of the same page may already be
+inserted (they are skipped when the call is sent again). Keep
+maintenance on and report the ids. A disable is never
 undone: no call deletes its row or its record, and a management token
 is refused when either exists, so a catalogue restored to before a
 disable refuses the token before any replay ran. A tenant id is derived
@@ -440,8 +443,9 @@ older Worker cannot enforce it on a direct replay call.
      4. Close the catalogue:
         `psql -X -v ON_ERROR_STOP=1 -f ops/pg-restore-arm.sql` as the
         migration role on the branch.
-     5. Point the Worker's catalogue binding at the branch and deploy,
-        with maintenance still on. Then step 4 from `T`, to its end
+     5. Point both catalogue bindings, `CATALOG_PG_W` (writes) and
+        `CATALOG_PG_R` (reads), at the restored branch, the same branch
+        for both, and deploy with maintenance still on. Then step 4 from `T`, to its end
         with exit status 0 (0 is required here: a `409` with
         `tenant_conflicts` or any damage stops the procedure with
         maintenance on).
@@ -453,8 +457,9 @@ older Worker cannot enforce it on a direct replay call.
         '<sha256>'`). Point reads by key only; never count or scan the
         tables.
 
-   Then, in every case, bring the schema up to date and close the
-   catalogue:
+   Then, for D1 (Time Travel, an export or a new database), bring the
+   schema up to date and close the catalogue (a PostgreSQL restore did
+   both in its own steps 3 and 4 above):
 
    ```
    npx wrangler d1 migrations apply <db> --remote

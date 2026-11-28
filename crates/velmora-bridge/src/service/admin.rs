@@ -802,7 +802,7 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             409,
             &json!({
                 "error": "OperationAborted",
-                "message": "A tenant record names an id the catalogue holds under another reference, or a reference it holds under another id. Nothing of it was replayed; the replay stays unfinished.",
+                "message": "A tenant record names an id the catalogue holds under another reference, or a reference it holds under another id. Those tenants were not written and the replay did not move on; other rows of the page may be in. The replay stays unfinished.",
                 "tenant_conflicts": report.tenant_conflicts,
             }),
         ));

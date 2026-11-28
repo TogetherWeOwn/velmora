@@ -42,9 +42,10 @@
 //! ([`TenantCreate::Retired`]).
 //!
 //! A replay begins with the tenant state ([`crate::replay`]): a phase
-//! of disables, then one of tenants, a page of names per call
-//! ([`replay_disables_page`], [`replay_tenants_page`]), with the place
-//! kept in the replay's cursor, before the objects. Every record is
+//! of disables, then one of tenants, at most the replay's record limit
+//! of names per call across both ([`replay_disables_page`],
+//! [`replay_tenants_page`]), with the place kept in the replay's
+//! cursor, before the objects. Every record is
 //! applied, not only those newer than the restore point: a row that is
 //! present is left as it is (a tenant row is held to its record's
 //! reference), so nothing depends on the restore point being right. The
@@ -73,6 +74,8 @@ const RECORD_VERSION: u32 = 1;
 const TENANT_ID_DOMAIN: &[u8] = b"velmora tenant id v1\n";
 
 const ERR_FROZEN: &str = "catalogue is frozen";
+/// The tenant id of a reference is held by another reference.
+const ERR_ID_TAKEN: BridgeError = BridgeError::Invalid("tenant id is taken");
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -414,6 +417,15 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
         return Ok(found(row));
     }
     let id = tenant_id_for(external_ref)?;
+    // A row of another reference under the id (a collision, or a row
+    // made without a record): refused before anything is sealed.
+    if catalog
+        .tenant_get(&id)
+        .await?
+        .is_some_and(|row| row.external_ref != external_ref)
+    {
+        return Err(ERR_ID_TAKEN);
+    }
     let fresh = TenantCreated {
         v: RECORD_VERSION,
         id: id.clone(),
@@ -431,12 +443,12 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
             .ok_or(BridgeError::Invalid("tenant record is missing"))?
     };
     if record.external_ref != external_ref {
-        return Err(BridgeError::Invalid("tenant id is taken"));
+        return Err(ERR_ID_TAKEN);
     }
     match catalog
         .tenant_create(&TenantRecorded { record })
         .await?
-        .ok_or(BridgeError::Invalid("tenant id is taken"))?
+        .ok_or(ERR_ID_TAKEN)?
     {
         TenantCreate::Existing(row) | TenantCreate::Retired(row) => Ok(found(row)),
         created => Ok(created),
@@ -456,19 +468,31 @@ fn found(row: Tenant) -> TenantCreate {
 }
 
 /// Stores the record of `row` if none is stored under its id. One that
-/// is there is left as it is: the first record wins.
+/// is there is left as it is (the first record wins), and must be of
+/// the row's reference: one of another reference is a conflict, never
+/// an answer, since a replay would bind the id to it.
 async fn ensure_tenant_record<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     row: &Tenant,
 ) -> Result<()> {
     let key = tenant_record_key(&row.id);
-    if safety.head(&key).await?.is_none() {
+    let stored = if safety.head(&key).await?.is_none() {
         let record = TenantCreated::of(row);
         record.check()?;
-        write_new(safety, kek, &key, &no_bucket(), &row.id, &record).await?;
+        if write_new(safety, kek, &key, &no_bucket(), &row.id, &record).await? {
+            return Ok(());
+        }
+        // Another call stored one first: it is held to the row too.
+        read_tenant_record(safety, kek, &row.id).await?
+    } else {
+        read_tenant_record(safety, kek, &row.id).await?
+    };
+    match stored {
+        Some(r) if r.external_ref == row.external_ref => Ok(()),
+        Some(_) => Err(ERR_ID_TAKEN),
+        None => Err(BridgeError::Invalid("tenant record is missing")),
     }
-    Ok(())
 }
 
 /// Disables the management token of digest `sha256`: the record first,
@@ -574,11 +598,14 @@ pub const MAX_REPLAY_PAGE: u32 = 500;
 /// What one page of a tenant-state replay phase did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TenantPage {
+    /// Names the page listed: what it took of its limit.
+    pub listed: u32,
     /// Rows inserted.
     pub inserted: u32,
     /// Ids of tenant records that the catalogue contradicts: it holds
     /// the id under another reference, or the reference under another
-    /// id. Nothing was inserted for them.
+    /// id. Nothing was inserted for them; the other rows of the page
+    /// that were missing are inserted.
     pub conflicts: Vec<String>,
     /// The last name of the page when the listing may go on after it;
     /// `None` = the phase is done.
@@ -622,6 +649,7 @@ pub async fn replay_disables_page<C: Catalog, B: BlobStore, K: Kek>(
         .into_iter()
         .collect();
     let mut page = TenantPage {
+        listed: u32::try_from(names.len()).unwrap_or(u32::MAX),
         next: next_after(&names, limit),
         ..TenantPage::default()
     };
@@ -661,6 +689,7 @@ pub async fn replay_tenants_page<C: Catalog, B: BlobStore, K: Kek>(
     let present: HashMap<String, String> =
         catalog.tenants_present(&ids).await?.into_iter().collect();
     let mut page = TenantPage {
+        listed: u32::try_from(names.len()).unwrap_or(u32::MAX),
         next: next_after(&names, limit),
         ..TenantPage::default()
     };
