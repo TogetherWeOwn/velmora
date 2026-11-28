@@ -1030,16 +1030,25 @@ fn reached_phase(rig: &Rig) -> SqlValue {
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
     let rig = restore_rig();
-    let mut ids = Vec::new();
+    let mut tenants = Vec::new();
     for r in ["ws-a1", "ws-b2", "ws-c3"] {
         let t = create(&rig, r, None, rig.now()).await.unwrap();
         roll_back_tenant(&rig, &t.id).await;
-        ids.push(t.id);
+        tenants.push((t.id, r));
     }
+    // In the page's order (by id): the conflict comes first, so a page
+    // that stopped at its first conflict would leave the others out.
+    tenants.sort();
+    let ids: Vec<String> = tenants.iter().map(|(id, _)| id.clone()).collect();
     let other = "t_00000000000000aa";
     rig.bridge
         .catalog
-        .tenant_create(&TenantRecorded::for_test(other, "ws-b2", None, rig.now()))
+        .tenant_create(&TenantRecorded::for_test(
+            other,
+            tenants[0].1,
+            None,
+            rig.now(),
+        ))
         .await
         .unwrap();
     let cat = &rig.bridge.catalog;
@@ -1047,10 +1056,10 @@ async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
         let r = restore_call(&rig, json!({ "since_ms": 0 })).await;
         assert_eq!(r.status, 409, "round {round}: {}", r.text());
         let v: Value = serde_json::from_str(&r.text()).unwrap();
-        assert_eq!(v["tenant_conflicts"], json!([ids[1]]));
-        assert!(cat.tenant_get(&ids[0]).await.unwrap().is_some());
+        assert_eq!(v["tenant_conflicts"], json!([ids[0]]));
+        assert_eq!(cat.tenant_get(&ids[0]).await.unwrap(), None);
+        assert!(cat.tenant_get(&ids[1]).await.unwrap().is_some());
         assert!(cat.tenant_get(&ids[2]).await.unwrap().is_some());
-        assert_eq!(cat.tenant_get(&ids[1]).await.unwrap(), None);
         assert_eq!(rig.count("tenants"), 3);
         assert_eq!(reached_phase(&rig), SqlValue::Null);
         assert!(cat.restore_pending().await.unwrap());
