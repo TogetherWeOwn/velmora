@@ -2,6 +2,11 @@
 //! catalogue (DESIGN §A.8). It runs only while `MAINTENANCE=restore`,
 //! when no request and no job changes the catalogue.
 //!
+//! With the tenancy catalogue a replay begins with the tenant state:
+//! every token disable (`m/td/`), then every tenant (`m/tc/`), a page of
+//! names per call, inserting what the catalogue lacks
+//! ([`crate::tenancy`]). Then the objects:
+//!
 //! The catalogue after a replay is the fold of the records in id order:
 //! the live generation of a key is its newest manifest, unless a newer
 //! tombstone exists. Manifests go first, oldest first, then tombstones.
@@ -161,6 +166,10 @@ pub struct ReplayExtent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReplayPhase {
+    /// Disabled management tokens (`m/td/`), before everything else.
+    Disables,
+    /// Tenants (`m/tc/`), after the disables.
+    Tenants,
     Manifests,
     Tombstones,
     /// Extents the catalogue says are pinned, checked against the store.
@@ -198,8 +207,11 @@ pub struct ReplayCursor {
 /// records: the phase, then the blob key, then the extent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReplayMark {
-    /// 0 = manifests, 1 = tombstones, 2 = held extents.
-    pub phase: u8,
+    /// -2 = disables, -1 = tenants, 0 = manifests, 1 = tombstones,
+    /// 2 = held extents. The phases of tenant state came after the
+    /// others and run before them, so they take the numbers below 0: a
+    /// mark of every earlier build keeps its place.
+    pub phase: i16,
     pub after: String,
     pub extent: u32,
 }
@@ -221,6 +233,8 @@ impl ReplayCursor {
     pub fn mark(&self) -> ReplayMark {
         ReplayMark {
             phase: match self.phase {
+                ReplayPhase::Disables => -2,
+                ReplayPhase::Tenants => -1,
                 ReplayPhase::Manifests => 0,
                 ReplayPhase::Tombstones => 1,
                 ReplayPhase::Held => 2,
@@ -242,8 +256,26 @@ impl ReplayCursor {
         self.since_ms == progress.since.0 && self.mark() <= reached
     }
 
-    /// A replay of every record minted at or after `since`.
+    /// A replay of every record minted at or after `since`. With the
+    /// tenancy catalogue it begins with the tenant state: every disable
+    /// and every tenant record, whatever its age.
     pub fn start(since: UnixMs) -> Self {
+        #[cfg(feature = "tenancy-catalogue")]
+        {
+            ReplayCursor {
+                phase: ReplayPhase::Disables,
+                after: crate::recovery::TOKEN_DISABLED_PREFIX.to_owned(),
+                ..Self::objects(since)
+            }
+        }
+        #[cfg(not(feature = "tenancy-catalogue"))]
+        {
+            Self::objects(since)
+        }
+    }
+
+    /// The first place of the replay of objects: its first manifest.
+    fn objects(since: UnixMs) -> Self {
         ReplayCursor {
             since_ms: since.0,
             phase: ReplayPhase::Manifests,
@@ -330,6 +362,13 @@ pub struct ReplayReport {
     /// Such an extent is not counted in `damaged`; a generation it
     /// keeps from its key is listed in `damaged_unpublished`.
     pub unreadable: Vec<String>,
+    /// Disables and tenants inserted from their records.
+    pub disables: u32,
+    pub tenants: u32,
+    /// Ids of tenant records that the catalogue contradicts. A call that
+    /// finds one is refused and records no progress: the catalogue has
+    /// to be put right first.
+    pub tenant_conflicts: Vec<String>,
     /// `None` = the replay is complete.
     pub next: Option<ReplayCursor>,
 }
@@ -363,13 +402,96 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             extents: limits.extents.max(1),
         };
         let mut report = ReplayReport::default();
+        let cursor = match self
+            .replay_tenant_state(cursor, limits, &mut report)
+            .await?
+        {
+            Ok(objects) => objects,
+            Err(next) => {
+                report.next = Some(next);
+                return Ok(report);
+            }
+        };
         let next = match cursor.phase {
+            ReplayPhase::Disables | ReplayPhase::Tenants => {
+                unreachable!("tenant state is replayed above")
+            }
             ReplayPhase::Manifests => self.replay_manifests(cursor, limits, &mut report).await?,
             ReplayPhase::Tombstones => self.replay_tombstones(cursor, limits, &mut report).await?,
             ReplayPhase::Held => self.replay_held(cursor, limits, &mut report).await?,
         };
         report.next = next;
         Ok(report)
+    }
+
+    /// The phases of tenant state, one page of `limits.records` names
+    /// each. `Ok` = they are done: the cursor of the replay of objects,
+    /// which the same call goes on with. `Err` = the place to go on from
+    /// in the next call (also the same place, when a conflict was found).
+    async fn replay_tenant_state(
+        &self,
+        mut cursor: ReplayCursor,
+        limits: ReplayLimits,
+        report: &mut ReplayReport,
+    ) -> Result<std::result::Result<ReplayCursor, ReplayCursor>> {
+        let objects = |c: &ReplayCursor| ReplayCursor {
+            run_ms: c.run_ms,
+            ..ReplayCursor::objects(UnixMs(c.since_ms))
+        };
+        #[cfg(not(feature = "tenancy-catalogue"))]
+        {
+            let _ = (limits, report);
+            if matches!(cursor.phase, ReplayPhase::Disables | ReplayPhase::Tenants) {
+                cursor = objects(&cursor);
+            }
+            Ok(Ok(cursor))
+        }
+        #[cfg(feature = "tenancy-catalogue")]
+        {
+            use crate::recovery::TENANT_CREATED_PREFIX;
+            use crate::tenancy::{replay_disables_page, replay_tenants_page};
+            if cursor.phase == ReplayPhase::Disables {
+                let page = replay_disables_page(
+                    &self.catalog,
+                    &self.safety,
+                    &self.kek,
+                    &cursor.after,
+                    limits.records,
+                )
+                .await?;
+                report.disables += page.inserted;
+                match page.next {
+                    Some(after) => return Ok(Err(ReplayCursor { after, ..cursor })),
+                    None => {
+                        cursor = ReplayCursor {
+                            phase: ReplayPhase::Tenants,
+                            after: TENANT_CREATED_PREFIX.to_owned(),
+                            ..cursor
+                        };
+                    }
+                }
+            }
+            if cursor.phase == ReplayPhase::Tenants {
+                let page = replay_tenants_page(
+                    &self.catalog,
+                    &self.safety,
+                    &self.kek,
+                    &cursor.after,
+                    limits.records,
+                )
+                .await?;
+                report.tenants += page.inserted;
+                if !page.conflicts.is_empty() {
+                    report.tenant_conflicts = page.conflicts;
+                    return Ok(Err(cursor));
+                }
+                match page.next {
+                    Some(after) => return Ok(Err(ReplayCursor { after, ..cursor })),
+                    None => cursor = objects(&cursor),
+                }
+            }
+            Ok(Ok(cursor))
+        }
     }
 
     async fn replay_manifests(

@@ -240,8 +240,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         tenancy::buckets_by_owner(self, owner, after_name, limit).await
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_is_disabled(&self, sha256: &str) -> Result<bool> {
-        tenancy::mgmt_token_is_disabled(self, sha256).await
+    async fn mgmt_token_row_exists(&self, sha256: &str) -> Result<bool> {
+        tenancy::mgmt_token_row_exists(self, sha256).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, sha256s: &[String]) -> Result<Vec<String>> {
+        tenancy::mgmt_token_rows_present(self, sha256s).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
+        tenancy::tenants_present(self, ids).await
     }
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()> {

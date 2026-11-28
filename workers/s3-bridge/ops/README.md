@@ -44,8 +44,8 @@ the records do not hold (access keys, grants, verification history).
 | Buckets | yes | those with at least one write |
 | Article plans | yes | for every extent that reached posting |
 | Access keys and grants | yes, less the keys revoked since: the first replay step deletes them | no: issue them again |
-| Tenants | up to the export | all of them, as created: the first replay step inserts those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
-| Disabled management tokens | up to the export | all of them: the first replay step inserts those the catalogue lacks. A disable is never undone |
+| Tenants | up to the export | all of them, as created: the replay's first phases insert those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
+| Disabled management tokens | up to the export | all of them: the replay's first phases insert those the catalogue lacks. A disable is never undone |
 | Verification history | yes | no: pinned extents are posted (a no-op for articles that exist) and verified again; released extents come back as done, and every read still checks every byte |
 | Open multipart uploads | up to the export | no: clients restart them |
 
@@ -276,24 +276,27 @@ replay deletes that id again. The ids the Worker mints are random, so a
 new key does not get the id of a revoked one.
 
 Tenants and disabled management tokens (when the build has the tenancy
-catalogue) are brought back the same way, in the same first call, after
-the revoked keys are deleted and before the objects are replayed: every
-`m/td/` and `m/tc/` record whose row the catalogue lacks is inserted.
-Every record is applied, not only those newer than the restore point,
-and a present row is left as it is, so the call does not depend on the
-restore point and can be repeated. Each costs a `SAFETY` read and an
-insert; one call reads at most 2,000 and then answers `503`, and
-`catalog-replay.sh` sends it again, as it does any 5xx, until all are
-in. A `409` with `tenant_conflicts` means the catalogue holds a
-tenant's reference under another id (or its id under another
-reference): nothing else is replayed; stop with maintenance on and
-report the ids. A disable is never undone: no call deletes its row or
-its record, and a management token is refused when either exists, so a
-catalogue restored to before a disable refuses the token before any
-replay ran. A tenant id is derived from the tenant's external
-reference, so a replay gives each tenant back the id its buckets are
-owned by. The management entrypoint serves nothing under
-`MAINTENANCE = "restore"` or while a replay is unfinished.
+catalogue) are brought back by the replay itself: its first phases, after
+the revoked keys are deleted and the replay is on record as started, and
+before any object. Every `m/td/` and then every `m/tc/` record is read,
+not only those newer than the restore point: a present row is left as it
+is, so the result does not depend on the restore point and a replay can
+be repeated. One call takes one page of names (the replay's record
+limit; every name counts, a present row too), looks up which of them
+have a row in one query, inserts the missing ones, and answers `200`
+with the place to go on from, as every other step does. A tenant record
+is also held to its row: a `409` with `tenant_conflicts` means the
+catalogue holds a tenant's id under another reference, or its reference
+under another id. Nothing of that page is replayed and the replay stays
+unfinished: keep maintenance on and report the ids. A disable is never
+undone: no call deletes its row or its record, and a management token
+is refused when either exists, so a catalogue restored to before a
+disable refuses the token before any replay ran. A tenant id is derived
+from the tenant's external reference, so a replay gives each tenant back
+the id its buckets are owned by. The management entrypoint serves
+nothing under `MAINTENANCE = "restore"` or while a replay is unfinished.
+This holds for a PostgreSQL point-in-time restore as for D1 (Restore,
+step 2).
 
 ## Routine: export
 
@@ -353,8 +356,9 @@ This procedure is for a writable D1 deployment or a separate restore target.
 Do not run it against a frozen D1 backup: applying migrations, restoring a
 point in time, and arming a replay all write to the database. Production CI
 requires an explicit `CATALOG_BACKEND` and only applies D1 migrations for
-writable `d1`. For a PostgreSQL catalogue, see the [PostgreSQL migration
-runbook](../pg/README.md).
+writable `d1`. For a PostgreSQL catalogue, follow the point-in-time
+restore in step 2; its roles, connection file and migrations are in
+[the PostgreSQL catalogue schema guide](../pg/README.md).
 
 Deploy a Worker revision with the incomplete-import replay guard before
 using the batched importer. The arming SQL also checks the marker, but an
@@ -420,6 +424,34 @@ older Worker cannot enforce it on a direct replay call.
      (`VELMORA_IMPORT_SKIP_ROW_COUNTS=yes`) is accepted only on a fresh load
      and prints a warning. A retry cannot clear the marker by skipping.
    - Nothing: create a database. The restore point is `0`.
+   - PostgreSQL point-in-time restore (PlanetScale branch restore):
+     1. Maintenance first: step 1 is live before anything else, and
+        stays on until step 6. Check that no deploy is running.
+     2. Restore the catalogue to time `T`, into a new branch. The
+        restore point is `T` in milliseconds.
+     3. Bring that branch's schema up to date before the Worker sees
+        it: a branch can be older than a migration (the tenancy
+        tables `0007`/`0008`, for one).
+        `ops/pg-migrate.sh <branch connection file> --pending` lists
+        what the branch lacks (exit 3 when anything). Apply it with
+        `ops/pg-migrate.sh <branch connection file>`, then
+        `ops/pg-migrate.sh <branch connection file> --verify` must pass
+        and `--pending` must print nothing.
+     4. Close the catalogue:
+        `psql -X -v ON_ERROR_STOP=1 -f ops/pg-restore-arm.sql` as the
+        migration role on the branch.
+     5. Point the Worker's catalogue binding at the branch and deploy,
+        with maintenance still on. Then step 4 from `T`, to its end
+        with exit status 0 (0 is required here: a `409` with
+        `tenant_conflicts` or any damage stops the procedure with
+        maintenance on).
+     6. Before step 6: for each tenant created after `T`, its
+        reference has its row
+        (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
+        for each management token disabled after `T` its digest has its
+        row (`SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 =
+        '<sha256>'`). Point reads by key only; never count or scan the
+        tables.
 
    Then, in every case, bring the schema up to date and close the
    catalogue:

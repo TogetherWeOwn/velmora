@@ -446,6 +446,39 @@ impl BlobStore for Blobs {
             .guard(blob_down, self.inner.put(key, bytes, meta))
             .await
     }
+    /// With every fault and hook of `put`; the store decides in one step.
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        self.allow_write()?;
+        self.puts
+            .borrow_mut()
+            .push((key.to_string(), Sha256::digest(&bytes).into()));
+        fire(&self.before_put, key);
+        fire_async(&self.before_put_async, key).await;
+        let holds = |key: &str| {
+            let prefix = self.hold_put_prefix.borrow();
+            prefix.as_deref().is_some_and(|p| key.starts_with(p))
+        };
+        let deadline = Instant::now() + HOLD_TIMEOUT;
+        while holds(key) {
+            assert!(
+                Instant::now() < deadline,
+                "the held put call was never let go: {key}"
+            );
+            self.held.set(true);
+            tokio::task::yield_now().await;
+        }
+        let refused = self
+            .fail_put_prefix
+            .borrow()
+            .as_deref()
+            .is_some_and(|p| key.starts_with(p));
+        if self.fail_put.get() || refused {
+            return Err(BridgeError::Blob("store down".into()));
+        }
+        self.trip
+            .guard(blob_down, self.inner.put_new(key, bytes, meta))
+            .await
+    }
     /// Takes the stream piece by piece, as a store that writes it as it
     /// comes does, then stores it through `put` with every fault of a
     /// put. Nothing is stored unless the stream gave exactly `len` bytes.

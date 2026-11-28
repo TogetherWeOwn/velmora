@@ -7,6 +7,7 @@ mod service_support;
 
 use std::future::Future;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -14,10 +15,11 @@ use serde_json::{json, Value};
 use service_support::*;
 use velmora_bridge::config::Maintenance;
 use velmora_bridge::recovery::{TENANT_CREATED_PREFIX, TOKEN_DISABLED_PREFIX};
+use velmora_bridge::replay::{ReplayCursor, ReplayLimits, ReplayPhase};
 use velmora_bridge::tenancy::{
     create_tenant, disable_management_token, disable_record_key, management_open,
-    management_token_disabled, read_disable_record, read_tenant_record, replay_tenant_records,
-    tenant_id_for, tenant_record_key, TenantCreated, TenantRecorded, TenantReplay, TokenDisabled,
+    management_token_disabled, read_disable_record, read_tenant_record, tenant_id_for,
+    tenant_record_key, TenantCreated, TenantRecorded, TokenDisabled,
 };
 use velmora_bridge::*;
 
@@ -69,11 +71,50 @@ async fn disable_record(rig: &Rig, sha256: &str) -> Option<TokenDisabled> {
         .unwrap()
 }
 
-async fn replay(rig: &Rig, max_reads: u32) -> TenantReplay {
-    let b = &rig.bridge;
-    replay_tenant_records(&b.catalog, &b.safety, &b.kek, max_reads)
-        .await
-        .unwrap()
+/// What the tenant-state phases of a replay did, run as the restore
+/// route runs them: one step after the other, from the start of a
+/// replay, until the replay of objects begins.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StateReplay {
+    disables: u32,
+    tenants: u32,
+    conflicts: Vec<String>,
+    /// Steps taken, and the most records one of them read.
+    steps: u32,
+    most_reads: u64,
+}
+
+async fn replay(rig: &Rig, records: u32) -> StateReplay {
+    let mut out = StateReplay::default();
+    let mut cursor = ReplayCursor::start(UnixMs(0));
+    loop {
+        out.steps += 1;
+        let before = rig.bridge.safety.inner.gets();
+        let r = rig
+            .bridge
+            .replay_step_within(
+                cursor,
+                ReplayLimits {
+                    records,
+                    extents: 100,
+                },
+            )
+            .await
+            .unwrap();
+        out.most_reads = out.most_reads.max(rig.bridge.safety.inner.gets() - before);
+        out.disables += r.disables;
+        out.tenants += r.tenants;
+        if !r.tenant_conflicts.is_empty() {
+            out.conflicts = r.tenant_conflicts;
+            return out;
+        }
+        match r.next {
+            Some(c) if matches!(c.phase, ReplayPhase::Disables | ReplayPhase::Tenants) => {
+                cursor = c
+            }
+            _ => return out,
+        }
+    }
 }
 
 async fn fixture_exec(rig: &Rig, sql: &str, params: &[SqlValue]) {
@@ -140,7 +181,11 @@ async fn restore_call(rig: &Rig, body: Value) -> Resp {
 /// Runs a whole restore as `ops/catalog-replay.sh` does: the first call
 /// with the restore point, then `next` until it is null.
 async fn full_restore(rig: &Rig, since_ms: i64) {
-    let mut body = json!({ "since_ms": since_ms, "margin_ms": 0 });
+    full_restore_from(rig, json!({ "since_ms": since_ms, "margin_ms": 0 })).await;
+}
+
+async fn full_restore_from(rig: &Rig, first: Value) {
+    let mut body = first;
     for _ in 0..100 {
         let r = restore_call(rig, body).await;
         assert_eq!(r.status, 200, "{}", r.text());
@@ -411,7 +456,7 @@ async fn a_disable_is_recorded_before_its_row() {
         .await
         .unwrap();
     assert_eq!(rig.count("mgmt_tokens_disabled"), 1);
-    assert!(rig.bridge.catalog.mgmt_token_is_disabled(&d).await.unwrap());
+    assert!(rig.bridge.catalog.mgmt_token_row_exists(&d).await.unwrap());
     assert!(!refused(&rig, &digest('b')).await);
 }
 
@@ -465,7 +510,7 @@ async fn a_catalogue_restored_to_before_a_disable_still_refuses_the_token() {
         .await
         .unwrap();
     roll_back_disable(&rig, &d).await;
-    assert!(!rig.bridge.catalog.mgmt_token_is_disabled(&d).await.unwrap());
+    assert!(!rig.bridge.catalog.mgmt_token_row_exists(&d).await.unwrap());
     // Before any replay: the record alone refuses it.
     assert!(refused(&rig, &d).await);
 }
@@ -483,6 +528,148 @@ async fn the_refusal_check_fails_closed() {
         management_token_disabled(&b.catalog, &b.safety, "not-a-digest").await,
         Err(BridgeError::Invalid(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Races on the record
+// ---------------------------------------------------------------------------
+
+/// A second disable of the digest runs to its end between the first
+/// one's start and its record write: the second one's record and row
+/// are the first durable ones, and stay. The first call stores and
+/// inserts nothing of its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_disable_that_loses_the_record_race_keeps_the_winners_record() {
+    let rig = rig_selected();
+    let d = digest('9');
+    let bridge = Rc::clone(&rig.bridge);
+    let winner = d.clone();
+    rig.bridge
+        .safety
+        .before_put_async
+        .replace(Some(Box::new(move |_| {
+            Box::pin(async move {
+                let b = &bridge;
+                disable_management_token(
+                    &b.catalog,
+                    &b.safety,
+                    &b.kek,
+                    &winner,
+                    "standard",
+                    "revoked",
+                    UnixMs(1),
+                )
+                .await
+                .unwrap();
+            })
+        })));
+    disable(&rig, &d, "confirmed", "rotated", UnixMs(2))
+        .await
+        .unwrap();
+    assert!(rig.bridge.safety.before_put_async.borrow().is_none());
+    let first = TokenDisabled {
+        v: 1,
+        token_sha256: d.clone(),
+        token_class: "standard".into(),
+        reason: "revoked".into(),
+        disabled_at: 1,
+    };
+    assert_eq!(disable_record(&rig, &d).await, Some(first));
+    let row = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query(
+            "SELECT token_class, reason, disabled_at_ms FROM mgmt_tokens_disabled WHERE token_sha256 = ?1",
+            &[SqlValue::Text(d.clone())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row,
+        vec![vec![
+            SqlValue::Text("standard".into()),
+            SqlValue::Text("revoked".into()),
+            SqlValue::Int(1),
+        ]]
+    );
+
+    // After a restore to before both, the replay gives the first one.
+    roll_back_disable(&rig, &d).await;
+    replay(&rig, 50).await;
+    let again = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query(
+            "SELECT reason FROM mgmt_tokens_disabled WHERE token_sha256 = ?1",
+            &[SqlValue::Text(d)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, vec![vec![SqlValue::Text("revoked".into())]]);
+}
+
+/// A second create of the reference runs to its end between the first
+/// one's lookup and its record write: the first call finds the second
+/// one's record, inserts nothing new and answers its row as `Existing`;
+/// the record is the second one's, and so is what a replay restores.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_that_loses_the_record_race_answers_the_winners_tenant() {
+    let rig = rig_selected();
+    let bridge = Rc::clone(&rig.bridge);
+    rig.bridge
+        .safety
+        .before_put_async
+        .replace(Some(Box::new(move |_| {
+            Box::pin(async move {
+                let b = &bridge;
+                let won = create_tenant(
+                    &b.catalog,
+                    &b.safety,
+                    &b.kek,
+                    REF_A,
+                    Some("Winner"),
+                    UnixMs(1),
+                )
+                .await
+                .unwrap();
+                assert!(won.created());
+            })
+        })));
+    let lost = create_outcome(&rig, REF_A, Some("Loser"), UnixMs(2))
+        .await
+        .unwrap();
+    assert!(!lost.created());
+    let t = lost.into_tenant();
+    assert_eq!(t.display_name.as_deref(), Some("Winner"));
+    assert_eq!(t.created_at, UnixMs(1));
+    assert_eq!(tenant_record(&rig, &t.id).await, Some(record_of(&t)));
+    roll_back_tenant(&rig, &t.id).await;
+    replay(&rig, 50).await;
+    assert_eq!(rig.bridge.catalog.tenant_get(&t.id).await.unwrap(), Some(t));
+}
+
+// ---------------------------------------------------------------------------
+// Retired references
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reference_whose_tenant_is_being_deleted_is_retired() {
+    let rig = rig_selected();
+    let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
+    fixture_exec(
+        &rig,
+        "UPDATE tenants SET state = 'deleting' WHERE id = ?1",
+        &[SqlValue::Text(t.id.clone())],
+    )
+    .await;
+    let again = create_outcome(&rig, REF_A, None, rig.now()).await.unwrap();
+    assert!(matches!(&again, TenantCreate::Retired(r) if r.id == t.id));
+    assert!(!again.created());
+    assert_eq!(rig.count("tenants"), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,39 +692,17 @@ async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
         .unwrap();
 
     // Nothing is missing: nothing is written.
-    assert_eq!(
-        replay(&rig, 100).await,
-        TenantReplay {
-            complete: true,
-            ..TenantReplay::default()
-        }
-    );
+    let r = replay(&rig, 50).await;
+    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (0, 0, 0));
 
     roll_back_tenant(&rig, &b.id).await;
     roll_back_disable(&rig, &d2).await;
-    assert_eq!(
-        replay(&rig, 100).await,
-        TenantReplay {
-            disables: 1,
-            tenants: 1,
-            conflicts: Vec::new(),
-            complete: true,
-        }
-    );
+    let r = replay(&rig, 50).await;
+    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (1, 1, 0));
     assert_eq!(rig.bridge.catalog.tenant_get(&a.id).await.unwrap(), Some(a));
     assert_eq!(rig.bridge.catalog.tenant_get(&b.id).await.unwrap(), Some(b));
-    assert!(rig
-        .bridge
-        .catalog
-        .mgmt_token_is_disabled(&d1)
-        .await
-        .unwrap());
-    assert!(rig
-        .bridge
-        .catalog
-        .mgmt_token_is_disabled(&d2)
-        .await
-        .unwrap());
+    assert!(rig.bridge.catalog.mgmt_token_row_exists(&d1).await.unwrap());
+    assert!(rig.bridge.catalog.mgmt_token_row_exists(&d2).await.unwrap());
 
     // The replay did not need to know who created the row; a create
     // of the reference now finds it.
@@ -547,7 +712,7 @@ async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
         .created());
 
     // A second replay changes nothing.
-    assert_eq!(replay(&rig, 100).await.tenants, 0);
+    assert_eq!(replay(&rig, 50).await.tenants, 0);
     assert_eq!(rig.count("tenants"), 2);
     assert_eq!(rig.count("mgmt_tokens_disabled"), 2);
 }
@@ -567,54 +732,110 @@ async fn a_replay_never_changes_a_present_row() {
         &[SqlValue::Text(t.id.clone())],
     )
     .await;
-    replay(&rig, 100).await;
+    replay(&rig, 50).await;
     let row = rig.bridge.catalog.tenant_get(&t.id).await.unwrap().unwrap();
     assert_eq!(row.state, TenantState::Suspended);
-    assert!(rig.bridge.catalog.mgmt_token_is_disabled(&d).await.unwrap());
+    assert!(rig.bridge.catalog.mgmt_token_row_exists(&d).await.unwrap());
 }
 
+/// Every name a step lists counts toward its records, present rows
+/// too, and each step goes on from where the last one stopped: no step
+/// reads more than `records` records, and none is read twice.
 #[tokio::test(flavor = "current_thread")]
-async fn a_replay_stops_at_its_budget_and_goes_on_when_repeated() {
+async fn each_replay_step_takes_a_bounded_page_and_goes_on_from_its_place() {
     let rig = rig_selected();
-    for (i, r) in ["ws-1", "ws-2", "ws-3"].iter().enumerate() {
-        let t = create(&rig, r, None, UnixMs(rig.now().0 + i as i64))
+    for i in 0..7 {
+        let t = create(&rig, &format!("ws-{i}"), None, rig.now())
             .await
             .unwrap();
-        roll_back_tenant(&rig, &t.id).await;
+        if i % 2 == 0 {
+            roll_back_tenant(&rig, &t.id).await;
+        }
     }
-    for c in ['7', '8'] {
+    for c in ['5', '6', '7', '8', '9'] {
         disable(&rig, &digest(c), "standard", "revoked", rig.now())
             .await
             .unwrap();
-        roll_back_disable(&rig, &digest(c)).await;
+        if c != '5' {
+            roll_back_disable(&rig, &digest(c)).await;
+        }
     }
-    let first = replay(&rig, 3).await;
-    assert_eq!(
-        (first.disables, first.tenants, first.complete),
-        (2, 1, false)
-    );
-    let second = replay(&rig, 3).await;
-    assert_eq!(
-        (second.disables, second.tenants, second.complete),
-        (0, 2, true)
-    );
-    assert_eq!(rig.count("tenants"), 3);
-    assert_eq!(rig.count("mgmt_tokens_disabled"), 2);
+    let gets = rig.bridge.safety.inner.gets();
+    let r = replay(&rig, 2).await;
+    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (4, 4, 0));
+    // 5 disable names in pages of 2 (the third page ends the phase and
+    // the step goes on into the tenants), then 7 tenant names: 3 + 3.
+    assert_eq!(r.steps, 6);
+    assert!(r.most_reads <= 2 + 2, "{r:?}");
+    // 4 missing disables and 7 tenant records (each is held to its row).
+    assert_eq!(rig.bridge.safety.inner.gets() - gets, 11);
+    assert_eq!(rig.count("tenants"), 7);
+    assert_eq!(rig.count("mgmt_tokens_disabled"), 5);
 }
 
+/// The presence of a page's rows is one lookup, not one per record.
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_of_present_rows_is_looked_up_in_one_query() {
+    let rig = rig_selected();
+    for i in 0..600 {
+        disable(&rig, &format!("{i:064x}"), "standard", "revoked", rig.now())
+            .await
+            .unwrap();
+    }
+    for i in 0..30 {
+        create(&rig, &format!("ws-{i}"), None, rig.now())
+            .await
+            .unwrap();
+    }
+    // Two pages of disables and one of tenants: one lookup each.
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM mgmt_tokens_disabled", 2));
+    let r = replay(&rig, 500).await;
+    assert_eq!((r.disables, r.tenants, r.conflicts.len()), (0, 0, 0));
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM tenants", 1));
+    replay(&rig, 500).await;
+}
+
+/// The catalogue holds the record's id under another reference: a
+/// conflict, not a skip.
+#[tokio::test(flavor = "current_thread")]
+async fn a_present_tenant_under_another_reference_is_a_conflict() {
+    let rig = rig_selected();
+    let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
+    fixture_exec(
+        &rig,
+        "UPDATE tenants SET external_ref = 'ws-elsewhere' WHERE id = ?1",
+        &[SqlValue::Text(t.id.clone())],
+    )
+    .await;
+    let r = replay(&rig, 50).await;
+    assert_eq!(r.conflicts, vec![t.id.clone()]);
+    assert_eq!(r.tenants, 0);
+    assert_eq!(
+        rig.bridge
+            .catalog
+            .tenant_get(&t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .external_ref,
+        "ws-elsewhere"
+    );
+}
+
+/// The catalogue holds the record's reference under another id: a
+/// conflict, not an overwrite.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
     let rig = rig_selected();
     let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
     roll_back_tenant(&rig, &t.id).await;
-    // The catalogue holds the reference under another id.
     let other = "t_00000000000000aa";
     rig.bridge
         .catalog
         .tenant_create(&TenantRecorded::for_test(other, REF_A, None, rig.now()))
         .await
         .unwrap();
-    let r = replay(&rig, 100).await;
+    let r = replay(&rig, 50).await;
     assert_eq!(r.conflicts, vec![t.id.clone()]);
     assert_eq!(r.tenants, 0);
     assert_eq!(rig.bridge.catalog.tenant_get(&t.id).await.unwrap(), None);
@@ -629,10 +850,9 @@ async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
         other
     );
 
-    // Through the restore route: the first call stops with the ids.
-    let mut cfg = config(Vec::new());
-    cfg.maintenance = Maintenance::Restore;
-    let rig = rig_with_selected(NoNntp, cfg);
+    // Through the restore route: the call is refused with the ids, and
+    // the replay stays unfinished, so the entrypoint stays closed.
+    let rig = restore_rig();
     let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
     roll_back_tenant(&rig, &t.id).await;
     rig.bridge
@@ -644,7 +864,10 @@ async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
     assert_eq!(r.status, 409, "{}", r.text());
     let v: Value = serde_json::from_str(&r.text()).unwrap();
     assert_eq!(v["tenant_conflicts"], json!([t.id]));
-    assert!(!rig.bridge.catalog.restore_pending().await.unwrap());
+    assert!(rig.bridge.catalog.restore_pending().await.unwrap());
+    assert!(!management_open(&rig.bridge.catalog, Maintenance::Off)
+        .await
+        .unwrap());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -662,6 +885,33 @@ async fn the_management_entrypoint_is_closed_until_the_replay_has_ended() {
     assert!(!management_open(c, Maintenance::Off).await.unwrap());
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("restore_state", 0));
     assert!(management_open(c, Maintenance::Off).await.is_err());
+}
+
+/// The first call of a restore takes one page of the tenant state and
+/// answers 200 with the place to go on from. The replay is on record
+/// as unfinished from that call on, so the entrypoint is closed even
+/// with maintenance off, until the last call.
+#[tokio::test(flavor = "current_thread")]
+async fn after_a_partial_tenant_replay_the_entrypoint_stays_closed() {
+    let rig = restore_rig();
+    for i in 0..120 {
+        disable(&rig, &format!("{i:064x}"), "standard", "revoked", rig.now())
+            .await
+            .unwrap();
+    }
+    fixture_exec(&rig, "DELETE FROM mgmt_tokens_disabled", &[]).await;
+    let r = restore_call(&rig, json!({ "since_ms": 0 })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v: Value = serde_json::from_str(&r.text()).unwrap();
+    assert_eq!(v["next"]["phase"], "disables");
+    assert_eq!(v["disables"], 50);
+    assert!(rig.bridge.catalog.restore_pending().await.unwrap());
+    let cat = &rig.bridge.catalog;
+    assert!(!management_open(cat, Maintenance::Off).await.unwrap());
+
+    full_restore_from(&rig, json!({ "cursor": v["next"] })).await;
+    assert_eq!(rig.count("mgmt_tokens_disabled"), 120);
+    assert!(management_open(cat, Maintenance::Off).await.unwrap());
 }
 
 /// The drill: a catalogue restored to a point before a tenant create
@@ -704,7 +954,7 @@ async fn drill_restore_to_before_a_create_and_a_disable_then_replay() {
     roll_back_disable(&rig, &token).await;
     let cat = &rig.bridge.catalog;
     assert_eq!(cat.tenant_get(&created.id).await.unwrap(), None);
-    assert!(!cat.mgmt_token_is_disabled(&token).await.unwrap());
+    assert!(!cat.mgmt_token_row_exists(&token).await.unwrap());
     // The management entrypoint is closed, and the token is refused
     // even now.
     assert!(!management_open(cat, rig.bridge.cfg.maintenance)
@@ -723,31 +973,9 @@ async fn drill_restore_to_before_a_create_and_a_disable_then_replay() {
         Some(created)
     );
     assert_eq!(cat.tenant_get(&kept.id).await.unwrap(), Some(kept));
-    assert!(cat.mgmt_token_is_disabled(&token).await.unwrap());
-    assert!(cat.mgmt_token_is_disabled(&old_token).await.unwrap());
+    assert!(cat.mgmt_token_row_exists(&token).await.unwrap());
+    assert!(cat.mgmt_token_row_exists(&old_token).await.unwrap());
     assert!(refused(&rig, &token).await);
     assert!(refused(&rig, &old_token).await);
     assert!(!cat.restore_pending().await.unwrap());
-}
-
-/// A first restore call that stops at its budget answers 503, and the
-/// same call sent again (as `ops/catalog-replay.sh` does on a 5xx)
-/// finishes it.
-#[tokio::test(flavor = "current_thread")]
-async fn a_restore_with_more_tenant_records_than_one_call_reads_is_resumed() {
-    let rig = restore_rig();
-    // 2,000 reads per call; 2,001 missing rows.
-    for i in 0..2_001 {
-        let d = format!("{i:064x}");
-        disable(&rig, &d, "standard", "revoked", rig.now())
-            .await
-            .unwrap();
-    }
-    fixture_exec(&rig, "DELETE FROM mgmt_tokens_disabled", &[]).await;
-    let r = restore_call(&rig, json!({ "since_ms": 0 })).await;
-    assert_eq!(r.status, 503, "{}", r.text());
-    assert_eq!(rig.count("mgmt_tokens_disabled"), 2_000);
-    assert!(!rig.bridge.catalog.restore_pending().await.unwrap());
-    full_restore(&rig, 0).await;
-    assert_eq!(rig.count("mgmt_tokens_disabled"), 2_001);
 }

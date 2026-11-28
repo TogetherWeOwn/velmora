@@ -16,7 +16,7 @@
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, the first call (`since_ms`) also inserts the tenants and token disables of the records: `503` when it stopped at its budget (send it again), `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
 //!
@@ -725,10 +725,6 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             // Before anything else: the catalogue may come from an
             // export that still holds keys revoked since.
             forget_revoked_keys(bridge).await.or_internal()?;
-            // Then the tenants and the token disables that the records
-            // hold and the catalogue lacks, while it still takes writes.
-            #[cfg(feature = "tenancy-catalogue")]
-            replay_tenant_state(bridge).await?;
             // From here until the last step, the catalogue refuses
             // writes, whatever MAINTENANCE says.
             let run = bridge
@@ -799,6 +795,18 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         return Ok(ok(&value));
     }
     let report = bridge.replay_step(cursor).await.or_internal()?;
+    if !report.tenant_conflicts.is_empty() {
+        // No progress is recorded: the replay stays unfinished, and the
+        // catalogue closed, until the catalogue is put right.
+        return Err(json_response(
+            409,
+            &json!({
+                "error": "OperationAborted",
+                "message": "A tenant record names an id the catalogue holds under another reference, or a reference it holds under another id. Nothing of it was replayed; the replay stays unfinished.",
+                "tenant_conflicts": report.tenant_conflicts,
+            }),
+        ));
+    }
     match &report.next {
         // Recorded before the caller gets it: the next call may start
         // from here and no further.
@@ -1286,60 +1294,6 @@ async fn forget_revoked_keys<
             _ => return Ok(forgotten),
         }
     }
-}
-
-/// Tenant and disable records one restore call reads at most. Each
-/// costs a blob read and a catalogue insert, so with the listing this
-/// stays well under a Worker invocation's subrequest limit.
-#[cfg(feature = "tenancy-catalogue")]
-const TENANT_REPLAY_READS: u32 = 2_000;
-
-/// Re-applies the tenant state of the records (`crate::tenancy`). A
-/// call that stops at its budget answers `503`: the same call is sent
-/// again, and goes on where this one stopped, since what it inserted is
-/// skipped. A tenant record that the catalogue contradicts stops the
-/// restore with `409` and the tenant ids.
-#[cfg(feature = "tenancy-catalogue")]
-async fn replay_tenant_state<
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
->(
-    bridge: &Bridge<C, B, N, J, K, T>,
-) -> Admin<()> {
-    let done = crate::tenancy::replay_tenant_records(
-        &bridge.catalog,
-        &bridge.safety,
-        &bridge.kek,
-        TENANT_REPLAY_READS,
-    )
-    .await
-    .or_internal()?;
-    if !done.conflicts.is_empty() {
-        return Err(json_response(
-            409,
-            &json!({
-                "error": "OperationAborted",
-                "message": "A tenant record names a reference or id the catalogue holds for another tenant. Nothing else was replayed.",
-                "tenant_conflicts": done.conflicts,
-            }),
-        ));
-    }
-    if !done.complete {
-        return Err(json_response(
-            503,
-            &json!({
-                "error": "SlowDown",
-                "message": "Tenant records are partly applied. Send the same call again.",
-                "tenants": done.tenants,
-                "disables": done.disables,
-            }),
-        ));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -780,6 +780,15 @@ impl MemBlobStore {
 }
 
 impl BlobStore for MemBlobStore {
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        // Nothing is awaited between the check and the store.
+        if self.blobs.borrow().contains_key(key) {
+            return Ok(false);
+        }
+        self.put(key, bytes, meta).await?;
+        Ok(true)
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         if digest != *meta.cipher_sha256 {

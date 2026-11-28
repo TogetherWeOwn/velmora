@@ -340,15 +340,15 @@ async fn bucket_pages_are_owner_scoped_and_use_an_exclusive_name_cursor() {
 async fn disabled_token_retries_keep_the_first_record() {
     let cat = catalogue();
     let digest = "a".repeat(64);
-    assert!(!cat.mgmt_token_is_disabled(&digest).await.unwrap());
+    assert!(!cat.mgmt_token_row_exists(&digest).await.unwrap());
     disable(&cat, &digest, "standard", "rotated", NOW)
         .await
         .unwrap();
     disable(&cat, &digest, "confirmed", "leaked", LATER)
         .await
         .unwrap();
-    assert!(cat.mgmt_token_is_disabled(&digest).await.unwrap());
-    assert!(!cat.mgmt_token_is_disabled(&"b".repeat(64)).await.unwrap());
+    assert!(cat.mgmt_token_row_exists(&digest).await.unwrap());
+    assert!(!cat.mgmt_token_row_exists(&"b".repeat(64)).await.unwrap());
     let row = cat.sql.fixture_query(
         "SELECT token_class, reason, disabled_at_ms FROM mgmt_tokens_disabled WHERE token_sha256 = ?1",
         &[SqlValue::Text(digest)],
@@ -368,7 +368,7 @@ async fn disabled_token_store_refuses_non_digests_and_non_registry_values() {
     let cat = catalogue();
     for digest in ["", &"a".repeat(63), &"A".repeat(64), &"g".repeat(64)] {
         assert!(matches!(
-            cat.mgmt_token_is_disabled(digest).await,
+            cat.mgmt_token_row_exists(digest).await,
             Err(BridgeError::Invalid(_))
         ));
         assert!(matches!(
@@ -385,5 +385,49 @@ async fn disabled_token_store_refuses_non_digests_and_non_registry_values() {
         disable(&cat, &digest, "standard", "arbitrary note", NOW).await,
         Err(BridgeError::Invalid(_))
     ));
-    assert!(!cat.mgmt_token_is_disabled(&digest).await.unwrap());
+    assert!(!cat.mgmt_token_row_exists(&digest).await.unwrap());
+}
+
+#[tokio::test]
+async fn presence_lookups_answer_the_present_subset_and_are_bounded() {
+    let cat = catalogue();
+    create(&cat, OWNER, "workspace-a", None, NOW).await.unwrap();
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    disable(&cat, &a, "standard", "revoked", NOW).await.unwrap();
+
+    assert_eq!(
+        cat.tenants_present(&[OWNER.into(), OTHER_OWNER.into()])
+            .await
+            .unwrap(),
+        vec![(OWNER.to_string(), "workspace-a".to_string())]
+    );
+    assert_eq!(
+        cat.mgmt_token_rows_present(&[a.clone(), b.clone()])
+            .await
+            .unwrap(),
+        vec![a.clone()]
+    );
+    assert!(cat.tenants_present(&[]).await.unwrap().is_empty());
+    assert!(cat.mgmt_token_rows_present(&[]).await.unwrap().is_empty());
+
+    // Every entry is checked, and one lookup names at most 500.
+    assert!(matches!(
+        cat.tenants_present(&["t_0000000000000000".into()]).await,
+        Err(BridgeError::Invalid(_))
+    ));
+    assert!(matches!(
+        cat.mgmt_token_rows_present(&["A".repeat(64)]).await,
+        Err(BridgeError::Invalid(_))
+    ));
+    assert_eq!(
+        cat.mgmt_token_rows_present(&vec![a.clone(); 500])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        cat.mgmt_token_rows_present(&vec![a; 501]).await,
+        Err(BridgeError::Invalid(_))
+    ));
 }

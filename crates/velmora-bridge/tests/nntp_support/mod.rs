@@ -802,7 +802,15 @@ impl Catalog for MemCatalog {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_is_disabled(&self, _sha256: &str) -> Result<bool> {
+    async fn mgmt_token_row_exists(&self, _sha256: &str) -> Result<bool> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, _sha256s: &[String]) -> Result<Vec<String>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, _ids: &[String]) -> Result<Vec<(String, String)>> {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]

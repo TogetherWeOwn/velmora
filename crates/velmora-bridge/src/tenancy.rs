@@ -25,37 +25,49 @@
 //!   replay only inserts. [`management_token_disabled`] refuses a
 //!   digest that has a row **or** a record, so a catalogue restored to
 //!   before a disable still refuses the token before any replay ran.
+//!   The catalogue's own row lookup has a name that says it is not the
+//!   check ([`Catalog::mgmt_token_row_exists`]).
+//!
+//! **The first record wins.** Both records are stored create-only
+//! ([`BlobStore::put_new`]): a call that finds one already there (a
+//! concurrent call, or an earlier one whose insert did not happen) reads
+//! it and inserts what it says. So the record, the row and what a
+//! replay restores are the first call's, whatever the others were given.
 //!
 //! A tenant id is derived from its external reference
 //! ([`tenant_id_for`]), not drawn at random, so concurrent creates of
 //! one reference name one record, and a replay cannot bind the
-//! reference to an id other than the one its buckets are owned by.
+//! reference to an id other than the one its buckets are owned by. A
+//! reference is never made again once its tenant is being deleted
+//! ([`TenantCreate::Retired`]).
 //!
-//! [`replay_tenant_records`] inserts what the records hold and the
-//! catalogue lacks. The first call of a restore (`since_ms`) runs it,
-//! before the replay of objects begins. It applies every record, not
-//! only those newer than the restore point: a row that is present is
-//! left as it is, so the result is the same and nothing depends on the
-//! restore point being right. The management entrypoint serves only
-//! while [`management_open`] says so: never under `MAINTENANCE=restore`
-//! and never while a replay is unfinished.
+//! A replay begins with the tenant state ([`crate::replay`]): a phase
+//! of disables, then one of tenants, a page of names per call
+//! ([`replay_disables_page`], [`replay_tenants_page`]), with the place
+//! kept in the replay's cursor, before the objects. Every record is
+//! applied, not only those newer than the restore point: a row that is
+//! present is left as it is (a tenant row is held to its record's
+//! reference), so nothing depends on the restore point being right. The
+//! replay is on record as started before its first page, so the
+//! management entrypoint, which serves only while [`management_open`]
+//! says so, stays closed until the replay has ended.
 //!
 //! What the records do not hold: later changes of a tenant's state
 //! (suspension, deletion). Those need records of their own when they
 //! are built.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::Maintenance;
 use crate::ports::{BlobStore, Catalog, Kek};
-use crate::recovery::{read, write, TENANT_CREATED_PREFIX, TOKEN_DISABLED_PREFIX};
-use crate::types::{BridgeError, BucketId, Result, Tenant, TenantCreate, UnixMs};
+use crate::recovery::{read, write_new, TENANT_CREATED_PREFIX, TOKEN_DISABLED_PREFIX};
+use crate::types::{BridgeError, BucketId, Result, Tenant, TenantCreate, TenantState, UnixMs};
 
 /// Format version of both records.
 const RECORD_VERSION: u32 = 1;
-/// Record names one listing call reads during a replay.
-const REPLAY_PAGE: u32 = 500;
 /// Domain of the tenant id derivation. Never changed: every id derived
 /// so far depends on it.
 const TENANT_ID_DOMAIN: &[u8] = b"velmora tenant id v1\n";
@@ -311,13 +323,14 @@ fn no_bucket() -> BucketId {
     BucketId::new("-")
 }
 
+#[cfg(test)]
 async fn store_tenant<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     record: &TenantCreated,
 ) -> Result<()> {
     record.check()?;
-    write(
+    crate::recovery::write(
         safety,
         kek,
         &tenant_record_key(&record.id),
@@ -366,23 +379,20 @@ pub async fn read_disable_record<B: BlobStore, K: Kek>(
 // ---------------------------------------------------------------------------
 
 /// Creates the tenant of `external_ref`, or adopts the one there is:
-/// the record first, then the row. `Created` only when this call's
-/// insert wrote the row; every other answer is `Existing`.
+/// the record first, then the row.
 ///
-/// - A tenant that the catalogue already holds is answered unchanged.
-///   Its record is stored again when it is missing or says something
-///   else, so that it is what the catalogue holds.
-/// - Otherwise the id is [`tenant_id_for`] the reference. A record
-///   already stored under that id (of an earlier call whose insert did
-///   not happen) is used as it is, so a retry keeps the first fields;
-///   one of another reference refuses the create. Else the record is
-///   written. Then the row is inserted.
-/// - When a concurrent create of the same reference inserted first,
-///   with another display name or time, its row is answered and the
-///   record is stored again to match it. A failure before that leaves a
-///   record whose id and reference are right, and only those two other
-///   fields as this call had them; the next create of the reference
-///   rewrites it.
+/// - A tenant that the catalogue already holds is answered as it is:
+///   `Existing`, or `Retired` when it is being deleted (the contract's
+///   `409 external_ref_retired`: a reference is never made again). Its
+///   record is stored if it is missing.
+/// - Otherwise the record of [`tenant_id_for`] the reference is stored
+///   **create-only** ([`BlobStore::put_new`]). If one is there already
+///   (a concurrent create, or an earlier call whose insert did not
+///   happen), that first record is used as it is, so every caller
+///   inserts the same fields and a retry keeps the first ones. One of
+///   another reference refuses the create. Then the row is inserted.
+/// - `Created` only when this call's insert wrote the row (its own
+///   count of changed rows), so of concurrent creates exactly one is.
 ///
 /// No record is written while the catalogue is frozen: the insert
 /// would be refused.
@@ -400,52 +410,74 @@ pub async fn create_tenant<C: Catalog, B: BlobStore, K: Kek>(
         return Err(BridgeError::Sql(ERR_FROZEN.into()));
     }
     if let Some(row) = catalog.tenant_by_external_ref(external_ref).await? {
-        sync_tenant_record(safety, kek, &row).await?;
-        return Ok(TenantCreate::Existing(row));
+        ensure_tenant_record(safety, kek, &row).await?;
+        return Ok(found(row));
     }
     let id = tenant_id_for(external_ref)?;
-    let record = match read_tenant_record(safety, kek, &id).await? {
-        Some(r) if r.external_ref == external_ref => r,
-        Some(_) => return Err(BridgeError::Invalid("tenant id is taken")),
-        None => {
-            let r = TenantCreated {
-                v: RECORD_VERSION,
-                id: id.clone(),
-                external_ref: external_ref.to_owned(),
-                display_name: display_name.map(str::to_owned),
-                created_at: now.0,
-            };
-            store_tenant(safety, kek, &r).await?;
-            r
-        }
+    let fresh = TenantCreated {
+        v: RECORD_VERSION,
+        id: id.clone(),
+        external_ref: external_ref.to_owned(),
+        display_name: display_name.map(str::to_owned),
+        created_at: now.0,
     };
-    let recorded = TenantRecorded { record };
-    let outcome = catalog
-        .tenant_create(&recorded)
-        .await?
-        .ok_or(BridgeError::Invalid("tenant id is taken"))?;
-    if TenantCreated::of(outcome.tenant()) != recorded.record {
-        sync_tenant_record(safety, kek, outcome.tenant()).await?;
+    fresh.check()?;
+    let key = tenant_record_key(&id);
+    let record = if write_new(safety, kek, &key, &no_bucket(), &id, &fresh).await? {
+        fresh
+    } else {
+        read_tenant_record(safety, kek, &id)
+            .await?
+            .ok_or(BridgeError::Invalid("tenant record is missing"))?
+    };
+    if record.external_ref != external_ref {
+        return Err(BridgeError::Invalid("tenant id is taken"));
     }
-    Ok(outcome)
+    match catalog
+        .tenant_create(&TenantRecorded { record })
+        .await?
+        .ok_or(BridgeError::Invalid("tenant id is taken"))?
+    {
+        TenantCreate::Existing(row) | TenantCreate::Retired(row) => Ok(found(row)),
+        created => Ok(created),
+    }
 }
 
-/// Stores the record of `row` unless the stored one already says the
-/// same.
-async fn sync_tenant_record<B: BlobStore, K: Kek>(safety: &B, kek: &K, row: &Tenant) -> Result<()> {
-    let wanted = TenantCreated::of(row);
-    let stored: Option<TenantCreated> = read(safety, kek, &tenant_record_key(&row.id)).await?;
-    if stored.as_ref() != Some(&wanted) {
-        store_tenant(safety, kek, &wanted).await?;
+/// A row this call did not insert.
+fn found(row: Tenant) -> TenantCreate {
+    // TODO(C4): a deleted tenant keeps its row (or a delete record
+    // that a replay applies after `m/tc/`), so that its reference stays
+    // retired across a restore: `m/tc/` records are never removed.
+    if row.state == TenantState::Deleting {
+        TenantCreate::Retired(row)
+    } else {
+        TenantCreate::Existing(row)
+    }
+}
+
+/// Stores the record of `row` if none is stored under its id. One that
+/// is there is left as it is: the first record wins.
+async fn ensure_tenant_record<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    row: &Tenant,
+) -> Result<()> {
+    let key = tenant_record_key(&row.id);
+    if safety.head(&key).await?.is_none() {
+        let record = TenantCreated::of(row);
+        record.check()?;
+        write_new(safety, kek, &key, &no_bucket(), &row.id, &record).await?;
     }
     Ok(())
 }
 
 /// Disables the management token of digest `sha256`: the record first,
-/// then the row. A retry keeps the first record and the first row,
-/// whatever class or reason it is given. A failure after the record
-/// leaves the digest refused ([`management_token_disabled`]); the call
-/// is repeated to store the row.
+/// then the row. The record is stored create-only: when one is there
+/// (a concurrent or earlier disable), it is read and inserted instead,
+/// so the first disable's class, reason and time stay, in the record
+/// and in the row, whatever later calls are given. A failure after the
+/// record leaves the digest refused ([`management_token_disabled`]);
+/// the call is repeated to store the row.
 ///
 /// No record is written while the catalogue is frozen.
 pub async fn disable_management_token<C: Catalog, B: BlobStore, K: Kek>(
@@ -463,27 +495,20 @@ pub async fn disable_management_token<C: Catalog, B: BlobStore, K: Kek>(
     if catalog.is_frozen() {
         return Err(BridgeError::Sql(ERR_FROZEN.into()));
     }
-    let record = match read_disable_record(safety, kek, sha256).await? {
-        Some(r) => r,
-        None => {
-            let r = TokenDisabled {
-                v: RECORD_VERSION,
-                token_sha256: sha256.to_owned(),
-                token_class: token_class.to_owned(),
-                reason: reason.to_owned(),
-                disabled_at: now.0,
-            };
-            write(
-                safety,
-                kek,
-                &disable_record_key(sha256),
-                &no_bucket(),
-                "-",
-                &r,
-            )
-            .await?;
-            r
-        }
+    let fresh = TokenDisabled {
+        v: RECORD_VERSION,
+        token_sha256: sha256.to_owned(),
+        token_class: token_class.to_owned(),
+        reason: reason.to_owned(),
+        disabled_at: now.0,
+    };
+    let key = disable_record_key(sha256);
+    let record = if write_new(safety, kek, &key, &no_bucket(), "-", &fresh).await? {
+        fresh
+    } else {
+        read_disable_record(safety, kek, sha256)
+            .await?
+            .ok_or(BridgeError::Invalid("disable record is missing"))?
     };
     catalog
         .mgmt_token_disable(&DisableRecorded { record })
@@ -499,13 +524,30 @@ pub async fn disable_management_token<C: Catalog, B: BlobStore, K: Kek>(
 /// name alone, as a revocation is read: forging one needs write access
 /// to `SAFETY` and could only refuse a token. Any failure is an error,
 /// and the caller refuses the request.
+///
+/// This is the only refusal check there is: the catalogue's own
+/// [`Catalog::mgmt_token_row_exists`] answers for the row alone, which a
+/// restored catalogue can lack. A caller of the name the row lookup had
+/// before does not compile:
+///
+/// ```compile_fail
+/// async fn stale<C: velmora_bridge::Catalog>(c: &C) {
+///     let _ = c.mgmt_token_is_disabled("").await;
+/// }
+/// ```
+///
+/// ```
+/// async fn current<C: velmora_bridge::Catalog>(c: &C) {
+///     let _ = c.mgmt_token_row_exists("").await;
+/// }
+/// ```
 pub async fn management_token_disabled<C: Catalog, B: BlobStore>(
     catalog: &C,
     safety: &B,
     sha256: &str,
 ) -> Result<bool> {
     check_digest(sha256)?;
-    if catalog.mgmt_token_is_disabled(sha256).await? {
+    if catalog.mgmt_token_row_exists(sha256).await? {
         return Ok(true);
     }
     Ok(safety.head(&disable_record_key(sha256)).await?.is_some())
@@ -525,106 +567,121 @@ pub async fn management_open<C: Catalog>(catalog: &C, maintenance: Maintenance) 
 // Replay
 // ---------------------------------------------------------------------------
 
-/// What [`replay_tenant_records`] did.
+/// Most record names one page of a replay phase takes; the most the
+/// presence lookup of a page names.
+pub const MAX_REPLAY_PAGE: u32 = 500;
+
+/// What one page of a tenant-state replay phase did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TenantReplay {
-    /// Disables inserted.
-    pub disables: u64,
-    /// Tenants inserted.
-    pub tenants: u64,
-    /// Ids of tenant records whose reference the catalogue holds under
-    /// another id, or whose id it holds under another reference. Nothing
-    /// was inserted for them.
+pub struct TenantPage {
+    /// Rows inserted.
+    pub inserted: u32,
+    /// Ids of tenant records that the catalogue contradicts: it holds
+    /// the id under another reference, or the reference under another
+    /// id. Nothing was inserted for them.
     pub conflicts: Vec<String>,
-    /// Every record was looked at. `false`: the call stopped at its
-    /// budget, and is repeated; what it inserted is not read again.
-    pub complete: bool,
+    /// The last name of the page when the listing may go on after it;
+    /// `None` = the phase is done.
+    pub next: Option<String>,
 }
 
-/// Inserts every disable and every tenant that `SAFETY` has a record of
-/// and the catalogue has no row of: the disables first, then the
-/// tenants. A row that is present is left as it is; nothing is deleted
-/// or changed, so a disable is never undone. At most `max_reads`
-/// records are read in one call.
-pub async fn replay_tenant_records<C: Catalog, B: BlobStore, K: Kek>(
+fn page_limit(limit: u32) -> u32 {
+    limit.clamp(1, MAX_REPLAY_PAGE)
+}
+
+fn next_after(names: &[String], limit: u32) -> Option<String> {
+    (names.len() >= limit as usize)
+        .then(|| names.last().cloned())
+        .flatten()
+}
+
+/// One page of the disable phase of a replay: the next `limit` names
+/// under `m/td/` after `after`, one lookup of which of them have a row,
+/// and an insert for each that has none. Every name listed counts
+/// toward `limit`, a row that is there too. A present row is left as it
+/// is: a disable is never undone.
+pub async fn replay_disables_page<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
     kek: &K,
-    max_reads: u32,
-) -> Result<TenantReplay> {
-    let mut out = TenantReplay::default();
-    let mut reads = 0u32;
-
-    let mut after = TOKEN_DISABLED_PREFIX.to_owned();
-    loop {
-        let names = safety
-            .list(TOKEN_DISABLED_PREFIX, &after, REPLAY_PAGE)
+    after: &str,
+    limit: u32,
+) -> Result<TenantPage> {
+    let limit = page_limit(limit);
+    let names = safety.list(TOKEN_DISABLED_PREFIX, after, limit).await?;
+    // A name that is no digest names no token.
+    let digests: Vec<String> = names
+        .iter()
+        .filter_map(|n| n.strip_prefix(TOKEN_DISABLED_PREFIX))
+        .filter(|d| valid_digest(d))
+        .map(str::to_owned)
+        .collect();
+    let present: HashSet<String> = catalog
+        .mgmt_token_rows_present(&digests)
+        .await?
+        .into_iter()
+        .collect();
+    let mut page = TenantPage {
+        next: next_after(&names, limit),
+        ..TenantPage::default()
+    };
+    for digest in digests.iter().filter(|d| !present.contains(*d)) {
+        let record = read_disable_record(safety, kek, digest)
+            .await?
+            .ok_or(BridgeError::Invalid("disable record is missing"))?;
+        catalog
+            .mgmt_token_disable(&DisableRecorded { record })
             .await?;
-        for name in &names {
-            // A name that is no digest names no token.
-            let Some(digest) = name
-                .strip_prefix(TOKEN_DISABLED_PREFIX)
-                .filter(|d| valid_digest(d))
-            else {
-                continue;
-            };
-            if catalog.mgmt_token_is_disabled(digest).await? {
-                continue;
+        page.inserted += 1;
+    }
+    Ok(page)
+}
+
+/// One page of the tenant phase of a replay: the next `limit` names
+/// under `m/tc/` after `after`, one lookup of which ids have a row, and
+/// for every record: a present row is held to it (the same reference,
+/// or a conflict), a missing one is inserted (a conflict when the
+/// catalogue holds the reference under another id). Every name listed
+/// counts toward `limit`. A present row is never changed.
+pub async fn replay_tenants_page<C: Catalog, B: BlobStore, K: Kek>(
+    catalog: &C,
+    safety: &B,
+    kek: &K,
+    after: &str,
+    limit: u32,
+) -> Result<TenantPage> {
+    let limit = page_limit(limit);
+    let names = safety.list(TENANT_CREATED_PREFIX, after, limit).await?;
+    let ids: Vec<String> = names
+        .iter()
+        .filter_map(|n| n.strip_prefix(TENANT_CREATED_PREFIX))
+        .filter(|id| valid_tenant_id(id))
+        .map(str::to_owned)
+        .collect();
+    let present: HashMap<String, String> =
+        catalog.tenants_present(&ids).await?.into_iter().collect();
+    let mut page = TenantPage {
+        next: next_after(&names, limit),
+        ..TenantPage::default()
+    };
+    for id in &ids {
+        let record = read_tenant_record(safety, kek, id)
+            .await?
+            .ok_or(BridgeError::Invalid("tenant record is missing"))?;
+        if let Some(external_ref) = present.get(id) {
+            if *external_ref != record.external_ref {
+                page.conflicts.push(id.clone());
             }
-            if reads >= max_reads {
-                return Ok(out);
-            }
-            reads += 1;
-            let record = read_disable_record(safety, kek, digest)
-                .await?
-                .ok_or(BridgeError::Invalid("disable record is missing"))?;
-            catalog
-                .mgmt_token_disable(&DisableRecorded { record })
-                .await?;
-            out.disables += 1;
+            continue;
         }
-        match names.last() {
-            Some(last) if names.len() >= REPLAY_PAGE as usize => last.clone_into(&mut after),
-            _ => break,
+        // Whether this insert or another wrote the row does not matter
+        // here: only whose id the reference has.
+        match catalog.tenant_create(&TenantRecorded { record }).await? {
+            Some(outcome) if outcome.tenant().id == *id => page.inserted += 1,
+            _ => page.conflicts.push(id.clone()),
         }
     }
-
-    let mut after = TENANT_CREATED_PREFIX.to_owned();
-    loop {
-        let names = safety
-            .list(TENANT_CREATED_PREFIX, &after, REPLAY_PAGE)
-            .await?;
-        for name in &names {
-            let Some(id) = name
-                .strip_prefix(TENANT_CREATED_PREFIX)
-                .filter(|id| valid_tenant_id(id))
-            else {
-                continue;
-            };
-            if catalog.tenant_get(id).await?.is_some() {
-                continue;
-            }
-            if reads >= max_reads {
-                return Ok(out);
-            }
-            reads += 1;
-            let record = read_tenant_record(safety, kek, id)
-                .await?
-                .ok_or(BridgeError::Invalid("tenant record is missing"))?;
-            // Whether this insert or another wrote the row does not
-            // matter here: only whose id the reference has.
-            match catalog.tenant_create(&TenantRecorded { record }).await? {
-                Some(outcome) if outcome.tenant().id == id => out.tenants += 1,
-                _ => out.conflicts.push(id.to_owned()),
-            }
-        }
-        match names.last() {
-            Some(last) if names.len() >= REPLAY_PAGE as usize => last.clone_into(&mut after),
-            _ => break,
-        }
-    }
-    out.complete = true;
-    Ok(out)
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -674,7 +731,7 @@ mod tests {
             display_name: None,
             created_at: 1,
         };
-        write(
+        crate::recovery::write(
             &safety,
             &kek,
             &tenant_record_key(&id),

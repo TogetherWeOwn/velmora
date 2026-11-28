@@ -697,7 +697,7 @@ pub(super) async fn restore_progress<S: Sql>(
         ) => Ok(Some(RestoreProgress {
             since: UnixMs(*since),
             reached: Some(ReplayMark {
-                phase: u8::try_from(*phase).map_err(|_| bad())?,
+                phase: i16::try_from(*phase).map_err(|_| bad())?,
                 after: after.clone(),
                 extent: u32::try_from(*extent).map_err(|_| bad())?,
             }),

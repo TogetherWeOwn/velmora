@@ -131,7 +131,7 @@ pub(super) async fn buckets_by_owner<S: Sql>(
     rows.into_iter().map(bucket_row).collect()
 }
 
-pub(super) async fn mgmt_token_is_disabled<S: Sql>(
+pub(super) async fn mgmt_token_row_exists<S: Sql>(
     catalogue: &SqlCatalog<S>,
     sha256: &str,
 ) -> Result<bool> {
@@ -141,6 +141,54 @@ pub(super) async fn mgmt_token_is_disabled<S: Sql>(
         .query(TOKEN_IS_DISABLED, &[text(sha256)])
         .await?;
     Ok(!rows.is_empty())
+}
+
+/// The JSON array of a presence lookup, after every entry passed `check`.
+fn lookup_list(values: &[String], check: fn(&str) -> Result<()>) -> Result<String> {
+    if values.len() > crate::tenancy::MAX_REPLAY_PAGE as usize {
+        return Err(BridgeError::Invalid("too many names for one lookup"));
+    }
+    for v in values {
+        check(v)?;
+    }
+    serde_json::to_string(values).map_err(|_| BridgeError::Invalid("lookup list"))
+}
+
+pub(super) async fn mgmt_token_rows_present<S: Sql>(
+    catalogue: &SqlCatalog<S>,
+    sha256s: &[String],
+) -> Result<Vec<String>> {
+    if sha256s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = lookup_list(sha256s, check_digest)?;
+    let sql = catalogue
+        .sql
+        .dialect()
+        .pick(TOKENS_PRESENT, TOKENS_PRESENT_PG);
+    let rows = catalogue.sql.query(sql, &[SqlValue::Text(list)]).await?;
+    rows.into_iter().map(|row| Cols::new(row).text()).collect()
+}
+
+pub(super) async fn tenants_present<S: Sql>(
+    catalogue: &SqlCatalog<S>,
+    ids: &[String],
+) -> Result<Vec<(String, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = lookup_list(ids, check_tenant_id)?;
+    let sql = catalogue
+        .sql
+        .dialect()
+        .pick(TENANTS_PRESENT, TENANTS_PRESENT_PG);
+    let rows = catalogue.sql.query(sql, &[SqlValue::Text(list)]).await?;
+    rows.into_iter()
+        .map(|row| {
+            let mut cols = Cols::new(row);
+            Ok((cols.text()?, cols.text()?))
+        })
+        .collect()
 }
 
 pub(super) async fn mgmt_token_disable<S: Sql>(
@@ -181,6 +229,14 @@ const BUCKETS_AFTER: &str =
     "SELECT id, name, owner, bdk_wrapped, kek_version, disposable, created_at \
      FROM buckets WHERE owner = ?1 AND name > ?2 ORDER BY name LIMIT ?3";
 const TOKEN_IS_DISABLED: &str = "SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 = ?1";
+const TOKENS_PRESENT: &str = "SELECT token_sha256 FROM mgmt_tokens_disabled \
+     WHERE token_sha256 IN (SELECT value FROM json_each(?1))";
+const TOKENS_PRESENT_PG: &str = "SELECT token_sha256 FROM mgmt_tokens_disabled \
+     WHERE token_sha256 = ANY (ARRAY(SELECT jsonb_array_elements_text(?1::jsonb)))";
+const TENANTS_PRESENT: &str = "SELECT id, external_ref FROM tenants \
+     WHERE id IN (SELECT value FROM json_each(?1))";
+const TENANTS_PRESENT_PG: &str = "SELECT id, external_ref FROM tenants \
+     WHERE id = ANY (ARRAY(SELECT jsonb_array_elements_text(?1::jsonb)))";
 const TOKEN_DISABLE: &str =
     "INSERT INTO mgmt_tokens_disabled (token_sha256, token_class, disabled_at_ms, reason) \
      VALUES (?1, ?2, ?3, ?4) ON CONFLICT (token_sha256) DO NOTHING";
@@ -194,6 +250,8 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (BUCKETS_FIRST, "TI"),
         (BUCKETS_AFTER, "TTI"),
         (TOKEN_IS_DISABLED, "T"),
+        (TOKENS_PRESENT_PG, "T"),
+        (TENANTS_PRESENT_PG, "T"),
         (TOKEN_DISABLE, "TTIT"),
     ])
 }
@@ -202,6 +260,80 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
 mod tests {
     use super::*;
     use crate::testkit::TestSql;
+
+    /// The plan of a presence lookup over a JSON list of `list`. On
+    /// PostgreSQL the list is inlined: the plan is the same, and the
+    /// test does not need the adapter's parameter typing.
+    async fn presence_plan(db: &TestSql, sqlite: &str, pg: &str, list: &str) -> Vec<String> {
+        #[cfg(feature = "testkit-pg")]
+        if let Some(pgdb) = db.postgres() {
+            let client = pgdb.client().await.unwrap();
+            let inline = pg.replace("?1", &format!("'{list}'"));
+            let sql = crate::pg::normalize_statement(&inline).unwrap();
+            return client
+                .query(&format!("EXPLAIN (COSTS OFF) {sql}"), &[])
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+        }
+        let _ = pg;
+        db.fixture_query(
+            &format!("EXPLAIN QUERY PLAN {sqlite}"),
+            &[SqlValue::Text(list.to_owned())],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| match v {
+            SqlValue::Text(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// One page's presence lookup is a primary key search per listed
+    /// name on both backends, never a scan of the table.
+    #[tokio::test]
+    async fn presence_lookups_use_the_primary_keys() {
+        let db = TestSql::with_schema().unwrap();
+        let ids = format!("[\"t_{}\",\"t_{}\"]", "1".repeat(16), "2".repeat(16));
+        let digests = format!("[\"{}\",\"{}\"]", "a".repeat(64), "b".repeat(64));
+        for (sqlite, pg, list, table, pkey) in [
+            (
+                TENANTS_PRESENT,
+                TENANTS_PRESENT_PG,
+                &ids,
+                "tenants",
+                "tenants_pkey",
+            ),
+            (
+                TOKENS_PRESENT,
+                TOKENS_PRESENT_PG,
+                &digests,
+                "mgmt_tokens_disabled",
+                "mgmt_tokens_disabled_pkey",
+            ),
+        ] {
+            let plan = presence_plan(&db, sqlite, pg, list).await;
+            if db.dialect() == crate::ports::Dialect::Postgres {
+                assert!(plan.iter().any(|l| l.contains(pkey)), "{plan:?}");
+                assert!(!plan.iter().any(|l| l.contains("Seq Scan")), "{plan:?}");
+            } else {
+                assert!(
+                    plan.iter()
+                        .any(|l| l.starts_with(&format!("SEARCH {table} "))),
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|l| l.starts_with(&format!("SCAN {table}"))),
+                    "{plan:?}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn the_disabled_token_lookup_uses_the_primary_key() {

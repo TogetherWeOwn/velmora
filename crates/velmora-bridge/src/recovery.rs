@@ -1136,6 +1136,30 @@ pub(crate) async fn write<B: BlobStore, K: Kek, R: Serialize>(
     safety.put(name, sealed, &meta).await
 }
 
+/// [`write`], but only if nothing is stored at `name` yet: `true` = this
+/// call stored the record, `false` = one was there and is unchanged.
+/// The store decides in one step ([`BlobStore::put_new`]), so of
+/// concurrent writers exactly one stores, and the first record stays.
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) async fn write_new<B: BlobStore, K: Kek, R: Serialize>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    record: &R,
+) -> Result<bool> {
+    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
+    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
+    let sha: [u8; 32] = Sha256::digest(&sealed).into();
+    let meta = BlobMeta {
+        bucket,
+        extent: &ExtentId::new(subject),
+        cipher_sha256: &sha,
+    };
+    safety.put_new(name, sealed, &meta).await
+}
+
 /// `None` = no record at `name`. A record that does not open or parse is
 /// an error, never an empty result.
 pub(crate) async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
