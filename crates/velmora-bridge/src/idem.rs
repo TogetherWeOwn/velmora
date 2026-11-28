@@ -21,7 +21,9 @@
 //!   written;
 //! - a refused call writes nothing: a refusal before the batch writes no
 //!   row, and a refusal by an effect guard rolls the whole batch back
-//!   ([`OnceOutcome::Refused`]).
+//!   ([`OnceOutcome::Refused`]). While a replay of the recovery records is
+//!   under way, every create is refused the same way
+//!   ([`OnceOutcome::Closed`], `503`).
 //!
 //! `409 idempotency_key_in_use` therefore never arises here, and an
 //! unapplied reservation needs no release: there is none to release.
@@ -35,11 +37,15 @@
 //! connection the catalogue holds, so batches never interleave and the
 //! second batch simply finds the committed row.
 //!
-//! **Expiry.** A row is kept [`RETENTION_MS`] after its apply. A lookup
+//! **Expiry.** A row is kept [`RETENTION_MS`] after its apply. The batch
+//! stamps the apply with the database's clock (or the caller's, if that
+//! is later), so a batch that started late or waited does not shorten
+//! the retention. A lookup
 //! ignores an expired row, and the next apply of that scope replaces it, so
-//! correctness never waits for a sweep. After each apply the catalogue
-//! deletes at most [`SWEEP_LIMIT`] expired rows by the expiry index
-//! ([`crate::Catalog::idem_sweep`]); no job scans the table.
+//! correctness never waits for a sweep. After answering an applied call,
+//! the caller deletes at most [`SWEEP_LIMIT`] expired rows by the expiry
+//! index ([`crate::Catalog::idem_sweep`]), off the answer's path (in the
+//! Worker, in `waitUntil`); no job scans the table.
 //!
 //! **Restore.** A row and its effect commit together, so a point-in-time
 //! restore keeps or drops both. The rows are not recovery state: they have
@@ -58,7 +64,8 @@ pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 /// `wire::MAX_STORED_ANSWER_BYTES`.
 pub const MAX_STORED_ANSWER_BYTES: usize = 16 * 1024;
 
-/// The most expired rows one apply deletes after it commits.
+/// The most expired rows the sweep after one apply deletes. The caller
+/// runs it after answering ([`crate::Catalog::idem_sweep`]), never before.
 pub const SWEEP_LIMIT: u32 = 16;
 
 /// The most rows one [`crate::Catalog::idem_sweep`] call deletes.
@@ -131,21 +138,28 @@ pub struct StoredAnswer {
 }
 
 impl StoredAnswer {
-    /// Refuses a status outside `200..=299`, a body that is larger than
-    /// [`MAX_STORED_ANSWER_BYTES`] or is not JSON, and a body with a
-    /// `secret_access_key` (at any depth) that is not `null`.
-    pub fn new(status: u16, body: impl Into<String>) -> Result<StoredAnswer> {
-        let body = body.into();
+    /// Refuses a status outside `200..=299`, a body that is not JSON, a
+    /// body with a `secret_access_key` (at any depth) that is not `null`,
+    /// and a body larger than [`MAX_STORED_ANSWER_BYTES`].
+    ///
+    /// A body that names a field twice in one object is refused, and what
+    /// is kept is the checked value written out again, never the bytes as
+    /// given: the stored bytes are exactly the ones checked, so no copy of
+    /// a field can carry a secret past the check. The size bound applies
+    /// to the stored bytes.
+    pub fn new(status: u16, body: impl AsRef<str>) -> Result<StoredAnswer> {
         if !(200..=299).contains(&status) {
             return Err(BridgeError::Invalid("a stored answer is a 2xx answer"));
         }
-        if body.len() > MAX_STORED_ANSWER_BYTES {
-            return Err(BridgeError::Invalid("a stored answer is at most 16 KiB"));
-        }
-        let value: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|_| BridgeError::Invalid("a stored answer is JSON"))?;
+        let Unique(value) = serde_json::from_str(body.as_ref())
+            .map_err(|_| BridgeError::Invalid("a stored answer is JSON, each field once"))?;
         if holds_secret(&value) {
             return Err(BridgeError::Invalid("a stored answer never holds a secret"));
+        }
+        let body = serde_json::to_string(&value)
+            .map_err(|_| BridgeError::Invalid("a stored answer is JSON"))?;
+        if body.len() > MAX_STORED_ANSWER_BYTES {
+            return Err(BridgeError::Invalid("a stored answer is at most 16 KiB"));
         }
         Ok(StoredAnswer { status, body })
     }
@@ -156,6 +170,70 @@ impl StoredAnswer {
 
     pub fn body(&self) -> &str {
         &self.body
+    }
+}
+
+/// A JSON value in which no object names a field twice.
+struct Unique(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(UniqueVisitor).map(Unique)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON in which no object names a field twice")
+    }
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("a number JSON cannot hold"))
+    }
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Unique(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some((name, Unique(v))) = map.next_entry::<String, Unique>()? {
+            if out.insert(name, v).is_some() {
+                return Err(serde::de::Error::custom("a field named twice"));
+            }
+        }
+        Ok(serde_json::Value::Object(out))
     }
 }
 
@@ -208,6 +286,9 @@ pub enum OnceOutcome {
     /// An effect guard refused (for a bucket: the name is taken); nothing
     /// was written. The caller answers its own refusal.
     Refused,
+    /// A replay of the recovery records is under way, so the catalogue
+    /// takes no create; nothing was written. The caller answers `503`.
+    Closed,
 }
 
 /// What a call does before it evaluates the request.
@@ -306,6 +387,15 @@ mod tests {
             (200, r#"{"secret_access_key":"s"}"#.to_string()),
             (200, r#"{"key":{"secret_access_key":"s"}}"#.to_string()),
             (200, r#"[{"secret_access_key":1}]"#.to_string()),
+            // The value a reader keeps is null, but the bytes carry the secret.
+            (
+                200,
+                r#"{"secret_access_key":"LIVE","secret_access_key":null}"#.to_string(),
+            ),
+            (
+                200,
+                r#"{"key":{"secret_access_key":"LIVE","secret_access_key":null}}"#.to_string(),
+            ),
             (
                 200,
                 format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_STORED_ANSWER_BYTES)),
@@ -319,6 +409,32 @@ mod tests {
         );
         assert_eq!(edge.len(), MAX_STORED_ANSWER_BYTES);
         assert!(StoredAnswer::new(200, edge).is_ok());
+        // The bound is on the stored bytes: blank space that is not kept
+        // does not count against it.
+        let spaced = format!("{{\"x\":{}1}}", " ".repeat(MAX_STORED_ANSWER_BYTES));
+        assert_eq!(StoredAnswer::new(200, spaced).unwrap().body(), r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn a_stored_answer_keeps_exactly_the_bytes_it_checked() {
+        // A repeated field is refused, wherever it is.
+        assert!(StoredAnswer::new(200, r#"{"id":"k","id":"k"}"#).is_err());
+        assert!(StoredAnswer::new(200, r#"[{"a":{"b":1,"b":1}}]"#).is_err());
+        // What is stored is the checked value written out again.
+        let a = StoredAnswer::new(
+            200,
+            "{ \"id\" : \"k\",\n \"secret_access_key\" : null, \"n\": [1, 2.5, true] }",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(a.body()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"id": "k", "secret_access_key": null, "n": [1, 2.5, true]})
+        );
+        assert!(!a.body().contains(' '));
+        // The stored bytes are a fixed point: reading a row back gives the
+        // same answer.
+        assert_eq!(StoredAnswer::new(200, a.body()).unwrap(), a);
     }
 
     #[test]

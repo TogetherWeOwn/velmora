@@ -11,7 +11,9 @@ use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
 use velmora_bridge::{Bucket, BucketId, Catalog, Guard, SqlValue, UnixMs};
 
-const T0: UnixMs = UnixMs(1_764_000_000_000);
+/// Later than any database clock a test runs at: the apply is stamped
+/// with the later of the two clocks, so these tests run on this one.
+const T0: UnixMs = UnixMs(4_102_444_800_000);
 const TENANT: &str = "t_1a2b3c4d5e6f7a8b";
 const OTHER_TENANT: &str = "t_1a2b3c4d5e6f7a8c";
 
@@ -343,66 +345,227 @@ async fn a_create_is_refused_while_a_replay_is_under_way() {
     let s = scope(9);
     let rid = fresh(&cat, &s, 9, T0).await;
     let b = bucket("during-replay", TENANT, 1);
+    // Not "the name is taken": the handler answers 503 for this.
     assert_eq!(
         cat.bucket_create_once(&once(s, 9, rid, &b, T0), &b)
             .await
             .unwrap(),
-        OnceOutcome::Refused
+        OnceOutcome::Closed
     );
     assert_eq!(rows(&cat).await, 0);
     assert_eq!(buckets_named(&cat, "during-replay").await, 0);
 }
 
-/// Inserts `n` rows that expire at `expires`, by a fixture statement.
-async fn expired_rows(cat: &SqlCatalog<TestSql>, first: u8, n: u8, expires: UnixMs) {
-    for i in first..first + n {
-        cat.sql
-            .fixture_exec(
-                "INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,\
-                 answer_body,applied_at_ms,expires_at_ms) VALUES (?1,?2,?3,201,'{}',?4,?5)",
-                &[
-                    SqlValue::Text(Scope::new(TENANT, None, &[i; 32]).hex()),
-                    SqlValue::Text("0".repeat(64)),
-                    SqlValue::Text("0".repeat(32)),
-                    SqlValue::Int(expires.0 - RETENTION_MS),
-                    SqlValue::Int(expires.0),
-                ],
-            )
+#[tokio::test]
+async fn a_bucket_row_already_there_with_this_id_and_name_is_not_taken_for_the_apply() {
+    let cat = catalogue();
+    let theirs = bucket("same-id", OTHER_TENANT, 7);
+    assert_eq!(
+        cat.create_bucket(&theirs).await.unwrap(),
+        Guard::Applied(())
+    );
+    // The same id and name, under this tenant: the insert would change
+    // nothing and the "this bucket is there" guard alone would pass.
+    let mine = Bucket {
+        owner: TENANT.into(),
+        ..theirs.clone()
+    };
+    let s = scope(10);
+    let rid = fresh(&cat, &s, 9, T0).await;
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &mine, T0), &mine)
             .await
-            .unwrap();
+            .unwrap(),
+        OnceOutcome::Refused
+    );
+    assert_eq!(rows(&cat).await, 0);
+    assert_eq!(cat.bucket_by_name("same-id").await.unwrap(), Some(theirs));
+}
+
+fn wall_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+#[tokio::test]
+async fn a_late_batch_keeps_its_row_24_hours_from_the_apply() {
+    // The caller read its clock three hours before the batch ran (a slow
+    // request, or a long wait): the row is kept 24 h from the apply, by
+    // the database's clock.
+    let cat = catalogue();
+    let before = wall_ms();
+    let read_at = UnixMs(before - 3 * 60 * 60 * 1000);
+    let s = scope(11);
+    let rid = fresh(&cat, &s, 9, read_at).await;
+    let b = bucket("late-batch", TENANT, 1);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &b, read_at), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    let after = wall_ms();
+    let applied = count(
+        &cat,
+        "SELECT applied_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+        &[SqlValue::Text(s.hex())],
+    )
+    .await;
+    let expires = count(
+        &cat,
+        "SELECT expires_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+        &[SqlValue::Text(s.hex())],
+    )
+    .await;
+    // One clock on this host; a second of slack for rounding.
+    assert!(
+        (before - 1_000..=after + 1_000).contains(&applied),
+        "{before} <= {applied} <= {after}"
+    );
+    assert_eq!(expires - applied, RETENTION_MS);
+    // A lookup 24 h after the caller's clock still replays.
+    let day_later = UnixMs(read_at.0 + RETENTION_MS);
+    assert!(cat.idem_find(&s, day_later).await.unwrap().is_some());
+    assert!(cat
+        .idem_find(&s, UnixMs(applied + RETENTION_MS))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A row of `key` that expires at `expires`, by a fixture statement.
+async fn expiring_row(cat: &SqlCatalog<TestSql>, key: u8, expires: i64) {
+    cat.sql
+        .fixture_exec(
+            "INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,\
+             answer_body,applied_at_ms,expires_at_ms) VALUES (?1,?2,?3,201,'{}',?4,?5)",
+            &[
+                SqlValue::Text(Scope::new(TENANT, None, &[key; 32]).hex()),
+                SqlValue::Text("0".repeat(64)),
+                SqlValue::Text("0".repeat(32)),
+                SqlValue::Int(expires - RETENTION_MS),
+                SqlValue::Int(expires),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// The keys whose rows are still there, of those given.
+async fn present(cat: &SqlCatalog<TestSql>, keys: impl IntoIterator<Item = u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in keys {
+        let n = count(
+            cat,
+            "SELECT count(*) FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+            &[SqlValue::Text(Scope::new(TENANT, None, &[key; 32]).hex())],
+        )
+        .await;
+        if n == 1 {
+            out.push(key);
+        }
     }
+    out
 }
 
 #[tokio::test]
-async fn the_sweep_deletes_only_expired_rows_and_at_most_its_limit() {
+async fn the_sweep_deletes_the_oldest_expired_rows_and_at_most_its_limit() {
     let cat = catalogue();
-    let now = UnixMs(T0.0 + 10 * RETENTION_MS);
-    expired_rows(&cat, 0, 70, UnixMs(now.0 - 5)).await;
-    expired_rows(&cat, 100, 3, now).await;
-    expired_rows(&cat, 200, 2, UnixMs(now.0 + 1)).await;
-    assert_eq!(cat.idem_sweep(now, 0).await.unwrap(), 0);
-    assert_eq!(cat.idem_sweep(now, 1_000).await.unwrap(), 64);
-    assert_eq!(cat.idem_sweep(now, 4).await.unwrap(), 4);
-    // The oldest go first: what is left of the 75 are the 5 that expire
-    // last, and the 2 live rows are never touched.
-    assert_eq!(cat.idem_sweep(now, 64).await.unwrap(), 5);
-    assert_eq!(cat.idem_sweep(now, 64).await.unwrap(), 0);
-    assert_eq!(rows(&cat).await, 2);
+    let now = T0.0 + 10 * RETENTION_MS;
+    // Keys 0..70 expired, key 0 the oldest; 100..103 expire at `now`
+    // (expired too); 200 and 201 are live.
+    for key in 0..70u8 {
+        expiring_row(&cat, key, now - 1_000 + i64::from(key)).await;
+    }
+    for key in 100..103u8 {
+        expiring_row(&cat, key, now).await;
+    }
+    for key in [200u8, 201] {
+        expiring_row(&cat, key, now + 1).await;
+    }
+    let all: Vec<u8> = (0..70).chain(100..103).chain([200, 201]).collect();
+    assert_eq!(cat.idem_sweep(UnixMs(now), 0).await.unwrap(), 0);
+    // A limit above 64 is held to 64: the 64 oldest go.
+    assert_eq!(cat.idem_sweep(UnixMs(now), 1_000).await.unwrap(), 64);
+    assert_eq!(
+        present(&cat, all.iter().copied()).await,
+        (64..70)
+            .chain(100..103)
+            .chain([200, 201])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(cat.idem_sweep(UnixMs(now), 4).await.unwrap(), 4);
+    assert_eq!(
+        present(&cat, all.iter().copied()).await,
+        (68..70)
+            .chain(100..103)
+            .chain([200, 201])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 5);
+    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 0);
+    assert_eq!(present(&cat, all.iter().copied()).await, vec![200, 201]);
 }
 
 #[tokio::test]
-async fn an_apply_sweeps_a_bounded_number_of_expired_rows() {
+async fn an_apply_answers_without_sweeping_and_the_callers_sweep_takes_16() {
     let cat = catalogue();
     let now = UnixMs(T0.0 + 10 * RETENTION_MS);
-    expired_rows(&cat, 0, 20, UnixMs(now.0 - 1)).await;
+    for key in 0..20u8 {
+        expiring_row(&cat, key, now.0 - 100 + i64::from(key)).await;
+    }
     let s = scope(250);
     let rid = fresh(&cat, &s, 9, now).await;
     let b = bucket("sweeper", TENANT, 1);
-    cat.bucket_create_once(&once(s, 9, rid, &b, now), &b)
-        .await
-        .unwrap();
-    // 20 expired - 16 swept + the new row.
-    assert_eq!(rows(&cat).await, 20 - i64::from(idem::SWEEP_LIMIT) + 1);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &b, now), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    // The apply deleted nothing: the sweep is not on the answer's path.
+    assert_eq!(rows(&cat).await, 21);
+    // The caller's sweep after the answer: 16 rows, the oldest.
+    assert_eq!(idem::SWEEP_LIMIT, 16);
+    assert_eq!(cat.idem_sweep(now, 16).await.unwrap(), 16);
+    assert_eq!(present(&cat, 0..20).await, (16..20).collect::<Vec<_>>());
+    assert_eq!(rows(&cat).await, 5);
+}
+
+/// On PostgreSQL a sweep skips a row another transaction holds, at once,
+/// and takes it on a later run.
+#[cfg(feature = "testkit-pg")]
+#[tokio::test]
+async fn the_sweep_skips_a_locked_row_without_waiting() {
+    use std::time::{Duration, Instant};
+
+    let cat = catalogue();
+    let Some(pg) = cat.sql.postgres() else { return };
+    let now = T0.0 + 10 * RETENTION_MS;
+    for key in 0..3u8 {
+        expiring_row(&cat, key, now - 10 + i64::from(key)).await;
+    }
+    let held = pg.client().await.unwrap();
+    held.batch_execute("BEGIN").await.unwrap();
+    held.execute(
+        "SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = $1 FOR UPDATE",
+        &[&Scope::new(TENANT, None, &[0; 32]).hex()],
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    // The oldest row is held: the sweep takes the other two and does not
+    // wait (a wait would end at the batch's 2 s lock timeout as an error).
+    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 2);
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    assert_eq!(present(&cat, 0..3).await, vec![0]);
+    held.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 1);
+    assert_eq!(present(&cat, 0..3).await, Vec::<u8>::new());
+    println!("sweep with the oldest row held: 2 deleted in {took:?}, then 1");
 }
 
 /// Two identical calls: both admitted, then both applied at once. On
@@ -571,4 +734,73 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
             if commit { "commit" } else { "rollback" }
         );
     }
+}
+
+/// On PostgreSQL the name can be taken by a transaction that commits while
+/// this batch runs: the name was free when the batch looked, the insert
+/// then waits and changes nothing. The batch must still be refused.
+#[cfg(feature = "testkit-pg")]
+#[tokio::test]
+async fn a_name_taken_while_the_batch_waits_refuses_it() {
+    use std::time::Duration;
+
+    let cat = catalogue();
+    let Some(pg) = cat.sql.postgres() else { return };
+    let theirs = bucket("taken-meanwhile", OTHER_TENANT, 30);
+    let held = pg.client().await.unwrap();
+    held.batch_execute("BEGIN").await.unwrap();
+    held.execute(
+        "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
+         VALUES ($1,$2,$3,$4,1,0,$5)",
+        &[
+            &theirs.id.as_str(),
+            &theirs.name,
+            &OTHER_TENANT,
+            &theirs.bdk_wrapped,
+            &T0.0,
+        ],
+    )
+    .await
+    .unwrap();
+    let s = scope(12);
+    let rid = fresh(&cat, &s, 9, T0).await;
+    let mine = bucket("taken-meanwhile", TENANT, 31);
+    let mine_once = once(s, 9, rid, &mine, T0);
+    let watcher = pg.client().await.unwrap();
+    let attempt = cat.bucket_create_once(&mine_once, &mine);
+    let release = async {
+        let mut waited = false;
+        for _ in 0..100 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory' \
+                     AND datname = current_database() AND query LIKE 'INSERT INTO buckets%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n > 0 {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held.batch_execute("COMMIT").await.unwrap();
+        waited
+    };
+    let (outcome, waited) = tokio::join!(attempt, release);
+    assert!(waited, "the bucket insert never waited on the other name");
+    assert_eq!(outcome.unwrap(), OnceOutcome::Refused);
+    assert_eq!(rows(&cat).await, 0);
+    assert_eq!(
+        cat.bucket_by_name("taken-meanwhile")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        theirs.id
+    );
+    println!("name taken while the batch waited: Refused, no row");
 }

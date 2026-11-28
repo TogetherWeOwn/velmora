@@ -509,9 +509,8 @@ impl fmt::Debug for KeyCreated {
 /// read.
 ///
 /// The plane checks in this order: (1) the same scope and the same
-/// fingerprint: the answer of [`crate::idem`], case 1 (the stored answer
-/// once applied; `409 idempotency_key_in_use` or a re-admission while
-/// reserved); (2) the key already has
+/// fingerprint: the answer of [`crate::idem`], case 1 (the call replays
+/// the applied answer, or is evaluated fresh); (2) the key already has
 /// exactly this list and name: `200`, and nothing is written; (3) the
 /// same scope with another fingerprint: `422 idempotency_key_reused`;
 /// (4) `if_seq` is not the key's `seq`: `409 key_changed`; (5) otherwise

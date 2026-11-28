@@ -841,10 +841,12 @@ pub trait Catalog {
         now: UnixMs,
     ) -> Result<Option<crate::idem::IdemRow>>;
     /// Applies `effect` under `once` in one batch: the idempotency row
-    /// first, a guard that the row is this attempt's, then the effect. See
-    /// [`crate::idem`]. After an apply it sweeps at most
-    /// [`crate::idem::SWEEP_LIMIT`] expired rows; a failed sweep does not
-    /// change the outcome.
+    /// first, a guard that the row is this attempt's, then the effect, then
+    /// the guard that no replay of the recovery records is under way. See
+    /// [`crate::idem`]. It returns at the commit and sweeps nothing: after
+    /// answering, the caller runs [`Self::idem_sweep`] with
+    /// [`crate::idem::SWEEP_LIMIT`] off the answer's path (in the Worker,
+    /// in `waitUntil`).
     #[cfg(feature = "tenancy-catalogue")]
     async fn create_once(
         &self,
@@ -852,8 +854,10 @@ pub trait Catalog {
         effect: crate::idem::Effect,
     ) -> Result<crate::idem::OnceOutcome>;
     /// [`Self::create_once`] with the effect of [`Self::create_bucket`]:
-    /// [`crate::idem::OnceOutcome::Refused`] when the name is taken, or
-    /// while a replay of the recovery records is under way.
+    /// [`crate::idem::OnceOutcome::Refused`] when the name has a bucket
+    /// (any bucket, even one with this id), and
+    /// [`crate::idem::OnceOutcome::Closed`] while a replay of the recovery
+    /// records is under way.
     #[cfg(feature = "tenancy-catalogue")]
     async fn bucket_create_once(
         &self,

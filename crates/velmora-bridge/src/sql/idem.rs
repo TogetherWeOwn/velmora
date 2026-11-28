@@ -9,7 +9,6 @@ use super::replay::guard_no_replay;
 use super::SqlCatalog;
 use crate::idem::{
     unhex32, Effect, IdemRow, Once, OnceOutcome, Scope, StoredAnswer, MAX_SWEEP, RETENTION_MS,
-    SWEEP_LIMIT,
 };
 use crate::ports::{Row, Sql, SqlValue};
 use crate::types::{BridgeError, Bucket, Result, UnixMs};
@@ -19,10 +18,13 @@ const FIND: &str = "SELECT fingerprint, answer_status, answer_body FROM mgmt_ide
 
 /// Inserts the row of this attempt, or replaces an expired row. A live
 /// row of another attempt is left as it is (and, on PostgreSQL, locked
-/// until this batch ends).
+/// until this batch ends). The apply is stamped with the database's clock,
+/// or the caller's (`?6`) if that is later; `?7` is the retention.
 const RESERVE: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, rid, \
                        answer_status, answer_body, applied_at_ms, expires_at_ms) \
-                       VALUES (?1,?2,?3,?4,?5,?6,?7) \
+                       VALUES (?1,?2,?3,?4,?5, \
+                       MAX(?6, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)), \
+                       MAX(?6, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)) + ?7) \
                        ON CONFLICT(scope_sha256) DO UPDATE SET \
                        fingerprint = excluded.fingerprint, rid = excluded.rid, \
                        answer_status = excluded.answer_status, \
@@ -31,11 +33,38 @@ const RESERVE: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, r
                        expires_at_ms = excluded.expires_at_ms \
                        WHERE mgmt_idempotency.expires_at_ms <= excluded.applied_at_ms";
 
+/// [`RESERVE`] on PostgreSQL. `now()` is the start of this transaction,
+/// one value for both columns.
+const RESERVE_PG: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, rid, \
+                          answer_status, answer_body, applied_at_ms, expires_at_ms) \
+                          VALUES (?1,?2,?3,?4,?5, \
+                          GREATEST(?6, CAST(EXTRACT(EPOCH FROM now()) * 1000 AS bigint)), \
+                          GREATEST(?6, CAST(EXTRACT(EPOCH FROM now()) * 1000 AS bigint)) + ?7) \
+                          ON CONFLICT(scope_sha256) DO UPDATE SET \
+                          fingerprint = excluded.fingerprint, rid = excluded.rid, \
+                          answer_status = excluded.answer_status, \
+                          answer_body = excluded.answer_body, \
+                          applied_at_ms = excluded.applied_at_ms, \
+                          expires_at_ms = excluded.expires_at_ms \
+                          WHERE mgmt_idempotency.expires_at_ms <= excluded.applied_at_ms";
+
 /// Refuses the batch unless the row is this attempt's. A separate
 /// statement, so on PostgreSQL it sees a winner that committed while
 /// [`RESERVE`] waited.
 const GUARD_MINE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
                           (SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = ?1 AND rid = ?2)";
+
+/// Refuses the batch while the name has any bucket, before the insert,
+/// so a bucket row that is already there (even one with this very id and
+/// name) is never taken for this attempt's.
+const GUARD_NAME_FREE: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM buckets WHERE name = ?1)";
+
+/// One row while a replay of the recovery records is under way: the
+/// condition of `guard_no_replay`, read after a lost batch.
+const REPLAY_UNDER_WAY: &str = "SELECT 1 WHERE EXISTS \
+           (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
+           OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
 
 const SWEEP: &str = "DELETE FROM mgmt_idempotency WHERE scope_sha256 IN \
                      (SELECT scope_sha256 FROM mgmt_idempotency WHERE expires_at_ms <= ?1 \
@@ -88,16 +117,11 @@ pub(super) async fn create_once<S: Sql>(
     once: &Once,
     effect: Effect,
 ) -> Result<OnceOutcome> {
-    let expires = once
-        .now
-        .0
-        .checked_add(RETENTION_MS)
-        .ok_or(BridgeError::Invalid("time out of range"))?;
     let scope = once.scope.hex();
     let rid = once.rid.hex();
-    let mut stmts = Vec::with_capacity(2 + effect.0.len());
+    let mut stmts = Vec::with_capacity(3 + effect.0.len());
     stmts.push((
-        RESERVE,
+        c.sql.dialect().pick(RESERVE, RESERVE_PG),
         vec![
             text(&scope),
             text(&crate::idem::hex(&once.fingerprint)),
@@ -105,22 +129,23 @@ pub(super) async fn create_once<S: Sql>(
             SqlValue::Int(i64::from(once.answer.status())),
             text(once.answer.body()),
             ms(once.now),
-            ms(UnixMs(expires)),
+            SqlValue::Int(RETENTION_MS),
         ],
     ));
     stmts.push((GUARD_MINE, vec![text(&scope), text(&rid)]));
     stmts.extend(effect.0);
+    // Every create, whatever its effect, is refused while a replay of the
+    // recovery records is under way.
+    stmts.push(guard_no_replay());
     match c.sql.batch(stmts).await {
-        Ok(_) => {
-            // Best effort: the next apply sweeps again, and a lookup never
-            // serves an expired row.
-            let _ = idem_sweep(c, once.now, SWEEP_LIMIT).await;
-            Ok(OnceOutcome::Applied)
-        }
+        // The answer goes out at the commit. The sweep is the caller's,
+        // after the answer (`Catalog::idem_sweep`).
+        Ok(_) => Ok(OnceOutcome::Applied),
         Err(BridgeError::GuardFailed) => {
             Ok(match find_with(c, &once.scope, once.now, true).await? {
                 Some(row) if row.fingerprint == once.fingerprint => OnceOutcome::Replay(row.answer),
                 Some(_) => OnceOutcome::Reused,
+                None if replay_under_way(c).await? => OnceOutcome::Closed,
                 None => OnceOutcome::Refused,
             })
         }
@@ -128,13 +153,22 @@ pub(super) async fn create_once<S: Sql>(
     }
 }
 
+async fn replay_under_way<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
+    Ok(!c
+        .sql
+        .query_after_refusal(REPLAY_UNDER_WAY, &[])
+        .await?
+        .is_empty())
+}
+
 /// The statements of [`crate::Catalog::create_bucket`], guarded so that a
-/// taken name refuses the batch instead of changing nothing.
+/// taken name refuses the batch instead of changing nothing: the name is
+/// free before the insert, and this bucket is there after it.
 pub(super) fn bucket_effect(b: &Bucket) -> Effect {
     Effect(vec![
+        (GUARD_NAME_FREE, vec![text(&b.name)]),
         create_bucket_stmt(b),
         guard_bucket_id(b),
-        guard_no_replay(),
     ])
 }
 
@@ -155,8 +189,10 @@ pub(super) async fn idem_sweep<S: Sql>(c: &SqlCatalog<S>, now: UnixMs, limit: u3
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     super::pg_manifest(&[
         (FIND, "TI"),
-        (RESERVE, "TTTITII"),
+        (RESERVE_PG, "TTTITII"),
         (GUARD_MINE, "TT"),
+        (GUARD_NAME_FREE, "T"),
+        (REPLAY_UNDER_WAY, ""),
         (SWEEP_PG, "II"),
     ])
 }
@@ -164,7 +200,101 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idem::Rid;
+    use crate::ports::Catalog;
     use crate::testkit::TestSql;
+    use crate::types::BucketId;
+
+    fn two_buckets(seed: u8) -> Effect {
+        // A generic effect of several statements, none of them the
+        // replay guard: two buckets, each with its own guard.
+        let mut stmts = Vec::new();
+        for i in 0..2u8 {
+            let b = Bucket {
+                id: BucketId::mint([seed + i; 8]),
+                name: format!("generic-{seed}-{i}"),
+                owner: "t_1a2b3c4d5e6f7a8b".into(),
+                bdk_wrapped: vec![1],
+                kek_version: 1,
+                disposable: false,
+                created_at: UnixMs(1),
+            };
+            stmts.push(create_bucket_stmt(&b));
+            stmts.push(guard_bucket_id(&b));
+        }
+        Effect(stmts)
+    }
+
+    fn once(key: u8) -> Once {
+        Once {
+            scope: Scope::new("t_1a2b3c4d5e6f7a8b", None, &[key; 32]),
+            fingerprint: [9; 32],
+            rid: Rid::from_bytes([key; 16]),
+            answer: StoredAnswer::new(201, "{}").unwrap(),
+            now: UnixMs(4_102_444_800_000),
+        }
+    }
+
+    async fn generic_buckets(c: &SqlCatalog<TestSql>) -> i64 {
+        match c
+            .sql
+            .fixture_query(
+                "SELECT count(*) FROM buckets WHERE name LIKE 'generic-%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .as_slice()
+        {
+            [row] => match row.as_slice() {
+                [SqlValue::Int(n)] => *n,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_effect_rolls_back_once_a_replay_is_under_way() {
+        let c = SqlCatalog::new(TestSql::with_schema().unwrap());
+        c.sql
+            .fixture_exec(
+                "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+                 VALUES (1, 0, 'fixture', 1) \
+                 ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            create_once(&c, &once(1), two_buckets(10)).await.unwrap(),
+            OnceOutcome::Closed
+        );
+        assert_eq!(generic_buckets(&c).await, 0);
+        assert_eq!(
+            idem_find(&c, &once(1).scope, UnixMs(0)).await.unwrap(),
+            None
+        );
+
+        // The replay ends: the same effect applies, whole.
+        c.sql
+            .fixture_exec(
+                "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            create_once(&c, &once(1), two_buckets(10)).await.unwrap(),
+            OnceOutcome::Applied
+        );
+        assert_eq!(generic_buckets(&c).await, 2);
+        assert!(c
+            .idem_find(&once(1).scope, UnixMs(0))
+            .await
+            .unwrap()
+            .is_some());
+    }
 
     /// Rows enough that a sequential scan is not simply cheaper.
     async fn filled(db: &TestSql) {
