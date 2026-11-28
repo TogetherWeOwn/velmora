@@ -287,6 +287,10 @@ impl ReplayCursor {
     }
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// A record that was not published, with where it belongs: the id alone
 /// does not tell the operator which object to look at.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -362,12 +366,17 @@ pub struct ReplayReport {
     /// Such an extent is not counted in `damaged`; a generation it
     /// keeps from its key is listed in `damaged_unpublished`.
     pub unreadable: Vec<String>,
-    /// Disables and tenants inserted from their records.
+    /// Disables and tenants inserted from their records. Left out of
+    /// the report when 0, so a replay without tenant state reports the
+    /// same bytes as before these phases.
+    #[serde(skip_serializing_if = "is_zero")]
     pub disables: u32,
+    #[serde(skip_serializing_if = "is_zero")]
     pub tenants: u32,
     /// Ids of tenant records that the catalogue contradicts. A call that
     /// finds one is refused and records no progress: the catalogue has
     /// to be put right first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tenant_conflicts: Vec<String>,
     /// `None` = the replay is complete.
     pub next: Option<ReplayCursor>,
