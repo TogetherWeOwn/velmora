@@ -346,7 +346,7 @@ pub const EXAMPLES: &[Example] = &[
         status: 200,
         answer: Some(
             r#"{"objects": [{"key": "2026/a.jpg", "size_bytes": 1048576, "last_modified_ms": 1763800400000}],
-  "prefixes": ["2026/11/"], "next": "p2026/11/"}"#,
+  "prefixes": ["2026/11/"], "next": "k2026/a.jpg"}"#,
         ),
     },
     Example {
