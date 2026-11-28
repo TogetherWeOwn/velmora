@@ -39,6 +39,8 @@ pub mod scrub;
 pub mod service;
 pub mod sql;
 pub mod stamp;
+#[cfg(feature = "tenancy-catalogue")]
+pub mod tenancy;
 pub mod trace;
 pub mod types;
 pub mod verify;

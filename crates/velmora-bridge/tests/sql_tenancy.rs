@@ -1,6 +1,7 @@
 //! The tenancy catalogue contract on the selected SQLite or PostgreSQL backend.
 
 use velmora_bridge::sql::SqlCatalog;
+use velmora_bridge::tenancy::{DisableRecorded, TenantRecorded};
 use velmora_bridge::testkit::TestSql;
 use velmora_bridge::{
     BridgeError, Bucket, BucketId, Catalog, Guard, SqlValue, TenantState, UnixMs,
@@ -15,6 +16,33 @@ fn catalogue() -> SqlCatalog<TestSql> {
     SqlCatalog::new(TestSql::with_schema().unwrap())
 }
 
+async fn create(
+    cat: &SqlCatalog<TestSql>,
+    id: &str,
+    external_ref: &str,
+    display_name: Option<&str>,
+    at: UnixMs,
+) -> velmora_bridge::Result<Option<velmora_bridge::Tenant>> {
+    cat.tenant_create(&TenantRecorded::for_test(
+        id,
+        external_ref,
+        display_name,
+        at,
+    ))
+    .await
+}
+
+async fn disable(
+    cat: &SqlCatalog<TestSql>,
+    digest: &str,
+    class: &str,
+    reason: &str,
+    at: UnixMs,
+) -> velmora_bridge::Result<()> {
+    cat.mgmt_token_disable(&DisableRecorded::for_test(digest, class, reason, at))
+        .await
+}
+
 #[tokio::test]
 async fn tenant_create_keeps_the_original_fields_on_retry() {
     let cat = catalogue();
@@ -24,11 +52,11 @@ async fn tenant_create_keeps_the_original_fields_on_retry() {
         None
     );
 
-    let first = cat.tenant_create("workspace-a", None, NOW).await.unwrap();
-    let id = first.id.strip_prefix("t_").unwrap();
-    assert_eq!(id.len(), 16);
-    assert_ne!(id, "0000000000000000");
-    assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let first = create(&cat, OWNER, "workspace-a", None, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.id, OWNER);
     assert_eq!(first.external_ref, "workspace-a");
     assert_eq!(first.display_name, None);
     assert_eq!(first.state, TenantState::Active);
@@ -36,11 +64,19 @@ async fn tenant_create_keeps_the_original_fields_on_retry() {
     assert_eq!(first.created_at, NOW);
     assert_eq!(first.updated_at, NOW);
     assert_eq!(
-        cat.tenant_create("workspace-a", Some("Changed"), LATER)
+        create(&cat, OWNER, "workspace-a", Some("Changed"), LATER)
             .await
             .unwrap(),
-        first
+        Some(first.clone())
     );
+    // Another id for the same reference adopts the first row.
+    assert_eq!(
+        create(&cat, OTHER_OWNER, "workspace-a", None, LATER)
+            .await
+            .unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(cat.tenant_get(OTHER_OWNER).await.unwrap(), None);
     assert_eq!(
         cat.tenant_get(&first.id).await.unwrap(),
         Some(first.clone())
@@ -52,14 +88,33 @@ async fn tenant_create_keeps_the_original_fields_on_retry() {
 }
 
 #[tokio::test]
+async fn a_tenant_id_held_by_another_reference_inserts_nothing() {
+    let cat = catalogue();
+    create(&cat, OWNER, "workspace-a", None, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        create(&cat, OWNER, "workspace-b", None, LATER)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        cat.tenant_by_external_ref("workspace-b").await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn concurrent_tenant_creates_share_one_identity() {
     let cat = catalogue();
     let (first, second) = tokio::join!(
-        cat.tenant_create("workspace-race", Some("First"), NOW),
-        cat.tenant_create("workspace-race", Some("Second"), LATER),
+        create(&cat, OWNER, "workspace-race", Some("First"), NOW),
+        create(&cat, OWNER, "workspace-race", Some("Second"), LATER),
     );
-    let first = first.unwrap();
-    assert_eq!(second.unwrap(), first);
+    let first = first.unwrap().unwrap();
+    assert_eq!(second.unwrap().unwrap(), first);
     let count = cat
         .sql
         .fixture_query(
@@ -83,7 +138,7 @@ async fn tenant_inputs_are_bounded_before_reaching_sql() {
         &"x".repeat(127),
     ] {
         assert!(matches!(
-            cat.tenant_create(reference, None, NOW).await,
+            create(&cat, OWNER, reference, None, NOW).await,
             Err(BridgeError::Invalid(_))
         ));
         assert!(matches!(
@@ -92,24 +147,35 @@ async fn tenant_inputs_are_bounded_before_reaching_sql() {
         ));
     }
     assert!(matches!(
-        cat.tenant_create("workspace", Some(&"é".repeat(101)), NOW)
-            .await,
+        create(&cat, OWNER, "workspace", Some(&"é".repeat(101)), NOW).await,
         Err(BridgeError::Invalid(_))
     ));
     assert!(matches!(
-        cat.tenant_create("workspace", Some("bad\0name"), NOW).await,
+        create(&cat, OWNER, "workspace", Some("bad\0name"), NOW).await,
         Err(BridgeError::Invalid(_))
     ));
     assert!(matches!(
         cat.tenant_get("t_0000000000000000").await,
         Err(BridgeError::Invalid(_))
     ));
+    for id in [
+        "t_0000000000000000",
+        "t_123",
+        "T_1234567890123456",
+        "t_123456789012345G",
+    ] {
+        assert!(matches!(
+            create(&cat, id, "workspace", None, NOW).await,
+            Err(BridgeError::Invalid(_))
+        ));
+    }
     let max_ref = format!("Ab_1:c-{}", "x".repeat(119));
     assert_eq!(max_ref.len(), 126);
     let max_name = "é".repeat(100);
     assert_eq!(
-        cat.tenant_create(&max_ref, Some(&max_name), NOW)
+        create(&cat, OWNER, &max_ref, Some(&max_name), NOW)
             .await
+            .unwrap()
             .unwrap()
             .display_name
             .as_deref(),
@@ -122,7 +188,11 @@ async fn tenant_reads_require_a_consistent_state_and_suspension_mode() {
     use velmora_bridge::TenantSuspensionMode;
 
     let cat = catalogue();
-    let id = cat.tenant_create("workspace", None, NOW).await.unwrap().id;
+    let id = create(&cat, OWNER, "workspace", None, NOW)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let set_state = |state: &str, mode: Option<&str>| {
         let args = [
             SqlValue::Text(state.into()),
@@ -229,10 +299,10 @@ async fn disabled_token_retries_keep_the_first_record() {
     let cat = catalogue();
     let digest = "a".repeat(64);
     assert!(!cat.mgmt_token_is_disabled(&digest).await.unwrap());
-    cat.mgmt_token_disable(&digest, "standard", "rotated", NOW)
+    disable(&cat, &digest, "standard", "rotated", NOW)
         .await
         .unwrap();
-    cat.mgmt_token_disable(&digest, "confirmed", "leaked", LATER)
+    disable(&cat, &digest, "confirmed", "leaked", LATER)
         .await
         .unwrap();
     assert!(cat.mgmt_token_is_disabled(&digest).await.unwrap());
@@ -260,20 +330,17 @@ async fn disabled_token_store_refuses_non_digests_and_non_registry_values() {
             Err(BridgeError::Invalid(_))
         ));
         assert!(matches!(
-            cat.mgmt_token_disable(digest, "standard", "rotated", NOW)
-                .await,
+            disable(&cat, digest, "standard", "rotated", NOW).await,
             Err(BridgeError::Invalid(_))
         ));
     }
     let digest = "a".repeat(64);
     assert!(matches!(
-        cat.mgmt_token_disable(&digest, "unknown", "rotated", NOW)
-            .await,
+        disable(&cat, &digest, "unknown", "rotated", NOW).await,
         Err(BridgeError::Invalid(_))
     ));
     assert!(matches!(
-        cat.mgmt_token_disable(&digest, "standard", "arbitrary note", NOW)
-            .await,
+        disable(&cat, &digest, "standard", "arbitrary note", NOW).await,
         Err(BridgeError::Invalid(_))
     ));
     assert!(!cat.mgmt_token_is_disabled(&digest).await.unwrap());

@@ -215,11 +215,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_create(
         &self,
-        external_ref: &str,
-        display_name: Option<&str>,
-        now: UnixMs,
-    ) -> Result<crate::types::Tenant> {
-        tenancy::tenant_create(self, external_ref, display_name, now).await
+        recorded: &crate::tenancy::TenantRecorded,
+    ) -> Result<Option<crate::types::Tenant>> {
+        tenancy::tenant_create(self, recorded).await
     }
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>> {
@@ -246,14 +244,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         tenancy::mgmt_token_is_disabled(self, sha256).await
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_disable(
-        &self,
-        sha256: &str,
-        token_class: &str,
-        reason: &str,
-        now: UnixMs,
-    ) -> Result<()> {
-        tenancy::mgmt_token_disable(self, sha256, token_class, reason, now).await
+    async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()> {
+        tenancy::mgmt_token_disable(self, recorded).await
     }
 
     // admin + auth

@@ -93,10 +93,10 @@ pub const TOMBSTONE_PREFIX: &str = "m/del/g_";
 /// [`RECORD_PREFIX`], so no delete removes such a key, in a Worker of
 /// any version, and the walk of the recovery copy reaches it. It sorts
 /// after every other family under `m/` (`m/art/`, `m/del/`, `m/g_`,
-/// `m/rk/`, `m/seg/`, `m/tk/`, and `m/k/`, `m/t/`, `m/tref/`, `m/u/`,
-/// which are left free for records about a tenant itself), so the sweep of the
-/// recovery copy that ends here passes over all of them, and holds
-/// nothing but these records.
+/// `m/rk/`, `m/seg/`, `m/tc/`, `m/td/`, `m/tk/`, and `m/k/`, `m/t/`,
+/// `m/tref/`, `m/u/`, which are left free for records about a tenant
+/// itself), so the sweep of the recovery copy that ends here passes
+/// over all of them, and holds nothing but these records.
 pub const TENANT_DIR: &str = "m/x/";
 /// The one tenant there is: the owner of every bucket.
 pub const DEFAULT_TENANT: &str = "t_0000000000000000";
@@ -386,6 +386,17 @@ pub const TENANT_KEY_PREFIX: &str = "m/tk/";
 /// [`RECORD_PREFIX`], so no delete removes one and the recovery copy
 /// carries it, and none of the record kinds a replay reads match it.
 pub const REVOKED_KEY_PREFIX: &str = "m/rk/";
+
+/// Created tenants: `m/tc/` + a tenant id ([`crate::tenancy`]). It lies
+/// under [`RECORD_PREFIX`], so no delete removes one and the recovery
+/// copy carries it, and none of the record kinds a replay of objects
+/// reads match it.
+pub const TENANT_CREATED_PREFIX: &str = "m/tc/";
+
+/// Disabled management tokens: `m/td/` + the lowercase hex SHA-256 of
+/// the token, never the token ([`crate::tenancy`]). Under
+/// [`RECORD_PREFIX`] for the same reasons.
+pub const TOKEN_DISABLED_PREFIX: &str = "m/td/";
 
 /// Longest access key id the admin API takes (the ones it mints have 20
 /// characters).
@@ -1106,7 +1117,7 @@ impl ArticleManifest {
 
 /// Seals `record` under the active KEK and stores it at `name`. `bucket`
 /// and `subject` are only the blob's descriptive metadata.
-async fn write<B: BlobStore, K: Kek, R: Serialize>(
+pub(crate) async fn write<B: BlobStore, K: Kek, R: Serialize>(
     safety: &B,
     kek: &K,
     name: &str,
@@ -1127,7 +1138,7 @@ async fn write<B: BlobStore, K: Kek, R: Serialize>(
 
 /// `None` = no record at `name`. A record that does not open or parse is
 /// an error, never an empty result.
-async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
+pub(crate) async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
     safety: &B,
     kek: &K,
     name: &str,

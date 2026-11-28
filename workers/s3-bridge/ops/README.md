@@ -14,6 +14,11 @@ kept outside it:
      newsgroup, headers, spans, digests), written before its first POST.
    - `m/rk/<access key id>`: one per revoked access key (the id and the
      time, never the secret), written before the key's row is deleted.
+   - `m/tc/<tenant id>`: one per tenant (id, external reference,
+     display name, time), written before its `tenants` row.
+   - `m/td/<sha256>`: one per disabled management token (the digest,
+     class, reason and time, never the token), written before its
+     `mgmt_tokens_disabled` row.
 
    With `RECORD_LAYOUT=tenant` the first three are written under the
    tenant they belong to instead: `m/x/<tenant id>/<generation id>`,
@@ -39,6 +44,8 @@ the records do not hold (access keys, grants, verification history).
 | Buckets | yes | those with at least one write |
 | Article plans | yes | for every extent that reached posting |
 | Access keys and grants | yes, less the keys revoked since: the first replay step deletes them | no: issue them again |
+| Tenants | up to the export | all of them, as created: the first replay step inserts those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
+| Disabled management tokens | up to the export | all of them: the first replay step inserts those the catalogue lacks. A disable is never undone |
 | Verification history | yes | no: pinned extents are posted (a no-op for articles that exist) and verified again; released extents come back as done, and every read still checks every byte |
 | Open multipart uploads | up to the export | no: clients restart them |
 
@@ -267,6 +274,26 @@ step 6): with maintenance off, only the replay's first call deletes such
 a key, so that call is never skipped. A revocation record is never deleted: every later
 replay deletes that id again. The ids the Worker mints are random, so a
 new key does not get the id of a revoked one.
+
+Tenants and disabled management tokens (when the build has the tenancy
+catalogue) are brought back the same way, in the same first call, after
+the revoked keys are deleted and before the objects are replayed: every
+`m/td/` and `m/tc/` record whose row the catalogue lacks is inserted.
+Every record is applied, not only those newer than the restore point,
+and a present row is left as it is, so the call does not depend on the
+restore point and can be repeated. Each costs a `SAFETY` read and an
+insert; one call reads at most 2,000 and then answers `503`, and
+`catalog-replay.sh` sends it again, as it does any 5xx, until all are
+in. A `409` with `tenant_conflicts` means the catalogue holds a
+tenant's reference under another id (or its id under another
+reference): nothing else is replayed; stop with maintenance on and
+report the ids. A disable is never undone: no call deletes its row or
+its record, and a management token is refused when either exists, so a
+catalogue restored to before a disable refuses the token before any
+replay ran. A tenant id is derived from the tenant's external
+reference, so a replay gives each tenant back the id its buckets are
+owned by. The management entrypoint serves nothing under
+`MAINTENANCE = "restore"` or while a replay is unfinished.
 
 ## Routine: export
 

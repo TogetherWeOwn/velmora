@@ -765,14 +765,17 @@ pub trait Catalog {
         false
     }
 
-    /// Insert a new account or adopt the unchanged account for this reference.
+    /// Inserts the tenant its stored record names
+    /// ([`crate::tenancy::create_tenant`]), or nothing when a row of
+    /// its id or of its reference exists. Answers the row of the
+    /// reference afterwards: the one inserted, the one a concurrent or
+    /// earlier create left, or `None` when another reference holds the
+    /// id.
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_create(
         &self,
-        external_ref: &str,
-        display_name: Option<&str>,
-        now: UnixMs,
-    ) -> Result<crate::types::Tenant>;
+        recorded: &crate::tenancy::TenantRecorded,
+    ) -> Result<Option<crate::types::Tenant>>;
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>>;
     #[cfg(feature = "tenancy-catalogue")]
@@ -791,15 +794,11 @@ pub trait Catalog {
     /// The input is the lowercase hex SHA-256 digest, never the token itself.
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_is_disabled(&self, sha256: &str) -> Result<bool>;
-    /// Idempotently disable the digest. A retry never changes the first record.
+    /// Idempotently disable the digest its stored record names
+    /// ([`crate::tenancy::disable_management_token`]). A retry never
+    /// changes the first row. No call removes one.
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_disable(
-        &self,
-        sha256: &str,
-        token_class: &str,
-        reason: &str,
-        now: UnixMs,
-    ) -> Result<()>;
+    async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()>;
 
     // admin + auth
     /// `Lost` = name taken.

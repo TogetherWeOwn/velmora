@@ -1,66 +1,14 @@
 //! Account catalogue; not used by the S3 or operator request paths.
 
-use velmora::rng::{FillRandom, SystemRng};
-
 use super::auth::bucket_row;
 use super::objects::{ms, text, Cols};
 use super::SqlCatalog;
 use crate::ports::{Row, Sql, SqlValue};
-use crate::types::{
-    BridgeError, Bucket, Result, Tenant, TenantState, TenantSuspensionMode, UnixMs,
+use crate::tenancy::{
+    check_digest, check_disable_reason, check_display_name, check_external_ref, check_tenant_id,
+    check_token_class, DisableRecorded, TenantRecorded,
 };
-
-fn lowercase_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn check_tenant_id(id: &str) -> Result<()> {
-    if id
-        .strip_prefix("t_")
-        .is_some_and(|s| lowercase_hex(s, 16) && s != "0000000000000000")
-    {
-        Ok(())
-    } else {
-        Err(BridgeError::Invalid("invalid tenant id"))
-    }
-}
-
-fn new_tenant_id() -> Result<String> {
-    loop {
-        let mut raw = [0u8; 8];
-        SystemRng
-            .fill_bytes(&mut raw)
-            .map_err(|_| BridgeError::Sql("tenant id randomness unavailable".into()))?;
-        let value = u64::from_be_bytes(raw);
-        if value != 0 {
-            return Ok(format!("t_{value:016x}"));
-        }
-    }
-}
-
-fn check_external_ref(external_ref: &str) -> Result<()> {
-    // Matches the management contract's external reference validator.
-    if (1..=126).contains(&external_ref.len())
-        && external_ref
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
-    {
-        Ok(())
-    } else {
-        Err(BridgeError::Invalid("invalid tenant external reference"))
-    }
-}
-
-fn check_digest(sha256: &str) -> Result<()> {
-    if lowercase_hex(sha256, 64) {
-        Ok(())
-    } else {
-        Err(BridgeError::Invalid("invalid management token digest"))
-    }
-}
+use crate::types::{BridgeError, Bucket, Result, Tenant, TenantState, TenantSuspensionMode};
 
 fn tenant_row(row: Row) -> Result<Tenant> {
     let mut cols = Cols::new(row);
@@ -94,31 +42,26 @@ fn tenant_row(row: Row) -> Result<Tenant> {
 
 pub(super) async fn tenant_create<S: Sql>(
     catalogue: &SqlCatalog<S>,
-    external_ref: &str,
-    display_name: Option<&str>,
-    now: UnixMs,
-) -> Result<Tenant> {
-    check_external_ref(external_ref)?;
-    if display_name.is_some_and(|name| name.len() > 200 || name.contains('\0')) {
-        return Err(BridgeError::Invalid("invalid tenant display name"));
-    }
+    recorded: &TenantRecorded,
+) -> Result<Option<Tenant>> {
+    check_tenant_id(recorded.id())?;
+    check_external_ref(recorded.external_ref())?;
+    check_display_name(recorded.display_name())?;
     catalogue
         .sql
         .exec(
             TENANT_CREATE,
             &[
-                SqlValue::Text(new_tenant_id()?),
-                text(external_ref),
-                display_name.map_or(SqlValue::Null, text),
-                ms(now),
+                text(recorded.id()),
+                text(recorded.external_ref()),
+                recorded.display_name().map_or(SqlValue::Null, text),
+                ms(recorded.created_at()),
             ],
         )
         .await?;
     // This is a separate statement so it sees the committed winner even
-    // when the unique constraint made this insert wait on another create.
-    tenant_lookup(catalogue, TENANT_BY_EXTERNAL_REF, external_ref)
-        .await?
-        .ok_or_else(|| BridgeError::Sql("tenant missing after create".into()))
+    // when a unique constraint made this insert wait on another create.
+    tenant_lookup(catalogue, TENANT_BY_EXTERNAL_REF, recorded.external_ref()).await
 }
 
 pub(super) async fn tenant_get<S: Sql>(
@@ -188,25 +131,21 @@ pub(super) async fn mgmt_token_is_disabled<S: Sql>(
 
 pub(super) async fn mgmt_token_disable<S: Sql>(
     catalogue: &SqlCatalog<S>,
-    sha256: &str,
-    token_class: &str,
-    reason: &str,
-    now: UnixMs,
+    recorded: &DisableRecorded,
 ) -> Result<()> {
-    check_digest(sha256)?;
-    if !matches!(token_class, "standard" | "confirmed") {
-        return Err(BridgeError::Invalid("invalid management token class"));
-    }
-    if !matches!(reason, "rotated" | "revoked" | "leaked") {
-        return Err(BridgeError::Invalid(
-            "invalid management token disable reason",
-        ));
-    }
+    check_digest(recorded.token_sha256())?;
+    check_token_class(recorded.token_class())?;
+    check_disable_reason(recorded.reason())?;
     catalogue
         .sql
         .exec(
             TOKEN_DISABLE,
-            &[text(sha256), text(token_class), ms(now), text(reason)],
+            &[
+                text(recorded.token_sha256()),
+                text(recorded.token_class()),
+                ms(recorded.disabled_at()),
+                text(recorded.reason()),
+            ],
         )
         .await?;
     Ok(())
@@ -214,7 +153,7 @@ pub(super) async fn mgmt_token_disable<S: Sql>(
 
 const TENANT_CREATE: &str =
     "INSERT INTO tenants (id, external_ref, display_name, created_at_ms, updated_at_ms) \
-     VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT (external_ref) DO NOTHING";
+     VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT DO NOTHING";
 const TENANT_GET: &str =
     "SELECT id, external_ref, state, suspension_mode, display_name, created_at_ms, updated_at_ms \
      FROM tenants WHERE id = ?1";
