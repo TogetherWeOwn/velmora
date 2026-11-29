@@ -690,8 +690,8 @@ jobs:
   # exists. The script runs from workers/s3-bridge as
   # `bash e2e/slice.sh http://127.0.0.1:8787`; it starts fakesrv
   # ($FAKESRV_BIN), applies migrations --local (dev database
-  # `velmora-catalog-dev`) and starts
-  # `npx wrangler@4 dev --env dev --local --test-scheduled --port 8787`.
+  # `velmora-catalog-dev`) and starts `wrangler dev` with the binary
+  # installed from workers/s3-bridge/package-lock.json.
   # It runs twice with aws-cli's default checksum settings: over HTTP (a
   # CRC64NVME header) and over local HTTPS (aws-chunked bodies with a
   # trailing checksum). Each run also covers `when_required` (step 0b).
@@ -758,6 +758,10 @@ jobs:
       - name: Build fakesrv
         if: steps.script.outputs.present == 'true'
         run: cargo build --locked -p velmora-test-nntp --bin fakesrv
+      - name: Install pinned wrangler (npm ci)
+        if: steps.script.outputs.present == 'true'
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run the local slice (${{ matrix.leg }})
         if: steps.script.outputs.present == 'true'
         working-directory: workers/s3-bridge
