@@ -96,6 +96,13 @@ def main():
           (status, body[:300]))
     check("tenant read: JSON, not stored", headers.get("content-type") == "application/json"
           and headers.get("cache-control") == "no-store", status)
+    bucket_request = '{"name":"e2e-mgmt-created"}'
+    status, _, created = send("POST", f"{t}/buckets", via="mgmt", token=std, headers=write, body=bucket_request)
+    check("MgmtEntry creates a tenant bucket", status == 201 and json.loads(created)["name"] == "e2e-mgmt-created",
+          (status, created[:300]))
+    replay_status, _, replay = send("POST", f"{t}/buckets", via="mgmt", token=std, headers=write, body=bucket_request)
+    check("MgmtEntry replays a stored bucket answer", (replay_status, replay) == (201, created),
+          (replay_status, replay[:300]))
     plane("standard token on tenant create", send("POST", "/v1/tenants", via="mgmt", token=std, headers=write, body="{}"),
           403, "insufficient_scope")
     no_token = send("GET", t, via="mgmt")
@@ -155,6 +162,7 @@ def main():
     # look for every token and digest, whole and in part.
     want = ["mgmt POST /v1/tenants 400 bad_request", "mgmt GET /v1/tenants/{t} 200 ",
             "mgmt GET /v1/tenants/{t} 401 unauthenticated",
+            "mgmt POST /v1/tenants/{t}/buckets 201 ",
             "mgmt POST /v1/tenants/{t}/buckets 400 bad_request", "mgmt - 404 not_found"]
     deadline = time.monotonic() + 60
     while True:
