@@ -5,11 +5,13 @@ use std::cell::Cell;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use velmora_bridge::config::Maintenance;
 use velmora_bridge::mgmt::contract::{examples, idem::TokenClass};
 use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig};
 use velmora_bridge::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::TestSql;
+use velmora_bridge::tenancy::{self, tenant_id_for};
+use velmora_bridge::testkit::{MemBlobStore, TestKek, TestSql};
 use velmora_bridge::{
     ports::Dialect, Body, Catalog, Method, Row, S3Request, Sql, SqlValue, UnixMs,
 };
@@ -145,15 +147,30 @@ fn request(
     }
 }
 
+fn plane<'a, S: Sql>(
+    catalog: &'a SqlCatalog<S>,
+    safety: &'a MemBlobStore,
+) -> gate::Plane<'a, SqlCatalog<S>, MemBlobStore> {
+    gate::Plane {
+        catalog,
+        safety,
+        maintenance: Maintenance::Off,
+    }
+}
+
 async fn send(cat: &Cat, req: S3Request) -> Answer {
-    gate::serve(cat, &config(), req, NOW, async |external_ref, now| {
-        // Until the record-first adapter is wired, exercise the dispatch
-        // against the fixture's existing catalogue create.
-        if let Some(tenant) = cat.tenant_by_external_ref(external_ref).await? {
-            return Ok((tenant, false));
-        }
-        Ok((cat.tenant_create(external_ref, None, now).await?, true))
-    })
+    send_with_safety(cat, &MemBlobStore::new(), req).await
+}
+
+async fn send_with_safety(cat: &Cat, safety: &MemBlobStore, req: S3Request) -> Answer {
+    gate::serve(
+        &plane(cat, safety),
+        &config(),
+        req,
+        NOW,
+        &TestKek::new(),
+        |event| panic!("unexpected management event: {event}"),
+    )
     .await
     .answer
 }
@@ -249,8 +266,6 @@ async fn bucket_read_list_lookup_usage_and_objects_match_examples() {
             // These illustrative storage limits are not configured in M1.
             "tenant" => expected["limits"]["storage_bytes"] = Value::Null,
             "usage" => expected["storage_limit_bytes"] = Value::Null,
-            // The contract example has a pending byte-order cursor fix.
-            "objects" => expected["next"] = json!("k2026/a.jpg"),
             _ => {}
         }
         assert_eq!(actual, expected, "{}", example.call);
@@ -465,11 +480,12 @@ async fn management_dispatch_preserves_gate_checks_on_real_handlers() {
     };
     assert_eq!(send(&cat, valid_request()).await.status, 200);
     let off = gate::serve(
-        &cat,
+        &plane(&cat, &MemBlobStore::new()),
         &MgmtConfig::Off,
         valid_request(),
         NOW,
-        async |_, _| panic!("switch-off probe must not create a tenant"),
+        &TestKek::new(),
+        |event| panic!("unexpected management event: {event}"),
     )
     .await;
     assert_eq!(off.answer, gate::off());
@@ -760,9 +776,14 @@ impl Sql for WriteAfterRead {
 }
 
 async fn send_read(cat: &SqlCatalog<WriteAfterRead>, req: S3Request) -> Answer {
-    gate::serve(cat, &config(), req, NOW, async |_, _| {
-        panic!("read probe cannot create a tenant")
-    })
+    gate::serve(
+        &plane(cat, &MemBlobStore::new()),
+        &config(),
+        req,
+        NOW,
+        &TestKek::new(),
+        |event| panic!("unexpected management event: {event}"),
+    )
     .await
     .answer
 }
@@ -833,6 +854,98 @@ async fn objects_list_and_ownership_come_from_one_snapshot_during_reassignment()
     assert_eq!(cat.sql.reads.get(), 1);
     let moved = send_read(&cat, incoming()).await;
     assert_eq!((moved.status, moved.code), (404, "bucket_not_found"));
+}
+
+fn create_request(reference: &str, idem: &str) -> S3Request {
+    request(
+        "POST",
+        "/v1/tenants",
+        CONF,
+        None,
+        Some(idem),
+        Some(&json!({"external_ref": reference}).to_string()),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_tenant_creates_return_one_created_and_one_existing() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "workspace-concurrent";
+    let (first, second) = tokio::join!(
+        send_with_safety(&cat, &safety, create_request(reference, "request-one")),
+        send_with_safety(&cat, &safety, create_request(reference, "request-two")),
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 201]);
+    assert_eq!(body(&first), body(&second));
+    let tenant = cat
+        .tenant_by_external_ref(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body(&first)["id"], tenant.id);
+    assert_eq!(safety.keys(), [tenancy::tenant_record_key(&tenant.id)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tenant_create_refuses_a_retired_reference() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "workspace-retired";
+    assert_eq!(
+        send_with_safety(&cat, &safety, create_request(reference, "request-one"))
+            .await
+            .status,
+        201
+    );
+    cat.sql
+        .fixture_exec(
+            "UPDATE tenants SET state = 'deleting' WHERE external_ref = ?1",
+            &[text(reference)],
+        )
+        .await
+        .unwrap();
+    let refused = send_with_safety(&cat, &safety, create_request(reference, "request-two")).await;
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "external_ref_retired")
+    );
+    assert_eq!(safety.keys().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tenant_create_refuses_a_colliding_id_before_recording() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "workspace-collision";
+    let id = tenant_id_for(reference).unwrap();
+    tenant(&cat, &id, "workspace-incumbent").await;
+    let logged = Cell::new(None);
+    let refused = gate::serve(
+        &plane(&cat, &safety),
+        &config(),
+        create_request(reference, "request-one"),
+        NOW,
+        &TestKek::new(),
+        |event| logged.set(Some(event)),
+    )
+    .await
+    .answer;
+    assert_eq!((refused.status, refused.code), (500, "internal_error"));
+    assert_eq!(body(&refused), json!({"code": "internal_error"}));
+    assert_eq!(logged.get(), Some("mgmt_tenant_id_conflict"));
+    assert!(safety.keys().is_empty());
+    assert!(cat
+        .tenant_by_external_ref(reference)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        cat.tenant_get(&id).await.unwrap().unwrap().external_ref,
+        "workspace-incumbent"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

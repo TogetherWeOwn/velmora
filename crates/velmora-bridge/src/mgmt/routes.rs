@@ -15,35 +15,39 @@ use velmora_mgmt_types::{
 };
 
 use super::{
-    gate::{Admitted, Answer, NOT_NOW_RETRY_AFTER_SECS},
+    gate::{Admitted, Answer, Plane, NOT_NOW_RETRY_AFTER_SECS},
     route::Call,
 };
 use crate::{
-    ports::{Catalog, Guard, Sql},
+    ports::{BlobStore, Catalog, Guard, Kek, Sql},
     sql::{mgmt::OwnedBucket, SqlCatalog},
-    types::{ListQuery, Result as CatalogueResult, Tenant, UnixMs},
+    tenancy,
+    types::{BridgeError, ListQuery, Result as CatalogueResult, Tenant, TenantCreate, UnixMs},
 };
 
 /// Active management keys per tenant. The key-create handler enforces this cap.
 pub const MAX_ACTIVE_KEYS: u32 = 20;
 
-pub(super) async fn dispatch<S: Sql>(
-    catalog: &SqlCatalog<S>,
+pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
     admitted: Admitted,
     now: UnixMs,
-    create: impl AsyncFn(&str, UnixMs) -> CatalogueResult<(Tenant, bool)>,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
 ) -> Answer {
-    run(catalog, admitted, now, create)
+    run(plane, admitted, now, kek, log_event)
         .await
         .unwrap_or_else(Answer::refused)
 }
 
-async fn run<S: Sql>(
-    catalog: &SqlCatalog<S>,
+async fn run<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
     admitted: Admitted,
     now: UnixMs,
-    create: impl AsyncFn(&str, UnixMs) -> CatalogueResult<(Tenant, bool)>,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
 ) -> Result<Answer, Code> {
+    let catalog = plane.catalog;
     if !admitted.query.is_empty()
         && matches!(
             admitted.call,
@@ -72,10 +76,26 @@ async fn run<S: Sql>(
         if input.rate_class.is_some() {
             return Err(Code::RateClassNotServed);
         }
-        // Record-first tenant create integration point. The caller supplies
-        // the authoritative created outcome; a pre-read cannot decide it.
-        let (tenant, created) = from_store(create(&input.external_ref, now).await)?;
-        return json(if created { 201 } else { 200 }, &tenant_answer(&tenant)?);
+        // A pre-read cannot decide which concurrent request created the tenant.
+        return match tenancy::create_tenant(
+            catalog,
+            plane.safety,
+            kek,
+            &input.external_ref,
+            None,
+            now,
+        )
+        .await
+        {
+            Ok(TenantCreate::Created(tenant)) => json(201, &tenant_answer(&tenant)?),
+            Ok(TenantCreate::Existing(tenant)) => json(200, &tenant_answer(&tenant)?),
+            Ok(TenantCreate::Retired(_)) => Err(Code::ExternalRefRetired),
+            Err(BridgeError::Invalid("tenant id is taken")) => {
+                log_event("mgmt_tenant_id_conflict");
+                Err(Code::InternalError)
+            }
+            Err(_) => Err(Code::ServiceUnavailable),
+        };
     }
     let tenant = admitted.tenant.as_ref().ok_or(Code::ServiceUnavailable)?;
     let owner = tenant.id.as_str();

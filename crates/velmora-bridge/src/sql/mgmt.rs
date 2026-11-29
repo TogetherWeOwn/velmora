@@ -409,7 +409,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "run against the schema with bucket_id indexes on extents, uploads and grants"]
     async fn pristine_bucket_delete_requires_bucket_fk_indexes() {
         let db = TestSql::with_schema().unwrap();
         db.fixture_exec(

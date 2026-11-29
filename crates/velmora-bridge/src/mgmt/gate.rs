@@ -226,12 +226,13 @@ impl Served {
 
 /// Serves one request that came in by the management entry point: the
 /// gate, then the call's handler.
-pub async fn serve<S: crate::ports::Sql, B: BlobStore>(
+pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
     plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,
     req: S3Request,
     now: crate::UnixMs,
-    create: impl AsyncFn(&str, crate::UnixMs) -> crate::Result<(Tenant, bool)>,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
 ) -> Served {
     let MgmtConfig::On(hashes) = config else {
         return Served {
@@ -243,7 +244,7 @@ pub async fn serve<S: crate::ports::Sql, B: BlobStore>(
         Ok(admitted) => {
             let (method, template) = admitted.call.route();
             Served {
-                answer: super::routes::dispatch(plane.catalog, admitted, now, create).await,
+                answer: super::routes::dispatch(plane, admitted, now, kek, log_event).await,
                 route: format!("{method} {template}"),
             }
         }

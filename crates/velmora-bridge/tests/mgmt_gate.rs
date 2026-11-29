@@ -218,8 +218,8 @@ impl Call_ {
 }
 
 async fn dispatch(fx: &Fx, config: &MgmtConfig, req: S3Request) -> Served {
-    gate::serve(&fx.plane(), config, req, NOW, async |_, _| {
-        panic!("gate probes must not create tenants")
+    gate::serve(&fx.plane(), config, req, NOW, &fx.kek, |event| {
+        panic!("unexpected management event: {event}")
     })
     .await
 }

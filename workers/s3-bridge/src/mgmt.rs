@@ -77,11 +77,8 @@ async fn serve(req: Request, env: &Env) -> Served {
         &config,
         incoming.req,
         bridge.clock.now(),
-        async |_, _| {
-            Err(velmora_bridge::BridgeError::NotImplemented(
-                "record-first tenant create unavailable",
-            ))
-        },
+        &bridge.kek,
+        |event| console_error!("{event}"),
     )
     .await
 }
