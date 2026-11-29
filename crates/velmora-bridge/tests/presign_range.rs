@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use hmac::{Hmac, KeyInit, Mac};
 use service_support::*;
-use velmora_bridge::{ingress, Method};
+use velmora_bridge::{ingress, BlobMeta, BlobStore, Method};
 
 const BUCKET: &str = "browser-media";
 const KEY: &str = "video";
@@ -462,12 +462,41 @@ async fn a_presigned_range_is_served_only_from_verified_bytes() {
     rig.put(&signer, BUCKET, KEY, &data).await.expect(200);
     let (_, extents) = rig.live(&bucket, KEY).await.unwrap();
     let extent = &extents[0];
-
-    // Both stored copies damaged and nothing posted: an error, never the
-    // bytes, for a range over the damage.
+    // The cache holds a copy of the extent, as after a read.
+    let blob = rig.bridge.safety.stored(&extent.id.safety_key()).unwrap();
     rig.bridge
         .cache
-        .corrupt(&extent.id.cache_key(), |b| b[1000] ^= 1);
+        .put(
+            &extent.id.cache_key(),
+            blob.bytes,
+            &BlobMeta {
+                bucket: &bucket.id,
+                extent: &extent.id,
+                cipher_sha256: &extent.cipher_sha256,
+            },
+        )
+        .await
+        .unwrap();
+
+    // A flipped bit in the cache copy: the verified safety copy answers.
+    assert!(rig
+        .bridge
+        .cache
+        .corrupt(&extent.id.cache_key(), |b| b[1000] ^= 1));
+    let resp = fetch(
+        &rig,
+        presigned(&rig, &signer, Method::Get, &[("range", "bytes=0-99")]),
+    )
+    .await;
+    assert_eq!(resp.expect(206).body, data[..100]);
+
+    // Both stored copies damaged and nothing posted: an error, never the
+    // bytes, for a range over the damage. The cache copy is truncated, a
+    // damage of its own, in case the read above refilled it.
+    assert!(rig
+        .bridge
+        .cache
+        .corrupt(&extent.id.cache_key(), |b| b.truncate(500)));
     assert!(rig
         .bridge
         .safety
