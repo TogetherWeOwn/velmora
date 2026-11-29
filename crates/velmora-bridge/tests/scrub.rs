@@ -1504,7 +1504,7 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
         .scrub_sample_page("alpha", Some(&(19_990, "fixture-19990".to_owned())), 8)
         .await
         .unwrap();
-    let ids: Vec<&str> = page.iter().map(|(_, c)| c.extent.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|(_, _, c)| c.extent.id.as_str()).collect();
     assert_eq!(ids.first(), Some(&"fixture-19991"));
     assert_eq!(ids.len(), 8);
     assert_eq!(page[0].0, 19_991);
@@ -1566,7 +1566,8 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
             assert!(!plan.contains("Seq Scan"), "{plan}");
             if index == "scrub_copies_age" {
                 assert!(
-                    plan.contains("ROW(posted_at, extent_id) > ROW("),
+                    plan.lines().any(|l| l.contains("Index Cond:")
+                        && l.contains("ROW(posted_at, extent_id) > ROW(")),
                     "the cursor bounds the index range: {plan}"
                 );
             }
@@ -7550,7 +7551,7 @@ async fn the_sample_page_seeks_past_a_tie_of_many_copies() {
         .scrub_sample_page("alpha", Some(&(7, "fixture-39990".to_owned())), 8)
         .await
         .unwrap();
-    let ids: Vec<&str> = page.iter().map(|(_, c)| c.extent.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|(_, _, c)| c.extent.id.as_str()).collect();
     assert_eq!(
         ids,
         (39991..=39998)
@@ -7564,4 +7565,142 @@ async fn the_sample_page_seeks_past_a_tie_of_many_copies() {
             "a seek into the tie, not a walk through it: {reads:?}"
         );
     }
+}
+
+/// Due work comes first: a loss confirmation that is due is serviced even
+/// when the age sample could take the run's whole quota.
+#[tokio::test(flavor = "current_thread")]
+async fn a_due_confirmation_comes_before_the_sample() {
+    let mut w = sampling_world(0).await;
+    cfg_mut(&mut w).scrub.extents_per_run = 8;
+    let o = w.released_unenrolled("lost", 100).await;
+    for i in 0..8u8 {
+        w.released_unenrolled(&format!("fill-{i}"), 101 + i).await;
+    }
+    w.scrub().await;
+    let now = w.bridge().clock.now();
+    w.hide(1, &o, 1).await;
+    w.bridge()
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE scrub_copies SET full_loss_at = ?2, full_at = ?3 WHERE extent_id = ?1 AND backbone = 'beta'",
+            &[
+                SqlValue::Text(o.extent.as_str().into()),
+                SqlValue::Int(now.0 - 7_200_000),
+                SqlValue::Int(now.0),
+            ],
+        )
+        .await
+        .unwrap();
+    cfg_mut(&mut w).scrub.age_sample_per_week = 1000;
+    w.advance_secs(60);
+    let run = w.scrub().await;
+    assert_eq!(run.repaired, 1, "the due confirmation was serviced");
+    assert_eq!(w.safety_state(&o).await, "held");
+}
+
+/// A copy whose plan's parity addendum cannot be read is passed over by
+/// the sample, uncounted, as a plan that cannot be read is: the next one
+/// is read.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sample_passes_over_an_unreadable_addendum() {
+    let mut w = sampling_world(1).await;
+    cfg_mut(&mut w).packed_plans = true;
+    let bad = w.released_unenrolled("bad-addendum", 110).await;
+    let good = w.released_unenrolled("good", 111).await;
+    w.bridge()
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET parity = ?2 WHERE id = ?1",
+            &[
+                SqlValue::Text(bad.extent.as_str().into()),
+                SqlValue::Blob(vec![0xff; 7]),
+            ],
+        )
+        .await
+        .unwrap();
+    w.advance_secs(60);
+    w.scrub().await;
+    let id = |o: &Obj| o.extent.as_str().to_owned();
+    assert_eq!(
+        sampled(&sample_lines()),
+        [(id(&good), "alpha".into()), (id(&good), "beta".into())]
+    );
+    assert_eq!(w.sample_state("alpha").await.taken, 1);
+}
+
+/// The run's time running out while a candidate is looked up leaves the
+/// candidate, uncounted, for the next run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sample_lookup_past_the_runs_time_leaves_the_extent() {
+    let w = sampling_world(1).await;
+    let o = w.released_unenrolled("slow-lookup", 112).await;
+    w.released_unenrolled("younger", 113).await;
+    let sql = &w.bridge().catalog.sql;
+    // The live lookup of alpha's first candidate.
+    sql.stall_query_matching
+        .set(Some(("FROM generation_extents lr", 0)));
+    let run = w.scrub();
+    tokio::pin!(run);
+    let drive = async {
+        while !sql.selected_query.tripped() || sql.stall_query_matching.get().is_some() {
+            tokio::task::yield_now().await;
+        }
+        w.advance_secs(w.bridge().cfg.scrub.run_secs + 1);
+        sql.selected_query.release();
+    };
+    tokio::select! {
+        () = drive => {}
+        _ = &mut run => panic!("the run ended before its lookup"),
+    }
+    let ended = run.await;
+    assert_eq!(ended.ended, ScrubEnd::Time);
+    assert_eq!(w.sample_state("alpha").await.taken, 0, "uncounted");
+    assert!(sample_lines().is_empty());
+    w.advance_secs(300);
+    w.scrub().await;
+    let id = o.extent.as_str().to_owned();
+    assert_eq!(
+        sampled(&sample_lines()),
+        [(id.clone(), "alpha".into()), (id, "beta".into())],
+        "the next run reads it"
+    );
+}
+
+/// A copy with a STAT loss on record is the scheduled check's, as one with
+/// a full loss is: the sample passes over it there, and reads the next.
+#[tokio::test(flavor = "current_thread")]
+async fn a_copy_with_a_stat_loss_on_record_is_not_sampled() {
+    let mut w = sampling_world(0).await;
+    let old = w.released_unenrolled("stat-lost", 114).await;
+    let next = w.released_unenrolled("stat-next", 115).await;
+    w.scrub().await;
+    let now = w.bridge().clock.now();
+    let far = now.plus_secs(1000 * DAY_SECS);
+    w.set_clocks(&old, "beta", far, NEVER).await;
+    w.bridge()
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE scrub_copies SET stat_loss_at = ?2 WHERE extent_id = ?1 AND backbone = 'beta'",
+            &[
+                SqlValue::Text(old.extent.as_str().into()),
+                SqlValue::Int(now.0 - 3_600_000),
+            ],
+        )
+        .await
+        .unwrap();
+    cfg_mut(&mut w).scrub.age_sample_per_week = 1;
+    w.advance_secs(60);
+    w.scrub().await;
+    let id = |o: &Obj| o.extent.as_str().to_owned();
+    assert_eq!(
+        sampled(&sample_lines()),
+        [(id(&old), "alpha".into()), (id(&next), "beta".into())]
+    );
 }

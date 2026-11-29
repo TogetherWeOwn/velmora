@@ -583,17 +583,6 @@ where
             }
         }
         let mut taken = 0u32;
-        // The sample sees enrolled extents only: while some wait for their
-        // enrollment (the first enable, a change of backbones or of the
-        // full cadence), an older one may be among them, so it waits too.
-        if enrolled {
-            if let Some(ended) = self
-                .scrub_sample(reader, walk, &backbones, deadline, &mut taken)
-                .await
-            {
-                return ended;
-            }
-        }
         // An extent this run has looked at is not looked at again in it,
         // whatever it left on the row (a write that did not land, say).
         let mut seen: Vec<crate::types::ExtentId> = Vec::new();
@@ -627,7 +616,7 @@ where
                 .filter(|c| !seen.contains(&c.extent.id))
                 .collect();
             if fresh.is_empty() {
-                return ScrubEnd::Idle;
+                break 'pages;
             }
             for candidate in fresh {
                 seen.push(candidate.extent.id.clone());
@@ -652,9 +641,23 @@ where
                 }
             }
         }
+        // The age sample takes what the due checks leave of the run's
+        // quota and time: a confirmation or repair that is due never waits
+        // for it. It sees enrolled extents only: while some wait for their
+        // enrollment (the first enable, a change of backbones or of the
+        // full cadence), an older one may be among them, so it waits too.
+        if enrolled {
+            if let Some(ended) = self
+                .scrub_sample(reader, walk, &backbones, deadline, &mut taken)
+                .await
+            {
+                return ended;
+            }
+        }
+        ScrubEnd::Idle
     }
 
-    /// The weekly age sample (see the module's docs): before the due
+    /// The weekly age sample (see the module's docs): after the due
     /// checks, each counting backbone's next oldest live extents, while
     /// the week's count, the run's page and its quota and time allow.
     /// `Some`: the run ends so.
@@ -719,7 +722,7 @@ where
                     Err(_) => return Some(ScrubEnd::Stopped),
                 };
                 let last = page.len() < want as usize;
-                for (key, candidate) in page {
+                for (key, stat_loss, candidate) in page {
                     if self.clock.now() >= deadline {
                         if saved.as_ref() != Some(&state) {
                             let _ = self.save_sample(reader, walk, backbone, &state).await;
@@ -727,6 +730,7 @@ where
                         return Some(ScrubEnd::Time);
                     }
                     let extent = &candidate.extent;
+                    let before = state.after.clone();
                     state.after = Some((key, extent.id.as_str().to_owned()));
                     // Its copy not enrolled yet, a loss of it already on
                     // record (confirmed and repaired by the scheduled check
@@ -736,6 +740,7 @@ where
                     // or given up), and a legacy recheck still pending.
                     if extent.safety_state != SafetyState::Released
                         || candidate.checks.is_empty()
+                        || stat_loss
                         || candidate
                             .checks
                             .iter()
@@ -754,11 +759,28 @@ where
                     // long the backbone keeps old articles. Passed over, and
                     // not counted; a plan that cannot be read is left to the
                     // scheduled checks.
+                    // So is one whose plan, or parity addendum, cannot be
+                    // read, or whose articles are not all posted: the read
+                    // would be no read.
                     let plan = self.catalog.stored_plan(&extent.id);
                     match self.idle(reader, walk.stats, plan).await {
-                        Ok(plan) if plan.rows.iter().all(|a| a.reposted_at.is_none()) => {}
+                        Ok(plan)
+                            if plan.rows.iter().all(|a| {
+                                a.reposted_at.is_none() && a.state == ArticleState::Posted
+                            }) && u32::try_from(plan.rows.len()).ok()
+                                == extent.article_count
+                                && plan.parity_plan(&extent.id, extent.cipher_size).is_ok() => {}
                         Ok(_) | Err(BridgeError::Invalid(_)) => continue,
                         Err(_) => return Some(ScrubEnd::Stopped),
+                    }
+                    // The run's time ran out while this was looked up: the
+                    // extent is left for the next run, uncounted.
+                    if self.clock.now() >= deadline {
+                        state.after = before;
+                        if saved.as_ref() != Some(&state) {
+                            let _ = self.save_sample(reader, walk, backbone, &state).await;
+                        }
+                        return Some(ScrubEnd::Time);
                     }
                     // A run that crossed into the next week stops here: the
                     // next run starts that week's count.

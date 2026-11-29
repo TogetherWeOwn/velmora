@@ -387,7 +387,7 @@ const SAMPLE: &str = concat!(
     "SELECT ",
     extent_cols!(),
     ", scrub_result, last_scrubbed_at, scrub_next_at, \
-       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at \
+       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at, s.stat_loss_at \
      FROM scrub_copies s INDEXED BY scrub_copies_age CROSS JOIN extents e ON e.id = s.extent_id \
      WHERE s.backbone = ?1 AND (s.posted_at > 0) IS TRUE \
        AND (s.posted_at, s.extent_id) > (?2, ?3) \
@@ -411,8 +411,8 @@ const SAMPLE_PG: &str = concat!(
     "SELECT ",
     extent_cols!(),
     ", scrub_result, last_scrubbed_at, scrub_next_at, \
-       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at \
-     FROM (SELECT extent_id, full_at, full_phase_at, full_loss_at, posted_at FROM scrub_copies \
+       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at, s.stat_loss_at \
+     FROM (SELECT extent_id, full_at, full_phase_at, full_loss_at, posted_at, stat_loss_at FROM scrub_copies \
            WHERE backbone = ?1 AND posted_at > 0 AND (posted_at, extent_id) > (?2, ?3) \
            ORDER BY posted_at, extent_id LIMIT ?4) s \
      JOIN extents e ON e.id = s.extent_id \
@@ -440,14 +440,15 @@ pub(super) async fn sample_unkeyed<S: Sql>(c: &SqlCatalog<S>, backbone: &str) ->
     Ok(!rows.is_empty())
 }
 
-/// One page of the age sample on `backbone`: `(first post, candidate)`,
+/// One page of the age sample on `backbone`: `(newest post, a STAT loss
+/// on record, candidate)`,
 /// oldest first, after `after`.
 pub(super) async fn sample_page<S: Sql>(
     c: &SqlCatalog<S>,
     backbone: &str,
     after: Option<&(i64, String)>,
     limit: u32,
-) -> Result<Vec<(i64, ScrubCandidate)>> {
+) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
     let limit = limit.min(crate::scrub::SCRUB_PAGE);
     // Before every known post time (`posted_at > 0`).
     let (at, id) = after.map_or((0, ""), |(at, id)| (*at, id.as_str()));
@@ -471,6 +472,7 @@ pub(super) async fn sample_page<S: Sql>(
         let full_phase_at = extra.opt_ms()?;
         let full_loss_at = extra.opt_ms()?;
         let key = extra.num::<i64>()?;
+        let stat_loss = extra.opt_ms()?.is_some();
         // The sample is a copy check: no repair watch rides along.
         candidate.watch_at = None;
         if let (Some(due_at), Some(phase_at)) = (full_at, full_phase_at) {
@@ -482,7 +484,7 @@ pub(super) async fn sample_page<S: Sql>(
                 loss_at: full_loss_at,
             });
         }
-        out.push((key, candidate));
+        out.push((key, stat_loss, candidate));
     }
     Ok(out)
 }

@@ -1814,7 +1814,7 @@ pub trait Catalog {
         _backbone: &str,
         _after: Option<&(i64, String)>,
         _limit: u32,
-    ) -> Result<Vec<(i64, ScrubCandidate)>> {
+    ) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Whether `backbone` has a copy with no age key: one enrolled before

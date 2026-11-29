@@ -1160,7 +1160,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         backbone: &str,
         after: Option<&(i64, String)>,
         limit: u32,
-    ) -> Result<Vec<(i64, crate::types::ScrubCandidate)>> {
+    ) -> Result<Vec<(i64, bool, crate::types::ScrubCandidate)>> {
         scrub::sample_page(self, backbone, after, limit).await
     }
     async fn scrub_sample_state(
