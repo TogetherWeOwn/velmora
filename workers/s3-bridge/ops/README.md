@@ -1044,15 +1044,32 @@ binding to `MgmtEntry`. Enabling it requires production `CATALOG_BACKEND = "pg"`
    64-character lowercase SHA-256 hex digest for the corresponding token
    class, or two comma-separated digests (no spaces) during rotation.
    Do not put the hashes in CI variables or pass them on the command line.
+   Before switching on, run `wrangler secret list` against that same Worker
+   config. It lists names only; both names must be present.
 2. Set `VELMORA_MGMT_ENTRY=on` in the GitHub Actions `production`
-   environment and deploy.
-3. Through the `MgmtEntry` service binding, send an unauthenticated request
-   to a management route (for example, `GET /v1/tenants/<tenant-id>` without
-   an `Authorization` header). Expect HTTP 401 or 403, not 503.
+   environment and follow the switch-only deploy procedure below.
+3. From a caller with a production service binding to `MgmtEntry`, send
+   `GET /v1/tenants/<tenant-id>` without an `Authorization` header. Expect
+   the management plane's HTTP 401 `unauthenticated` response. A 503 means
+   the plane is still off or otherwise unavailable. This probe uses no
+   token; the console wiring read-back checks end-to-end authentication
+   with a 200 for each token class.
 
-To turn it off, set `VELMORA_MGMT_ENTRY=off` and redeploy. This writes
-`MGMT_ENTRY = "off"`; leaving the variable unset adds no binding. Do not
-create a Worker secret named `MGMT_ENTRY`.
+To turn it off, set `VELMORA_MGMT_ENTRY=off` and follow the same deploy
+procedure. This writes `MGMT_ENTRY = "off"`; leaving the variable unset
+adds no binding. Confirm the serving version shows `MGMT_ENTRY` off or
+absent and that a request through the binding gets the off response
+(HTTP 503). Do not create a Worker secret named `MGMT_ENTRY`.
+
+For either change, follow the switch-only procedure in [Record
+layout](#record-layout): first check the other variables read by the deploy
+config generator (including the `VELMORA_*` variables) against the serving
+version with `wrangler versions view <id> --json`. Use the next normal
+`main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
+push run while its bundle artifact is still available. `workflow_dispatch`
+does not deploy. Read the `management entry in the generated config:` log
+line, then confirm the serving version carries this run's message and
+shows the expected value with `wrangler versions view <id> --json`.
 
 ## Client settings
 

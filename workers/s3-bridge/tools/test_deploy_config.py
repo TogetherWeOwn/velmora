@@ -1061,6 +1061,29 @@ class ManagementEntryTest(GeneratorCase):
         doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', '"MGMT_ENTRY" = "on"')
         self.refused({}, "the prod section of the shipped file sets MGMT_ENTRY", doctored)
 
+    def test_generated_switch_matches_the_worker_parser(self):
+        gate = read(os.path.join(BRIDGE_SRC, "mgmt", "gate.rs"))
+        switch = re.search(r'^pub const SWITCH: &str = "([A-Z_]+)";', gate, re.M)
+        self.assertIsNotNone(switch, "could not read SWITCH from mgmt/gate.rs")
+        parser = re.search(
+            r'pub fn from_parts\([^{}]*\)\s*->\s*Result<MgmtConfig, [^>]+>\s*\{\s*'
+            r'match switch\.as_deref\(\)\.map\(str::trim\)\s*\{\s*'
+            r'None\s*\|\s*Some\("([a-z]+)"\)\s*=>\s*Ok\(MgmtConfig::Off\),\s*'
+            r'Some\("([a-z]+)"\)\s*=>\s*TokenHashes::from_vars\(secret\)\.map\(MgmtConfig::On\),\s*'
+            r'Some\(_\)\s*=>\s*Err\(SWITCH\),\s*\}',
+            gate,
+        )
+        self.assertIsNotNone(parser, "could not read the switch states from MgmtConfig::from_parts in mgmt/gate.rs")
+        key = switch.group(1)
+        worker_states = {None: "Off", parser.group(1): "Off", parser.group(2): "On"}
+        for value, state in ((None, "Off"), ("off", "Off"), ("on", "On")):
+            with self.subTest(value=value):
+                _, written = self.ok({self.switch: value})
+                generated_value = tomllib.loads(written.decode("utf-8"))["vars"].get(key)
+                self.assertEqual(generated_value, value, f"generator disagrees with Worker SWITCH {key!r}")
+                self.assertEqual(worker_states.get(generated_value), state,
+                                 f"Worker does not map {key}={generated_value!r} to {state}")
+
 
 class HyperdriveTest(GeneratorCase):
     def with_catalog_backend(self, value=None):
