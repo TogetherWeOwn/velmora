@@ -78,7 +78,8 @@
 //!   extents by the newest post of their articles are read in full,
 //!   through the same check as a scheduled full read-back, after the due
 //!   checks of the run and within [`SAMPLE_RESERVE`] extents of its quota
-//!   kept for it. That time is set on each copy when it is enrolled, the
+//!   kept for it (fewer if the due checks would keep less than
+//!   [`INCIDENT_MIN_EXTENTS`], none once the week's reads are done). That time is set on each copy when it is enrolled, the
 //!   same for every plan kind, and never moves; a backbone with a copy
 //!   enrolled before the key existed is refused.
 //!   - Passed over, uncounted: a copy not enrolled or with no post time
@@ -216,8 +217,9 @@ pub const NEVER_MS: i64 = (1 << 53) - 1;
 pub const RETRY_PHASE_MS: i64 = 0;
 
 /// Extents of each run's quota the due checks leave to the age sample,
-/// while the week still has reads to make: the sample reads at the
-/// defaults even when the due backlog is larger than the quota.
+/// while the week still has reads to make and the due checks keep at
+/// least [`INCIDENT_MIN_EXTENTS`]: the sample reads at the defaults even
+/// when the due backlog is larger than the quota.
 pub const SAMPLE_RESERVE: u32 = 2;
 
 /// Pages of the age sample one run reads per backbone at most: dead or
@@ -683,8 +685,9 @@ where
     }
 
     /// Extents of a run's quota kept for the age sample: up to
-    /// [`SAMPLE_RESERVE`], and no more than the counting backbones still
-    /// have to read this week.
+    /// [`SAMPLE_RESERVE`], no more than the counting backbones still have
+    /// to read this week, and never so many that the due checks are left
+    /// fewer than [`INCIDENT_MIN_EXTENTS`].
     async fn sample_reserve<'s>(
         &'s self,
         reader: &mut ColdReader<'s, C, N, T>,
@@ -705,7 +708,15 @@ where
             };
             left = left.saturating_add(per_week.saturating_sub(taken));
         }
-        Ok(left.min(SAMPLE_RESERVE))
+        // Never below what the breaker needs to trip: the due checks keep
+        // at least INCIDENT_MIN_EXTENTS of the quota, so a backbone-wide
+        // loss is still an incident at the smallest quota.
+        Ok(left.min(SAMPLE_RESERVE).min(
+            self.cfg
+                .scrub
+                .extents_per_run
+                .saturating_sub(INCIDENT_MIN_EXTENTS),
+        ))
     }
 
     /// The weekly age sample (see the module's docs): after the due

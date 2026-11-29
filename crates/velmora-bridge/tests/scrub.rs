@@ -7653,7 +7653,8 @@ async fn the_sample_passes_over_an_unreadable_addendum() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
     let mut w = sampling_world(0).await;
-    cfg_mut(&mut w).scrub.extents_per_run = 8;
+    // 10: the reserve of 2 leaves the due checks the breaker's 8.
+    cfg_mut(&mut w).scrub.extents_per_run = 10;
     let mut objs = Vec::new();
     for i in 0..12u8 {
         objs.push(w.released_unenrolled(&format!("due-{i}"), 120 + i).await);
@@ -7669,10 +7670,56 @@ async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
     w.advance_secs(60);
     let run = w.scrub().await;
     assert_eq!(run.ended, ScrubEnd::Quota, "the due backlog is larger");
-    // Six due checks (the quota less the reserve) and the sample's two.
-    assert_eq!(run.ok, 8);
+    // Eight due checks (the quota less the reserve) and the sample's two.
+    assert_eq!(run.ok, 10);
     let reads = sampled(&sample_lines());
     assert_eq!(reads.len(), 2, "the reserve: {reads:?}");
+
+    // Every backbone's week spent: no reserve, the due checks take the
+    // whole quota, and nothing is sampled.
+    let c = &w.bridge().catalog;
+    let now = w.bridge().clock.now();
+    let token = c.scrub_take(now, now.plus_secs(60)).await.unwrap().unwrap();
+    for backbone in ["alpha", "beta"] {
+        let mut state = w.sample_state(backbone).await;
+        state.week = now.0.div_euclid(velmora_bridge::scrub::WEEK_MS);
+        state.taken = 16;
+        assert!(c.scrub_sample_save(token, backbone, &state).await.unwrap());
+    }
+    c.scrub_free(token, now).await.unwrap();
+    for o in &objs {
+        for backbone in ["alpha", "beta"] {
+            w.set_clocks(o, backbone, now, NEVER).await;
+        }
+    }
+    w.advance_secs(60);
+    let run = w.scrub().await;
+    assert_eq!(run.ended, ScrubEnd::Quota);
+    assert_eq!(run.ok, 10, "all ten are due checks");
+    assert!(sample_lines().is_empty(), "the week is spent");
+}
+
+/// At the smallest quota the sample's reserve never takes the breaker's
+/// share: a backbone that lost every extent still trips the incident.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sample_reserve_leaves_the_breaker_its_extents() {
+    let w = world_with(|cfg| {
+        cfg.scrub.extents_per_run = 8;
+        cfg.scrub.age_sample_per_week = 16;
+    })
+    .await;
+    let mut objs = Vec::new();
+    for i in 0..9u8 {
+        objs.push(w.released(&format!("r{i}"), 130 + i).await);
+    }
+    w.advance_secs(31 * DAY_SECS);
+    for o in &objs {
+        w.hide(1, o, 0).await;
+    }
+    let first = w.scrub().await;
+    assert_eq!(first.ended, ScrubEnd::Incident);
+    assert_eq!(first.incident.as_deref(), Some("beta"));
+    assert!(alerts().iter().any(|a| a == "scrub-incident beta 8/8"));
 }
 
 /// The run's time running out while a candidate is looked up leaves the
