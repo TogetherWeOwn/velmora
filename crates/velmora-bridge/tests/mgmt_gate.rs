@@ -313,6 +313,40 @@ async fn an_admitted_call_waits_for_its_handler() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
+async fn readiness_authenticates_both_classes_without_any_tenant() {
+    let stage = Fx {
+        cat: SqlCatalog::new(TestSql::with_schema().unwrap()),
+        safety: MemBlobStore::new(),
+        kek: TestKek::new(),
+        maintenance: RefCell::new(Maintenance::Off),
+        tenant: String::new(),
+    };
+    let path = "/v1/readiness";
+    let unsigned = call("GET", path).token(None).serve(&stage).await;
+    assert_eq!(
+        (unsigned.answer.status, unsigned.answer.code),
+        (401, "unauthenticated")
+    );
+    for token in [STANDARD, CONFIRMED] {
+        let signed = call("GET", path).token(Some(token));
+        let ready = signed.serve(&stage).await;
+        assert_eq!(ready.answer.status, 200);
+        assert_eq!(ready.answer.body, br#"{"status":"ready"}"#);
+        let off = dispatch(&stage, &MgmtConfig::Off, signed.request()).await;
+        assert_eq!(
+            (off.answer.status, off.answer.code),
+            (503, "service_unavailable")
+        );
+    }
+    stage.disable(CONFIRMED, "confirmed", "revoked").await;
+    let disabled = call("GET", path).token(Some(CONFIRMED)).serve(&stage).await;
+    assert_eq!(
+        (disabled.answer.status, disabled.answer.code),
+        (401, "unauthenticated")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn each_token_class_is_admitted_to_its_scopes_only() {
     let fx = fx().await;
     for (method, template) in SERVED {
@@ -939,6 +973,7 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
     }
     for (method, template, allow) in [
         ("GET", "/v1/tenants", "POST"),
+        ("POST", "/v1/readiness", "GET"),
         // DELETE of a tenant is NOT_SERVED: never in `Allow`.
         ("PUT", "/v1/tenants/{t}", "GET"),
         ("PATCH", "/v1/tenants/{t}/buckets/{b}", "GET, DELETE"),

@@ -84,6 +84,14 @@ def main():
         check(what, (400 <= status < 500 or status == 501) and "<Error>" in body and '"code"' not in body,
               (status, body[:300]))
 
+    readiness = "/v1/readiness"
+    plane("MgmtEntry readiness without a token", send("GET", readiness, via="mgmt"), 401, "unauthenticated")
+    for token_class, token in [("standard", std), ("confirmed", conf)]:
+        status, headers, body = send("GET", readiness, via="mgmt", token=token)
+        check(f"MgmtEntry readiness ({token_class})", status == 200 and body == '{"status":"ready"}', status)
+        check(f"readiness is not stored ({token_class})", headers.get("cache-control") == "no-store", status)
+    s3_refusal("default binding cannot reach readiness", send("GET", readiness, via="default", token=std))
+
     t = f"/v1/tenants/{tenant}"
     write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}
 

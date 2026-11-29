@@ -79,7 +79,8 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     if !admitted.query.is_empty()
         && matches!(
             admitted.call,
-            Call::TenantCreate
+            Call::Readiness
+                | Call::TenantCreate
                 | Call::TenantRead { .. }
                 | Call::BucketCreate { .. }
                 | Call::BucketRead { .. }
@@ -89,6 +90,9 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
         )
     {
         return Err(Code::BadRequest);
+    }
+    if admitted.call == Call::Readiness {
+        return json(200, &serde_json::json!({ "status": "ready" }));
     }
     if admitted.call == Call::TenantCreate {
         let input: wire::TenantCreate = parse_request(&admitted.body)?;
