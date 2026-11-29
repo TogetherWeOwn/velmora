@@ -916,8 +916,11 @@ pub trait Catalog {
     /// The key's principal and its grants, each with the bucket's id,
     /// name and owner, whatever the key's status. `None`: no such key.
     async fn access_key_owner(&self, akid: &str) -> Result<Option<KeyOwnership>>;
-    /// The sequence number of the last owner change the catalogue
-    /// committed (0 before the first).
+    /// The catalogue's owner change sequence number (0 before the
+    /// first): a fence, not a commit marker. A commit sets it to its
+    /// record's; a withdrawal or the drop of an old mark raises it to
+    /// theirs without any commit. Whether one record committed is
+    /// [`Self::owner_change_logged`].
     async fn owner_change_seq(&self) -> Result<i64>;
     /// Applies a stored owner change in one guarded batch: every bucket
     /// and key it names gets its owner as `owner` and `principal`, the

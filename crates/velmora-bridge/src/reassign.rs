@@ -419,13 +419,13 @@ pub async fn read_owner_change<B: BlobStore, K: Kek>(
 /// A reassignment as the admin route resolved it.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    pub owner: String,
+    owner: String,
     /// `(id, name)` of each bucket, in id order, without repeats.
-    pub buckets: Vec<(BucketId, String)>,
+    buckets: Vec<(BucketId, String)>,
     bucket_ids: Vec<String>,
     /// Access key ids, sorted, without repeats.
-    pub keys: Vec<String>,
-    pub drop_other_grants: bool,
+    keys: Vec<String>,
+    drop_other_grants: bool,
 }
 
 impl Plan {
@@ -463,6 +463,23 @@ impl Plan {
         })
     }
 
+    /// The new owner.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    /// `(id, name)` of each bucket, in id order, without repeats: the
+    /// list the checks and the record are made from. Fixed once made.
+    pub fn buckets(&self) -> &[(BucketId, String)] {
+        &self.buckets
+    }
+    /// Access key ids, sorted, without repeats.
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+    pub fn drop_other_grants(&self) -> bool {
+        self.drop_other_grants
+    }
+
     fn request(&self) -> String {
         request_digest(
             &self.owner,
@@ -497,8 +514,10 @@ pub enum Assigned {
     /// Keys of the plan hold these grants on buckets of other owners,
     /// and `drop_other_grants` was not set. Nothing was written.
     CrossGrants(Vec<CrossGrant>),
-    /// Other owner changes kept committing first, or a replay began.
-    /// Nothing is left behind that a replay applies.
+    /// Other owner changes kept committing first, a replay began, or the
+    /// catalogue refused a write. The outcome is not known: the move may
+    /// be committed already, or a replay may apply its record. Send the
+    /// same call again until it answers.
     Busy,
 }
 
@@ -571,8 +590,15 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
         if catalog.is_frozen() {
             return Ok(Assigned::Busy);
         }
+        // One view of the catalogue: the checks read each bucket and key
+        // on their own, so they are made again when an owner change
+        // committed (or was settled) between them.
+        let before = catalog.owner_change_seq().await?;
         let found = check(catalog, plan).await?;
         let committed = catalog.owner_change_seq().await?;
+        if committed != before {
+            continue;
+        }
         let live = live_records(catalog, safety, kek, committed).await?;
         let refused = found.missing_bucket
             || found.missing_key
@@ -774,8 +800,11 @@ async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
                 // Its put may still land: the next call looks again.
                 Ok(None) => {}
                 Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                // A replay cannot apply one that does not open.
-                Err(_) => catalog.owner_change_void_done(name).await?,
+                // One that does not open now may open later (its KEK
+                // version is loaded again): the mark stays, and a call
+                // then withdraws it. A replay reports it and applies
+                // nothing of it meanwhile.
+                Err(_) => {}
             }
         }
         match marks.last() {

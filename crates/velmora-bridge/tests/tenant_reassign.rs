@@ -238,6 +238,51 @@ fn record_puts(rig: &Rig) -> usize {
         .count()
 }
 
+/// Runs the two halves of a race; fails instead of hanging when a call
+/// never reaches the gate the other half waits for.
+async fn race<F: std::future::Future>(both: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(120), both)
+        .await
+        .expect("a call of the race never reached its gate")
+}
+
+/// Every index node of a PostgreSQL plan reads by a condition: a scan
+/// of a whole index has none.
+fn bounded_plan(plan: &str) -> std::result::Result<(), String> {
+    if plan.contains("Seq Scan") || plan.contains("Disabled: true") {
+        return Err("sequential scan".into());
+    }
+    let lines: Vec<&str> = plan.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("Index Scan") && !line.contains("Index Only Scan") {
+            continue;
+        }
+        let depth = line.len() - line.trim_start().len();
+        let cond = lines[i + 1..]
+            .iter()
+            .take_while(|l| {
+                let d = l.len() - l.trim_start().len();
+                d > depth && !l.trim_start().starts_with("->")
+            })
+            .any(|l| l.contains("Index Cond:"));
+        if !cond {
+            return Err(format!("index node without a condition: {}", line.trim()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_plan_check_refuses_an_index_scan_without_a_condition() {
+    let whole = "Index Scan using grants_pkey on grants  (cost=0.15..60.00 rows=1000 width=38)\n  Filter: (bucket_id = $1)";
+    assert!(bounded_plan(whole).is_err());
+    let point = "Index Scan using grants_pkey on grants  (cost=0.15..8.17 rows=1 width=38)\n  Index Cond: (access_key_id = $1)";
+    assert!(bounded_plan(point).is_ok());
+    let nested = "Nested Loop\n  ->  Index Only Scan using a on t\n        Index Cond: (k = $1)\n  ->  Bitmap Heap Scan on g\n        ->  Bitmap Index Scan on g_pkey\n              Index Cond: (x = $1)";
+    assert!(bounded_plan(nested).is_ok());
+    assert!(bounded_plan("Seq Scan on meta").is_err());
+}
+
 fn names(marks: Vec<(String, UnixMs)>) -> Vec<String> {
     marks.into_iter().map(|(n, _)| n).collect()
 }
@@ -695,7 +740,7 @@ async fn a_key_minted_across_a_reassignment_gets_no_crossing_grant() {
         tokio::task::yield_now().await;
         r
     };
-    let (minted, moved) = futures_util::future::join(mint, around).await;
+    let (minted, moved) = race(futures_util::future::join(mint, around)).await;
     assert_eq!(moved.status, 200, "{}", moved.text());
     assert_eq!(minted.status, 409, "{}", minted.text());
     assert_eq!(json_of(&minted)["error"], "CrossOwnerGrantRefused");
@@ -872,7 +917,7 @@ async fn owner_changes_commit_in_the_order_of_their_records() {
         tokio::task::yield_now().await;
         r
     };
-    let (a, b) = futures_util::future::join(first, other).await;
+    let (a, b) = race(futures_util::future::join(first, other)).await;
     assert_eq!(
         (a.status, b.status),
         (200, 200),
@@ -908,7 +953,7 @@ async fn a_record_committed_by_a_repeated_call_is_not_withdrawn() {
         tokio::task::yield_now().await;
         r
     };
-    let (a, b) = futures_util::future::join(first, again).await;
+    let (a, b) = race(futures_util::future::join(first, again)).await;
     assert_eq!(
         (a.status, b.status),
         (200, 200),
@@ -1167,7 +1212,7 @@ async fn a_withdrawal_cut_short_below_the_last_commit_is_finished() {
         *safety.hold_put_prefix.borrow_mut() = None;
         r
     };
-    let (a, b) = futures_util::future::join(first, other).await;
+    let (a, b) = race(futures_util::future::join(first, other)).await;
     safety.fail_put.set(false);
     assert_eq!(
         (a.status, b.status),
@@ -1216,7 +1261,7 @@ async fn a_replay_that_applies_a_staged_move_makes_the_call_answer_done() {
         tokio::task::yield_now().await;
         applied
     };
-    let (r, applied) = futures_util::future::join(call, restore).await;
+    let (r, applied) = race(futures_util::future::join(call, restore)).await;
     assert_eq!(applied, 1);
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(owner(rig, FILES), w.tenant);
@@ -1244,7 +1289,7 @@ async fn a_replay_that_begins_before_the_commit_is_left_the_record() {
         sql.selected_batch.release();
         tokio::task::yield_now().await;
     };
-    let (r, ()) = futures_util::future::join(call, restore).await;
+    let (r, ()) = race(futures_util::future::join(call, restore)).await;
     assert_eq!(r.status, 503, "{}", r.text());
     assert_eq!(record_states(rig).await, [(w.tenant.clone(), false)]);
     assert_eq!(seq(rig), 0, "nothing raised during the replay");
@@ -1343,7 +1388,7 @@ async fn a_failed_record_below_a_concurrent_commit_is_withdrawn_by_the_next_call
         *safety.hold_put_prefix.borrow_mut() = None;
         r
     };
-    let (a, b) = futures_util::future::join(first, other).await;
+    let (a, b) = race(futures_util::future::join(first, other)).await;
     assert_eq!(
         (a.status, b.status),
         (500, 200),
@@ -1508,7 +1553,7 @@ async fn rev_failed_call_below_a_concurrent_commit_is_applied_by_a_rebuild() {
         *safety.hold_put_prefix.borrow_mut() = None;
         r
     };
-    let (a, b) = futures_util::future::join(first, other).await;
+    let (a, b) = race(futures_util::future::join(first, other)).await;
     assert_eq!((a.status, b.status), (500, 200));
     rig.bridge.clock.advance_ms(1000);
     let r = assign(rig, &second, json!({ "buckets": [OTHER] })).await;
@@ -1527,9 +1572,10 @@ async fn rev_failed_call_below_a_concurrent_commit_is_applied_by_a_rebuild() {
     );
 }
 
-/// The marks of records that are already withdrawn, or that do not
-/// open, are let go by the next call; neither record is applied by a
-/// replay.
+/// The mark of a record that is already withdrawn is let go by the
+/// next call. The mark of one that does not open stays: it may open
+/// later (its KEK version loaded again), and a call then withdraws it.
+/// A replay applies neither, and reports the one that does not open.
 #[tokio::test(flavor = "current_thread")]
 async fn marks_of_withdrawn_or_unreadable_records_are_let_go() {
     let w = world().await;
@@ -1596,7 +1642,10 @@ async fn marks_of_withdrawn_or_unreadable_records_are_let_go() {
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(voids(rig), 0);
+    assert_eq!(
+        names(cat.owner_change_voids("", 10).await.unwrap()),
+        [garbled.name().to_owned()]
+    );
     as_before(rig);
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     let mut unreadable = Vec::new();
@@ -1662,7 +1711,7 @@ async fn rev3_concurrent_same_request_200_is_not_covered() {
         tokio::task::yield_now().await;
         r
     };
-    let (a, b) = futures_util::future::join(first, again).await;
+    let (a, b) = race(futures_util::future::join(first, again)).await;
     assert_eq!(
         (a.status, b.status),
         (200, 503),
@@ -1715,6 +1764,128 @@ async fn forgetting_a_mark_is_held_to_the_replay_and_the_stamp() {
     );
     cat.owner_change_forget(lost.name(), counter).await.unwrap();
     assert_eq!((seq(rig), voids(rig)), (lost.seq(), 0));
+}
+
+/// The checks read each bucket on its own. Owner changes that commit
+/// between two of those reads (here: the first bucket moves away, the
+/// second to the tenant) must not make the call answer "already done":
+/// it checks again and commits.
+#[tokio::test(flavor = "current_thread")]
+async fn owner_changes_between_the_checks_are_seen() {
+    let w = world().await;
+    let rig = &w.rig;
+    let cat = &rig.bridge.catalog;
+    let files = cat.bucket_by_name(FILES).await.unwrap().unwrap();
+    let other = cat.bucket_by_name(OTHER).await.unwrap().unwrap();
+    // The checks go in id order.
+    let (first, second) = if files.id.as_str() < other.id.as_str() {
+        (FILES, OTHER)
+    } else {
+        (OTHER, FILES)
+    };
+    let db = &cat.sql.inner;
+    db.fixture_script(&format!(
+        "UPDATE buckets SET owner = '{}' WHERE name = '{first}'",
+        w.tenant
+    ))
+    .unwrap();
+    // Two commits, as other calls would make them, after the first
+    // read of the checks and before the second.
+    let script = format!(
+        "UPDATE buckets SET owner = 'admin' WHERE name = '{first}'; \
+         UPDATE buckets SET owner = '{t}' WHERE name = '{second}'; \
+         INSERT INTO meta(k, v) VALUES ('{SEQ_KEY}', 2) ON CONFLICT(k) DO UPDATE SET v = 2;",
+        t = w.tenant
+    );
+    // The route reads both buckets by name first, then the checks do.
+    *cat.sql.before_matching.borrow_mut() = Some(("FROM buckets WHERE name = ?1", 3, script));
+    let r = assign(rig, &w.tenant, json!({ "buckets": [FILES, OTHER] })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(
+        cat.sql.before_matching.borrow().is_none(),
+        "the commits ran"
+    );
+    assert_eq!(
+        (owner(rig, FILES), owner(rig, OTHER)),
+        (w.tenant.clone(), w.tenant.clone())
+    );
+}
+
+/// The owner change phase of a replay ends its call right after a
+/// record that does not open, with it reported: a later record in the
+/// same call could raise the sequence number and then fail, and the call
+/// sent again would skip the unreadable one unread.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_owner_change_is_reported_even_when_a_later_one_fails() {
+    let w = world().await;
+    let rig = &w.rig;
+    let second = tenant(rig, "ws-second").await;
+    assert_eq!(
+        assign(rig, &w.tenant, json!({ "buckets": [FILES] }))
+            .await
+            .status,
+        200
+    );
+    rig.bridge.clock.advance_ms(1000);
+    assert_eq!(
+        assign(rig, &second, json!({ "buckets": [OTHER] }))
+            .await
+            .status,
+        200
+    );
+    let valid = records(rig);
+    // A record that does not open, below both.
+    let (seq, _) = reassign::parse_record_name(&valid[0]).unwrap();
+    let junk_name = format!(
+        "{OWNER_CHANGE_PREFIX}{:016}_{}_{}",
+        seq - 1,
+        "0".repeat(24),
+        "0".repeat(16)
+    );
+    let junk = b"not a sealed record".to_vec();
+    let sha: [u8; 32] = sha256(&junk);
+    rig.bridge
+        .safety
+        .put(
+            &junk_name,
+            junk,
+            &BlobMeta {
+                bucket: &BucketId::new("-"),
+                extent: &ExtentId::new("-"),
+                cipher_sha256: &sha,
+            },
+        )
+        .await
+        .unwrap();
+    as_before(rig);
+    // The first owner change applied by the replay commits, and its
+    // answer is lost: the call fails, and is sent again.
+    rig.bridge
+        .catalog
+        .sql
+        .lose_batch_matching
+        .set(Some("UPDATE buckets SET owner"));
+    let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
+    let mut unreadable = Vec::new();
+    let mut failures = 0;
+    while let Some(at) = cursor.clone() {
+        match rig.bridge.replay_step(at).await {
+            Ok(mut step) => {
+                unreadable.append(&mut step.unreadable);
+                cursor = step.next.take();
+            }
+            Err(_) => {
+                failures += 1;
+                assert!(failures < 5, "the replay keeps failing");
+            }
+        }
+    }
+    assert_eq!(failures, 1);
+    assert_eq!(unreadable, [junk_name]);
+    assert_eq!(
+        (owner(rig, FILES), owner(rig, OTHER)),
+        (w.tenant.clone(), second)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,8 +2051,9 @@ async fn every_statement_reads_by_an_index() {
                 client.batch_execute("RESET enable_seqscan").await.unwrap();
                 let plan = plan.join("\n");
                 eprintln!("{sql}\n{plan}\n");
-                assert!(!plan.contains("Seq Scan"), "{sql}\n{plan}");
-                assert!(!plan.contains("Disabled: true"), "{sql}\n{plan}");
+                if let Err(why) = bounded_plan(&plan) {
+                    panic!("{sql}\n{why}\n{plan}");
+                }
             }
         } else {
             if pg_only {

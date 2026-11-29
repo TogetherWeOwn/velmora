@@ -50,7 +50,7 @@ the records do not hold (access keys, grants, verification history).
 | Access keys and grants | yes, less the keys revoked since: the first replay step deletes them | no: issue them again |
 | Tenants | up to the export | all of them, as created: the replay's first phases insert those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
 | Disabled management tokens | up to the export | all of them: the replay's first phases insert those the catalogue lacks. A disable is never undone |
-| Owners of buckets and keys (reassignments) | up to the export | all of them: the replay applies every owner change record after the generations and tombstones |
+| Owners of buckets and keys (reassignments) | up to the export | the owner change records after the generations and tombstones, on the rows there are when the replay reaches them: buckets the records bring back, and keys only where the catalogue holds them (keys are issued again after a records-only rebuild, then moved again). Withdrawn records and those at or below the catalogue's `owner_change_seq` are skipped |
 | Verification history | yes | no: pinned extents are posted (a no-op for articles that exist) and verified again; released extents come back as done, and every read still checks every byte |
 | Open multipart uploads | up to the export | no: clients restart them |
 
@@ -420,7 +420,11 @@ owner its oldest record names) gets every record. The count is
 `owner_changes` in the replay report.
 
 To undo a reassignment, send the inverse call: the same buckets and
-keys, to their old owner.
+keys, to their old owner. That restores ownership only: grants the
+forward call removed (those of the old owner's keys that stayed, and
+with `drop_other_grants` those of the moved keys) do not come back.
+Grant them again (`POST /_admin/keys/<id>/grants`) once the key's and
+the bucket's owners match.
 
 ## Routine: export
 

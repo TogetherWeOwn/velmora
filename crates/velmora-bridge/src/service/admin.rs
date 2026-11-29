@@ -1447,13 +1447,13 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         }
         Assigned::Busy => return Err(busy()),
     }
-    let mut names: Vec<&str> = plan.buckets.iter().map(|(_, n)| n.as_str()).collect();
+    let mut names: Vec<&str> = plan.buckets().iter().map(|(_, n)| n.as_str()).collect();
     names.sort_unstable();
     let mut resp = ok(&json!({
         "tenant": tenant,
         "buckets": names,
-        "keys": plan.keys,
-        "drop_other_grants": plan.drop_other_grants,
+        "keys": plan.keys(),
+        "drop_other_grants": plan.drop_other_grants(),
     }));
     resp.headers
         .push(("cache-control".to_string(), "no-store".to_string()));

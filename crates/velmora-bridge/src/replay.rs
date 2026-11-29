@@ -1261,7 +1261,16 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     }
                     Ok(None) => {}
                     Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                    Err(_) => report.unreadable.push(name.clone()),
+                    // The call ends here, with it reported: no record
+                    // after it is applied in this call. A call that fails
+                    // after a later record raised the sequence number
+                    // would otherwise be sent again with that number
+                    // above this record, which would then be skipped
+                    // unread, and not reported.
+                    Err(_) => {
+                        report.unreadable.push(name.clone());
+                        return Ok(Some(finished(cursor, name)));
+                    }
                 }
             }
             cursor = finished(cursor, name);
