@@ -28,8 +28,9 @@
 //!    the wider scope itself ([`Admitted::require`]).
 //! 8. **`Kofra-Acting-Owner-Ref`** is of its form wherever it is sent,
 //!    and present on the calls that need it ([`Call::needs_acting`]):
-//!    `400`. It is not resolved against any principal (the M1 identity
-//!    rule): the handler records it with what the call writes.
+//!    `400`. It is not resolved against any principal. It is kept only
+//!    by recovery records whose schema carries it; the v1 tenant-create
+//!    record does not store it. `kofra-api` owns the customer-facing audit.
 //! 9. **`Idempotency-Key`** is of its form wherever it is sent (`400`),
 //!    and present on every write but `objects/presign`
 //!    ([`Call::needs_idempotency_key`]): `400 idempotency_key_required`.
@@ -179,8 +180,9 @@ pub struct Admitted {
     /// The tenant the path names, as read by the gate; `None` for tenant
     /// create.
     pub tenant: Option<Tenant>,
-    /// `Kofra-Acting-Owner-Ref`, of its form; `None` when absent. Not a
-    /// principal: the handler records it with what the call writes.
+    /// Validated `Kofra-Acting-Owner-Ref`; `None` when absent. Not a
+    /// principal. Only recovery records whose schema carries it keep it;
+    /// tenant-create v1 does not. `kofra-api` owns the customer-facing audit.
     pub acting: Option<String>,
     /// `Idempotency-Key` of a write that keeps one, of its form. `None` on
     /// a read and on `objects/presign`, which keep no record of it.
@@ -225,13 +227,14 @@ impl Served {
 }
 
 /// Serves one request that came in by the management entry point: the
-/// gate, then the call's handler. **No handler is built yet** (they come
-/// with the tenant, bucket and key packages): a call that passes the gate
-/// answers `503 service_unavailable` with a long `Retry-After`.
-pub async fn serve<C: Catalog, B: BlobStore>(
-    plane: &Plane<'_, C, B>,
+/// gate, then the call's handler.
+pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
+    plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,
     req: S3Request,
+    now: crate::UnixMs,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
 ) -> Served {
     let MgmtConfig::On(hashes) = config else {
         return Served {
@@ -243,7 +246,7 @@ pub async fn serve<C: Catalog, B: BlobStore>(
         Ok(admitted) => {
             let (method, template) = admitted.call.route();
             Served {
-                answer: Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS),
+                answer: super::routes::dispatch(plane, admitted, now, kek, log_event).await,
                 route: format!("{method} {template}"),
             }
         }

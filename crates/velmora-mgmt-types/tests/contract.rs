@@ -82,7 +82,11 @@ fn check_answer(ex: &Example) {
             assert!(k.secret_access_key.is_some());
         }
         "usage" => {
-            round_trip::<Usage>(json);
+            let usage = round_trip::<Usage>(json);
+            assert!(
+                usage.open_uploads.is_none(),
+                "not metered in the initial release"
+            );
         }
         "usage_days" => {
             let p = round_trip::<Page<UsageDay>>(json);

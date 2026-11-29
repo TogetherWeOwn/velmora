@@ -288,7 +288,7 @@ pub const EXAMPLES: &[Example] = &[
         answer: Some(
             r#"{"as_of_ms": 1763900000000, "stored_bytes": 52428800, "object_count": 42,
   "storage_limit_bytes": 10737418240, "upload_24h": null, "downloads": null,
-  "open_uploads": {"count": 0, "limit": 100}}"#,
+  "open_uploads": null}"#,
         ),
     },
     Example {

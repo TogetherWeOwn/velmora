@@ -1,0 +1,350 @@
+//! Management catalogue routes, reached only after the entrypoint gate.
+//!
+//! In the initial release, `DELETE …/buckets/{b}` only removes pristine
+//! buckets. A bucket with retained history answers `409 bucket_not_empty`
+//! even when it has no live objects. The plane keeps that history so a
+//! recovery replay cannot recreate a deleted bucket, as on the S3 path.
+
+use serde::Serialize;
+use velmora_mgmt_types::{
+    ids::MAX_SAFE_INTEGER,
+    position::{NamePosition, ObjectPosition},
+    query::{BucketQuery, List},
+    wire::{self, parse_request},
+    Code,
+};
+
+use super::{
+    gate::{Admitted, Answer, Plane, NOT_NOW_RETRY_AFTER_SECS},
+    route::Call,
+};
+use crate::{
+    ports::{BlobStore, Catalog, Guard, Kek, Sql},
+    sql::{mgmt::OwnedBucket, SqlCatalog},
+    tenancy,
+    types::{BridgeError, ListQuery, Result as CatalogueResult, Tenant, TenantCreate, UnixMs},
+};
+
+/// Active management keys per tenant. The key-create handler enforces this cap.
+pub const MAX_ACTIVE_KEYS: u32 = 20;
+
+pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
+    admitted: Admitted,
+    now: UnixMs,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
+) -> Answer {
+    run(plane, admitted, now, kek, log_event)
+        .await
+        .unwrap_or_else(Answer::refused)
+}
+
+async fn run<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
+    admitted: Admitted,
+    now: UnixMs,
+    kek: &K,
+    log_event: impl FnOnce(&'static str),
+) -> Result<Answer, Code> {
+    let catalog = plane.catalog;
+    if !admitted.query.is_empty()
+        && matches!(
+            admitted.call,
+            Call::TenantCreate
+                | Call::TenantRead { .. }
+                | Call::BucketCreate { .. }
+                | Call::BucketRead { .. }
+                | Call::BucketDelete { .. }
+                | Call::Usage { .. }
+                | Call::ObjectList { .. }
+        )
+    {
+        return Err(Code::BadRequest);
+    }
+    if admitted.call == Call::TenantCreate {
+        let input: wire::TenantCreate = parse_request(&admitted.body)?;
+        if input
+            .jurisdiction
+            .as_deref()
+            .is_some_and(|j| j != wire::JURISDICTION_NONE)
+        {
+            return Err(Code::JurisdictionNotServed);
+        }
+        if input.limits.is_some() {
+            return Err(Code::LimitsNotServed);
+        }
+        if input.rate_class.is_some() {
+            return Err(Code::RateClassNotServed);
+        }
+        // A pre-read cannot decide which concurrent request created the tenant.
+        return match tenancy::create_tenant(
+            catalog,
+            plane.safety,
+            kek,
+            &input.external_ref,
+            None,
+            now,
+        )
+        .await
+        {
+            Ok(TenantCreate::Created(tenant)) => json(201, &tenant_answer(&tenant)?),
+            Ok(TenantCreate::Existing(tenant)) => json(200, &tenant_answer(&tenant)?),
+            Ok(TenantCreate::Retired(_)) => Err(Code::ExternalRefRetired),
+            Err(BridgeError::Invalid("tenant id is taken")) => {
+                log_event("mgmt_tenant_id_conflict");
+                Err(Code::InternalError)
+            }
+            Err(_) => Err(Code::ServiceUnavailable),
+        };
+    }
+    let tenant = admitted.tenant.as_ref().ok_or(Code::ServiceUnavailable)?;
+    let owner = tenant.id.as_str();
+    match admitted.call {
+        Call::TenantRead { .. } => json(200, &tenant_answer(tenant)?),
+        Call::BucketList { .. } => {
+            let (rows, next) = match BucketQuery::parse(&admitted.query)? {
+                BucketQuery::Page(q) => bucket_page(catalog, owner, &q).await?,
+                BucketQuery::Names(names) => {
+                    let mut rows = Vec::new();
+                    for name in BucketQuery::lookup_names(&names) {
+                        if let Some(row) =
+                            from_store(catalog.mgmt_bucket_by_name(owner, name).await)?
+                        {
+                            rows.push(row);
+                        }
+                    }
+                    (rows, None)
+                }
+            };
+            let items = rows
+                .into_iter()
+                .map(bucket_answer)
+                .collect::<Result<Vec<_>, _>>()?;
+            json(200, &wire::Page { items, next })
+        }
+        Call::BucketRead { bucket, .. } => {
+            json(200, &bucket_answer(owned(catalog, owner, &bucket).await?)?)
+        }
+        Call::BucketDelete { bucket, .. } => {
+            // The initial release deletes only pristine buckets. Retained
+            // history would let a replay recreate a retired bucket, so it
+            // preserves that history and returns bucket_not_empty instead.
+            let row = owned(catalog, owner, &bucket).await?;
+            match from_store(catalog.mgmt_delete_bucket(owner, &row).await)? {
+                Guard::Applied(()) => Ok(Answer {
+                    status: 204,
+                    code: "",
+                    body: Vec::new(),
+                    retry_after: None,
+                    allow: None,
+                }),
+                Guard::Lost => {
+                    let row = owned(catalog, owner, &bucket).await?;
+                    if from_store(catalog.bucket_in_use(&row.id).await)? {
+                        Err(Code::BucketNotEmpty)
+                    } else {
+                        // E.g. a recovery replay is in progress.
+                        Err(Code::ServiceUnavailable)
+                    }
+                }
+            }
+        }
+        Call::Usage { .. } => json(200, &tenant_usage(catalog, owner, now).await?),
+        Call::UsageBuckets { .. } => {
+            let as_of_ms = timestamp(now)?;
+            let (rows, next) = bucket_page(catalog, owner, &List::parse(&admitted.query)?).await?;
+            let items = rows
+                .into_iter()
+                .map(|row| {
+                    Ok(wire::BucketUsage {
+                        bucket_id: row.id.to_string(),
+                        bucket: row.name,
+                        stored_bytes: safe_integer(row.bytes)?,
+                        object_count: safe_integer(row.objects)?,
+                        as_of_ms,
+                    })
+                })
+                .collect::<Result<Vec<_>, Code>>()?;
+            json(200, &wire::Page { items, next })
+        }
+        Call::ObjectList { .. } => {
+            let input: wire::ObjectList = parse_request(&admitted.body)?;
+            json(200, &list_objects(catalog, owner, input).await?)
+        }
+        // Bucket create needs durable reservations. Keep the admitted but
+        // unimplemented answer until that handler and its port are added.
+        _ => Ok(Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS)),
+    }
+}
+
+fn from_store<T>(result: CatalogueResult<T>) -> Result<T, Code> {
+    result.map_err(|_| Code::ServiceUnavailable)
+}
+
+fn safe_integer(value: u64) -> Result<u64, Code> {
+    (value <= MAX_SAFE_INTEGER)
+        .then_some(value)
+        .ok_or(Code::InternalError)
+}
+
+fn timestamp(instant: UnixMs) -> Result<u64, Code> {
+    safe_integer(u64::try_from(instant.0).map_err(|_| Code::InternalError)?)
+}
+
+fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> {
+    Ok(Answer {
+        status,
+        code: "",
+        body: serde_json::to_vec(value).map_err(|_| Code::ServiceUnavailable)?,
+        retry_after: None,
+        allow: None,
+    })
+}
+
+fn tenant_answer(t: &Tenant) -> Result<wire::Tenant, Code> {
+    // Current management routes only serve active tenants. Adoption can
+    // return an existing row, so don't turn a non-active row into active.
+    match (t.state, t.suspension_mode) {
+        (crate::TenantState::Active, _) => {}
+        (crate::TenantState::Suspended, Some(crate::TenantSuspensionMode::ReadOnly)) => {
+            return Err(Code::TenantReadOnly)
+        }
+        _ => return Err(Code::TenantUnavailable),
+    }
+    Ok(wire::Tenant {
+        id: t.id.clone(),
+        state: wire::TenantState::Active,
+        access: wire::TenantAccess::Full,
+        limits: wire::Limits {
+            storage_bytes: None,
+            upload_24h_bytes: None,
+            download_allowance_bytes: None,
+            active_keys: MAX_ACTIVE_KEYS,
+        },
+        suspension: None,
+        deletion: None,
+        created_at_ms: timestamp(t.created_at)?,
+    })
+}
+
+fn bucket_answer(row: OwnedBucket) -> Result<wire::Bucket, Code> {
+    Ok(wire::Bucket {
+        id: row.id.to_string(),
+        name: row.name,
+        created_at_ms: timestamp(row.created_at)?,
+        stored_bytes: safe_integer(row.bytes)?,
+        object_count: safe_integer(row.objects)?,
+    })
+}
+
+async fn owned<S: Sql>(
+    catalog: &SqlCatalog<S>,
+    owner: &str,
+    id: &str,
+) -> Result<OwnedBucket, Code> {
+    from_store(catalog.mgmt_bucket_by_id(owner, id).await)?.ok_or(Code::BucketNotFound)
+}
+
+async fn bucket_page<S: Sql>(
+    catalog: &SqlCatalog<S>,
+    owner: &str,
+    query: &List,
+) -> Result<(Vec<OwnedBucket>, Option<String>), Code> {
+    let position = query.after_as(NamePosition::parse)?;
+    let after = position.as_ref().map_or("", |p| p.name.as_str());
+    // Valid names are ASCII and contain no NUL. Trimming at the first NUL
+    // gives the same exclusive bound and also works with PostgreSQL TEXT.
+    let after = after.split_once('\0').map_or(after, |(before, _)| before);
+    let mut rows = from_store(
+        catalog
+            .mgmt_bucket_page(owner, after, query.limit + 1)
+            .await,
+    )?;
+    let next = if rows.len() > query.limit as usize {
+        rows.pop();
+        rows.last().map(|last| {
+            NamePosition {
+                name: last.name.clone(),
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    Ok((rows, next))
+}
+
+async fn tenant_usage<S: Sql>(
+    catalog: &SqlCatalog<S>,
+    owner: &str,
+    now: UnixMs,
+) -> Result<wire::Usage, Code> {
+    let (stored_bytes, object_count) = from_store(catalog.mgmt_usage_total(owner).await)?;
+    Ok(wire::Usage {
+        as_of_ms: timestamp(now)?,
+        stored_bytes: safe_integer(stored_bytes)?,
+        object_count: safe_integer(object_count)?,
+        storage_limit_bytes: None,
+        upload_24h: None,
+        downloads: None,
+        open_uploads: None,
+    })
+}
+
+async fn list_objects<S: Sql>(
+    catalog: &SqlCatalog<S>,
+    owner: &str,
+    input: wire::ObjectList,
+) -> Result<wire::ObjectPage, Code> {
+    let (after, skip_prefix) = match input
+        .after
+        .as_deref()
+        .map(ObjectPosition::parse)
+        .transpose()
+        .map_err(|_| Code::InvalidPosition)?
+    {
+        Some(ObjectPosition::Key(key)) => (Some(key), None),
+        Some(ObjectPosition::Prefix(prefix)) => (None, Some(prefix)),
+        None => (None, None),
+    };
+    let page = from_store(
+        catalog
+            .mgmt_list_owned(
+                owner,
+                &input.bucket_id,
+                &ListQuery {
+                    prefix: input.prefix.unwrap_or_default(),
+                    delimiter: input.delimiter,
+                    after,
+                    skip_prefix,
+                    max_keys: input.limit,
+                },
+            )
+            .await,
+    )?
+    .ok_or(Code::BucketNotFound)?;
+    // The ordered walk records the last item actually returned, not its
+    // lookahead row or the last raw object below a common prefix.
+    let next = page.next.map(|last| {
+        last.skip_prefix
+            .map_or(ObjectPosition::Key(last.after), ObjectPosition::Prefix)
+            .encode()
+    });
+    let objects = page
+        .entries
+        .into_iter()
+        .map(|row| {
+            Ok(wire::ObjectEntry {
+                key: row.key,
+                size_bytes: safe_integer(row.size)?,
+                last_modified_ms: timestamp(row.last_modified)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Code>>()?;
+    Ok(wire::ObjectPage {
+        objects,
+        prefixes: page.common_prefixes,
+        next,
+    })
+}

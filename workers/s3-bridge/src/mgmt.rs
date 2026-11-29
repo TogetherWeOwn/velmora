@@ -4,6 +4,7 @@
 
 use velmora_bridge::entry::{Dispatch, ENTRY_HEADER};
 use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served, SWITCH};
+use velmora_bridge::Clock;
 use worker::{console_error, console_log, Env, Headers, Request, Response, Result};
 
 /// What to do with the request, by its entry point
@@ -71,7 +72,15 @@ async fn serve(req: Request, env: &Env) -> Served {
         safety: &bridge.safety,
         maintenance: bridge.cfg.maintenance,
     };
-    gate::serve(&plane, &config, incoming.req).await
+    gate::serve(
+        &plane,
+        &config,
+        incoming.req,
+        bridge.clock.now(),
+        &bridge.kek,
+        |event| console_error!("{event}"),
+    )
+    .await
 }
 
 /// The answer as a response: JSON, never stored by a cache.
@@ -92,7 +101,10 @@ fn response(answer: &Answer, request_id: &str) -> Result<Response> {
     if answer.status == 401 {
         headers.set("www-authenticate", "Bearer")?;
     }
-    Ok(Response::from_bytes(answer.body.clone())?
-        .with_status(answer.status)
-        .with_headers(headers))
+    let response = if answer.status == 204 {
+        Response::empty()?
+    } else {
+        Response::from_bytes(answer.body.clone())?
+    };
+    Ok(response.with_status(answer.status).with_headers(headers))
 }

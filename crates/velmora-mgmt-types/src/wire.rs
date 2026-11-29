@@ -697,7 +697,7 @@ pub struct Usage {
     pub storage_limit_bytes: Option<u64>,
     pub upload_24h: Option<Upload24h>,
     pub downloads: Option<Downloads>,
-    pub open_uploads: OpenUploads,
+    pub open_uploads: Option<OpenUploads>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

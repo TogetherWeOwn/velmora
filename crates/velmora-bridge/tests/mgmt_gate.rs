@@ -213,8 +213,15 @@ impl Call_ {
     }
 
     async fn serve(&self, fx: &Fx) -> Served {
-        gate::serve(&fx.plane(), &on(), self.request()).await
+        dispatch(fx, &on(), self.request()).await
     }
+}
+
+async fn dispatch(fx: &Fx, config: &MgmtConfig, req: S3Request) -> Served {
+    gate::serve(&fx.plane(), config, req, NOW, &fx.kek, |event| {
+        panic!("unexpected management event: {event}")
+    })
+    .await
 }
 
 #[track_caller]
@@ -249,7 +256,7 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
         })
         .unwrap();
         assert!(matches!(config, MgmtConfig::Off), "{switch:?}");
-        let served = gate::serve(&fx.plane(), &config, call("POST", "/v1/tenants").request()).await;
+        let served = dispatch(&fx, &config, call("POST", "/v1/tenants").request()).await;
         assert_eq!(served.answer, gate::off());
         assert_eq!(
             (
@@ -280,7 +287,9 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_admitted_call_waits_for_its_handler() {
     let fx = fx().await;
-    let served = call("GET", fx.path("/v1/tenants/{t}")).serve(&fx).await;
+    let served = call("GET", fx.path("/v1/tenants/{t}/keys"))
+        .serve(&fx)
+        .await;
     assert_eq!(
         (
             served.answer.status,
@@ -289,7 +298,7 @@ async fn an_admitted_call_waits_for_its_handler() {
         ),
         (503, "service_unavailable", Some(NOT_NOW_RETRY_AFTER_SECS))
     );
-    assert_eq!(served.route, "GET /v1/tenants/{t}");
+    assert_eq!(served.route, "GET /v1/tenants/{t}/keys");
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +401,7 @@ async fn a_missing_or_unknown_token_is_unauthenticated() {
     assert_eq!(answer.code, "unauthenticated");
     // No class configured: nothing is admitted.
     let none = MgmtConfig::from_vars(|name| (name == SWITCH).then(|| "on".into())).unwrap();
-    let served = gate::serve(&fx.plane(), &none, call("GET", &path).request()).await;
+    let served = dispatch(&fx, &none, call("GET", &path).request()).await;
     assert_eq!(served.answer.code, "unauthenticated");
 }
 
