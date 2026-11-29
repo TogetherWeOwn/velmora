@@ -1180,12 +1180,14 @@ async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
     let release = async {
         // Commit only once the update's batch waits on the held row, so
         // its checks read the old revision and only the batch's guard can
-        // refuse it; well within the batch's 2 s lock timeout.
+        // refuse it; well within the batch's 2 s lock timeout. `pg_locks`
+        // is read live on every poll (`pg_stat_activity` would be one
+        // snapshot for the whole transaction).
         let mut waited = false;
         for _ in 0..150 {
             let n: i64 = client
                 .query_one(
-                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid))",
                     &[&held_by],
                 )
                 .await

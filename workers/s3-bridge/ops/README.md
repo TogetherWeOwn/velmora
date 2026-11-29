@@ -646,8 +646,13 @@ older Worker cannot enforce it on a direct replay call.
      with the key's current `seq` as `if_seq`. A narrowed key has its old
      access from this step until its update is sent again; or
    - for no such window, revoke each key narrowed after the restore point
-     before this step, with `DELETE /_admin/keys/<id>` (served under
-     maintenance), and have `kofra-api` issue its holder a replacement.
+     right after step 1, before the database is brought back, with
+     `DELETE /_admin/keys/<id>` (served under maintenance), and have
+     `kofra-api` issue its holder a replacement. Reads are served under
+     maintenance, but its revocation record refuses the key from then on,
+     whatever the restored catalogue holds, and step 4 deletes the key.
+     Revoked any later, a narrowed key can read with its old grants from
+     the moment the Worker serves the restored catalogue until its revoke.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
