@@ -609,6 +609,69 @@ async fn bucket_create_matches_the_wire_example_and_replays_exact_bytes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn bucket_create_rejects_invalid_name_without_consuming_the_key() {
+    let cat = bucket_create_fixture().await;
+    let key = "name-validation-key";
+    let rejected = send(&cat, bucket_create_request(TENANT, "Bad.Name", key)).await;
+    assert_eq!((rejected.status, rejected.code), (400, "bad_request"));
+    assert!(cat.bucket_by_name("Bad.Name").await.unwrap().is_none());
+
+    let scope = velmora_bridge::idem::Scope::new(
+        TENANT,
+        None,
+        &velmora_bridge::mgmt::contract::idem::key_hash(key),
+    );
+    // Query the primary key directly: expiry must not hide a stored row.
+    let rows = cat
+        .sql
+        .fixture_query(
+            "SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+            &[text(&scope.hex())],
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(
+        send(&cat, bucket_create_request(TENANT, "valid-name", key))
+            .await
+            .status,
+        201
+    );
+}
+
+async fn assert_bucket_create_fingerprint_conflict(token: &str, acting: &str) {
+    let cat = bucket_create_fixture().await;
+    let path = format!("/v1/tenants/{TENANT}/buckets");
+    let create = |token, acting| {
+        request(
+            "POST",
+            &path,
+            token,
+            Some(acting),
+            Some("fingerprint-key"),
+            Some(r#"{"name":"fingerprint-bucket"}"#),
+        )
+    };
+    let first = send(&cat, create(STD, examples::OWNER_REF)).await;
+    assert_eq!(first.status, 201);
+    let reused = send(&cat, create(token, acting)).await;
+    assert_eq!(
+        (reused.status, reused.code),
+        (422, "idempotency_key_reused")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bucket_create_fingerprint_binds_the_acting_ref() {
+    assert_bucket_create_fingerprint_conflict(STD, "usr_01JD2Q9A7N").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bucket_create_fingerprint_binds_the_token_class() {
+    assert_bucket_create_fingerprint_conflict(CONF, examples::OWNER_REF).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bucket_create_refuses_a_name_owned_by_another_tenant() {
     let cat = bucket_create_fixture().await;
     let winner = send(
