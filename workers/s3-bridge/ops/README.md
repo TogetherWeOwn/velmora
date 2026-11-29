@@ -632,6 +632,28 @@ older Worker cannot enforce it on a direct replay call.
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
 
+   Key grant changes and renames made through the management plane
+   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
+   whatever brought the database back (D1 Time Travel, an export, or a
+   PostgreSQL point-in-time restore). They are catalogue rows only, with
+   no recovery record, so each key has its
+   grants and name as of the restore point, and a narrowing made after
+   it is wide again (a revoke is not lost: its `m/rk/` record removes the
+   key in step 4). Before this step, list every key update after the
+   restore point from `kofra-api`'s audit log. Then either:
+   - re-apply them right after this step, before anything else on the
+     management plane: send each key's latest grant list and name again,
+     with the key's current `seq` as `if_seq`. A narrowed key has its old
+     access from this step until its update is sent again; or
+   - for no such window, revoke each key narrowed after the restore point
+     right after step 1, before the database is brought back, with
+     `DELETE /_admin/keys/<id>` (served under maintenance), and have
+     `kofra-api` issue its holder a replacement. Reads are served under
+     maintenance, but its revocation record refuses the key from then on,
+     whatever the restored catalogue holds, and step 4 deletes the key.
+     Revoked any later, a narrowed key can read with its old grants from
+     the moment the Worker serves the restored catalogue until its revoke.
+
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
 a catalogue that holds a part of the records must not take new writes.

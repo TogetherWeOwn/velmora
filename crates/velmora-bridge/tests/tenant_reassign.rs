@@ -1067,7 +1067,7 @@ async fn a_refused_retry_withdraws_the_record_of_the_failed_call() {
         } else {
             rig.bridge
                 .catalog
-                .delete_access_keys(&[K1.to_owned()])
+                .delete_access_keys(&[K1.to_owned()], UnixMs(1))
                 .await
                 .unwrap();
             (404, "NoSuchAccessKey")
@@ -1399,7 +1399,7 @@ async fn a_failed_record_below_a_concurrent_commit_is_withdrawn_by_the_next_call
     assert_eq!(voids(rig), 1);
     rig.bridge
         .catalog
-        .delete_access_keys(&[K1.to_owned()])
+        .delete_access_keys(&[K1.to_owned()], UnixMs(1))
         .await
         .unwrap();
     rig.bridge.clock.advance_ms(1000);

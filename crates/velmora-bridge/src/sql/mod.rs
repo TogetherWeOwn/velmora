@@ -78,6 +78,8 @@ mod intents;
 #[cfg(feature = "tenancy-catalogue")]
 pub(crate) mod mgmt;
 #[cfg(feature = "tenancy-catalogue")]
+pub(crate) mod mgmt_keys;
+#[cfg(feature = "tenancy-catalogue")]
 mod mgmt_objects;
 mod objects;
 mod outbox;
@@ -366,8 +368,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn list_access_keys(&self, after: &str, limit: u32) -> Result<Vec<AccessKeySummary>> {
         auth::list_access_keys(self, after, limit).await
     }
-    async fn delete_access_keys(&self, akids: &[String]) -> Result<u64> {
-        auth::delete_access_keys(self, akids).await
+    async fn delete_access_keys(&self, akids: &[String], now: UnixMs) -> Result<u64> {
+        auth::delete_access_keys(self, akids, now).await
     }
 
     // reassignment
@@ -1469,6 +1471,8 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         intents::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         mgmt::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        mgmt_keys::pg_statements(),
         objects::pg_statements(),
         publish::pg_statements(),
         reassign::pg_statements(),

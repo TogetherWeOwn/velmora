@@ -126,8 +126,9 @@ impl MgmtConfig {
     }
 }
 
-/// The answer to one management request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The answer to one management request. Its `Debug` shows the body's
+/// length only: a key create's body holds the key's secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
     /// The code the body names, for the log.
@@ -137,6 +138,18 @@ pub struct Answer {
     pub retry_after: Option<u32>,
     /// `Allow`, on a `405`: the methods served on the path.
     pub allow: Option<String>,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("body_len", &self.body.len())
+            .field("retry_after", &self.retry_after)
+            .field("allow", &self.allow)
+            .finish()
+    }
 }
 
 impl Answer {
@@ -192,6 +205,9 @@ pub struct Admitted {
     pub(super) bucket_create_fingerprint: Option<[u8; 32]>,
     /// The query, without its `?` (empty without one).
     pub query: String,
+    /// The path with its query, as sent: what an `Idempotency-Key`
+    /// fingerprint takes.
+    pub target: String,
     /// The body of a `POST` or `PATCH`: JSON whose top-level value is an
     /// object, at most [`MAX_REQUEST_BYTES`]. Empty for other calls.
     pub body: Vec<u8>,
@@ -231,8 +247,9 @@ impl Served {
 
 /// Serves one request that came in by the management entry point: the
 /// gate, then the call's handler. `schedule_idem_sweep` must enqueue the
-/// bounded catalogue sweep without waiting for it; only an applied create
-/// calls it.
+/// bounded catalogue sweep without waiting for it; only an applied
+/// capped opening call (a bucket or key create, or a key update that
+/// widens its grants) calls it, with [`crate::idem::SWEEP_LIMIT`].
 pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
     plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,
@@ -334,6 +351,7 @@ pub async fn admit<C: Catalog, B: BlobStore>(
         None => None,
     };
     let query = query.to_string();
+    let target = req.raw_target.clone();
 
     let body = if call.takes_body() {
         object_body(req.body)
@@ -375,6 +393,7 @@ pub async fn admit<C: Catalog, B: BlobStore>(
         idempotency_key,
         bucket_create_fingerprint,
         query,
+        target,
         body,
     })
 }

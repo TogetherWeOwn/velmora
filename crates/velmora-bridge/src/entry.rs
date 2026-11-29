@@ -57,6 +57,11 @@ pub const S3_KEY_PREFIX: &str = "AKVL";
 /// Id prefix of an app password: a key pair for the WebDAV entry point.
 pub const APP_PASSWORD_PREFIX: &str = "APVL";
 
+/// Id prefix reserved for a tenant's internal key, which velmora alone
+/// holds to sign presigned URLs (not minted yet). No route of the management plane
+/// lists, counts, reads, changes or revokes a key with it.
+pub const INTERNAL_KEY_PREFIX: &str = "AIVL";
+
 /// What a credential is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {

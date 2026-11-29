@@ -9,7 +9,7 @@ use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::ports::{GrantPut, Guard, Row, Sql, SqlValue};
 use crate::types::{
-    AccessKeyRow, AccessKeySummary, BridgeError, Bucket, BucketId, KeyStatus, Perm, Result,
+    AccessKeyRow, AccessKeySummary, BridgeError, Bucket, BucketId, KeyStatus, Perm, Result, UnixMs,
 };
 
 pub(super) fn bucket_row(row: Row) -> Result<Bucket> {
@@ -37,20 +37,8 @@ pub(super) async fn create_bucket<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Resu
 }
 
 pub(super) async fn create_access_key<S: Sql>(c: &SqlCatalog<S>, k: &AccessKeyRow) -> Result<()> {
-    c.sql
-        .exec(
-            CREATE_KEY,
-            &[
-                text(&k.access_key_id),
-                text(&k.principal),
-                SqlValue::Blob(k.secret_wrapped.clone()),
-                SqlValue::Int(i64::from(k.kek_version)),
-                text(k.status.as_str()),
-                ms(k.created_at),
-            ],
-        )
-        .await
-        .map(|_| ())
+    let (sql, params) = create_key_stmt(k);
+    c.sql.exec(sql, &params).await.map(|_| ())
 }
 
 /// Sets the key's permission on the bucket, replacing an earlier grant.
@@ -86,13 +74,8 @@ pub(super) async fn put_grant_if_present<S: Sql>(
     bucket: &BucketId,
     perm: Perm,
 ) -> Result<GrantPut> {
-    let changed = c
-        .sql
-        .exec(
-            UPSERT_PRESENT_GRANT,
-            &[text(akid), text(bucket.as_str()), text(perm.as_str())],
-        )
-        .await?;
+    let (sql, params) = present_grant_stmt(akid, bucket.as_str(), perm);
+    let changed = c.sql.exec(sql, &params).await?;
     if changed == 1 {
         return Ok(GrantPut::Applied);
     }
@@ -173,6 +156,53 @@ pub(super) fn create_bucket_stmt(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
             ms(b.created_at),
         ],
     )
+}
+
+/// The insert of a new key row ([`create_access_key`]'s statement).
+pub(super) fn create_key_stmt(k: &AccessKeyRow) -> (&'static str, Vec<SqlValue>) {
+    (
+        CREATE_KEY,
+        vec![
+            text(&k.access_key_id),
+            text(&k.principal),
+            SqlValue::Blob(k.secret_wrapped.clone()),
+            SqlValue::Int(i64::from(k.kek_version)),
+            text(k.status.as_str()),
+            ms(k.created_at),
+        ],
+    )
+}
+
+/// The owner-checked grant write of [`put_grant_if_present`]: it stores
+/// the grant only while the key and the bucket exist and the bucket's
+/// owner is the key's principal, in the statement that writes it.
+pub(super) fn present_grant_stmt(
+    akid: &str,
+    bucket: &str,
+    perm: Perm,
+) -> (&'static str, Vec<SqlValue>) {
+    (
+        UPSERT_PRESENT_GRANT,
+        vec![text(akid), text(bucket), text(perm.as_str())],
+    )
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+/// The two deletes of [`delete_access_keys`] for one key: its grants,
+/// then its row (and with it the wrapped secret).
+pub(super) fn delete_key_stmts(
+    dialect: crate::ports::Dialect,
+    akid: &str,
+) -> Result<[(&'static str, Vec<SqlValue>); 2]> {
+    let ids = serde_json::to_string(&[akid])
+        .map_err(|_| BridgeError::Sql("delete_access_keys: encode".into()))?;
+    Ok([
+        (
+            dialect.pick(DELETE_KEY_GRANTS, DELETE_KEY_GRANTS_PG),
+            vec![text(&ids)],
+        ),
+        (dialect.pick(DELETE_KEYS, DELETE_KEYS_PG), vec![text(&ids)]),
+    ])
 }
 
 pub(super) fn guard_bucket_id(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
@@ -270,29 +300,47 @@ pub(super) async fn list_access_keys<S: Sql>(
 }
 
 /// See [`crate::ports::Catalog::delete_access_keys`]. The ids travel as
-/// one JSON array, so a page of any size is two statements.
-pub(super) async fn delete_access_keys<S: Sql>(c: &SqlCatalog<S>, akids: &[String]) -> Result<u64> {
+/// one JSON array, so a page of any size is four statements: the revoked
+/// mark of the keys the management plane has a row for, then a revoked
+/// row for each tenant key it has none for (both read each key's owner
+/// from its row), then the grants, then the rows. On a backend without
+/// the key table (legacy D1) only the last two.
+pub(super) async fn delete_access_keys<S: Sql>(
+    c: &SqlCatalog<S>,
+    akids: &[String],
+    now: UnixMs,
+) -> Result<u64> {
     if akids.is_empty() {
         return Ok(0);
     }
     let ids = serde_json::to_string(akids)
         .map_err(|_| BridgeError::Sql("delete_access_keys: encode".into()))?;
-    let changed = c
-        .sql
-        .batch(vec![
-            (
-                c.sql
-                    .dialect()
-                    .pick(DELETE_KEY_GRANTS, DELETE_KEY_GRANTS_PG),
-                vec![text(&ids)],
-            ),
-            (
-                c.sql.dialect().pick(DELETE_KEYS, DELETE_KEYS_PG),
-                vec![text(&ids)],
-            ),
-        ])
-        .await?;
-    Ok(changed.get(1).copied().unwrap_or(0))
+    let mut stmts = Vec::with_capacity(4);
+    if c.sql.supports_mgmt_keys() {
+        stmts.push((
+            c.sql.dialect().pick(MARK_REVOKED, MARK_REVOKED_PG),
+            vec![text(&ids), ms(now)],
+        ));
+        stmts.push((
+            c.sql.dialect().pick(INSERT_REVOKED, INSERT_REVOKED_PG),
+            vec![text(&ids), ms(now)],
+        ));
+    }
+    let marks = stmts.len();
+    stmts.extend([
+        (
+            c.sql
+                .dialect()
+                .pick(DELETE_KEY_GRANTS, DELETE_KEY_GRANTS_PG),
+            vec![text(&ids)],
+        ),
+        (
+            c.sql.dialect().pick(DELETE_KEYS, DELETE_KEYS_PG),
+            vec![text(&ids)],
+        ),
+    ]);
+    let changed = c.sql.batch(stmts).await?;
+    Ok(changed.get(marks + 1).copied().unwrap_or(0))
 }
 
 const CREATE_BUCKET: &str =
@@ -368,6 +416,44 @@ const LIST_KEYS: &str = "SELECT k.access_key_id, k.status, k.created_at, b.name,
              LEFT JOIN buckets b ON b.id = g.bucket_id \
              ORDER BY k.access_key_id, b.name";
 
+/// Marks the management plane's row of each key revoked at `?2`, under
+/// the key's owner as its row still says, unless it is marked already.
+/// Runs before the rows go. A key the plane never saw has no row here.
+pub(super) const MARK_REVOKED: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?2, \
+    tenant = COALESCE((SELECT k.principal FROM access_keys k \
+                       WHERE k.access_key_id = mgmt_keys.access_key_id), tenant) \
+    WHERE access_key_id IN (SELECT value FROM json_each(?1)) AND revoked_at_ms IS NULL";
+
+/// [`MARK_REVOKED`] on PostgreSQL: the ids as one array, so the primary
+/// key is probed for each id.
+pub(super) const MARK_REVOKED_PG: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?2, \
+    tenant = COALESCE((SELECT k.principal FROM access_keys k \
+                       WHERE k.access_key_id = mgmt_keys.access_key_id), tenant) \
+    WHERE access_key_id = ANY (ARRAY(SELECT jsonb_array_elements_text(?1::jsonb))) \
+    AND revoked_at_ms IS NULL";
+
+/// A revoked row for each tenant key the management plane has no row for
+/// (a key moved in by an assignment, or made outside the plane): so the
+/// plane answers it as revoked too. An `admin` key, whose principal is no
+/// tenant, gets none. Runs after [`MARK_REVOKED`] and before the rows go.
+pub(super) const INSERT_REVOKED: &str = "INSERT INTO mgmt_keys(access_key_id, tenant, name, \
+    seq, created_at_ms, revoked_at_ms) \
+    SELECT k.access_key_id, k.principal, NULL, 1, k.created_at, ?2 FROM access_keys k \
+    WHERE k.access_key_id IN (SELECT value FROM json_each(?1)) \
+      AND (SELECT t.id FROM tenants t WHERE t.id = k.principal) IS NOT NULL \
+    ON CONFLICT(access_key_id) DO NOTHING";
+
+/// [`INSERT_REVOKED`] on PostgreSQL: the ids as one array, so the primary
+/// key is probed for each id. The tenant test is a scalar subquery, so it
+/// probes `tenants_pkey` per key; an `EXISTS` there is planned as a hash
+/// join over all of `tenants`.
+pub(super) const INSERT_REVOKED_PG: &str = "INSERT INTO mgmt_keys(access_key_id, tenant, name, \
+    seq, created_at_ms, revoked_at_ms) \
+    SELECT k.access_key_id, k.principal, NULL, 1, k.created_at, ?2 FROM access_keys k \
+    WHERE k.access_key_id = ANY (ARRAY(SELECT jsonb_array_elements_text(?1::jsonb))) \
+      AND (SELECT t.id FROM tenants t WHERE t.id = k.principal) IS NOT NULL \
+    ON CONFLICT(access_key_id) DO NOTHING";
+
 const DELETE_KEY_GRANTS_PG: &str = "DELETE FROM grants WHERE access_key_id IN (SELECT value FROM jsonb_array_elements_text(?1::jsonb) AS k(value))";
 
 const DELETE_KEY_GRANTS: &str =
@@ -397,6 +483,8 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (ACTIVE_GRANT, "TT"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
+        (MARK_REVOKED_PG, "TI"),
+        (INSERT_REVOKED_PG, "TI"),
         (DELETE_KEY_GRANTS_PG, "T"),
         (DELETE_KEYS_PG, "T"),
     ])

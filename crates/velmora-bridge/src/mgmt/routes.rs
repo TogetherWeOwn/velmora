@@ -18,6 +18,7 @@ use velmora_mgmt_types::{
 
 use super::{
     gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, NOT_NOW_RETRY_AFTER_SECS},
+    keys,
     route::Call,
 };
 use crate::{
@@ -33,7 +34,9 @@ use crate::{
     },
 };
 
-/// Active management keys per tenant. The key-create handler enforces this cap.
+/// Keys per tenant (`Limits.active_keys`): every key that is not
+/// revoked counts. A create past it answers `409 key_limit_reached`
+/// (`super::keys`).
 pub const MAX_ACTIVE_KEYS: u32 = 20;
 
 pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
@@ -44,6 +47,21 @@ pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
     log_event: impl FnOnce(&'static str),
     schedule_idem_sweep: impl FnOnce(u32),
 ) -> Answer {
+    if matches!(
+        admitted.call,
+        Call::KeyList { .. }
+            | Call::KeyRead { .. }
+            | Call::KeyCreate { .. }
+            | Call::KeyUpdate { .. }
+            | Call::KeyRevoke { .. }
+    ) {
+        let Some(tenant) = admitted.tenant.as_ref() else {
+            return Answer::refused(Code::ServiceUnavailable);
+        };
+        return keys::serve(plane, &admitted, tenant, now, kek, schedule_idem_sweep)
+            .await
+            .unwrap_or_else(Answer::refused);
+    }
     run(plane, admitted, now, kek, log_event, schedule_idem_sweep)
         .await
         .unwrap_or_else(Answer::refused)

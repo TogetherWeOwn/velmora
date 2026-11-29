@@ -1,0 +1,230 @@
+//! A key made by `POST /v1/tenants/{t}/keys` on the S3 path: it works on
+//! its tenant's bucket with the secret of the create answer, and once
+//! revoked by `DELETE …/keys/{k}` its next request fails, a presigned URL
+//! made from it before the revoke too.
+
+mod service_support;
+
+use futures_util::{stream, StreamExt};
+use serde_json::{json, Value};
+use service_support::*;
+use sha2::{Digest, Sha256};
+use velmora_bridge::config::Maintenance;
+use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig};
+use velmora_bridge::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
+use velmora_bridge::recovery::revocation_key;
+use velmora_bridge::*;
+
+const STD: &str = "fixture-standard-0123456789abcdef0123456789";
+const CONF: &str = "fixture-confirmed-0123456789abcdef0123456789";
+const T: &str = "t_1a2b3c4d5e6f7a8b";
+const BUCKET: &str = "tenant-photos";
+const OTHER_BUCKET: &str = "tenant-notes";
+const OBJECT: &str = "2026/a.jpg";
+
+fn digest(s: &str) -> String {
+    Sha256::digest(s)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn mgmt(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    token: &str,
+    idem: &str,
+    body: Option<Value>,
+) -> Answer {
+    let config = MgmtConfig::from_vars(|name| match name {
+        gate::SWITCH => Some("on".into()),
+        STANDARD_HASHES => Some(digest(STD)),
+        CONFIRMED_HASHES => Some(digest(CONF)),
+        _ => None,
+    })
+    .unwrap();
+    let body = body.map_or(Body::Empty, |v| {
+        let bytes = v.to_string().into_bytes();
+        Body::Stream {
+            declared_len: Some(bytes.len() as u64),
+            stream: stream::iter([Ok(bytes)]).boxed_local(),
+        }
+    });
+    let req = S3Request {
+        method: Method::parse(method),
+        raw_target: path.into(),
+        headers: vec![
+            ("authorization".into(), format!("Bearer {token}")),
+            ("kofra-acting-owner-ref".into(), "usr_01JD2Q9A7M".into()),
+            ("idempotency-key".into(), idem.into()),
+        ],
+        body,
+    };
+    let b = &rig.bridge;
+    gate::serve(
+        &gate::Plane {
+            catalog: &b.catalog,
+            safety: &b.safety,
+            maintenance: Maintenance::Off,
+        },
+        &config,
+        req,
+        rig.now(),
+        &b.kek,
+        |event| panic!("unexpected management event: {event}"),
+        |_| {},
+    )
+    .await
+    .answer
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
+    let rig = rig_selected();
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
+             VALUES (?1, 'workspace-a', 1, 1)",
+            &[SqlValue::Text(T.into())],
+        )
+        .await
+        .unwrap();
+    let bucket = rig.bucket_owned(BUCKET, true, T).await;
+    let other = rig.bucket_owned(OTHER_BUCKET, true, T).await;
+
+    let made = mgmt(
+        &rig,
+        "POST",
+        &format!("/v1/tenants/{T}/keys"),
+        CONF,
+        "req-1",
+        Some(json!({"kind": "s3", "grants": [
+            {"bucket_id": bucket.id.as_str(), "access": "rw"},
+            {"bucket_id": other.id.as_str(), "access": "ro"},
+        ]})),
+    )
+    .await;
+    assert_eq!(made.status, 201);
+    let made: Value = serde_json::from_slice(&made.body).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let signer = Signer::new(id, made["secret_access_key"].as_str().unwrap());
+
+    // The key works, with exactly its grants.
+    rig.put(&signer, BUCKET, OBJECT, b"tenant photo")
+        .await
+        .expect(200);
+    rig.put(&signer, OTHER_BUCKET, OBJECT, b"no")
+        .await
+        .expect(403);
+    let now = rig.now();
+    let object = path(BUCKET, OBJECT);
+    rig.send(presign(&signer, now, &object)).await.expect(200);
+    // Presigned before the revoke, redeemed after it.
+    let presigned = presign(&signer, now, &object);
+    let presigned_head = presign_request(&signer, now, Method::Head, &object, &[], HOST);
+
+    let revoked = mgmt(
+        &rig,
+        "DELETE",
+        &format!("/v1/tenants/{T}/keys/{id}"),
+        STD,
+        "del-1",
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status, 204);
+    assert!(rig.bridge.safety.contains(&revocation_key(id)));
+
+    rig.call(&signer, Method::Get, &object, &[], &[], b"")
+        .await
+        .expect_error(403, "InvalidAccessKeyId");
+    rig.put(&signer, BUCKET, "after", b"x")
+        .await
+        .expect_error(403, "InvalidAccessKeyId");
+    rig.send(presigned)
+        .await
+        .expect_error(403, "InvalidAccessKeyId");
+    rig.send(presigned_head).await.expect(403);
+}
+
+/// A key of the tenant that the management plane never wrote a row for
+/// (moved in by an assignment, or made outside the plane), revoked by
+/// `DELETE /_admin/keys/<id>`: the plane answers it as revoked, and a
+/// repeated revoke as `204`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
+    const AKID: &str = "AKVLMOVEDIN000000001";
+    let rig = rig_selected();
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
+             VALUES (?1, 'workspace-a', 1, 1)",
+            &[SqlValue::Text(T.into())],
+        )
+        .await
+        .unwrap();
+    let bucket = rig.bucket_owned(BUCKET, true, T).await;
+    rig.key_of(AKID, "moved-in-secret-0123456789", KeyStatus::Active, T)
+        .await;
+    rig.grant(AKID, &bucket, Perm::Ro).await;
+    // An `admin` key: its principal is no tenant, so it gets no row.
+    rig.key_of(
+        "AKVLADMINKEY00000001",
+        "admin-secret-0123456789",
+        KeyStatus::Active,
+        "admin",
+    )
+    .await;
+    let path = format!("/v1/tenants/{T}/keys/{AKID}");
+    let read = mgmt(&rig, "GET", &path, STD, "r-1", None).await;
+    let read: Value = serde_json::from_slice(&read.body).unwrap();
+    assert_eq!(
+        (read["status"].clone(), read["seq"].clone()),
+        (json!("active"), json!(1))
+    );
+
+    for akid in [AKID, "AKVLADMINKEY00000001"] {
+        let token = "admin-token-fixture-admin-token-fixture";
+        let resp = rig
+            .send(Req {
+                method: Method::Delete,
+                target: format!("/_admin/keys/{akid}"),
+                headers: vec![("authorization".to_string(), format!("Bearer {token}"))],
+                body: Vec::new(),
+            })
+            .await;
+        resp.expect(204);
+    }
+
+    let read = mgmt(&rig, "GET", &path, STD, "r-2", None).await;
+    assert_eq!(read.status, 200);
+    let read: Value = serde_json::from_slice(&read.body).unwrap();
+    assert_eq!(
+        read,
+        json!({
+            "id": AKID, "kind": "s3", "name": null, "status": "revoked", "grants": [],
+            "created_at_ms": T0.0, "last_used_at_ms": null, "seq": 1,
+        })
+    );
+    let again = mgmt(&rig, "DELETE", &path, STD, "d-1", None).await;
+    assert_eq!(again.status, 204);
+    let rows = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query(
+            "SELECT access_key_id FROM mgmt_keys ORDER BY access_key_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec![SqlValue::Text(AKID.into())]]);
+}

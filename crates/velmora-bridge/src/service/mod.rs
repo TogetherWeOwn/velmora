@@ -5,7 +5,7 @@
 //! authenticate the raw target themselves. Every operation that is not
 //! served is `NotImplemented`.
 
-mod admin;
+pub(crate) mod admin;
 mod bucket;
 mod common;
 mod copy;
