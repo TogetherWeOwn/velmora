@@ -89,6 +89,23 @@ for (const body of [
   });
 }
 
+test("MailAlerts accepts the outbound suppression digest with a fixed title", async () => {
+  const env = fixture();
+  const source = "mail:send_suppressed";
+  const key = "b".repeat(64);
+  const response = await entrypoint(env).fetch(request({
+    source,
+    key,
+    title: "Caller title",
+    environment: "test",
+    count: 2,
+    time: Date.UTC(2026, 10, 29),
+  }, { "idempotency-key": key }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { key: source, emailed: true });
+  assert.equal(env.ALERT_EMAIL.sent[0].subject, "[velmora] Outbound mail recipients suppressed");
+});
+
 test("100 distinct DLQ events coalesce and leave room for a host page", async () => {
   const env = { ...fixture(), DAILY_EMAIL_CAP: "30" };
   const service = entrypoint(env);

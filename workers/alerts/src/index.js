@@ -41,6 +41,7 @@ const MAIL_TITLES = new Map(Object.entries({
   link_confirm_stale: "A file link upload is still unconfirmed",
   delete_failed: "A file link object could not be deleted for 24 hours",
   send_dlq: "Outbound mail queue message dead-lettered",
+  send_suppressed: "Outbound mail recipients suppressed",
   send_outage: "The outbound mail provider is unavailable",
   send_unknown_error: "The outbound mail provider returned an unknown error",
   send_ambiguous_cap: "An outbound send reached the ambiguous-result cap",
