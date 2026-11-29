@@ -3,7 +3,8 @@
 #
 #   smoke/worker-entry.sh <base-url> [dev-vars-file]
 #
-# Run against `npx wrangler@4 dev --env dev --local --port <p>` with a
+# Run against the lockfile-pinned Wrangler (`npm ci --ignore-scripts` in workers/s3-bridge,
+# then `node_modules/.bin/wrangler dev --env dev --local --port <p>`) with a
 # throwaway `.dev.vars`. The round trip needs the base URL's host:port to
 # equal S3_HOST (the host clients sign), the S3 handlers and the admin
 # routes; until those exist it prints SKIP, and the last line says so.
