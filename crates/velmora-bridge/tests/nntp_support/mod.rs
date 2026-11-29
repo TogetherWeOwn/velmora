@@ -1617,7 +1617,7 @@ impl Catalog for MemCatalog {
     async fn list_access_keys(&self, _: &str, _: u32) -> Result<Vec<AccessKeySummary>> {
         unused()
     }
-    async fn delete_access_keys(&self, _: &[String]) -> Result<u64> {
+    async fn delete_access_keys(&self, _: &[String], _: UnixMs) -> Result<u64> {
         unused()
     }
     async fn access_key_owner(&self, _: &str) -> Result<Option<KeyOwnership>> {

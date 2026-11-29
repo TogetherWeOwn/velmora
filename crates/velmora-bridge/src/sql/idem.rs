@@ -78,7 +78,7 @@ const GUARD_OPEN: &str = "INSERT INTO tx_closed(ok) SELECT 0 WHERE EXISTS \
 /// Refuses the batch unless the statement just before it, the bucket
 /// insert, inserted its row. SQLite: `changes()` is the rows that
 /// statement changed.
-const GUARD_INSERTED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE changes() <> 1";
+pub(super) const GUARD_INSERTED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE changes() <> 1";
 
 /// [`GUARD_INSERTED`] on PostgreSQL: the bucket row is there and this
 /// transaction wrote it (its `xmin` is this transaction's id), so a row

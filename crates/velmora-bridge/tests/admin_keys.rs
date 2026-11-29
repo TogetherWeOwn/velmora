@@ -784,7 +784,7 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     // The key goes (with its grants): a late grant for it is refused.
     assert_eq!(
         catalog
-            .delete_access_keys(std::slice::from_ref(&key.akid))
+            .delete_access_keys(std::slice::from_ref(&key.akid), UnixMs(1))
             .await
             .unwrap(),
         1

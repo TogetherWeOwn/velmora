@@ -944,9 +944,13 @@ pub trait Catalog {
     /// with its grants. Never the wrapped secret.
     async fn list_access_keys(&self, after: &str, limit: u32) -> Result<Vec<AccessKeySummary>>;
     /// Deletes the rows of these keys and their grants in one batch, so a
-    /// lookup finds either the key with all its grants or nothing.
+    /// lookup finds either the key with all its grants or nothing. In the
+    /// same batch, every key of a tenant is marked revoked at `now` in
+    /// `mgmt_keys` (its row, or a new one), under the tenant that owned it,
+    /// so the management plane answers it as revoked whichever path
+    /// deleted it.
     /// Returns how many key rows went; unknown ids are no error.
-    async fn delete_access_keys(&self, akids: &[String]) -> Result<u64>;
+    async fn delete_access_keys(&self, akids: &[String], now: crate::types::UnixMs) -> Result<u64>;
 
     // reassignment (`crate::reassign`)
     /// The key's principal and its grants, each with the bucket's id,

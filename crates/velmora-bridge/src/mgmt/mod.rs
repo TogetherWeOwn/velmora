@@ -26,8 +26,11 @@
 //! - [`route`]: the served calls, their paths and least scopes; the
 //!   contract's `NOT_SERVED` routes answer `404`.
 //! - [`gate`]: what every call passes before its handler runs.
+//! - `keys`: a tenant's keys (create, list, read, update, revoke); the
+//!   secret is in the create answer only.
 
 pub mod gate;
+mod keys;
 pub mod route;
 mod routes;
 pub mod token;

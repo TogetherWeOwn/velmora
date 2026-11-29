@@ -583,6 +583,17 @@ older Worker cannot enforce it on a direct replay call.
         row (`SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 =
         '<sha256>'`). Point reads by key only; never count or scan the
         tables.
+     8. Right after step 6, when management calls are served again:
+        key grant changes and renames made through the management
+        plane (`PATCH /v1/tenants/<t>/keys/<k>`) after `T` are lost.
+        They are catalogue rows only, with no recovery record, so the
+        branch has each key's grants and name as of `T`, and a
+        narrowing made after `T` is wide again (a revoke is not lost:
+        its `m/rk/` record removes the key in step 4). From
+        `kofra-api`'s audit log, list every key update after `T` and
+        send each key's latest grant list and name again, with the
+        key's current `seq` as `if_seq`. Do this before anything else
+        on the management plane.
 
    Then, for D1 (Time Travel, an export or a new database), bring the
    schema up to date and close the catalogue (a PostgreSQL restore did

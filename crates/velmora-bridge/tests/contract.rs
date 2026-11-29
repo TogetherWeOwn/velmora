@@ -1497,6 +1497,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "key_floors",
             "meta",
             "mgmt_idempotency",
+            "mgmt_keys",
             "mgmt_tokens_disabled",
             "objects",
             "outbox",
@@ -1571,6 +1572,8 @@ async fn ddl_applies_cleanly_with_fixed_times() {
          vec![text(&"a".repeat(64)), text("standard"), t.clone(), text("revoked")]),
         ("INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,answer_body,applied_at_ms,expires_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
          vec![text(&"b".repeat(64)), text(&"c".repeat(64)), text(&"d".repeat(32)), i(201), text("{}"), t.clone(), t.clone()]),
+        ("INSERT INTO mgmt_keys(access_key_id,tenant,name,seq,created_at_ms,revoked_at_ms) VALUES (?1,?2,?3,?4,?5,?6)",
+         vec![text("AKVLREVOKED000000001"), text("t_1111111111111111"), text("laptop"), i(3), t.clone(), t.clone()]),
     ];
     let changed = db.batch(rows).await.unwrap();
     // The committed extent (statement 5) also gets its reference row
@@ -1634,7 +1637,15 @@ async fn ddl_applies_cleanly_with_fixed_times() {
         )
         .await
         .unwrap();
-    assert_eq!(idem_times, vec![vec![t.clone(), t]]);
+    assert_eq!(idem_times, vec![vec![t.clone(), t.clone()]]);
+    let revoked_time = db
+        .query(
+            "SELECT created_at_ms, revoked_at_ms FROM mgmt_keys WHERE access_key_id = ?1",
+            &[text("AKVLREVOKED000000001")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_time, vec![vec![t.clone(), t]]);
 
     // Foreign keys are enforced, as on D1.
     let err = db

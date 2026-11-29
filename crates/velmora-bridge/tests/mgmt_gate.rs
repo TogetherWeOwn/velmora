@@ -293,7 +293,8 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_admitted_call_waits_for_its_handler() {
     let fx = fx().await;
-    let served = call("GET", fx.path("/v1/tenants/{t}/keys"))
+    // `objects/presign` has no handler yet.
+    let served = call("POST", fx.path("/v1/tenants/{t}/objects/presign"))
         .serve(&fx)
         .await;
     assert_eq!(
@@ -304,7 +305,7 @@ async fn an_admitted_call_waits_for_its_handler() {
         ),
         (503, "service_unavailable", Some(NOT_NOW_RETRY_AFTER_SECS))
     );
-    assert_eq!(served.route, "GET /v1/tenants/{t}/keys");
+    assert_eq!(served.route, "POST /v1/tenants/{t}/objects/presign");
 }
 
 // ---------------------------------------------------------------------------

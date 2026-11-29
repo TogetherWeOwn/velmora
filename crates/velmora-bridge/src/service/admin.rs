@@ -98,7 +98,6 @@ const ADMIN_PRINCIPAL: &str = "admin";
 
 const KEY_ID_RANDOM_LEN: usize = 16;
 const KEY_ID_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const SECRET_LEN: usize = 40;
 const SECRET_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 type Admin<V> = core::result::Result<V, S3Response>;
@@ -1078,6 +1077,56 @@ fn present<'de, D: serde::Deserializer<'de>>(
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
+/// The length of a minted secret.
+pub(crate) const SECRET_LEN: usize = 40;
+
+/// A new key: its row (`active`, the secret wrapped under the active KEK
+/// version) and the secret itself. Not `Debug`: the secret must not enter
+/// a log line.
+pub(crate) struct MintedKey {
+    pub(crate) row: AccessKeyRow,
+    /// The only plaintext copy of the secret besides the create answer;
+    /// wiped on drop.
+    pub(crate) secret: Zeroizing<[u8; SECRET_LEN]>,
+}
+
+/// Mints a key for `principal`: a random id after `prefix` (the kind's,
+/// as [`KeyKind::prefix`]) and a random secret, wrapped under the KEK and
+/// bound to the id. Writes nothing. The one minting path of every key the
+/// plane hands out: `POST /_admin/keys` and the management plane's key
+/// create (`crate::mgmt`).
+pub(crate) fn mint_key<K: Kek>(
+    kek: &K,
+    prefix: &str,
+    principal: &str,
+    now: crate::types::UnixMs,
+) -> crate::types::Result<MintedKey> {
+    let rng_failed = |_| BridgeError::Crypto("rng");
+    let mut rng = SystemRng;
+    let mut id_tail = [0u8; KEY_ID_RANDOM_LEN];
+    fill_alphabet(&mut rng, &mut id_tail, KEY_ID_ALPHABET).map_err(rng_failed)?;
+    let mut access_key_id = String::from(prefix);
+    access_key_id.extend(id_tail.iter().map(|b| char::from(*b)));
+
+    // The only plaintext copies of the secret: this buffer (wiped on
+    // drop) and the response body.
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    fill_alphabet(&mut rng, &mut secret[..], SECRET_ALPHABET).map_err(rng_failed)?;
+    let (kek_version, secret_wrapped) = wrap_secret(kek, &access_key_id, &secret[..], &mut rng)?;
+
+    Ok(MintedKey {
+        row: AccessKeyRow {
+            access_key_id,
+            principal: principal.to_string(),
+            secret_wrapped,
+            kek_version,
+            status: KeyStatus::Active,
+            created_at: now,
+        },
+        secret,
+    })
+}
+
 async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     body: &CreateKeyBody,
@@ -1112,28 +1161,14 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         }
     }
 
-    let rng_failed = |_| internal(&BridgeError::Crypto("rng"));
-    let mut rng = SystemRng;
-    let mut id_tail = [0u8; KEY_ID_RANDOM_LEN];
-    fill_alphabet(&mut rng, &mut id_tail, KEY_ID_ALPHABET).map_err(rng_failed)?;
-    let mut access_key_id = String::from(kind.prefix());
-    access_key_id.extend(id_tail.iter().map(|b| char::from(*b)));
-
-    // The only plaintext copies of the secret: this buffer (wiped on
-    // drop) and the response body.
-    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
-    fill_alphabet(&mut rng, &mut secret[..], SECRET_ALPHABET).map_err(rng_failed)?;
-    let (kek_version, secret_wrapped) =
-        wrap_secret(&bridge.kek, &access_key_id, &secret[..], &mut rng).or_internal()?;
-
-    let row = AccessKeyRow {
-        access_key_id: access_key_id.clone(),
-        principal: ADMIN_PRINCIPAL.to_string(),
-        secret_wrapped,
-        kek_version,
-        status: KeyStatus::Active,
-        created_at: bridge.clock.now(),
-    };
+    let MintedKey { row, secret } = mint_key(
+        &bridge.kek,
+        kind.prefix(),
+        ADMIN_PRINCIPAL,
+        bridge.clock.now(),
+    )
+    .or_internal()?;
+    let access_key_id = row.access_key_id.clone();
     bridge.catalog.create_access_key(&row).await.or_internal()?;
     // A grant that fails leaves a key row with some of its grants. That
     // key cannot be used: its secret exists only in this buffer and is
@@ -1287,6 +1322,26 @@ async fn put_grant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
     Ok(resp)
 }
 
+/// The first step of every key revocation: the recovery record
+/// `m/rk/<id>`, stored before any catalogue row changes. `Ok(false)` while
+/// the catalogue is frozen: the record is permanent and restore-mode auth
+/// already consults it, so it is not created when the adapter will refuse
+/// the delete that follows. Used by `DELETE /_admin/keys/<id>` and the
+/// management plane's key revoke (`crate::mgmt`).
+pub(crate) async fn record_revocation<C: Catalog, B: BlobStore, K: Kek>(
+    catalog: &C,
+    safety: &B,
+    kek: &K,
+    akid: &str,
+    now: crate::types::UnixMs,
+) -> crate::types::Result<bool> {
+    if catalog.is_frozen() {
+        return Ok(false);
+    }
+    write_key_revocation(safety, kek, akid, now).await?;
+    Ok(true)
+}
+
 /// `DELETE /_admin/keys/<id>`: the record first, then the rows. A
 /// failure between the two leaves the key usable and the record stored;
 /// the call is repeated and then finds the key again.
@@ -1302,17 +1357,16 @@ async fn revoke_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     if !bridge.catalog.access_key_exists(akid).await.or_internal()? {
         return Err(no_access_key());
     }
-    // The record is permanent and restore-mode auth already consults it.
-    // Do not create it when the adapter will refuse the catalogue delete.
-    if bridge.catalog.is_frozen() {
-        return Err(busy());
+    // One time for the record and the catalogue's revoked mark.
+    let now = bridge.clock.now();
+    match record_revocation(&bridge.catalog, &bridge.safety, &bridge.kek, akid, now).await {
+        Ok(true) => {}
+        Ok(false) => return Err(busy()),
+        Err(e) => return Err(internal(&e)),
     }
-    write_key_revocation(&bridge.safety, &bridge.kek, akid, bridge.clock.now())
-        .await
-        .or_internal()?;
     bridge
         .catalog
-        .delete_access_keys(&[akid.to_string()])
+        .delete_access_keys(&[akid.to_string()], now)
         .await
         .or_internal()?;
     Ok(S3Response {
@@ -1485,7 +1539,13 @@ async fn forget_revoked_keys<
             .filter_map(|n| revoked_key_id(n))
             .map(str::to_string)
             .collect();
-        forgotten += bridge.catalog.delete_access_keys(&ids).await?;
+        // The revoked mark takes the time of the replay, not each record's:
+        // reading every record for it would cost a GET per key, and the
+        // management plane answers only whether a key is revoked.
+        forgotten += bridge
+            .catalog
+            .delete_access_keys(&ids, bridge.clock.now())
+            .await?;
         match names.last() {
             Some(last) if names.len() >= REVOCATION_PAGE as usize => last.clone_into(&mut after),
             _ => return Ok(forgotten),
