@@ -6,6 +6,7 @@
 // expect STANDARD. The streaming-payload refusal case now uses the SigV4a value,
 // since the SigV4 `STREAMING-*` values are qualified; the unknown-algorithm upload case
 // uses `XXHASH64`, since `CRC64NVME` is qualified.
+// Added: the unsigned `Range`/`If-Range` cases of presigned reads.
 
 use serde_json::Value;
 use velmora_s3_proto::*;
@@ -94,6 +95,99 @@ fn verified(name: &str) -> VerifiedRequest {
         &authority(),
     )
     .unwrap()
+}
+
+#[test]
+fn only_presigned_reads_accept_an_unsigned_range_or_if_range() {
+    for (fixture_name, extra, allowed) in [
+        ("presign-get", &[("Range", "bytes=1000-1999")][..], true),
+        ("presign-head", &[("Range", "bytes=1000-1999")], true),
+        ("presign-get", &[("If-Range", "\"etag\"")], true),
+        ("presign-head", &[("If-Range", "\"etag\"")], true),
+        (
+            "presign-get",
+            &[("Range", "bytes=0-9"), ("If-Range", "\"etag\"")],
+            true,
+        ),
+        // A date validator, comma and all, is let through to be compared
+        // (and never matched); unsigned, no comma rule applies to it.
+        (
+            "presign-get",
+            &[
+                ("Range", "bytes=0-9"),
+                ("If-Range", "Fri, 01 Jan 2100 00:00:00 GMT"),
+            ],
+            true,
+        ),
+        ("presign-put", &[("Range", "bytes=1000-1999")], false),
+        ("presign-put", &[("If-Range", "\"etag\"")], false),
+        ("header-empty", &[("Range", "bytes=1000-1999")], false),
+        ("header-empty", &[("If-Range", "\"etag\"")], false),
+        // Every other semantic header a presigned read did not sign is
+        // still refused.
+        ("presign-get", &[("If-Match", "\"etag\"")], false),
+        ("presign-get", &[("If-None-Match", "\"etag\"")], false),
+        (
+            "presign-get",
+            &[("If-Modified-Since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+            false,
+        ),
+        (
+            "presign-head",
+            &[("If-Unmodified-Since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+            false,
+        ),
+        ("presign-get", &[("x-amz-checksum-mode", "ENABLED")], false),
+        ("presign-get", &[("x-amz-meta-a", "1")], false),
+        (
+            "presign-get",
+            &[("Range", "bytes=0-9"), ("If-Match", "\"etag\"")],
+            false,
+        ),
+    ] {
+        let v = fixture(fixture_name);
+        let mut fields = fields(&v);
+        for (name, value) in extra {
+            set(&mut fields, name, value);
+        }
+        let result = verify(
+            v["method"].as_str().unwrap(),
+            &Target::parse(v["target"].as_str().unwrap(), &policy()).unwrap(),
+            &headers(&fields),
+            true,
+            NOW,
+            &policy(),
+            &authority(),
+        );
+        if allowed {
+            assert!(result.is_ok(), "{fixture_name} {extra:?}: {result:?}");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                ErrorCode::AccessDenied,
+                "{fixture_name} {extra:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn if_range_matches_only_the_exact_strong_etag() {
+    let m = metadata(None);
+    assert!(m.matches_if_range("\"opaque,not-md5\""));
+    for other in [
+        "W/\"opaque,not-md5\"",
+        "\"other\"",
+        "opaque,not-md5",
+        " \"opaque,not-md5\"",
+        "\"other\", \"opaque,not-md5\"",
+        "*",
+        "",
+        // Its own Last-Modified is not a match either.
+        "Fri, 24 May 2013 00:00:00 GMT",
+    ] {
+        assert!(!m.matches_if_range(other), "{other}");
+    }
 }
 
 #[test]

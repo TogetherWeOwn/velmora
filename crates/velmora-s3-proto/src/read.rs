@@ -3,7 +3,8 @@
 // Copied verbatim except: this header; for S3 STANDARD semantics `plan_read` loses its
 // `available` parameter and the `!available -> InvalidObjectState` branch, emits
 // `x-amz-storage-class: STANDARD`, and two doc comments drop cold-archive wording;
-// `StoredChecksum::algorithm()` is added for the commit renderers.
+// `StoredChecksum::algorithm()` is added for the commit renderers, and
+// `ObjectMetadata::matches_if_range` for `If-Range`.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -134,6 +135,15 @@ impl ObjectMetadata {
     }
     pub fn etag(&self) -> &str {
         &self.etag
+    }
+
+    /// Whether an `If-Range` validator names this representation, so
+    /// its `Range` applies: only the exact strong ETag does. A date is
+    /// never taken as a match: two generations written in the same
+    /// second share a Last-Modified, and a range of the new one would be
+    /// joined to a download begun on the old.
+    pub fn matches_if_range(&self, validator: &str) -> bool {
+        validator == self.etag
     }
 }
 

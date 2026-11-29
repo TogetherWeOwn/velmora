@@ -4,8 +4,9 @@
 // added (not from qerith): `SINGLE_VALUE_HEADERS` (with the copy-source conditions) and the
 // signed comma-value check in `verify`; a scope may name a region alias of the policy,
 // and a region outside them is `AuthorizationHeaderMalformed` (query: `AuthorizationQueryParametersError`);
-// the `STREAMING-*` (aws-chunked) payload values, the streaming seed in `VerifiedRequest`
-// and the `signing_key`/`sign` helpers.
+// the `STREAMING-*` (aws-chunked) payload values, the streaming seed in `VerifiedRequest`,
+// the `signing_key`/`sign` helpers, and the unsigned `Range`/`If-Range` a presigned
+// GET or HEAD may carry.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -24,7 +25,7 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// (`a, b` vs `a,b`) and fails closed with SignatureDoesNotMatch; where it does
 /// match (`public` plus an empty field merges to `public,`), the verified string
 /// is the one acted on, so nothing unsigned is ever accepted.
-pub const SINGLE_VALUE_HEADERS: [&str; 24] = [
+pub const SINGLE_VALUE_HEADERS: [&str; 25] = [
     "host",
     "content-type",
     "content-md5",
@@ -47,6 +48,7 @@ pub const SINGLE_VALUE_HEADERS: [&str; 24] = [
     "if-unmodified-since",
     "if-match",
     "if-none-match",
+    "if-range",
     "cache-control",
     "content-disposition",
     "content-encoding",
@@ -239,7 +241,20 @@ pub fn verify(
     if !presigned && !names.contains(&"x-amz-date") {
         return Err(ErrorCode::InvalidRequest);
     }
+    // A presigned GET or HEAD URL already grants the whole object, so an
+    // unsigned `Range` its holder adds narrows what it reads and widens
+    // nothing: browsers and media players seek and resume with one they
+    // did not sign. An unsigned `If-Range` can only turn such a range
+    // back into the whole object, so it is allowed only when the range is
+    // unsigned too: a URL that signs its range is held to it. Every other
+    // semantic header stays signed, and so do both under a header
+    // signature or on any other method.
+    let unsigned_range_ok = presigned && matches!(method, "GET" | "HEAD");
+    let range_signed = names.contains(&"range");
     for (key, _) in headers.iter() {
+        if unsigned_range_ok && (key == "range" || (key == "if-range" && !range_signed)) {
+            continue;
+        }
         // The content SHA is itself canonical request input. All other semantic
         // fields must be signed; transport/client headers may remain unsigned.
         if (key.starts_with("x-amz-") && key != "x-amz-content-sha256"
@@ -250,6 +265,7 @@ pub fn verify(
                     | "content-type"
                     | "content-encoding"
                     | "range"
+                    | "if-range"
                     | "if-match"
                     | "if-none-match"
                     | "if-modified-since"
