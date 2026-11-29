@@ -1496,6 +1496,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "grants",
             "key_floors",
             "meta",
+            "mgmt_idempotency",
             "mgmt_tokens_disabled",
             "objects",
             "outbox",
@@ -1507,6 +1508,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "scrub_copies",
             "scrub_state",
             "tenants",
+            "tx_closed",
             "tx_guard",
             "upload_part_extents",
             "upload_parts",
@@ -1567,6 +1569,8 @@ async fn ddl_applies_cleanly_with_fixed_times() {
          vec![text("t_1111111111111111"), text("ws_1"), t.clone(), t.clone()]),
         ("INSERT INTO mgmt_tokens_disabled(token_sha256,token_class,disabled_at_ms,reason) VALUES (?1,?2,?3,?4)",
          vec![text(&"a".repeat(64)), text("standard"), t.clone(), text("revoked")]),
+        ("INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,answer_body,applied_at_ms,expires_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         vec![text(&"b".repeat(64)), text(&"c".repeat(64)), text(&"d".repeat(32)), i(201), text("{}"), t.clone(), t.clone()]),
     ];
     let changed = db.batch(rows).await.unwrap();
     // The committed extent (statement 5) also gets its reference row
@@ -1622,7 +1626,15 @@ async fn ddl_applies_cleanly_with_fixed_times() {
         )
         .await
         .unwrap();
-    assert_eq!(disable_time, vec![vec![t]]);
+    assert_eq!(disable_time, vec![vec![t.clone()]]);
+    let idem_times = db
+        .query(
+            "SELECT applied_at_ms, expires_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+            &[text(&"b".repeat(64))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(idem_times, vec![vec![t.clone(), t]]);
 
     // Foreign keys are enforced, as on D1.
     let err = db

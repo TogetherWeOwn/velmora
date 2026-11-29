@@ -31,6 +31,10 @@ pub enum BridgeError {
     /// The `tx_guard` CHECK of a guarded batch fired; the batch wrote
     /// nothing (`Catalog` maps this to [`crate::ports::Guard::Lost`]).
     GuardFailed,
+    /// The `tx_closed` CHECK of a batch fired: a replay of the recovery
+    /// records is under way, and the batch wrote nothing. A distinct
+    /// failure, so the caller knows the reason without reading it again.
+    CatalogueClosed,
     /// A stub that a later lane implements.
     NotImplemented(&'static str),
     /// Catalogue failure (statement error, constraint, decode of a row).
@@ -61,6 +65,9 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
+            BridgeError::CatalogueClosed => {
+                f.write_str("the catalogue takes no create while a replay is under way")
+            }
             BridgeError::NotImplemented(what) => write!(f, "not implemented: {what}"),
             BridgeError::Sql(m) => write!(f, "sql: {m}"),
             BridgeError::Blob(m) => write!(f, "blob: {m}"),

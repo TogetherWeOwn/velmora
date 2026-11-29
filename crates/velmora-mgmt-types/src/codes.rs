@@ -31,7 +31,7 @@
 //! | `actor_not_permitted` | 403 | — | a deletion or hold this actor class did not set | `DeletionNotCancellable` |
 //! | `key_moved` | 409 | yes | the key belongs to tenant 0 for now | `Unavailable` |
 //! | `external_ref_retired` | 409 | — | the `external_ref` names a shredded tenant | `TenancyError::Gone` |
-//! | `idempotency_key_in_use` | 409 | yes | the same request is still being applied | `IdempotencyKeyInUse { retry_after }` |
+//! | `idempotency_key_in_use` | 409 | yes | compatibility only: kept on the wire, not produced by the plane ([`crate::idem`], case 1) | `IdempotencyKeyInUse { retry_after }` |
 //! | `idempotency_key_reused` | 422 | — | the key with another request | `IdempotencyKeyReused` |
 //! | `cap_reached` | 429 | yes | a per-tenant or per-token rate cap; never an absolute limit | `Busy` |
 //! | `service_unavailable` | 503 | yes | the plane cannot complete the call right now | `Unavailable` |

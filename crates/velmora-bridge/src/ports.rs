@@ -832,6 +832,42 @@ pub trait Catalog {
     /// changes the first row. No call removes one.
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()>;
+    /// The applied row of `scope`, unless it has expired by the database's
+    /// clock. A point lookup on the primary key; it writes nothing.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(&self, scope: &crate::idem::Scope) -> Result<Option<crate::idem::IdemRow>>;
+    /// Applies `effect` under `once` in one batch, in this order: the
+    /// replay refusal (a replay of the recovery records under way fails the
+    /// batch on `tx_closed`, which is [`crate::idem::OnceOutcome::Closed`]),
+    /// the idempotency row, the guard that the row is this attempt's, then
+    /// the effect. See
+    /// [`crate::idem`]. It returns at the commit and sweeps nothing: after
+    /// answering, the caller runs [`Self::idem_sweep`] with
+    /// [`crate::idem::SWEEP_LIMIT`] off the answer's path (in the Worker,
+    /// in `waitUntil`).
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        once: &crate::idem::Once,
+        effect: crate::idem::Effect,
+    ) -> Result<crate::idem::OnceOutcome>;
+    /// [`Self::create_once`] with the effect of [`Self::create_bucket`]:
+    /// [`crate::idem::OnceOutcome::Applied`] only when this batch inserted
+    /// the bucket row; [`crate::idem::OnceOutcome::Refused`] when the name
+    /// has a bucket (any bucket, even one with this id); and
+    /// [`crate::idem::OnceOutcome::Closed`] while a replay of the recovery
+    /// records is under way.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        once: &crate::idem::Once,
+        bucket: &Bucket,
+    ) -> Result<crate::idem::OnceOutcome>;
+    /// Deletes at most `limit` (capped at [`crate::idem::MAX_SWEEP`])
+    /// rows that have expired by the database's clock, oldest first, by
+    /// the expiry index. Returns how many it deleted.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, limit: u32) -> Result<u64>;
 
     // admin + auth
     /// `Lost` = name taken.
