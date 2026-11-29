@@ -59,7 +59,7 @@ fn guard_unpublished(write: &WriteId) -> Stmt {
 /// catalogue was restored to an earlier point since that check. `None`
 /// = the check found no stamp object at all, and there is nothing to
 /// be behind.
-fn guard_stamp(dialect: Dialect, seen: Option<u64>) -> Result<Stmt> {
+pub(super) fn guard_stamp(dialect: Dialect, seen: Option<u64>) -> Result<Stmt> {
     let seen = match seen {
         None => SqlValue::Null,
         Some(n) => SqlValue::Int(

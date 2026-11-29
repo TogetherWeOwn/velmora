@@ -1593,6 +1593,49 @@ impl Catalog for MemCatalog {
     async fn delete_access_keys(&self, _: &[String]) -> Result<u64> {
         unused()
     }
+    async fn access_key_owner(&self, _: &str) -> Result<Option<KeyOwnership>> {
+        unused()
+    }
+    async fn owner_change_seq(&self) -> Result<i64> {
+        unused()
+    }
+    async fn assign_owner(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: Option<u64>,
+    ) -> Result<Guard<()>> {
+        unused()
+    }
+    async fn owner_change_register(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: UnixMs,
+    ) -> Result<()> {
+        unused()
+    }
+    async fn owner_change_settle(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: UnixMs,
+        _: Option<u64>,
+    ) -> Result<Option<bool>> {
+        unused()
+    }
+    async fn owner_change_logged(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
+        unused()
+    }
+    async fn owner_change_voids(&self, _: &str, _: u32) -> Result<Vec<(String, UnixMs)>> {
+        unused()
+    }
+    async fn owner_change_void_done(&self, _: &str) -> Result<()> {
+        unused()
+    }
+    async fn owner_change_forget(&self, _: &str, _: Option<u64>) -> Result<()> {
+        unused()
+    }
+    async fn replay_owner_change(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
+        unused()
+    }
     async fn live_object(
         &self,
         _: &BucketId,

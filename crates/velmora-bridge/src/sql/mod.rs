@@ -77,6 +77,7 @@ mod objects;
 mod outbox;
 mod permits;
 mod publish;
+mod reassign;
 mod recovery;
 mod replay;
 mod scrub;
@@ -102,6 +103,8 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
     (hotctl::HOT_SHAPE, "extents_evictable"),
 ];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
+#[doc(hidden)]
+pub use reassign::statements_for_plan_check as reassign_statements;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -331,6 +334,57 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn delete_access_keys(&self, akids: &[String]) -> Result<u64> {
         auth::delete_access_keys(self, akids).await
+    }
+
+    // reassignment
+    async fn access_key_owner(&self, akid: &str) -> Result<Option<crate::ports::KeyOwnership>> {
+        reassign::access_key_owner(self, akid).await
+    }
+    async fn owner_change_seq(&self) -> Result<i64> {
+        reassign::owner_change_seq(self).await
+    }
+    async fn assign_owner(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        stamp: Option<u64>,
+    ) -> Result<Guard<()>> {
+        reassign::assign_owner(self, change, stamp).await
+    }
+    async fn owner_change_register(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+    ) -> Result<()> {
+        reassign::owner_change_register(self, change, now).await
+    }
+    async fn owner_change_settle(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<Option<bool>> {
+        reassign::owner_change_settle(self, change, now, stamp).await
+    }
+    async fn owner_change_logged(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
+        reassign::owner_change_logged(self, change).await
+    }
+    async fn owner_change_voids(&self, after: &str, limit: u32) -> Result<Vec<(String, UnixMs)>> {
+        reassign::owner_change_voids(self, after, limit).await
+    }
+    async fn owner_change_void_done(&self, name: &str) -> Result<()> {
+        reassign::owner_change_void_done(self, name).await
+    }
+    async fn owner_change_forget(&self, name: &str, stamp: Option<u64>) -> Result<()> {
+        reassign::owner_change_forget(self, name, stamp).await
+    }
+    async fn replay_owner_change(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
+        reassign::replay_owner_change(self, change).await
     }
 
     // objects
@@ -1356,6 +1410,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         intents::pg_statements(),
         objects::pg_statements(),
         publish::pg_statements(),
+        reassign::pg_statements(),
         recovery::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         tenancy::pg_statements(),

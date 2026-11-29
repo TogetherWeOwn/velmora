@@ -12,6 +12,7 @@
 //! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `409` `CrossOwnerGrantRefused` when the bucket's owner is not the key's principal; `404` unknown key or bucket; `400` bad `perm` |
 //! | `DELETE /_admin/keys/<access_key_id>` | `204` revoked; `404` unknown (so a second call is `404`) |
 //! | `DELETE /_admin/keys/<access_key_id>/grants` | `405`: grants are not removed one by one |
+//! | `POST /_admin/tenants/<t>/assign` `{buckets, keys, drop_other_grants}` (with the tenancy catalogue) | `200` `{tenant, buckets, keys, drop_other_grants}`: the buckets and keys belong to `<t>` (a tenant id, or `admin`), and no grant crosses owners; the same answer, with no further change, when they already did. `404` `NoSuchTenant`, `NoSuchBucket`, `NoSuchAccessKey`; `409` `TenantNotActive`; `409` `CrossOwnerGrantRefused` (with the `grants`) when a key that moves holds a grant on a bucket of another owner that stays, unless `drop_other_grants` removes it; `400` bad body or bucket name; `503` `SlowDown` (send it again); `503` `ServiceUnavailable` while the catalogue is behind its rollback stamp |
 //! | `GET /_admin/objects/<bucket>/<key>` | `200` per-extent state |
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
@@ -370,6 +371,17 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             return Err(wrong_method());
         }
         return revoke_key(bridge, akid).await;
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    if let Some(tenant) = rest
+        .strip_prefix("/tenants/")
+        .and_then(|t| t.strip_suffix("/assign"))
+    {
+        if !post {
+            return Err(wrong_method());
+        }
+        mutable(bridge).await?;
+        return assign(bridge, tenant, req).await;
     }
     if let Some(target) = rest.strip_prefix("/drill/") {
         if !post {
@@ -1127,12 +1139,24 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     // key cannot be used: its secret exists only in this buffer and is
     // returned only after every grant is stored. The row stays until
     // `DELETE /_admin/keys/<id>` removes it (`GET /_admin/keys` lists it).
+    // Each grant is written by the statement that checks the owner
+    // again: a reassignment that committed since the check above moved
+    // the bucket away, and its grant would cross owners.
     for bucket in &grants {
-        bridge
+        match bridge
             .catalog
-            .put_grant(&access_key_id, bucket, perm)
+            .put_grant_if_present(&access_key_id, bucket, perm)
             .await
-            .or_internal()?;
+            .or_internal()?
+        {
+            GrantPut::Applied => {}
+            GrantPut::CrossOwner => return Err(cross_owner()),
+            GrantPut::Lost => return Err(no_bucket()),
+            // The key is new: it has no grant to narrow.
+            GrantPut::Narrowing => {
+                return Err(internal(&BridgeError::Invalid("grant of a new key")))
+            }
+        }
     }
 
     // Written by hand so the secret is not copied through a JSON tree.
@@ -1296,6 +1320,144 @@ async fn revoke_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         headers: vec![("cache-control".to_string(), "no-store".to_string())],
         body: RespBody::Bytes(Vec::new()),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Reassignment
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignBody {
+    #[serde(default)]
+    buckets: Vec<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    drop_other_grants: bool,
+}
+
+/// `POST /_admin/tenants/<t>/assign`: gives the buckets and keys to the
+/// tenant `<t>` (or back to `admin`): the owner change record first,
+/// then one catalogue transaction ([`crate::reassign`]).
+#[cfg(feature = "tenancy-catalogue")]
+async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    tenant: &str,
+    req: S3Request,
+) -> Admin<S3Response> {
+    use crate::reassign::{self, Assigned, Plan, ADMIN_OWNER, MAX_ASSIGN_BUCKETS, MAX_ASSIGN_KEYS};
+
+    let no_tenant = || fail(404, "NoSuchTenant", "The tenant does not exist.");
+    // A value that could not be an owner names no tenant; it reaches
+    // neither the catalogue nor a record.
+    if !reassign::valid_owner(tenant) {
+        return Err(no_tenant());
+    }
+    let body: AssignBody = read_json(bridge, req).await?;
+    if body.buckets.len() > MAX_ASSIGN_BUCKETS
+        || body.keys.len() > MAX_ASSIGN_KEYS
+        || (body.buckets.is_empty() && body.keys.is_empty())
+    {
+        return Err(fail(
+            400,
+            "InvalidArgument",
+            "Name 1 to 32 buckets, 1 to 32 keys, or both.",
+        ));
+    }
+    if body.keys.iter().any(|k| !valid_key_id(k)) {
+        return Err(no_access_key());
+    }
+    // Every bucket was made under these rules (`create_bucket`); a name
+    // outside them (a NUL, say) reaches no query, on either catalogue.
+    if body.buckets.iter().any(|b| !valid_bucket_name(b)) {
+        return Err(fail(400, "InvalidArgument", "A bucket name is not valid."));
+    }
+    if tenant != ADMIN_OWNER {
+        let row = bridge
+            .catalog
+            .tenant_get(tenant)
+            .await
+            .or_internal()?
+            .ok_or_else(no_tenant)?;
+        if row.state != crate::types::TenantState::Active {
+            return Err(fail(
+                409,
+                "TenantNotActive",
+                "Objects are moved only to an active tenant.",
+            ));
+        }
+    }
+    let mut buckets = Vec::with_capacity(body.buckets.len());
+    for name in &body.buckets {
+        let bucket = bucket_named(bridge, name).await?;
+        buckets.push((bucket.id, bucket.name));
+    }
+    let plan =
+        Plan::new(tenant, buckets, body.keys, body.drop_other_grants).map_err(|e| internal(&e))?;
+    // A catalogue restored to an earlier point would take a committed
+    // move for a failed one and withdraw its record: nothing is done on
+    // one that is behind its rollback stamp, and every batch of the call
+    // is held to the counter checked here.
+    let stamp =
+        match bridge.stamp_checked().await.or_internal()? {
+            Some(counter) => counter,
+            None => return Err(fail(
+                503,
+                "ServiceUnavailable",
+                "The catalogue is behind its rollback stamp: replay the recovery records first.",
+            )),
+        };
+    let outcome = reassign::assign(
+        &bridge.catalog,
+        &bridge.safety,
+        &bridge.kek,
+        &plan,
+        bridge.clock.now(),
+        stamp,
+    )
+    .await
+    .or_internal()?;
+    match outcome {
+        // A restore to any point before the commit is then found by the
+        // stamp, whichever call made the commit: this one, a repeated
+        // call of the same request, or an earlier call whose raise
+        // failed. The move is committed either way: a retry finds it done.
+        Assigned::Done { .. } => {
+            if bridge.raise_stamp().await.is_err() {
+                return Err(busy());
+            }
+        }
+        Assigned::NoSuchBucket => return Err(no_bucket()),
+        Assigned::NoSuchAccessKey => return Err(no_access_key()),
+        Assigned::CrossGrants(grants) => {
+            let grants: Vec<Value> = grants
+                .iter()
+                .map(|g| json!({ "access_key_id": g.access_key_id, "bucket": g.bucket }))
+                .collect();
+            return Err(json_response(
+                409,
+                &json!({
+                    "error": "CrossOwnerGrantRefused",
+                    "message": "A key that moves keeps grants on buckets of another owner. Name those buckets too, or set drop_other_grants.",
+                    "grants": grants,
+                }),
+            ));
+        }
+        Assigned::Busy => return Err(busy()),
+    }
+    let mut names: Vec<&str> = plan.buckets.iter().map(|(_, n)| n.as_str()).collect();
+    names.sort_unstable();
+    let mut resp = ok(&json!({
+        "tenant": tenant,
+        "buckets": names,
+        "keys": plan.keys,
+        "drop_other_grants": plan.drop_other_grants,
+    }));
+    resp.headers
+        .push(("cache-control".to_string(), "no-store".to_string()));
+    Ok(resp)
 }
 
 /// Deletes every key that has a revocation record, a page of records

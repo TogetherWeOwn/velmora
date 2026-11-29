@@ -19,6 +19,10 @@ kept outside it:
    - `m/td/<sha256>`: one per disabled management token (the digest,
      class, reason and time, never the token), written before its
      `mgmt_tokens_disabled` row.
+   - `m/oc/<seq>_<request>_<nonce>`: one per reassignment (the new
+     owner, the bucket ids and key ids it moves), written before the
+     catalogue changes `owner` and `principal` (see "Moving buckets and
+     keys to a tenant" below).
 
    With `RECORD_LAYOUT=tenant` the first three are written under the
    tenant they belong to instead: `m/x/<tenant id>/<generation id>`,
@@ -46,6 +50,7 @@ the records do not hold (access keys, grants, verification history).
 | Access keys and grants | yes, less the keys revoked since: the first replay step deletes them | no: issue them again |
 | Tenants | up to the export | all of them, as created: the replay's first phases insert those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
 | Disabled management tokens | up to the export | all of them: the replay's first phases insert those the catalogue lacks. A disable is never undone |
+| Owners of buckets and keys (reassignments) | up to the export | all of them: the replay applies every owner change record after the generations and tombstones |
 | Verification history | yes | no: pinned extents are posted (a no-op for articles that exist) and verified again; released extents come back as done, and every read still checks every byte |
 | Open multipart uploads | up to the export | no: clients restart them |
 
@@ -242,7 +247,13 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
 (`rw` or `ro`) on the bucket. A second call may repeat the permission
 or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
-answers `409 GrantNarrowingRefused` and changes nothing. The only way
+answers `409 GrantNarrowingRefused` and changes nothing. A grant never
+crosses owners: a bucket whose owner is not the key's principal
+answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
+in the statement that stores the grant, so a reassignment that commits
+at the same time cannot leave one behind; minting a key with
+`POST /_admin/keys` answers the same for a bucket of another owner, and
+then leaves the new key without that grant). The only way
 to reduce a key's access is to revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
@@ -303,6 +314,113 @@ step 2). Start the replay (`since_ms`) and run it to its end on builds
 with the tenancy catalogue: a build without it begins at the objects
 and restores no tenant state, and it answers `409` to a cursor within
 the tenant state, recording nothing.
+
+## Moving buckets and keys to a tenant
+
+```
+curl -X POST -H @<0600 header file with the bearer> -H 'content-type: application/json' \
+  --data '{"buckets":["<bucket>"],"keys":["<access key id>"],"drop_other_grants":false}' \
+  <base-url>/_admin/tenants/<tenant id>/assign
+```
+
+Builds with the tenancy catalogue only (elsewhere the route is `404`).
+`<tenant id>` is an active tenant (`t_` and 16 hex digits) or `admin`,
+which moves objects back. Name 1 to 32 buckets, 1 to 32 keys, or both.
+Disabled keys move like active ones.
+
+`200` with `{tenant, buckets, keys, drop_other_grants}`: every bucket
+named has `owner` `<tenant id>` and every key named has that
+`principal`, in one catalogue transaction. Grants on a moved bucket
+held by keys of its old owner that do not move are removed in the same
+transaction (those keys get `404 NoSuchBucket` from then on), so no
+grant crosses owners after the call. The S3 path does no extra
+catalogue read for a moved bucket: the owner check uses the rows it
+reads anyway.
+
+Errors (nothing is changed, and no record stands for the call):
+
+| Answer | Meaning |
+|---|---|
+| `404 NoSuchTenant` | no such tenant (or not a tenant id) |
+| `409 TenantNotActive` | the tenant is suspended or being deleted |
+| `404 NoSuchBucket`, `404 NoSuchAccessKey` | a bucket or key named does not exist (also one deleted or revoked while the call ran) |
+| `409 CrossOwnerGrantRefused` | a key that moves holds a grant on a bucket of another owner that does not move; `grants` lists them. Name those buckets too, or send `"drop_other_grants": true` to remove those grants |
+| `400 InvalidArgument`, `400 MalformedJSON` | bad counts, a bucket name outside the naming rules, or a field that is not one of the three |
+| `503 ServiceUnavailable` | under maintenance, or while a replay is unfinished |
+| `503 ServiceUnavailable` (rollback) | the catalogue is behind its rollback stamp: replay the recovery records first |
+
+`503 SlowDown` is not one of these: other reassignments kept committing
+first, a replay began, or the stamp raise after the commit failed. The
+move may be committed, or a replay may apply it; send the same call
+again until it answers `200`.
+
+**The record comes first.** Each call stores an owner change record
+`m/oc/<seq>_<request>_<nonce>` before the transaction. `seq` is at least
+the time of the call and above the last committed one (kept in `meta`
+as `owner_change_seq`); the transaction commits only above it, so
+reassignments commit in the order of their records, and it logs its
+commit (`meta` row `owner_change:<name>`).
+
+**No replay applies a move the catalogue refused.** Before a record is
+stored, the catalogue gets a mark of it (`meta` row
+`owner_change_void:<name>`); the batch that commits it (the call's, or a
+replay's) removes the mark. A record whose transaction was refused is
+withdrawn: one catalogue batch raises the sequence number to its own
+(nothing can commit it afterwards, neither a call nor a replay) and
+keeps its mark unless its commit is logged; then the record is stored
+again marked withdrawn, and the mark goes. Every call first withdraws
+every marked record it does not commit itself, and every record above
+the last commit: those of earlier calls that failed before the catalogue
+answered, wherever they fall among the commits, and withdrawals whose
+store failed. So a call that answers `404`, `409` or `200` leaves no
+record a replay applies, whatever came before it. A mark whose record
+was never stored is kept for an hour (its put may still land), then the
+sequence number is raised past it and it goes.
+
+**Rollback stamp.** The route answers `503 ServiceUnavailable` on a
+catalogue that is behind its rollback stamp (restored to an earlier
+point, see "The rollback stamp"): there a committed move looks like a
+failed call's, and withdrawing it would lose it. Replay the records
+first. Every batch of a call is held to the stamp counter it checked,
+and every call raises the stamp before it answers `200`, also one that
+finds the move already done (a `503 SlowDown` there means the move is
+committed; a retry raises the stamp and answers `200`).
+
+**After a `500`** the call may or may not have committed, and its record
+stands until the next call. Send the same call again until it answers:
+it commits that same record instead of storing another one when it is
+still the newest, or answers `200` at once if the first one committed.
+A replay that runs before any further call applies such a record in its
+place in the order. If a replay begins while a call waits for its
+transaction and applies its record, the call answers `200`. If the
+replay has not reached the record, the catalogue refuses the commit and
+the withdrawal alike (a raise of the sequence number then could pass
+records the replay has still to apply): the call answers `503`, the
+record stays, the replay applies it, and the call sent again after the
+replay answers `200`.
+
+**Idempotent.** The same request again answers the same `200` and
+stores nothing when the catalogue already holds its result. The bodies
+`{"buckets":["a","a"]}` and `{"buckets":["a"]}` are the same request.
+A bucket name outside the bucket naming rules answers `400` before
+any lookup.
+
+**Replay.** A replay (`POST /_admin/restore`) applies the owner change
+records after the generations and tombstones, in name order, which is
+the order they committed in. Each sets the owner and principal of the
+objects it names (those that exist) and removes the grants of those keys
+and buckets that would cross owners. A withdrawn record is skipped, and
+so is every record at or below the catalogue's `owner_change_seq`: a
+catalogue from an export or a point-in-time restore holds those already
+(re-applying one would remove grants made after it), and a refused one
+can never commit. The records after the restore point are applied, so
+the catalogue ends with the owners it had; one rebuilt from the records
+alone (no `owner_change_seq`; each bucket first comes back with the
+owner its oldest record names) gets every record. The count is
+`owner_changes` in the replay report.
+
+To undo a reassignment, send the inverse call: the same buckets and
+keys, to their old owner.
 
 ## Routine: export
 
@@ -500,6 +618,12 @@ older Worker cannot enforce it on a direct replay call.
      do not treat empty lists as proof that the replay found no damage.
 5. Check: `GET /_admin/status` (`replay_unfinished` must be `false`), a
    listing, and a GET of a recent object.
+
+   Reads under `MAINTENANCE = "restore"` are served before the replay
+   reaches the owner change records, so a bucket moved after the
+   restore point still answers its former owner's keys until then; in
+   M1 every move is from `admin` (the operator's own keys) to a tenant,
+   so that former owner is the operator.
 6. Set `MAINTENANCE = "off"` and deploy. Issue access keys again if the
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).

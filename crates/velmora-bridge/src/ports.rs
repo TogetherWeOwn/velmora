@@ -768,6 +768,16 @@ pub struct KeyHead {
     pub unpublished: bool,
 }
 
+/// A key's owner and grants, as a reassignment checks them
+/// ([`Catalog::access_key_owner`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyOwnership {
+    pub principal: String,
+    /// `(bucket id, bucket name, bucket owner)` of every grant, in
+    /// bucket id order.
+    pub grants: Vec<(BucketId, String, String)>,
+}
+
 /// The catalogue, implemented once: `sql::SqlCatalog<S: Sql>`.
 pub trait Catalog {
     /// This catalogue is frozen. Check before starting operations whose
@@ -901,6 +911,73 @@ pub trait Catalog {
     /// lookup finds either the key with all its grants or nothing.
     /// Returns how many key rows went; unknown ids are no error.
     async fn delete_access_keys(&self, akids: &[String]) -> Result<u64>;
+
+    // reassignment (`crate::reassign`)
+    /// The key's principal and its grants, each with the bucket's id,
+    /// name and owner, whatever the key's status. `None`: no such key.
+    async fn access_key_owner(&self, akid: &str) -> Result<Option<KeyOwnership>>;
+    /// The sequence number of the last owner change the catalogue
+    /// committed (0 before the first).
+    async fn owner_change_seq(&self) -> Result<i64>;
+    /// Applies a stored owner change in one guarded batch: every bucket
+    /// and key it names gets its owner as `owner` and `principal`, the
+    /// grants that would cross owners go, and its sequence number
+    /// becomes the catalogue's. `Lost` = nothing was written: a replay
+    /// is under way, a newer owner change was committed, a bucket or key
+    /// is gone, (without `drop_other_grants`) a key it names holds a
+    /// grant on a bucket of another owner, or the catalogue is below the
+    /// rollback stamp counter `stamp` the caller checked.
+    async fn assign_owner(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        stamp: Option<u64>,
+    ) -> Result<Guard<()>>;
+    /// Before a record is stored: marks it in the catalogue, at `now`,
+    /// so that the next call finds it whatever comes of this one. The
+    /// batch that commits it removes the mark.
+    async fn owner_change_register(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+    ) -> Result<()>;
+    /// Before a withdrawal, in one batch held to the rollback stamp
+    /// counter `stamp`: raises the catalogue's sequence number to the
+    /// change's, so that neither a transaction nor a replay can commit it
+    /// afterwards, and, unless its commit is logged, keeps (or makes)
+    /// its mark. Answers whether its commit is logged (it committed, and
+    /// is not withdrawn); `None` = refused, nothing written: a replay is
+    /// under way, or the catalogue is below `stamp`.
+    async fn owner_change_settle(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<Option<bool>>;
+    /// Whether the commit of this owner change is logged.
+    async fn owner_change_logged(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool>;
+    /// Record names with a mark, after `after`, at most `limit`, in name
+    /// order, each with the time of its mark.
+    async fn owner_change_voids(&self, after: &str, limit: u32) -> Result<Vec<(String, UnixMs)>>;
+    /// The record `name` is stored withdrawn: its mark goes.
+    async fn owner_change_void_done(&self, name: &str) -> Result<()>;
+    /// The mark of a record that was never stored: the sequence number
+    /// is raised to the one in its name, so no record of that name can
+    /// commit, and the mark goes, in one batch held to `stamp`; nothing
+    /// while a replay is under way.
+    async fn owner_change_forget(&self, name: &str, stamp: Option<u64>) -> Result<()>;
+    /// The replay of an owner change record, in one guarded batch: the
+    /// writes of [`Self::assign_owner`] (every crossing grant of the keys
+    /// it names removed), the sequence number, the commit log and the
+    /// removal of its mark, only while the catalogue's sequence number
+    /// is below the change's. `false` = nothing was written: the
+    /// catalogue holds it already, or it was withdrawn.
+    async fn replay_owner_change(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool>;
 
     // objects
     async fn live_object(
