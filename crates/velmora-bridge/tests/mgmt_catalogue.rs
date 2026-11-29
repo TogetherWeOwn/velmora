@@ -535,19 +535,20 @@ async fn bucket_create_remains_a_placeholder_after_admission() {
         .iter()
         .find(|e| e.call == "create_bucket")
         .unwrap();
-    let answer = send(
-        &cat,
+    let create = |path| {
         request(
             example.method,
-            example.path,
+            path,
             STD,
             example.acting,
             example.idempotency_key,
             example.request,
-        ),
-    )
-    .await;
+        )
+    };
+    let answer = send(&cat, create(example.path)).await;
     assert_eq!(answer, Answer::unavailable(gate::NOT_NOW_RETRY_AFTER_SECS));
+    let invalid = send(&cat, create(&format!("{}?dry_run=true", example.path))).await;
+    assert_eq!((invalid.status, invalid.code), (400, "bad_request"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -709,6 +710,19 @@ async fn values_above_the_wire_integer_limit_are_not_returned() {
     // an acceptable fail-closed response for a corrupt tenant timestamp.
     let answer = get(&cat, "").await;
     assert_eq!((answer.status, answer.code), expected);
+
+    // Restore the tenant so the SQLite gate cannot mask the object fault.
+    cat.sql
+        .fixture_exec(
+            "UPDATE tenants SET created_at_ms = ?2 WHERE id = ?1",
+            &[text(TENANT), SqlValue::Int(NOW.0)],
+        )
+        .await
+        .unwrap();
+    let listing = json!({"bucket_id":BUCKET,"limit":1}).to_string();
+    let answer = objects(&cat, &listing).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(body(&answer)["objects"].as_array().unwrap().len(), 1);
     cat.sql
         .fixture_exec(
             "UPDATE generations SET created_at = 9007199254740992 WHERE bucket_id = ?1",
@@ -716,7 +730,7 @@ async fn values_above_the_wire_integer_limit_are_not_returned() {
         )
         .await
         .unwrap();
-    let answer = objects(&cat, &json!({"bucket_id":BUCKET,"limit":1}).to_string()).await;
+    let answer = objects(&cat, &listing).await;
     assert_eq!((answer.status, answer.code), expected);
 }
 

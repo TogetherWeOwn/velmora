@@ -53,6 +53,7 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             admitted.call,
             Call::TenantCreate
                 | Call::TenantRead { .. }
+                | Call::BucketCreate { .. }
                 | Call::BucketRead { .. }
                 | Call::BucketDelete { .. }
                 | Call::Usage { .. }
