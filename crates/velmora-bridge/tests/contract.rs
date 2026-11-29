@@ -1508,6 +1508,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "scrub_copies",
             "scrub_state",
             "tenants",
+            "tx_closed",
             "tx_guard",
             "upload_part_extents",
             "upload_parts",

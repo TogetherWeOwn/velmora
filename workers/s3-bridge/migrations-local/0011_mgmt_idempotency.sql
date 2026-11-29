@@ -10,3 +10,7 @@ CREATE TABLE IF NOT EXISTS mgmt_idempotency (
 );
 
 CREATE INDEX mgmt_idempotency_expires ON mgmt_idempotency (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS tx_closed (
+    ok INTEGER NOT NULL CONSTRAINT tx_closed_ok CHECK (ok = 1)
+);

@@ -393,11 +393,14 @@ fn from_ref(v: ValueRef<'_>) -> Result<SqlValue> {
 }
 
 /// Maps a SQLite error the way the D1 adapter must: the `tx_guard` CHECK
-/// is `GuardFailed`, everything else is `Sql`.
+/// is `GuardFailed`, the `tx_closed` CHECK (management catalogue only,
+/// which D1 never serves) is `CatalogueClosed`, everything else is `Sql`.
 fn map_err(e: rusqlite::Error) -> BridgeError {
     let msg = e.to_string();
     if crate::ports::is_tx_guard_violation(&msg) {
         BridgeError::GuardFailed
+    } else if msg.contains("CHECK constraint failed: tx_closed_ok") {
+        BridgeError::CatalogueClosed
     } else {
         BridgeError::Sql(msg)
     }

@@ -188,6 +188,7 @@ impl Fault {
         use crate::types::BridgeError;
         let (variant, code) = match error {
             BridgeError::GuardFailed => ("GuardFailed", ProviderCode::None),
+            BridgeError::CatalogueClosed => ("CatalogueClosed", ProviderCode::None),
             BridgeError::NotImplemented(_) => ("NotImplemented", ProviderCode::None),
             BridgeError::Sql(class) => ("Sql", ProviderCode::Sql(sql_class(class))),
             BridgeError::Blob(text) => ("Blob", blob_code(text)),

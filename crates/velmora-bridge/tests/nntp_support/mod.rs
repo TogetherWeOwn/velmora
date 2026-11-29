@@ -824,7 +824,6 @@ impl Catalog for MemCatalog {
     async fn idem_find(
         &self,
         _scope: &velmora_bridge::idem::Scope,
-        _now: UnixMs,
     ) -> Result<Option<velmora_bridge::idem::IdemRow>> {
         unused()
     }
@@ -845,7 +844,7 @@ impl Catalog for MemCatalog {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn idem_sweep(&self, _now: UnixMs, _limit: u32) -> Result<u64> {
+    async fn idem_sweep(&self, _limit: u32) -> Result<u64> {
         unused()
     }
 

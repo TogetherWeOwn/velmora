@@ -13,3 +13,9 @@ CREATE TABLE IF NOT EXISTS mgmt_idempotency (
 
 -- This table is empty when created, so its index is built here.
 CREATE INDEX mgmt_idempotency_expires ON mgmt_idempotency (expires_at_ms);
+
+-- The refusal of a create while a replay of the recovery records is under
+-- way. It is its own constraint, so the batch's failure says why it failed.
+CREATE TABLE IF NOT EXISTS tx_closed (
+    ok BIGINT NOT NULL CONSTRAINT tx_closed_ok CHECK (ok = 1)
+);

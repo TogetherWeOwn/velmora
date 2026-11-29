@@ -265,12 +265,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         tenancy::mgmt_token_disable(self, recorded).await
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn idem_find(
-        &self,
-        scope: &crate::idem::Scope,
-        now: UnixMs,
-    ) -> Result<Option<crate::idem::IdemRow>> {
-        idem::idem_find(self, scope, now).await
+    async fn idem_find(&self, scope: &crate::idem::Scope) -> Result<Option<crate::idem::IdemRow>> {
+        idem::idem_find(self, scope).await
     }
     #[cfg(feature = "tenancy-catalogue")]
     async fn create_once(
@@ -286,15 +282,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         once: &crate::idem::Once,
         bucket: &Bucket,
     ) -> Result<crate::idem::OnceOutcome> {
-        let result = idem::create_once(self, once, idem::bucket_effect(bucket)).await;
+        let result = idem::create_once(self, once, idem::bucket_effect(self, bucket)).await;
         if self.cors_enabled {
             self.cors_cache.invalidate(&bucket.name);
         }
         result
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn idem_sweep(&self, now: UnixMs, limit: u32) -> Result<u64> {
-        idem::idem_sweep(self, now, limit).await
+    async fn idem_sweep(&self, limit: u32) -> Result<u64> {
+        idem::idem_sweep(self, limit).await
     }
 
     // admin + auth

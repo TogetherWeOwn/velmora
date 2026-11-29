@@ -37,14 +37,15 @@
 //! connection the catalogue holds, so batches never interleave and the
 //! second batch simply finds the committed row.
 //!
-//! **Expiry.** A row is kept [`RETENTION_MS`] after its apply. The batch
-//! stamps the apply with the database's clock (or the caller's, if that
-//! is later), so a batch that started late or waited does not shorten
-//! the retention. A lookup
-//! ignores an expired row, and the next apply of that scope replaces it, so
-//! correctness never waits for a sweep. After answering an applied call,
-//! the caller deletes at most [`SWEEP_LIMIT`] expired rows by the expiry
-//! index ([`crate::Catalog::idem_sweep`]), off the answer's path (in the
+//! **Expiry.** A row is kept [`RETENTION_MS`] after its apply, by the
+//! database's clock alone: the apply is stamped with it when the
+//! statement runs, and a lookup, a lost batch's re-read, the replacement
+//! of an expired row and the sweep all compare against it. The caller's
+//! clock is no input. A lookup ignores an expired row, and the next apply
+//! of that scope replaces it, so correctness never waits for a sweep.
+//! After answering an applied call, the caller deletes at most
+//! [`SWEEP_LIMIT`] expired rows by the expiry index
+//! ([`crate::Catalog::idem_sweep`]), off the answer's path (in the
 //! Worker, in `waitUntil`); no job scans the table.
 //!
 //! **Restore.** A row and its effect commit together, so a point-in-time
@@ -55,7 +56,7 @@ use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
 
 use crate::ports::Catalog;
-use crate::types::{BridgeError, Result, UnixMs};
+use crate::types::{BridgeError, Result};
 
 /// How long a row is kept after its apply: 24 h.
 pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
@@ -264,7 +265,6 @@ pub struct Once {
     pub rid: Rid,
     /// What a replay answers: for a key, with `secret_access_key: null`.
     pub answer: StoredAnswer,
-    pub now: UnixMs,
 }
 
 /// The statements of a create, run in the batch after the idempotency
@@ -308,9 +308,8 @@ pub async fn admit<C: Catalog>(
     catalog: &C,
     scope: &Scope,
     fingerprint: &[u8; 32],
-    now: UnixMs,
 ) -> Result<Admit> {
-    Ok(match catalog.idem_find(scope, now).await? {
+    Ok(match catalog.idem_find(scope).await? {
         None => Admit::Fresh(Rid::random()?),
         Some(row) if row.fingerprint == *fingerprint => Admit::Replay(row.answer),
         Some(_) => Admit::Reused,

@@ -224,7 +224,12 @@ fn only_the_named_check_is_a_guard_refusal() {
         classify("23514", Some("tx_guard_ok")),
         BridgeError::GuardFailed
     ));
+    assert!(matches!(
+        classify("23514", Some("tx_closed_ok")),
+        BridgeError::CatalogueClosed
+    ));
     for (code, constraint) in [
+        ("23505", Some("tx_closed_ok")),
         ("23514", Some("other")),
         ("23514", None),
         ("23505", Some("tx_guard_ok")),

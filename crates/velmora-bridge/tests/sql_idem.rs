@@ -1,5 +1,9 @@
 //! Idempotency rows of capped opening calls ([`velmora_bridge::idem`]) on
 //! the selected SQLite or PostgreSQL backend.
+//!
+//! Every time the rows carry is the database's clock; the tests read the
+//! host's wall clock (the same clock, on one host) to bound it, and build
+//! old or live rows as fixtures with stamps in the past or the future.
 
 #![cfg(feature = "tenancy-catalogue")]
 
@@ -9,13 +13,14 @@ use velmora_bridge::idem::{
 };
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{Bucket, BucketId, Catalog, Guard, SqlValue, UnixMs};
+use velmora_bridge::{Bucket, BucketId, Catalog, Guard, Sql, SqlValue, UnixMs};
 
-/// Later than any database clock a test runs at: the apply is stamped
-/// with the later of the two clocks, so these tests run on this one.
-const T0: UnixMs = UnixMs(4_102_444_800_000);
+/// A bucket's own `created_at`; no idempotency decision reads it.
+const CREATED: UnixMs = UnixMs(1_764_000_000_000);
 const TENANT: &str = "t_1a2b3c4d5e6f7a8b";
 const OTHER_TENANT: &str = "t_1a2b3c4d5e6f7a8c";
+/// Slack for the rounding of two readings of one clock, in ms.
+const SLACK: i64 = 1_000;
 
 fn catalogue() -> SqlCatalog<TestSql> {
     SqlCatalog::new(TestSql::with_schema().unwrap())
@@ -33,7 +38,7 @@ fn bucket(name: &str, owner: &str, seed: u8) -> Bucket {
         bdk_wrapped: vec![seed; 4],
         kek_version: 1,
         disposable: false,
-        created_at: T0,
+        created_at: CREATED,
     }
 }
 
@@ -51,24 +56,27 @@ fn answer(b: &Bucket) -> StoredAnswer {
     .unwrap()
 }
 
-fn once(scope: Scope, fingerprint: u8, rid: Rid, b: &Bucket, now: UnixMs) -> Once {
+fn once(scope: Scope, fingerprint: u8, rid: Rid, b: &Bucket) -> Once {
     Once {
         scope,
         fingerprint: [fingerprint; 32],
         rid,
         answer: answer(b),
-        now,
     }
 }
 
-async fn fresh(cat: &SqlCatalog<TestSql>, scope: &Scope, fingerprint: u8, now: UnixMs) -> Rid {
-    match idem::admit(cat, scope, &[fingerprint; 32], now)
-        .await
-        .unwrap()
-    {
+async fn fresh<C: Catalog>(cat: &C, scope: &Scope, fingerprint: u8) -> Rid {
+    match idem::admit(cat, scope, &[fingerprint; 32]).await.unwrap() {
         Admit::Fresh(rid) => rid,
         other => panic!("expected a fresh admit, got {other:?}"),
     }
+}
+
+fn wall_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
 }
 
 async fn count(cat: &SqlCatalog<TestSql>, sql: &str, params: &[SqlValue]) -> i64 {
@@ -113,337 +121,40 @@ async fn stored_rid(cat: &SqlCatalog<TestSql>, scope: &Scope) -> String {
     }
 }
 
-#[tokio::test]
-async fn an_admit_writes_nothing_and_a_dead_attempt_leaves_no_row() {
-    let cat = catalogue();
-    let s = scope(1);
-    let first = fresh(&cat, &s, 9, T0).await;
-    // The first attempt dies after its admit and its mint: no batch ran,
-    // so nothing is held and nothing needs a release.
-    assert_eq!(rows(&cat).await, 0);
-    // A re-ask at once is admitted (the contract's re-admission under the
-    // same reservation) and applies.
-    let again = fresh(&cat, &s, 9, T0).await;
-    assert_ne!(again, first);
-    let b = bucket("re-asked", TENANT, 1);
-    let outcome = cat
-        .bucket_create_once(&once(s, 9, again, &b, T0), &b)
-        .await
-        .unwrap();
-    assert_eq!(outcome, OnceOutcome::Applied);
-    assert_eq!(rows(&cat).await, 1);
-    assert_eq!(buckets_named(&cat, "re-asked").await, 1);
-    assert_eq!(stored_rid(&cat, &s).await, again.hex());
-    let stored = cat.bucket_by_name("re-asked").await.unwrap().unwrap();
-    assert_eq!(stored, b);
-}
-
-#[tokio::test]
-async fn a_re_ask_that_loses_to_its_own_reservation_answers_from_the_row() {
-    let cat = catalogue();
-    let s = scope(2);
-    // Both attempts are admitted before either applies.
-    let (rid_a, rid_b) = (fresh(&cat, &s, 9, T0).await, fresh(&cat, &s, 9, T0).await);
-    let a = bucket("raced", TENANT, 1);
-    // Another name, so no unique constraint of the effect stands in for
-    // the reservation (as for a key, whose minted id is new each attempt).
-    let b = bucket("raced-other", TENANT, 2);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid_a, &a, T0), &a)
-            .await
-            .unwrap(),
-        OnceOutcome::Applied
-    );
-    let lost = cat
-        .bucket_create_once(&once(s, 9, rid_b, &b, T0), &b)
-        .await
-        .unwrap();
-    // It answers the first attempt's answer, with the secret null, and
-    // never applies its own bytes.
-    let OnceOutcome::Replay(replayed) = lost else {
-        panic!("{lost:?}")
+/// `(applied_at_ms, expires_at_ms)` of the row of `scope`.
+async fn stamps(cat: &SqlCatalog<TestSql>, scope: &Scope) -> (i64, i64) {
+    let at = |column: &str| {
+        let sql = format!("SELECT {column} FROM mgmt_idempotency WHERE scope_sha256 = ?1");
+        async move { count(cat, &sql, &[SqlValue::Text(scope.hex())]).await }
     };
-    assert_eq!(replayed, answer(&a));
-    assert!(replayed.body().contains(r#""secret_access_key":null"#));
-    assert_eq!(buckets_named(&cat, "raced").await, 1);
-    assert_eq!(buckets_named(&cat, "raced-other").await, 0);
-    assert_eq!(
-        count(
-            &cat,
-            "SELECT count(*) FROM buckets WHERE id = ?1",
-            &[SqlValue::Text(b.id.as_str().into())]
-        )
-        .await,
-        0
-    );
-    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
-    assert_eq!(rows(&cat).await, 1);
+    (at("applied_at_ms").await, at("expires_at_ms").await)
 }
 
-#[tokio::test]
-async fn an_applied_call_replays_its_answer_byte_for_byte() {
-    let cat = catalogue();
-    let s = scope(3);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let b = bucket("replayed", TENANT, 1);
-    cat.bucket_create_once(&once(s, 9, rid, &b, T0), &b)
-        .await
-        .unwrap();
-    for at in [T0, UnixMs(T0.0 + 1), UnixMs(T0.0 + RETENTION_MS - 1)] {
-        let admitted = idem::admit(&cat, &s, &[9; 32], at).await.unwrap();
-        assert_eq!(admitted, Admit::Replay(answer(&b)));
-        let Admit::Replay(stored) = admitted else {
-            unreachable!()
-        };
-        assert_eq!(stored.status(), 201);
-        assert_eq!(stored.body(), answer(&b).body());
-    }
-    assert_eq!(rows(&cat).await, 1);
-}
-
-#[tokio::test]
-async fn another_request_under_the_key_is_refused_and_writes_nothing() {
-    let cat = catalogue();
-    let s = scope(4);
-    // At the admit: the key applied with another fingerprint.
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let a = bucket("first-request", TENANT, 1);
-    cat.bucket_create_once(&once(s, 9, rid, &a, T0), &a)
-        .await
-        .unwrap();
-    assert_eq!(
-        idem::admit(&cat, &s, &[8; 32], T0).await.unwrap(),
-        Admit::Reused
-    );
-
-    // At a lost apply: both admitted, the other request applied first.
-    let s = scope(5);
-    let (rid_a, rid_b) = (fresh(&cat, &s, 9, T0).await, fresh(&cat, &s, 8, T0).await);
-    let a = bucket("one-request", TENANT, 3);
-    let b = bucket("other-request", TENANT, 4);
-    cat.bucket_create_once(&once(s, 9, rid_a, &a, T0), &a)
-        .await
-        .unwrap();
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 8, rid_b, &b, T0), &b)
-            .await
-            .unwrap(),
-        OnceOutcome::Reused
-    );
-    assert_eq!(buckets_named(&cat, "other-request").await, 0);
-    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
-    assert_eq!(rows(&cat).await, 2);
-}
-
-#[tokio::test]
-async fn a_row_is_kept_24_hours_after_its_apply_and_then_replaced() {
-    let cat = catalogue();
-    let s = scope(6);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let a = bucket("kept-a-day", TENANT, 1);
-    cat.bucket_create_once(&once(s, 9, rid, &a, T0), &a)
-        .await
-        .unwrap();
-    let last = UnixMs(T0.0 + RETENTION_MS - 1);
-    let expired = UnixMs(T0.0 + RETENTION_MS);
-    assert!(cat.idem_find(&s, last).await.unwrap().is_some());
-    assert_eq!(cat.idem_find(&s, expired).await.unwrap(), None);
-
-    // After the retention the key is fresh, for any request.
-    let rid = fresh(&cat, &s, 8, expired).await;
-    let b = bucket("next-day", TENANT, 2);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 8, rid, &b, expired), &b)
-            .await
-            .unwrap(),
-        OnceOutcome::Applied
-    );
-    let row = cat.idem_find(&s, expired).await.unwrap().unwrap();
-    assert_eq!(row.fingerprint, [8; 32]);
-    assert_eq!(row.answer, answer(&b));
-    assert_eq!(stored_rid(&cat, &s).await, rid.hex());
-    assert_eq!(rows(&cat).await, 1);
-    // The row of the new apply is kept from its own apply.
-    let until = count(
-        &cat,
-        "SELECT expires_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
-        &[SqlValue::Text(s.hex())],
-    )
-    .await;
-    assert_eq!(until, expired.0 + RETENTION_MS);
-}
-
-#[tokio::test]
-async fn a_live_row_of_another_attempt_is_never_replaced() {
-    // Without the expiry condition on the upsert, the second apply would
-    // take the first one's row and the first answer would be lost.
-    let cat = catalogue();
-    let s = scope(7);
-    let (rid_a, rid_b) = (fresh(&cat, &s, 9, T0).await, fresh(&cat, &s, 9, T0).await);
-    let a = bucket("kept-row", TENANT, 1);
-    let b = bucket("kept-row-2", TENANT, 2);
-    cat.bucket_create_once(&once(s, 9, rid_a, &a, T0), &a)
-        .await
-        .unwrap();
-    let late = UnixMs(T0.0 + RETENTION_MS - 1);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid_b, &b, late), &b)
-            .await
-            .unwrap(),
-        OnceOutcome::Replay(answer(&a))
-    );
-    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
-    assert_eq!(buckets_named(&cat, "kept-row-2").await, 0);
-}
-
-#[tokio::test]
-async fn a_refused_create_leaves_no_row() {
-    let cat = catalogue();
-    // Another tenant holds the name.
-    let theirs = bucket("taken-name", OTHER_TENANT, 1);
-    assert_eq!(
-        cat.create_bucket(&theirs).await.unwrap(),
-        Guard::Applied(())
-    );
-    let s = scope(8);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let mine = bucket("taken-name", TENANT, 2);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid, &mine, T0), &mine)
-            .await
-            .unwrap(),
-        OnceOutcome::Refused
-    );
-    assert_eq!(rows(&cat).await, 0);
-    assert_eq!(
-        cat.bucket_by_name("taken-name").await.unwrap(),
-        Some(theirs)
-    );
-    // The key is fresh again: a refused call holds nothing.
-    let again = fresh(&cat, &s, 9, T0).await;
-    let renamed = bucket("free-name", TENANT, 3);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, again, &renamed, T0), &renamed)
-            .await
-            .unwrap(),
-        OnceOutcome::Applied
-    );
-}
-
-#[tokio::test]
-async fn a_create_is_refused_while_a_replay_is_under_way() {
-    let cat = catalogue();
+/// Moves the row of `scope` to expire at `expires`, as if time passed.
+async fn set_expiry(cat: &SqlCatalog<TestSql>, scope: &Scope, expires: i64) {
     cat.sql
         .fixture_exec(
-            "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
-             VALUES (1, 0, 'fixture', ?1) \
-             ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at",
-            &[SqlValue::Int(T0.0)],
+            "UPDATE mgmt_idempotency SET applied_at_ms = ?2, expires_at_ms = ?3 \
+             WHERE scope_sha256 = ?1",
+            &[
+                SqlValue::Text(scope.hex()),
+                SqlValue::Int(expires - RETENTION_MS),
+                SqlValue::Int(expires),
+            ],
         )
         .await
         .unwrap();
-    let s = scope(9);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let b = bucket("during-replay", TENANT, 1);
-    // Not "the name is taken": the handler answers 503 for this.
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid, &b, T0), &b)
-            .await
-            .unwrap(),
-        OnceOutcome::Closed
-    );
-    assert_eq!(rows(&cat).await, 0);
-    assert_eq!(buckets_named(&cat, "during-replay").await, 0);
 }
 
-#[tokio::test]
-async fn a_bucket_row_already_there_with_this_id_and_name_is_not_taken_for_the_apply() {
-    let cat = catalogue();
-    let theirs = bucket("same-id", OTHER_TENANT, 7);
-    assert_eq!(
-        cat.create_bucket(&theirs).await.unwrap(),
-        Guard::Applied(())
-    );
-    // The same id and name, under this tenant: the insert would change
-    // nothing and the "this bucket is there" guard alone would pass.
-    let mine = Bucket {
-        owner: TENANT.into(),
-        ..theirs.clone()
-    };
-    let s = scope(10);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid, &mine, T0), &mine)
-            .await
-            .unwrap(),
-        OnceOutcome::Refused
-    );
-    assert_eq!(rows(&cat).await, 0);
-    assert_eq!(cat.bucket_by_name("same-id").await.unwrap(), Some(theirs));
-}
-
-fn wall_ms() -> i64 {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    i64::try_from(since.as_millis()).unwrap()
-}
-
-#[tokio::test]
-async fn a_late_batch_keeps_its_row_24_hours_from_the_apply() {
-    // The caller read its clock three hours before the batch ran (a slow
-    // request, or a long wait): the row is kept 24 h from the apply, by
-    // the database's clock.
-    let cat = catalogue();
-    let before = wall_ms();
-    let read_at = UnixMs(before - 3 * 60 * 60 * 1000);
-    let s = scope(11);
-    let rid = fresh(&cat, &s, 9, read_at).await;
-    let b = bucket("late-batch", TENANT, 1);
-    assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid, &b, read_at), &b)
-            .await
-            .unwrap(),
-        OnceOutcome::Applied
-    );
-    let after = wall_ms();
-    let applied = count(
-        &cat,
-        "SELECT applied_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
-        &[SqlValue::Text(s.hex())],
-    )
-    .await;
-    let expires = count(
-        &cat,
-        "SELECT expires_at_ms FROM mgmt_idempotency WHERE scope_sha256 = ?1",
-        &[SqlValue::Text(s.hex())],
-    )
-    .await;
-    // One clock on this host; a second of slack for rounding.
-    assert!(
-        (before - 1_000..=after + 1_000).contains(&applied),
-        "{before} <= {applied} <= {after}"
-    );
-    assert_eq!(expires - applied, RETENTION_MS);
-    // A lookup 24 h after the caller's clock still replays.
-    let day_later = UnixMs(read_at.0 + RETENTION_MS);
-    assert!(cat.idem_find(&s, day_later).await.unwrap().is_some());
-    assert!(cat
-        .idem_find(&s, UnixMs(applied + RETENTION_MS))
-        .await
-        .unwrap()
-        .is_none());
-}
-
-/// A row of `key` that expires at `expires`, by a fixture statement.
+/// A row of `key` (fingerprint all 9s) that expires at `expires`.
 async fn expiring_row(cat: &SqlCatalog<TestSql>, key: u8, expires: i64) {
     cat.sql
         .fixture_exec(
             "INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,\
              answer_body,applied_at_ms,expires_at_ms) VALUES (?1,?2,?3,201,'{}',?4,?5)",
             &[
-                SqlValue::Text(Scope::new(TENANT, None, &[key; 32]).hex()),
-                SqlValue::Text("0".repeat(64)),
+                SqlValue::Text(scope(key).hex()),
+                SqlValue::Text("09".repeat(32)),
                 SqlValue::Text("0".repeat(32)),
                 SqlValue::Int(expires - RETENTION_MS),
                 SqlValue::Int(expires),
@@ -460,7 +171,7 @@ async fn present(cat: &SqlCatalog<TestSql>, keys: impl IntoIterator<Item = u8>) 
         let n = count(
             cat,
             "SELECT count(*) FROM mgmt_idempotency WHERE scope_sha256 = ?1",
-            &[SqlValue::Text(Scope::new(TENANT, None, &[key; 32]).hex())],
+            &[SqlValue::Text(scope(key).hex())],
         )
         .await;
         if n == 1 {
@@ -470,25 +181,413 @@ async fn present(cat: &SqlCatalog<TestSql>, keys: impl IntoIterator<Item = u8>) 
     out
 }
 
+async fn start_replay(cat: &SqlCatalog<TestSql>) {
+    cat.sql
+        .fixture_exec(
+            "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+             VALUES (1, 0, 'fixture', 1) \
+             ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at",
+            &[],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_admit_writes_nothing_and_a_dead_attempt_leaves_no_row() {
+    let cat = catalogue();
+    let s = scope(1);
+    let first = fresh(&cat, &s, 9).await;
+    // The first attempt dies after its admit and its mint: no batch ran,
+    // so nothing is held and nothing needs a release.
+    assert_eq!(rows(&cat).await, 0);
+    // A re-ask at once is admitted (the contract's re-admission under the
+    // same reservation) and applies.
+    let again = fresh(&cat, &s, 9).await;
+    assert_ne!(again, first);
+    let b = bucket("re-asked", TENANT, 1);
+    let outcome = cat
+        .bucket_create_once(&once(s, 9, again, &b), &b)
+        .await
+        .unwrap();
+    assert_eq!(outcome, OnceOutcome::Applied);
+    assert_eq!(rows(&cat).await, 1);
+    assert_eq!(buckets_named(&cat, "re-asked").await, 1);
+    assert_eq!(stored_rid(&cat, &s).await, again.hex());
+    assert_eq!(cat.bucket_by_name("re-asked").await.unwrap(), Some(b));
+}
+
+#[tokio::test]
+async fn a_re_ask_that_loses_to_its_own_reservation_answers_from_the_row() {
+    let cat = catalogue();
+    let s = scope(2);
+    // Both attempts are admitted before either applies.
+    let (rid_a, rid_b) = (fresh(&cat, &s, 9).await, fresh(&cat, &s, 9).await);
+    let a = bucket("raced", TENANT, 1);
+    // Another name, so no unique constraint of the effect stands in for
+    // the reservation (as for a key, whose minted id is new each attempt).
+    let b = bucket("raced-other", TENANT, 2);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid_a, &a), &a)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    let lost = cat
+        .bucket_create_once(&once(s, 9, rid_b, &b), &b)
+        .await
+        .unwrap();
+    // It answers the first attempt's answer, with the secret null, and
+    // never applies its own bytes.
+    let OnceOutcome::Replay(replayed) = lost else {
+        panic!("{lost:?}")
+    };
+    assert_eq!(replayed, answer(&a));
+    assert!(replayed.body().contains(r#""secret_access_key":null"#));
+    assert_eq!(buckets_named(&cat, "raced").await, 1);
+    assert_eq!(buckets_named(&cat, "raced-other").await, 0);
+    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
+    assert_eq!(rows(&cat).await, 1);
+}
+
+#[tokio::test]
+async fn an_applied_call_replays_its_answer_byte_for_byte() {
+    let cat = catalogue();
+    let s = scope(3);
+    let rid = fresh(&cat, &s, 9).await;
+    let b = bucket("replayed", TENANT, 1);
+    cat.bucket_create_once(&once(s, 9, rid, &b), &b)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let admitted = idem::admit(&cat, &s, &[9; 32]).await.unwrap();
+        let Admit::Replay(stored) = admitted else {
+            panic!("{admitted:?}")
+        };
+        assert_eq!(stored.status(), 201);
+        assert_eq!(stored.body(), answer(&b).body());
+    }
+    assert_eq!(rows(&cat).await, 1);
+}
+
+#[tokio::test]
+async fn another_request_under_the_key_is_refused_and_writes_nothing() {
+    let cat = catalogue();
+    let s = scope(4);
+    // At the admit: the key applied with another fingerprint.
+    let rid = fresh(&cat, &s, 9).await;
+    let a = bucket("first-request", TENANT, 1);
+    cat.bucket_create_once(&once(s, 9, rid, &a), &a)
+        .await
+        .unwrap();
+    assert_eq!(
+        idem::admit(&cat, &s, &[8; 32]).await.unwrap(),
+        Admit::Reused
+    );
+
+    // At a lost apply: both admitted, the other request applied first.
+    let s = scope(5);
+    let (rid_a, rid_b) = (fresh(&cat, &s, 9).await, fresh(&cat, &s, 8).await);
+    let a = bucket("one-request", TENANT, 3);
+    let b = bucket("other-request", TENANT, 4);
+    cat.bucket_create_once(&once(s, 9, rid_a, &a), &a)
+        .await
+        .unwrap();
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 8, rid_b, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Reused
+    );
+    assert_eq!(buckets_named(&cat, "other-request").await, 0);
+    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
+    assert_eq!(rows(&cat).await, 2);
+}
+
+#[tokio::test]
+async fn the_apply_is_stamped_by_the_database_clock_and_kept_24_hours() {
+    let cat = catalogue();
+    let s = scope(6);
+    let rid = fresh(&cat, &s, 9).await;
+    let a = bucket("kept-a-day", TENANT, 1);
+    let before = wall_ms();
+    cat.bucket_create_once(&once(s, 9, rid, &a), &a)
+        .await
+        .unwrap();
+    let after = wall_ms();
+    let (applied, expires) = stamps(&cat, &s).await;
+    assert!(
+        (before - SLACK..=after + SLACK).contains(&applied),
+        "{before} <= {applied} <= {after}"
+    );
+    assert_eq!(expires - applied, RETENTION_MS);
+
+    // A minute from expiry it still replays.
+    set_expiry(&cat, &s, wall_ms() + 60_000).await;
+    assert!(cat.idem_find(&s).await.unwrap().is_some());
+    // Its 24 h have passed (a stamp in the past): gone for any request.
+    set_expiry(&cat, &s, wall_ms() - 1).await;
+    assert_eq!(cat.idem_find(&s).await.unwrap(), None);
+    let rid = fresh(&cat, &s, 8).await;
+    let b = bucket("next-day", TENANT, 2);
+    let before = wall_ms();
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 8, rid, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    let after = wall_ms();
+    let row = cat.idem_find(&s).await.unwrap().unwrap();
+    assert_eq!(row.fingerprint, [8; 32]);
+    assert_eq!(row.answer, answer(&b));
+    assert_eq!(stored_rid(&cat, &s).await, rid.hex());
+    assert_eq!(rows(&cat).await, 1);
+    // The new row is kept from its own apply.
+    let (applied, expires) = stamps(&cat, &s).await;
+    assert!((before - SLACK..=after + SLACK).contains(&applied));
+    assert_eq!(expires - applied, RETENTION_MS);
+}
+
+#[tokio::test]
+async fn a_live_row_of_another_attempt_is_never_replaced() {
+    // Without the expiry condition on the upsert, the second apply would
+    // take the first one's row and the first answer would be lost.
+    let cat = catalogue();
+    let s = scope(7);
+    let (rid_a, rid_b) = (fresh(&cat, &s, 9).await, fresh(&cat, &s, 9).await);
+    let a = bucket("kept-row", TENANT, 1);
+    let b = bucket("kept-row-2", TENANT, 2);
+    cat.bucket_create_once(&once(s, 9, rid_a, &a), &a)
+        .await
+        .unwrap();
+    // A second before its expiry, by the database clock.
+    set_expiry(&cat, &s, wall_ms() + SLACK).await;
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid_b, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Replay(answer(&a))
+    );
+    assert_eq!(stored_rid(&cat, &s).await, rid_a.hex());
+    assert_eq!(buckets_named(&cat, "kept-row-2").await, 0);
+}
+
+#[tokio::test]
+async fn a_caller_clock_two_days_ahead_decides_nothing() {
+    // A caller whose clock runs two days ahead would take this row as long
+    // expired. The port takes no clock from the caller: the row is live by
+    // the database's clock, so it replays, is never replaced, and the sweep
+    // leaves it.
+    let cat = catalogue();
+    let two_days = 2 * RETENTION_MS;
+    let _caller_now = wall_ms() + two_days;
+    expiring_row(&cat, 13, wall_ms() + 60_000).await;
+    let s = scope(13);
+    assert!(matches!(
+        idem::admit(&cat, &s, &[9; 32]).await.unwrap(),
+        Admit::Replay(_)
+    ));
+    let late = bucket("ahead", TENANT, 1);
+    assert!(matches!(
+        cat.bucket_create_once(&once(s, 9, Rid::random().unwrap(), &late), &late)
+            .await
+            .unwrap(),
+        OnceOutcome::Replay(_)
+    ));
+    assert_eq!(buckets_named(&cat, "ahead").await, 0);
+    assert_eq!(cat.idem_sweep(64).await.unwrap(), 0);
+    assert_eq!(present(&cat, [13]).await, vec![13]);
+    // And an apply now expires 24 h from now, not from two days ahead.
+    let t = scope(14);
+    let rid = fresh(&cat, &t, 9).await;
+    let b = bucket("stamped-now", TENANT, 2);
+    cat.bucket_create_once(&once(t, 9, rid, &b), &b)
+        .await
+        .unwrap();
+    let (_, expires) = stamps(&cat, &t).await;
+    assert!(expires <= wall_ms() + RETENTION_MS + SLACK, "{expires}");
+}
+
+#[tokio::test]
+async fn a_refused_create_leaves_no_row() {
+    let cat = catalogue();
+    // Another tenant holds the name.
+    let theirs = bucket("taken-name", OTHER_TENANT, 1);
+    assert_eq!(
+        cat.create_bucket(&theirs).await.unwrap(),
+        Guard::Applied(())
+    );
+    let s = scope(8);
+    let rid = fresh(&cat, &s, 9).await;
+    let mine = bucket("taken-name", TENANT, 2);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &mine), &mine)
+            .await
+            .unwrap(),
+        OnceOutcome::Refused
+    );
+    assert_eq!(rows(&cat).await, 0);
+    assert_eq!(
+        cat.bucket_by_name("taken-name").await.unwrap(),
+        Some(theirs)
+    );
+    // The key is fresh again: a refused call holds nothing.
+    let again = fresh(&cat, &s, 9).await;
+    let renamed = bucket("free-name", TENANT, 3);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, again, &renamed), &renamed)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+}
+
+#[tokio::test]
+async fn a_create_is_refused_while_a_replay_is_under_way() {
+    let cat = catalogue();
+    start_replay(&cat).await;
+    let s = scope(9);
+    let rid = fresh(&cat, &s, 9).await;
+    let b = bucket("during-replay", TENANT, 1);
+    // Not "the name is taken": the handler answers 503 for this.
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Closed
+    );
+    assert_eq!(rows(&cat).await, 0);
+    assert_eq!(buckets_named(&cat, "during-replay").await, 0);
+}
+
+/// The catalogue's SQL, with a replay that ends right after a batch is
+/// refused: before any read that follows the refusal.
+struct ReplayEndsAtRefusal(TestSql);
+
+impl Sql for ReplayEndsAtRefusal {
+    async fn query(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> velmora_bridge::Result<Vec<velmora_bridge::Row>> {
+        self.0.query(sql, params).await
+    }
+    async fn exec(&self, sql: &str, params: &[SqlValue]) -> velmora_bridge::Result<u64> {
+        self.0.exec(sql, params).await
+    }
+    async fn batch(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> velmora_bridge::Result<Vec<u64>> {
+        let result = self.0.batch(stmts).await;
+        if result.is_err() {
+            self.0
+                .fixture_exec(
+                    "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        result
+    }
+    async fn query_after_refusal(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> velmora_bridge::Result<Vec<velmora_bridge::Row>> {
+        self.0.query_after_refusal(sql, params).await
+    }
+    fn limits(&self) -> velmora_bridge::SqlLimits {
+        self.0.limits()
+    }
+    fn dialect(&self) -> velmora_bridge::Dialect {
+        self.0.dialect()
+    }
+}
+
+#[tokio::test]
+async fn a_replay_that_ends_before_any_reread_still_answers_closed() {
+    let inner = TestSql::with_schema().unwrap();
+    let cat = SqlCatalog::new(ReplayEndsAtRefusal(inner));
+    cat.sql
+        .0
+        .fixture_exec(
+            "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+             VALUES (1, 0, 'fixture', 1) \
+             ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at",
+            &[],
+        )
+        .await
+        .unwrap();
+    let s = scope(15);
+    let rid = fresh(&cat, &s, 9).await;
+    let b = bucket("replay-ends", TENANT, 1);
+    // The reason travels with the refusal: a read after it would find the
+    // replay ended and the name free, and answer a false "name taken".
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Closed
+    );
+    // The replay did end: the next attempt applies.
+    let rid = fresh(&cat, &s, 9).await;
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+}
+
+#[tokio::test]
+async fn a_bucket_row_already_there_with_this_id_and_name_is_not_taken_for_the_apply() {
+    let cat = catalogue();
+    let theirs = bucket("same-id", OTHER_TENANT, 7);
+    assert_eq!(
+        cat.create_bucket(&theirs).await.unwrap(),
+        Guard::Applied(())
+    );
+    // The same id and name, under this tenant: the insert changes nothing,
+    // and a check of "this id and name are there" alone would pass.
+    let mine = Bucket {
+        owner: TENANT.into(),
+        ..theirs.clone()
+    };
+    let s = scope(10);
+    let rid = fresh(&cat, &s, 9).await;
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid, &mine), &mine)
+            .await
+            .unwrap(),
+        OnceOutcome::Refused
+    );
+    assert_eq!(rows(&cat).await, 0);
+    assert_eq!(cat.bucket_by_name("same-id").await.unwrap(), Some(theirs));
+}
+
 #[tokio::test]
 async fn the_sweep_deletes_the_oldest_expired_rows_and_at_most_its_limit() {
     let cat = catalogue();
-    let now = T0.0 + 10 * RETENTION_MS;
-    // Keys 0..70 expired, key 0 the oldest; 100..103 expire at `now`
-    // (expired too); 200 and 201 are live.
+    let now = wall_ms();
+    let base = now - 10_000_000;
+    // Keys 0..70 expired long ago, key 0 the oldest; 100..103 expired a
+    // moment ago; 200 and 201 are live.
     for key in 0..70u8 {
-        expiring_row(&cat, key, now - 1_000 + i64::from(key)).await;
+        expiring_row(&cat, key, base + i64::from(key)).await;
     }
     for key in 100..103u8 {
-        expiring_row(&cat, key, now).await;
+        expiring_row(&cat, key, now - SLACK).await;
     }
     for key in [200u8, 201] {
-        expiring_row(&cat, key, now + 1).await;
+        expiring_row(&cat, key, now + 3_600_000).await;
     }
     let all: Vec<u8> = (0..70).chain(100..103).chain([200, 201]).collect();
-    assert_eq!(cat.idem_sweep(UnixMs(now), 0).await.unwrap(), 0);
+    assert_eq!(cat.idem_sweep(0).await.unwrap(), 0);
     // A limit above 64 is held to 64: the 64 oldest go.
-    assert_eq!(cat.idem_sweep(UnixMs(now), 1_000).await.unwrap(), 64);
+    assert_eq!(cat.idem_sweep(1_000).await.unwrap(), 64);
     assert_eq!(
         present(&cat, all.iter().copied()).await,
         (64..70)
@@ -496,7 +595,7 @@ async fn the_sweep_deletes_the_oldest_expired_rows_and_at_most_its_limit() {
             .chain([200, 201])
             .collect::<Vec<_>>()
     );
-    assert_eq!(cat.idem_sweep(UnixMs(now), 4).await.unwrap(), 4);
+    assert_eq!(cat.idem_sweep(4).await.unwrap(), 4);
     assert_eq!(
         present(&cat, all.iter().copied()).await,
         (68..70)
@@ -504,23 +603,23 @@ async fn the_sweep_deletes_the_oldest_expired_rows_and_at_most_its_limit() {
             .chain([200, 201])
             .collect::<Vec<_>>()
     );
-    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 5);
-    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 0);
+    assert_eq!(cat.idem_sweep(64).await.unwrap(), 5);
+    assert_eq!(cat.idem_sweep(64).await.unwrap(), 0);
     assert_eq!(present(&cat, all.iter().copied()).await, vec![200, 201]);
 }
 
 #[tokio::test]
 async fn an_apply_answers_without_sweeping_and_the_callers_sweep_takes_16() {
     let cat = catalogue();
-    let now = UnixMs(T0.0 + 10 * RETENTION_MS);
+    let base = wall_ms() - 10_000_000;
     for key in 0..20u8 {
-        expiring_row(&cat, key, now.0 - 100 + i64::from(key)).await;
+        expiring_row(&cat, key, base + i64::from(key)).await;
     }
     let s = scope(250);
-    let rid = fresh(&cat, &s, 9, now).await;
+    let rid = fresh(&cat, &s, 9).await;
     let b = bucket("sweeper", TENANT, 1);
     assert_eq!(
-        cat.bucket_create_once(&once(s, 9, rid, &b, now), &b)
+        cat.bucket_create_once(&once(s, 9, rid, &b), &b)
             .await
             .unwrap(),
         OnceOutcome::Applied
@@ -529,7 +628,7 @@ async fn an_apply_answers_without_sweeping_and_the_callers_sweep_takes_16() {
     assert_eq!(rows(&cat).await, 21);
     // The caller's sweep after the answer: 16 rows, the oldest.
     assert_eq!(idem::SWEEP_LIMIT, 16);
-    assert_eq!(cat.idem_sweep(now, 16).await.unwrap(), 16);
+    assert_eq!(cat.idem_sweep(16).await.unwrap(), 16);
     assert_eq!(present(&cat, 0..20).await, (16..20).collect::<Vec<_>>());
     assert_eq!(rows(&cat).await, 5);
 }
@@ -543,29 +642,93 @@ async fn the_sweep_skips_a_locked_row_without_waiting() {
 
     let cat = catalogue();
     let Some(pg) = cat.sql.postgres() else { return };
-    let now = T0.0 + 10 * RETENTION_MS;
+    let base = wall_ms() - 10_000_000;
     for key in 0..3u8 {
-        expiring_row(&cat, key, now - 10 + i64::from(key)).await;
+        expiring_row(&cat, key, base + i64::from(key)).await;
     }
     let held = pg.client().await.unwrap();
     held.batch_execute("BEGIN").await.unwrap();
     held.execute(
         "SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = $1 FOR UPDATE",
-        &[&Scope::new(TENANT, None, &[0; 32]).hex()],
+        &[&scope(0).hex()],
     )
     .await
     .unwrap();
     let started = Instant::now();
     // The oldest row is held: the sweep takes the other two and does not
     // wait (a wait would end at the batch's 2 s lock timeout as an error).
-    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 2);
+    assert_eq!(cat.idem_sweep(64).await.unwrap(), 2);
     let took = started.elapsed();
     assert!(took < Duration::from_millis(1_500), "{took:?}");
     assert_eq!(present(&cat, 0..3).await, vec![0]);
     held.batch_execute("COMMIT").await.unwrap();
-    assert_eq!(cat.idem_sweep(UnixMs(now), 64).await.unwrap(), 1);
+    assert_eq!(cat.idem_sweep(64).await.unwrap(), 1);
     assert_eq!(present(&cat, 0..3).await, Vec::<u8>::new());
     println!("sweep with the oldest row held: 2 deleted in {took:?}, then 1");
+}
+
+/// On PostgreSQL the stamp is read after the batch's W1 lock wait: a batch
+/// that queued behind another writer keeps its full 24 h from when it ran.
+#[cfg(feature = "testkit-pg")]
+#[tokio::test]
+async fn the_stamp_is_read_after_the_write_lock_wait() {
+    use std::time::Duration;
+
+    let cat = catalogue();
+    let Some(pg) = cat.sql.postgres() else { return };
+    let key = cat.sql.postgres_lock_key().unwrap();
+    let holder = pg.client().await.unwrap();
+    holder
+        .execute("SELECT pg_advisory_lock($1)", &[&key])
+        .await
+        .unwrap();
+    let s = scope(16);
+    let rid = fresh(&cat, &s, 9).await;
+    let b = bucket("queued", TENANT, 1);
+    let b_once = once(s, 9, rid, &b);
+    let watcher = pg.client().await.unwrap();
+    let attempt = cat.bucket_create_once(&b_once, &b);
+    let release = async {
+        let mut waited = false;
+        for _ in 0..100 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'advisory' \
+                     AND datname = current_database()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n > 0 {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Hold a while longer, then let the batch run.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let released_at = wall_ms();
+        holder
+            .execute("SELECT pg_advisory_unlock($1)", &[&key])
+            .await
+            .unwrap();
+        (waited, released_at)
+    };
+    let (outcome, (waited, released_at)) = tokio::join!(attempt, release);
+    assert!(waited, "the batch never queued on the write lock");
+    assert_eq!(outcome.unwrap(), OnceOutcome::Applied);
+    let (applied, expires) = stamps(&cat, &s).await;
+    // One clock on one host; a few ms for the rounding to whole ms.
+    assert!(
+        applied >= released_at - 5,
+        "stamped {applied}, released {released_at}"
+    );
+    assert_eq!(expires - applied, RETENTION_MS);
+    println!(
+        "write lock held 500 ms past the queue: stamped {} ms after the release",
+        applied - released_at
+    );
 }
 
 /// Two identical calls: both admitted, then both applied at once. On
@@ -592,7 +755,7 @@ async fn concurrent_identical_creates_make_one_bucket() {
             },
         ];
         // The barrier: both are admitted before either applies.
-        let rids = [fresh(&cat, &s, 9, T0).await, fresh(&cat, &s, 9, T0).await];
+        let rids = [fresh(&cat, &s, 9).await, fresh(&cat, &s, 9).await];
         let tries: Vec<Bucket> = (0..2u8)
             .map(|i| {
                 bucket(
@@ -602,7 +765,7 @@ async fn concurrent_identical_creates_make_one_bucket() {
                 )
             })
             .collect();
-        let onces: Vec<Once> = (0..2).map(|i| once(s, 9, rids[i], &tries[i], T0)).collect();
+        let onces: Vec<Once> = (0..2).map(|i| once(s, 9, rids[i], &tries[i])).collect();
         let outcomes = join_all((0..2).map(|i| cat.bucket_create_once(&onces[i], &tries[i]))).await;
         let outcomes: Vec<OnceOutcome> = outcomes.into_iter().map(Result::unwrap).collect();
         let winner = match outcomes.as_slice() {
@@ -659,8 +822,9 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
         let a = bucket(&name, TENANT, key);
         let b = bucket(&name, TENANT, key.wrapping_add(10));
         let rid_a = Rid::from_bytes([key; 16]);
-        let rid_b = fresh(&cat, &s, 9, T0).await;
+        let rid_b = fresh(&cat, &s, 9).await;
 
+        let now = wall_ms();
         let held = pg.client().await.unwrap();
         held.batch_execute("BEGIN").await.unwrap();
         held.execute(
@@ -671,8 +835,8 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
                 &"09".repeat(32),
                 &rid_a.hex(),
                 &answer(&a).body(),
-                &T0.0,
-                &(T0.0 + RETENTION_MS),
+                &now,
+                &(now + RETENTION_MS),
             ],
         )
         .await
@@ -680,12 +844,12 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
         held.execute(
             "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
              VALUES ($1,$2,$3,$4,1,0,$5)",
-            &[&a.id.as_str(), &name, &TENANT, &a.bdk_wrapped, &T0.0],
+            &[&a.id.as_str(), &name, &TENANT, &a.bdk_wrapped, &CREATED.0],
         )
         .await
         .unwrap();
 
-        let b_once = once(s, 9, rid_b, &b, T0);
+        let b_once = once(s, 9, rid_b, &b);
         let watcher = pg.client().await.unwrap();
         let attempt_b = cat.bucket_create_once(&b_once, &b);
         let release = async {
@@ -737,8 +901,9 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
 }
 
 /// On PostgreSQL the name can be taken by a transaction that commits while
-/// this batch runs: the name was free when the batch looked, the insert
-/// then waits and changes nothing. The batch must still be refused.
+/// this batch runs: the batch's insert then waits and changes nothing. The
+/// batch must be refused, also when that other row has this very id: only
+/// a row this batch inserted counts.
 #[cfg(feature = "testkit-pg")]
 #[tokio::test]
 async fn a_name_taken_while_the_batch_waits_refuses_it() {
@@ -746,61 +911,68 @@ async fn a_name_taken_while_the_batch_waits_refuses_it() {
 
     let cat = catalogue();
     let Some(pg) = cat.sql.postgres() else { return };
-    let theirs = bucket("taken-meanwhile", OTHER_TENANT, 30);
-    let held = pg.client().await.unwrap();
-    held.batch_execute("BEGIN").await.unwrap();
-    held.execute(
-        "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
-         VALUES ($1,$2,$3,$4,1,0,$5)",
-        &[
-            &theirs.id.as_str(),
-            &theirs.name,
-            &OTHER_TENANT,
-            &theirs.bdk_wrapped,
-            &T0.0,
-        ],
-    )
-    .await
-    .unwrap();
-    let s = scope(12);
-    let rid = fresh(&cat, &s, 9, T0).await;
-    let mine = bucket("taken-meanwhile", TENANT, 31);
-    let mine_once = once(s, 9, rid, &mine, T0);
-    let watcher = pg.client().await.unwrap();
-    let attempt = cat.bucket_create_once(&mine_once, &mine);
-    let release = async {
-        let mut waited = false;
-        for _ in 0..100 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory' \
-                     AND datname = current_database() AND query LIKE 'INSERT INTO buckets%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n > 0 {
-                waited = true;
-                break;
+    for (case, same_id) in [(0u8, false), (1, true)] {
+        let name = format!("taken-meanwhile-{case}");
+        let theirs = bucket(&name, OTHER_TENANT, 30 + case);
+        let mine = if same_id {
+            Bucket {
+                owner: TENANT.into(),
+                ..theirs.clone()
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        held.batch_execute("COMMIT").await.unwrap();
-        waited
-    };
-    let (outcome, waited) = tokio::join!(attempt, release);
-    assert!(waited, "the bucket insert never waited on the other name");
-    assert_eq!(outcome.unwrap(), OnceOutcome::Refused);
-    assert_eq!(rows(&cat).await, 0);
-    assert_eq!(
-        cat.bucket_by_name("taken-meanwhile")
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        theirs.id
-    );
-    println!("name taken while the batch waited: Refused, no row");
+        } else {
+            bucket(&name, TENANT, 40 + case)
+        };
+        let held = pg.client().await.unwrap();
+        held.batch_execute("BEGIN").await.unwrap();
+        held.execute(
+            "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
+             VALUES ($1,$2,$3,$4,1,0,$5)",
+            &[
+                &theirs.id.as_str(),
+                &theirs.name,
+                &OTHER_TENANT,
+                &theirs.bdk_wrapped,
+                &CREATED.0,
+            ],
+        )
+        .await
+        .unwrap();
+        let s = scope(20 + case);
+        let rid = fresh(&cat, &s, 9).await;
+        let mine_once = once(s, 9, rid, &mine);
+        let watcher = pg.client().await.unwrap();
+        let attempt = cat.bucket_create_once(&mine_once, &mine);
+        let release = async {
+            let mut waited = false;
+            for _ in 0..100 {
+                let n: i64 = watcher
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory' \
+                         AND datname = current_database() AND query LIKE 'INSERT INTO buckets%'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if n > 0 {
+                    waited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            held.batch_execute("COMMIT").await.unwrap();
+            waited
+        };
+        let (outcome, waited) = tokio::join!(attempt, release);
+        assert!(
+            waited,
+            "case {case}: the bucket insert never waited on the other name"
+        );
+        assert_eq!(outcome.unwrap(), OnceOutcome::Refused, "case {case}");
+        assert_eq!(present(&cat, [20 + case]).await, Vec::<u8>::new());
+        let there = cat.bucket_by_name(&name).await.unwrap().unwrap();
+        assert_eq!(there.owner, OTHER_TENANT);
+        println!("name taken while the batch waited (same id: {same_id}): Refused, no row");
+    }
 }
