@@ -332,6 +332,11 @@ mod tests {
         ));
         assert!(lib.contains("Dispatch::S3 => http::to_s3_request(req),"));
         assert!(!lib.contains("Dispatch::Refused => {}"));
+        // The conversion arm is the only place a refused entry is handled,
+        // and no answer of its own is built: an early return, logged or
+        // not, would bypass the request log.
+        assert_eq!(lib.matches("Dispatch::Refused").count(), 1);
+        assert_eq!(lib.matches("refused_response()").count(), 0);
     }
 
     #[test]
