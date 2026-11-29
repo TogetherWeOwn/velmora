@@ -818,6 +818,22 @@ async fn a_body_is_bounded_and_must_be_json() {
     let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "bad_request");
     assert_eq!(polled.get(), 2);
+    // A chunk that crosses the bound by more than one byte: received
+    // whole, refused, and nothing after it is read.
+    polled.set(0);
+    let req = watched(
+        None,
+        vec![vec![b' '; max - 10], vec![b' '; 20], vec![b' '; 1]],
+    );
+    let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
+    assert_eq!(answer.code, "bad_request");
+    assert_eq!(polled.get(), 2);
+    // Exactly the bound in chunks is still a body.
+    polled.set(0);
+    let mut chunks = vec![b"{\"p\":\"".to_vec(), vec![b'x'; max - 8]];
+    chunks.push(b"\"}".to_vec());
+    let got = admit(&fx.plane(), &hashes(), watched(None, chunks)).await;
+    assert_eq!(admitted(got.map_err(|e| e.0)).body.len(), max);
 
     // A call that takes no body does not read one.
     polled.set(0);

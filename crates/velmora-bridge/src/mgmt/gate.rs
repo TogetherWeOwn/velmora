@@ -105,10 +105,13 @@ impl MgmtConfig {
         MgmtConfig::from_parts(get(SWITCH), get)
     }
 
-    /// From the value of [`SWITCH`] (a var) and a reader of the Worker's
-    /// secrets, which the token digests are read from and nothing else:
-    /// a digest set in `[vars]` would sit in the deployed configuration
-    /// in the clear.
+    /// From the value of [`SWITCH`] (a var) and a reader of the token
+    /// digests. **Deployment constraint:** the digests are provisioned as
+    /// Worker secrets (`wrangler secret put`, the value on stdin), never in
+    /// `[vars]`, where they would sit in the deployed configuration in the
+    /// clear. The runtime cannot tell the two apart (a secret and a var are
+    /// the same string binding), so the constraint is held by the
+    /// configuration: no `wrangler.toml` table names them (a test checks).
     pub fn from_parts(
         switch: Option<String>,
         secret: impl Fn(&str) -> Option<String>,
@@ -358,9 +361,12 @@ fn active(tenant: Tenant, call: &Call) -> Result<Tenant, Code> {
     }
 }
 
-/// The body of a call that takes one: at most [`MAX_REQUEST_BYTES`], read
-/// no further than one byte past it (a declared length over it is refused
-/// unread), JSON, and an object at the top. Anything else is
+/// The body of a call that takes one: at most [`MAX_REQUEST_BYTES`], JSON,
+/// and an object at the top. A declared length over the bound is refused
+/// unread. Otherwise the body is read chunk by chunk and refused at the
+/// first chunk that would take it past the bound: that chunk is received
+/// (the runtime hands chunks out whole) but never kept, and nothing after
+/// it is read. Anything else is
 /// `bad_request`. The bytes are returned as they came, for the handler
 /// to deserialize.
 pub async fn object_body(body: Body) -> Result<Vec<u8>, Code> {
@@ -395,8 +401,10 @@ async fn read_bounded(body: Body, max: usize) -> Result<Vec<u8>, Code> {
 mod tests {
     use crate::mgmt::token::{CONFIRMED_HASHES, STANDARD_HASHES};
 
-    /// The Worker reads the token digests as secrets only, and no
-    /// configuration sets them as a var.
+    /// The token digests reach the gate only through the Worker's secret
+    /// reader, and no configuration sets them as a var. The second half is
+    /// the guarantee: at runtime a var of the same name would pass the
+    /// reader too.
     #[test]
     fn the_token_digests_are_secrets_only() {
         let worker = include_str!("../../../../workers/s3-bridge/src/mgmt.rs");

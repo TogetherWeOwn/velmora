@@ -163,12 +163,16 @@ impl fmt::Debug for Presented {
 }
 
 impl Presented {
-    /// The token of an `Authorization` value: `Bearer ` and a token of
-    /// [`TOKEN_LEN`] printable ASCII bytes with no space. `None` for any
+    /// The token of an `Authorization` value: the scheme `Bearer` in any
+    /// case (scheme names are case-insensitive), one space, and a token of
+    /// [`TOKEN_LEN`] printable ASCII bytes with no space, taken as sent. `None` for any
     /// other value, and for none. A header sent twice arrives joined by
     /// `, ` and so is no token.
     pub fn from_authorization(value: Option<&str>) -> Option<Presented> {
-        let token = value?.strip_prefix("Bearer ")?;
+        let (scheme, token) = value?.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
         if !TOKEN_LEN.contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return None;
         }
@@ -407,12 +411,16 @@ mod tests {
     fn a_token_is_bearer_and_printable_within_its_length() {
         let ok = "a".repeat(*TOKEN_LEN.start());
         assert!(Presented::from_authorization(Some(&format!("Bearer {ok}"))).is_some());
+        // The scheme in any case; the token as sent.
+        for scheme in ["bearer", "BEARER", "BeArEr"] {
+            let lower = Presented::from_authorization(Some(&format!("{scheme} {ok}"))).unwrap();
+            assert_eq!(lower.digest_hex(), hex(&Sha256::digest(ok.as_bytes())));
+        }
         let longest = "a".repeat(*TOKEN_LEN.end());
         assert!(Presented::from_authorization(Some(&format!("Bearer {longest}"))).is_some());
         for bad in [
             None,
             Some(String::new()),
-            Some(format!("bearer {ok}")),
             Some(format!("Basic {ok}")),
             Some(format!("Bearer  {ok}")),
             Some(format!("Bearer {}", "a".repeat(TOKEN_LEN.start() - 1))),

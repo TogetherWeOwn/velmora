@@ -33,9 +33,11 @@ async fn serve(req: Request, env: &Env) -> Served {
         answer,
         route: "-".to_string(),
     };
-    // No I/O. The switch is a var; the token digests are read as Worker
-    // secrets only (`env.secret`), never from `[vars]`. A refused value
-    // names its variable only.
+    // No I/O. The switch is a var. The token digests are a deployment
+    // constraint: set as Worker secrets (`wrangler secret put`), never in
+    // `[vars]`, which no `wrangler.toml` table does (a test checks).
+    // `env.secret` cannot enforce it: a var of the same name is the same
+    // string binding. A refused value names its variable only.
     let switch = crate::env::lookup(env, SWITCH);
     let secret = |name: &str| env.secret(name).ok().map(|s| s.to_string());
     let config = match MgmtConfig::from_parts(switch, secret) {

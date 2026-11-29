@@ -9,7 +9,9 @@
 //!   answers `400 bad_request` wherever it is sent. The plane records it
 //!   with what the call writes. In the initial release it is not resolved
 //!   to a principal: the plane authorizes per tenant (the tenant in the
-//!   path exists and is `active`, and the token class is the call's), and
+//!   path exists and is `active`, and the token's class carries the
+//!   call's scope; the confirmed token carries every scope the standard
+//!   one does, so it is accepted on standard calls too), and
 //!   `acting_principal_unknown` and `acting_principal_inactive` are not
 //!   answered. The caller has authenticated the member and chosen the
 //!   tenant they act for.
