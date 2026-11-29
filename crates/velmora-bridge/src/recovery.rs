@@ -398,6 +398,13 @@ pub const TENANT_CREATED_PREFIX: &str = "m/tc/";
 /// [`RECORD_PREFIX`] for the same reasons.
 pub const TOKEN_DISABLED_PREFIX: &str = "m/td/";
 
+/// Owner changes: `m/oc/` + a sequence number, the request's digest and
+/// a nonce ([`crate::reassign`]). It lies under [`RECORD_PREFIX`], so no
+/// delete removes one and the recovery copy carries it, and none of the
+/// record kinds a replay of objects reads match it. It sorts after the
+/// tombstones (`m/del/`) and before the tenant layout ([`TENANT_DIR`]).
+pub const OWNER_CHANGE_PREFIX: &str = "m/oc/";
+
 /// Longest access key id the admin API takes (the ones it mints have 20
 /// characters).
 pub const MAX_KEY_ID_LEN: usize = 128;

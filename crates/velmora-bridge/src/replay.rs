@@ -66,7 +66,7 @@ use crate::ports::{
 use crate::recovery::{
     read_article_plan, read_segment, read_stored_generation, read_tombstone, record_name,
     start_after, ExtentRecord, GenerationHead, Layout, PlanRead, StoredGeneration, Unpublished,
-    GENERATION_PREFIX, MAX_SEGMENTS, TOMBSTONE_PREFIX,
+    GENERATION_PREFIX, MAX_SEGMENTS, OWNER_CHANGE_PREFIX, TOMBSTONE_PREFIX,
 };
 use crate::types::{
     ArticleRow, ArticleState, BridgeError, BucketId, ByteSpan, ExtentId, ExtentPlacement,
@@ -338,6 +338,11 @@ pub struct ReplayReport {
     pub tombstones: u32,
     /// Tombstones that removed a live object.
     pub deleted: u32,
+    /// Owner change records applied (`m/oc/`, [`crate::reassign`]).
+    /// Left out of the report while 0, so a replay without any reads as
+    /// one of a build from before them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub owner_changes: u32,
     /// Refused, and nothing is missing: a newer live generation of the
     /// key holds the same extents in the same order. A Complete that
     /// was sent again after an unanswered one leaves two records of one
@@ -1157,6 +1162,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         limits: ReplayLimits,
         report: &mut ReplayReport,
     ) -> Result<Option<ReplayCursor>> {
+        // The owner changes follow the tombstones in the same phase:
+        // their names sort after every tombstone name.
+        if cursor.after.as_str() >= OWNER_CHANGE_PREFIX {
+            return self
+                .replay_owner_changes(cursor, limits.records, report)
+                .await;
+        }
         let names = self
             .listed(TOMBSTONE_PREFIX, &cursor.after, limits.records, report)
             .await?;
@@ -1198,6 +1210,72 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             cursor = finished(cursor, flat);
         }
         if names.len() as u64 == u64::from(limits.records) {
+            return Ok(Some(cursor));
+        }
+        // Every owner change record, from the first, after the
+        // generations and tombstones, within what is left of the call.
+        let cursor = ReplayCursor {
+            after: OWNER_CHANGE_PREFIX.to_owned(),
+            extent: 0,
+            name: String::new(),
+            ..cursor
+        };
+        let left = limits.records - names.len() as u32;
+        self.replay_owner_changes(cursor, left, report).await
+    }
+
+    /// The owner change records after the cursor, in name order, which
+    /// is the order the catalogue committed them in
+    /// ([`crate::reassign`]). A record at or below the catalogue's own
+    /// sequence number is skipped: the catalogue holds it already (it
+    /// committed before the export or the restore point), or it can
+    /// never commit; applying it again would remove grants made after
+    /// it. Every other one is applied, whatever the restore point, so
+    /// the last one of an object stands, as it does in the catalogue;
+    /// a catalogue rebuilt from the records alone (sequence number 0)
+    /// gets them all. A withdrawn record is skipped. They come after the
+    /// generations, whose records give a bucket they create the owner
+    /// it had when they were written.
+    async fn replay_owner_changes(
+        &self,
+        mut cursor: ReplayCursor,
+        limit: u32,
+        report: &mut ReplayReport,
+    ) -> Result<Option<ReplayCursor>> {
+        let names = self
+            .safety
+            .list(OWNER_CHANGE_PREFIX, &cursor.after, limit)
+            .await?;
+        // Once a page: each record applied raises it, and the batch of
+        // each is guarded by it as well.
+        let held = self.catalog.owner_change_seq().await?;
+        for name in &names {
+            let below =
+                crate::reassign::parse_record_name(name).is_some_and(|(seq, _)| seq <= held);
+            if !below {
+                match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
+                    Ok(Some(change)) => {
+                        if self.catalog.replay_owner_change(&change).await? {
+                            report.owner_changes += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
+                    // The call ends here, with it reported: no record
+                    // after it is applied in this call. A call that fails
+                    // after a later record raised the sequence number
+                    // would otherwise be sent again with that number
+                    // above this record, which would then be skipped
+                    // unread, and not reported.
+                    Err(_) => {
+                        report.unreadable.push(name.clone());
+                        return Ok(Some(finished(cursor, name)));
+                    }
+                }
+            }
+            cursor = finished(cursor, name);
+        }
+        if names.len() as u64 == u64::from(limit) {
             return Ok(Some(cursor));
         }
         Ok(Some(ReplayCursor {
