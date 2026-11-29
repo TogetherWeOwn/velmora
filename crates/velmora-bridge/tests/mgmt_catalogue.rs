@@ -963,6 +963,49 @@ async fn tenant_create_refuses_a_colliding_id_before_recording() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn tenant_create_refuses_when_catalogue_returns_none() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "workspace-missing-row";
+    let id = tenant_id_for(reference).unwrap();
+    assert!(cat.tenant_get(&id).await.unwrap().is_none());
+    assert!(cat
+        .tenant_by_external_ref(reference)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Suppress only this insert without a SQL error or a competing row.
+    // Both lookups miss, so zero changed rows maps to catalogue None.
+    cat.sql.fixture_script(cat.sql.fixture(
+        "CREATE TRIGGER suppress_tenant_insert BEFORE INSERT ON tenants \
+         WHEN NEW.external_ref = 'workspace-missing-row' BEGIN SELECT RAISE(IGNORE); END;",
+        "CREATE FUNCTION suppress_tenant_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN NULL; END $$; \
+         CREATE TRIGGER suppress_tenant_insert BEFORE INSERT ON tenants FOR EACH ROW \
+         WHEN (NEW.external_ref = 'workspace-missing-row') EXECUTE FUNCTION suppress_tenant_insert();",
+    )).unwrap();
+
+    let logged = Cell::new(None);
+    let refused = gate::serve(
+        &plane(&cat, &safety),
+        &config(),
+        create_request(reference, "request-one"),
+        NOW,
+        &TestKek::new(),
+        |event| logged.set(Some(event)),
+    )
+    .await
+    .answer;
+    // The record proves this went past the pre-read collision check.
+    assert_eq!(safety.keys(), [tenancy::tenant_record_key(&id)]);
+    assert!(cat.tenant_get(&id).await.unwrap().is_none());
+    assert_eq!((refused.status, refused.code), (500, "internal_error"));
+    assert_eq!(body(&refused), json!({"code": "internal_error"}));
+    assert_eq!(logged.get(), Some("mgmt_tenant_id_conflict"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
     let cat = fixture().await;
     let example = &examples::EXAMPLES[0];

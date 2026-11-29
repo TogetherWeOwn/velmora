@@ -6,9 +6,11 @@
 //!   ([`crate::ids::valid_owner_ref`]). Required on every write except
 //!   tenant create and a principal create with an empty grant list, and
 //!   on `objects/list` and `objects/presign`. A value of another form
-//!   answers `400 bad_request` wherever it is sent. The plane records it
-//!   with what the call writes. In the initial release it is not resolved
-//!   to a principal: the plane authorizes per tenant (the tenant in the
+//!   answers `400 bad_request` wherever it is sent. The plane validates it;
+//!   only recovery records whose schema carries it keep it. The v1 tenant
+//!   create record does not store it. `kofra-api` owns the customer-facing
+//!   audit. In the initial release it is not resolved to a principal: the
+//!   plane authorizes per tenant (the tenant in the
 //!   path exists and is `active`, and the token's class carries the
 //!   call's scope; the confirmed token carries every scope the standard
 //!   one does, so it is accepted on standard calls too), and
