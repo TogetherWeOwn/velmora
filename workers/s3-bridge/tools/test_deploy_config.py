@@ -1012,6 +1012,56 @@ class ScrubSettingsTest(GeneratorCase):
                     self.refused(env, "the prod section of the shipped file sets a scrub or fence setting", doctored)
 
 
+class ManagementEntryTest(GeneratorCase):
+    switch = "VELMORA_MGMT_ENTRY"
+    log = "management entry in the generated config: "
+
+    def test_the_step_uses_the_production_variable(self):
+        self.assertEqual(self.step.env.get(self.switch), "vars.VELMORA_MGMT_ENTRY")
+
+    def test_unset_or_empty_preserves_the_baseline_bytes(self):
+        for env in ({}, {self.switch: ""}):
+            with self.subTest(env=env):
+                out, written = self.ok(env)
+                self.assertEqual(written, without_switches(self.shipped))
+                self.assertIn(self.log + "off (unset)", out.splitlines())
+
+    def test_on_adds_only_the_prod_vars_binding(self):
+        out, written = self.ok({self.switch: "on"})
+        config = tomllib.loads(written.decode("utf-8"))
+        self.assertEqual(config["vars"].get("MGMT_ENTRY"), "on")
+        self.assertEqual(written.replace(b'\nMGMT_ENTRY = "on"\n', b"\n", 1), without_switches(self.shipped))
+        self.assertIn(self.log + "on", out.splitlines())
+
+    def test_explicit_off_writes_off(self):
+        out, written = self.ok({self.switch: "off"})
+        config = tomllib.loads(written.decode("utf-8"))
+        self.assertEqual(config["vars"].get("MGMT_ENTRY"), "off")
+        self.assertEqual(written.replace(b'\nMGMT_ENTRY = "off"\n', b"\n", 1), without_switches(self.shipped))
+        self.assertIn(self.log + "off", out.splitlines())
+
+    def test_invalid_values_are_refused_without_echoing_them(self):
+        for value in ("invalid-management-setting", "ON", " on", "off ", "\n"):
+            with self.subTest(value=value):
+                err = self.refused({self.switch: value}, "VELMORA_MGMT_ENTRY must be unset, on or off")
+                self.assertNotIn("invalid-management-setting", err)
+
+    def test_on_requires_pg_in_the_generated_prod_vars(self):
+        for backend in (None, "d1", "d1-frozen", "pg-frozen"):
+            with self.subTest(backend=backend):
+                assignment = "\n" if backend is None else f'\nCATALOG_BACKEND = "{backend}"\n'
+                doctored = self.shipped.replace('\nCATALOG_BACKEND = "pg"\n', assignment, 1)
+                self.assertNotEqual(doctored, self.shipped)
+                # An environment value alone must not satisfy the guard.
+                self.refused({self.switch: "on", "CATALOG_BACKEND": "pg"},
+                             "VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg", doctored)
+                self.ok({self.switch: "off"}, doctored)
+
+    def test_a_shipped_binding_cannot_enable_the_switch_by_default(self):
+        doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', '"MGMT_ENTRY" = "on"')
+        self.refused({}, "the prod section of the shipped file sets MGMT_ENTRY", doctored)
+
+
 class HyperdriveTest(GeneratorCase):
     def with_catalog_backend(self, value=None):
         # Use explicit fixtures even when the shipped config selects a backend.

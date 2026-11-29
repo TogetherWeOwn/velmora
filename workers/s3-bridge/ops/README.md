@@ -1033,6 +1033,27 @@ for bearer-token CreateBucket and DeleteBucket requests.
 To remove a host, remove its entry from `VELMORA_S3_HOSTS`, let CI deploy
 successfully, then detach the Custom Domain.
 
+## Management plane
+
+The management plane is off by default and only reachable through a service
+binding to `MgmtEntry`. Enabling it requires production `CATALOG_BACKEND = "pg"`.
+
+1. Set the Worker secrets `MGMT_TOKEN_SHA256_STANDARD` and
+   `MGMT_TOKEN_SHA256_CONFIRMED` with `wrangler secret put`, using the
+   production Worker config and supplying each value on stdin. Use one
+   64-character lowercase SHA-256 hex digest for the corresponding token
+   class, or two comma-separated digests (no spaces) during rotation.
+   Do not put the hashes in CI variables or pass them on the command line.
+2. Set `VELMORA_MGMT_ENTRY=on` in the GitHub Actions `production`
+   environment and deploy.
+3. Through the `MgmtEntry` service binding, send an unauthenticated request
+   to a management route (for example, `GET /v1/tenants/<tenant-id>` without
+   an `Authorization` header). Expect HTTP 401 or 403, not 503.
+
+To turn it off, set `VELMORA_MGMT_ENTRY=off` and redeploy. This writes
+`MGMT_ENTRY = "off"`; leaving the variable unset adds no binding. Do not
+create a Worker secret named `MGMT_ENTRY`.
+
 ## Client settings
 
 For browser uploads on a CORS-enabled endpoint, see [S3 bucket CORS](../../../docs/s3-compatibility.md).
