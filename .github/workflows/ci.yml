@@ -572,9 +572,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Matches the locked workers-rs 0.8.7 and wrangler.toml [build].
-      - name: Install pinned worker-build 0.8.7
-        run: cargo install --locked worker-build --version 0.8.7
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
       - name: Test the wasm section stripper
         working-directory: workers/s3-bridge
@@ -737,9 +734,6 @@ jobs:
         if: steps.script.outputs.present == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install pinned worker-build 0.8.7
-        if: steps.script.outputs.present == 'true'
-        run: cargo install --locked worker-build --version 0.8.7
       - name: Install pinned aws-cli 2.31.23
         if: steps.script.outputs.present == 'true'
         run: |
@@ -900,10 +894,6 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
           rustup default stable
-      # Matches the locked workers-rs 0.8.7 and wrangler.toml [build].
-      - name: Install pinned worker-build 0.8.7
-        if: steps.fresh.outputs.fresh == 'true'
-        run: cargo install --locked worker-build --version 0.8.7
       # The same build as the worker-build job (bundle.sh), and the same
       # size check (Cloudflare's 64 MiB limit), here on the bundle that ships.
       - name: Build the Worker bundle
