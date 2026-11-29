@@ -653,6 +653,14 @@ dataset = "velmora_requests_dev"
 binding = "SELF"
 service = "velmora-s3-dev"
 
+# Local slice only (e2e/body-probe.mjs, step 0-mgmt): the management entry
+# point as a caller's binding reaches it. Nothing else reads this binding,
+# and no production table binds MgmtEntry.
+[[env.dev.services]]
+binding = "MGMT_PROBE"
+service = "velmora-s3-dev"
+entrypoint = "MgmtEntry"
+
 # The permit gate, declared and bound in dev (the CI end-to-end run
 # takes its permits from it with PERMITS = "do"). Production declares
 # and binds the class above [[d1_databases]] (see the comment there).

@@ -2474,6 +2474,7 @@ dependencies = [
  "tokio-postgres",
  "velmora",
  "velmora-bridge",
+ "velmora-mgmt-types",
  "velmora-s3-proto",
  "velmora-test-nntp",
  "zeroize",

@@ -32,9 +32,11 @@
 //! (`data.bucket_id`, `data.bucket`).
 //!
 //! **Who acts.** [`headers::ACTING_OWNER_REF`] names the member; the plane
-//! resolves it to a principal. The plane takes grants, never a role:
-//! the caller maps a role to a grant list. A grant asked for with the
-//! header must be held by the acting principal (`403 grant_not_held`).
+//! checks its form and records it, and in the initial release does not
+//! resolve it to a principal (see [`headers`]). The plane takes grants,
+//! never a role: the caller maps a role to a grant list. Once principals
+//! are served, a grant asked for with the header must be held by the
+//! acting principal (`403 grant_not_held`).
 //!
 //! **Idempotency.** See [`idem`]: the scope, the fingerprint, and which
 //! store keeps a key for which call. A replay never returns a secret: a

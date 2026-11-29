@@ -14,10 +14,17 @@
 //   is reached only through a service binding that names it
 //   (`entrypoint = "DavEntry"`), which only the WebDAV gateway has. It
 //   sets the marker to `webdav`.
+// - `MgmtEntry`: the management plane (`/v1`), the same way: no route, no
+//   custom domain, no workers.dev URL, reached only through a service
+//   binding that names it (`entrypoint = "MgmtEntry"`). It sets the marker
+//   to `mgmt`; the Rust Worker then answers the request with the
+//   management plane and never with the S3 handler. The plane is off
+//   until `MGMT_ENTRY = "on"`.
 //
 // The Rust side (crates/velmora-bridge/src/entry.rs) admits app passwords
-// only with the marker, and S3 keys only without it, and counts the
-// marker only on a request that carries no header the edge adds.
+// only with the WebDAV marker, S3 keys only without a marker and no key
+// with the management marker, and counts a marker only on a request that
+// carries no header the edge adds.
 //
 // This module exports entrypoints and the Rust Worker's classes only: the
 // runtime takes every export of the main module for an entrypoint (a
@@ -25,7 +32,7 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Bridge from "./build/index.js";
-import { marked, WEBDAV } from "./entry-marker.mjs";
+import { marked, MGMT, WEBDAV } from "./entry-marker.mjs";
 
 // Durable Object classes and the other named exports of the Rust Worker.
 export * from "./build/index.js";
@@ -47,5 +54,11 @@ export default class extends WorkerEntrypoint {
 export class DavEntry extends WorkerEntrypoint {
   fetch(request) {
     return new Bridge(this.ctx, this.env).fetch(marked(request, WEBDAV));
+  }
+}
+
+export class MgmtEntry extends WorkerEntrypoint {
+  fetch(request) {
+    return new Bridge(this.ctx, this.env).fetch(marked(request, MGMT));
   }
 }
