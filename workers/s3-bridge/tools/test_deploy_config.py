@@ -802,6 +802,216 @@ class ReleaseAtVerifyTest(GeneratorCase):
                     self.refused({self.switch: value}, message, doctored)
 
 
+# The scrub's numeric settings, as the Worker names them.
+NUMBERS = (
+    "SCRUB_INTERVAL_DAYS",
+    "SCRUB_FULL_INTERVAL_DAYS",
+    "SCRUB_AGE_SAMPLE_PER_WEEK",
+    "SCRUB_REPAIRS_PER_RUN",
+)
+
+
+class ScrubSettingsTest(GeneratorCase):
+    """The scrub and its durability fence: seven production variables,
+    each one line in the prod [vars] table when set, nothing otherwise."""
+
+    # GitHub variable -> Worker variable.
+    names = {
+        "VELMORA_SCRUB": "SCRUB",
+        "VELMORA_EVICTION": "EVICTION",
+        "VELMORA_SCRUB_INTERVAL_DAYS": "SCRUB_INTERVAL_DAYS",
+        "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "SCRUB_FULL_INTERVAL_DAYS",
+        "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "SCRUB_AGE_SAMPLE_PER_WEEK",
+        "VELMORA_SCRUB_REPAIRS_PER_RUN": "SCRUB_REPAIRS_PER_RUN",
+        "VELMORA_D1_ROLLBACK_RETIRED": "D1_ROLLBACK_RETIRED",
+    }
+    log = "scrub and fence settings in the generated config: "
+    # The settings of the switch-on (no full read-back on a schedule, the
+    # weekly sample), in the order the lines are written.
+    on = {
+        "VELMORA_SCRUB": "on",
+        "VELMORA_SCRUB_INTERVAL_DAYS": "90",
+        "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off",
+        "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "16",
+        "VELMORA_SCRUB_REPAIRS_PER_RUN": "8",
+        "VELMORA_D1_ROLLBACK_RETIRED": "1",
+    }
+
+    def settings_of(self, written):
+        """The scrub settings of a generated file, and the file without them."""
+        config = tomllib.loads(written.decode("utf-8"))
+        found = {name: config["vars"].pop(name) for name in self.names.values() if name in config["vars"]}
+        return found, config
+
+    def test_the_step_uses_the_production_variables(self):
+        for name in self.names:
+            self.assertEqual(self.step.env.get(name), f"vars.{name}")
+
+    def test_the_shipped_file_sets_none_of_them(self):
+        prod = tomllib.loads(self.shipped)["vars"]
+        for name in self.names.values():
+            self.assertNotIn(name, prod)
+
+    def test_unset_empty_and_the_defaults_write_the_file_from_before(self):
+        defaults = {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "on"}
+        for name in self.names:
+            for value in (None, "", defaults.get(name, "")):
+                with self.subTest(name=name, value=value):
+                    out, written = self.ok({name: value})
+                    self.assertEqual(written, without_switches(self.shipped))
+                    self.assertIn(self.log + "none (scrub off, eviction on)", out.splitlines())
+
+    def test_the_switch_on_adds_one_line_each_after_release_at_verify(self):
+        out, written = self.ok(self.on)
+        text = written.decode("utf-8")
+        want = "\n".join(
+            ['RELEASE_AT_VERIFY = "off"']
+            + [f'{self.names[k]} = "{v}"' for k, v in self.on.items()]
+        )
+        self.assertEqual(text.count(want), 1, text)
+        found, rest = self.settings_of(written)
+        self.assertEqual(found, {self.names[k]: v for k, v in self.on.items()})
+        _, baseline = self.settings_of(without_switches(self.shipped))
+        self.assertEqual(rest, baseline, "nothing else changes")
+        summary = ", ".join(f"{self.names[k]}={v}" for k, v in self.on.items())
+        self.assertIn(self.log + summary, out.splitlines())
+
+    def test_each_step_of_the_fence_generates(self):
+        steps = [
+            # 1. Pause eviction and repairs (the scrub still off).
+            {"VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
+            # 3. The change, still paused.
+            {**self.on, "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
+            # 4. Eviction on, repairs restored.
+            self.on,
+            # Turning it off: step 3 with the scrub off.
+            {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0",
+             "VELMORA_D1_ROLLBACK_RETIRED": "1"},
+        ]
+        for env in steps:
+            with self.subTest(env=env):
+                _, written = self.ok(env)
+                found, _ = self.settings_of(written)
+                expected = {
+                    self.names[k]: v for k, v in env.items()
+                    if (k, v) not in (("VELMORA_SCRUB", "off"), ("VELMORA_EVICTION", "on"))
+                }
+                self.assertEqual(found, expected)
+
+    def test_bounds_are_the_workers(self):
+        accepted = {
+            "VELMORA_SCRUB_INTERVAL_DAYS": ("1", "30", "3650"),
+            "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("1", "90", "3650", "off"),
+            "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("0", "16", "1000"),
+            "VELMORA_SCRUB_REPAIRS_PER_RUN": ("0", "8", "10000"),
+        }
+        for name, values in accepted.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    found, _ = self.settings_of(self.ok({name: value})[1])
+                    self.assertEqual(found, {self.names[name]: value})
+        refused = {
+            "VELMORA_SCRUB_INTERVAL_DAYS": ("0", "3651", "off"),
+            "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("0", "3651", "never", "OFF"),
+            "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("1001", "off"),
+            "VELMORA_SCRUB_REPAIRS_PER_RUN": ("10001",),
+        }
+        malformed = ("-1", "+5", "090", " 90", "90 ", "9e1", "1.5", "90\n", "x")
+        for name, values in refused.items():
+            for value in values + malformed:
+                with self.subTest(name=name, value=value):
+                    self.refused({name: value}, f"{name} must be unset, or a whole number from")
+        for name, values, message in (
+            ("VELMORA_SCRUB", ("ON", "true", " on", "on\n", "1"), "VELMORA_SCRUB must be unset, off or on"),
+            ("VELMORA_EVICTION", ("off", "PAUSED", "paused "), "VELMORA_EVICTION must be unset, on or paused"),
+            ("VELMORA_D1_ROLLBACK_RETIRED", ("0", "true", "yes", " 1"), "VELMORA_D1_ROLLBACK_RETIRED must be unset or 1"),
+        ):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.refused({name: value}, message)
+
+    def test_the_numeric_bounds_are_the_bridges(self):
+        # The bounds `ScrubConfig::from_vars` parses each number with
+        # (`number_or(get, "NAME", default, (min, max))`, each bound a
+        # literal or a `pub const` of config.rs), read from the bridge's
+        # config.rs, against what the generator accepts. Every one of the
+        # four must be found in that shape: a bound written any other way
+        # (an expression, say) fails here rather than going unchecked.
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        consts = dict(re.findall(r"^pub const ([A-Z_]+): u32 = ([0-9_]+);$", config, re.M))
+
+        def number(word):
+            word = consts.get(word, word)
+            if not re.fullmatch(r"[0-9][0-9_]*", word):
+                self.fail(f"a number_or bound in config.rs is not a literal or a pub const: {word!r}")
+            return int(word.replace("_", ""))
+
+        bounds = {}
+        for name in NUMBERS:
+            m = re.search(
+                rf'number_or\(\s*get,\s*"{name}",\s*[^,]+,\s*\(\s*([A-Z_0-9]+),\s*([A-Z_0-9]+)\s*\)',
+                config)
+            self.assertIsNotNone(
+                m, f"config.rs parses {name} with number_or(get, \"{name}\", default, (min, max)) "
+                   "with literal or pub const bounds")
+            bounds[name] = tuple(map(number, m.groups()))
+        self.assertEqual(sorted(bounds), sorted(NUMBERS))
+        for name, (low, high) in bounds.items():
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                for ok in (low, high):
+                    found, _ = self.settings_of(self.ok({var: str(ok)})[1])
+                    self.assertEqual(found, {name: str(ok)})
+                if low > 0:
+                    self.refused({var: str(low - 1)}, f"{var} must be unset, or a whole number from")
+                self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
+
+    def test_off_is_refused_for_every_number_but_the_full_cadence(self):
+        # Only the full read-back has an `off`; the Worker refuses it for
+        # every other number (number_or parses digits only).
+        for name in NUMBERS:
+            if name == "SCRUB_FULL_INTERVAL_DAYS":
+                continue
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                self.refused({var: "off"}, f"{var} must be unset, or a whole number from")
+
+    def test_off_is_accepted_only_where_the_bridge_parses_it(self):
+        # The generator writes SCRUB_FULL_INTERVAL_DAYS = "off"; a Worker
+        # whose ScrubConfig::from_vars does not map it to no full cadence
+        # refuses its whole configuration. So the bridge of this tree must
+        # parse it, or this generator must not ship.
+        found, _ = self.settings_of(self.ok({"VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off"})[1])
+        self.assertEqual(found, {"SCRUB_FULL_INTERVAL_DAYS": "off"})
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        self.assertRegex(
+            config,
+            r'(?s)get\("SCRUB_FULL_INTERVAL_DAYS"\)[^;]*?Some\("off"\)\s*=>\s*None',
+            "config.rs does not parse SCRUB_FULL_INTERVAL_DAYS=off: merge the bridge change first",
+        )
+
+    def test_scrub_on_needs_postgres_and_the_d1_rollback_retired(self):
+        no_retired = {**self.on, "VELMORA_D1_ROLLBACK_RETIRED": None}
+        self.refused(no_retired, "VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
+        self.ok({"VELMORA_D1_ROLLBACK_RETIRED": "1"})
+        for backend, allowed in (("d1", False), ("d1-frozen", False), ("pg-frozen", True)):
+            with self.subTest(backend=backend):
+                doctored = self.shipped.replace('\nCATALOG_BACKEND = "pg"\n', f'\nCATALOG_BACKEND = "{backend}"\n', 1)
+                self.assertNotEqual(doctored, self.shipped)
+                if allowed:
+                    self.ok(self.on, doctored)
+                else:
+                    self.refused(self.on, "the production CATALOG_BACKEND is not pg or pg-frozen", doctored)
+
+    def test_a_shipped_setting_is_refused_whatever_is_asked(self):
+        for line in ('SCRUB = "on"', '"EVICTION" = "paused"', "  SCRUB_REPAIRS_PER_RUN = '8'",
+                     'D1_ROLLBACK_RETIRED = "1"'):
+            doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', line)
+            for env in ({}, self.on):
+                with self.subTest(line=line, env=env):
+                    self.refused(env, "the prod section of the shipped file sets a scrub or fence setting", doctored)
+
+
 class HyperdriveTest(GeneratorCase):
     def with_catalog_backend(self, value=None):
         # Use explicit fixtures even when the shipped config selects a backend.
