@@ -361,8 +361,8 @@ async fn a_live_row_of_another_attempt_is_never_replaced() {
     cat.bucket_create_once(&once(s, 9, rid_a, &a), &a)
         .await
         .unwrap();
-    // A second before its expiry, by the database clock.
-    set_expiry(&cat, &s, wall_ms() + SLACK).await;
+    // A minute before its expiry, by the database clock.
+    set_expiry(&cat, &s, wall_ms() + 60_000).await;
     assert_eq!(
         cat.bucket_create_once(&once(s, 9, rid_b, &b), &b)
             .await
@@ -542,6 +542,101 @@ async fn a_replay_that_ends_before_any_reread_still_answers_closed() {
     );
 }
 
+/// The catalogue's SQL, where the row that beat a batch expires right
+/// after that batch is refused (once), and every batch is counted.
+struct WinnerExpiresAtRefusal {
+    sql: TestSql,
+    expire_next: std::cell::Cell<bool>,
+    batches: std::cell::Cell<u32>,
+}
+
+impl Sql for WinnerExpiresAtRefusal {
+    async fn query(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> velmora_bridge::Result<Vec<velmora_bridge::Row>> {
+        self.sql.query(sql, params).await
+    }
+    async fn exec(&self, sql: &str, params: &[SqlValue]) -> velmora_bridge::Result<u64> {
+        self.sql.exec(sql, params).await
+    }
+    async fn batch(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> velmora_bridge::Result<Vec<u64>> {
+        self.batches.set(self.batches.get() + 1);
+        let result = self.sql.batch(stmts).await;
+        if result.is_err() && self.expire_next.replace(false) {
+            self.sql
+                .fixture_exec(
+                    "UPDATE mgmt_idempotency SET applied_at_ms = 0, expires_at_ms = 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        result
+    }
+    async fn query_after_refusal(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> velmora_bridge::Result<Vec<velmora_bridge::Row>> {
+        self.sql.query_after_refusal(sql, params).await
+    }
+    fn limits(&self) -> velmora_bridge::SqlLimits {
+        self.sql.limits()
+    }
+    fn dialect(&self) -> velmora_bridge::Dialect {
+        self.sql.dialect()
+    }
+}
+
+#[tokio::test]
+async fn a_winner_that_expires_before_the_reread_is_not_taken_for_a_refusal() {
+    let cat = SqlCatalog::new(WinnerExpiresAtRefusal {
+        sql: TestSql::with_schema().unwrap(),
+        expire_next: std::cell::Cell::new(false),
+        batches: std::cell::Cell::new(0),
+    });
+    let s = scope(17);
+    let (rid_a, rid_b) = (fresh(&cat, &s, 9).await, fresh(&cat, &s, 9).await);
+    let a = bucket("winner", TENANT, 1);
+    let b = bucket("after-expiry", TENANT, 2);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid_a, &a), &a)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    // B loses to A's live row; A's row then expires before B's re-read
+    // finds it. The name B asks for is free: B must not answer "taken".
+    cat.sql.expire_next.set(true);
+    cat.sql.batches.set(0);
+    assert_eq!(
+        cat.bucket_create_once(&once(s, 9, rid_b, &b), &b)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    assert_eq!(cat.sql.batches.get(), 2);
+    assert!(cat.bucket_by_name("after-expiry").await.unwrap().is_some());
+
+    // A genuine refusal is still a refusal, after one more run and no more.
+    let t = scope(18);
+    let rid = fresh(&cat, &t, 9).await;
+    let taken = bucket("winner", OTHER_TENANT, 3);
+    cat.sql.batches.set(0);
+    assert_eq!(
+        cat.bucket_create_once(&once(t, 9, rid, &taken), &taken)
+            .await
+            .unwrap(),
+        OnceOutcome::Refused
+    );
+    assert_eq!(cat.sql.batches.get(), 2);
+}
+
 #[tokio::test]
 async fn a_bucket_row_already_there_with_this_id_and_name_is_not_taken_for_the_apply() {
     let cat = catalogue();
@@ -682,6 +777,12 @@ async fn the_stamp_is_read_after_the_write_lock_wait() {
         .execute("SELECT pg_advisory_lock($1)", &[&key])
         .await
         .unwrap();
+    // Only sessions this holder blocks count: other tests share the database.
+    let holder_pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     let s = scope(16);
     let rid = fresh(&cat, &s, 9).await;
     let b = bucket("queued", TENANT, 1);
@@ -693,9 +794,8 @@ async fn the_stamp_is_read_after_the_write_lock_wait() {
         for _ in 0..100 {
             let n: i64 = watcher
                 .query_one(
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'advisory' \
-                     AND datname = current_database()",
-                    &[],
+                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                    &[&holder_pid],
                 )
                 .await
                 .unwrap()
@@ -827,6 +927,13 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
         let now = wall_ms();
         let held = pg.client().await.unwrap();
         held.batch_execute("BEGIN").await.unwrap();
+        // Only sessions this transaction blocks count: other tests share
+        // the database.
+        let held_pid: i32 = held
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
         held.execute(
             "INSERT INTO mgmt_idempotency(scope_sha256,fingerprint,rid,answer_status,\
              answer_body,applied_at_ms,expires_at_ms) VALUES ($1,$2,$3,201,$4,$5,$6)",
@@ -860,10 +967,9 @@ async fn a_second_attempt_waits_on_the_first_and_follows_its_outcome() {
                 let n: i64 = watcher
                     .query_one(
                         "SELECT count(*) FROM pg_stat_activity \
-                         WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory' \
-                         AND datname = current_database() \
+                         WHERE $1 = ANY(pg_blocking_pids(pid)) \
                          AND query LIKE 'INSERT INTO mgmt_idempotency%'",
-                        &[],
+                        &[&held_pid],
                     )
                     .await
                     .unwrap()
@@ -924,6 +1030,13 @@ async fn a_name_taken_while_the_batch_waits_refuses_it() {
         };
         let held = pg.client().await.unwrap();
         held.batch_execute("BEGIN").await.unwrap();
+        // Only sessions this transaction blocks count: other tests share
+        // the database.
+        let held_pid: i32 = held
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
         held.execute(
             "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
              VALUES ($1,$2,$3,$4,1,0,$5)",
@@ -948,9 +1061,9 @@ async fn a_name_taken_while_the_batch_waits_refuses_it() {
                 let n: i64 = watcher
                     .query_one(
                         "SELECT count(*) FROM pg_stat_activity \
-                         WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory' \
-                         AND datname = current_database() AND query LIKE 'INSERT INTO buckets%'",
-                        &[],
+                         WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                         AND query LIKE 'INSERT INTO buckets%'",
+                        &[&held_pid],
                     )
                     .await
                     .unwrap()

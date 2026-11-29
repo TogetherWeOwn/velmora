@@ -158,15 +158,36 @@ pub(super) async fn create_once<S: Sql>(
     ));
     stmts.push((GUARD_MINE, vec![text(&scope), text(&rid)]));
     stmts.extend(effect.0);
+    // A lost batch that finds no row was refused by its effect, unless the
+    // row that beat it expired (or was swept) in between. Running the same
+    // batch once more tells the two apart: it applies over the expired row,
+    // or its effect refuses it again. At most one more run, never a loop.
+    if let Some(outcome) = run_once(c, once, stmts.clone()).await? {
+        return Ok(outcome);
+    }
+    Ok(run_once(c, once, stmts)
+        .await?
+        .unwrap_or(OnceOutcome::Refused))
+}
+
+/// One run of the batch: its outcome, or `None` when it lost a guard and
+/// the re-read finds no live row.
+async fn run_once<S: Sql>(
+    c: &SqlCatalog<S>,
+    once: &Once,
+    stmts: Vec<(&'static str, Vec<SqlValue>)>,
+) -> Result<Option<OnceOutcome>> {
     match c.sql.batch(stmts).await {
         // The answer goes out at the commit. The sweep is the caller's,
         // after the answer (`Catalog::idem_sweep`).
-        Ok(_) => Ok(OnceOutcome::Applied),
-        Err(BridgeError::CatalogueClosed) => Ok(OnceOutcome::Closed),
+        Ok(_) => Ok(Some(OnceOutcome::Applied)),
+        Err(BridgeError::CatalogueClosed) => Ok(Some(OnceOutcome::Closed)),
         Err(BridgeError::GuardFailed) => Ok(match find_with(c, &once.scope, true).await? {
-            Some(row) if row.fingerprint == once.fingerprint => OnceOutcome::Replay(row.answer),
-            Some(_) => OnceOutcome::Reused,
-            None => OnceOutcome::Refused,
+            Some(row) if row.fingerprint == once.fingerprint => {
+                Some(OnceOutcome::Replay(row.answer))
+            }
+            Some(_) => Some(OnceOutcome::Reused),
+            None => None,
         }),
         Err(e) => Err(e),
     }
