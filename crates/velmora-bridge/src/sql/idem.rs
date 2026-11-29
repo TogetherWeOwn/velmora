@@ -364,6 +364,12 @@ mod tests {
                 plan.iter().any(|l| l.contains("mgmt_idempotency_expires")),
                 "{plan:?}"
             );
+            // A range the index bounds, not a filter over the whole index.
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("Index Cond: (expires_at_ms <=")),
+                "{plan:?}"
+            );
             assert!(!plan.iter().any(|l| l.contains("Seq Scan")), "{plan:?}");
             return;
         }

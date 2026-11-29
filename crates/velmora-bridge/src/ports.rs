@@ -836,9 +836,11 @@ pub trait Catalog {
     /// clock. A point lookup on the primary key; it writes nothing.
     #[cfg(feature = "tenancy-catalogue")]
     async fn idem_find(&self, scope: &crate::idem::Scope) -> Result<Option<crate::idem::IdemRow>>;
-    /// Applies `effect` under `once` in one batch: the guard that no replay
-    /// of the recovery records is under way, the idempotency row, a guard
-    /// that the row is this attempt's, then the effect. See
+    /// Applies `effect` under `once` in one batch, in this order: the
+    /// replay refusal (a replay of the recovery records under way fails the
+    /// batch on `tx_closed`, which is [`crate::idem::OnceOutcome::Closed`]),
+    /// the idempotency row, the guard that the row is this attempt's, then
+    /// the effect. See
     /// [`crate::idem`]. It returns at the commit and sweeps nothing: after
     /// answering, the caller runs [`Self::idem_sweep`] with
     /// [`crate::idem::SWEEP_LIMIT`] off the answer's path (in the Worker,
