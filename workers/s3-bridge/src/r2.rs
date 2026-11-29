@@ -33,7 +33,7 @@ use worker::wasm_bindgen::prelude::wasm_bindgen;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::web_sys::ReadableStream;
-use worker::{Bucket, FixedLengthStream, Range};
+use worker::{Bucket, Conditional, FixedLengthStream, Range};
 
 /// R2 range offsets travel as JS numbers (workers-rs panics above this).
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
@@ -423,6 +423,28 @@ impl BlobStore for R2Blobs {
             .await
             .map_err(blob_err("put"))?;
         Ok(())
+    }
+
+    /// R2's own condition: the put runs only if no object has the key
+    /// (`etagDoesNotMatch: "*"`, `If-None-Match: *`), and answers no
+    /// object when one has it. Drilled on live R2 through the binding
+    /// (2026-11-28): a second put under the condition answered `null`
+    /// and left the first object as it was, and of ten concurrent puts
+    /// exactly one stored, in every round.
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        let stored = self
+            .bucket
+            .put(key, bytes)
+            .custom_metadata(custom_metadata(meta))
+            .sha256(meta.cipher_sha256.to_vec())
+            .only_if(Conditional {
+                etag_does_not_match: Some("*".to_string()),
+                ..Conditional::default()
+            })
+            .execute()
+            .await
+            .map_err(blob_err("put"))?;
+        Ok(stored.is_some())
     }
 
     async fn put_stream(

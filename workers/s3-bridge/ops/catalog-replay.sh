@@ -19,7 +19,10 @@
 #
 # The calls go one after the other: each starts where the one before
 # ended, and the catalogue takes a step only from the place it has
-# reached. One line of progress per call goes to stderr.
+# reached. One line of progress per call goes to stderr. With the
+# tenancy catalogue the first steps are the tenant state (token
+# disables, then tenants), a page per call, each answered 200 with the
+# place to go on from like every other step.
 #
 # Environment:
 #   VELMORA_ADMIN_TOKEN_FILE  admin bearer file, mode 0600
@@ -91,6 +94,12 @@ while :; do
     # A replay that is on record as unfinished started at an earlier
     # restore point: the same command would answer 409 again.
     unfinished=$(jq -r '.unfinished_since_ms // empty' "$WORK/step.json" 2>/dev/null) || unfinished=
+    conflicts=$(jq -r '(.tenant_conflicts // []) | join(" ")' "$WORK/step.json" 2>/dev/null) || conflicts=
+    if [ "$status" = 409 ] && [ -n "$conflicts" ]; then
+      echo "catalog-replay: tenant records conflict with the catalogue: $conflicts" >&2
+      echo "catalog-replay: keep maintenance on, report these tenant ids, and run the same command again once they are put right" >&2
+      exit 1
+    fi
     case "$unfinished" in
     '' | *[!0-9]*)
       if [ "$status" = 409 ]; then
@@ -108,9 +117,9 @@ while :; do
   fi
   jq -c --slurpfile t "$WORK/total.json" '
     . as $s
-    | reduce ("manifests","published","present","superseded","extents","article_plans",
-              "safety_missing","tombstones","deleted","duplicate","other_bucket_total",
-              "held_checked","held_missing_total") as $k
+    | reduce ("disables","tenants","manifests","published","present","superseded","extents",
+              "article_plans","safety_missing","tombstones","deleted","duplicate",
+              "other_bucket_total","held_checked","held_missing_total") as $k
         ($t[0]; .[$k] = ((.[$k] // 0) + $s[$k]))
     | .unpublishable = ((.unpublishable // []) + $s.unpublishable)
     | .damaged_unpublished = ((.damaged_unpublished // []) + $s.damaged_unpublished)
@@ -122,7 +131,7 @@ while :; do
     | .damaged = $s.damaged' "$WORK/step.json" >"$WORK/total.next"
   mv "$WORK/total.next" "$WORK/total.json"
   jq -r --argjson c "$calls" --argjson t "$(($(date +%s) - started))" --slurpfile s "$WORK/step.json" '
-    "catalog-replay: call \($c), \($t) s: \(.manifests) records, \(.extents) extents, \(.tombstones) tombstones, \(.held_checked) pinned copies checked"
+    "catalog-replay: call \($c), \($t) s: \(.disables) disables, \(.tenants) tenants, \(.manifests) records, \(.extents) extents, \(.tombstones) tombstones, \(.held_checked) pinned copies checked"
     + (if $t > 0 then " (\(.extents / $t * 10 | round / 10) extents/s)" else "" end)
     + "; now in \($s[0].next.phase // "the end")"' "$WORK/total.json" >&2
   if [ "$(jq -r '.next == null' "$WORK/step.json")" = true ]; then

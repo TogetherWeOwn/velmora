@@ -16,7 +16,7 @@
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore` |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
 //!
@@ -807,7 +807,32 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
         return Ok(ok(&value));
     }
-    let report = bridge.replay_step(cursor).await.or_internal()?;
+    let report = match bridge.replay_step(cursor).await {
+        Ok(report) => report,
+        Err(BridgeError::Invalid(why)) if matches!(crate::replay::ERR_NO_TENANT_STATE, BridgeError::Invalid(w) if w == why) =>
+        {
+            // Nothing is recorded: the replay goes on on a build that
+            // replays the tenant state.
+            return Err(fail(
+                409,
+                "OperationAborted",
+                "This build does not replay tenant state. Send this cursor to a build with the tenancy catalogue.",
+            ));
+        }
+        Err(e) => return Err(internal(&e)),
+    };
+    if !report.tenant_conflicts.is_empty() {
+        // No progress is recorded: the replay stays unfinished, and the
+        // catalogue closed, until the catalogue is put right.
+        return Err(json_response(
+            409,
+            &json!({
+                "error": "OperationAborted",
+                "message": "A tenant record names an id the catalogue holds under another reference, or a reference it holds under another id. Those tenants were not written and the replay did not move on; other rows of the page may be in. The replay stays unfinished.",
+                "tenant_conflicts": report.tenant_conflicts,
+            }),
+        ));
+    }
     match &report.next {
         // Recorded before the caller gets it: the next call may start
         // from here and no further.

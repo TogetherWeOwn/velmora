@@ -780,10 +780,8 @@ impl Catalog for MemCatalog {
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_create(
         &self,
-        _external_ref: &str,
-        _display_name: Option<&str>,
-        _now: UnixMs,
-    ) -> Result<Tenant> {
+        _recorded: &velmora_bridge::tenancy::TenantRecorded,
+    ) -> Result<Option<TenantCreate>> {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]
@@ -804,16 +802,21 @@ impl Catalog for MemCatalog {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_is_disabled(&self, _sha256: &str) -> Result<bool> {
+    async fn mgmt_token_row_exists(&self, _sha256: &str) -> Result<bool> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, _sha256s: &[String]) -> Result<Vec<String>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, _ids: &[String]) -> Result<Vec<(String, String)>> {
         unused()
     }
     #[cfg(feature = "tenancy-catalogue")]
     async fn mgmt_token_disable(
         &self,
-        _sha256: &str,
-        _token_class: &str,
-        _reason: &str,
-        _now: UnixMs,
+        _recorded: &velmora_bridge::tenancy::DisableRecorded,
     ) -> Result<()> {
         unused()
     }

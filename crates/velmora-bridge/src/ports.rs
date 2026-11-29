@@ -282,6 +282,14 @@ pub enum ReadAheadBlob {
 /// R2 `SAFETY`/`CACHE` now; any S3-compatible store later.
 pub trait BlobStore {
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()>;
+    /// Stores `bytes` under `key` only if no blob is there, in one step
+    /// of the store: `true` = stored, `false` = a blob was there and is
+    /// left as it was. Of concurrent calls for one key at most one
+    /// stores. This default refuses, so a store that cannot do it is
+    /// never taken for one that did.
+    async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
+        Err(BridgeError::NotImplemented("create-only put"))
+    }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
     ///
@@ -768,14 +776,17 @@ pub trait Catalog {
         false
     }
 
-    /// Insert a new account or adopt the unchanged account for this reference.
+    /// Inserts the tenant its stored record names
+    /// ([`crate::tenancy::create_tenant`]), or nothing when a row of
+    /// its id or of its reference exists. Answers the row of the
+    /// reference afterwards, `Created` when this insert changed a row
+    /// and `Existing` when a concurrent or earlier create left it, or
+    /// `None` when another reference holds the id.
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_create(
         &self,
-        external_ref: &str,
-        display_name: Option<&str>,
-        now: UnixMs,
-    ) -> Result<crate::types::Tenant>;
+        recorded: &crate::tenancy::TenantRecorded,
+    ) -> Result<Option<crate::types::TenantCreate>>;
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>>;
     #[cfg(feature = "tenancy-catalogue")]
@@ -791,18 +802,26 @@ pub trait Catalog {
         after_name: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Bucket>>;
-    /// The input is the lowercase hex SHA-256 digest, never the token itself.
+    /// Whether the catalogue holds the disable row of the digest (the
+    /// lowercase hex SHA-256, never the token itself). Not the refusal
+    /// check: a restored catalogue can lack the row of a disable that
+    /// has a record. Refuse with [`crate::tenancy::management_token_disabled`].
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_is_disabled(&self, sha256: &str) -> Result<bool>;
-    /// Idempotently disable the digest. A retry never changes the first record.
+    async fn mgmt_token_row_exists(&self, sha256: &str) -> Result<bool>;
+    /// Of `sha256s` (at most [`crate::tenancy::MAX_REPLAY_PAGE`]
+    /// digests), those that have a disable row. One indexed lookup.
     #[cfg(feature = "tenancy-catalogue")]
-    async fn mgmt_token_disable(
-        &self,
-        sha256: &str,
-        token_class: &str,
-        reason: &str,
-        now: UnixMs,
-    ) -> Result<()>;
+    async fn mgmt_token_rows_present(&self, sha256s: &[String]) -> Result<Vec<String>>;
+    /// Of `ids` (at most [`crate::tenancy::MAX_REPLAY_PAGE`] tenant
+    /// ids), those that have a row, each with its external reference.
+    /// One indexed lookup.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, ids: &[String]) -> Result<Vec<(String, String)>>;
+    /// Idempotently disable the digest its stored record names
+    /// ([`crate::tenancy::disable_management_token`]). A retry never
+    /// changes the first row. No call removes one.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()>;
 
     // admin + auth
     /// `Lost` = name taken.
