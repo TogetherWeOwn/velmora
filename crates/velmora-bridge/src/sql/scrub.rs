@@ -13,11 +13,32 @@ use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::ports::{Dialect, Guard, Sql, SqlValue};
 use crate::types::{
-    BridgeError, ExtentId, Result, ScrubCandidate, ScrubCheck, ScrubResult, ScrubRun, ScrubState,
-    UnixMs,
+    BridgeError, ExtentId, Result, ScrubCandidate, ScrubCheck, ScrubResult, ScrubRun,
+    ScrubSampleState, ScrubState, UnixMs,
 };
 
 const ENROLL_PAGE: i64 = 128;
+
+/// The newest post of extent `e`'s articles, for its copies' age order:
+/// a packed plan's post time, else the latest of its article rows. 0 (a
+/// time nobody knows, never sampled) when any article has none. The same
+/// definition in both layouts, so packing does not move an extent. Set
+/// once, at enrollment.
+macro_rules! newest_post {
+    () => {
+        "COALESCE(CASE WHEN e.plan IS NOT NULL THEN NULLIF(e.posted_at, 0) ELSE \
+          (SELECT CASE WHEN COUNT(a.posted_at) = COUNT(*) THEN MAX(a.posted_at) END \
+             FROM articles a WHERE a.extent_id = e.id) END, 0)"
+    };
+}
+
+/// [`crate::scrub::NEVER_MS`] as SQL text: the deadline of a check that
+/// has none (a full read-back with `SCRUB_FULL_INTERVAL_DAYS=off`).
+macro_rules! never {
+    () => {
+        "9007199254740991"
+    };
+}
 const EXTENT_COLS: &str = extent_cols!();
 
 macro_rules! pending_sql {
@@ -63,10 +84,19 @@ const ENROLL_PROGRESS: &str = "UPDATE scrub_state SET cadence_backbones = ?1, ca
 macro_rules! enroll_copies {
     ($projection:literal, $items:literal, $extent:literal) => {
         concat!(
-            "INSERT INTO scrub_copies(extent_id, backbone, stat_at, full_at, stat_phase_at, full_phase_at) \
-             SELECT e.id, ?1, ", $projection, " FROM ", $items, " JOIN extents e ON e.id = ", $extent,
+            "INSERT INTO scrub_copies(extent_id, backbone, stat_at, full_at, stat_phase_at, full_phase_at, posted_at) \
+             SELECT e.id, ?1, ", $projection, ", ", newest_post!(), " FROM ", $items, " JOIN extents e ON e.id = ", $extent,
             " WHERE e.safety_state <> 'deleted' AND (e.safety_state = 'released' OR e.scrub_enrolled = 1) AND ",
-            run_holds!(), " ON CONFLICT(extent_id, backbone) DO NOTHING"
+            run_holds!(),
+            // A copy already enrolled keeps its clocks, except a full
+            // read-back schedule of the other kind: one with a deadline
+            // when the full read-back is off now, or none when it is on.
+            // A pending loss keeps its confirming read either way, and so
+            // does a legacy recheck asked for once (its phase 0).
+            " ON CONFLICT(extent_id, backbone) DO UPDATE SET full_at = excluded.full_at, \
+              full_phase_at = excluded.full_phase_at WHERE scrub_copies.full_loss_at IS NULL \
+              AND scrub_copies.full_phase_at <> 0 \
+              AND (scrub_copies.full_phase_at = ", never!(), ") <> (excluded.full_phase_at = ", never!(), ")"
         )
     };
 }
@@ -164,6 +194,11 @@ fn phase(id: &str, [stat, full]: [i64; 2]) -> [i64; 2] {
     [a, b]
 }
 
+/// `intervals`: the STAT and full read-back cadences in ms. A full cadence
+/// of 0 is none: every copy's full deadline is [`crate::scrub::NEVER_MS`].
+/// A change between the two kinds walks the enrolled extents again, as a
+/// change of the backbones does, and moves each copy's full deadline to
+/// the new kind (a copy with a loss on record keeps its confirming read).
 pub(super) async fn enroll<S: Sql>(
     c: &SqlCatalog<S>,
     token: u64,
@@ -171,16 +206,23 @@ pub(super) async fn enroll<S: Sql>(
     now: UnixMs,
     intervals: [i64; 2],
 ) -> Result<bool> {
-    if intervals.iter().any(|&interval| interval <= 0) {
+    let [stat_interval, full_interval] = intervals;
+    if stat_interval <= 0 || full_interval < 0 {
         return Err(BridgeError::Invalid("scrub interval"));
     }
+    let full_off = full_interval == 0;
     if backbones.is_empty() {
         return Ok(false);
     }
     let mut labels = backbones.to_vec();
     labels.sort_unstable();
     labels.dedup();
-    let labels_json = json(&labels)?;
+    // The backbones as before when a full cadence is on, so a catalogue
+    // enrolled before the switch is not walked again for nothing.
+    let labels_json = match full_off {
+        false => json(&labels)?,
+        true => json(&serde_json::json!({ "backbones": labels, "full": "off" }))?,
+    };
     let dialect = c.sql.dialect();
     let mut state = Cols::new(
         c.sql
@@ -241,12 +283,27 @@ pub(super) async fn enroll<S: Sql>(
             .iter()
             .map(|(id, (released, legacy_retry))| {
                 let start = epoch.max(*released);
-                let [stat, full] = phase(id, intervals);
-                let full = start.plus_ms(full);
+                let (stat, full) = match full_off {
+                    false => {
+                        let [stat, full] = phase(id, intervals);
+                        (stat, start.plus_ms(full))
+                    }
+                    true => (
+                        phase(id, [stat_interval, stat_interval])[0],
+                        UnixMs(crate::scrub::NEVER_MS),
+                    ),
+                };
                 // A legacy result does not identify a backbone. Recheck
                 // every copy in full without marking any loss confirmed.
                 let first_full = legacy_retry.map_or(full, |retry| retry.min(full));
-                (id, start.plus_ms(stat).0, first_full.0, full.0)
+                // The recheck is marked as asked for once, whatever the
+                // cadence: a switch of the cadence keeps it, and no run
+                // moves it to never unread.
+                let phase = match legacy_retry {
+                    Some(_) => UnixMs(crate::scrub::RETRY_PHASE_MS),
+                    None => full,
+                };
+                (id, start.plus_ms(stat).0, first_full.0, phase.0)
             })
             .collect();
         let entries = json(&entries)?;
@@ -317,13 +374,161 @@ macro_rules! watch_sql {
 const WATCH: &str = watch_sql!(" INDEXED BY extents_scrub_watch");
 const WATCH_PG: &str = watch_sql!("");
 
-pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 4] {
+// The age sample: one backbone's copies by the newest post of their
+// extent (`scrub_copies_age`), the same order for article-row and packed
+// plans, joined to their extents by key. Each page is at most `?4` index
+// entries; an extent that is no longer released is passed over by the
+// caller, and whether a live object holds one is a point read of its own
+// (`LIVE`). SQLite seeks on the cursor tuple: its index predicate and
+// this one are written `(posted_at > 0) IS TRUE`, which is no range bound
+// SQLite could prefer to the cursor (a tie of many copies is skipped by
+// the seek, not walked).
+const SAMPLE: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    ", scrub_result, last_scrubbed_at, scrub_next_at, \
+       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at, s.stat_loss_at \
+     FROM scrub_copies s INDEXED BY scrub_copies_age CROSS JOIN extents e ON e.id = s.extent_id \
+     WHERE s.backbone = ?1 AND (s.posted_at > 0) IS TRUE \
+       AND (s.posted_at, s.extent_id) > (?2, ?3) \
+     ORDER BY s.posted_at, s.extent_id LIMIT ?4"
+);
+
+// A copy of `?1` with no age key: one enrolled before stage 0010.
+macro_rules! unkeyed_sql {
+    ($index:literal) => {
+        concat!(
+            "SELECT extent_id FROM scrub_copies",
+            $index,
+            " WHERE backbone = ?1 AND posted_at IS NULL LIMIT 1"
+        )
+    };
+}
+const UNKEYED: &str = unkeyed_sql!(" INDEXED BY scrub_copies_unkeyed");
+const UNKEYED_PG: &str = unkeyed_sql!("");
+// LIMIT the index range before joining to extents.
+const SAMPLE_PG: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    ", scrub_result, last_scrubbed_at, scrub_next_at, \
+       s.full_at, s.full_phase_at, s.full_loss_at, s.posted_at, s.stat_loss_at \
+     FROM (SELECT extent_id, full_at, full_phase_at, full_loss_at, posted_at, stat_loss_at FROM scrub_copies \
+           WHERE backbone = ?1 AND posted_at > 0 AND (posted_at, extent_id) > (?2, ?3) \
+           ORDER BY posted_at, extent_id LIMIT ?4) s \
+     JOIN extents e ON e.id = s.extent_id \
+     ORDER BY s.posted_at, s.extent_id"
+);
+
+pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 6] {
     [
         dialect.pick(DUE, DUE_PG),
         dialect.pick(WATCH, WATCH_PG),
         dialect.pick(PENDING, PENDING_PG),
         dialect.pick(BACKFILL, BACKFILL_PG),
+        dialect.pick(SAMPLE, SAMPLE_PG),
+        dialect.pick(UNKEYED, UNKEYED_PG),
     ]
+}
+
+/// Whether `backbone` has a copy with no age key (enrolled before stage
+/// 0010): the sample refuses that backbone, as its order would skip it.
+pub(super) async fn sample_unkeyed<S: Sql>(c: &SqlCatalog<S>, backbone: &str) -> Result<bool> {
+    let rows = c
+        .sql
+        .query(c.sql.dialect().pick(UNKEYED, UNKEYED_PG), &[text(backbone)])
+        .await?;
+    Ok(!rows.is_empty())
+}
+
+/// One page of the age sample on `backbone`: `(newest post, a STAT loss
+/// on record, candidate)`,
+/// oldest first, after `after`.
+pub(super) async fn sample_page<S: Sql>(
+    c: &SqlCatalog<S>,
+    backbone: &str,
+    after: Option<&(i64, String)>,
+    limit: u32,
+) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
+    let limit = limit.min(crate::scrub::SCRUB_PAGE);
+    // Before every known post time (`posted_at > 0`).
+    let (at, id) = after.map_or((0, ""), |(at, id)| (*at, id.as_str()));
+    let sql = c.sql.dialect().pick(SAMPLE, SAMPLE_PG);
+    let rows = c
+        .sql
+        .query(
+            sql,
+            &[
+                text(backbone),
+                SqlValue::Int(at),
+                text(id),
+                SqlValue::Int(i64::from(limit)),
+            ],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (mut candidate, mut extra) = parse_candidate(row)?;
+        let full_at = extra.opt_ms()?;
+        let full_phase_at = extra.opt_ms()?;
+        let full_loss_at = extra.opt_ms()?;
+        let key = extra.num::<i64>()?;
+        let stat_loss = extra.opt_ms()?.is_some();
+        // The sample is a copy check: no repair watch rides along.
+        candidate.watch_at = None;
+        if let (Some(due_at), Some(phase_at)) = (full_at, full_phase_at) {
+            candidate.checks.push(ScrubCheck {
+                backbone: backbone.to_owned(),
+                full: true,
+                due_at,
+                phase_at,
+                loss_at: full_loss_at,
+            });
+        }
+        out.push((key, stat_loss, candidate));
+    }
+    Ok(out)
+}
+
+const SAMPLE_STATE: &str = "SELECT v FROM scan_cursors WHERE k = ?1";
+const SAMPLE_SAVE: &str = concat!(
+    "INSERT INTO scan_cursors(k, v) SELECT CAST(?1 AS TEXT), CAST(?3 AS TEXT) WHERE ",
+    run_holds!(),
+    " ON CONFLICT (k) DO UPDATE SET v = excluded.v"
+);
+
+fn sample_key(backbone: &str) -> String {
+    format!("scrub-sample:{backbone}")
+}
+
+pub(super) async fn sample_state<S: Sql>(
+    c: &SqlCatalog<S>,
+    backbone: &str,
+) -> Result<Option<ScrubSampleState>> {
+    let rows = c
+        .sql
+        .query(SAMPLE_STATE, &[text(&sample_key(backbone))])
+        .await?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    // A row this version cannot read starts the week's sample afresh.
+    Ok(serde_json::from_str(&Cols::new(row).text()?).ok())
+}
+
+pub(super) async fn sample_save<S: Sql>(
+    c: &SqlCatalog<S>,
+    token: u64,
+    backbone: &str,
+    state: &ScrubSampleState,
+) -> Result<bool> {
+    let changed = c
+        .sql
+        .exec(
+            SAMPLE_SAVE,
+            &[text(&sample_key(backbone)), uint(token)?, json(state)?],
+        )
+        .await?;
+    Ok(changed == 1)
 }
 
 fn parse_candidate(mut row: crate::ports::Row) -> Result<(ScrubCandidate, Cols)> {
@@ -789,6 +994,10 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ENROLL_PROGRESS, "TINI"),
         (DUE_PG, "TII"),
         (WATCH_PG, "II"),
+        (SAMPLE_PG, "TITI"),
+        (UNKEYED_PG, "T"),
+        (SAMPLE_STATE, "T"),
+        (SAMPLE_SAVE, "TIT"),
         (ADVANCE_GUARD, "I"),
         (ADVANCE_FULL, "TTIINI"),
         (ADVANCE_STAT, "TTIINI"),

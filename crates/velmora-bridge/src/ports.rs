@@ -1784,6 +1784,8 @@ pub trait Catalog {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Enroll a bounded page under the lease; true means more may be pending.
+    /// `intervals_ms`: the STAT and full read-back cadences; a full cadence
+    /// of 0 is none on a schedule (`SCRUB_FULL_INTERVAL_DAYS=off`).
     async fn scrub_enroll(
         &self,
         _token: u64,
@@ -1800,6 +1802,42 @@ pub trait Catalog {
         _now: UnixMs,
         _limit: u32,
     ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// The weekly age sample's next page on `backbone`: up to `limit`
+    /// enrolled copies after `after` (`(newest post, id)`), oldest first,
+    /// with that time. Each candidate has its copy's full
+    /// check due at its stored deadline and no repair watch; the caller
+    /// passes over an extent that is not released.
+    async fn scrub_sample_page(
+        &self,
+        _backbone: &str,
+        _after: Option<&(i64, String)>,
+        _limit: u32,
+    ) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Whether `backbone` has a copy with no age key: one enrolled before
+    /// the catalogue had the key. The sample refuses that backbone.
+    async fn scrub_sample_unkeyed(&self, _backbone: &str) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Where `backbone`'s age sample stands; `None` if it never ran or its
+    /// row cannot be read.
+    async fn scrub_sample_state(
+        &self,
+        _backbone: &str,
+    ) -> Result<Option<crate::types::ScrubSampleState>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Stores `backbone`'s age sample state, if the run of `token` still
+    /// holds the lease. `false`: nothing was written.
+    async fn scrub_sample_save(
+        &self,
+        _token: u64,
+        _backbone: &str,
+        _state: &crate::types::ScrubSampleState,
+    ) -> Result<bool> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Move only the named checks, recording their own loss timestamps.

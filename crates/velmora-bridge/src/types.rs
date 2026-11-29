@@ -1826,6 +1826,31 @@ pub struct ScrubCandidate {
     pub checks: Vec<ScrubCheck>,
 }
 
+/// Where one backbone's age sample stands in its week, and what it found
+/// (a row of `scan_cursors`, key `scrub-sample:<backbone>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubSampleState {
+    /// The week (Unix ms / 7 days) these counts are for.
+    pub week: i64,
+    /// Extents handed to a full read this week: at most
+    /// `SCRUB_AGE_SAMPLE_PER_WEEK`, counted before each read.
+    pub taken: u32,
+    /// The last copy taken or passed over, `(first post, id)`: the sample
+    /// goes on after it.
+    pub after: Option<(i64, String)>,
+    /// Reads that found the copy intact, and that found it lacking.
+    pub ok: u32,
+    pub missing: u32,
+    /// The oldest posted age (ms) of a copy read intact this week, and
+    /// the youngest of one found lacking: the retention seen so far.
+    pub oldest_ok_ms: Option<i64>,
+    pub youngest_missing_ms: Option<i64>,
+    /// Reads of extents with no post time on record: counted in `ok` or
+    /// `missing`, left out of the two ages.
+    #[serde(default)]
+    pub unknown_age: u32,
+}
+
 /// An independently due check of one backbone's copy of an extent.
 #[derive(Clone, Debug)]
 pub struct ScrubCheck {

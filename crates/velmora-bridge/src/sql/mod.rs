@@ -144,7 +144,7 @@ pub(crate) struct GuardRefused(());
 /// The scrub's due query, word for word as it runs (for a test of its
 /// query plan).
 #[doc(hidden)]
-pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 4] {
+pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
     scrub::range_queries(dialect)
 }
 
@@ -1155,6 +1155,31 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<crate::types::ScrubCandidate>> {
         scrub::due(self, backbones, now, limit).await
     }
+    async fn scrub_sample_page(
+        &self,
+        backbone: &str,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(i64, bool, crate::types::ScrubCandidate)>> {
+        scrub::sample_page(self, backbone, after, limit).await
+    }
+    async fn scrub_sample_state(
+        &self,
+        backbone: &str,
+    ) -> Result<Option<crate::types::ScrubSampleState>> {
+        scrub::sample_state(self, backbone).await
+    }
+    async fn scrub_sample_unkeyed(&self, backbone: &str) -> Result<bool> {
+        scrub::sample_unkeyed(self, backbone).await
+    }
+    async fn scrub_sample_save(
+        &self,
+        token: u64,
+        backbone: &str,
+        state: &crate::types::ScrubSampleState,
+    ) -> Result<bool> {
+        scrub::sample_save(self, token, backbone, state).await
+    }
     async fn scrub_advance(
         &self,
         token: u64,
@@ -1456,7 +1481,7 @@ mod pg_manifest_tests {
         let statements = pg_background_statements();
         // Count every generated replay and hot-controller lookup arity,
         // plus both wire signatures for the nullable hot-controller guard.
-        assert_eq!(statements.len(), 393, "background inventory entry count");
+        assert_eq!(statements.len(), 397, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
