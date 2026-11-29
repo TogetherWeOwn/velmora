@@ -76,23 +76,28 @@
 //! - `SCRUB_AGE_SAMPLE_PER_WEEK` (the age sample): each week, each
 //!   counting backbone's copies of that many of the oldest live released
 //!   extents by the newest post of their articles are read in full,
-//!   through the same check as a scheduled full read-back. That time is
-//!   set on each copy when it is enrolled, the same for every plan kind,
-//!   and never moves; a copy whose time is unknown is not sampled, and a
-//!   backbone with a copy enrolled before the key existed is refused. Passed over,
-//!   uncounted: a copy not enrolled or with no post time on record, one
-//!   with a loss already on record (confirmed at its own deadline) or a
-//!   legacy recheck pending, an extent no longer released, and one
-//!   re-posted (its fresh copy says nothing of retention). The sample waits while
-//!   extents wait for enrollment. A copy found lacking is an alert
-//!   (`scrub-sample-miss`) and a loss on record, confirmed and repaired as
-//!   any other. Each read is logged with the age of its newest post
-//!   (`unknown` without one), and the week's counts are kept in
-//!   `scan_cursors` (`scrub-sample:<backbone>`): the retention the
-//!   backbones keep for this data, measured. The count is taken before
-//!   each read and a run stops its sample at the week's end, so a week
-//!   never reads more, whatever runs die; a run reads at most
-//!   [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
+//!   through the same check as a scheduled full read-back, after the due
+//!   checks of the run and within [`SAMPLE_RESERVE`] extents of its quota
+//!   kept for it. That time is set on each copy when it is enrolled, the
+//!   same for every plan kind, and never moves; a backbone with a copy
+//!   enrolled before the key existed is refused.
+//!   - Passed over, uncounted: a copy not enrolled or with no post time
+//!     on record; one with a loss (full or STAT) on record, which its own
+//!     deadline confirms, or a legacy recheck pending; an extent no
+//!     longer released or not live; one re-posted (its fresh copy says
+//!     nothing of retention); one whose plan or parity addendum cannot be
+//!     read, or whose articles are not all posted.
+//!   - The sample waits while extents wait for enrollment. A copy found
+//!     lacking is an alert (`scrub-sample-miss`) and a loss on record,
+//!     confirmed and repaired as any other. Each read is logged with the
+//!     age of its newest post, and the week's counts are kept in
+//!     `scan_cursors` (`scrub-sample:<backbone>`): the retention the
+//!     backbones keep for this data, measured.
+//!   - The count is taken before each read, so runs that die read no
+//!     more. A backbone reads at most `SCRUB_AGE_SAMPLE_PER_WEEK` + 1
+//!     times in a week: the extra one a read that began just past the
+//!     week's turn and was counted against the old week. A run reads at
+//!     most [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
 
 use futures_util::future::{select, Either};
 use sha2::{Digest, Sha256};
@@ -209,6 +214,11 @@ pub const NEVER_MS: i64 = (1 << 53) - 1;
 /// `SCRUB_FULL_INTERVAL_DAYS=off`: a pending loss of a legacy result,
 /// rechecked in full at enrollment. Read when due, then never again.
 pub const RETRY_PHASE_MS: i64 = 0;
+
+/// Extents of each run's quota the due checks leave to the age sample,
+/// while the week still has reads to make: the sample reads at the
+/// defaults even when the due backlog is larger than the quota.
+pub const SAMPLE_RESERVE: u32 = 2;
 
 /// Pages of the age sample one run reads per backbone at most: dead or
 /// not yet enrolled extents at the head of the order are passed over a
@@ -583,13 +593,26 @@ where
             }
         }
         let mut taken = 0u32;
+        // The sample's share of the run: up to SAMPLE_RESERVE extents of
+        // the quota, no more than the week still has to read. The due
+        // checks take the rest, and always go first.
+        let reserve = match enrolled {
+            true => match self.sample_reserve(reader, walk, &backbones).await {
+                Ok(reserve) => reserve,
+                Err(_) => return ScrubEnd::Stopped,
+            },
+            false => 0,
+        };
+        let due_quota = cfg.extents_per_run.saturating_sub(reserve);
+        let mut ended = ScrubEnd::Idle;
         // An extent this run has looked at is not looked at again in it,
         // whatever it left on the row (a write that did not land, say).
         let mut seen: Vec<crate::types::ExtentId> = Vec::new();
         'pages: loop {
-            let left = cfg.extents_per_run - taken;
+            let left = due_quota.saturating_sub(taken);
             if left == 0 {
-                return ScrubEnd::Quota;
+                ended = ScrubEnd::Quota;
+                break 'pages;
             }
             let now = self.clock.now();
             if now >= deadline {
@@ -641,20 +664,48 @@ where
                 }
             }
         }
-        // The age sample takes what the due checks leave of the run's
-        // quota and time: a confirmation or repair that is due never waits
-        // for it. It sees enrolled extents only: while some wait for their
-        // enrollment (the first enable, a change of backbones or of the
-        // full cadence), an older one may be among them, so it waits too.
+        // The age sample comes after the due checks, with its reserve and
+        // whatever else they leave of the run's quota and time: a due
+        // confirmation or repair never waits for it, and a due backlog
+        // larger than the quota does not starve it. It sees enrolled
+        // extents only: while some wait for their enrollment (the first
+        // enable, a change of backbones or of the full cadence), an older
+        // one may be among them, so it waits too.
         if enrolled {
-            if let Some(ended) = self
+            if let Some(sampled) = self
                 .scrub_sample(reader, walk, &backbones, deadline, &mut taken)
                 .await
             {
-                return ended;
+                return sampled;
             }
         }
-        ScrubEnd::Idle
+        ended
+    }
+
+    /// Extents of a run's quota kept for the age sample: up to
+    /// [`SAMPLE_RESERVE`], and no more than the counting backbones still
+    /// have to read this week.
+    async fn sample_reserve<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        backbones: &[String],
+    ) -> Result<u32> {
+        let per_week = self.cfg.scrub.age_sample_per_week;
+        if per_week == 0 {
+            return Ok(0);
+        }
+        let week = self.clock.now().0.div_euclid(WEEK_MS);
+        let mut left = 0u32;
+        for backbone in backbones {
+            let stored = self.catalog.scrub_sample_state(backbone);
+            let taken = match self.idle(reader, walk.stats, stored).await? {
+                Some(state) if state.week == week => state.taken,
+                _ => 0,
+            };
+            left = left.saturating_add(per_week.saturating_sub(taken));
+        }
+        Ok(left.min(SAMPLE_RESERVE))
     }
 
     /// The weekly age sample (see the module's docs): after the due

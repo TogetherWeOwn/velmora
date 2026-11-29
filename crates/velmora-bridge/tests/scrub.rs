@@ -7601,28 +7601,42 @@ async fn a_due_confirmation_comes_before_the_sample() {
     assert_eq!(w.safety_state(&o).await, "held");
 }
 
-/// A copy whose plan's parity addendum cannot be read is passed over by
-/// the sample, uncounted, as a plan that cannot be read is: the next one
-/// is read.
+/// A plan the sample's read would not be a read of is passed over,
+/// uncounted, as a plan that cannot be read is: a parity addendum that
+/// cannot be read, an article back to `planned`, a plan short of a row
+/// (fewer rows than the extent's article count).
+/// The next one is read.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_passes_over_an_unreadable_addendum() {
     let mut w = sampling_world(1).await;
     cfg_mut(&mut w).packed_plans = true;
     let bad = w.released_unenrolled("bad-addendum", 110).await;
+    cfg_mut(&mut w).packed_plans = false;
+    let planned = w.released_unenrolled("planned-row", 116).await;
+    let short = w.released_unenrolled("short-plan", 117).await;
     let good = w.released_unenrolled("good", 111).await;
-    w.bridge()
-        .catalog
-        .sql
-        .inner
-        .fixture_exec(
-            "UPDATE extents SET parity = ?2 WHERE id = ?1",
-            &[
-                SqlValue::Text(bad.extent.as_str().into()),
-                SqlValue::Blob(vec![0xff; 7]),
-            ],
-        )
-        .await
-        .unwrap();
+    let db = &w.bridge().catalog.sql.inner;
+    db.fixture_exec(
+        "UPDATE extents SET parity = ?2 WHERE id = ?1",
+        &[
+            SqlValue::Text(bad.extent.as_str().into()),
+            SqlValue::Blob(vec![0xff; 7]),
+        ],
+    )
+    .await
+    .unwrap();
+    db.fixture_exec(
+        "UPDATE articles SET state = 'planned' WHERE extent_id = ?1 AND idx = 1",
+        &[SqlValue::Text(planned.extent.as_str().into())],
+    )
+    .await
+    .unwrap();
+    db.fixture_exec(
+        "UPDATE extents SET article_count = article_count + 1 WHERE id = ?1",
+        &[SqlValue::Text(short.extent.as_str().into())],
+    )
+    .await
+    .unwrap();
     w.advance_secs(60);
     w.scrub().await;
     let id = |o: &Obj| o.extent.as_str().to_owned();
@@ -7631,6 +7645,34 @@ async fn the_sample_passes_over_an_unreadable_addendum() {
         [(id(&good), "alpha".into()), (id(&good), "beta".into())]
     );
     assert_eq!(w.sample_state("alpha").await.taken, 1);
+}
+
+/// The sample keeps its reserve of each run: with more copies due than
+/// the run's quota, the due checks end on the quota and the sample still
+/// reads within the week.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
+    let mut w = sampling_world(0).await;
+    cfg_mut(&mut w).scrub.extents_per_run = 8;
+    let mut objs = Vec::new();
+    for i in 0..12u8 {
+        objs.push(w.released_unenrolled(&format!("due-{i}"), 120 + i).await);
+    }
+    w.scrub().await;
+    let now = w.bridge().clock.now();
+    for o in &objs {
+        for backbone in ["alpha", "beta"] {
+            w.set_clocks(o, backbone, now, NEVER).await;
+        }
+    }
+    cfg_mut(&mut w).scrub.age_sample_per_week = 16;
+    w.advance_secs(60);
+    let run = w.scrub().await;
+    assert_eq!(run.ended, ScrubEnd::Quota, "the due backlog is larger");
+    // Six due checks (the quota less the reserve) and the sample's two.
+    assert_eq!(run.ok, 8);
+    let reads = sampled(&sample_lines());
+    assert_eq!(reads.len(), 2, "the reserve: {reads:?}");
 }
 
 /// The run's time running out while a candidate is looked up leaves the
