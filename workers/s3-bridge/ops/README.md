@@ -583,17 +583,6 @@ older Worker cannot enforce it on a direct replay call.
         row (`SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 =
         '<sha256>'`). Point reads by key only; never count or scan the
         tables.
-     8. Right after step 6, when management calls are served again:
-        key grant changes and renames made through the management
-        plane (`PATCH /v1/tenants/<t>/keys/<k>`) after `T` are lost.
-        They are catalogue rows only, with no recovery record, so the
-        branch has each key's grants and name as of `T`, and a
-        narrowing made after `T` is wide again (a revoke is not lost:
-        its `m/rk/` record removes the key in step 4). From
-        `kofra-api`'s audit log, list every key update after `T` and
-        send each key's latest grant list and name again, with the
-        key's current `seq` as `if_seq`. Do this before anything else
-        on the management plane.
 
    Then, for D1 (Time Travel, an export or a new database), bring the
    schema up to date and close the catalogue (a PostgreSQL restore did
@@ -642,6 +631,23 @@ older Worker cannot enforce it on a direct replay call.
 6. Set `MAINTENANCE = "off"` and deploy. Issue access keys again if the
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
+
+   Key grant changes and renames made through the management plane
+   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
+   whatever brought the database back (D1 Time Travel, an export, or a
+   PostgreSQL point-in-time restore). They are catalogue rows only, with
+   no recovery record, so each key has its
+   grants and name as of the restore point, and a narrowing made after
+   it is wide again (a revoke is not lost: its `m/rk/` record removes the
+   key in step 4). Before this step, list every key update after the
+   restore point from `kofra-api`'s audit log. Then either:
+   - re-apply them right after this step, before anything else on the
+     management plane: send each key's latest grant list and name again,
+     with the key's current `seq` as `if_seq`. A narrowed key has its old
+     access from this step until its update is sent again; or
+   - for no such window, revoke each key narrowed after the restore point
+     before this step, with `DELETE /_admin/keys/<id>` (served under
+     maintenance), and have `kofra-api` issue its holder a replacement.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:

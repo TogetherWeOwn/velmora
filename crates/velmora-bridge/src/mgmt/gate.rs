@@ -247,8 +247,9 @@ impl Served {
 
 /// Serves one request that came in by the management entry point: the
 /// gate, then the call's handler. `schedule_idem_sweep` must enqueue the
-/// bounded catalogue sweep without waiting for it; only an applied create
-/// calls it.
+/// bounded catalogue sweep without waiting for it; only an applied
+/// capped opening call (a bucket or key create, or a key update that
+/// widens its grants) calls it, with [`crate::idem::SWEEP_LIMIT`].
 pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
     plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,

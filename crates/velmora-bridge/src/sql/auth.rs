@@ -303,7 +303,8 @@ pub(super) async fn list_access_keys<S: Sql>(
 /// one JSON array, so a page of any size is four statements: the revoked
 /// mark of the keys the management plane has a row for, then a revoked
 /// row for each tenant key it has none for (both read each key's owner
-/// from its row), then the grants, then the rows.
+/// from its row), then the grants, then the rows. On a backend without
+/// the key table (legacy D1) only the last two.
 pub(super) async fn delete_access_keys<S: Sql>(
     c: &SqlCatalog<S>,
     akids: &[String],
@@ -314,30 +315,32 @@ pub(super) async fn delete_access_keys<S: Sql>(
     }
     let ids = serde_json::to_string(akids)
         .map_err(|_| BridgeError::Sql("delete_access_keys: encode".into()))?;
-    let changed = c
-        .sql
-        .batch(vec![
-            (
-                c.sql.dialect().pick(MARK_REVOKED, MARK_REVOKED_PG),
-                vec![text(&ids), ms(now)],
-            ),
-            (
-                c.sql.dialect().pick(INSERT_REVOKED, INSERT_REVOKED_PG),
-                vec![text(&ids), ms(now)],
-            ),
-            (
-                c.sql
-                    .dialect()
-                    .pick(DELETE_KEY_GRANTS, DELETE_KEY_GRANTS_PG),
-                vec![text(&ids)],
-            ),
-            (
-                c.sql.dialect().pick(DELETE_KEYS, DELETE_KEYS_PG),
-                vec![text(&ids)],
-            ),
-        ])
-        .await?;
-    Ok(changed.get(3).copied().unwrap_or(0))
+    let mut stmts = Vec::with_capacity(4);
+    if c.sql.supports_mgmt_keys() {
+        stmts.push((
+            c.sql.dialect().pick(MARK_REVOKED, MARK_REVOKED_PG),
+            vec![text(&ids), ms(now)],
+        ));
+        stmts.push((
+            c.sql.dialect().pick(INSERT_REVOKED, INSERT_REVOKED_PG),
+            vec![text(&ids), ms(now)],
+        ));
+    }
+    let marks = stmts.len();
+    stmts.extend([
+        (
+            c.sql
+                .dialect()
+                .pick(DELETE_KEY_GRANTS, DELETE_KEY_GRANTS_PG),
+            vec![text(&ids)],
+        ),
+        (
+            c.sql.dialect().pick(DELETE_KEYS, DELETE_KEYS_PG),
+            vec![text(&ids)],
+        ),
+    ]);
+    let changed = c.sql.batch(stmts).await?;
+    Ok(changed.get(marks + 1).copied().unwrap_or(0))
 }
 
 const CREATE_BUCKET: &str =

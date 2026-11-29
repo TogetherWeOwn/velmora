@@ -1172,13 +1172,36 @@ async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
         &cat,
         request("PATCH", &path, STD, Some("upd-1"), Some(&narrow)),
     );
+    let held_by: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     let release = async {
-        // Long enough for the batch to reach the held row; well below
-        // the batch's 2 s lock timeout.
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Commit only once the update's batch waits on the held row, so
+        // its checks read the old revision and only the batch's guard can
+        // refuse it; well within the batch's 2 s lock timeout.
+        let mut waited = false;
+        for _ in 0..150 {
+            let n: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
+                    &[&held_by],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n > 0 {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         client.batch_execute("COMMIT").await.unwrap();
+        waited
     };
-    let (served, ()) = tokio::join!(patch, release);
+    let (served, waited) = tokio::join!(patch, release);
+    assert!(waited, "the update's batch never waited on the held row");
     assert_eq!(code(&served.answer), (409, "key_changed".into()));
     let read = body(&get(&cat, &key_path(T, &id)).await);
     assert_eq!(read["seq"], json!(2));
@@ -1197,6 +1220,11 @@ async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
 struct HookSql {
     inner: TestSql,
     hook: std::cell::RefCell<Option<String>>,
+    /// A statement run once, just before the first query whose text
+    /// contains the pattern.
+    query_hook: std::cell::RefCell<Option<(&'static str, Vec<String>)>>,
+    /// What the backend says of its `mgmt_keys` table (false: legacy D1).
+    mgmt_keys: std::cell::Cell<bool>,
 }
 
 impl Sql for HookSql {
@@ -1205,6 +1233,13 @@ impl Sql for HookSql {
         sql: &str,
         params: &[SqlValue],
     ) -> velmora_bridge::Result<Vec<velmora_bridge::Row>> {
+        let due = matches!(&*self.query_hook.borrow(), Some((pattern, _)) if sql.contains(pattern));
+        if due {
+            let (_, hooks) = self.query_hook.borrow_mut().take().unwrap();
+            for hook in hooks {
+                self.inner.fixture_exec(&hook, &[]).await?;
+            }
+        }
         self.inner.query(sql, params).await
     }
     async fn query_after_refusal(
@@ -1230,6 +1265,9 @@ impl Sql for HookSql {
     fn dialect(&self) -> velmora_bridge::ports::Dialect {
         self.inner.dialect()
     }
+    fn supports_mgmt_keys(&self) -> bool {
+        self.mgmt_keys.get()
+    }
 }
 
 async fn hooked() -> SqlCatalog<HookSql> {
@@ -1237,6 +1275,8 @@ async fn hooked() -> SqlCatalog<HookSql> {
     SqlCatalog::new(HookSql {
         inner: cat.sql,
         hook: std::cell::RefCell::new(None),
+        query_hook: std::cell::RefCell::new(None),
+        mgmt_keys: std::cell::Cell::new(true),
     })
 }
 
@@ -1466,4 +1506,205 @@ async fn identical_concurrent_creates_make_one_key_with_one_secret() {
 
 fn body_of(a: &Answer) -> Value {
     serde_json::from_slice(&a.body).unwrap()
+}
+
+/// Twenty more keys of the tenant, as a fixture statement (none of them
+/// through this plane).
+fn twenty_keys() -> String {
+    format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20) \
+         INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, \
+         created_at) SELECT 'AKVLFILL' || (100000000000 + i), '{T}', {blob}, 1, 'active', 1 FROM n",
+        blob = if TestSql::postgres_selected() {
+            "'\\x01'::bytea"
+        } else {
+            "x'01'"
+        }
+    )
+}
+
+/// The batch's own guards, each forced by a change that lands between
+/// the handler's checks and its batch: the key cap, grants changed by
+/// `/_admin` (which moves no revision), and a replay of the recovery
+/// records. Each answers its refusal and writes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn the_batch_guards_hold_against_changes_after_the_checks() {
+    let cat = hooked().await;
+
+    // The cap: twenty keys arrive after the check counted none.
+    let before = hooked_written(&cat).await;
+    *cat.sql.hook.borrow_mut() = Some(twenty_keys());
+    let answer = hooked_serve(
+        &cat,
+        request(
+            "POST",
+            &keys_path(T),
+            STD,
+            Some("req-cap"),
+            Some(&create_body(&[(B1, "ro")])),
+        ),
+    )
+    .await;
+    assert_eq!(code(&answer), (409, "key_limit_reached".into()));
+    let mut after = before.clone();
+    after[0] += 20;
+    assert_eq!(hooked_written(&cat).await, after);
+    cat.sql
+        .inner
+        .fixture_exec(
+            "DELETE FROM access_keys WHERE access_key_id LIKE 'AKVLFILL%'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let made = hooked_serve(
+        &cat,
+        request(
+            "POST",
+            &keys_path(T),
+            CONF,
+            Some("req-1"),
+            Some(&create_body(&[(B1, "rw")])),
+        ),
+    )
+    .await;
+    assert_eq!(made.status, 201);
+    let id = body(&made)["id"].as_str().unwrap().to_string();
+    let path = key_path(T, &id);
+
+    // `/_admin` adds a grant after the update read the key: a stale list
+    // must not erase it.
+    let before = hooked_written(&cat).await;
+    *cat.sql.hook.borrow_mut() = Some(format!(
+        "INSERT INTO grants(access_key_id, bucket_id, perm) VALUES ('{id}', '{B2}', 'ro')"
+    ));
+    let narrow = json!({"grants": [{"bucket_id": B1, "access": "ro"}], "if_seq": 1}).to_string();
+    let answer = hooked_serve(
+        &cat,
+        request("PATCH", &path, STD, Some("upd-1"), Some(&narrow)),
+    )
+    .await;
+    assert_eq!(code(&answer), (409, "key_changed".into()));
+    let mut after = before.clone();
+    after[1] += 1;
+    assert_eq!(hooked_written(&cat).await, after);
+    cat.sql
+        .inner
+        .fixture_exec(
+            &format!("DELETE FROM grants WHERE access_key_id = '{id}' AND bucket_id = '{B2}'"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // A perm changed outside the plane (the count stays): a standard
+    // token must not put `rw` back on a list read before it.
+    let before = hooked_written(&cat).await;
+    *cat.sql.hook.borrow_mut() = Some(format!(
+        "UPDATE grants SET perm = 'ro' WHERE access_key_id = '{id}' AND bucket_id = '{B1}'"
+    ));
+    let keep = json!({"grants": [{"bucket_id": B1, "access": "rw"}], "name": "n", "if_seq": 1})
+        .to_string();
+    let answer = hooked_serve(
+        &cat,
+        request("PATCH", &path, STD, Some("upd-2"), Some(&keep)),
+    )
+    .await;
+    assert_eq!(code(&answer), (409, "key_changed".into()));
+    let mut after = before.clone();
+    after[4] -= 1;
+    assert_eq!(hooked_written(&cat).await, after);
+    cat.sql
+        .inner
+        .fixture_exec(
+            &format!("UPDATE grants SET perm = 'rw' WHERE access_key_id = '{id}'"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // A replay of the recovery records starts after the gate: a closing
+    // update is refused too.
+    let before = hooked_written(&cat).await;
+    *cat.sql.hook.borrow_mut() = Some(
+        "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+         VALUES (1, 0, 'fixture', 1) \
+         ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at"
+            .to_string(),
+    );
+    let answer = hooked_serve(
+        &cat,
+        request("PATCH", &path, STD, Some("upd-3"), Some(&narrow)),
+    )
+    .await;
+    assert_eq!(answer.status, 503);
+    assert_eq!(hooked_written(&cat).await, before);
+}
+
+/// An identical create applies (and fills the cap) between this call's
+/// admit and its checks: the call answers the stored answer of the one
+/// that applied, not the refusal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_refused_after_an_identical_one_applied_answers_its_answer() {
+    use velmora_bridge::mgmt::contract::idem::{fingerprint, hex, key_hash, TokenClass};
+    let cat = hooked().await;
+    let body = create_body(&[(B1, "ro")]);
+    let scope = velmora_bridge::idem::Scope::new(T, None, &key_hash("req-1")).hex();
+    let fp = hex(&fingerprint(
+        TokenClass::Standard,
+        "POST",
+        &keys_path(T),
+        Some(ACTING),
+        body.as_bytes(),
+    ));
+    let stored = r#"{"id":"AKVLWINNER0000000001","secret_access_key":null}"#;
+    *cat.sql.query_hook.borrow_mut() = Some((
+        "SELECT count(*) FROM access_keys WHERE principal",
+        vec![
+            twenty_keys(),
+            format!(
+                "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, rid, answer_status, \
+                 answer_body, applied_at_ms, expires_at_ms) VALUES ('{scope}', '{fp}', '{}', 201, \
+                 '{stored}', 0, 9000000000000000)",
+                "0".repeat(32)
+            ),
+        ],
+    ));
+    let answer = hooked_serve(
+        &cat,
+        request("POST", &keys_path(T), STD, Some("req-1"), Some(&body)),
+    )
+    .await;
+    assert_eq!(answer.status, 201);
+    assert_eq!(String::from_utf8(answer.body).unwrap(), stored);
+}
+
+/// On the legacy D1 backend (no `mgmt_keys` table) a key delete marks
+/// nothing and still deletes, as before the management plane.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_delete_without_the_key_table_still_deletes() {
+    use velmora_bridge::Catalog;
+    let cat = hooked().await;
+    cat.sql
+        .inner
+        .fixture_script("DROP TABLE mgmt_keys")
+        .unwrap();
+    cat.sql.mgmt_keys.set(false);
+    assert_eq!(
+        cat.delete_access_keys(&[OTHER_KEY.to_string()], NOW)
+            .await
+            .unwrap(),
+        1
+    );
+    let left = cat
+        .sql
+        .inner
+        .fixture_query(
+            "SELECT count(*) FROM access_keys WHERE access_key_id = ?1",
+            &[text(OTHER_KEY)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(left, vec![vec![SqlValue::Int(0)]]);
 }

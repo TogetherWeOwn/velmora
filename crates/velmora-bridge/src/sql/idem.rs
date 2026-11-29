@@ -71,7 +71,7 @@ const GUARD_MINE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
 /// (the condition of `guard_no_replay`), through its own constraint: the
 /// batch then fails as `CatalogueClosed`, which carries the reason past
 /// the rollback, so no later read can see the replay already ended.
-const GUARD_OPEN: &str = "INSERT INTO tx_closed(ok) SELECT 0 WHERE EXISTS \
+pub(super) const GUARD_OPEN: &str = "INSERT INTO tx_closed(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
            OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
 

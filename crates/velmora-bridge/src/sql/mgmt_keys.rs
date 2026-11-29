@@ -25,7 +25,7 @@ use crate::ports::{Dialect, Guard, Row, Sql, SqlValue};
 use crate::types::{AccessKeyRow, BridgeError, KeyStatus, Perm, Result, UnixMs};
 
 use super::auth::{create_key_stmt, delete_key_stmts, present_grant_stmt};
-use super::idem::GUARD_INSERTED;
+use super::idem::{GUARD_INSERTED, GUARD_OPEN};
 use super::objects::{ms, text, Cols};
 use super::SqlCatalog;
 
@@ -71,6 +71,10 @@ pub(crate) struct KeyChange<'a> {
     pub(crate) name: Option<&'a str>,
     /// The new grant list, or `None` to keep the grants.
     pub(crate) grants: Option<&'a [(String, Perm)]>,
+    /// The key's grants as the handler read them, which it classified the
+    /// change against: the batch refuses unless they are still exactly
+    /// these (an `/_admin` grant write does not move the revision).
+    pub(crate) read_grants: &'a [(String, Perm)],
 }
 
 fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
@@ -312,6 +316,23 @@ impl<S: Sql> SqlCatalog<S> {
             },
         ];
         if let Some(grants) = change.grants {
+            let read: Vec<String> = change
+                .read_grants
+                .iter()
+                .map(|(bucket, perm)| format!("{bucket} {}", perm.as_str()))
+                .collect();
+            let read = serde_json::to_string(&read)
+                .map_err(|_| BridgeError::Sql("mgmt key grants: encode".into()))?;
+            stmts.push((
+                self.sql
+                    .dialect()
+                    .pick(GUARD_GRANTS_AS_READ, GUARD_GRANTS_AS_READ_PG),
+                vec![
+                    text(akid),
+                    int(change.read_grants.len() as u64)?,
+                    text(&read),
+                ],
+            ));
             stmts.push((DELETE_GRANTS, vec![text(akid)]));
             for (bucket, perm) in grants {
                 stmts.push(present_grant_stmt(akid, bucket, *perm));
@@ -323,11 +344,18 @@ impl<S: Sql> SqlCatalog<S> {
         }
         match once {
             Some(once) => crate::ports::Catalog::create_once(self, once, Effect(stmts)).await,
-            None => match self.sql.batch(stmts).await {
-                Ok(_) => Ok(OnceOutcome::Applied),
-                Err(BridgeError::GuardFailed) => Ok(OnceOutcome::Refused),
-                Err(e) => Err(e),
-            },
+            None => {
+                // A closing change refuses while a replay of the recovery
+                // records is under way, as `create_once` does for an
+                // opening one.
+                stmts.insert(0, (GUARD_OPEN, Vec::new()));
+                match self.sql.batch(stmts).await {
+                    Ok(_) => Ok(OnceOutcome::Applied),
+                    Err(BridgeError::GuardFailed) => Ok(OnceOutcome::Refused),
+                    Err(BridgeError::CatalogueClosed) => Ok(OnceOutcome::Closed),
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 
@@ -455,6 +483,20 @@ const GUARD_BUMPED_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXIST
     (SELECT 1 FROM mgmt_keys WHERE access_key_id = ?1 AND seq = ?2 \
      AND xmin = pg_current_xact_id()::xid)";
 
+/// Refuses the batch unless the key's grants are exactly the `?2` grants
+/// `?3` (a JSON list of `"<bucket id> <perm>"`) its update was classified
+/// against. Two ranges of the grants primary key.
+const GUARD_GRANTS_AS_READ: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
+    (SELECT count(*) FROM grants WHERE access_key_id = ?1) <> ?2 \
+    OR (SELECT count(*) FROM grants WHERE access_key_id = ?1 \
+        AND (bucket_id || ' ' || perm) IN (SELECT value FROM json_each(?3))) <> ?2";
+
+/// [`GUARD_GRANTS_AS_READ`] on PostgreSQL.
+const GUARD_GRANTS_AS_READ_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
+    (SELECT count(*) FROM grants WHERE access_key_id = ?1) <> ?2 \
+    OR (SELECT count(*) FROM grants WHERE access_key_id = ?1 \
+        AND (bucket_id || ' ' || perm) = ANY (ARRAY(SELECT jsonb_array_elements_text(?3::jsonb)))) <> ?2";
+
 /// Every grant of one key: one range of the grants primary key.
 const DELETE_GRANTS: &str = "DELETE FROM grants WHERE access_key_id = ?1";
 
@@ -480,6 +522,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (GUARD_KEY_OWNED, "TT"),
         (BUMP_SEQ, "TTIIT"),
         (GUARD_BUMPED_PG, "TI"),
+        (GUARD_GRANTS_AS_READ_PG, "TIT"),
         (DELETE_GRANTS, "T"),
         (REVOKE_META, "TTI"),
     ])
@@ -667,6 +710,16 @@ mod tests {
                 vec![keys_pk],
             ),
             ("delete grants", DELETE_GRANTS, vec![k()], vec![grants_pk]),
+            (
+                "grants as read",
+                if pg {
+                    GUARD_GRANTS_AS_READ_PG
+                } else {
+                    GUARD_GRANTS_AS_READ
+                },
+                vec![k(), SqlValue::Int(1), text(r#"["b_1 ro"]"#)],
+                vec![grants_pk],
+            ),
             (
                 "revoked mark of a delete",
                 if pg {

@@ -107,6 +107,12 @@ pub trait Sql {
     fn supports_bucket_cors(&self) -> bool {
         true
     }
+    /// Whether the schema has the management plane's key table
+    /// (`mgmt_keys`, PostgreSQL stage 0012). False for the legacy D1
+    /// backend, whose schema is frozen: a key delete there marks nothing.
+    fn supports_mgmt_keys(&self) -> bool {
+        true
+    }
     /// This backend refuses mutations for the duration of a cutover freeze.
     fn is_frozen(&self) -> bool {
         false

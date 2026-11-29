@@ -358,7 +358,15 @@ async fn create<S: Sql, K: Kek>(
     let list = grant_list(&input.grants);
     let grants = match create_checks(catalog, t, &list).await? {
         Ok(grants) => grants,
-        Err(code) => return Err(code),
+        // An identical request may have applied since the admit (and
+        // reached the cap itself): its answer wins over the refusal.
+        Err(code) => {
+            return match store(admit(catalog, &scope, &fp).await)? {
+                Admit::Replay(answer) => Ok(stored(&answer)),
+                Admit::Reused => Err(Code::IdempotencyKeyReused),
+                Admit::Fresh(_) => Err(code),
+            }
+        }
     };
 
     let MintedKey { row, secret } =
@@ -506,6 +514,7 @@ async fn update<S: Sql>(
         if_seq: input.if_seq,
         name: name.as_deref(),
         grants: list.as_deref(),
+        read_grants: &current_list,
     };
     let once = if widening {
         let text = serde_json::to_string(&body).map_err(|_| Code::InternalError)?;
@@ -535,7 +544,14 @@ async fn update<S: Sql>(
             let Some(now) = store(catalog.mgmt_key(t, akid).await)? else {
                 return Err(Code::KeyNotFound);
             };
-            if now.seq != input.if_seq {
+            // A newer revision, or grants changed outside this plane
+            // (`/_admin`) since they were read: the caller re-reads.
+            let now_list: Vec<(String, Perm)> = now
+                .grants
+                .iter()
+                .map(|g| (g.bucket_id.clone(), g.perm))
+                .collect();
+            if now.seq != input.if_seq || now_list != current_list {
                 return Err(Code::KeyChanged);
             }
             match &list {
