@@ -802,6 +802,15 @@ class ReleaseAtVerifyTest(GeneratorCase):
                     self.refused({self.switch: value}, message, doctored)
 
 
+# The scrub's numeric settings, as the Worker names them.
+NUMBERS = (
+    "SCRUB_INTERVAL_DAYS",
+    "SCRUB_FULL_INTERVAL_DAYS",
+    "SCRUB_AGE_SAMPLE_PER_WEEK",
+    "SCRUB_REPAIRS_PER_RUN",
+)
+
+
 class ScrubSettingsTest(GeneratorCase):
     """The scrub and its durability fence: seven production variables,
     each one line in the prod [vars] table when set, nothing otherwise."""
@@ -923,29 +932,30 @@ class ScrubSettingsTest(GeneratorCase):
 
     def test_the_numeric_bounds_are_the_bridges(self):
         # The bounds `ScrubConfig::from_vars` parses each number with
-        # (`number_or(get, "NAME", default, (min, max))`), read from the
-        # bridge's config.rs, against what the generator accepts. A name
-        # the bridge of this tree does not parse yet (the sample's count
-        # before the bridge knows it) is ignored by that Worker; once it
-        # parses it, its bounds are held here too.
+        # (`number_or(get, "NAME", default, (min, max))`, each bound a
+        # literal or a `pub const` of config.rs), read from the bridge's
+        # config.rs, against what the generator accepts. Every one of the
+        # four must be found in that shape: a bound written any other way
+        # (an expression, say) fails here rather than going unchecked.
         config = read(os.path.join(BRIDGE_SRC, "config.rs"))
         consts = dict(re.findall(r"^pub const ([A-Z_]+): u32 = ([0-9_]+);$", config, re.M))
 
         def number(word):
             word = consts.get(word, word)
+            if not re.fullmatch(r"[0-9][0-9_]*", word):
+                self.fail(f"a number_or bound in config.rs is not a literal or a pub const: {word!r}")
             return int(word.replace("_", ""))
 
-        bounds = {
-            name: tuple(map(number, m.groups()))
-            for name in ("SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
-                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN")
-            for m in [re.search(
+        bounds = {}
+        for name in NUMBERS:
+            m = re.search(
                 rf'number_or\(\s*get,\s*"{name}",\s*[^,]+,\s*\(\s*([A-Z_0-9]+),\s*([A-Z_0-9]+)\s*\)',
-                config)]
-            if m
-        }
-        for name in ("SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS", "SCRUB_REPAIRS_PER_RUN"):
-            self.assertIn(name, bounds, "the bridge parses it with number_or")
+                config)
+            self.assertIsNotNone(
+                m, f"config.rs parses {name} with number_or(get, \"{name}\", default, (min, max)) "
+                   "with literal or pub const bounds")
+            bounds[name] = tuple(map(number, m.groups()))
+        self.assertEqual(sorted(bounds), sorted(NUMBERS))
         for name, (low, high) in bounds.items():
             with self.subTest(name=name):
                 var = "VELMORA_" + name
@@ -955,6 +965,16 @@ class ScrubSettingsTest(GeneratorCase):
                 if low > 0:
                     self.refused({var: str(low - 1)}, f"{var} must be unset, or a whole number from")
                 self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
+
+    def test_off_is_refused_for_every_number_but_the_full_cadence(self):
+        # Only the full read-back has an `off`; the Worker refuses it for
+        # every other number (number_or parses digits only).
+        for name in NUMBERS:
+            if name == "SCRUB_FULL_INTERVAL_DAYS":
+                continue
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                self.refused({var: "off"}, f"{var} must be unset, or a whole number from")
 
     def test_off_is_accepted_only_where_the_bridge_parses_it(self):
         # The generator writes SCRUB_FULL_INTERVAL_DAYS = "off"; a Worker
