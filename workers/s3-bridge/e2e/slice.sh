@@ -191,7 +191,9 @@ port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 if [[ $MODE == local ]]; then
   STEP=local-setup
-  command -v npx >/dev/null || fail "prerequisite" "npx on PATH" "not found"
+  WRANGLER="$WORKER_DIR/node_modules/.bin/wrangler"
+  [[ -x $WRANGLER ]] ||
+    fail "prerequisite" "locked Wrangler (run npm ci --ignore-scripts --no-audit --no-fund in workers/s3-bridge)" "not executable: $WRANGLER"
   FAKESRV_BIN=${FAKESRV_BIN:-$REPO_DIR/target/debug/fakesrv}
   FAKESRV_PORT=${FAKESRV_PORT:-11119}
   [[ -x $FAKESRV_BIN ]] || fail "prerequisite" "an executable fakesrv (FAKESRV_BIN)" "$FAKESRV_BIN"
@@ -263,7 +265,7 @@ if [[ $MODE == local ]]; then
 
   cd "$WORKER_DIR"
   log "applying D1 migrations to a throwaway local state"
-  if ! npx --yes wrangler@4 d1 migrations apply velmora-catalog-dev --local --env dev \
+  if ! "$WRANGLER" d1 migrations apply velmora-catalog-dev --local --env dev \
     --persist-to "$T/state" >"$T/migrate.log" 2>&1 </dev/null; then
     redacted_tail "$T/migrate.log"
     fail "d1 migrations apply" "exit 0" "non-zero exit (log above)"
@@ -276,7 +278,7 @@ if [[ $MODE == local ]]; then
     printf "INSERT INTO tenants (id, external_ref, state, created_at_ms, updated_at_ms) VALUES ('%s', 'e2e-workspace', 'active', 1, 1);\n" "$MGMT_TENANT"
     printf "INSERT INTO mgmt_tokens_disabled (token_sha256, token_class, disabled_at_ms, reason) VALUES ('%s', 'standard', 1, 'revoked');\n" "$MGMT_DISABLED_SHA"
   } >"$T/mgmt-fixture.sql"
-  if ! npx --yes wrangler@4 d1 execute velmora-catalog-dev --local --env dev \
+  if ! "$WRANGLER" d1 execute velmora-catalog-dev --local --env dev \
     --persist-to "$T/state" --file "$T/mgmt-fixture.sql" >"$T/mgmt-fixture.log" 2>&1 </dev/null; then
     redacted_tail "$T/mgmt-fixture.log"
     fail "d1 execute (management fixture)" "exit 0" "non-zero exit (log above)"
@@ -305,7 +307,7 @@ if [[ $MODE == local ]]; then
   # answers (or exits, which fails at once).
   start_wrangler() {
     local rc=0
-    setsid npx --yes wrangler@4 dev "$HERE/body-probe.mjs" --env dev --local --test-scheduled \
+    setsid "$WRANGLER" dev "$HERE/body-probe.mjs" --env dev --local --test-scheduled \
       --ip 127.0.0.1 --port "$PORT" --persist-to "$T/state" --show-interactive-dev-session=false \
       "${TLS_ARGS[@]}" >>"$T/wrangler.log" 2>&1 </dev/null &
     WRANGLER_PID=$!
