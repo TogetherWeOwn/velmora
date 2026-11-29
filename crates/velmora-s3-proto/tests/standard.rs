@@ -172,6 +172,7 @@ fn single_value_headers_keep_literal_commas() {
             "if-unmodified-since",
             "if-match",
             "if-none-match",
+            "if-range",
             "cache-control",
             "content-disposition",
             "content-encoding",
@@ -185,8 +186,10 @@ fn single_value_headers_keep_literal_commas() {
         &[
             ("content-type", "text/plain; a=1, b=2"),
             ("range", "bytes=0-1, 3-4"),
+            // An HTTP date has a comma after its weekday.
+            ("if-range", "Fri, 01 Jan 2100 00:00:00 GMT"),
         ],
-        "content-type;host;range;x-amz-content-sha256;x-amz-date",
+        "content-type;host;if-range;range;x-amz-content-sha256;x-amz-date",
     );
     assert_eq!(check("GET", &t, &all).unwrap().principal, "p");
 }
