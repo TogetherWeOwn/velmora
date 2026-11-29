@@ -191,8 +191,7 @@ pub fn misconfigured() -> Answer {
 pub struct Admitted {
     pub call: Call,
     pub class: TokenClass,
-    /// The tenant the path names, as read by the gate; `None` for tenant
-    /// create.
+    /// The tenant the path names, when the call targets a tenant.
     pub tenant: Option<Tenant>,
     /// Validated `Kofra-Acting-Owner-Ref`; `None` when absent. Not a
     /// principal. Only recovery records whose schema carries it keep it;

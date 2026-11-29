@@ -1076,6 +1076,11 @@ binding to `MgmtEntry`. Enabling it requires production `CATALOG_BACKEND = "pg"`
    the plane is still off or otherwise unavailable. This probe uses no
    token; the console wiring read-back checks end-to-end authentication
    with a 200 for each token class.
+   From the same private binding, `GET /v1/readiness` returns
+   `200 {"status":"ready"}` with each credential class, including on an
+   empty catalogue. It checks the same switch, restore gate and token
+   revocations as a tenant read. It requires no tenant and makes no
+   changes. Without a token it returns `401 unauthenticated`.
 
 To turn it off, set `VELMORA_MGMT_ENTRY=off` and follow the same deploy
 procedure. This writes `MGMT_ENTRY = "off"`; leaving the variable unset

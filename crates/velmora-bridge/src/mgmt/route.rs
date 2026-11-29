@@ -5,6 +5,7 @@
 //!
 //! | Method | Path | Call | Scope |
 //! |---|---|---|---|
+//! | GET | `/v1/readiness` | operator readiness | `tenants:read` |
 //! | POST | `/v1/tenants` | tenant create | `tenants:create` (confirmed) |
 //! | GET | `/v1/tenants/{t}` | tenant read | `tenants:read` |
 //! | GET, POST | `/v1/tenants/{t}/buckets` | list, create | `tenants:read`, `buckets:write` |
@@ -14,6 +15,9 @@
 //! | GET | `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/buckets` | usage | `usage:read` |
 //! | POST | `/v1/tenants/{t}/objects/list` | `objects.list` | `objects:list` |
 //! | POST | `/v1/tenants/{t}/objects/presign` | `objects.presign` | `objects:presign_read` |
+//!
+//! The readiness route is private operator tooling on the named entry point.
+//! It stays outside the client contract.
 //!
 //! The scope here is the **least** a call needs. Where the body asks for
 //! more (a key that can write: `keys:write_rw`; a widening: `principals:write`;
@@ -39,6 +43,7 @@ use crate::mgmt::token::Scope;
 /// One call of the plane, with the ids its path names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
+    Readiness,
     TenantCreate,
     TenantRead { tenant: String },
     BucketList { tenant: String },
@@ -58,6 +63,7 @@ pub enum Call {
 
 /// The templates of every path the contract names: the served ones
 /// ([`SERVED`]) and the ones in its `NOT_SERVED` list.
+const READINESS: &str = "/v1/readiness";
 const TENANTS: &str = "/v1/tenants";
 const TENANT: &str = "/v1/tenants/{t}";
 const BUCKETS: &str = "/v1/tenants/{t}/buckets";
@@ -71,6 +77,7 @@ const OBJECTS_PRESIGN: &str = "/v1/tenants/{t}/objects/presign";
 
 /// The served calls: method and path template.
 pub const SERVED: &[(&str, &str)] = &[
+    ("GET", READINESS),
     ("POST", TENANTS),
     ("GET", TENANT),
     ("GET", BUCKETS),
@@ -100,6 +107,7 @@ impl Call {
     fn of(method: &str, template: &str, ids: Ids) -> Option<Call> {
         let t = || ids.t.clone().expect("template names {t}");
         let call = match (method, template) {
+            ("GET", READINESS) => Call::Readiness,
             ("POST", TENANTS) => Call::TenantCreate,
             ("GET", TENANT) => Call::TenantRead { tenant: t() },
             ("GET", BUCKETS) => Call::BucketList { tenant: t() },
@@ -139,6 +147,7 @@ impl Call {
     /// a log line names instead of the path.
     pub fn route(&self) -> (&'static str, &'static str) {
         match self {
+            Call::Readiness => ("GET", READINESS),
             Call::TenantCreate => ("POST", TENANTS),
             Call::TenantRead { .. } => ("GET", TENANT),
             Call::BucketList { .. } => ("GET", BUCKETS),
@@ -161,7 +170,8 @@ impl Call {
     pub fn scope(&self) -> Scope {
         match self {
             Call::TenantCreate => Scope::TenantsCreate,
-            Call::TenantRead { .. }
+            Call::Readiness
+            | Call::TenantRead { .. }
             | Call::BucketList { .. }
             | Call::BucketRead { .. }
             | Call::KeyList { .. }
@@ -177,10 +187,10 @@ impl Call {
         }
     }
 
-    /// The tenant the path names; `None` for tenant create.
+    /// The tenant the path names, when the call targets a tenant.
     pub fn tenant(&self) -> Option<&str> {
         match self {
-            Call::TenantCreate => None,
+            Call::Readiness | Call::TenantCreate => None,
             Call::TenantRead { tenant }
             | Call::BucketList { tenant }
             | Call::BucketCreate { tenant }
@@ -324,7 +334,10 @@ mod tests {
         for (method, template) in SERVED {
             let call = route(method, &path(template)).unwrap();
             assert_eq!(call.route(), (*method, *template));
-            assert_eq!(call.tenant().is_none(), *template == TENANTS);
+            assert_eq!(
+                call.tenant().is_none(),
+                matches!(*template, TENANTS | READINESS)
+            );
             assert_eq!(call.takes_body(), matches!(*method, "POST" | "PATCH"));
         }
     }
