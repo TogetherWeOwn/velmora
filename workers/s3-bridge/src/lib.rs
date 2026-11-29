@@ -197,7 +197,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // router; only the rest reaches the S3 handler.
     let dispatch = mgmt::dispatch(&req);
     if dispatch == Dispatch::Mgmt {
-        return mgmt::fetch(req, &env, &request_id).await;
+        return mgmt::fetch(req, &env, &ctx, &request_id).await;
     }
     // The point of this request, if it gets one. A sub-request of a
     // large GET gets none unless it failed: a 5xx is never left out,

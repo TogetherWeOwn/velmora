@@ -52,6 +52,7 @@
 use futures_util::StreamExt;
 use serde_json::Value;
 use velmora_mgmt_types::headers::{ACTING_OWNER_REF, IDEMPOTENCY_KEY};
+use velmora_mgmt_types::idem::{fingerprint, TokenClass as WireTokenClass};
 use velmora_mgmt_types::ids::{valid_idempotency_key, valid_owner_ref};
 use velmora_mgmt_types::wire::MAX_REQUEST_BYTES;
 use velmora_mgmt_types::Code;
@@ -187,6 +188,8 @@ pub struct Admitted {
     /// `Idempotency-Key` of a write that keeps one, of its form. `None` on
     /// a read and on `objects/presign`, which keep no record of it.
     pub idempotency_key: Option<String>,
+    /// For bucket create, binds the admitted class and the exact request bytes.
+    pub(super) bucket_create_fingerprint: Option<[u8; 32]>,
     /// The query, without its `?` (empty without one).
     pub query: String,
     /// The body of a `POST` or `PATCH`: JSON whose top-level value is an
@@ -227,7 +230,9 @@ impl Served {
 }
 
 /// Serves one request that came in by the management entry point: the
-/// gate, then the call's handler.
+/// gate, then the call's handler. `schedule_idem_sweep` must enqueue the
+/// bounded catalogue sweep without waiting for it; only an applied create
+/// calls it.
 pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
     plane: &Plane<'_, crate::sql::SqlCatalog<S>, B>,
     config: &MgmtConfig,
@@ -235,6 +240,7 @@ pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
     now: crate::UnixMs,
     kek: &K,
     log_event: impl FnOnce(&'static str),
+    schedule_idem_sweep: impl FnOnce(u32),
 ) -> Served {
     let MgmtConfig::On(hashes) = config else {
         return Served {
@@ -246,7 +252,15 @@ pub async fn serve<S: crate::ports::Sql, B: BlobStore, K: crate::ports::Kek>(
         Ok(admitted) => {
             let (method, template) = admitted.call.route();
             Served {
-                answer: super::routes::dispatch(plane, admitted, now, kek, log_event).await,
+                answer: super::routes::dispatch(
+                    plane,
+                    admitted,
+                    now,
+                    kek,
+                    log_event,
+                    schedule_idem_sweep,
+                )
+                .await,
                 route: format!("{method} {template}"),
             }
         }
@@ -340,12 +354,26 @@ pub async fn admit<C: Catalog, B: BlobStore>(
         },
     };
 
+    let bucket_create_fingerprint = matches!(&call, Call::BucketCreate { .. }).then(|| {
+        let class = match class {
+            TokenClass::Standard => WireTokenClass::Standard,
+            TokenClass::Confirmed => WireTokenClass::Confirmed,
+        };
+        fingerprint(
+            class,
+            req.method.as_str(),
+            &req.raw_target,
+            acting.as_deref(),
+            &body,
+        )
+    });
     Ok(Admitted {
         call,
         class,
         tenant,
         acting,
         idempotency_key,
+        bucket_create_fingerprint,
         query,
         body,
     })

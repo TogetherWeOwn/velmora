@@ -268,11 +268,11 @@ if [[ $MODE == local ]]; then
     redacted_tail "$T/migrate.log"
     fail "d1 migrations apply" "exit 0" "non-zero exit (log above)"
   fi
-  # Step 0-mgmt's catalogue: the tenant tables (the SQLite twin of the
-  # PostgreSQL stage; D1 is frozen and never gets them), one active tenant
-  # and the disabled token's digest. Through a 0600 file, never argv.
+  # Step 0-mgmt's catalogue: the tenant and reservation tables (SQLite
+  # twins for local tests only), one active tenant and the disabled
+  # token's digest. Through a 0600 file, never argv.
   {
-    cat "$WORKER_DIR/migrations-local/0007_tenants.sql"
+    cat "$WORKER_DIR/migrations-local/0007_tenants.sql" "$WORKER_DIR/migrations-local/0011_mgmt_idempotency.sql"
     printf "INSERT INTO tenants (id, external_ref, state, created_at_ms, updated_at_ms) VALUES ('%s', 'e2e-workspace', 'active', 1, 1);\n" "$MGMT_TENANT"
     printf "INSERT INTO mgmt_tokens_disabled (token_sha256, token_class, disabled_at_ms, reason) VALUES ('%s', 'standard', 1, 'revoked');\n" "$MGMT_DISABLED_SHA"
   } >"$T/mgmt-fixture.sql"

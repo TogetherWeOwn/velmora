@@ -2,10 +2,12 @@
 //! named entrypoint `MgmtEntry` (`entry.mjs`) is answered here and never
 //! reaches the S3 handler (`velmora_bridge::mgmt`).
 
+use std::rc::Rc;
+
 use velmora_bridge::entry::{Dispatch, ENTRY_HEADER};
 use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served, SWITCH};
-use velmora_bridge::Clock;
-use worker::{console_error, console_log, Env, Headers, Request, Response, Result};
+use velmora_bridge::{Catalog, Clock};
+use worker::{console_error, console_log, Context, Env, Headers, Request, Response, Result};
 
 /// What to do with the request, by its entry point
 /// ([`Dispatch::of`]), read before anything else of the request; header
@@ -23,13 +25,13 @@ pub fn dispatch(req: &Request) -> Dispatch {
 /// the answer, with one log line that names the route template, the
 /// status, the code and the request id: never a header, a path id, a
 /// token or a digest.
-pub async fn fetch(req: Request, env: &Env, request_id: &str) -> Result<Response> {
-    let served = serve(req, env).await;
+pub async fn fetch(req: Request, env: &Env, ctx: &Context, request_id: &str) -> Result<Response> {
+    let served = serve(req, env, ctx).await;
     console_log!("{}", served.log_line(request_id));
     response(&served.answer, request_id)
 }
 
-async fn serve(req: Request, env: &Env) -> Served {
+async fn serve(req: Request, env: &Env, ctx: &Context) -> Served {
     let unrouted = |answer: Answer| Served {
         answer,
         route: "-".to_string(),
@@ -79,6 +81,14 @@ async fn serve(req: Request, env: &Env) -> Served {
         bridge.clock.now(),
         &bridge.kek,
         |event| console_error!("{event}"),
+        |limit| {
+            let bridge = Rc::clone(&bridge);
+            ctx.wait_until(async move {
+                if bridge.catalog.idem_sweep(limit).await.is_err() {
+                    console_error!("mgmt_idem_sweep_failed");
+                }
+            });
+        },
     )
     .await
 }

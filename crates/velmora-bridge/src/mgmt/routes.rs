@@ -6,7 +6,9 @@
 //! recovery replay cannot recreate a deleted bucket, as on the S3 path.
 
 use serde::Serialize;
+use velmora::rng::{FillRandom, SystemRng};
 use velmora_mgmt_types::{
+    idem::key_hash,
     ids::MAX_SAFE_INTEGER,
     position::{NamePosition, ObjectPosition},
     query::{BucketQuery, List},
@@ -15,14 +17,20 @@ use velmora_mgmt_types::{
 };
 
 use super::{
-    gate::{Admitted, Answer, Plane, NOT_NOW_RETRY_AFTER_SECS},
+    gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, NOT_NOW_RETRY_AFTER_SECS},
     route::Call,
 };
 use crate::{
+    config::REAL_DATA_READY,
+    crypto::{wrap_bdk, DataKey},
+    idem::{self, Admit, Once, OnceOutcome, Scope, StoredAnswer, SWEEP_LIMIT},
     ports::{BlobStore, Catalog, Guard, Kek, Sql},
     sql::{mgmt::OwnedBucket, SqlCatalog},
     tenancy,
-    types::{BridgeError, ListQuery, Result as CatalogueResult, Tenant, TenantCreate, UnixMs},
+    types::{
+        BridgeError, Bucket, BucketId, ListQuery, Result as CatalogueResult, Tenant, TenantCreate,
+        UnixMs,
+    },
 };
 
 /// Active management keys per tenant. The key-create handler enforces this cap.
@@ -34,8 +42,9 @@ pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
     now: UnixMs,
     kek: &K,
     log_event: impl FnOnce(&'static str),
+    schedule_idem_sweep: impl FnOnce(u32),
 ) -> Answer {
-    run(plane, admitted, now, kek, log_event)
+    run(plane, admitted, now, kek, log_event, schedule_idem_sweep)
         .await
         .unwrap_or_else(Answer::refused)
 }
@@ -46,6 +55,7 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     now: UnixMs,
     kek: &K,
     log_event: impl FnOnce(&'static str),
+    schedule_idem_sweep: impl FnOnce(u32),
 ) -> Result<Answer, Code> {
     let catalog = plane.catalog;
     if !admitted.query.is_empty()
@@ -102,6 +112,9 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     let owner = tenant.id.as_str();
     match admitted.call {
         Call::TenantRead { .. } => json(200, &tenant_answer(tenant)?),
+        Call::BucketCreate { .. } => {
+            create_bucket(catalog, owner, &admitted, now, kek, schedule_idem_sweep).await
+        }
         Call::BucketList { .. } => {
             let (rows, next) = match BucketQuery::parse(&admitted.query)? {
                 BucketQuery::Page(q) => bucket_page(catalog, owner, &q).await?,
@@ -172,9 +185,90 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             let input: wire::ObjectList = parse_request(&admitted.body)?;
             json(200, &list_objects(catalog, owner, input).await?)
         }
-        // Bucket create needs durable reservations. Keep the admitted but
-        // unimplemented answer until that handler and its port are added.
+        // Other admitted handlers are not built yet.
         _ => Ok(Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS)),
+    }
+}
+
+/// Apply a fresh create and its exact success answer in one catalogue batch.
+/// The initial release has no bucket cap and does not emit `bucket_limit_reached`.
+async fn create_bucket<C: Catalog, K: Kek>(
+    catalog: &C,
+    owner: &str,
+    admitted: &Admitted,
+    now: UnixMs,
+    kek: &K,
+    schedule_idem_sweep: impl FnOnce(u32),
+) -> Result<Answer, Code> {
+    let key = admitted
+        .idempotency_key
+        .as_deref()
+        .ok_or(Code::IdempotencyKeyRequired)?;
+    let fingerprint = admitted
+        .bucket_create_fingerprint
+        .ok_or(Code::InternalError)?;
+    // Acting refs are not resolved to principals in the initial release.
+    let scope = Scope::new(owner, None, &key_hash(key));
+    let rid = match from_store(idem::admit(catalog, &scope, &fingerprint).await)? {
+        Admit::Replay(answer) => return Ok(stored_response(&answer)),
+        Admit::Reused => return Err(Code::IdempotencyKeyReused),
+        Admit::Fresh(rid) => rid,
+    };
+    let input: wire::BucketCreate = parse_request(&admitted.body)?;
+    if !REAL_DATA_READY {
+        return Err(Code::ServiceUnavailable);
+    }
+    let mut rng = SystemRng;
+    let mut random_id = [0u8; 8];
+    rng.fill_bytes(&mut random_id)
+        .map_err(|_| Code::InternalError)?;
+    let id = BucketId::mint(random_id);
+    let bdk = DataKey::generate(&mut rng).map_err(|_| Code::InternalError)?;
+    let (kek_version, wrapped) =
+        wrap_bdk(kek, &id, &bdk, &mut rng).map_err(|_| Code::InternalError)?;
+    let bucket = Bucket {
+        id,
+        name: input.name,
+        owner: owner.to_owned(),
+        bdk_wrapped: wrapped.to_vec(),
+        kek_version,
+        disposable: false,
+        created_at: now,
+    };
+    let response = wire::Bucket {
+        id: bucket.id.to_string(),
+        name: bucket.name.clone(),
+        created_at_ms: timestamp(now)?,
+        stored_bytes: 0,
+        object_count: 0,
+    };
+    let body = serde_json::to_string(&response).map_err(|_| Code::InternalError)?;
+    let answer = StoredAnswer::new(201, body).map_err(|_| Code::InternalError)?;
+    let once = Once {
+        scope,
+        fingerprint,
+        rid,
+        answer,
+    };
+    match from_store(catalog.bucket_create_once(&once, &bucket).await)? {
+        OnceOutcome::Applied => {
+            schedule_idem_sweep(SWEEP_LIMIT);
+            Ok(stored_response(&once.answer))
+        }
+        OnceOutcome::Replay(answer) => Ok(stored_response(&answer)),
+        OnceOutcome::Reused => Err(Code::IdempotencyKeyReused),
+        OnceOutcome::Refused => Err(Code::BucketAlreadyExists),
+        OnceOutcome::Closed => Ok(Answer::unavailable(CLOSED_RETRY_AFTER_SECS)),
+    }
+}
+
+fn stored_response(answer: &StoredAnswer) -> Answer {
+    Answer {
+        status: answer.status(),
+        code: "",
+        body: answer.body().as_bytes().to_vec(),
+        retry_after: None,
+        allow: None,
     }
 }
 

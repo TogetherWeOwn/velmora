@@ -1,6 +1,6 @@
 //! Runs unchanged against the SQLite and PostgreSQL catalogue fixtures.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
@@ -163,6 +163,15 @@ async fn send(cat: &Cat, req: S3Request) -> Answer {
 }
 
 async fn send_with_safety(cat: &Cat, safety: &MemBlobStore, req: S3Request) -> Answer {
+    send_with_sweep(cat, safety, req, |_| {}).await
+}
+
+async fn send_with_sweep(
+    cat: &Cat,
+    safety: &MemBlobStore,
+    req: S3Request,
+    schedule: impl FnOnce(u32),
+) -> Answer {
     gate::serve(
         &plane(cat, safety),
         &config(),
@@ -170,6 +179,7 @@ async fn send_with_safety(cat: &Cat, safety: &MemBlobStore, req: S3Request) -> A
         NOW,
         &TestKek::new(),
         |event| panic!("unexpected management event: {event}"),
+        schedule,
     )
     .await
     .answer
@@ -486,6 +496,7 @@ async fn management_dispatch_preserves_gate_checks_on_real_handlers() {
         NOW,
         &TestKek::new(),
         |event| panic!("unexpected management event: {event}"),
+        |_| panic!("unexpected sweep"),
     )
     .await;
     assert_eq!(off.answer, gate::off());
@@ -528,27 +539,187 @@ async fn management_dispatch_preserves_gate_checks_on_real_handlers() {
     assert_eq!(send(&cat, valid_request()).await.code, "unauthenticated");
 }
 
+async fn bucket_create_fixture() -> Cat {
+    let cat = SqlCatalog::new(TestSql::with_schema().unwrap());
+    tenant(&cat, TENANT, "workspace-a").await;
+    tenant(&cat, OTHER_T, "workspace-b").await;
+    cat
+}
+
+fn bucket_create_request(owner: &str, name: &str, key: &str) -> S3Request {
+    request(
+        "POST",
+        &format!("/v1/tenants/{owner}/buckets"),
+        STD,
+        Some(examples::OWNER_REF),
+        Some(key),
+        Some(&json!({"name": name}).to_string()),
+    )
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn bucket_create_remains_a_placeholder_after_admission() {
-    let cat = fixture().await;
+async fn bucket_create_matches_the_wire_example_and_replays_exact_bytes() {
+    let cat = bucket_create_fixture().await;
     let example = examples::EXAMPLES
         .iter()
         .find(|e| e.call == "create_bucket")
         .unwrap();
-    let create = |path| {
+    let create = || {
         request(
             example.method,
-            path,
+            example.path,
             STD,
             example.acting,
             example.idempotency_key,
             example.request,
         )
     };
-    let answer = send(&cat, create(example.path)).await;
-    assert_eq!(answer, Answer::unavailable(gate::NOT_NOW_RETRY_AFTER_SECS));
-    let invalid = send(&cat, create(&format!("{}?dry_run=true", example.path))).await;
+    let applied = send(&cat, create()).await;
+    assert_eq!((applied.status, applied.code), (example.status, ""));
+    let stored = cat.bucket_by_name("photos").await.unwrap().unwrap();
+    assert_eq!(stored.owner, TENANT);
+    assert!(!stored.disposable);
+    assert!(velmora_bridge::mgmt::contract::ids::valid_bucket_id(
+        stored.id.as_str()
+    ));
+    let mut expected: Value = serde_json::from_str(example.answer.unwrap()).unwrap();
+    expected["id"] = json!(stored.id.as_str());
+    expected["created_at_ms"] = json!(NOW.0);
+    assert_eq!(body(&applied), expected);
+    assert_eq!(send(&cat, create()).await, applied);
+
+    let changed = request(
+        example.method,
+        example.path,
+        STD,
+        example.acting,
+        example.idempotency_key,
+        Some(r#"{"name":"videos"}"#),
+    );
+    let mut changed_target = create();
+    changed_target.raw_target.push('?');
+    for req in [changed, changed_target] {
+        let reused = send(&cat, req).await;
+        assert_eq!(
+            (reused.status, reused.code),
+            (422, "idempotency_key_reused")
+        );
+    }
+    assert!(cat.bucket_by_name("videos").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bucket_create_refuses_a_name_owned_by_another_tenant() {
+    let cat = bucket_create_fixture().await;
+    let winner = send(
+        &cat,
+        bucket_create_request(TENANT, "shared-name", "same-key"),
+    )
+    .await;
+    assert_eq!(winner.status, 201);
+    let loser = send(
+        &cat,
+        bucket_create_request(OTHER_T, "shared-name", "same-key"),
+    )
+    .await;
+    assert_eq!((loser.status, loser.code), (409, "bucket_already_exists"));
+    assert_eq!(body(&loser), json!({"code": "bucket_already_exists"}));
+    assert_eq!(
+        cat.bucket_by_name("shared-name")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner,
+        TENANT
+    );
+    // A refused create did not consume the other tenant's key.
+    let other = send(
+        &cat,
+        bucket_create_request(OTHER_T, "another-name", "same-key"),
+    )
+    .await;
+    assert_eq!(other.status, 201);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrent_tenants_get_one_bucket_for_one_name() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let cat = bucket_create_fixture().await;
+    let start = tokio::sync::Barrier::new(2);
+    let race = |owner| {
+        let (start, cat) = (&start, &cat);
+        async move {
+            start.wait().await;
+            send(cat, bucket_create_request(owner, "racing-name", "same-key")).await
+        }
+    };
+    let (a, b) = tokio::join!(race(TENANT), race(OTHER_T));
+    let (winner, owner, loser) = if a.status == 201 {
+        (&a, TENANT, &b)
+    } else {
+        (&b, OTHER_T, &a)
+    };
+    assert_eq!(winner.status, 201);
+    assert_eq!((loser.status, loser.code), (409, "bucket_already_exists"));
+    let stored = cat.bucket_by_name("racing-name").await.unwrap().unwrap();
+    assert_eq!(stored.owner, owner);
+    assert_eq!(body(winner)["id"], stored.id.as_str());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn applied_bucket_create_queues_the_bounded_sweep_without_awaiting_it() {
+    let cat = bucket_create_fixture().await;
+    let safety = MemBlobStore::new();
+    let expired_scope = "0".repeat(64);
+    cat.sql.fixture_exec(
+        "INSERT INTO mgmt_idempotency (scope_sha256, fingerprint, rid, answer_status, answer_body, applied_at_ms, expires_at_ms) \
+         VALUES (?1, ?1, ?2, 201, '{}', 0, 1)",
+        &[text(&expired_scope), text(&"0".repeat(32))],
+    ).await.unwrap();
+    let still_stored = || async {
+        !cat.sql
+            .fixture_query(
+                "SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = ?1",
+                &[text(&expired_scope)],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    };
+    let queued = RefCell::new(None);
+    let create = || bucket_create_request(TENANT, "swept-on-create", "sweep-key");
+    let applied = send_with_sweep(&cat, &safety, create(), |limit| {
+        assert_eq!(limit, velmora_bridge::idem::SWEEP_LIMIT);
+        let catalog = &cat;
+        queued.replace(Some(async move { catalog.idem_sweep(limit).await }));
+    })
+    .await;
+    assert_eq!(applied.status, 201);
+    assert!(
+        still_stored().await,
+        "the sweep must not run on the response path"
+    );
+    let sweep = queued
+        .into_inner()
+        .expect("applied create schedules a sweep");
+    assert_eq!(sweep.await.unwrap(), 1);
+    assert!(!still_stored().await);
+
+    let replay =
+        send_with_sweep(&cat, &safety, create(), |_| panic!("replay must not sweep")).await;
+    assert_eq!(replay, applied);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bucket_create_rejects_queries_before_writing() {
+    let cat = bucket_create_fixture().await;
+    let mut create = bucket_create_request(TENANT, "query-name", "request-one");
+    create.raw_target.push_str("?dry_run=true");
+    let invalid = send(&cat, create).await;
     assert_eq!((invalid.status, invalid.code), (400, "bad_request"));
+    assert!(cat.bucket_by_name("query-name").await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -797,6 +968,7 @@ async fn send_read(cat: &SqlCatalog<WriteAfterRead>, req: S3Request) -> Answer {
         NOW,
         &TestKek::new(),
         |event| panic!("unexpected management event: {event}"),
+        |_| panic!("unexpected sweep"),
     )
     .await
     .answer
@@ -944,6 +1116,7 @@ async fn tenant_create_refuses_a_colliding_id_before_recording() {
         NOW,
         &TestKek::new(),
         |event| logged.set(Some(event)),
+        |_| panic!("unexpected sweep"),
     )
     .await
     .answer;
@@ -994,6 +1167,7 @@ async fn tenant_create_refuses_when_catalogue_returns_none() {
         NOW,
         &TestKek::new(),
         |event| logged.set(Some(event)),
+        |_| panic!("unexpected sweep"),
     )
     .await
     .answer;
