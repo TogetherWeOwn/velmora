@@ -606,27 +606,13 @@ where
     /// Runs the post stage for a claimed extent: plan, POST every planned
     /// article, then hand over to the verify stage.
     pub async fn post_stage(&self, lease: &Lease, job: &JobExtent) -> JobOutcome {
-        self.post_with_wakes(lease, job, None).await
-    }
-
-    pub(crate) async fn post_with_wakes(
-        &self,
-        lease: &Lease,
-        job: &JobExtent,
-        wakes: Option<&crate::jobs::VerifyWakes>,
-    ) -> JobOutcome {
-        match self.post_extent(lease, job, wakes).await {
+        match self.post_extent(lease, job).await {
             Ok(()) => JobOutcome::Ack,
             Err(stop) => settle(&self.catalog, &self.clock, lease, stop).await,
         }
     }
 
-    async fn post_extent(
-        &self,
-        lease: &Lease,
-        job: &JobExtent,
-        wakes: Option<&crate::jobs::VerifyWakes>,
-    ) -> core::result::Result<(), Stop> {
+    async fn post_extent(&self, lease: &Lease, job: &JobExtent) -> core::result::Result<(), Stop> {
         let extent = &job.extent;
         // A job that comes back to an extent it has posted already (a
         // crash before the stage moved on, a revived obligation) needs no
@@ -634,7 +620,7 @@ where
         let stored = self.catalog.stored_plan(&extent.id).await?;
         if !stored.rows.is_empty() && stored.rows.iter().all(|a| a.state == ArticleState::Posted) {
             self.load_planned(lease, extent, stored).await?;
-            return self.to_verify(lease, wakes).await;
+            return self.to_verify(lease).await;
         }
         let holder = job_holder(lease);
         // The articles left to post are known before the extent is read:
@@ -760,7 +746,7 @@ where
             close_all(held).await;
         }
         let advancing = self.clock.now();
-        let advanced = self.to_verify(lease, wakes).await;
+        let advanced = self.to_verify(lease).await;
         let advance_ms = self.clock.now().0 - advancing.0;
         crate::trace::note(&lease.extent, |t| t.advance_ms = advance_ms);
         advanced
@@ -863,16 +849,9 @@ where
     }
 
     /// Every article is recorded as posted: the extent goes on to verify.
-    async fn to_verify(
-        &self,
-        lease: &Lease,
-        wakes: Option<&crate::jobs::VerifyWakes>,
-    ) -> core::result::Result<(), Stop> {
+    async fn to_verify(&self, lease: &Lease) -> core::result::Result<(), Stop> {
         let due = self.clock.now().plus_secs(self.cfg.verify_delay_secs);
-        match wakes {
-            Some(wakes) => self.queue_verify_wake(lease, due, wakes).await,
-            None => self.advance_notify(lease, OutboxStage::Verify, due).await,
-        }
+        self.advance_notify(lease, OutboxStage::Verify, due).await
     }
 
     /// The verified ciphertext of the extent and its stored article plan,

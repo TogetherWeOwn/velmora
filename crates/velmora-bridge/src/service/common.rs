@@ -1073,27 +1073,13 @@ pub(super) async fn send_post_jobs<C, B, N, J, K, T>(
     K: Kek,
     T: Clock,
 {
-    let post = |extent: ExtentId| Job::Extent {
-        v: JOB_VERSION,
-        extent,
-        generation: generation.clone(),
-        stage: OutboxStage::Post,
-    };
     let jobs: Vec<Job> = extents
-        .chunks(bridge.cfg.post_batch_size)
-        .map(|group| {
-            let (first, rest) = group.split_first().expect("nonempty chunk");
-            if rest.is_empty() {
-                return post(first.clone());
-            }
-            Job::Wake {
-                v: JOB_VERSION,
-                extent: first.clone(),
-                generation: generation.clone(),
-                stage: OutboxStage::Post,
-                at: now,
-                additional_extents: rest.to_vec(),
-            }
+        .into_iter()
+        .map(|extent| Job::Extent {
+            v: JOB_VERSION,
+            extent,
+            generation: generation.clone(),
+            stage: OutboxStage::Post,
         })
         .collect();
     let mut refused = false;
@@ -1106,7 +1092,6 @@ pub(super) async fn send_post_jobs<C, B, N, J, K, T>(
         }
     }
     if refused {
-        let jobs: Vec<Job> = extents.into_iter().map(post).collect();
         let _ = bridge.catalog.unmark_sent(&jobs, now).await;
     }
 }

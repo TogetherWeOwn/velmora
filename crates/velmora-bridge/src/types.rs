@@ -1573,10 +1573,8 @@ pub struct ListPage {
 /// Current job message version.
 pub const JOB_VERSION: u8 = 1;
 
-/// Bound the number of post attempts run in one queue invocation.
-pub const MAX_POSTS_PER_MESSAGE: usize = 5;
-
-/// Queue message carrying references to durable catalogue obligations.
+/// Queue message: a reference only (under 200 bytes of JSON). The D1
+/// `outbox` row is the durable obligation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Job {
@@ -1597,9 +1595,6 @@ pub enum Job {
         generation: GenerationId,
         stage: OutboxStage,
         at: UnixMs,
-        /// Other extents from the same publication and stage.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        additional_extents: Vec<ExtentId>,
     },
     Gc {
         v: u8,
@@ -1641,78 +1636,6 @@ impl Job {
             Job::Extent { extent, .. } | Job::Wake { extent, .. } => Some(extent),
             _ => None,
         }
-    }
-
-    pub(crate) fn groups_posts(&self) -> bool {
-        self.is_wake_group()
-            && matches!(
-                self,
-                Self::Wake {
-                    stage: OutboxStage::Post,
-                    ..
-                }
-            )
-    }
-
-    pub(crate) fn is_wake_group(&self) -> bool {
-        matches!(self, Self::Wake {
-            v: JOB_VERSION, stage: OutboxStage::Post | OutboxStage::Verify, additional_extents, ..
-        } if !additional_extents.is_empty() && additional_extents.len() < MAX_POSTS_PER_MESSAGE)
-    }
-
-    /// Runs the extents of a due wake in order, retaining the per-extent
-    /// lease, trace and recovery hint. A retry replays the envelope, so
-    /// completed extents are skipped by their outbox claims.
-    pub async fn deliver<F, Fut>(
-        &self,
-        mut can_start: impl FnMut() -> bool,
-        mut run: F,
-    ) -> JobOutcome
-    where
-        F: FnMut(Job) -> Fut,
-        Fut: core::future::Future<Output = JobOutcome>,
-    {
-        let Self::Wake {
-            v,
-            extent,
-            generation,
-            stage,
-            additional_extents,
-            ..
-        } = self
-        else {
-            return run(self.clone()).await;
-        };
-        if additional_extents.is_empty() {
-            return run(self.clone()).await;
-        }
-        if !matches!(stage, OutboxStage::Post | OutboxStage::Verify)
-            || *v != JOB_VERSION
-            || additional_extents.len() >= MAX_POSTS_PER_MESSAGE
-        {
-            return JobOutcome::Ack;
-        }
-        let mut retry = None::<u32>;
-        for extent in core::iter::once(extent).chain(additional_extents) {
-            if !can_start() {
-                let delay_secs = crate::jobs::INFRA_RETRY_SECS;
-                return JobOutcome::Retry {
-                    delay_secs: retry.map_or(delay_secs, |prev| prev.max(delay_secs)),
-                };
-            }
-            let job = Self::Extent {
-                v: *v,
-                extent: extent.clone(),
-                generation: generation.clone(),
-                stage: *stage,
-            };
-            if let JobOutcome::Retry { delay_secs } = run(job).await {
-                retry = Some(retry.map_or(delay_secs, |prev| prev.max(delay_secs)));
-            }
-        }
-        retry.map_or(JobOutcome::Ack, |delay_secs| JobOutcome::Retry {
-            delay_secs,
-        })
     }
 }
 

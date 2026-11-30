@@ -2229,7 +2229,6 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         release_at_verify: false,
         verify_delay_secs: 30,
         post_sockets: 4,
-        post_batch_size: 1,
         // One socket: the tests of the read path count connections and
         // calls. A test of several sockets sets its own number.
         cold_sockets: 1,

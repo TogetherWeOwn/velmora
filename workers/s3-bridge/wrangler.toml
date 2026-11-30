@@ -146,7 +146,6 @@ MAINTENANCE = "off"                  # off | restore
 # post job waits; at 8 only two post jobs with parity fit beside a verify
 # job and the third waits.
 POST_SOCKETS = "6"
-POST_BATCH_SIZE = "5"               # post extents per message from one publication, 1 disables grouping
 # Connections one GET reads extents from Usenet over, 1 to 8. They leave
 # from one address and each is one provider permit; a read that gets
 # fewer permits reads over fewer. At 8 an invocation holds one extent,
