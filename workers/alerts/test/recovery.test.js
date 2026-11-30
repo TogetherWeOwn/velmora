@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 
 import { tick } from "../src/index.js";
 import { SQL } from "../src/recovery.js";
+import { setMeta } from "../src/store.js";
 import { FakeD1, FakeEmail } from "./d1.js";
 import { pgCatalog } from "./pg.js";
 
@@ -79,6 +80,7 @@ test("idle jobs and per-record retryable failures do not trigger the refusal ala
 test("a new walk cannot refresh the 2 h sweep window, and a sweep cannot refresh the 48 h walk window", async () => {
   const f = await fixture();
   await f.healthy(T0);
+  assert.deepEqual((await f.check(T0)).conditions, []);
   assert.equal(has(await f.check(T0 + 2 * HOUR - 1), STALE), false);
   await f.row("walk", T0 + 2 * HOUR);
   assert.equal(has(await f.check(T0 + 2 * HOUR), STALE), true);
@@ -140,6 +142,21 @@ test("an empty log waits from first seen before missing history can page", async
   }
 });
 
+test("copied rows and the D1 observation clock do not consume the PostgreSQL observation window", async () => {
+  const f = await fixture();
+  const beforeCutover = T0 - 72 * HOUR;
+  await f.healthy(beforeCutover);
+  await setMeta(f.env.STATE, "recovery_copy_first_seen", beforeCutover);
+
+  assert.deepEqual((await f.check(T0)).conditions, []);
+  assert.equal(f.env.ALERT_EMAIL.sent.length, 0);
+  assert.deepEqual((await f.check(T0 + 2 * HOUR - 1)).conditions, []);
+
+  const expired = await f.check(T0 + 2 * HOUR);
+  assert.ok(has(expired, STALE) && has(expired, AUDIT));
+  assert.equal(f.env.ALERT_EMAIL.sent.length, 2);
+});
+
 test("successful empty audits during the quiet-upload sampling gap do not page", async () => {
   const f = await fixture();
   await f.healthy(T0); // Final recent sample, four hours after the upload.
@@ -161,6 +178,7 @@ test("successful empty audits during the quiet-upload sampling gap do not page",
 test("regular empty audits page after 50 hours without a checked record", async () => {
   const f = await fixture();
   await f.healthy(T0);
+  assert.deepEqual((await f.check(T0)).conditions, []);
   const deadline = T0 + 50 * HOUR;
   for (let hour = 1; hour <= 50; hour++) {
     const at = T0 + hour * HOUR;
@@ -200,6 +218,7 @@ test("a usable comparison clears and suppresses the GET-only condition after sta
   const f = await fixture();
   await f.healthy(T0 - 49 * HOUR);
   await f.healthy(T0);
+  assert.deepEqual((await f.check(T0)).conditions, []);
   for (const minutes of [15, 30, 45, 60]) await f.row("audit", T0 + minutes * MIN, unavailable);
   assert.equal(has(await f.check(T0 + HOUR), AUDIT), true);
   await f.row("audit", T0 + 65 * MIN, { checked: 1, detail: '{"counts":{"equal":1,"unavailable":0}}' });

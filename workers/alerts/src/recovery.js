@@ -10,7 +10,6 @@ const count = (field) => `jsonb_path_query_first(
   CASE WHEN pg_input_is_valid(detail, 'jsonb') THEN detail::jsonb END,
   '$.counts.${field} ? (@.type() == "number")')::numeric`;
 const unavailable = `COALESCE(${count("unavailable")}, 0)`;
-const firstOf = (kind) => `COALESCE((SELECT at FROM recovery_copy_log WHERE kind = '${kind}' ORDER BY at LIMIT 1), $1)`;
 
 export const SQL = Object.freeze({
   failing: `SELECT pass FROM recovery_copy_log
@@ -19,8 +18,7 @@ export const SQL = Object.freeze({
   stale: `SELECT (SELECT at FROM recovery_copy_log
       WHERE kind = 'job' AND at > $2 AND at <= $1 AND swept = 1 ORDER BY at DESC LIMIT 1) AS sweep_at,
     (SELECT at FROM recovery_copy_log
-      WHERE kind = 'walk' AND at > $3 AND at <= $1 ORDER BY at DESC LIMIT 1) AS walk_at,
-    LEAST(${["job", "walk", "audit"].map(firstOf).join(", ")}) AS first_at`,
+      WHERE kind = 'walk' AND at > $3 AND at <= $1 ORDER BY at DESC LIMIT 1) AS walk_at`,
   audit: `SELECT MAX(problems) AS problems,
       MAX(CASE WHEN at > $2 AND (checked > 0 OR ${count("source_errors")} = 0) THEN at END) AS completed_at,
       MAX(CASE WHEN at > $4 AND checked > ${unavailable} THEN at END) AS readable_at,
@@ -34,8 +32,9 @@ export async function recoveryConditions(query, now, firstSeen = now) {
   const problems = await query(SQL.failing, [now, now - 6 * HOUR]);
   const [stale] = await query(SQL.stale, [now, now - 2 * HOUR, now - 48 * HOUR]);
   const [audit] = await query(SQL.audit, [now, now - 2 * HOUR, now - 24 * HOUR, now - HOUR, now - SAMPLE_WINDOW]);
-  // Missing history needs a full observation window. Observed problems don't.
-  const age = now - Math.min(firstSeen, stale.first_at);
+  // Start absence checks after a full window of live PostgreSQL monitoring.
+  // The log can already contain history copied from the old catalogue.
+  const age = now - firstSeen;
   const out = [];
   const passes = new Set(problems.map(({ pass }) => pass)).size;
   // At the cap we might have hidden another pass, and that much trouble

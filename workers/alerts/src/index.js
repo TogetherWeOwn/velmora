@@ -126,10 +126,11 @@ export async function tick(env, now) {
   // The export bucket is listed once an hour; between, the last reading holds.
   const lastExport = await store.getMeta(db, "export_check");
   const checkExport = !lastExport || now - lastExport.at >= store.HOUR;
-  const recoveryFirstSeen = env.CATALOG_PG_R ? await store.getMeta(db, "recovery_copy_first_seen") : null;
+  const recoveryFirstSeenKey = "recovery_copy_pg_first_seen";
+  const recoveryFirstSeen = env.CATALOG_PG_R ? await store.getMeta(db, recoveryFirstSeenKey) : null;
   const snap = await readSnapshot(env, now, { checkExport, recoveryFirstSeen: recoveryFirstSeen ?? now });
   if (recoveryFirstSeen == null && snap.recovery !== undefined) {
-    await store.setMetaIfAbsent(db, "recovery_copy_first_seen", now);
+    await store.setMetaIfAbsent(db, recoveryFirstSeenKey, now);
   }
   if (env.EXPORTS) {
     if (checkExport && snap.exportNewestAt !== undefined) {
