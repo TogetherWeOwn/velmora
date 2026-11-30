@@ -168,9 +168,15 @@ def pg_check(counts, labels, stats):
     fixed = PG_FIXED_XACTS + (stats or {}).get("probe_xacts", 0)
     native = reads + writes + fixture + resets + logins + fixed
     observed = None
+    session_delta = None
+    same_stats = False
     if stats:
         b, a = stats["before"], stats["after"]
         observed = (a["xact_commit"] + a["xact_rollback"]) - (b["xact_commit"] + b["xact_rollback"])
+        # Schema teardown opens one more connection after the rig reports.
+        if "sessions" in a and "sessions" in b and "probe_sessions" in stats:
+            session_delta = a["sessions"] - b["sessions"] - logins - 1 - stats["probe_sessions"]
+        same_stats = a.get("stats_reset") == b.get("stats_reset")
     off = None if observed is None else abs(native - observed)
     return {
         "kind": "pg",
@@ -180,12 +186,15 @@ def pg_check(counts, labels, stats):
         "rows_changed_observed": None if not stats else sum(
             stats["after"][k] - stats["before"][k] for k in ("tup_inserted", "tup_updated", "tup_deleted")),
         "other_sessions": (stats or {}).get("other_sessions"),
+        "session_delta": session_delta,
+        "same_stats": same_stats,
         "off": off,
         "tolerance": PG_CHECK_TOLERANCE,
         "labels": len(labels),
         # No server figures, no catalogue writes, or another session in
         # the database: nothing valid to compare.
-        "ok": bool(stats) and writes > 0 and not stats.get("other_sessions") and off <= PG_CHECK_TOLERANCE,
+        "ok": (same_stats and writes > 0 and not stats.get("other_sessions")
+               and session_delta == 0 and off <= PG_CHECK_TOLERANCE),
     }
 
 
@@ -194,6 +203,12 @@ def pg_check_line(chk):
         return "FAILED, PostgreSQL check: no server counters for this run (run it with bench/run-local.sh)."
     if chk.get("other_sessions"):
         return f"FAILED, PostgreSQL check: {chk['other_sessions']} other session(s) used the bench database during the run."
+    if not chk["same_stats"]:
+        return "FAILED, PostgreSQL check: the database statistics were reset during the run."
+    if chk["session_delta"] is None:
+        return "FAILED, PostgreSQL check: cumulative session counts are missing."
+    if chk["session_delta"]:
+        return f"FAILED, PostgreSQL check: the server recorded {chk['session_delta']:+d} unexpected sessions."
     p = chk["native_parts"]
     if chk["ok"]:
         return (f"PostgreSQL check: the native meter's {chk['native']:,} transactions match the server's {chk['observed']:,} "
@@ -470,7 +485,9 @@ def compare(a_dir, b_dir, out):
         L.append(f"| BENCH_VARS | {show(va)} | {show(vb)} | |")
     if ra.get("late_queue_secs") or rb.get("late_queue_secs"):
         L.append(f"| late queue (s) | {ra.get('late_queue_secs', 0)} | {rb.get('late_queue_secs', 0)} | |")
-    keys = ["invocations", "d1_calls", "d1_rows_read", "d1_rows_written", "r2_class_a", "r2_class_b", "queue_messages", "outbox_empty_claims", "nntp_asks", "nntp_bodies"]
+    keys = ["invocations", "d1_calls", "d1_rows_read", "d1_rows_written",
+            "pg_reads", "pg_write_txns", "pg_round_trips", "pg_statements",
+            "r2_class_a", "r2_class_b", "queue_messages", "outbox_empty_claims", "nntp_asks", "nntp_bodies"]
     for section in ("ops", "stages"):
         for label in sorted(set(ra[section]) | set(rb[section])):
             ca, cb = ra[section].get(label, {}), rb[section].get(label, {})
@@ -541,6 +558,10 @@ def main(argv):
     if extent != EXTENT:
         m["not_valid"] = f"MAX_EXTENT_BYTES={extent}: the cost model assumes {EXTENT}-byte extents; its $ figures do not apply"
         print("WARNING, " + m["not_valid"], file=sys.stderr)
+    production_backend = opts.get("--production-backend", backend(counts))
+    if production_backend != backend(counts):
+        what = f"comparison uses {backend(counts)}; production uses {production_backend}"
+        m["not_valid"] = "; ".join(x for x in (m.get("not_valid"), what) if x)
     chk = pg_check(counts, labels, stats) if pg_mode else rows_written_check(labels)
     if not chk["ok"]:
         # Recorded with the model, so whatever reads results.json (and
@@ -564,6 +585,7 @@ def main(argv):
         "classes": counts["classes"],
         "replay": {"calls": d1["calls"], "disagreements": d1["disagreements"]},
         "backend": backend(counts),
+        "production_backend": production_backend,
         "pg_write_tx": counts.get("pg_write_tx") if pg_mode else None,
         "catalogue_bytes": counts.get("catalogue_bytes"),
         "rows_written_check": None if pg_mode else chk,

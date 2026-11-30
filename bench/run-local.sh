@@ -34,8 +34,8 @@
 # tests/bench_counts.rs is copied into it, and the worktree is removed at
 # the end. Without --ref the working tree itself is measured.
 #
-# Nothing here touches the network except `npm ci` (pinned by
-# workers/s3-bridge/package-lock.json) on the first run. Scratch and build
+# PostgreSQL connects to the dedicated bench database. D1 replay installs
+# its pinned Wrangler on the first run. Scratch and build
 # output go under $BENCH_WORK (default /var/tmp/velmora-bench); a --ref run
 # has its own directory there (checkout and cargo target), removed at the
 # end, so runs of the same ref may overlap.
@@ -195,10 +195,12 @@ install_wrangler() {
     (cd "$NODE_DIR" && npm ci --no-audit --no-fund >/dev/null)
   fi
 }
-if command -v flock >/dev/null; then
-  (flock 9; install_wrangler) 9>"$NODE_DIR.lock"
-else
-  install_wrangler
+if [[ $BACKEND == d1 ]]; then
+  if command -v flock >/dev/null; then
+    (flock 9; install_wrangler) 9>"$NODE_DIR.lock"
+  else
+    install_wrangler
+  fi
 fi
 
 t=$(date +%s)
@@ -222,7 +224,7 @@ if [[ $BACKEND == pg ]]; then
   python3 -I "$HERE/pg_stats.py" after "$OUT/pg-before.json" >"$OUT/pg-stats.json" \
     || { log "FAILED: the PostgreSQL snapshot after the run"; exit 1; }
   rm -f "$OUT/d1.json" "$OUT/d1-trace.jsonl.gz"
-  python3 -I "$HERE/report.py" "$OUT" --name "$NAME" --pg-stats "$OUT/pg-stats.json" ${CPU:+--cpu "$CPU"} >&2 \
+  python3 -I "$HERE/report.py" "$OUT" --name "$NAME" --production-backend "$PROD" --pg-stats "$OUT/pg-stats.json" ${CPU:+--cpu "$CPU"} >&2 \
     || { log "FAILED: the report (the native meter and PostgreSQL's own count differ, or a bad input): $OUT/results.md"; exit 1; }
   echo "$OUT/results.md"
   exit 0
@@ -236,6 +238,6 @@ rm -rf "$D1_WORK"
 log "D1 replay done in $(($(date +%s) - t)) s: $(tail -n 1 "$OUT/replay.log")"
 gzip -f "$OUT/d1-trace.jsonl"
 
-python3 -I "$HERE/report.py" "$OUT" --name "$NAME" ${CPU:+--cpu "$CPU"} >&2 \
+python3 -I "$HERE/report.py" "$OUT" --name "$NAME" --production-backend "$PROD" ${CPU:+--cpu "$CPU"} >&2 \
   || { log "FAILED: the report (native and replay rows written differ beyond the noise, or a bad input): $OUT/results.md"; exit 1; }
 echo "$OUT/results.md"

@@ -43,7 +43,8 @@ mod postgres;
 pub(crate) use postgres::connect as connect_test_postgres;
 #[cfg(feature = "testkit-pg")]
 pub use postgres::{
-    session_connects as pg_session_connects, session_resets as pg_session_resets, TestPostgres,
+    session_connects as pg_session_connects, session_resets as pg_session_resets,
+    write_tx as pg_write_tx, TestPostgres,
 };
 
 /// Selects the catalogue fixture explicitly requested by the test environment.

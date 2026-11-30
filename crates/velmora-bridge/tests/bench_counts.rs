@@ -194,6 +194,7 @@ fn param_json(v: &SqlValue) -> serde_json::Value {
 struct MeterSql {
     inner: TestSql,
     hub: Rc<Hub>,
+    pg_pipeline: bool,
 }
 
 /// The statements of one write transaction on PostgreSQL besides its own:
@@ -202,7 +203,10 @@ struct MeterSql {
 const PG_TX_OVERHEAD: u64 = 7;
 
 #[cfg(feature = "testkit-pg")]
-use velmora_bridge::testkit::{pg_session_connects, pg_session_resets};
+use velmora_bridge::{
+    pg::WriteTx,
+    testkit::{pg_session_connects, pg_session_resets, pg_write_tx},
+};
 /// Test-pool session resets (none without the PostgreSQL rig).
 #[cfg(not(feature = "testkit-pg"))]
 fn pg_session_resets() -> u64 {
@@ -257,7 +261,11 @@ impl MeterSql {
                 c.pg_write_txns += 1;
                 let all = statements + PG_TX_OVERHEAD;
                 c.pg_statements += all;
-                c.pg_round_trips += if fallbacks > 0 { all } else { 1 };
+                c.pg_round_trips += if self.pg_pipeline || fallbacks > 0 {
+                    all
+                } else {
+                    1
+                };
             } else {
                 c.pg_reads += 1;
                 c.pg_statements += 1;
@@ -869,10 +877,15 @@ impl Bench {
         if sql.dialect() == Dialect::Sqlite {
             sql.sqlite().meter_writes().expect("write meter");
         }
+        #[cfg(feature = "testkit-pg")]
+        let pg_pipeline = sql.dialect() == Dialect::Postgres && pg_write_tx() == WriteTx::Pipeline;
+        #[cfg(not(feature = "testkit-pg"))]
+        let pg_pipeline = false;
         let bridge = Rc::new(Bridge {
             catalog: SqlCatalog::new(MeterSql {
                 inner: sql,
                 hub: Rc::clone(&hub),
+                pg_pipeline,
             }),
             safety: MeterBlobs {
                 inner: MemBlobStore::new(),
@@ -1651,7 +1664,7 @@ fn report(b: &Bench, scale: &str) -> serde_json::Value {
         "bench_vars": bench_vars,
         "late_queue_secs": if b.late { LATE_SECS } else { 0 },
         "backend": if pg { "pg" } else { "d1" },
-        "pg_write_tx": std::env::var("VELMORA_TEST_PG_WRITE_TX").unwrap_or_else(|_| "single-sync".into()),
+        "pg_write_tx": if b.bridge.catalog.sql.pg_pipeline { "pipeline" } else { "single-sync" },
         // Rig queries after this report add to these (none follow it).
         "fixture_calls": b.hub.fixture_calls.get(),
         "classes": classes,

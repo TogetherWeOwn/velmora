@@ -24,6 +24,7 @@ import tomllib
 from urllib.parse import unquote, urlsplit, parse_qs
 
 Q = ("SELECT json_build_object('xact_commit', xact_commit, 'xact_rollback', xact_rollback, "
+     "'sessions', sessions, 'stats_reset', stats_reset, "
      "'tup_inserted', tup_inserted, 'tup_updated', tup_updated, 'tup_deleted', tup_deleted, "
      "'autovac', (SELECT COALESCE(sum(autovacuum_count + autoanalyze_count), 0) FROM pg_stat_all_tables), "
      "'others', (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
@@ -40,9 +41,8 @@ def env():
     e = dict(os.environ)
     e.update(PGHOST=u.hostname or "", PGPORT=str(u.port or 5432), PGUSER=unquote(u.username or ""),
              PGDATABASE=unquote(u.path.lstrip("/")), PGPASSWORD=unquote(u.password or ""))
-    mode = parse_qs(u.query).get("sslmode")
-    if mode:
-        e["PGSSLMODE"] = mode[0]
+    mode = parse_qs(u.query).get("sslmode", ["require"])[0]
+    e["PGSSLMODE"] = "require" if mode == "prefer" else mode
     return e
 
 
@@ -71,9 +71,11 @@ def main(argv):
     elif argv[0] == "after":
         before = json.load(open(argv[1]))
         deadline = time.monotonic() + 30
-        probes = 1
-        while int(psql(OTHERS)) and time.monotonic() < deadline:
+        probes = 0
+        while True:
             probes += 1
+            if not int(psql(OTHERS)) or time.monotonic() >= deadline:
+                break
             time.sleep(0.5)
         # Our own psql sessions are transactions too, counted here and
         # taken off by report.py: `before`'s query (its login came before
@@ -82,6 +84,7 @@ def main(argv):
         # login is one transaction.
         after = json.loads(psql(Q))
         print(json.dumps({"before": before, "after": after, "probe_xacts": 2 * probes + 2,
+                          "probe_sessions": probes + 1,
                           "other_sessions": after["others"]}))
     else:
         sys.exit(f"pg_stats: unknown command {argv[0]}")

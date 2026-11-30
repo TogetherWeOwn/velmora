@@ -113,7 +113,8 @@ pub const WRITE_TX_VAR: &str = "VELMORA_TEST_PG_WRITE_TX";
 /// [`TestPostgres::differential`]).
 pub const DIFFERENTIAL_VAR: &str = "VELMORA_TEST_PG_DIFFERENTIAL";
 
-fn write_tx() -> WriteTx {
+/// The write transport selected by the test environment.
+pub fn write_tx() -> WriteTx {
     let value = std::env::var(WRITE_TX_VAR).ok();
     WriteTx::parse(value.as_deref()).unwrap_or_else(|e| panic!("{WRITE_TX_VAR}: {e}"))
 }
@@ -287,15 +288,6 @@ pub struct NativePgConnect {
     pool: Option<Arc<SessionPool>>,
 }
 
-impl NativePgConnect {
-    /// See [`SessionPool::settle`]; for the current runtime.
-    pub(super) async fn settle(&self) {
-        if let Some(pool) = &self.pool {
-            pool.settle(Handle::current().id()).await;
-        }
-    }
-}
-
 impl PgConnect for NativePgConnect {
     async fn connect(&self) -> Result<PgConnection> {
         let Some(pool) = &self.pool else {
@@ -319,6 +311,7 @@ pub struct TestPostgres {
     base: Config,
     schema: String,
     connector: NativePgConnect,
+    catalog_pool: Arc<SessionPool>,
     lock_key: i64,
     pub(super) sql: PgSql<NativePgConnect>,
     pub(super) fixture_sql: PgSql<NativePgConnect>,
@@ -381,10 +374,11 @@ impl TestPostgres {
                 },
             )
         };
+        let catalog_pool = Arc::new(SessionPool::default());
         let catalog = sql(
             NativePgConnect {
                 config: connector.config.clone(),
-                pool: Some(Arc::default()),
+                pool: Some(Arc::clone(&catalog_pool)),
             },
             catalog_write_tx,
         );
@@ -412,6 +406,7 @@ impl TestPostgres {
             sql: catalog,
             fixture_sql: sql(connector.clone(), fixture_write_tx),
             connector,
+            catalog_pool,
         })
     }
 
@@ -498,24 +493,20 @@ impl TestPostgres {
         management(move || async move {
             let db = PgSql::new(
                 connector.clone(),
-                connector.clone(),
+                connector,
                 PgConfig {
                     lock_key,
                     write_tx: write_tx(),
                     ..PgConfig::default()
                 },
             );
-            let rows = db.query(&sql, &params).await;
-            // This runtime ends with the call: finish its session's reset
-            // rather than abort it mid-flight.
-            connector.settle().await;
-            rows
+            db.query(&sql, &params).await
         })
     }
 
     /// Finish the session resets started on the current runtime.
     pub(super) async fn settle(&self) {
-        self.connector.settle().await;
+        self.catalog_pool.settle(Handle::current().id()).await;
     }
 
     pub(super) fn fixture_script(&self, script: &str) -> Result<()> {
