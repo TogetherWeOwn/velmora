@@ -47,7 +47,13 @@ class CapacityTest(unittest.TestCase):
             }
             for i in range(7)
         }
-        obs = {"peak": 40, "capacity": 100, "window_end": end, "history": trend}
+        obs = {
+            "peak": 40,
+            "sustained": 30,
+            "capacity": 100,
+            "window_end": end,
+            "history": trend,
+        }
         doc = {
             "as_of": end,
             "inventory": {"pg-writes": ["db"]},
@@ -75,6 +81,33 @@ class CapacityTest(unittest.TestCase):
         }
         self.assertEqual(row()["state"], "healthy")
 
+    def test_sustained_headroom_warns_before_peak_threshold(self):
+        end = "2026-11-30T04:15:00Z"
+        obs = {"peak": 45, "sustained": 40, "capacity": 100, "window_end": end}
+        doc = {
+            "as_of": end,
+            "inventory": {"pg-writes": ["db"]},
+            "readings": {"pg-writes:db": obs},
+        }
+
+        def row():
+            return next(
+                r for r in evaluate(doc)["resources"] if r["key"] == "pg-writes:db"
+            )
+
+        self.assertEqual(row()["state"], "warning")
+        self.assertFalse(row()["headroom_met"])
+        self.assertEqual(row()["sustained_utilization"], 0.4)
+        obs["sustained"] = 33
+        self.assertEqual(row()["state"], "healthy")
+        self.assertTrue(row()["headroom_met"])
+        del obs["sustained"]
+        self.assertEqual(row()["state"], "missing")
+        self.assertIsNone(row()["headroom_met"])
+        obs["peak"] = 70
+        self.assertEqual(row()["state"], "critical")
+        self.assertFalse(row()["headroom_met"])
+
     def test_mixed_get_cost_counts_failed_request_cost_and_requires_complete_coverage(
         self,
     ):
@@ -96,12 +129,12 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(report["billed_worker_requests"], 30)
         self.assertEqual(report["paired_samples"], 30)
         self.assertEqual(report["verified_body_bytes"], 20_000)
-        self.assertAlmostEqual(report["usd_per_gb"], 0.6)
-        for endpoint in report["approx_95_percent_range"]:
+        self.assertAlmostEqual(report["workers_usd_per_gb"], 0.6)
+        for endpoint in report["workers_approx_95_percent_range"]:
             self.assertAlmostEqual(endpoint, 0.6)
         incomplete = estimate(attempts, traces[:-1], prices)
         self.assertEqual(incomplete["paired_samples"], 29)
-        self.assertIsNone(incomplete["usd_per_gb"])
+        self.assertIsNone(incomplete["workers_usd_per_gb"])
         with self.assertRaises(ValueError):
             estimate(attempts, [*traces, traces[0]], prices)
 

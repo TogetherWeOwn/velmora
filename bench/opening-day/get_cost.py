@@ -95,8 +95,8 @@ def estimate(attempts, traces, prices):
         "verified_body_bytes": delivered,
         "worker_cpu_ms": sum(pair[3] for pair in pairs),
         "billed_worker_requests": sum(pair[4] for pair in pairs),
-        "usd_per_gb": None,
-        "approx_95_percent_range": None,
+        "workers_usd_per_gb": None,
+        "workers_approx_95_percent_range": None,
     }
     if (
         len(pairs) != len(attempts)
@@ -106,7 +106,9 @@ def estimate(attempts, traces, prices):
     ):
         return result
 
-    result["usd_per_gb"] = sum(block[1] for block in blocks.values()) / delivered * 1e9
+    result["workers_usd_per_gb"] = (
+        sum(block[1] for block in blocks.values()) / delivered * 1e9
+    )
     # Resample complete minutes across all generator shards. This preserves
     # within-minute correlation and the mix of small and multipart GETs.
     rng = random.Random(0)
@@ -121,7 +123,7 @@ def estimate(attempts, traces, prices):
             return result
         rates.append(sum(block[1] for block in sample) / sample_bytes * 1e9)
     endpoints = quantiles(rates, n=40, method="inclusive")
-    result["approx_95_percent_range"] = [endpoints[0], endpoints[-1]]
+    result["workers_approx_95_percent_range"] = [endpoints[0], endpoints[-1]]
     return result
 
 
@@ -140,7 +142,7 @@ def main():
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
         parser.exit(1, f"Could not pair GET evidence ({type(error).__name__}).\n")
-    return int(result["approx_95_percent_range"] is None)
+    return int(result["workers_approx_95_percent_range"] is None)
 
 
 if __name__ == "__main__":

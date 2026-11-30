@@ -103,8 +103,8 @@ jobs:
       # finds no test fails.
       - run: cargo nextest run --locked --workspace --features velmora-recover/recovery-cli --no-fail-fast --no-tests=fail
       - run: cargo test --locked --workspace --features velmora-recover/recovery-cli --doc
-      # The local benchmark's report: its native-vs-replay rows-written check.
-      - run: python3 -I -m unittest discover -s bench -p 'test_*.py'
+      # Benchmark report and opening-day drill fixtures.
+      - run: bash bench/test-ci.sh
 
   # The same native runner with other feature sets of the engine crate,
   # beside the workspace tests instead of after them.

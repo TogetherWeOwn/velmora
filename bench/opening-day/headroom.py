@@ -11,6 +11,7 @@ from statistics import linear_regression
 
 WARN = 0.50
 CRITICAL = 0.70
+SUSTAINED_LIMIT = 1 / 3
 TREND_DAYS = 7
 HORIZON_DAYS = 21
 SCOPE = re.compile(r"[a-z][a-z0-9-]{0,39}")
@@ -112,27 +113,37 @@ def evaluate(document):
         for scope in scopes or ["unconfigured"]:
             key = f"{metric}:{scope}"
             obs = readings.get(key)
-            ratio = projected = None
+            ratio = sustained = projected = None
             if scopes and isinstance(obs, dict) and obs.get("window_end") == as_of:
                 ratio = utilization(obs.get("peak"), obs.get("capacity"))
+                sustained = utilization(obs.get("sustained"), obs.get("capacity"))
                 if ratio is not None:
                     projected = forecast(
                         obs.get("history"), end.date(), ratio, obs["capacity"]
                     )
-            if ratio is None:
-                state = "missing"
-            elif ratio >= CRITICAL:
+            peak_exceeded = ratio is not None and ratio > WARN
+            sustained_exceeded = sustained is not None and sustained > SUSTAINED_LIMIT
+            complete = ratio is not None and sustained is not None
+            if ratio is not None and ratio >= CRITICAL:
                 state = "critical"
             elif projected is not None and projected >= CRITICAL:
                 state = "forecast"
+            elif sustained_exceeded or (ratio is not None and ratio >= WARN):
+                state = "warning"
             else:
-                state = "warning" if ratio >= WARN else "healthy"
+                state = "healthy" if complete else "missing"
+            if peak_exceeded or sustained_exceeded:
+                headroom_met = False
+            else:
+                headroom_met = True if complete else None
             results.append(
                 {
                     "key": key,
                     "unit": unit,
                     "state": state,
                     "utilization": ratio,
+                    "sustained_utilization": sustained,
+                    "headroom_met": headroom_met,
                     "projected_utilization": projected,
                 }
             )

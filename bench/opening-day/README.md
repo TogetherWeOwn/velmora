@@ -148,14 +148,18 @@ are fewer than 30 attempts or 10 observed minutes. Transient failures still cost
 CPU/requests when billed. The rate divides those costs by verified bytes. The interval
 uses a percentile bootstrap over minutes across all aligned shards. Treat it as a
 within-run interval and use independent, fully drained runs for between-run variation.
-Use a distinct staged cache state when collecting cold-read costs.
+Use a distinct staged cache state when collecting cold-read costs. The
+`workers_usd_per_gb` and `workers_approx_95_percent_range` fields cover Workers only.
 
 ## Headroom observations
 
 Run `python3 bench/opening-day/headroom.py observations.json` with a single
 document containing the production read-only telemetry. Specify the last
 closed observation window in UTC minutes, expected scopes by registered metric,
-and one latest reading for each. Use non-identifying scope aliases and maintain the expected
+and one latest reading for each. Give `peak` for the short window and `sustained`
+for the rolling 24 hours ending at the same timestamp. Use a time-weighted
+mean for rates and occupancy, and use the persistent value for fixed requirements.
+Use non-identifying scope aliases and maintain the expected
 inventory independently of the telemetry, so losing a queue or pool reading is visible.
 `history` maps each of the last seven completed UTC days to that day's observed peak
 and matching capacity.
@@ -168,6 +172,7 @@ and matching capacity.
     "hyperdrive-connections:write": {
       "window_end": "2026-11-30T04:15:00Z",
       "peak": 4,
+      "sustained": 1.2,
       "capacity": 5,
       "history": {}
     }
@@ -176,9 +181,15 @@ and matching capacity.
 ```
 
 Every expected scope produces `critical` at 70% or higher, `forecast` if a
-positive 7-day trend projects 70% or higher within 21 days, `warning` at 50%
-or higher, or `healthy`. Missing capacity, scope, or window data produces
-`missing`. Incomplete history or changed capacity leaves prediction unavailable
+positive 7-day trend projects 70% or higher within 21 days, or `warning` at 50%
+peak utilization or above one-third sustained utilization. `headroom_met`
+records the sizing rule independently of alert severity. It is false when
+either margin fails, true when both pass, and null when it cannot be determined.
+If neither signal warrants an alert, complete data yields `healthy` and
+missing capacity, scope, or window data yields `missing`. Read the per-resource
+JSON states after a successful command. The process exit status reports whether
+the evaluator could read and evaluate the input. Incomplete history or changed
+capacity leaves prediction unavailable
 and the current peak can still alert. Dynamic budgets use the approved ceiling for the
 resource. Use the most constrained shard or per-invocation shape, and keep per-shard
 results visible. For near-unbounded allocations, record the operational
