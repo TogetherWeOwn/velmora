@@ -37,13 +37,11 @@ bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] 
   tolerance is 1 row, set to the run-to-run noise of Repeatability below
   (one sampled extent); it is not noise between the two.
 - The migrations leave the usage counters off (production switches them on
-  with its first recount). The rig starts from the migrations and switches
-  them on with the first call of the trace (`ARM_USAGE`, the recount's end
-  state over an empty catalogue), so the replay counts them as the native
-  run does. Before this, the replay ran with them off: its rows written
-  left out every counter-trigger row. `--ref` therefore needs a commit
-  with the usage counters (migration 0020 and
-  `RusqliteSql::with_schema_unarmed`).
+  with its first recount). The rig and replay both load the measured
+  checkout's D1 migrations from `workers/s3-bridge/migrations`. The first
+  call of the trace (`ARM_USAGE`, the recount's end state over an empty
+  catalogue) switches the counters on in both runs. `--ref` therefore
+  needs a commit with the usage counters (migration 0020 and `ARM_USAGE`).
 - `report.py` writes `results.json` and `results.md`: per S3 operation, per
   pipeline stage and extent (classes `big` = 16 MiB extents, `mix`, `tiny`),
   the statements that read the most rows, and the cost model.

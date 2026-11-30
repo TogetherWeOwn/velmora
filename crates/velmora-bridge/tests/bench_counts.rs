@@ -33,8 +33,9 @@ mod service_support;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -686,6 +687,33 @@ struct Bench {
     late: bool,
 }
 
+fn d1_schema() -> RusqliteSql {
+    // Replay uses the candidate's D1 migrations. The general SQLite fixture
+    // also applies post-cutover test migrations that add indexes absent in D1.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/s3-bridge/migrations");
+    let mut migrations = Vec::new();
+    for entry in fs::read_dir(dir).expect("D1 migrations directory") {
+        let entry = entry.expect("D1 migration directory entry");
+        let name = entry.file_name();
+        let name = name.to_str().expect("UTF-8 migration name");
+        if !name.starts_with('.')
+            && name.ends_with(".sql")
+            && entry.file_type().expect("D1 migration file type").is_file()
+        {
+            migrations.push(entry.path());
+        }
+    }
+    // D1 migration names in this repository have zero-padded sequence numbers.
+    migrations.sort();
+    let db = RusqliteSql::open_in_memory().expect("open native D1 fixture");
+    for migration in migrations {
+        let script = fs::read_to_string(&migration).expect("read D1 migration");
+        db.apply(&script)
+            .unwrap_or_else(|err| panic!("apply {}: {err}", migration.display()));
+    }
+    db
+}
+
 /// Deterministic incompressible bytes.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
     use sha2::{Digest, Sha256};
@@ -752,7 +780,7 @@ impl Bench {
         // does) and switches them on with a traced call, below, so the
         // native run and the replay run the same statements from the same
         // state.
-        let sql = RusqliteSql::with_schema_unarmed().expect("schema");
+        let sql = d1_schema();
         sql.meter_writes().expect("write meter");
         let bridge = Rc::new(Bridge {
             catalog: SqlCatalog::new(MeterSql {
@@ -1618,6 +1646,14 @@ async fn bench_trace_switches_the_counters_on_first() {
     assert_eq!(first["k"], "e");
     assert_eq!(first["ok"], true);
     assert_eq!(first["s"][0]["q"], velmora_bridge::testkit::ARM_USAGE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bench_setup_matches_d1_replay() {
+    let b = Bench::new(None, false, &[]).await;
+    // Local D1 replay bills seven rows for arming usage and creating the
+    // bucket, key and grant. The SQLite-only test indexes add three.
+    assert_eq!(b.hub.counts.borrow()["setup"].d1_rows_written, 7);
 }
 
 #[tokio::test(flavor = "current_thread")]
