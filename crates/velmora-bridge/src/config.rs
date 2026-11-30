@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 
 use crate::ports::Kek;
-use crate::types::{KekBytes, ProviderConfig, Secret, SizeCommand};
+use crate::types::{KekBytes, ProviderConfig, Secret, SizeCommand, MAX_POSTS_PER_MESSAGE};
 
 /// Real-data gate. While `false`, `create_bucket` refuses
 /// `disposable = false` and `GC_MODE=full` is rejected. Open since the
@@ -430,6 +430,8 @@ pub struct BridgeConfig {
     pub eviction_paused: bool,
     /// NNTP sockets one post job opens at most, over all its providers.
     pub post_sockets: u32,
+    /// Extents from one publication carried by each post notification.
+    pub post_batch_size: usize,
     /// Connections one invocation reads cold extents over
     /// (`COLD_SOCKETS`, 1 to [`MAX_COLD_SOCKETS`]).
     pub cold_sockets: u32,
@@ -1142,6 +1144,12 @@ impl BridgeConfig {
         let verify_delay_secs: u32 = number(&get, "VERIFY_DELAY_SECS")?;
 
         let post_sockets = number_or(&get, "POST_SOCKETS", DEFAULT_POST_SOCKETS, (1, 8))?;
+        let post_batch_size = number_or(
+            &get,
+            "POST_BATCH_SIZE",
+            1,
+            (1, MAX_POSTS_PER_MESSAGE as u32),
+        )? as usize;
         let scrub = ScrubConfig::from_vars(&get, environment == Environment::Dev)?;
         let eviction_paused = match get("EVICTION").as_deref().map(str::trim) {
             None | Some("") | Some("on") => false,
@@ -1363,6 +1371,7 @@ impl BridgeConfig {
             scrub,
             eviction_paused,
             post_sockets,
+            post_batch_size,
             cold_sockets,
             propagation_grace_secs,
             newsgroups,

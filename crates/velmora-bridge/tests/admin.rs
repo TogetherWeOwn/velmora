@@ -222,6 +222,7 @@ impl Fx {
             release_at_verify: false,
             verify_delay_secs: 1,
             post_sockets: 4,
+            post_batch_size: 1,
             cold_sockets: 4,
             propagation_grace_secs: 21_600,
             newsgroups: vec!["alt.binaries.test".to_string()],

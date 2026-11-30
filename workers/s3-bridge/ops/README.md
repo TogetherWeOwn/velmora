@@ -2528,3 +2528,26 @@ Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integrati
 cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
 and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
 an existing shared or production cluster.
+
+### Rolling back grouped queue notifications
+
+For a planned downgrade to a Worker that predates grouped wakes, deploy
+`POST_BATCH_SIZE = "1"` with the current Worker first. Let existing post
+and verify messages, including delayed wakes, drain before downgrading.
+An immediate rollback can leave grouped messages unreadable by the old
+consumer. The dispatcher will resend their durable outbox rows after the
+existing resend window.
+
+### Class C verification of grouped queue notifications
+
+Use a scheduled health observation whose collection started after the
+standard and copy canaries finished. A snapshot taken during either upload
+can show open rows with no completed jobs even though verification is
+progressing. Apply the existing Class C provider, dead-job and outbox progress
+checks to the post-canary observation. Keep the Worker error and queue checks
+over the full deploy window.
+
+After the Class C gate passes, upload a temporary five-part object using 8 MiB
+parts. Wait for all five extents to release, check the read-back checksum,
+then delete the object and verify teardown. Include the probe in the production
+health watch.

@@ -755,6 +755,63 @@ where
         Ok(())
     }
 
+    pub(crate) async fn queue_verify_wake(
+        &self,
+        lease: &Lease,
+        due: UnixMs,
+        wakes: &crate::jobs::VerifyWakes,
+    ) -> Staged<()> {
+        self.advance(lease, OutboxStage::Verify, due).await?;
+        wakes.0.borrow_mut().push((lease.clone(), due));
+        Ok(())
+    }
+
+    pub(crate) async fn send_verify_wakes(&self, wakes: Vec<(Lease, UnixMs)>) {
+        let Some((first, _)) = wakes.first() else {
+            return;
+        };
+        let latest = wakes.iter().map(|(_, due)| *due).max().expect("nonempty");
+        // Never delay the earlier verify checks by more than ten seconds
+        // for a shared delivery. Slow posts keep their individual wakes.
+        if wakes.len() == 1 || wakes.iter().any(|(_, due)| due.plus_secs(10) < latest) {
+            for (lease, due) in wakes {
+                self.notify_at(&lease, OutboxStage::Verify, due).await;
+            }
+            return;
+        }
+        let job = Job::Wake {
+            v: JOB_VERSION,
+            extent: first.extent.clone(),
+            generation: first.generation.clone(),
+            stage: OutboxStage::Verify,
+            at: latest,
+            additional_extents: wakes[1..]
+                .iter()
+                .map(|(lease, _)| lease.extent.clone())
+                .collect(),
+        };
+        let delay = self.delay_until(latest).min(MAX_QUEUE_DELAY_SECS);
+        if self.jobs.send(&job, delay).await.is_err() {
+            // Each row has its own send mark. A refused shared wake
+            // must hand every one back separately with its original due.
+            for (lease, due) in wakes {
+                let job = Job::Extent {
+                    v: JOB_VERSION,
+                    extent: lease.extent,
+                    generation: lease.generation,
+                    stage: OutboxStage::Verify,
+                };
+                let _ = self.catalog.unmark_sent(&[job], due).await;
+            }
+        }
+    }
+
+    fn delay_until(&self, at: UnixMs) -> u32 {
+        let ahead_ms = at.0.saturating_sub(self.clock.now().0).max(0);
+        let secs = ahead_ms.saturating_add(999).div_euclid(1000);
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+
     /// Queue notification for this extent, due at `at`. The outbox row
     /// is the obligation: the dispatcher sends again for one that is
     /// lost. Within the
@@ -765,9 +822,7 @@ where
     /// not wait for the dispatcher to find it.
     async fn notify_at(&self, lease: &Lease, stage: OutboxStage, at: UnixMs) {
         // Rounded up: a job that arrives early cannot claim the row.
-        let ahead_ms = at.0.saturating_sub(self.clock.now().0).max(0);
-        let secs = ahead_ms.saturating_add(999).div_euclid(1000);
-        let delay_secs = u32::try_from(secs).unwrap_or(u32::MAX);
+        let delay_secs = self.delay_until(at);
         let (v, extent, generation) = (JOB_VERSION, lease.extent.clone(), lease.generation.clone());
         let job = match delay_secs > MAX_QUEUE_DELAY_SECS {
             false => Job::Extent {
@@ -782,6 +837,7 @@ where
                 generation,
                 stage,
                 at,
+                additional_extents: Vec::new(),
             },
         };
         let delay = delay_secs.min(MAX_QUEUE_DELAY_SECS);
