@@ -324,7 +324,6 @@ pub(super) async fn evict_candidates<S: Sql>(
             cache_bytes: r.num()?,
             seq: r.num()?,
             pinned: r.num::<i64>()? != 0,
-            keep_released_safety: false,
         });
     }
     Ok(out)
@@ -332,9 +331,8 @@ pub(super) async fn evict_candidates<S: Sql>(
 
 /// One bounded window of the eviction order after `cursor`, and of it at
 /// most `take` rows that may go under `rule`:
-/// - the cache fill of a pinned extent or a protected release with a
-///   counted safety copy. The job checks the actual safety blob before
-///   deleting the fill;
+/// - a pinned extent's cache fill (the job checks that its safety copy is
+///   in place before it deletes the fill);
 /// - any other row deletes the extent's last R2 copy, so only while the
 ///   extent is releasable under the backbones that count now, by the
 ///   release rule itself over its stored evidence
@@ -382,13 +380,12 @@ pub(super) async fn evict_window<S: Sql>(
     let mut last = None;
     for row in rows {
         let mut r = Cols::new(row);
-        let mut candidate = EvictCandidate {
+        let candidate = EvictCandidate {
             extent: ExtentId::new(r.text()?),
             safety_bytes: r.num()?,
             cache_bytes: r.num()?,
             seq: r.num()?,
             pinned: r.num::<i64>()? != 0,
-            keep_released_safety: false,
         };
         let read: Option<i64> = r.opt_num()?;
         let evidence = r.opt_text()?;
@@ -422,17 +419,7 @@ pub(super) async fn evict_window<S: Sql>(
                     promote: state == "released",
                 });
             }
-            // A release whose evidence no longer qualifies can still
-            // give up a redundant fill. The count nominates the
-            // candidate, and the fenced job checks the safety blob.
-            if loss
-                || state != "released"
-                || candidate.safety_bytes == 0
-                || candidate.cache_bytes == 0
-            {
-                continue;
-            }
-            candidate.keep_released_safety = true;
+            continue;
         }
         out.rows.push(candidate);
         if out.rows.len() as u64 >= u64::from(take) {

@@ -12,7 +12,6 @@ use futures_util::StreamExt;
 use service_support::*;
 use velmora::rng::SystemRng;
 use velmora_bridge::crypto::{seal_extent, unwrap_bdk};
-use velmora_bridge::fetch::{COLD_JITTER_MS, COLD_POLL_MS, COLD_WAIT_MS};
 use velmora_bridge::ingress::{
     ByteBudget, Charge, Sleeper, Spawner, CHARGE_POLL_MS, CHARGE_WAIT_MS,
 };
@@ -1250,6 +1249,50 @@ async fn cold_get_waits_for_the_first_put_before_exposing_the_body() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cold_get_can_fill_the_next_extent_while_the_first_put_waits() {
+    use futures_util::future::FutureExt;
+    use tokio::sync::oneshot;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [pattern(31, 300_000), pattern(32, 250_000)];
+            let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+            let key = extents[0].id.cache_key();
+            let (finish, put_can_finish) = oneshot::channel();
+            rig.bridge
+                .cache
+                .before_put_async
+                .replace(Some(Box::new(move |writing| {
+                    assert_eq!(writing, key);
+                    Box::pin(async move { put_can_finish.await.unwrap() })
+                })));
+            let req = cold.signer.sign(
+                rig.now(),
+                Method::Get,
+                &path(BUCKET, "multi"),
+                &[],
+                &[],
+                Vec::new(),
+            );
+            let mut handle = Box::pin(Rc::clone(&rig.bridge).handle(req.into_request()));
+            assert!(handle.as_mut().now_or_never().is_none());
+            eventually("the second extent was filled beside the first", || {
+                cached(rig, &extents[1])
+            })
+            .await;
+            assert!(!cached(rig, &extents[0]));
+            assert!(handle.as_mut().now_or_never().is_none());
+            finish.send(()).unwrap();
+            let response = Resp::collect(handle.await).await;
+            response.expect(200);
+            assert_eq!(response.body, parts.concat());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cold_get_with_a_refused_put_returns_503_before_headers() {
     let cold = cold_rig().await;
     let rig = &cold.rig;
@@ -1268,6 +1311,41 @@ async fn cold_get_with_a_refused_put_returns_503_before_headers() {
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     resp.expect(200);
     assert_eq!(resp.body, body);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_cold_put_times_out_without_retrying_the_write() {
+    let stalled = Rc::new(tokio::sync::Notify::new());
+    let sleeper: Sleeper = {
+        let stalled = Rc::clone(&stalled);
+        Rc::new(move |ms| {
+            let stalled = Rc::clone(&stalled);
+            Box::pin(async move {
+                if ms == 12_000 {
+                    stalled.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            })
+        })
+    };
+    let cold = cold_rig_with(2, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let extent = cold.put_and_post("cold.bin", b"held write").await;
+    evict(rig, &extent).await;
+    let cache = &rig.bridge.cache;
+    let puts = cache.puts.borrow().len();
+    cache.before_put_async.replace(Some(Box::new(move |_| {
+        stalled.notify_one();
+        Box::pin(std::future::pending())
+    })));
+    let response = tokio::time::timeout(HOLD_TIMEOUT, get(rig, &cold.signer, "cold.bin", &[]))
+        .await
+        .expect("the fill deadline ends the GET");
+    response.expect_error(503, "ServiceUnavailable");
+    assert_eq!(cache.puts.borrow().len(), puts + 1);
+    assert!(!cached(rig, &extent));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2164,7 +2242,7 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         let real = real_sleeper();
         let n = Rc::clone(&slot_looks);
         let sleeper: Sleeper = Rc::new(move |ms| {
-            if ms > CHARGE_POLL_MS {
+            if is_watch(ms) {
                 return real(ms);
             }
             if ms != CHARGE_POLL_MS {
@@ -2484,7 +2562,7 @@ async fn cold_read_without_a_free_connection_is_slow_down() {
 /// else (a renewal, a piece that waits, connections that sit idle), and
 /// not for the pause between two polls: those are short.
 fn is_watch(ms: u32) -> bool {
-    ms > CHARGE_POLL_MS
+    ms > CHARGE_POLL_MS && !cold_get_backoff(ms)
 }
 
 /// Sleeper for a rig on real time: a poll is 1 ms. `watch` gives the
@@ -2524,8 +2602,8 @@ async fn free_slots(rig: &Rig<TcpConnector>) -> usize {
     held.len()
 }
 
-/// Sleeper that really sleeps 1 ms per poll (so sessions in flight make
-/// progress) and adds up the milliseconds the bridge asked for.
+/// Gives concurrent reads real backoff and records its total across
+/// readers.
 fn short_sleeper(asked: Rc<Cell<u64>>, polls: Rc<Cell<u32>>) -> Sleeper {
     Rc::new(move |ms| {
         if is_watch(ms) {
@@ -2533,12 +2611,12 @@ fn short_sleeper(asked: Rc<Cell<u64>>, polls: Rc<Cell<u32>>) -> Sleeper {
                 ms.into(),
             )));
         }
-        assert!(
-            (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms) || ms == CHARGE_POLL_MS
-        );
+        assert!(cold_get_backoff(ms) || ms == CHARGE_POLL_MS);
         asked.set(asked.get() + u64::from(ms));
         polls.set(polls.get() + 1);
-        Box::pin(tokio::time::sleep(std::time::Duration::from_millis(1)))
+        Box::pin(tokio::time::sleep(std::time::Duration::from_millis(
+            ms.into(),
+        )))
     })
 }
 
@@ -2590,18 +2668,23 @@ async fn concurrent_cold_range_reads_wait_for_a_provider_slot() {
     });
     let resps = futures_util::future::join_all(gets).await;
     for ((start, end), resp) in ranges.iter().zip(&resps) {
-        resp.expect(206);
-        assert!(resp.stream_error.is_none(), "{start}-{end}");
-        assert!(
-            resp.body == whole[*start..=*end],
-            "{start}-{end}: other bytes"
-        );
+        if resp.status == 503 {
+            resp.expect_error(503, "SlowDown");
+            let range = format!("bytes={start}-{end}");
+            let retry = get_range(rig, &cold.signer, "multi", &range).await;
+            retry.expect(206);
+            assert_eq!(retry.body, whole[*start..=*end]);
+        } else {
+            resp.expect(206);
+            assert!(resp.stream_error.is_none(), "{start}-{end}");
+            assert_eq!(resp.body, whole[*start..=*end]);
+        }
     }
 
     // Some readers found every slot taken and waited for one; at no point
     // were more sessions open than the provider allows.
     assert!(polls.get() > 0, "no reader had to wait");
-    assert!(asked.get() < u64::from(COLD_WAIT_MS));
+    assert!(asked.get() <= 12_000);
     assert!(rig.bridge.nntp.connects() > connects);
     assert!(
         rig.bridge.nntp.peak() <= 4,
@@ -2650,7 +2733,7 @@ fn fake_cold_sleeper(
             // No real time passes here: nothing is watched.
             return Box::pin(std::future::pending());
         }
-        assert!((COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms));
+        assert!(cold_get_backoff(ms));
         asked.set(asked.get() + u64::from(ms));
         polls.set(polls.get() + 1);
         let bridge = bridge.borrow().upgrade().expect("rig is alive");
@@ -2794,14 +2877,8 @@ async fn cold_read_waits_for_a_slot_then_slows_down() {
     let resp = observed_get(rig, req.into_request(), "slot_wait", "le_1gib").await;
     resp.expect_error(503, "SlowDown");
     assert!(resp.header("retry-after").is_some());
-    let bound = u64::from(COLD_WAIT_MS);
-    assert!(asked.get() >= bound, "gave up after {} ms", asked.get());
-    assert!(
-        asked.get() < bound + u64::from(COLD_POLL_MS + COLD_JITTER_MS),
-        "waited {} ms",
-        asked.get()
-    );
-    assert!(polls.get() > 1);
+    assert!(asked.get() <= 1_200, "waited {} ms", asked.get());
+    assert_eq!(polls.get(), 2);
     assert_eq!(
         rig.bridge.nntp.connects(),
         connects,
@@ -2838,9 +2915,9 @@ async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
     // whole budget during the wait that reaches the bound.
     let held = hold_all_slots(rig).await;
     let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
-    let (renew, total, slot) = (renewing(held), Rc::clone(&asked), Rc::clone(&taken));
+    let (renew, slot) = (renewing(held), Rc::clone(&taken));
     *hook.borrow_mut() = Some(Box::new(move |poll, bridge| {
-        if total.get() >= u64::from(COLD_WAIT_MS) {
+        if poll == 2 {
             *slot.borrow_mut() = bridge.budget.try_charge(bridge.budget.capacity());
         }
         renew(poll, bridge)
@@ -2857,15 +2934,13 @@ async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
     let resp = observed_get(rig, req.into_request(), "budget", "le_1gib").await;
     resp.expect_error(503, "SlowDown");
     assert!(taken.borrow().is_some(), "the budget was not taken");
-    assert!(asked.get() < u64::from(COLD_WAIT_MS + COLD_POLL_MS + COLD_JITTER_MS));
+    assert!(asked.get() <= 1_200);
     assert!(rig.bridge.cache.keys().is_empty());
 }
 
-/// Readers that were cut off (their clients hung up) release nothing:
-/// their slots run out by themselves. A read that finds every slot held
-/// by them waits that out and is served; it does not give up first.
+/// An abandoned permit may expire after the request's retry allowance.
 #[tokio::test(flavor = "current_thread")]
-async fn a_waiting_read_outlasts_the_slots_of_dropped_reads() {
+async fn a_waiting_read_refuses_before_an_abandoned_slot_expires() {
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
     let weak = Rc::new(RefCell::new(Weak::new()));
@@ -2887,15 +2962,13 @@ async fn a_waiting_read_outlasts_the_slots_of_dropped_reads() {
     let _dropped = hold_all_slots(rig).await;
 
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
-    resp.expect(200);
-    assert!(resp.body == body);
-    let permit_ms = u64::from(PermitClass::Read.permit_secs()) * 1000;
-    assert!(asked.get() >= permit_ms, "served after {} ms", asked.get());
-    assert!(asked.get() < u64::from(COLD_WAIT_MS));
+    resp.expect_error(503, "SlowDown");
+    assert_eq!(polls.get(), 2);
+    assert!(asked.get() <= 1_200);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn waiting_cold_read_is_served_from_a_cache_filled_meanwhile() {
+async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
     let weak = Rc::new(RefCell::new(Weak::new()));
@@ -2916,12 +2989,14 @@ async fn waiting_cold_read_is_served_from_a_cache_filled_meanwhile() {
     let _held = hold_all_slots(rig).await;
     let connects = rig.bridge.nntp.connects();
 
-    // On the third poll another reader's fill lands in the cache.
+    let cache_gets = rig.bridge.cache.gets();
+    let safety_gets = rig.bridge.safety.gets();
+    // Another reader fills the cache during the last provider backoff.
     let bucket = cold.bucket.id.clone();
     *hook.borrow_mut() = Some(Box::new(move |n, bridge| {
         let (blob, bucket, extent) = (blob.clone(), bucket.clone(), extent.clone());
         Box::pin(async move {
-            if n == 3 {
+            if n == 2 {
                 let meta = BlobMeta {
                     bucket: &bucket,
                     extent: &extent.id,
@@ -2937,9 +3012,10 @@ async fn waiting_cold_read_is_served_from_a_cache_filled_meanwhile() {
     }));
 
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
-    resp.expect(200);
-    assert!(resp.body == body);
-    assert_eq!(polls.get(), 3);
+    resp.expect_error(503, "SlowDown");
+    assert_eq!(polls.get(), 2);
+    assert_eq!(rig.bridge.cache.gets(), cache_gets + 1);
+    assert_eq!(rig.bridge.safety.gets(), safety_gets + 1);
     assert_eq!(
         rig.bridge.nntp.connects(),
         connects,
@@ -2975,18 +3051,13 @@ async fn slow_polls_end_the_wait_by_the_clock() {
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     resp.expect_error(503, "SlowDown");
     let elapsed = rig.now().0 - start.0;
-    let bound = i64::from(COLD_WAIT_MS);
-    let poll_max = i64::from(COLD_POLL_MS + COLD_JITTER_MS) + 1_000;
-    assert!(elapsed >= bound, "gave up after {elapsed} ms");
-    assert!(elapsed < bound + poll_max, "waited {elapsed} ms");
-    assert!(asked.get() < u64::from(COLD_WAIT_MS) / 10);
+    assert_eq!(polls.get(), 1, "the next delay would pass the deadline");
+    assert_eq!(elapsed, asked.get() as i64 + 1_000);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn each_extent_of_a_stream_gets_its_own_wait() {
-    // The first extent is served after a 20 s wait; the second, read
-    // mid-stream, still gets a full allowance of its own.
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
     let weak = Rc::new(RefCell::new(Weak::new()));
@@ -2996,67 +3067,43 @@ async fn each_extent_of_a_stream_gets_its_own_wait() {
     let rig = &cold.rig;
     *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
     let parts = [pattern(61, 200_000), pattern(62, 150_000)];
-    let whole: Vec<u8> = parts.concat();
-    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    let extents = commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
-    let blobs: Vec<Vec<u8>> = extents
-        .iter()
-        .map(|e| rig.bridge.safety.stored(&e.id.safety_key()).unwrap().bytes)
-        .collect();
-    for extent in &extents {
-        cold.post(extent.generation_id.as_ref().unwrap(), extent)
-            .await;
-        evict(rig, extent).await;
-    }
-    // The readers that hold the slots are at work all the while: they
-    // renew, as a read does before every call to the provider.
-    let held = hold_all_slots(rig).await;
-
-    // Another reader's fill of extent i lands in the cache once 20 s
-    // (first) and 40 s (second) have passed since the GET began.
-    let start = rig.now();
-    let bucket = cold.bucket.id.clone();
-    let fills: Vec<(i64, ExtentRow, Vec<u8>)> = extents
-        .iter()
-        .zip(blobs)
-        .enumerate()
-        .map(|(i, (e, b))| (20_000 * (i as i64 + 1), e.clone(), b))
-        .collect();
-    *hook.borrow_mut() = Some(Box::new(move |_, bridge| {
-        let elapsed = bridge.clock.now().0 - start.0;
-        let due: Vec<(ExtentRow, Vec<u8>)> = fills
-            .iter()
-            .filter(|(at, e, _)| elapsed >= *at && !bridge.cache.contains(&e.id.cache_key()))
-            .map(|(_, e, b)| (e.clone(), b.clone()))
-            .collect();
-        let bucket = bucket.clone();
-        let held = held.clone();
-        Box::pin(async move {
-            for permit in &held {
-                let now = bridge.clock.now();
-                assert!(bridge.catalog.renew_permit(permit, now).await.unwrap());
-            }
-            for (extent, blob) in due {
-                let meta = BlobMeta {
-                    bucket: &bucket,
-                    extent: &extent.id,
-                    cipher_sha256: &extent.cipher_sha256,
-                };
-                bridge
-                    .cache
-                    .put(&extent.id.cache_key(), blob, &meta)
-                    .await
-                    .unwrap();
-            }
-        })
+    cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    let held = Rc::new(RefCell::new(hold_all_slots(rig).await));
+    *hook.borrow_mut() = Some(Box::new({
+        let held = Rc::clone(&held);
+        move |poll, bridge| {
+            let permits = if poll % 2 == 0 {
+                core::mem::take(&mut *held.borrow_mut())
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move {
+                for permit in permits {
+                    bridge.catalog.release_permit(&permit).await.unwrap();
+                }
+            })
+        }
     }));
-
-    let resp = get(rig, &cold.signer, "multi", &[]).await;
-    resp.expect(200);
-    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
-    assert!(resp.body == whole);
-    let elapsed = rig.now().0 - start.0;
-    assert!(elapsed >= 40_000, "only {elapsed} ms passed");
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "multi"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let response = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+    assert_eq!(response.status, 200);
+    let RespBody::Stream(mut body) = response.body else {
+        panic!("expected a streaming GET");
+    };
+    assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+    assert_eq!(polls.get(), 2);
+    *held.borrow_mut() = hold_all_slots(rig).await;
+    assert_eq!(body.next().await.unwrap().unwrap(), parts[1]);
+    assert!(body.next().await.is_none());
+    assert_eq!(polls.get(), 4);
+    assert!(asked.get() <= 2_400);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
@@ -3572,7 +3619,7 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
             bridge.clock.advance_ms(i64::from(ms));
             polls.set(polls.get() + 1);
             // Room is made after a few looks.
-            if polls.get() == 3 {
+            if polls.get() == 2 {
                 taken.borrow_mut().take();
             }
             Box::pin(async {})
@@ -3601,7 +3648,7 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
 
     resp.expect(200);
     assert!(resp.body == body);
-    assert!(polls.get() >= 3, "it looked {} times", polls.get());
+    assert_eq!(polls.get(), 2);
     // Two reads of the extent: the one that was refused its rebuild
     // (three articles, the lost one asked for twice), and the one that
     // rebuilt (the same and one parity article).

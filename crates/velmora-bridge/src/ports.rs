@@ -2032,9 +2032,8 @@ pub trait Catalog {
     async fn evict_candidates(&self, limit: u32) -> Result<Vec<EvictCandidate>>;
     /// One bounded window of `window` rows of the eviction order after
     /// `cursor`, and of them at most `take` that may go under `rule`: the
-    /// cache fill of a pinned extent or a protected release with a
-    /// counted safety copy, or an extent releasable under the backbones
-    /// that count now (and, with the scrub on, with no loss on record
+    /// cache fill of a pinned extent, or an extent releasable under the
+    /// backbones that count now (with the scrub on, and no loss on record
     /// there). The default lists the head of the order unfiltered.
     async fn evict_window(
         &self,
@@ -2107,8 +2106,8 @@ pub trait Catalog {
         Ok(())
     }
     /// Starts an eviction in one statement that re-checks the extent:
-    /// `true` only if the sequence, byte counts and copy state allow
-    /// the claim. With `x.pinned` only the cache fill is claimed.
+    /// `true` only if it is exactly as listed (sequence, byte counts,
+    /// pinned or not). With `x.pinned` only the cache fill is claimed.
     async fn begin_evict(&self, x: &EvictCandidate) -> Result<bool>;
     /// Ends an eviction after the blob deletes. `false` when a hot copy
     /// was recorded since `begin_evict`; the counts then stand.

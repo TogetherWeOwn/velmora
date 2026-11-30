@@ -18,8 +18,8 @@ use crate::plan::StoredPlan;
 use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
-    NntpSession, Permit, PermitClass, ReadAheadBlob, SizeOutcome, ASK_MANY, QUIT_SECS,
-    READ_PERMIT_SECS, READ_SLACK_SECS,
+    NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
+    READ_SLACK_SECS,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -1070,6 +1070,12 @@ pub fn cold_poll_ms(seed: u64) -> u32 {
     z ^= z >> 31;
     // The remainder is at most COLD_JITTER_MS, so it fits a u32.
     COLD_POLL_MS + (z % u64::from(COLD_JITTER_MS + 1)) as u32
+}
+
+/// The R2 bucket that accepted a verified cold fill.
+pub(crate) enum FillStore {
+    Cache,
+    Safety,
 }
 
 /// Result of a cold read of one extent from Usenet.
@@ -2791,30 +2797,17 @@ where
     /// - after, so that an eviction that ran between the two cannot
     ///   leave this copy uncounted.
     ///
-    /// A released extent that is no longer releasable needs a durable
-    /// safety copy before a cache copy can be written. Read the protected
-    /// ciphertext back for that fill so two input buffers are never held
-    /// when a store makes its own copy.
-    pub(crate) async fn cache_fill(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
-        let cipher = if self.unreleasable_now(extent) {
+    /// A released extent that no longer qualifies is filled directly in
+    /// SAFETY. The caller reads from the store that accepted the fill.
+    pub(crate) async fn cache_fill(
+        &self,
+        extent: &ExtentRow,
+        cipher: Vec<u8>,
+    ) -> Result<FillStore> {
+        if self.unreleasable_now(extent) {
             self.fill_safety_copy(extent, cipher).await?;
-            // Admit the body using its own response size. The copy
-            // may have changed since the safety identity check.
-            match self
-                .safety
-                .get_for_read_ahead(&extent.id.safety_key(), |size| size == extent.cipher_size)
-                .await?
-            {
-                ReadAheadBlob::Body(bytes) if bytes.len() as u64 == extent.cipher_size => bytes,
-                _ => {
-                    return Err(BridgeError::Blob(
-                        "cold fill: invalid safety readback".into(),
-                    ))
-                }
-            }
-        } else {
-            cipher
-        };
+            return Ok(FillStore::Safety);
+        }
         let meta = BlobMeta {
             bucket: &extent.bucket_id,
             extent: &extent.id,
@@ -2825,7 +2818,8 @@ where
         self.cache
             .put(&extent.id.cache_key(), cipher, &meta)
             .await?;
-        count().await
+        count().await?;
+        Ok(FillStore::Cache)
     }
 
     /// Released, and not releasable by its evidence under the rule that
@@ -2844,25 +2838,11 @@ where
     /// Writes the verified bytes of a cold fill of an unreleasable extent
     /// as its safety copy, as eviction's promotion does: behind a
     /// write-ahead intent, with the collection guard after it, and
-    /// counted. A blob the store checked as the extent's is kept;
-    /// anything else under the key (other bytes, or a streamed put whose
-    /// digest the store never checked) is replaced. The scrub deletes a
-    /// safety object only at a repair, after a sequence-checked uncount
-    /// and the re-pin to held; fills and evictions count a copy only on a
-    /// released extent, so a fill write it removes there is not a counted
-    /// copy, and it came from a verified Usenet read, so the next read
-    /// fills again.
+    /// counted. The verified body is the same immutable extent even if
+    /// two fills race, so its PUT does not need a separate identity probe.
     async fn fill_safety_copy(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
         let key = extent.id.safety_key();
         let written = async {
-            if self
-                .safety
-                .head_identity(&key)
-                .await?
-                .is_some_and(|blob| blob.is(extent.cipher_size, &extent.cipher_sha256))
-            {
-                return Ok::<_, crate::types::BridgeError>(());
-            }
             let until = self.clock.now().plus_ms(crate::jobtable::JOB_MAX_AGE_MS);
             self.catalog.scrub_put_intent(&extent.id, until).await?;
             let meta = BlobMeta {

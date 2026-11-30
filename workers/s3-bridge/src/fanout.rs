@@ -103,9 +103,21 @@ impl SubPipe for SelfPipe {
             .and_then(|v| v.as_string())
             .and_then(|v| v.parse::<u64>().ok());
         let body = Reflect::get(&resp, &key("body")).map_err(transport)?;
+        let no_retry = status == 503
+            && call(
+                &headers,
+                "get",
+                &[&key(velmora_bridge::fanout::NO_RETRY_HEADER)],
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_string())
+            .as_deref()
+                == Some("1");
         Ok(SubResponse {
             status,
             length,
+            no_retry,
             body,
         })
     }

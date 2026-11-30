@@ -6257,30 +6257,26 @@ async fn read_cold(w: &World, o: &Obj, name: &str) {
     assert_eq!(r.body, o.plain, "the object reads back");
 }
 
-/// A cold fill of an extent that is not releasable under the rule now,
-/// with no safety copy, protects its verified bytes in the safety store
-/// before the cache fill that serves the read.
+/// An unreleasable extent needs a durable R2 fill. Its only write and
+/// serving read go to SAFETY.
 #[tokio::test(flavor = "current_thread")]
-async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
+async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
     let mut w = world().await;
     let o = w.released("a", 162).await;
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
     usenet_only(&w, &o).await;
     cfg_mut(&mut w).providers[1].release = false;
+    let cache_puts = w.bridge().cache.puts.borrow().len();
+    let safety_puts = w.bridge().safety.puts.borrow().len();
+    let safety_gets = w.bridge().safety.gets_under(&key);
     read_cold(&w, &o, "a").await;
+    assert_eq!(w.bridge().cache.puts.borrow().len(), cache_puts);
+    assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts + 1);
+    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 2);
     assert_eq!(
         w.bridge().safety.stored(&key).map(|b| b.bytes),
-        Some(cipher),
-        "the fill's bytes are its safety copy"
-    );
-    assert_eq!(
-        w.bridge()
-            .cache
-            .stored(&o.extent.cache_key())
-            .map(|b| b.bytes),
-        w.bridge().safety.stored(&key).map(|b| b.bytes),
-        "the cache received the protected ciphertext"
+        Some(cipher)
     );
     assert_ne!(
         w.scalar(
@@ -6288,69 +6284,8 @@ async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
             &o.extent
         )
         .await,
-        "0",
-        "and counted"
+        "0"
     );
-}
-
-/// A protected cold fill remains reclaimable after a backbone retires.
-#[tokio::test(flavor = "current_thread")]
-async fn eviction_reclaims_a_protected_cold_fill_without_deleting_safety() {
-    let mut w = world().await;
-    let o = w.released("a", 166).await;
-    let key = o.extent.safety_key();
-    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
-    let size = cipher.len() as u64;
-    usenet_only(&w, &o).await;
-    cfg_mut(&mut w).providers[1].release = false;
-    read_cold(&w, &o, "a").await;
-    cfg_mut(&mut w).hot_cap_bytes = size;
-
-    // A counted blob without a checked digest cannot back eviction.
-    assert!(w.bridge().safety.forget_digest(&key));
-    assert_eq!(w.bridge().evict_batch(0).await.unwrap(), 0);
-    assert!(w.bridge().cache.contains(&o.extent.cache_key()));
-    put_safety_copy(&w, &o, "a", cipher.clone()).await;
-
-    let c = &w.bridge().catalog;
-    assert_eq!(c.evictable_bytes().await.unwrap(), size * 2);
-    assert_eq!(w.bridge().evict_batch(0).await.unwrap(), size);
-    assert_eq!(c.evictable_bytes().await.unwrap(), size);
-    assert!(!w.bridge().cache.contains(&o.extent.cache_key()));
-    assert_eq!(
-        w.bridge().safety.stored(&key).map(|blob| blob.bytes),
-        Some(cipher)
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_protected_cold_fill_rejects_oversized_safety_readback() {
-    let mut w = world().await;
-    let o = w.released("a", 167).await;
-    let key = o.extent.safety_key();
-    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
-    put_safety_copy(&w, &o, "a", cipher).await;
-    cfg_mut(&mut w).providers[1].release = false;
-    let bridge = Rc::downgrade(&w.rig.bridge);
-    let safety = &w.bridge().safety;
-    safety.fail_next_get.set(true);
-    safety.after_identity.replace(Some(Box::new(move |key| {
-        let bridge = bridge.upgrade().unwrap();
-        // The warm GET missed. Change the verified safety blob between
-        // its identity check and the protected fill's readback.
-        assert!(bridge.safety.corrupt(key, |bytes| bytes.push(0)));
-    })));
-
-    w.rig
-        .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
-        .await
-        .expect_error(503, "ServiceUnavailable");
-    assert_eq!(
-        safety.read_ahead_skips.get(),
-        1,
-        "the store declined the oversized response before copying the body"
-    );
-    assert!(!w.bridge().cache.contains(&o.extent.cache_key()));
 }
 
 /// A failed safety write prevents both the cache fill and the GET. The

@@ -371,7 +371,6 @@ impl Hot {
             cache_bytes: self.num(extent, "hot_cache_bytes").unwrap() as u64,
             seq: self.num(extent, "evict_seq").unwrap() as u64,
             pinned: state == "held" || state == "releasing",
-            keep_released_safety: false,
         }
     }
 
@@ -1491,7 +1490,7 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_stalled_ghost_write_keeps_the_refill_back_and_closes_idle_sockets() {
+async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
     stalled_ghost_write(false).await;
 }
 
@@ -1568,31 +1567,12 @@ async fn stalled_ghost_write(time_out: bool) {
         "a served miss must not depend on the body continuing to drive its cache refill"
     );
     assert!(hot.bridge().nntp.live() > 0);
-    hot.bridge().clock.advance_secs(READ_PERMIT_SECS);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        std::future::poll_fn(|cx| {
-            assert!(
-                handle.as_mut().poll(cx).is_pending(),
-                "miss write is still stalled"
-            );
-            if hot.bridge().nntp.live() == 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await
-    .expect("idle provider socket closes before the stalled miss write resumes");
     assert!(
         !hot.has_cache(&xs[0]),
         "refill must not race the ghost write"
     );
     if time_out {
-        hot.bridge()
-            .clock
-            .advance_ms(i64::from(velmora_bridge::fetch::COLD_WAIT_MS));
+        hot.bridge().clock.advance_ms(12_000);
         let resp = tokio::time::timeout(Duration::from_secs(5), async {
             Resp::collect(handle.await).await
         })

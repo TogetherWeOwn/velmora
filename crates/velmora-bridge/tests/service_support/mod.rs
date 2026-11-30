@@ -25,6 +25,10 @@ pub const T0: UnixMs = UnixMs(1_800_000_000_000);
 pub const HOST: &str = "s3.test";
 pub const REGION: &str = "auto";
 pub const AKID: &str = "AKIDTESTKEY000000001";
+pub fn cold_get_backoff(ms: u32) -> bool {
+    (200..=300).contains(&ms) || (600..=900).contains(&ms)
+}
+
 pub const MIB: usize = 1024 * 1024;
 /// The `owner` of every bucket and the `principal` of every key the rig
 /// makes: the value production rows hold before tenancy (`admin`).
@@ -298,8 +302,6 @@ pub struct Blobs {
     pub listed: RefCell<Vec<String>>,
     /// The next this many gets of this key fail.
     pub fail_gets: RefCell<Option<(String, u32)>>,
-    /// Whole-object reads declined by their size check before buffering.
-    pub read_ahead_skips: Cell<u64>,
     /// HEAD of this key fails immediately.
     pub fail_head: RefCell<Option<String>>,
     /// The blob of this key is gone once the next get of it answered.
@@ -578,9 +580,6 @@ impl BlobStore for Blobs {
             .trip
             .guard(blob_down, self.inner.get_for_read_ahead(key, reserve))
             .await;
-        if matches!(answer, Ok(ReadAheadBlob::Skipped)) {
-            self.read_ahead_skips.set(self.read_ahead_skips.get() + 1);
-        }
         if matches!(answer, Ok(ReadAheadBlob::Body(_)))
             && self.lose_after_get.borrow().as_deref() == Some(key)
         {

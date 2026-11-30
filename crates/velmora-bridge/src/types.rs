@@ -1477,21 +1477,15 @@ pub struct EvictCandidate {
     pub cache_bytes: u64,
     /// `extents.evict_seq` when listed.
     pub seq: u64,
-    /// The safety copy was pinned in the catalogue when listed.
+    /// The safety copy was pinned when listed: only the cache fill may
+    /// go, and the eviction must not touch the safety copy.
     pub pinned: bool,
-    /// The released extent's evidence no longer qualifies. Its cache
-    /// fill may go once the matching safety blob is confirmed.
-    pub keep_released_safety: bool,
 }
 
 impl EvictCandidate {
-    pub(crate) fn cache_only(&self) -> bool {
-        self.pinned || self.keep_released_safety
-    }
-
     /// Bytes an eviction of this candidate frees.
     pub fn evictable_bytes(&self) -> u64 {
-        match self.cache_only() {
+        match self.pinned {
             true => self.cache_bytes,
             false => self.safety_bytes.saturating_add(self.cache_bytes),
         }

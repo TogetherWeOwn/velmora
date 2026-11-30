@@ -415,7 +415,9 @@ impl BlobStore for R2Blobs {
             let wait = std::time::Duration::from_millis(u64::from(self.tombstone_delay_ms));
             worker::Delay::from(wait).await;
         }
-        self.bucket
+        let expected = bytes.len() as u64;
+        let stored = self
+            .bucket
             .put(key, bytes)
             .custom_metadata(custom_metadata(meta))
             .sha256(meta.cipher_sha256.to_vec())
@@ -423,6 +425,9 @@ impl BlobStore for R2Blobs {
             .await
             .map_err(blob_err("put"))?
             .ok_or_else(|| BridgeError::Blob("r2: put returned no object".into()))?;
+        if stored.size() != expected || stored.etag().is_empty() {
+            return Err(BridgeError::Blob("r2: invalid put receipt".into()));
+        }
         Ok(())
     }
 
