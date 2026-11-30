@@ -288,14 +288,13 @@ export default {
     if (event.cron === "* * * * *") {
       if (!env.QUEUE_LAG_BINDINGS?.trim()) return;
       const url = env.QUEUE_LAG_HEARTBEAT_URL;
-      if (url && url === env.HEARTBEAT_URL) {
-        throw new Error("Queue lag requires a separate heartbeat URL");
-      }
+      const sharedMonitor = url && url === env.HEARTBEAT_URL;
+      if (sharedMonitor) console.error("Queue lag requires a separate heartbeat URL");
       let ok = false;
       try {
         ok = await queueLagTick(env, now);
       } finally {
-        if (url) ctx.waitUntil(heartbeat(url, ok));
+        if (url && !sharedMonitor) ctx.waitUntil(heartbeat(url, ok));
       }
       return;
     }

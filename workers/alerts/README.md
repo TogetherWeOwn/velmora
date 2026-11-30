@@ -139,6 +139,8 @@ specific to staging. To monitor the minute checks externally, set
 `QUEUE_LAG_HEARTBEAT_URL` to a separate dead-man monitor URL. Failed reads, configuration
 errors, and failed email sends ping its `/fail` endpoint. Queue and catalogue health
 have separate monitors so one runner's success cannot clear the other's failure.
+If both settings use the same URL, queue checks still run and email as usual.
+The Worker logs the configuration error and suppresses the queue heartbeat.
 
 The first minute tick that sees an oldest timestamp beyond its threshold records a page.
 A partial metrics failure preserves an existing alert. A complete below-threshold

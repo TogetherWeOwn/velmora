@@ -122,3 +122,14 @@ test("queue monitor reports failures independently of catalogue health", async (
     "https://hb.example.invalid/queue",
   ]);
 });
+
+test("a shared heartbeat URL does not suppress queue alert email", async (t) => {
+  const env = fixture();
+  env.HEARTBEAT_URL = "https://hb.example.invalid/catalogue";
+  env.QUEUE_LAG_HEARTBEAT_URL = env.HEARTBEAT_URL;
+  env.POST_Q2 = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 180_000 }) };
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(""));
+  await minute(env, now);
+  assert.equal(env.ALERT_EMAIL.sent.length, 1);
+  assert.equal(fetch.mock.callCount(), 0);
+});
