@@ -67,6 +67,7 @@ async fn mgmt(
             catalog: &b.catalog,
             safety: &b.safety,
             maintenance: Maintenance::Off,
+            presign: None,
         },
         &config,
         req,

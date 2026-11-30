@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use velmora_bridge::entry::{Dispatch, ENTRY_HEADER};
-use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served, SWITCH};
+use velmora_bridge::mgmt::gate::{self, Answer, MgmtConfig, Served, PRESIGN_SWITCH, SWITCH};
 use velmora_bridge::{Catalog, Clock};
 use worker::{console_error, console_log, Context, Env, Headers, Request, Response, Result};
 
@@ -73,6 +73,13 @@ async fn serve(req: Request, env: &Env, ctx: &Context) -> Served {
         catalog: &bridge.catalog,
         safety: &bridge.safety,
         maintenance: bridge.cfg.maintenance,
+        presign: gate::presign_enabled(
+            env.var(PRESIGN_SWITCH)
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+        )
+        .then_some(&bridge.cfg),
     };
     gate::serve(
         &plane,

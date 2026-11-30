@@ -223,18 +223,52 @@ pub(super) async fn access_key<S: Sql>(
     akid: &str,
 ) -> Result<Option<AccessKeyRow>> {
     let rows = c.sql.query(ACTIVE_KEY, &[text(akid)]).await?;
-    let Some(row) = rows.into_iter().next() else {
-        return Ok(None);
-    };
+    rows.into_iter().next().map(access_key_row).transpose()
+}
+
+fn access_key_row(row: Row) -> Result<AccessKeyRow> {
     let mut r = Cols::new(row);
-    Ok(Some(AccessKeyRow {
+    Ok(AccessKeyRow {
         access_key_id: r.text()?,
         principal: r.text()?,
         secret_wrapped: r.blob()?,
         kek_version: r.num()?,
         status: r.parsed(KeyStatus::parse)?,
         created_at: r.ms()?,
-    }))
+    })
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+impl<S: Sql> SqlCatalog<S> {
+    pub(crate) async fn internal_key(&self, tenant: &str) -> Result<Option<AccessKeyRow>> {
+        let rows = self
+            .sql
+            .query(
+                ACTIVE_INTERNAL_KEY,
+                &[text(tenant), text(crate::entry::INTERNAL_KEY_PREFIX)],
+            )
+            .await?;
+        rows.into_iter().next().map(access_key_row).transpose()
+    }
+
+    /// The PG writer lock serializes this batch with every other mint.
+    pub(crate) async fn create_internal_key(&self, row: &AccessKeyRow) -> Result<Guard<()>> {
+        guarded(
+            self,
+            vec![
+                (GUARD_ACTIVE_TENANT, vec![text(&row.principal)]),
+                (
+                    GUARD_NO_ACTIVE_INTERNAL_KEY,
+                    vec![
+                        text(&row.principal),
+                        text(crate::entry::INTERNAL_KEY_PREFIX),
+                    ],
+                ),
+                create_key_stmt(row),
+            ],
+        )
+        .await
+    }
 }
 
 /// The key's permission on exactly this bucket. `None` without a grant,
@@ -403,6 +437,21 @@ const ACTIVE_KEY: &str =
     "SELECT access_key_id, principal, secret_wrapped, kek_version, status, created_at \
              FROM access_keys WHERE access_key_id = ?1 AND status = 'active'";
 
+#[cfg(feature = "tenancy-catalogue")]
+const ACTIVE_INTERNAL_KEY: &str =
+    "SELECT access_key_id, principal, secret_wrapped, kek_version, status, created_at \
+     FROM access_keys WHERE principal = ?1 AND substr(access_key_id, 1, 4) = ?2 \
+       AND status = 'active' ORDER BY access_key_id LIMIT 1";
+
+#[cfg(feature = "tenancy-catalogue")]
+const GUARD_ACTIVE_TENANT: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
+    (SELECT 1 FROM tenants WHERE id = ?1 AND state = 'active')";
+
+#[cfg(feature = "tenancy-catalogue")]
+const GUARD_NO_ACTIVE_INTERNAL_KEY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
+    (SELECT 1 FROM access_keys WHERE principal = ?1 AND substr(access_key_id, 1, 4) = ?2 \
+       AND status = 'active')";
+
 const ACTIVE_GRANT: &str = "SELECT g.perm FROM grants g \
              JOIN access_keys k ON k.access_key_id = g.access_key_id \
              WHERE g.access_key_id = ?1 AND g.bucket_id = ?2 AND k.status = 'active'";
@@ -480,6 +529,12 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (DELETE_BUCKET, "T"),
         (BUCKETS_FOR, "T"),
         (ACTIVE_KEY, "T"),
+        #[cfg(feature = "tenancy-catalogue")]
+        (ACTIVE_INTERNAL_KEY, "TT"),
+        #[cfg(feature = "tenancy-catalogue")]
+        (GUARD_ACTIVE_TENANT, "T"),
+        #[cfg(feature = "tenancy-catalogue")]
+        (GUARD_NO_ACTIVE_INTERNAL_KEY, "TT"),
         (ACTIVE_GRANT, "TT"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
@@ -494,6 +549,49 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
 mod tests {
     use super::*;
     use crate::testkit::TestSql;
+
+    #[cfg(feature = "testkit-pg")]
+    #[tokio::test]
+    async fn internal_key_queries_are_bounded_by_tenant() {
+        use tokio_postgres::types::ToSql;
+
+        let db = TestSql::with_schema_unarmed().unwrap();
+        let Some(pg) = db.postgres() else { return };
+        let client = pg.client().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
+                   SELECT 'tenant-' || n, 'tenant-' || n, 0, 0 FROM generate_series(1,4096) n; \
+                 INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, created_at) \
+                   SELECT 'AIVL' || n, 'tenant-' || n, ''::bytea, 1, 'active', 0 FROM generate_series(1,4096) n; \
+                 ANALYZE tenants; ANALYZE access_keys;",
+            )
+            .await
+            .unwrap();
+        let tenant = "tenant-4096";
+        let prefix = crate::entry::INTERNAL_KEY_PREFIX;
+        let tenant_param: &[&(dyn ToSql + Sync)] = &[&tenant];
+        let key_params: &[&(dyn ToSql + Sync)] = &[&tenant, &prefix];
+        for (sql, params, index) in [
+            (ACTIVE_INTERNAL_KEY, key_params, "access_keys_principal"),
+            (
+                GUARD_NO_ACTIVE_INTERNAL_KEY,
+                key_params,
+                "access_keys_principal",
+            ),
+            (GUARD_ACTIVE_TENANT, tenant_param, "tenants_pkey"),
+        ] {
+            let sql = crate::pg::normalize_statement(sql).unwrap();
+            let plan: Vec<String> = client
+                .query(&format!("EXPLAIN (COSTS OFF) {sql}"), params)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+        }
+    }
 
     const EMPTY_BUCKET: &str = "empty";
     const OBJECT_CHILDREN: &[&str] = &["extents", "uploads"];

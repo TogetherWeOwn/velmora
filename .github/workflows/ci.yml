@@ -1109,6 +1109,7 @@ jobs:
           VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
           VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
           VELMORA_MGMT_ENTRY: ${{ vars.VELMORA_MGMT_ENTRY }}
+          VELMORA_MGMT_OBJECTS_PRESIGN: ${{ vars.VELMORA_MGMT_OBJECTS_PRESIGN }}
         run: |
           set -euo pipefail
           python3 -I - wrangler.toml wrangler.deploy.toml <<'PY'
@@ -1189,6 +1190,9 @@ jobs:
           mgmt = os.environ.get("VELMORA_MGMT_ENTRY", "")
           if mgmt not in ("", "on", "off"):
               sys.exit("VELMORA_MGMT_ENTRY must be unset, on or off")
+          presign = os.environ.get("VELMORA_MGMT_OBJECTS_PRESIGN", "")
+          if presign not in ("", "false", "true"):
+              sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN must be unset, false or true")
 
           with open(src, encoding="utf-8") as f:
               lines = f.read().split("\n")
@@ -1214,6 +1218,8 @@ jobs:
           shipped_vars = shipped_prod.get("vars")
           if isinstance(shipped_vars, dict) and "MGMT_ENTRY" in shipped_vars:
               sys.exit("the prod section of the shipped file sets MGMT_ENTRY")
+          if isinstance(shipped_vars, dict) and "MGMT_OBJECTS_PRESIGN" in shipped_vars:
+              sys.exit("the prod section of the shipped file sets MGMT_OBJECTS_PRESIGN")
           entries = hosts.split(",") if hosts else []
           seen = {host}
           classes = []
@@ -1226,6 +1232,11 @@ jobs:
                   sys.exit("VELMORA_S3_HOSTS must be a comma separated list of <lowercase host>=legacy|customer, at most 8, without S3_HOST, a repeat or a subdomain of another host")
               seen.add(name)
               classes.append(host_class)
+          if presign == "true":
+              customer = next((entry.removesuffix("=customer") for entry in entries
+                               if entry.endswith("=customer")), "")
+              if mgmt != "on" or not customer or customer == "workers.dev" or customer.endswith(".workers.dev"):
+                  sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN requires MGMT_ENTRY on and a customer S3 host")
           subs = [
               ('S3_HOST = "velmora-s3.<account>.workers.dev"', f'S3_HOST = "{host}"'),
               ('database_id = "<from wrangler d1 create>"', f'database_id = "{dbid}"'),
@@ -1272,6 +1283,8 @@ jobs:
           shipped_release = 'RELEASE_AT_VERIFY = "off"'
           scrub_lines = "".join(f'\n{name} = "{value}"' for name, value in scrub_vars)
           mgmt_line = f'\nMGMT_ENTRY = "{mgmt}"' if mgmt else ""
+          if presign == "true":
+              mgmt_line += '\nMGMT_OBJECTS_PRESIGN = "true"'
           subs.append((shipped_release, f'RELEASE_AT_VERIFY = "{release}"' + scrub_lines + mgmt_line))
           for placeholder, value in subs:
               hits = [i for i in range(end) if lines[i].strip() == placeholder]
@@ -1327,6 +1340,8 @@ jobs:
               sys.exit("VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg")
           if prod_vars.get("MGMT_ENTRY") != (mgmt or None):
               sys.exit("the generated config does not carry the management entry setting that was asked for")
+          if prod_vars.get("MGMT_OBJECTS_PRESIGN") != ("true" if presign == "true" else None):
+              sys.exit("the generated config does not carry the console download setting that was asked for")
           if found != ("tenant" if layout == "tenant" else None):
               sys.exit("the generated config does not carry the record layout that was asked for")
           if prod_vars.get("RELEASE_AT_VERIFY") != release:

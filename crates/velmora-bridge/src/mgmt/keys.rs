@@ -74,7 +74,7 @@ use super::gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, RETRY_AFTER_
 use super::route::Call;
 use super::routes::MAX_ACTIVE_KEYS;
 use super::token::{allows, Scope};
-use crate::entry::{KeyKind, INTERNAL_KEY_PREFIX};
+use crate::entry::{is_internal_key, KeyKind};
 use crate::idem::{admit, Admit, Once, OnceOutcome, Scope as IdemScope, StoredAnswer, SWEEP_LIMIT};
 use crate::ports::{BlobStore, Catalog, Guard, Kek, Sql};
 use crate::service::admin::{mint_key, record_revocation, MintedKey};
@@ -267,7 +267,7 @@ async fn live<S: Sql>(
     akid: &str,
 ) -> Result<Option<MgmtKey>, Code> {
     let key = store(catalog.mgmt_key(t, akid).await)?;
-    if key.is_some() && akid.starts_with(INTERNAL_KEY_PREFIX) {
+    if key.is_some() && is_internal_key(akid) {
         return Err(Code::InternalKeyRefused);
     }
     Ok(key)

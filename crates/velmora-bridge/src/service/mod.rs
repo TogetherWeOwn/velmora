@@ -8,6 +8,8 @@
 pub(crate) mod admin;
 mod bucket;
 mod common;
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) use common::policy as s3_policy;
 mod copy;
 mod cors;
 pub(crate) use cors::{preflight_bucket, ActualRequest};

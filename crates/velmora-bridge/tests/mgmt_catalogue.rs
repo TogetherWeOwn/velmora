@@ -155,6 +155,7 @@ fn plane<'a, S: Sql>(
         catalog,
         safety,
         maintenance: Maintenance::Off,
+        presign: None,
     }
 }
 

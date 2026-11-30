@@ -35,6 +35,17 @@ pub fn storable_key(key: &str) -> bool {
             .any(|c| c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}'))
 }
 
+pub(crate) fn valid_bucket(bucket: &str) -> bool {
+    (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
+        && bucket.as_bytes()[0].is_ascii_alphanumeric()
+        && bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
+        && !bucket.contains("..")
+        && bucket.parse::<std::net::Ipv4Addr>().is_err()
+}
+
 impl Target {
     pub fn parse(raw: &str, policy: &Policy) -> Result<Self> {
         if raw.len() > policy.limits.target_bytes
@@ -48,17 +59,7 @@ impl Target {
             .split_once('/')
             .map_or((&path[1..], None), |(b, k)| (b, Some(k)));
         // Explicit path-style addressing; a bucket cannot be percent-aliased.
-        if (!bucket.is_empty() || key.is_some())
-            && (bucket.len() < 3
-                || bucket.len() > 63
-                || !bucket
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
-                || !bucket.as_bytes()[0].is_ascii_alphanumeric()
-                || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-                || bucket.contains("..")
-                || bucket.parse::<std::net::Ipv4Addr>().is_ok())
-        {
+        if (!bucket.is_empty() || key.is_some()) && !valid_bucket(bucket) {
             return Err(ErrorCode::InvalidRequest);
         }
         let key = key

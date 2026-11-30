@@ -172,6 +172,7 @@ async fn serve_on<S: Sql, B: BlobStore>(cat: &SqlCatalog<S>, safety: &B, req: S3
             catalog: cat,
             safety,
             maintenance: Maintenance::Off,
+            presign: None,
         },
         &config(),
         req,

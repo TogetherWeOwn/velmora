@@ -1,10 +1,10 @@
-//! Client-side SigV4: signs a request this service sends to another
-//! S3-compatible store (header authorization, path style, signed
-//! payload hash). The counterpart of [`crate::verify`].
+//! Client-side SigV4 for header authorization and presigned object GETs.
+//! The counterpart of [`crate::verify`].
 //!
 //! Narrow on purpose: what is signed must be what is sent, byte for
 //! byte, whatever HTTP client sends it. So a request that a client or
 //! the store could write in another form is refused instead of signed:
+//! For header authorization:
 //! - the path holds only the characters this service uses in its own
 //!   blob keys, and no empty, `.` or `..` segment (a URL parser removes
 //!   those);
@@ -17,8 +17,10 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::auth::signing_key;
+use super::wire::{storable_key, valid_bucket};
 use super::{hex, ErrorCode, Result};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -116,6 +118,119 @@ fn amz_date(unix_secs: i64) -> Result<String> {
     crate::civil::amz_date(unix_secs).ok_or(ErrorCode::InvalidArgument)
 }
 
+/// Encodes a path-style object target. Encode every key slash when a
+/// segment is empty or a dot segment so clients preserve the key.
+pub fn object_path(bucket: &str, key: &str) -> Result<String> {
+    if !valid_bucket(bucket) || key.is_empty() || matches!(key, "." | "..") || !storable_key(key) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let key = if key.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        encode(key)
+    } else {
+        key.split('/').map(encode).collect::<Vec<_>>().join("/")
+    };
+    Ok(format!("/{bucket}/{key}"))
+}
+
+/// An authority that a client can use without rewriting the signed Host.
+/// Canonical IPv4 and explicit non-default ports are available for HTTP dev.
+pub fn valid_presign_host(host: &str, dev_host: bool) -> bool {
+    let (name, port) = host
+        .split_once(':')
+        .map_or((host, None), |(name, port)| (name, Some(port)));
+    let dns_name = name.len() <= 253
+        && valid_host(name)
+        && name
+            .split('.')
+            .all(|l| l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'));
+    let ipv4 = dev_host
+        && name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.to_string() == name);
+    (dns_name || ipv4)
+        && port.is_none_or(|p| {
+            dev_host
+                && p.parse::<u16>()
+                    .is_ok_and(|n| n != 0 && n != 80 && n.to_string() == p)
+        })
+}
+
+fn valid_presign_segment(segment: &str) -> bool {
+    if matches!(
+        segment,
+        "" | "." | ".." | "%2E" | "%2E." | ".%2E" | "%2E%2E"
+    ) {
+        return false;
+    }
+    let mut bytes = segment.bytes();
+    let upper_hex = |b: u8| b.is_ascii_digit() || (b'A'..=b'F').contains(&b);
+    while let Some(b) = bytes.next() {
+        if !unreserved(b)
+            && !(b == b'%'
+                && bytes.next().is_some_and(upper_hex)
+                && bytes.next().is_some_and(upper_hex))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Signs a GET with an unsigned payload and only the Host header signed.
+/// `path` is already wire-encoded, as returned by [`object_path`].
+pub fn presign_get(
+    key: &SigningKey<'_>,
+    host: &str,
+    dev_host: bool,
+    unix_secs: i64,
+    expires_s: u32,
+    path: &str,
+) -> Result<String> {
+    if !valid_presign_host(host, dev_host)
+        || !path
+            .strip_prefix('/')
+            .is_some_and(|p| p.split('/').all(valid_presign_segment))
+        || !valid_credentials(key)
+        || !(1..=604_800).contains(&expires_s)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let date = amz_date(unix_secs)?;
+    let scope = format!("{}/{}/s3/aws4_request", &date[..8], key.region);
+    let credential = encode(&format!("{}/{scope}", key.access_key));
+    // These five names are in canonical query order.
+    let query = format!(
+        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={credential}&X-Amz-Date={date}\
+         &X-Amz-Expires={expires_s}&X-Amz-SignedHeaders=host"
+    );
+    let canonical = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let signature = request_signature(key, &date, &scope, &canonical)?;
+    Ok(format!("{path}?{query}&X-Amz-Signature={signature}"))
+}
+
+fn valid_credentials(key: &SigningKey<'_>) -> bool {
+    !key.access_key.is_empty()
+        && key.access_key.bytes().all(|c| c.is_ascii_alphanumeric())
+        && valid_name(key.region)
+}
+
+fn request_signature(
+    key: &SigningKey<'_>,
+    date: &str,
+    scope: &str,
+    canonical: &str,
+) -> Result<String> {
+    let string_to_sign = format!(
+        "{ALGORITHM}\n{date}\n{scope}\n{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    );
+    let derived = Zeroizing::new(signing_key(key.secret, &date[..8], key.region));
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(&derived[..]).map_err(|_| ErrorCode::InternalError)?;
+    mac.update(string_to_sign.as_bytes());
+    Ok(hex(&mac.finalize().into_bytes()))
+}
+
 /// What to sign. `query` keys and values are escaped by the signer.
 /// `headers` are extra headers to sign and send: lower-case names, of
 /// [`SIGNED_HEADERS`] or `x-amz-meta-*`; `host`, `x-amz-date` and
@@ -146,9 +261,7 @@ pub fn sign_request(
     if !matches!(method, "GET" | "HEAD" | "PUT")
         || !valid_path(path)
         || !valid_host(host)
-        || key.access_key.is_empty()
-        || !key.access_key.bytes().all(|c| c.is_ascii_alphanumeric())
-        || !valid_name(key.region)
+        || !valid_credentials(key)
         || payload_sha256.len() != 64
         || !payload_sha256
             .bytes()
@@ -205,14 +318,7 @@ pub fn sign_request(
 
     let day = &date[..8];
     let scope = format!("{day}/{}/s3/aws4_request", key.region);
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{date}\n{scope}\n{}",
-        hex(&Sha256::digest(canonical.as_bytes()))
-    );
-    let derived = signing_key(key.secret, day, key.region);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&derived).map_err(|_| ErrorCode::InternalError)?;
-    mac.update(string_to_sign.as_bytes());
-    let signature = hex(&mac.finalize().into_bytes());
+    let signature = request_signature(key, &date, &scope, &canonical)?;
 
     let authorization = format!(
         "{ALGORITHM} Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",

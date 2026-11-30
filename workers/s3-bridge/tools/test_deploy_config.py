@@ -1085,6 +1085,41 @@ class ManagementEntryTest(GeneratorCase):
                                  f"Worker does not map {key}={generated_value!r} to {state}")
 
 
+class ConsoleDownloadTest(GeneratorCase):
+    switch = "VELMORA_MGMT_OBJECTS_PRESIGN"
+    binding = "MGMT_OBJECTS_PRESIGN"
+    prerequisites = {
+        "VELMORA_MGMT_ENTRY": "on",
+        "VELMORA_S3_HOSTS": "s3.customer.example=customer",
+    }
+
+    def test_only_true_changes_the_generated_config(self):
+        self.assertEqual(self.step.env.get(self.switch), f"vars.{self.switch}")
+        _, baseline = self.ok(self.prerequisites)
+        for value in ("", "false"):
+            _, written = self.ok({**self.prerequisites, self.switch: value})
+            self.assertEqual(written, baseline)
+        _, written = self.ok({**self.prerequisites, self.switch: "true"})
+        self.assertEqual(tomllib.loads(written.decode())["vars"][self.binding], "true")
+        self.assertEqual(written.replace(b'\nMGMT_OBJECTS_PRESIGN = "true"\n', b"\n", 1), baseline)
+
+    def test_opt_in_requires_management_and_a_customer_endpoint(self):
+        for hosts, mgmt in (("", "on"), ("s3.legacy.example=legacy", "on"),
+                            ("s3.customer.workers.dev=customer", "on"),
+                            ("s3.customer.example=customer", "off")):
+            with self.subTest(hosts=hosts, mgmt=mgmt):
+                self.refused({
+                    "VELMORA_MGMT_ENTRY": mgmt,
+                    "VELMORA_S3_HOSTS": hosts,
+                    self.switch: "true",
+                }, f"{self.switch} requires MGMT_ENTRY on and a customer S3 host")
+
+    def test_invalid_or_shipped_binding_is_refused(self):
+        self.refused({self.switch: "TRUE"}, f"{self.switch} must be unset, false or true")
+        doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', f'{self.binding} = "true"')
+        self.refused({}, f"the prod section of the shipped file sets {self.binding}", doctored)
+
+
 class HyperdriveTest(GeneratorCase):
     def with_catalog_backend(self, value=None):
         # Use explicit fixtures even when the shipped config selects a backend.
