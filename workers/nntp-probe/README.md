@@ -108,16 +108,8 @@ once, and stop a ramp at the first refusal.
 
 ## Build
 
-From `workers/nntp-probe`, use the `worker-build` on PATH if
-`worker-build --version` reports `0.8.7`. Otherwise install it locally and
-put it on PATH for this shell:
-
 ```sh
-cargo install --locked worker-build --version 0.8.7 --root "$PWD/.wb"
-export PATH="$PWD/.wb/bin:$PATH"
-```
-
-```sh
+cargo install worker-build   # once
 worker-build --release       # run by `wrangler deploy` via [build]
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
 cargo test   # native unit tests for the redaction and parsing helpers
