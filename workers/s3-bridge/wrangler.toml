@@ -218,7 +218,7 @@ PERMITS = "do"
 #     GC_MODE says. It takes nothing an object, a server-side copy or an open upload refers to, nothing of a key that has a
 #     write whose outcome is not known, and nothing while a replay is under way, for 31 days after one ended, or while the
 #     catalogue is behind its rollback stamp.
-GC_ORPHANS = "on"                   # Follow "Upload parts that left their upload" in ops/README.md before deploy or restore.
+GC_ORPHANS = "off"                  # Activate separately after the drill in ops/README.md passes on hosted R2.
 #   CATALOGUE_ID (main): names this catalogue in its rollback stamp keys in SAFETY (rs/<id>/<counter>). Never change it for a catalogue in use.
 #   POST_SOCKETS (4): connections one post job opens, 1 to 8, each on its own provider permit.
 #     A job is one source address to a provider, however many connections it holds there.

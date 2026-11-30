@@ -1857,14 +1857,18 @@ async fn bench_counts_smoke_release_at_verify() {
 /// claim that finds nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_smoke() {
-    let b = scenario(&SMOKE, None, true, &[]).await;
+    let b = scenario(&SMOKE, None, true, &[("GC_ORPHANS", "on")]).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_release_at_verify() {
-    let set = [("SAFETY_MIN_AGE_SECS", "0"), ("RELEASE_AT_VERIFY", "on")];
+    let set = [
+        ("SAFETY_MIN_AGE_SECS", "0"),
+        ("RELEASE_AT_VERIFY", "on"),
+        ("GC_ORPHANS", "on"),
+    ];
     let b = scenario(&SMOKE, None, true, &set).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
