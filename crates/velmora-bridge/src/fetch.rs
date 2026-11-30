@@ -6,7 +6,6 @@
 //! decoded, and compared with the SHA-256 stored in its plan row before
 //! anything uses its bytes.
 
-use core::future::{poll_fn, Future};
 use futures_util::future::{join_all, select, Either, LocalBoxFuture};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora::rs::{reconstruct, DataShard, ParityShard};
@@ -27,20 +26,6 @@ use crate::types::{
     ArticleRow, BridgeError, ExtentRow, FailClass, ProviderConfig, ProviderFault, Result,
     SizeCommand, UnixMs,
 };
-
-/// Runs `f` and, beside it, the cache write that is under way, if any.
-pub(crate) async fn beside<F: Future>(put: &mut Option<LocalBoxFuture<'_, ()>>, f: F) -> F::Output {
-    let mut f = core::pin::pin!(f);
-    poll_fn(|cx| {
-        if let Some(writing) = put.as_mut() {
-            if writing.as_mut().poll(cx).is_ready() {
-                *put = None;
-            }
-        }
-        f.as_mut().poll(cx)
-    })
-    .await
-}
 
 /// One provider connection slot and the session opened under it.
 ///
@@ -1091,7 +1076,6 @@ pub fn cold_poll_ms(seed: u64) -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColdFetch {
     /// The complete ciphertext, equal to the catalogue's digest.
-    /// [`Bridge::fetch_cold`] has written it to the cache already.
     Filled(Vec<u8>),
     /// A provider that could still hold missing articles had no free
     /// connection slot: worth waiting for one.
@@ -1124,25 +1108,13 @@ pub fn cold_read_bytes(cipher_size: u64, sockets: u32) -> u64 {
         .saturating_add(u64::from(sockets.saturating_sub(1)) * COLD_SOCKET_BYTES)
 }
 
-/// What one extent read for a body charges while the cache write of the
-/// extent before it may still be under way ([`cold_read_bytes`] counts
-/// that write's copy instead): the ciphertext, and beside it the larger
-/// of the wire text on the sockets after the first (while it is read)
-/// and the plaintext (while it is opened), which is never larger than
-/// the ciphertext.
+/// Peak working bytes of a cold GET extent. Usenet fetch, cache fill and
+/// R2 readback are sequential. Beside one ciphertext-sized buffer, allow
+/// for another while filling or opening, or for the socket wire buffers
+/// (excluding the first socket, which has a separate allowance).
 pub fn cold_step_bytes(cipher_size: u64, sockets: u32) -> u64 {
     let wire = u64::from(sockets.saturating_sub(1)) * COLD_SOCKET_BYTES;
     cipher_size.saturating_add(cipher_size.max(wire))
-}
-
-/// The part of [`cold_step_bytes`] that is live while the extent is
-/// read: the ciphertext and the wire text on the sockets after the
-/// first. The rest is needed only to open it.
-pub fn cold_fetch_bytes(cipher_size: u64, sockets: u32) -> u64 {
-    let wire = u64::from(sockets.saturating_sub(1)) * COLD_SOCKET_BYTES;
-    cipher_size
-        .saturating_add(wire)
-        .min(cold_step_bytes(cipher_size, sockets))
 }
 
 /// What rebuilding `lost` data articles of an extent charges to the byte
@@ -2196,40 +2168,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         }
     }
 
-    /// Waits only for the caller's own previous cache write. While it
-    /// settles, end any sessions that cannot safely stay idle, making
-    /// their slots eligible for staffing the parity pass again.
-    async fn settle_prior_write(
-        &mut self,
-        put: &mut Option<LocalBoxFuture<'_, ()>>,
-        desk: &mut Desk<'a>,
-    ) {
-        if let Some((idle, sleep)) = self.idle_ms().zip(self.timer.as_ref()) {
-            if let Some(writing) = put.as_mut() {
-                if matches!(select(writing, sleep(idle)).await, Either::Left(_)) {
-                    *put = None;
-                    // The write wins if both are ready on the same
-                    // poll. Still close sessions past the idle limit.
-                    if self.idle_ms() != Some(0) {
-                        return;
-                    }
-                }
-            }
-        }
-        let sessions = core::mem::take(&mut self.sessions);
-        for session in &sessions {
-            let provider = session.provider;
-            if let Some(i) = desk.order.iter().position(|p| p.id == provider.id) {
-                desk.full[i] = false;
-            }
-            free_pool_slot(provider, &desk.order, &mut desk.full);
-        }
-        beside(put, ProviderSession::close_all(sessions)).await;
-        if let Some(writing) = put.take() {
-            writing.await;
-        }
-    }
-
     /// Rebuilds the lost data articles of `extent` from its parity
     /// articles. `None` = every lost article is in its place and equal to
     /// the SHA-256 of its plan row; otherwise how the read ends. Only
@@ -2260,7 +2198,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         desk: &mut Desk<'a>,
         readers: &[&'a ProviderConfig],
         eligibility: &Eligibility<'_, T>,
-        put: &mut Option<LocalBoxFuture<'_, ()>>,
     ) -> Result<Option<ColdFetch>> {
         let Lost {
             stored,
@@ -2304,15 +2241,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         // the caller is told how much was lacking ([`Self::settle`]).
         let need = cold_rebuild_bytes(u64::from(parity.shard_len), t as u64);
         let funded = self.reserve.take().filter(|room| room.bytes() >= need);
-        let mut room = funded.or_else(|| self.room.try_charge(need));
-        if room.is_none() && put.is_some() {
-            // That write already holds its room; it does not wait for
-            // budget. Settle it and try once more without waiting for
-            // room held by any other request.
-            self.settle_prior_write(put, desk).await;
-            room = self.room.try_charge(need);
-        }
-        let Some(_room) = room else {
+        let Some(_room) = funded.or_else(|| self.room.try_charge(need)) else {
             self.lacked = need;
             return Ok(Some(ColdFetch::Busy));
         };
@@ -2355,7 +2284,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 &chosen,
                 &board,
             );
-            beside(put, read).await?;
+            read.await?;
         }
         let board = board.into_inner();
         let usable: Vec<usize> = (0..m).filter(|&slot| board.have[slot]).collect();
@@ -2396,7 +2325,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             if retry_data {
                 let chosen = vec![true; plan.len()]; // The board skips verified data.
                 let read = self.read_rows(desk, readers, eligibility, plan, &chosen, data);
-                Box::pin(beside(put, read)).await?;
+                Box::pin(read).await?;
                 gaps.retain(|&a| !data.get_mut().have[a]);
             }
             if gaps.is_empty() {
@@ -2487,43 +2416,25 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     /// from the extent's parity articles, when it has any ([`Self::rebuild`]);
     /// an extent that lost none reads no parity.
     pub(crate) async fn fetch(&mut self, extent: &ExtentRow) -> Result<ColdFetch> {
-        self.fetch_beside(extent, &mut None, self.clock.now()).await
+        self.fetch_at(extent, self.clock.now()).await
     }
 
-    /// [`Self::fetch`] beside this request's previous cache write. Only
-    /// if a rebuild cannot charge its room does the read wait for it.
-    /// `first_eligible_at` is kept across retries of the same extent,
-    /// not across different extents.
-    pub(crate) async fn fetch_beside(
+    /// Keep `first_eligible_at` across retries of the same extent.
+    pub(crate) async fn fetch_at(
         &mut self,
         extent: &ExtentRow,
-        put: &mut Option<LocalBoxFuture<'_, ()>>,
         first_eligible_at: UnixMs,
     ) -> Result<ColdFetch> {
-        // The plan and the parity addendum beside it come with one
-        // read of the catalogue. The addendum is looked at only when an
-        // article is lost.
-        let stored = beside(put, self.catalog.stored_plan(&extent.id)).await?;
-        self.fetch_planned_beside(extent, stored, put, first_eligible_at)
-            .await
+        // The addendum comes with the plan and is looked at only when
+        // an article is lost.
+        let stored = self.catalog.stored_plan(&extent.id).await?;
+        self.fetch_planned(extent, stored, first_eligible_at).await
     }
 
-    /// [`Self::fetch_beside`] with the extent's plan already read and no cache write.
     pub(crate) async fn fetch_planned(
         &mut self,
         extent: &ExtentRow,
         stored: StoredPlan,
-        first_eligible_at: UnixMs,
-    ) -> Result<ColdFetch> {
-        self.fetch_planned_beside(extent, stored, &mut None, first_eligible_at)
-            .await
-    }
-
-    async fn fetch_planned_beside(
-        &mut self,
-        extent: &ExtentRow,
-        stored: StoredPlan,
-        put: &mut Option<LocalBoxFuture<'_, ()>>,
         first_eligible_at: UnixMs,
     ) -> Result<ColdFetch> {
         let drill = self.drill;
@@ -2540,7 +2451,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         }
 
         let now = self.clock.now();
-        let pool = beside(put, Pool::load(self.catalog, self.providers, now)).await?;
+        let pool = Pool::load(self.catalog, self.providers, now).await?;
         let readers: Vec<&'a ProviderConfig> = self.providers.iter().filter(|p| p.read).collect();
         // A provider that refused this drill's login is not asked again
         // by it, and is not the one a fallback below is spent on.
@@ -2564,7 +2475,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        beside(put, ProviderSession::close_all(gone)).await;
+        ProviderSession::close_all(gone).await;
 
         let mut desk = Desk {
             drill,
@@ -2583,7 +2494,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         };
         // On the heap too: a body nests many futures above this one.
         let read = self.read_rows(&mut desk, &readers, &eligibility, plan, &all, &board);
-        Box::pin(beside(put, read)).await?;
+        Box::pin(read).await?;
         let data = board.get_mut();
         if data.have.iter().any(|have| !have) {
             let end = desk.short(&readers, plan, data, &eligibility);
@@ -2603,7 +2514,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             };
             // On the heap: the rebuild is rare, and what it holds across
             // its awaits is not carried by every read that never needs it.
-            let rebuild = self.rebuild(extent, lost, &mut desk, &readers, &eligibility, put);
+            let rebuild = self.rebuild(extent, lost, &mut desk, &readers, &eligibility);
             if let Some(end) = Box::pin(rebuild).await? {
                 return Ok(end);
             }
@@ -2880,34 +2791,32 @@ where
     /// - after, so that an eviction that ran between the two cannot
     ///   leave this copy uncounted.
     ///
-    /// Without the first count nothing is written: an uncounted copy
-    /// could outlive the cap. `false` = not written for that reason.
-    ///
-    /// A released extent that is not releasable under the rule that holds
-    /// now is the exception: a cache fill is not a durable copy (the
-    /// cache's lifecycle rule expires it), so its verified bytes go to the
-    /// safety store instead ([`Self::fill_safety_copy`]), which reads
-    /// take as they take the cache. No cache-only copy of such an extent
-    /// is ever written, so none is left for a later pass to protect, and
-    /// the fill holds one buffer, as any other. `false` = not written.
-    pub(crate) async fn cache_fill(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<bool> {
-        if self.unreleasable_now(extent) {
-            return Ok(self.fill_safety_copy(extent, cipher).await);
-        }
+    /// A released extent that is no longer releasable needs a durable
+    /// safety copy before a cache copy can be written. Read the protected
+    /// ciphertext back for that fill so two input buffers are never held
+    /// when a store makes its own copy.
+    pub(crate) async fn cache_fill(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
+        let cipher = if self.unreleasable_now(extent) {
+            self.fill_safety_copy(extent, cipher).await?;
+            self.safety
+                .get(&extent.id.safety_key(), None)
+                .await?
+                .filter(|bytes| bytes.len() as u64 == extent.cipher_size)
+                .ok_or_else(|| BridgeError::Blob("cold fill: missing safety copy".into()))?
+        } else {
+            cipher
+        };
         let meta = BlobMeta {
             bucket: &extent.bucket_id,
             extent: &extent.id,
             cipher_sha256: &extent.cipher_sha256,
         };
         let count = || self.catalog.record_cache_fill(&extent.id, self.clock.now());
-        if count().await.is_err() {
-            return Ok(false);
-        }
+        count().await?;
         self.cache
             .put(&extent.id.cache_key(), cipher, &meta)
             .await?;
-        let _ = count().await;
-        Ok(true)
+        count().await
     }
 
     /// Released, and not releasable by its evidence under the rule that
@@ -2933,10 +2842,8 @@ where
     /// and the re-pin to held; fills and evictions count a copy only on a
     /// released extent, so a fill write it removes there is not a counted
     /// copy, and it came from a verified Usenet read, so the next read
-    /// fills again. It never fails the read: when the write cannot
-    /// be made, nothing is written anywhere, and the next read of the
-    /// extent fills it again. `true` = the copy is there.
-    async fn fill_safety_copy(&self, extent: &ExtentRow, cipher: Vec<u8>) -> bool {
+    /// fills again.
+    async fn fill_safety_copy(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
         let key = extent.id.safety_key();
         let written = async {
             if self
@@ -2967,8 +2874,8 @@ where
             });
             Ok(())
         };
-        let done = written.await.is_ok();
-        if !done {
+        let result = written.await;
+        if result.is_err() {
             crate::trace::alert(|| {
                 format!(
                     "fill-protect-failed {} not releasable and the safety write failed; \
@@ -2977,7 +2884,7 @@ where
                 )
             });
         }
-        done
+        result
     }
 
     /// Reads `extents` from Usenet one after the other with one reader,
@@ -3004,12 +2911,9 @@ where
         Ok((read, stats))
     }
 
-    /// Rebuilds an extent's ciphertext from Usenet when neither blob store
-    /// has it ([`ColdReader::fetch`]). The assembled extent is checked
-    /// against `cipher_sha256` and written to the cache (or the safety
-    /// store, [`Self::cache_fill`]) before it is returned, so nothing unverified is ever served or cached. The
-    /// bytes are verified whether or not the cache took them, so the
-    /// read itself succeeds either way.
+    /// Fetches verified ciphertext and attempts a best-effort refill for
+    /// callers that inspect the Usenet result. Object reads use their own
+    /// reader and require a confirmed fill and R2 readback.
     pub async fn fetch_cold(&self, extent: &ExtentRow) -> Result<ColdFetch> {
         let mut reader = self.cold_reader()?;
         let read = reader.fetch(extent).await;

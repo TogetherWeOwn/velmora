@@ -1,5 +1,4 @@
-//! GetObject: only authenticated plaintext is served, from the cache, the
-//! safety copy or a verified cold read, in that order.
+//! GetObject: only authenticated plaintext read from R2 is served.
 
 mod nntp_support;
 mod service_support;
@@ -1193,6 +1192,221 @@ fn cached(rig: &Rig<TcpConnector>, extent: &ExtentRow) -> bool {
         .cache
         .stored(&extent.id.cache_key())
         .is_some_and(|blob| sha256(&blob.bytes) == extent.cipher_sha256)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_get_waits_for_the_first_put_before_exposing_the_body() {
+    use futures_util::future::{select, Either, FutureExt};
+    use tokio::sync::oneshot;
+
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let parts = [pattern(18, 300_000), pattern(19, 200_000)];
+    let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    let key = extents[0].id.cache_key();
+    let (put_started, started) = oneshot::channel();
+    let (finish, put_can_finish) = oneshot::channel();
+    rig.bridge
+        .cache
+        .before_put_async
+        .replace(Some(Box::new(move |writing| {
+            assert_eq!(writing, key);
+            put_started.send(()).unwrap();
+            Box::pin(async move { put_can_finish.await.unwrap() })
+        })));
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "multi"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let handle = Box::pin(Rc::clone(&rig.bridge).handle(req.into_request()));
+    let pending = match tokio::time::timeout(HOLD_TIMEOUT, select(handle, started))
+        .await
+        .unwrap()
+    {
+        Either::Left(_) => panic!("GET responded while its first cache put was pending"),
+        Either::Right((started, mut pending)) => {
+            started.unwrap();
+            assert!(pending.as_mut().now_or_never().is_none());
+            pending
+        }
+    };
+    assert!(!cached(rig, &extents[0]));
+    finish.send(()).unwrap();
+    let S3Response { status, body, .. } = pending.await;
+    assert_eq!(status, 200);
+    let RespBody::Stream(mut body) = body else {
+        panic!("expected an extent stream");
+    };
+    for (extent, expected) in extents.iter().zip(parts) {
+        assert_eq!(body.next().await.unwrap().unwrap(), expected);
+        assert!(cached(rig, extent));
+        assert_eq!(rig.bridge.cache.gets_under(&extent.id.cache_key()), 2);
+    }
+    assert!(body.next().await.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_get_with_a_refused_put_returns_503_before_headers() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(21, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    rig.bridge.cache.fail_put.set(true);
+    get(rig, &cold.signer, "cold.bin", &[])
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    assert!(!cached(rig, &extent));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert_eq!(rig.bridge.nntp.live(), 0);
+
+    rig.bridge.cache.fail_put.set(false);
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    resp.expect(200);
+    assert_eq!(resp.body, body);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_get_with_a_refused_second_put_ends_before_that_extent() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let parts = [
+        pattern(22, 300_000),
+        pattern(23, 250_000),
+        pattern(24, 200_000),
+    ];
+    let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    rig.bridge
+        .cache
+        .fail_put_prefix
+        .replace(Some(extents[1].id.cache_key()));
+    let resp = get_range(rig, &cold.signer, "multi", "bytes=100-700000").await;
+    resp.expect(206);
+    assert_eq!(resp.body, parts[0][100..]);
+    assert!(resp.stream_error.is_some());
+    assert!(cached(rig, &extents[0]));
+    assert!(!cached(rig, &extents[1]));
+    assert!(!cached(rig, &extents[2]));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_get_requires_the_cache_accounting_write() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let extent = cold.put_and_post("cold.bin", b"accounted bytes").await;
+    evict(rig, &extent).await;
+    let puts = rig.bridge.cache.puts.borrow().len();
+    rig.bridge
+        .catalog
+        .sql
+        .fail_matching
+        .replace(Some(("hot_cache_bytes = cipher_size, last_read_at", 0)));
+    get(rig, &cold.signer, "cold.bin", &[])
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    assert_eq!(rig.bridge.cache.puts.borrow().len(), puts);
+    assert!(!cached(rig, &extent));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_get_is_slowed_down_when_the_budget_cannot_cover_the_fill_copy() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(28, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    let budget = &rig.bridge.budget;
+    let pulled = Rc::new(RefCell::new(budget.try_charge(0).unwrap()));
+    // Leave room for the plaintext by itself, but one byte short of
+    // the plaintext plus the ciphertext. The competing operation has
+    // pulled live bytes and must account for them even under pressure.
+    let competing = budget.capacity() - (body.len() as u64 + extent.cipher_size - 1);
+    nntp_support::before_body({
+        let pulled = Rc::downgrade(&pulled);
+        move |_, _| {
+            pulled.upgrade().unwrap().borrow_mut().hold(competing);
+            None
+        }
+    });
+    let puts = rig.bridge.cache.puts.borrow().len();
+    get(rig, &cold.signer, "cold.bin", &[])
+        .await
+        .expect_error(503, "SlowDown");
+    assert_eq!(pulled.borrow().bytes(), competing, "the fetch started");
+    assert_eq!(rig.bridge.cache.puts.borrow().len(), puts);
+    assert_eq!(rig.bridge.budget.in_use(), competing);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_range_depends_on_the_cache_readback_after_a_successful_put() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(25, 200_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    let bridge = Rc::downgrade(&rig.bridge);
+    rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+        bridge.upgrade().unwrap().cache.fail_next_get.set(true);
+    })));
+    let range = "bytes=65530-65550";
+    get_range(rig, &cold.signer, "cold.bin", range)
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    assert!(cached(rig, &extent), "the put succeeded");
+    assert!(
+        !rig.bridge.cache.fail_next_get.get(),
+        "readback was attempted"
+    );
+    let resp = get_range(rig, &cold.signer, "cold.bin", range).await;
+    resp.expect(206);
+    assert_eq!(resp.body, body[65530..=65550]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_fanout_child_reads_each_requested_extent_from_cache() {
+    use velmora_bridge::fanout::{INTERNAL_TARGET, TOKEN_HEADER};
+
+    let mut cold = cold_rig().await;
+    Rc::get_mut(&mut cold.rig.bridge)
+        .unwrap()
+        .cfg
+        .get_fanout_bytes = Some(400_000);
+    let rig = &cold.rig;
+    let parts = [pattern(26, 300_000), pattern(27, 250_000)];
+    let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "multi"),
+        &[],
+        &[("range", "bytes=100-500099")],
+        Vec::new(),
+    );
+    let front = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+    assert_eq!(front.status, 206);
+    let RespBody::Fanout(fan) = front.body else {
+        panic!("expected a fan-out");
+    };
+    let first = fan.request(0).unwrap();
+    let req = S3Request {
+        method: Method::Get,
+        raw_target: INTERNAL_TARGET.into(),
+        headers: vec![(TOKEN_HEADER.into(), first.token)],
+        body: Body::Empty,
+    };
+    let child = Resp::collect(Rc::clone(&rig.bridge).handle(req).await).await;
+    child.expect(200);
+    assert_eq!(child.body, parts.concat()[100..400_100]);
+    assert!(child.stream_error.is_none());
+    for extent in extents {
+        assert!(cached(rig, &extent));
+        assert_eq!(rig.bridge.cache.gets_under(&extent.id.cache_key()), 2);
+    }
 }
 
 /// A body of several cold extents is read over one set of connections
@@ -2950,9 +3164,16 @@ async fn cold_read_without_budget_for_the_extent_is_slow_down() {
 
     // With exactly enough room it goes through.
     let held = rig.bridge.budget.try_charge(capacity - need).unwrap();
+    let gets = rig.bridge.cache.gets_under(&extent.id.cache_key());
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     resp.expect(200);
     assert!(resp.body == body);
+    assert!(cached(rig, &extent));
+    assert_eq!(
+        rig.bridge.cache.gets_under(&extent.id.cache_key()) - gets,
+        2,
+        "exact admission covers both the cache miss and the readback"
+    );
     drop(held);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }

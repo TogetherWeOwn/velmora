@@ -421,7 +421,8 @@ impl BlobStore for R2Blobs {
             .sha256(meta.cipher_sha256.to_vec())
             .execute()
             .await
-            .map_err(blob_err("put"))?;
+            .map_err(blob_err("put"))?
+            .ok_or_else(|| BridgeError::Blob("r2: put returned no object".into()))?;
         Ok(())
     }
 

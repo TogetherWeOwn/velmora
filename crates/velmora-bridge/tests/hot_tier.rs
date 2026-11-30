@@ -1495,7 +1495,7 @@ async fn a_stalled_ghost_write_keeps_the_refill_back_and_closes_idle_sockets() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_ghost_timeout_serves_verified_bytes_without_refilling_or_stamping() {
+async fn a_ghost_timeout_fails_the_get_without_refilling_or_stamping() {
     stalled_ghost_write(true).await;
 }
 
@@ -1596,9 +1596,8 @@ async fn stalled_ghost_write(time_out: bool) {
             Resp::collect(handle.await).await
         })
         .await
-        .expect("verified GET completes while ghost is still stalled");
-        resp.expect(200);
-        assert!(resp.body == Hot::body("cold-drop"));
+        .expect("the GET fails while the ghost write is still stalled");
+        resp.expect_error(503, "ServiceUnavailable");
         assert!(!hot.has_cache(&xs[0]));
         assert_eq!(hot.num(&xs[0], "last_read_at"), before);
         assert_eq!(hot.bridge().nntp.live(), 0);
@@ -2030,17 +2029,20 @@ async fn a_cache_fill_is_never_written_uncounted() {
     };
     evict().await;
 
-    // The count before the write fails: nothing is written. The bytes
-    // are verified all the same, so the read succeeds.
+    // The count before the write fails: nothing is written or served.
     sql.fail_matching.replace(Some((COUNT_FILL, 0)));
-    hot.get_ok("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
     // The write happens and the count after it never runs (the request
     // was cancelled, or the catalogue failed): the copy is counted.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
-    hot.get_ok("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
@@ -2065,7 +2067,9 @@ async fn a_cache_fill_is_never_written_uncounted() {
     // The write itself fails after the first count: the count stands for
     // a copy that does not exist, and the next eviction corrects it.
     hot.bridge().cache.fail_put.set(true);
-    hot.get("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     hot.bridge().cache.fail_put.set(false);
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));

@@ -6258,9 +6258,8 @@ async fn read_cold(w: &World, o: &Obj, name: &str) {
 }
 
 /// A cold fill of an extent that is not releasable under the rule now,
-/// with no safety copy, writes its verified bytes to the safety store,
-/// not the cache: no cache-only copy is left for the lifecycle rule to
-/// take, and the fill holds one buffer.
+/// with no safety copy, protects its verified bytes in the safety store
+/// before the cache fill that serves the read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
     let mut w = world().await;
@@ -6275,9 +6274,13 @@ async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
         Some(cipher),
         "the fill's bytes are its safety copy"
     );
-    assert!(
-        !w.bridge().cache.contains(&o.extent.cache_key()),
-        "and the cache took no second copy"
+    assert_eq!(
+        w.bridge()
+            .cache
+            .stored(&o.extent.cache_key())
+            .map(|b| b.bytes),
+        w.bridge().safety.stored(&key).map(|b| b.bytes),
+        "the cache received the protected ciphertext"
     );
     assert_ne!(
         w.scalar(
@@ -6290,10 +6293,8 @@ async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
     );
 }
 
-/// The safety write of such a fill fails: the read still answers, and
-/// nothing is written to the cache either, so no cache-only copy is left
-/// to expire unprotected, by a failure or by a request cancelled between
-/// two writes. The next read writes the copy.
+/// A failed safety write prevents both the cache fill and the GET. The
+/// next read can retry the fill.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     let mut w = world().await;
@@ -6303,7 +6304,10 @@ async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     usenet_only(&w, &o).await;
     cfg_mut(&mut w).providers[1].release = false;
     *w.bridge().safety.fail_put_prefix.borrow_mut() = Some("x/".to_string());
-    read_cold(&w, &o, "a").await;
+    w.rig
+        .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     *w.bridge().safety.fail_put_prefix.borrow_mut() = None;
     assert!(!w.has_safety(&o), "the write failed");
     assert!(

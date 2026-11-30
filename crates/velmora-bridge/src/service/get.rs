@@ -1,9 +1,10 @@
 //! GetObject and HeadObject.
 //!
 //! HEAD answers from the catalogue alone. GET serves each extent from the
-//! cache, else the safety copy, else Usenet (which fills the cache before
-//! any byte is released). Whatever the source, only plaintext whose
-//! sealed chunks authenticated is returned. A read stamps the extent's
+//! R2 cache or safety copy. On a miss, it verifies the Usenet ciphertext,
+//! waits for a confirmed cache write, then reads the requested span from
+//! R2. Only plaintext whose sealed chunks authenticated is returned.
+//! A read stamps the extent's
 //! `last_read_at`, at most once an hour: the hot-tier eviction order.
 
 use core::future::Future;
@@ -25,8 +26,8 @@ use crate::config::MAX_EXTENT_BYTES_LIMIT;
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
-    beside, cold_fetch_bytes, cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes,
-    ColdFetch, ColdReader, COLD_WAIT_MS,
+    cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
+    COLD_WAIT_MS,
 };
 use crate::ingress::{ByteBudget, Charge, Spawner, CHARGE_WAIT_MS};
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
@@ -935,8 +936,9 @@ impl<T> Drop for Driven<T> {
 }
 
 /// Produces the pieces of one body in order. The connections to Usenet
-/// stay open from one cold extent to the next, and the cache write of an
-/// extent runs while the next one is read (see [`Cold`]).
+/// stay open between consecutive cold extents while their permits allow.
+/// The producer can fill and read the next extent while the client takes
+/// the previous one.
 async fn relay<C, B, N, J, K, T>(
     bridge: Rc<Bridge<C, B, N, J, K, T>>,
     bucket: Bucket,
@@ -972,7 +974,7 @@ async fn relay<C, B, N, J, K, T>(
             if out.ahead() && !eager && !out.is_wanted() {
                 // Nothing is held while the reader is busy: neither a
                 // piece nor a provider slot.
-                cold.end().await;
+                cold.hang_up().await;
                 out.wanted().await;
             }
             cold.mid = at > 0;
@@ -981,19 +983,17 @@ async fn relay<C, B, N, J, K, T>(
             let failed = item.is_err();
             // An abandoned cold attempt still cost a verified fetch. A
             // warm retry of this same piece is not a separate customer hit.
-            read_from_usenet |= !failed && !cold.from_r2;
+            read_from_usenet |= !failed && !cold.warm_hit;
             let hit_bytes = if measure && !failed && !read_from_usenet {
                 piece.extent.cipher_size
             } else {
                 0
             };
             let item = (item, hit_bytes);
-            // Before the last item and before an error: the reader of
-            // the body may never ask again after either, and the last
-            // extent would then be missing from the cache and the
-            // provider slots would be held until they expire.
+            // Release the provider slots before the last item or an error.
+            // The client may stop reading the body after either.
             if at == last || failed {
-                cold.end().await;
+                cold.hang_up().await;
             }
             let spent = Rc::clone(&cold.spent);
             match timer {
@@ -1019,7 +1019,7 @@ async fn relay<C, B, N, J, K, T>(
                         cold.hang_up().await;
                     }
                     let sent = Spent::time(&bridge.clock, &spent.send, out.send(item));
-                    beside(&mut cold.put, sent).await;
+                    sent.await;
                     // A reader that let a piece wait too long gets
                     // pieces ahead again once it asks for the next one
                     // in less than that time. Until then each piece is
@@ -1180,8 +1180,8 @@ static WAITERS: AtomicU64 = AtomicU64::new(0);
 
 /// Produces one piece of plaintext together with the byte-budget charge
 /// that covers it; the caller keeps the charge for as long as it keeps
-/// the bytes. An extent that came from Usenet is in the cache when this
-/// returns, unless the cache refused it.
+/// the bytes. A cold extent is filled and read back from R2 before this
+/// returns.
 async fn read_piece<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -1198,42 +1198,12 @@ where
 {
     let mut cold = Cold::new(bridge);
     let item = cold.piece(bucket, piece, first_eligible_at).await;
-    cold.end().await;
+    cold.hang_up().await;
     item
 }
 
-/// A verified miss is recorded whether or not there is room for a refill.
-/// The refill is returned unpolled so it cannot overwrite the stamp
-/// before observation settles, or is dropped if observation timed out.
-async fn prepare_verified_fill<F: Future<Output = ()>, O: Future<Output = bool>>(
-    room: &ByteBudget,
-    cipher: Vec<u8>,
-    measure: bool,
-    write: impl FnOnce(Vec<u8>, Charge) -> F,
-    observe: impl FnOnce() -> O,
-) -> Option<F> {
-    let put = room
-        .try_charge(cipher.len() as u64)
-        .map(|copy| write(cipher, copy));
-    if measure && !observe().await {
-        return None;
-    }
-    put
-}
-
-/// What a read keeps from one extent to the next while it reads from
-/// Usenet: the connections, and the cache write of the extent before.
-///
-/// An extent from Usenet is verified against the catalogue digest by the
-/// reader, opened, and then handed on while its ciphertext is written to
-/// the cache. The write runs beside whatever the read does next, and one
-/// write is under way at most: the next extent is opened only after the
-/// write before it has ended. Beside a write the budget holds the
-/// ciphertext being written and what reading the next extent needs
-/// ([`cold_fetch_bytes`]); the rest of what opening it needs
-/// ([`cold_step_bytes`]) is charged when the write has ended. When the
-/// first does not fit, the read waits for the write. A write that fails costs the cache its copy and the read
-/// nothing: the bytes were verified before.
+/// Keeps provider connections for the next cold extent. Each piece is
+/// read from R2, after a verified fill when both R2 tiers missed.
 struct Cold<'b, C, B, N, J, K, T>
 where
     C: Catalog,
@@ -1245,7 +1215,6 @@ where
 {
     bridge: &'b Bridge<C, B, N, J, K, T>,
     reader: Option<ColdReader<'b, C, N, T>>,
-    put: Option<LocalBoxFuture<'b, ()>>,
     spent: Rc<Spent>,
     /// The byte budget, counting what this body holds: its charges are
     /// taken through it.
@@ -1260,7 +1229,7 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
-    from_r2: bool,
+    warm_hit: bool,
 }
 
 /// How many times a body that has begun waits
@@ -1275,12 +1244,11 @@ const MID_BODY_WAITS: u32 = 3;
 /// time spent waiting, and what runs beside something is counted twice.
 #[derive(Default)]
 struct Spent {
-    /// Asking the cache and the safety copy first.
+    /// Reading from the cache or safety store.
     warm: Cell<i64>,
-    /// Reading extents from Usenet, including a rebuild's wait for
-    /// the previous cache write when it holds the room the rebuild needs.
+    /// Reading extents from Usenet.
     read: Cell<i64>,
-    /// Waiting for the cache write before, or for room in the budget.
+    /// Waiting for room in the budget.
     wait: Cell<i64>,
     /// Waiting for the reader of the body to take a piece.
     send: Cell<i64>,
@@ -1311,23 +1279,21 @@ where
         Self {
             bridge,
             reader: None,
-            put: None,
             spent: Rc::default(),
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
             until: None,
             measure: false,
             no_cold_fill: false,
-            from_r2: false,
+            warm_hit: false,
         }
     }
 
-    /// Ends the connections and frees their slots, while the cache write
-    /// goes on.
+    /// Ends the connections and frees their slots.
     async fn hang_up(&mut self) {
         if let Some(reader) = self.reader.take() {
             let stats = reader.stats();
-            beside(&mut self.put, reader.close()).await;
+            reader.close().await;
             let ms = &self.spent;
             crate::trace::cold_read(|| {
                 format!(
@@ -1342,14 +1308,6 @@ where
         }
     }
 
-    /// Lets the cache write end, then the connections (or the
-    /// connections first, if the write takes longer than their slots
-    /// allow).
-    async fn end(&mut self) {
-        self.settle().await;
-        self.hang_up().await;
-    }
-
     /// A timer for the time the connections may still sit idle
     /// ([`ColdReader::idle_ms`]). `None`: none is open, or the host has
     /// no timer.
@@ -1358,77 +1316,49 @@ where
         Some(self.bridge.budget.sleeper()?(ms))
     }
 
-    /// Runs `f` beside the cache write. `f` is something the read waits
-    /// for that is not a provider: if the slots of the open connections
-    /// would run out meanwhile, the connections are ended.
+    /// Waits for work outside Usenet. Close the open connections before
+    /// they outlive their permits, including when both futures finish
+    /// on the same poll.
     async fn wait<F: Future>(&mut self, f: F) -> F::Output {
         let mut f = core::pin::pin!(f);
-        let over = match self.limit() {
-            None => false,
-            Some(limit) => {
-                let first = core::pin::pin!(beside(&mut self.put, f.as_mut()));
-                match select(first, limit).await {
-                    Either::Left((out, _)) => return out,
-                    Either::Right(_) => true,
+        if let Some(limit) = self.limit() {
+            match select(f.as_mut(), limit).await {
+                Either::Left((out, _)) => {
+                    if self.reader.as_ref().and_then(ColdReader::idle_ms) == Some(0) {
+                        self.hang_up().await;
+                    }
+                    return out;
                 }
+                Either::Right(_) => self.hang_up().await,
             }
-        };
-        if over {
-            self.hang_up().await;
         }
-        beside(&mut self.put, f).await
+        f.await
     }
 
-    /// Observe a verified customer miss before its optional refill. A
-    /// timed-out D1 request can still land after its Rust future is
-    /// dropped, so don't start any fill or stamp for this attempt then.
-    async fn observe_miss(&mut self, extent: &ExtentId) -> bool {
+    /// Observe a verified customer miss before recording its refill. A
+    /// timed-out write can still land after its future is dropped, so
+    /// stop this attempt instead of racing it with the fill stamp.
+    async fn observe_miss(&mut self, extent: &ExtentId) -> core::result::Result<(), ReadFail> {
         let bridge = self.bridge;
         let ghost = bridge.catalog.hot_ghost(extent, bridge.clock.now());
-        let Some(sleep) = bridge.budget.sleeper() else {
-            // Hosts without timers may take an immediate observation,
-            // but must not await a new unbounded write on the GET path.
-            return ghost.now_or_never().is_some();
+        let result = match bridge.budget.sleeper() {
+            Some(sleep) => match self
+                .wait(select(core::pin::pin!(ghost), sleep(COLD_WAIT_MS)))
+                .await
+            {
+                Either::Left((result, _)) => Some(result),
+                Either::Right(_) => None,
+            },
+            None => ghost.now_or_never(),
         };
-        let completed = matches!(
-            self.wait(select(core::pin::pin!(ghost), sleep(COLD_WAIT_MS)))
-                .await,
-            Either::Left(_)
-        );
-        if !completed {
-            // If both deadlines were ready on the same poll, the ghost
-            // deadline may have won before `wait` closed the sessions.
-            self.hang_up().await;
-        }
-        completed
-    }
-
-    /// Lets the cache write end, with the connections watched as in
-    /// [`Self::wait`].
-    async fn settle(&mut self) {
-        if let (Some(limit), Some(put)) = (self.limit(), self.put.as_mut()) {
-            if matches!(select(put, limit).await, Either::Left(_)) {
-                self.put = None;
-                return;
-            }
-            self.hang_up().await;
-        }
-        // A timed charge can stop waiting here; leave the write in
-        // place for the reader's cleanup unless it has finished.
-        if let Some(writing) = self.put.as_mut() {
-            writing.await;
-            self.put = None;
+        match result {
+            Some(Ok(())) => Ok(()),
+            _ => Err(ReadFail::Unavailable(Stage::Lookup)),
         }
     }
 
-    /// Room for the next step, all of it at once: nothing is held while
-    /// this waits. When it is not there beside the cache write that is
-    /// under way, the write ends first: the read then needs no more than
-    /// it would alone. Taken in turn, after every request that waits
-    /// for room already and has none beside what this body holds: a
-    /// body that runs ahead of its reader charges again as soon as a
-    /// piece is taken, and would otherwise take the room of a request
-    /// that waits every time.
+    /// Waits for the entire next charge in turn so a body running ahead
+    /// of its reader cannot repeatedly take room from an older waiter.
     async fn charge(&mut self, need: u64) -> core::result::Result<Charge, ReadFail> {
         let bridge = self.bridge;
         let budget = Rc::clone(&self.room);
@@ -1437,7 +1367,6 @@ where
         }
         let spent = Rc::clone(&self.spent);
         let began = bridge.clock.now();
-        self.settle().await;
         let mut room = self.wait(budget.charge_in_turn(need)).await;
         let mut waits = 1;
         while room.is_err() && self.mid && waits < MID_BODY_WAITS {
@@ -1453,86 +1382,31 @@ where
         room.map_err(|_| ReadFail::Busy(Stage::Budget))
     }
 
-    /// Room for reading one extent: all of `need` when no cache write
-    /// is under way, and beside one only `lean`, what is live until the
-    /// extent is opened. The write ends before that.
-    async fn step(&mut self, need: u64, lean: u64) -> core::result::Result<Charge, ReadFail> {
-        if self.put.is_some() && lean < need {
-            if let Some(charge) = self.room.try_charge_in_turn(lean) {
-                return Ok(charge);
-            }
-        }
-        self.charge(need).await
-    }
-
     /// The piece from the cache or else the safety copy, stamped as
-    /// read. A copy that is absent, short or fails authentication is
-    /// skipped, never served: the next source is tried instead, and
-    /// `Unavailable` says that neither has it.
-    ///
-    /// The ciphertext span and the plaintext are one charge, taken
-    /// before a store is asked. Beside the cache write of the extent
-    /// before there may be room for the span only: then the span is
-    /// charged and the rest when a copy is there, if it fits at once.
-    /// If it does not, the copy and the charge are given up, all of it
-    /// is waited for with nothing held, and the store is asked again:
-    /// two reads that each held a part and waited for the rest would
-    /// wait for each other.
+    /// read. Missing, short and unauthenticated copies are skipped.
     async fn warm(&mut self, bucket: &Bucket, piece: &Piece, span: ByteSpan) -> Item {
         let bridge = self.bridge;
         let extent = &piece.extent;
         let spent = Rc::clone(&self.spent);
-        let all = span.len + piece.len;
-        let room = Rc::clone(&self.room);
-        let mut work = match room.try_charge_in_turn(all) {
-            Some(work) => work,
-            None => {
-                let lean = match self.put.is_some() {
-                    true => room.try_charge_in_turn(span.len),
-                    false => None,
-                };
-                match lean {
-                    Some(work) => work,
-                    None => self.charge(all).await?,
-                }
+        let work = self.charge(span.len + piece.len).await?;
+        for (store, key, from_cache) in [
+            (&bridge.cache, extent.id.cache_key(), true),
+            (&bridge.safety, extent.id.safety_key(), false),
+        ] {
+            let asked = Spent::time(&bridge.clock, &spent.warm, warm(store, &key, span));
+            let Some(src) = self.wait(asked).await else {
+                continue;
+            };
+            let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) else {
+                continue;
+            };
+            drop(src);
+            let held = retain(&self.room, work, plain).ok_or(ReadFail::Busy(Stage::Budget))?;
+            if !self.no_cold_fill {
+                self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
             }
-        };
-        for from_cache in [true, false] {
-            loop {
-                let asked = async {
-                    match from_cache {
-                        true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
-                        false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
-                    }
-                };
-                let asked = Spent::time(&bridge.clock, &spent.warm, asked);
-                let Some(src) = self.wait(asked).await else {
-                    break;
-                };
-                let short = all.saturating_sub(work.bytes());
-                if short > 0 {
-                    match room.try_charge(short) {
-                        Some(more) => work.absorb(more),
-                        None => {
-                            drop(src);
-                            drop(work);
-                            work = self.charge(all).await?;
-                            continue;
-                        }
-                    }
-                }
-                let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) else {
-                    break;
-                };
-                drop(src);
-                let held =
-                    retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
-                if !self.no_cold_fill {
-                    self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
-                }
-                self.from_r2 = true;
-                return Ok(held);
-            }
+            self.warm_hit = true;
+            return Ok(held);
         }
         Err(ReadFail::Unavailable(Stage::R2))
     }
@@ -1541,7 +1415,7 @@ where
         let bridge = self.bridge;
         let extent = &piece.extent;
         self.until = None;
-        self.from_r2 = false;
+        self.warm_hit = false;
         let span = cipher_span(extent.plain_size, piece.off, piece.len)
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
         match self.warm(bucket, piece, span).await {
@@ -1559,15 +1433,12 @@ where
             return Err(ReadFail::Unavailable(Stage::R2));
         }
 
-        // Cold: the whole extent comes back verified against the
-        // catalogue digest. While it is read, the ciphertext and the wire
-        // text on the sockets are live; while it is opened, the
-        // ciphertext and the plaintext. The warm span and its plaintext
-        // are never larger than that.
+        // Reserve for the full cold path before asking Usenet. The
+        // ciphertext can coexist with socket buffers or an R2 put copy,
+        // and the R2 readback span can coexist with its plaintext.
         let room = Rc::clone(&self.room);
         let need = cold_step_bytes(extent.cipher_size, bridge.cfg.cold_sockets);
-        let lean = cold_fetch_bytes(extent.cipher_size, bridge.cfg.cold_sockets);
-        let mut work = self.step(need, lean).await?;
+        let mut work = self.charge(need).await?;
         // While every provider slot is taken (more concurrent misses than
         // connections) the read waits and retries until COLD_WAIT_MS after
         // the first miss, per piece, so a later extent of a stream gets the
@@ -1610,69 +1481,42 @@ where
             if let Some(spare) = spare.take() {
                 reader.fund(spare);
             }
-            let fetched = reader.fetch_beside(extent, &mut self.put, first_eligible_at);
+            let fetched = reader.fetch_at(extent, first_eligible_at);
             let read = Spent::time(&bridge.clock, &self.spent.read, fetched).await;
             let shortfall = reader.settle();
             rebuild = rebuild.max(shortfall);
             let wait_stage = match read {
                 Ok(ColdFetch::Filled(cipher)) => {
-                    // One cache write at a time.
-                    let began = bridge.clock.now();
-                    self.settle().await;
-                    let waited = bridge.clock.now().0 - began.0;
-                    self.spent.wait.set(self.spent.wait.get() + waited);
-                    // What a read beside that write left uncharged. The
-                    // write has released as much, but another request
-                    // may have taken it. Then the extent is given up
-                    // and read again under a charge for all of it, taken
-                    // with nothing held: a read never waits for room
-                    // while it holds some.
-                    let short = need.saturating_sub(work.bytes());
-                    if short > 0 {
-                        match room.try_charge(short) {
-                            Some(more) => work.absorb(more),
-                            None => {
-                                drop(cipher);
-                                drop(work);
-                                work = self.charge(need.saturating_add(rebuild)).await?;
-                                if rebuild > 0 {
-                                    spare = Some(work.split_off(rebuild));
-                                }
-                                continue;
-                            }
-                        }
+                    if self.measure {
+                        self.observe_miss(&extent.id).await?;
                     }
-                    let plain = open(&bridge.kek, bucket, piece, 0, &cipher)
-                        .ok_or(ReadFail::Unavailable(Stage::Decrypt))?;
-                    // The charge is split between the plaintext, which
-                    // leaves with the piece, and the ciphertext, which
-                    // stays until it is written. Nothing runs between the
-                    // release and the two charges, and together they are
-                    // never more than what was released.
+                    // Replace the fetch charge with the fill charge
+                    // without yielding. Bytes already pulled by another
+                    // operation can overcommit the budget during a fetch.
                     drop(work);
-                    let held = room
-                        .try_charge(plain.len() as u64)
-                        .ok_or(ReadFail::Internal(Stage::Budget, None))?;
+                    work = room
+                        .try_charge((cipher.len() as u64).saturating_mul(2))
+                        .ok_or(ReadFail::Busy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
-                    self.put = prepare_verified_fill(
-                        &room,
-                        cipher,
-                        self.measure,
-                        |cipher, copy| {
-                            let extent = extent.clone();
-                            async move {
-                                // A cache that refuses a verified copy
-                                // does not fail the read.
-                                let fill = bridge.cache_fill(&extent, cipher);
-                                let _ = Spent::time(&bridge.clock, &spent.put, fill).await;
-                                drop(copy);
-                            }
-                            .boxed_local()
-                        },
-                        || self.observe_miss(&extent.id),
-                    )
-                    .await;
-                    return Ok((plain, held));
+                    let fill = bridge.cache_fill(extent, cipher);
+                    self.wait(Spent::time(&bridge.clock, &spent.put, fill))
+                        .await
+                        .map_err(|_| ReadFail::Unavailable(Stage::R2))?;
+
+                    // The fill consumed the Usenet buffer. Only the
+                    // ciphertext returned by this R2 read can be opened.
+                    drop(work.split_off(work.bytes().saturating_sub(span.len + piece.len)));
+                    let key = extent.id.cache_key();
+                    let get =
+                        Spent::time(&bridge.clock, &spent.warm, warm(&bridge.cache, &key, span));
+                    let src = self
+                        .wait(get)
+                        .await
+                        .ok_or(ReadFail::Unavailable(Stage::R2))?;
+                    let plain = open(&bridge.kek, bucket, piece, span.start, &src)
+                        .ok_or(ReadFail::Unavailable(Stage::Decrypt))?;
+                    drop(src);
+                    return retain(&room, work, plain).ok_or(ReadFail::Busy(Stage::Budget));
                 }
                 Ok(ColdFetch::Busy) if shortfall > 0 => Stage::Budget,
                 Ok(ColdFetch::Busy) => Stage::SlotWait,
@@ -1719,7 +1563,7 @@ where
                 attempt += 1;
                 let seed = (bridge.clock.now().0 as u64) ^ waiter.rotate_left(32) ^ attempt;
                 let ms = cold_poll_ms(seed);
-                beside(&mut self.put, sleep(ms)).await;
+                sleep(ms).await;
                 slept = slept.saturating_add(ms);
                 // Until there is room for the read, which is released
                 // again here: what follows takes what it needs.
@@ -1739,7 +1583,7 @@ where
                         Either::Right(_) => None,
                     }
                 };
-                match beside(&mut self.put, listed).await {
+                match listed.await {
                     Some(true) => break,
                     Some(false) => {}
                     None => return Err(ReadFail::Busy(Stage::Budget)),
@@ -1756,7 +1600,7 @@ where
                 return Err(ReadFail::Busy(stage));
             }
             if rebuild == 0 {
-                work = self.step(need, lean).await?;
+                work = self.charge(need).await?;
                 continue;
             }
             // Another request may have taken the room while the cache
@@ -1765,7 +1609,7 @@ where
                 return Err(ReadFail::Busy(stage));
             };
             {
-                let charge = core::pin::pin!(self.step(both, lean.saturating_add(rebuild)));
+                let charge = core::pin::pin!(self.charge(both));
                 let timeout = core::pin::pin!(async { sleep(left).await });
                 work = match select(charge, timeout).await {
                     Either::Left((found, _)) => found?,
@@ -1788,60 +1632,6 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::task::{noop_waker, waker, ArcWake};
-
-    #[cfg(feature = "testkit")]
-    #[tokio::test]
-    async fn a_verified_miss_is_counted_when_the_cache_copy_does_not_fit() {
-        use crate::ports::BlobMeta;
-        use crate::sql::SqlCatalog;
-        use crate::testkit::{MemBlobStore, RusqliteSql};
-        use crate::types::BucketId;
-
-        let db = RusqliteSql::with_schema().unwrap();
-        db.apply("INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,created_at) \
-                 VALUES ('b_c','cold','o',x'00',1,1); \
-                 INSERT INTO extents(id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,plain_sha256,cipher_sha256,safety_state,created_at) \
-                 VALUES ('x_c','b_c','staged',1,4096,x'00',x'00',x'00',x'00','held',1);").unwrap();
-        let catalog = SqlCatalog::new(db);
-        let cache = MemBlobStore::new();
-        let extent = ExtentId::new("x_c");
-        let bucket = BucketId::new("b_c");
-        let room = ByteBudget::new(4096);
-        let _plaintext = room.try_charge(1).expect("plaintext fits");
-        let fill = prepare_verified_fill(
-            &room,
-            vec![0; 4096],
-            true,
-            |cipher, _copy| async {
-                let hash = crate::post::sha256(&cipher);
-                cache
-                    .put(
-                        &extent.cache_key(),
-                        cipher,
-                        &BlobMeta {
-                            bucket: &bucket,
-                            extent: &extent,
-                            cipher_sha256: &hash,
-                        },
-                    )
-                    .await
-                    .unwrap();
-            },
-            || async {
-                catalog.hot_ghost(&extent, UnixMs(1)).await.unwrap();
-                true
-            },
-        )
-        .await;
-        if let Some(fill) = fill {
-            fill.await;
-        }
-        assert!(!cache.contains(&extent.cache_key()));
-        assert_eq!(
-            catalog.hot_ctl_load(&["hotg_first"]).await.unwrap(),
-            vec![Some(4096)]
-        );
-    }
 
     #[test]
     fn busy_hit_accumulator_flushes_at_one_gib_without_waiting_fifteen_minutes() {
@@ -2184,48 +1974,6 @@ mod tests {
         host.turn();
         assert!(!ran.get());
         assert_eq!(host.running(), 0);
-    }
-
-    /// The cache write runs beside the other work and is not polled
-    /// again once it has ended.
-    #[test]
-    fn a_write_under_way_runs_beside_the_next_step() {
-        let steps = Rc::new(Cell::new(0u32));
-        let wrote = Rc::clone(&steps);
-        let mut put: Option<LocalBoxFuture<'_, ()>> = Some(
-            async move {
-                for _ in 0..2 {
-                    wrote.set(wrote.get() + 1);
-                    let mut waited = false;
-                    poll_fn(|_| match core::mem::replace(&mut waited, true) {
-                        true => Poll::Ready(()),
-                        false => Poll::Pending,
-                    })
-                    .await;
-                }
-            }
-            .boxed_local(),
-        );
-        let mut turns = 0u32;
-        let mut step = Box::pin(beside(
-            &mut put,
-            poll_fn(|_| {
-                turns += 1;
-                match turns < 5 {
-                    true => Poll::Pending,
-                    false => Poll::Ready(turns),
-                }
-            }),
-        ));
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        for _ in 0..4 {
-            assert!(step.as_mut().poll(&mut cx).is_pending());
-        }
-        assert_eq!(step.as_mut().poll(&mut cx), Poll::Ready(5));
-        drop(step);
-        assert_eq!(steps.get(), 2);
-        assert!(put.is_none(), "the write ended while the step ran");
     }
 
     fn served(stored: &[(&str, &str)]) -> Vec<(String, String)> {
