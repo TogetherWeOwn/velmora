@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import worker from "../src/index.js";
+import { FakeD1, FakeEmail } from "./d1.js";
+
+const MIN = 60_000;
+const now = Date.UTC(2026, 0, 1, 12);
+const migration = fileURLToPath(new URL("../migrations", import.meta.url));
+const empty = { metrics: async () => ({ backlogCount: 0 }) };
+
+function fixture() {
+  return {
+    STATE: new FakeD1().applyDir(migration),
+    ALERT_EMAIL: new FakeEmail(),
+    ALERT_EMAIL_TO: "operator@example.invalid",
+    ALERT_FROM: "alerts@example.invalid",
+    QUEUE_LAG_BINDINGS: "POST_Q,POST_Q2,VERIFY_Q",
+    QUEUE_LAG_POST_SECONDS: "120",
+    QUEUE_LAG_VERIFY_SECONDS: "600",
+    POST_Q: empty,
+    POST_Q2: empty,
+    VERIFY_Q: empty,
+  };
+}
+
+async function minute(env, scheduledTime) {
+  await worker.scheduled({ cron: "* * * * *", scheduledTime }, env, {});
+}
+
+test("minute tick pages on the oldest shard, dedupes, and clears on a healthy reading", async () => {
+  const env = fixture();
+  const breached = { metrics: async () => ({
+    backlogCount: 4,
+    oldestMessageTimestamp: new Date(now - 3 * MIN),
+  }) };
+  env.POST_Q2 = breached;
+  env.VERIFY_Q = breached;
+  await minute(env, now);
+  assert.equal(env.ALERT_EMAIL.sent.length, 1);
+  assert.match(env.ALERT_EMAIL.sent[0].text, /Oldest known message: 180 seconds. Threshold: 120 seconds./);
+
+  env.POST_Q2 = { metrics: async () => { throw Error("unavailable"); } };
+  await minute(env, now + MIN);
+  const active = () => env.STATE.db.prepare("SELECT active FROM alerts WHERE key='queue-lag:post'").get().active;
+  assert.equal(active(), 1);
+
+  env.POST_Q2 = breached;
+  await minute(env, now + 2 * MIN);
+  assert.equal(env.ALERT_EMAIL.sent.length, 1);
+  env.POST_Q2 = empty;
+  await minute(env, now + 3 * MIN);
+  assert.equal(active(), 0);
+});
+
+test("minute tick is dormant without queue configuration", async () => {
+  await minute({}, now);
+});
+
+test("a failing read in one shard does not hide another shard over threshold", async () => {
+  const env = fixture();
+  env.POST_Q = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: NaN }) };
+  env.POST_Q2 = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 180_000 }) };
+  await minute(env, now);
+  assert.equal(env.ALERT_EMAIL.sent.length, 1);
+});

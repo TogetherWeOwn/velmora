@@ -13,6 +13,7 @@
 
 import { evaluate, figures, readingOf } from "./checks.js";
 import { readSnapshot } from "./catalog.js";
+import { readQueueLag } from "./queue-lag.js";
 import * as store from "./store.js";
 import { alertMessage, digestMessage, send } from "./email.js";
 
@@ -167,6 +168,25 @@ export async function tick(env, now) {
   };
 }
 
+export async function queueLagTick(env, now) {
+  const readings = await readQueueLag(env, now);
+  for (const { kind, oldest, limit, missing } of readings) {
+    const key = `queue-lag:${kind}`;
+    if (oldest > limit) {
+      const row = await store.observe(env.STATE, {
+        key, source: "queue", title: `Old ${kind} queue messages`,
+        detail: `Oldest known message: ${oldest} seconds. Threshold: ${limit} seconds.`,
+      }, now);
+      if (await maybeSend(env, row, now, 0) === "failed") {
+        console.error(`queue lag alert send failed: ${kind}`);
+      }
+    } else if (!missing) {
+      await store.resolveQueueLag(env.STATE, key, now);
+    }
+    if (missing) console.error(`queue lag readings incomplete: ${kind}`);
+  }
+}
+
 export async function digest(env, now) {
   const db = env.STATE;
   const snap = await readSnapshot(env, now, { checkExport: true });
@@ -259,6 +279,10 @@ export default {
 
   async scheduled(event, env, ctx) {
     const now = event.scheduledTime ?? Date.now();
+    if (event.cron === "* * * * *") {
+      await queueLagTick(env, now);
+      return;
+    }
     // The heartbeat reports failure when the run threw or an email could
     // not be sent, so a broken email path is seen from outside.
     let ok = false;

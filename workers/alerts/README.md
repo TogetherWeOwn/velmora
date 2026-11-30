@@ -124,3 +124,23 @@ The tests run the real SQL:
 - this Worker's migrations;
 - the S3 Worker's catalogue schema, built from
   `workers/s3-bridge/migrations`.
+
+## Queue lag in staging
+
+Queue lag uses queue producer metrics. It is off until the alerts deployment has both
+`QUEUE_LAG_BINDINGS` and a `* * * * *` cron trigger. Use a comma-separated list of the
+producer binding names for all post and verify shards, matching the S3 Worker names.
+Attach only the staging queues when deploying to staging. Set `QUEUE_LAG_POST_SECONDS`
+and `QUEUE_LAG_VERIFY_SECONDS` for the queue types listed. Pick thresholds that account
+for intentional message delays. The alert state and email destination should also be
+specific to staging.
+
+The first minute tick that sees an oldest timestamp beyond its threshold records a page.
+A partial metrics failure preserves an existing alert. A complete below-threshold
+reading resolves it. Existing per-key reminders and daily email limits apply.
+
+For an acceptance test, hold consumption on one isolated queue, enqueue a synthetic
+message, and record the threshold crossing and email arrival times. Verify that the
+first page arrives within five minutes, then resume consumption and verify recovery.
+Repeat with a working shard and an unavailable metrics binding to exercise partial
+reads. Keep the thresholds, elapsed time and redacted results in the drill receipt.
