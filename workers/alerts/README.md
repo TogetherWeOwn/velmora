@@ -68,8 +68,8 @@ key do not add another occurrence within the eight-day retention window.
   dead-lettered job's outbox row is still due, and the S3 Worker's
   dispatcher sends it again, so acknowledging loses no work.
 - **Failed send:** the claim is given back and the next tick retries.
-- **Outside monitor (optional):** set `HEARTBEAT_URL`, and every check run
-  pings it (`<url>/fail` if the run threw or an email could not be sent). If the pings stop, the outside
+- **Outside monitor (optional):** set `HEARTBEAT_URL` for catalogue checks and digests. Their runs
+  ping it (`<url>/fail` if the run threw or an email could not be sent). If the pings stop, the outside
   monitor emails you.
 
 ## Cost
@@ -135,7 +135,10 @@ producer binding names for all post and verify shards, matching the S3 Worker na
 Attach only the staging queues when deploying to staging. Set `QUEUE_LAG_POST_SECONDS`
 and `QUEUE_LAG_VERIFY_SECONDS` for the queue types listed. Pick thresholds that account
 for intentional message delays. The alert state and email destination should also be
-specific to staging.
+specific to staging. To monitor the minute checks externally, set
+`QUEUE_LAG_HEARTBEAT_URL` to a separate dead-man monitor URL. Failed reads, configuration
+errors, and failed email sends ping its `/fail` endpoint. Queue and catalogue health
+have separate monitors so one runner's success cannot clear the other's failure.
 
 The first minute tick that sees an oldest timestamp beyond its threshold records a page.
 A partial metrics failure preserves an existing alert. A complete below-threshold

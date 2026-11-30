@@ -88,3 +88,37 @@ test("verify supports eight consecutive shards and rejects a gap", async () => {
   env.QUEUE_LAG_BINDINGS = "VERIFY_Q,VERIFY_Q3";
   await assert.rejects(minute(env, now), /Non-contiguous queue lag bindings/);
 });
+
+test("queue monitor reports failures independently of catalogue health", async (t) => {
+  const env = fixture();
+  env.HEARTBEAT_URL = "https://hb.example.invalid/catalogue";
+  env.QUEUE_LAG_HEARTBEAT_URL = "https://hb.example.invalid/queue";
+  env.POST_Q2 = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 180_000 }) };
+  env.ALERT_EMAIL.fail = "E_RECIPIENT_NOT_ALLOWED";
+  const pings = [];
+  const pending = [];
+  const ctx = { waitUntil: (promise) => pending.push(promise) };
+  t.mock.method(globalThis, "fetch", async (url) => {
+    pings.push(url);
+    return new Response("");
+  });
+  await worker.scheduled({ cron: "* * * * *", scheduledTime: now }, env, ctx);
+  await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: now }, env, ctx);
+
+  env.QUEUE_LAG_BINDINGS = "POST_Q,POST_Q3";
+  await assert.rejects(worker.scheduled({ cron: "* * * * *", scheduledTime: now + MIN }, env, ctx));
+  env.QUEUE_LAG_BINDINGS = "POST_Q";
+  env.POST_Q = { metrics: async () => { throw Error("unavailable"); } };
+  await worker.scheduled({ cron: "* * * * *", scheduledTime: now + 2 * MIN }, env, ctx);
+  env.POST_Q = empty;
+  await worker.scheduled({ cron: "* * * * *", scheduledTime: now + 3 * MIN }, env, ctx);
+  await Promise.all(pending);
+
+  assert.deepEqual(pings, [
+    "https://hb.example.invalid/queue/fail",
+    "https://hb.example.invalid/catalogue",
+    "https://hb.example.invalid/queue/fail",
+    "https://hb.example.invalid/queue/fail",
+    "https://hb.example.invalid/queue",
+  ]);
+});

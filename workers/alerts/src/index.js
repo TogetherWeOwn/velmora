@@ -111,10 +111,10 @@ async function capNotice(env, now) {
   }
 }
 
-async function heartbeat(env, ok) {
-  if (!env.HEARTBEAT_URL) return;
+async function heartbeat(url, ok) {
+  if (!url) return;
   try {
-    await fetch(ok ? env.HEARTBEAT_URL : `${env.HEARTBEAT_URL}/fail`, { method: "POST" });
+    await fetch(ok ? url : `${url}/fail`, { method: "POST" });
   } catch {
     // The monitor notices the missing ping.
   }
@@ -169,6 +169,7 @@ export async function tick(env, now) {
 }
 
 export async function queueLagTick(env, now) {
+  let ok = true;
   const readings = await readQueueLag(env, now);
   for (const { kind, oldest, limit, missing } of readings) {
     const key = `queue-lag:${kind}`;
@@ -179,12 +180,17 @@ export async function queueLagTick(env, now) {
       }, now);
       if (await maybeSend(env, row, now, 0) === "failed") {
         console.error(`queue lag alert send failed: ${kind}`);
+        ok = false;
       }
     } else if (!missing) {
       await store.resolveQueueLag(env.STATE, key, now);
     }
-    if (missing) console.error(`queue lag readings incomplete: ${kind}`);
+    if (missing) {
+      console.error(`queue lag readings incomplete: ${kind}`);
+      ok = false;
+    }
   }
+  return ok;
 }
 
 export async function digest(env, now) {
@@ -280,7 +286,17 @@ export default {
   async scheduled(event, env, ctx) {
     const now = event.scheduledTime ?? Date.now();
     if (event.cron === "* * * * *") {
-      await queueLagTick(env, now);
+      if (!env.QUEUE_LAG_BINDINGS?.trim()) return;
+      const url = env.QUEUE_LAG_HEARTBEAT_URL;
+      if (url && url === env.HEARTBEAT_URL) {
+        throw new Error("Queue lag requires a separate heartbeat URL");
+      }
+      let ok = false;
+      try {
+        ok = await queueLagTick(env, now);
+      } finally {
+        if (url) ctx.waitUntil(heartbeat(url, ok));
+      }
       return;
     }
     // The heartbeat reports failure when the run threw or an email could
@@ -313,7 +329,7 @@ export default {
       }
       console.log(`alerts tick: holding=${r.conditions.join(",") || "none"} emailed=${r.sent} failed=${r.sendFailures}`);
     } finally {
-      ctx.waitUntil(heartbeat(env, ok));
+      ctx.waitUntil(heartbeat(env.HEARTBEAT_URL, ok));
     }
   },
 
