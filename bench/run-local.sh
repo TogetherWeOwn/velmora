@@ -101,7 +101,11 @@ if [[ -n $REF ]]; then
   SRC=$RUN/src
   git -C "$REPO" worktree add --detach "$SRC" "$SHA" >/dev/null \
     || { log "FAILED: no checkout of $REF ($SHA) in $SRC"; exit 1; }
-  cp "$REPO/crates/velmora-bridge/tests/bench_counts.rs" "$SRC/crates/velmora-bridge/tests/bench_counts.rs"
+  # The instrument is this checkout's: the bench test and the test kit it
+  # counts the server's transactions with (both test-only code).
+  for f in tests/bench_counts.rs src/testkit.rs src/testkit_pg.rs; do
+    cp "$REPO/crates/velmora-bridge/$f" "$SRC/crates/velmora-bridge/$f"
+  done
   TARGET=$RUN/target
 else
   SHA=$(git -C "$REPO" rev-parse --short=7 HEAD)
