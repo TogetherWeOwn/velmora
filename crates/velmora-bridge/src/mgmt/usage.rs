@@ -23,8 +23,16 @@ pub const SETTLE_MS: i64 = 30_000;
 pub struct TrafficDay {
     pub day: i64,
     pub downloaded_bytes: u64,
+    pub late_downloaded_bytes: u64,
     pub requests: u64,
     pub under_review: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TrafficRead {
+    /// UTC day index. Earlier days have settled according to the ledger.
+    pub closed_before: i64,
+    pub rows: Vec<TrafficDay>,
 }
 
 pub trait Meter {
@@ -37,7 +45,7 @@ pub trait Meter {
         tenant: &str,
         first: i64,
         last: i64,
-    ) -> LocalBoxFuture<'_, Result<Vec<TrafficDay>, Code>>;
+    ) -> LocalBoxFuture<'_, Result<TrafficRead, Code>>;
 }
 
 pub fn utc_day(now: UnixMs) -> i64 {
@@ -58,8 +66,8 @@ fn wire_day(day: i64) -> Result<Day, Code> {
     .ok_or(Code::InternalError)
 }
 
-pub fn finalized(day: i64, now: UnixMs) -> bool {
-    day < utc_day(UnixMs(now.0 - SETTLE_MS))
+pub fn closed_before(now: UnixMs) -> i64 {
+    utc_day(now.plus_ms(-SETTLE_MS))
 }
 
 pub(super) async fn days(
@@ -84,13 +92,13 @@ pub(super) async fn days(
     let (traffic, coverage_start) =
         futures_util::future::try_join(meter.read(&tenant.id, first, last), meter.coverage_start())
             .await?;
-    let mut rows = traffic.into_iter().peekable();
+    let mut rows = traffic.rows.into_iter().peekable();
     let items = (first..=last)
         .map(|day| {
             let row = rows.next_if(|row| row.day == day).unwrap_or_default();
             let status = if row.under_review || (day >= created && day < coverage_start) {
                 DayStatus::UnderReview
-            } else if finalized(day, now) {
+            } else if day < traffic.closed_before {
                 DayStatus::Final
             } else {
                 DayStatus::Provisional
@@ -132,8 +140,12 @@ pub(super) async fn downloads(
     let used_bytes = meter
         .read(tenant, first, today)
         .await?
+        .rows
         .into_iter()
-        .try_fold(0_u64, |sum, row| sum.checked_add(row.downloaded_bytes))
+        .try_fold(0_u64, |sum, row| {
+            sum.checked_add(row.downloaded_bytes)?
+                .checked_add(row.late_downloaded_bytes)
+        })
         .filter(|total| *total <= MAX_SAFE_INTEGER)
         .ok_or(Code::InternalError)?;
     Ok(Downloads {

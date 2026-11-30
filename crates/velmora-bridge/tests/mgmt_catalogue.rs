@@ -1294,17 +1294,25 @@ async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
 async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     use futures_util::future::LocalBoxFuture;
     use velmora_bridge::mgmt::contract::{position::Day, Code};
-    use velmora_bridge::mgmt::usage::{day_index, Meter, TrafficDay, DAY_MS, SETTLE_MS};
+    use velmora_bridge::mgmt::usage::{
+        closed_before, day_index, Meter, TrafficDay, TrafficRead, DAY_MS, SETTLE_MS,
+    };
 
     let dec1 = day_index(Day::parse("2026-12-01").unwrap());
-    struct MeterFixture(i64);
+    let midnight = dec1 * DAY_MS;
+    let settled = midnight + SETTLE_MS;
+    struct MeterFixture {
+        today: i64,
+        ledger_clock: Cell<UnixMs>,
+        late_bytes: Cell<u64>,
+    }
     impl Meter for MeterFixture {
         fn storage_limit_bytes(&self) -> Option<u64> {
             Some(1 << 40)
         }
 
         fn coverage_start(&self) -> LocalBoxFuture<'_, Result<i64, Code>> {
-            Box::pin(async { Ok(self.0 - 2) })
+            Box::pin(async { Ok(self.today - 2) })
         }
 
         fn read(
@@ -1312,25 +1320,36 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
             tenant: &str,
             first: i64,
             last: i64,
-        ) -> LocalBoxFuture<'_, Result<Vec<TrafficDay>, Code>> {
-            let day = self.0 - 1;
+        ) -> LocalBoxFuture<'_, Result<TrafficRead, Code>> {
+            let day = self.today - 1;
             let rows = if tenant == TENANT && (first..=last).contains(&day) {
                 vec![TrafficDay {
                     day,
                     downloaded_bytes: 23,
+                    late_downloaded_bytes: self.late_bytes.get(),
                     requests: 2,
-                    under_review: false,
+                    under_review: self.late_bytes.get() != 0,
                 }]
             } else {
                 Vec::new()
             };
-            Box::pin(async { Ok(rows) })
+            let closed_before = closed_before(self.ledger_clock.get());
+            Box::pin(async move {
+                Ok(TrafficRead {
+                    closed_before,
+                    rows,
+                })
+            })
         }
     }
 
     let cat = fixture().await;
     let safety = MemBlobStore::new();
-    let meter = MeterFixture(dec1);
+    let meter = MeterFixture {
+        today: dec1,
+        ledger_clock: Cell::new(UnixMs(settled - 1)),
+        late_bytes: Cell::new(0),
+    };
     let plane = gate::Plane {
         meter: Some(&meter),
         ..plane(&cat, &safety)
@@ -1353,8 +1372,6 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
             .answer
         }
     };
-    let midnight = dec1 * DAY_MS;
-    let settled = midnight + SETTLE_MS;
     let query = "/days?after_day=2026-11-27&limit=1";
     let first = read(TENANT, query, settled, STD).await;
     assert_eq!(first.status, 200);
@@ -1362,8 +1379,10 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     assert_eq!(body(&first)["next"], "d2026-11-28");
 
     let page = "/days?after_day=2026-11-27&after=d2026-11-28&limit=2";
-    let before = body(&read(TENANT, page, midnight + SETTLE_MS - 1, STD).await);
+    // The management clock has passed the cutoff before the ledger's.
+    let before = body(&read(TENANT, page, settled + 1, STD).await);
     assert_eq!(before["items"][1]["status"], "provisional");
+    meter.ledger_clock.set(UnixMs(settled));
     let ready = body(&read(TENANT, page, settled, STD).await);
     assert_eq!(ready["next"], "d2026-11-30");
     assert_eq!(
@@ -1396,9 +1415,13 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
         "unauthenticated"
     );
 
+    meter.late_bytes.set(19);
+    let flagged = body(&read(TENANT, page, settled, STD).await);
+    assert_eq!(flagged["items"][1]["status"], "under_review");
+    assert_eq!(flagged["items"][1]["downloaded_bytes"], 23);
     let november = body(&read(TENANT, "", midnight - 1, STD).await);
     assert_eq!(november["storage_limit_bytes"], 1_u64 << 40);
-    assert_eq!(november["downloads"]["used_bytes"], 23);
+    assert_eq!(november["downloads"]["used_bytes"], 42);
     let december = body(&read(TENANT, "", settled, STD).await);
     assert_eq!(december["downloads"]["period_start_ms"], midnight);
     assert_eq!(december["downloads"]["used_bytes"], 0);

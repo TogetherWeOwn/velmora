@@ -2636,10 +2636,12 @@ Closed days become final 30 seconds after midnight UTC to allow an in-flight
 batch to settle. An idle day is filled in at read time. The first cron tick
 or usage-days read persists the following UTC day as the start of covered
 production traffic. Days between a tenant's creation and that cutoff are
-under review. A distinct
-batch that arrives after its day finalized marks that day under review and
-keeps its finalized total. The daily upload and peak storage fields are
-reserved and return zero. Current storage still comes from the catalogue.
+under review. The tenant ledger uses the same clock for reads and writes
+and persists each new cutoff it reports. A distinct late batch marks its day under review and leaves the finalized
+total intact. The ledger retains the deduplicated late amounts in
+`traffic_day.late_downloaded_bytes` and `traffic_day.late_requests` for
+manual reconciliation. The daily upload and peak storage fields are reserved
+and return zero. Current storage still comes from the catalogue.
 
 A `tenant_usage_flush_failed` log means the Worker exhausted its retries
 and some usage could be missing. If metering is interrupted or the Worker is

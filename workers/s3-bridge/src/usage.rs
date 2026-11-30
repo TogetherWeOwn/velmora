@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_bridge::metrics::MeterTenant;
 use velmora_bridge::mgmt::contract::{ids::MAX_SAFE_INTEGER, Code};
-use velmora_bridge::mgmt::usage::{finalized, utc_day, Meter, TrafficDay};
+use velmora_bridge::mgmt::usage::{closed_before, utc_day, Meter, TrafficDay, TrafficRead};
 use velmora_bridge::{Clock, UnixMs};
 use worker::wasm_bindgen::JsValue;
 use worker::{Context, Env, Method, Request, RequestInit, Response, Result, State};
@@ -128,7 +128,14 @@ impl Recorder {
 #[derive(Serialize, Deserialize)]
 struct Batch {
     id: String,
-    days: Vec<TrafficDay>,
+    days: Vec<BatchDay>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BatchDay {
+    day: i64,
+    downloaded_bytes: u64,
+    requests: u64,
 }
 
 async fn flush(env: &Env, tenant: MeterTenant, days: BTreeMap<i64, Traffic>) -> Result<()> {
@@ -140,11 +147,10 @@ async fn flush(env: &Env, tenant: MeterTenant, days: BTreeMap<i64, Traffic>) -> 
         id: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
         days: days
             .into_iter()
-            .map(|(day, counts)| TrafficDay {
+            .map(|(day, counts)| BatchDay {
                 day,
                 downloaded_bytes: counts.downloaded_bytes,
                 requests: counts.requests,
-                under_review: false,
             })
             .collect(),
     };
@@ -225,7 +231,7 @@ impl Meter for UsageMeter<'_> {
         tenant: &str,
         first: i64,
         last: i64,
-    ) -> LocalBoxFuture<'_, std::result::Result<Vec<TrafficDay>, Code>> {
+    ) -> LocalBoxFuture<'_, std::result::Result<TrafficRead, Code>> {
         let stub = stub(self.env, tenant);
         Box::pin(async move {
             let url = format!("{URL}?first={first}&last={last}");
@@ -286,11 +292,17 @@ pub fn serve_coverage(state: &State, req: &Request) -> Result<Response> {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS traffic_close (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    closed_before INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS traffic_day (
     day INTEGER PRIMARY KEY,
     downloaded_bytes INTEGER NOT NULL DEFAULT 0,
     requests INTEGER NOT NULL DEFAULT 0,
-    under_review INTEGER NOT NULL DEFAULT 0
+    under_review INTEGER NOT NULL DEFAULT 0,
+    late_downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    late_requests INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS traffic_batch (
     day INTEGER NOT NULL,
@@ -302,14 +314,36 @@ CREATE TABLE IF NOT EXISTS traffic_batch (
 ) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS traffic_batch_insert AFTER INSERT ON traffic_batch
 BEGIN
-    INSERT INTO traffic_day (day, downloaded_bytes, requests, under_review)
-    VALUES (new.day, new.downloaded_bytes, new.requests, new.under_review)
+    INSERT INTO traffic_day (
+        day, downloaded_bytes, requests, under_review, late_downloaded_bytes, late_requests
+    )
+    VALUES (
+        new.day,
+        CASE WHEN new.under_review = 0 THEN new.downloaded_bytes ELSE 0 END,
+        CASE WHEN new.under_review = 0 THEN new.requests ELSE 0 END,
+        new.under_review,
+        CASE WHEN new.under_review = 1 THEN new.downloaded_bytes ELSE 0 END,
+        CASE WHEN new.under_review = 1 THEN new.requests ELSE 0 END
+    )
     ON CONFLICT(day) DO UPDATE SET
         downloaded_bytes = downloaded_bytes + excluded.downloaded_bytes,
         requests = requests + excluded.requests,
-        under_review = max(under_review, excluded.under_review);
+        under_review = max(under_review, excluded.under_review),
+        late_downloaded_bytes = late_downloaded_bytes + excluded.late_downloaded_bytes,
+        late_requests = late_requests + excluded.late_requests;
 END;
 ";
+
+const SAVE_CLOSE: &str = "INSERT INTO traffic_close (id, closed_before) VALUES (1, ?1)
+    ON CONFLICT(id) DO UPDATE SET closed_before = excluded.closed_before
+    WHERE closed_before < excluded.closed_before";
+const READ_CLOSE: &str =
+    "SELECT coalesce(max(closed_before), 0) AS closed_before FROM traffic_close";
+
+#[derive(Deserialize)]
+struct Closed {
+    closed_before: i64,
+}
 
 const INSERT_BATCH: &str =
     "INSERT INTO traffic_batch (day, id, downloaded_bytes, requests, under_review)
@@ -319,6 +353,7 @@ const INSERT_BATCH: &str =
 struct StoredDay {
     day: i64,
     downloaded_bytes: i64,
+    late_downloaded_bytes: i64,
     requests: i64,
     under_review: i64,
 }
@@ -340,9 +375,13 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                 return Response::error("usage bounds", 400);
             };
             storage.exec(SCHEMA, None)?;
+            // Persist each newly published cutoff before answering. A POST
+            // that started earlier may still be awaiting its request body.
+            storage.exec(SAVE_CLOSE, vec![closed_before(WorkerClock.now()).into()])?;
+            let closed: Closed = storage.exec(READ_CLOSE, None)?.one()?;
             let rows = storage
                 .exec(
-                    "SELECT day, downloaded_bytes, requests, under_review
+                    "SELECT day, downloaded_bytes, late_downloaded_bytes, requests, under_review
                  FROM traffic_day WHERE day BETWEEN ?1 AND ?2 ORDER BY day",
                     vec![first.into(), last.into()],
                 )?
@@ -354,12 +393,17 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                         day: row.day,
                         downloaded_bytes: u64::try_from(row.downloaded_bytes)
                             .map_err(|_| "usage bytes")?,
+                        late_downloaded_bytes: u64::try_from(row.late_downloaded_bytes)
+                            .map_err(|_| "usage late bytes")?,
                         requests: u64::try_from(row.requests).map_err(|_| "usage requests")?,
                         under_review: row.under_review != 0,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Response::from_json(&rows)
+            Response::from_json(&TrafficRead {
+                closed_before: closed.closed_before,
+                rows,
+            })
         }
         Method::Post => {
             let Ok(batch) = req.json::<Batch>().await else {
@@ -380,22 +424,19 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                 return Response::error("usage batch", 400);
             }
             storage.exec(SCHEMA, None)?;
+            let closed: Closed = storage.exec(READ_CLOSE, None)?.one()?;
+            let closed_before = closed_before(now).max(closed.closed_before);
             for row in batch.days {
-                // Keep a finalized amount stable. A distinct late batch
-                // invalidates that day for billing instead of rewriting it.
-                let late = finalized(row.day, now);
-                let (bytes, requests) = if late {
-                    (0, 0)
-                } else {
-                    (row.downloaded_bytes as i64, row.requests as i64)
-                };
+                // Retain late usage separately for reconciliation without
+                // changing the amount previously reported as final.
+                let late = row.day < closed_before;
                 storage.exec(
                     INSERT_BATCH,
                     vec![
                         row.day.into(),
                         batch.id.clone().into(),
-                        bytes.into(),
-                        requests.into(),
+                        (row.downloaded_bytes as i64).into(),
+                        (row.requests as i64).into(),
                         i64::from(late).into(),
                     ],
                 )?;
@@ -432,6 +473,17 @@ mod tests {
     }
 
     #[test]
+    fn published_cutoff_never_moves_back() {
+        let store = Connection::open_in_memory().unwrap();
+        store.execute_batch(SCHEMA).unwrap();
+        for (clock, cutoff) in [(7, 7), (9, 9), (8, 9)] {
+            store.execute(SAVE_CLOSE, [clock]).unwrap();
+            let closed: i64 = store.query_row(READ_CLOSE, [], |row| row.get(0)).unwrap();
+            assert_eq!(closed, cutoff);
+        }
+    }
+
+    #[test]
     fn duplicate_batches_and_late_attempts_cannot_change_a_closed_total() {
         let store = Connection::open_in_memory().unwrap();
         store.execute_batch(SCHEMA).unwrap();
@@ -444,17 +496,25 @@ mod tests {
         assert_eq!(insert(7, "first", 23, 2, false), 0);
         assert_eq!(insert(7, "second", 9, 1, false), 1);
         assert_eq!(insert(8, "second", 9, 0, false), 1);
-        assert_eq!(insert(7, "first", 0, 0, true), 0);
+        assert_eq!(insert(7, "first", 23, 2, true), 0);
         let read = |day| {
             store.query_row(
-                "SELECT downloaded_bytes, requests, under_review FROM traffic_day WHERE day = ?1",
+                "SELECT downloaded_bytes, requests, under_review, late_downloaded_bytes, late_requests
+                 FROM traffic_day WHERE day = ?1",
                 [day],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?)),
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                )),
             ).unwrap()
         };
-        assert_eq!(read(7), (32, 3, false));
-        assert_eq!(insert(7, "late", 0, 0, true), 1);
-        assert_eq!(read(7), (32, 3, true));
-        assert_eq!(read(8), (9, 0, false));
+        assert_eq!(read(7), (32, 3, false, 0, 0));
+        assert_eq!(insert(7, "late", 13, 4, true), 1);
+        assert_eq!(insert(7, "late", 13, 4, true), 0);
+        assert_eq!(read(7), (32, 3, true, 13, 4));
+        assert_eq!(read(8), (9, 0, false, 0, 0));
     }
 }
