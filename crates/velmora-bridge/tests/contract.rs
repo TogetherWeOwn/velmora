@@ -674,6 +674,14 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
+        // Omitting the orphan collector switch keeps dropped parts.
+        if name == "GC_ORPHANS" {
+            for _ in 0..2 {
+                assert!(!load(&vars).unwrap().gc_orphans);
+                vars.insert(name.clone(), "  ".into());
+            }
+            continue;
+        }
         // The recovery copy: absent or blank is off. It is no part of
         // this configuration and cannot stop the service.
         if name == "RECOVERY_COPY" {
