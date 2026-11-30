@@ -1995,6 +1995,43 @@ async fn an_early_verify_envelope_is_forwarded_whole() {
     assert_eq!((&sent[0].job, sent[0].delay_secs), (&wake, 30));
 }
 
+#[tokio::test]
+async fn a_slow_group_member_flushes_its_verify_wake_before_retry() {
+    let fx = Fx::new().await;
+    let bucket = fx.bucket("scratch", true).await;
+    let first = fx.put(&bucket, "slow", b"fixture").await;
+    let wake = Job::Wake {
+        v: JOB_VERSION,
+        extent: first.extent.clone(),
+        generation: first.generation.clone(),
+        stage: OutboxStage::Post,
+        at: T0,
+        additional_extents: vec![ExtentId::mint([3; 13])],
+    };
+    let attempts = Cell::new(0);
+    let outcome = fx
+        .bridge
+        .deliver_job(&wake, T0, |job, wakes| {
+            let fx = &fx;
+            let attempts = &attempts;
+            async move {
+                attempts.set(attempts.get() + 1);
+                let outcome = fx.bridge.run_attempt(&job, wakes.as_deref()).await;
+                fx.clock
+                    .advance_ms(velmora_bridge::jobtable::JOB_GROUP_START_MS);
+                outcome
+            }
+        })
+        .await;
+    assert!(matches!(outcome, JobOutcome::Retry { .. }));
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(fx.outbox(&first, "stage").await, "verify");
+    let sent = fx.bridge.jobs.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].job, first.job(OutboxStage::Verify));
+    assert_eq!(sent[0].delay_secs, 0);
+}
+
 /// The dispatcher alone (every wake-up lost) against 5,000 verified
 /// extents whose minimum age of a day ends at the same moment: nothing
 /// is sent before that, then 2,000 jobs per run, each extent once, and

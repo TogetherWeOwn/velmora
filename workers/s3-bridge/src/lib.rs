@@ -359,6 +359,7 @@ async fn handle_queue(
     env: Env,
     ctx: Context,
 ) -> Result<()> {
+    let started = velmora_bridge::ports::Clock::now(&env::WorkerClock);
     // What an operator has to see of a job: a failed full read of a
     // sampled extent, for one.
     velmora_bridge::trace::log_alerts(|line| console_error!("alert: {line}"));
@@ -392,7 +393,7 @@ async fn handle_queue(
             continue;
         };
         let outcome = bridge
-            .deliver_job(&job, |job, wakes| {
+            .deliver_job(&job, started, |job, wakes| {
                 run_queue_job(&env, &ctx, &bridge, &queue, sample, job, wakes)
             })
             .await;
@@ -421,6 +422,7 @@ async fn run_queue_job(
     job: Job,
     wakes: Option<Rc<velmora_bridge::jobs::VerifyWakes>>,
 ) -> JobOutcome {
+    let grouped_post = wakes.is_some();
     let outcome = match &job {
         // Never through the catalogue. The next recovery copy pass
         // replaces a job dropped because it uses another version.
@@ -455,7 +457,15 @@ async fn run_queue_job(
         }
     };
     log_post_trace(&job, &outcome);
-    plan_hint(env, bridge, &job, &outcome).await;
+    let hint = plan_hint(env, bridge, &job, &outcome);
+    if grouped_post {
+        // The recovery walk can take over if the optional copy hint is
+        // slow. Leave time to flush verify notifications for the group.
+        let limit = worker::Delay::from(std::time::Duration::from_secs(10));
+        let _ = futures_util::future::select(Box::pin(hint), Box::pin(limit)).await;
+    } else {
+        hint.await;
+    }
     outcome
 }
 

@@ -1387,15 +1387,18 @@ async fn grouped_post_turns_each_extent_into_an_individual_attempt() {
     assert_eq!(Job::from_json(&json).unwrap(), wake);
     let mut attempts = Vec::new();
     let result = wake
-        .deliver(|job| {
-            let outcome = if job.extent() == Some(&extents[1]) {
-                JobOutcome::Retry { delay_secs: 60 }
-            } else {
-                JobOutcome::Ack
-            };
-            attempts.push(job);
-            std::future::ready(outcome)
-        })
+        .deliver(
+            || true,
+            |job| {
+                let outcome = if job.extent() == Some(&extents[1]) {
+                    JobOutcome::Retry { delay_secs: 60 }
+                } else {
+                    JobOutcome::Ack
+                };
+                attempts.push(job);
+                std::future::ready(outcome)
+            },
+        )
         .await;
     assert_eq!(result, JobOutcome::Retry { delay_secs: 60 });
     assert_eq!(

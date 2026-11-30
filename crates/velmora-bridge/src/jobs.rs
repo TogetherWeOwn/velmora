@@ -470,7 +470,7 @@ where
 {
     /// Runs one queue job to an outcome. Never panics on a stale job.
     pub async fn run_job(&self, job: &Job) -> JobOutcome {
-        self.deliver_job(job, |job, wakes| async move {
+        self.deliver_job(job, self.clock.now(), |job, wakes| async move {
             self.run_attempt(&job, wakes.as_deref()).await
         })
         .await
@@ -478,7 +478,7 @@ where
 
     /// Runs an envelope through the adapter's per-extent event handler.
     #[doc(hidden)]
-    pub async fn deliver_job<F, Fut>(&self, job: &Job, mut run: F) -> JobOutcome
+    pub async fn deliver_job<F, Fut>(&self, job: &Job, started: UnixMs, mut run: F) -> JobOutcome
     where
         F: FnMut(Job, Option<Rc<VerifyWakes>>) -> Fut,
         Fut: core::future::Future<Output = JobOutcome>,
@@ -488,7 +488,13 @@ where
             return self.run_attempt(job, None).await;
         }
         let wakes = job.groups_posts().then(|| Rc::new(VerifyWakes::default()));
-        let outcome = job.deliver(|job| run(job, wakes.clone())).await;
+        let start_before = started.plus_ms(crate::jobtable::JOB_GROUP_START_MS);
+        let outcome = job
+            .deliver(
+                || self.clock.now() < start_before,
+                |job| run(job, wakes.clone()),
+            )
+            .await;
         if let Some(wakes) = wakes {
             let queued = wakes.0.take();
             self.send_verify_wakes(queued).await;

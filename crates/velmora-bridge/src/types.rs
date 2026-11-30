@@ -1576,8 +1576,7 @@ pub const JOB_VERSION: u8 = 1;
 /// Bound the number of post attempts run in one queue invocation.
 pub const MAX_POSTS_PER_MESSAGE: usize = 5;
 
-/// Queue message: a reference only (under 200 bytes of JSON). The D1
-/// `outbox` row is the durable obligation.
+/// Queue message carrying references to durable catalogue obligations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Job {
@@ -1664,7 +1663,11 @@ impl Job {
     /// Runs the extents of a due wake in order, retaining the per-extent
     /// lease, trace and recovery hint. A retry replays the envelope, so
     /// completed extents are skipped by their outbox claims.
-    pub async fn deliver<F, Fut>(&self, mut run: F) -> JobOutcome
+    pub async fn deliver<F, Fut>(
+        &self,
+        mut can_start: impl FnMut() -> bool,
+        mut run: F,
+    ) -> JobOutcome
     where
         F: FnMut(Job) -> Fut,
         Fut: core::future::Future<Output = JobOutcome>,
@@ -1691,6 +1694,12 @@ impl Job {
         }
         let mut retry = None::<u32>;
         for extent in core::iter::once(extent).chain(additional_extents) {
+            if !can_start() {
+                let delay_secs = crate::jobs::INFRA_RETRY_SECS;
+                return JobOutcome::Retry {
+                    delay_secs: retry.map_or(delay_secs, |prev| prev.max(delay_secs)),
+                };
+            }
             let job = Self::Extent {
                 v: *v,
                 extent: extent.clone(),
