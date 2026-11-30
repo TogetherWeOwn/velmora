@@ -458,6 +458,11 @@ pub trait NntpSession {
     async fn head_exists(&mut self, _message_id: &str) -> Result<Option<bool>> {
         Ok(None)
     }
+    /// BODY presence without buffering the body. `Some(false)` is a
+    /// 430 and `None` means the adapter cannot perform a discard read.
+    async fn body_exists(&mut self, _message_id: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
     /// Asks whether the article is there and for the size the provider
     /// reports for it, with `how`. A session that has no such command
     /// asks with `STAT`: present, size unknown.

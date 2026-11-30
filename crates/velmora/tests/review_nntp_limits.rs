@@ -10,6 +10,8 @@ use velmora::nntp::{NntpClient, NntpConfig};
 enum Method {
     Article,
     Body,
+    HeadPresence,
+    BodyPresence,
     Raw,
 }
 
@@ -21,6 +23,14 @@ async fn read(
     match method {
         Method::Article => client.article_to("a@x", out).await,
         Method::Body => client.body_to("a@x", out).await,
+        Method::HeadPresence => {
+            assert_eq!(client.head_exists("a@x").await?, Some(true));
+            Ok(())
+        }
+        Method::BodyPresence => {
+            assert!(client.body_exists("a@x").await?);
+            Ok(())
+        }
         Method::Raw => {
             assert_eq!(client.raw_command("XTEST").await?.code, 222);
             client.raw_dot_block(out).await
@@ -31,6 +41,7 @@ async fn read(
 fn reply(method: Method, body: &[u8]) -> Vec<u8> {
     let mut bytes = match method {
         Method::Article => b"220 1 <a@x>\r\n".to_vec(),
+        Method::HeadPresence => b"221 1 <a@x>\r\n".to_vec(),
         _ => b"222 1 <a@x>\r\n".to_vec(),
     };
     bytes.extend_from_slice(body);
@@ -49,14 +60,22 @@ async fn exact_cap_including_crlf_accepts_prefilled_destination_and_unstuffed_do
         max_article_bytes: 8,
         ..NntpConfig::default()
     };
-    for method in [Method::Article, Method::Body, Method::Raw] {
+    for method in [
+        Method::Article,
+        Method::Body,
+        Method::HeadPresence,
+        Method::BodyPresence,
+        Method::Raw,
+    ] {
         for chunk in [1, 4096] {
             // Nine wire bytes, eight output bytes: ".a\r\nbb\r\n".
             let (mut client, _) =
                 support::connect(&reply(method, b"..a\r\nbb\r\n"), chunk, &config).await;
             let mut out = b"existing bytes longer than the per-article cap:".to_vec();
             let mut expected = out.clone();
-            expected.extend_from_slice(b".a\r\nbb\r\n");
+            if !matches!(method, Method::HeadPresence | Method::BodyPresence) {
+                expected.extend_from_slice(b".a\r\nbb\r\n");
+            }
             read(method, &mut client, &mut out).await.unwrap();
             assert_eq!(out, expected, "{method:?}, chunk {chunk}");
             assert_eq!(client.stat("next@x").await.unwrap(), 9);
@@ -70,7 +89,13 @@ async fn cap_plus_one_rejects_and_leaves_every_entrypoint_unusable() {
         max_article_bytes: 8,
         ..NntpConfig::default()
     };
-    for method in [Method::Article, Method::Body, Method::Raw] {
+    for method in [
+        Method::Article,
+        Method::Body,
+        Method::HeadPresence,
+        Method::BodyPresence,
+        Method::Raw,
+    ] {
         for chunk in [1, 4096] {
             // The final CRLF makes this nine bytes, not seven.
             let (mut client, trace) =
@@ -88,6 +113,7 @@ async fn cap_plus_one_rejects_and_leaves_every_entrypoint_unusable() {
             assert!(client.stat("next@x").await.is_err());
             assert!(client.article_to("next@x", &mut next).await.is_err());
             assert!(client.body_to("next@x", &mut next).await.is_err());
+            assert!(client.body_exists("next@x").await.is_err());
             assert!(client.fetch_many(&["next@x"]).await.is_err());
             assert!(client.raw_command("DATE").await.is_err());
             assert!(client.raw_dot_block(&mut next).await.is_err());

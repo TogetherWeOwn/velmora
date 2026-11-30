@@ -1011,8 +1011,9 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
     confirms: &mut StatConfirms,
     budget: &ByteBudget,
 ) -> core::result::Result<Option<bool>, Stop> {
-    // Reserve space for one dot block. Never wait for memory with the
-    // connection open: a later run can retry the still-due check.
+    // HEAD and BODY presence reads drain the bounded reply. Keep the
+    // socket charge, with no full reply buffer, and never wait for memory
+    // with a live connection.
     let Some(_charge) = budget.try_charge_job(COLD_SOCKET_BYTES) else {
         return Ok(None);
     };
@@ -1042,11 +1043,9 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
         if !confirms.take(clock.now()) {
             return Ok(None);
         }
-        let mut wire = Vec::new();
-        let found = crate::trace::observe_wire(clock, client.body(id, &mut wire))
+        crate::trace::observe_wire(clock, client.body_exists(id))
             .await
-            .map_err(Stop::Session)?;
-        Ok(Some(found == BodyOutcome::Found))
+            .map_err(Stop::Session)
     }
     .await;
     match result {

@@ -154,6 +154,13 @@ impl NntpSession for WorkerSession {
         .await
     }
 
+    async fn body_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
+        within_call(self.1.call_secs(), async {
+            Ok(Some(self.0.body_exists(message_id).await?))
+        })
+        .await
+    }
+
     async fn size(&mut self, message_id: &str, how: SizeCommand) -> Result<SizeOutcome> {
         let call = velmora_bridge::post::stored_size(&mut self.0, message_id, how);
         within_call(self.1.call_secs(), call).await

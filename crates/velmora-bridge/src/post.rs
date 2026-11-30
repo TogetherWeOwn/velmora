@@ -279,6 +279,10 @@ impl<T: Transport> NntpSession for NntpClient<T> {
         Ok(NntpClient::head_exists(self, message_id).await?)
     }
 
+    async fn body_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
+        Ok(Some(NntpClient::body_exists(self, message_id).await?))
+    }
+
     async fn size(&mut self, message_id: &str, how: SizeCommand) -> Result<SizeOutcome> {
         stored_size(self, message_id, how).await
     }
