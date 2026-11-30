@@ -438,7 +438,6 @@ mod tests {
             generation: GenerationId::new("g_1"),
             stage,
             at: velmora_bridge::UnixMs(1),
-            additional_extents: Vec::new(),
         }
     }
 
@@ -728,7 +727,6 @@ mod tests {
                 generation,
                 stage: OutboxStage::Post,
                 at: velmora_bridge::UnixMs(1),
-                additional_extents: Vec::new(),
             };
             let target = lane(&job, shards);
             assert_eq!(lane(&wake, shards), target);

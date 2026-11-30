@@ -287,7 +287,6 @@ impl Fx {
             release_at_verify: false,
             verify_delay_secs: VERIFY_DELAY_SECS,
             post_sockets: 4,
-            post_batch_size: 1,
             cold_sockets: 4,
             propagation_grace_secs: 21_600,
             newsgroups: vec!["alt.binaries.test".to_string()],
@@ -1836,7 +1835,6 @@ impl Obj {
             generation: self.generation.clone(),
             stage,
             at,
-            additional_extents: Vec::new(),
         }
     }
 }
@@ -1974,62 +1972,6 @@ async fn a_wake_up_cannot_release_early() {
     assert_eq!(fx.bridge.run_job(&other).await, JobOutcome::Ack);
     assert!(fx.bridge.jobs.take().is_empty());
     assert_eq!(fx.dump().await, before);
-}
-
-#[tokio::test]
-async fn an_early_verify_envelope_is_forwarded_whole() {
-    let fx = Fx::new().await;
-    let wake = Job::Wake {
-        v: JOB_VERSION,
-        extent: ExtentId::mint([1; 13]),
-        generation: GenerationId::mint(T0, [2; 8]),
-        stage: OutboxStage::Verify,
-        at: T0.plus_secs(30),
-        additional_extents: vec![ExtentId::mint([3; 13])],
-    };
-    let calls = fx.bridge.catalog.sql.calls.get();
-    assert_eq!(fx.bridge.run_job(&wake).await, JobOutcome::Ack);
-    assert_eq!(fx.bridge.catalog.sql.calls.get(), calls);
-    let sent = fx.bridge.jobs.take();
-    assert_eq!(sent.len(), 1);
-    assert_eq!((&sent[0].job, sent[0].delay_secs), (&wake, 30));
-}
-
-#[tokio::test]
-async fn a_slow_group_member_flushes_its_verify_wake_before_retry() {
-    let fx = Fx::new().await;
-    let bucket = fx.bucket("scratch", true).await;
-    let first = fx.put(&bucket, "slow", b"fixture").await;
-    let wake = Job::Wake {
-        v: JOB_VERSION,
-        extent: first.extent.clone(),
-        generation: first.generation.clone(),
-        stage: OutboxStage::Post,
-        at: T0,
-        additional_extents: vec![ExtentId::mint([3; 13])],
-    };
-    let attempts = Cell::new(0);
-    let outcome = fx
-        .bridge
-        .deliver_job(&wake, T0, |job, wakes| {
-            let fx = &fx;
-            let attempts = &attempts;
-            async move {
-                attempts.set(attempts.get() + 1);
-                let outcome = fx.bridge.run_attempt(&job, wakes.as_deref()).await;
-                fx.clock
-                    .advance_ms(velmora_bridge::jobtable::JOB_GROUP_START_MS);
-                outcome
-            }
-        })
-        .await;
-    assert!(matches!(outcome, JobOutcome::Retry { .. }));
-    assert_eq!(attempts.get(), 1);
-    assert_eq!(fx.outbox(&first, "stage").await, "verify");
-    let sent = fx.bridge.jobs.take();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].job, first.job(OutboxStage::Verify));
-    assert_eq!(sent[0].delay_secs, 0);
 }
 
 /// The dispatcher alone (every wake-up lost) against 5,000 verified
