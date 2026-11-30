@@ -1098,6 +1098,28 @@ does not deploy. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 
+### Console downloads
+
+Console download links are off by default. Before enabling them, verify the
+console's production service binding to `MgmtEntry`, set `VELMORA_MGMT_ENTRY=on`,
+and configure a customer S3 host in `VELMORA_S3_HOSTS`. The first customer host
+must use HTTPS on a custom domain and serve uploaded HTML and SVG with a
+sandbox CSP and `X-Content-Type-Options: nosniff`.
+
+Set `VELMORA_MGMT_OBJECTS_PRESIGN=true` in the GitHub Actions `production`
+environment and follow the switch-only deploy procedure above. Read the
+`console downloads in the generated config: on` log line and confirm the
+serving version carries `MGMT_OBJECTS_PRESIGN="true"`. Use the console's
+service binding to issue a link for a test object and verify that it downloads
+from the customer host.
+
+To stop issuing links, unset `VELMORA_MGMT_OBJECTS_PRESIGN` or set it to
+`false` and follow the same procedure. Confirm the log reports `off` and
+the serving version omits the binding. Existing links expire within 900
+seconds. To retire them immediately, use `DELETE /_admin/keys/<id>` for the
+affected tenant's internal key. Do not create a Worker secret named
+`MGMT_OBJECTS_PRESIGN`.
+
 ## Client settings
 
 For browser uploads on a CORS-enabled endpoint, see [S3 bucket CORS](../../../docs/s3-compatibility.md).

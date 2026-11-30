@@ -333,6 +333,10 @@ async fn only_a_presigned_get_of_an_owned_object_is_authorized() {
             presign_request_for_ttl(&signer, rig.now(), Method::Get, path, extra, CUSTOMER, 900);
         rig.send(req).await.expect_error(403, "AccessDenied");
     }
+    for method in [Method::Head, Method::Put, Method::Delete] {
+        let req = presign_request_for_ttl(&signer, rig.now(), method, path, &[], CUSTOMER, 900);
+        rig.send(req).await.expect(403);
+    }
 }
 
 #[tokio::test]

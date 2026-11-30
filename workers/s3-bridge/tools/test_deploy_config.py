@@ -1088,6 +1088,7 @@ class ManagementEntryTest(GeneratorCase):
 class ConsoleDownloadTest(GeneratorCase):
     switch = "VELMORA_MGMT_OBJECTS_PRESIGN"
     binding = "MGMT_OBJECTS_PRESIGN"
+    log = "console downloads in the generated config: "
     prerequisites = {
         "VELMORA_MGMT_ENTRY": "on",
         "VELMORA_S3_HOSTS": "s3.customer.example=customer",
@@ -1097,11 +1098,13 @@ class ConsoleDownloadTest(GeneratorCase):
         self.assertEqual(self.step.env.get(self.switch), f"vars.{self.switch}")
         _, baseline = self.ok(self.prerequisites)
         for value in ("", "false"):
-            _, written = self.ok({**self.prerequisites, self.switch: value})
+            out, written = self.ok({**self.prerequisites, self.switch: value})
             self.assertEqual(written, baseline)
-        _, written = self.ok({**self.prerequisites, self.switch: "true"})
+            self.assertIn(self.log + "off", out.splitlines())
+        out, written = self.ok({**self.prerequisites, self.switch: "true"})
         self.assertEqual(tomllib.loads(written.decode())["vars"][self.binding], "true")
         self.assertEqual(written.replace(b'\nMGMT_OBJECTS_PRESIGN = "true"\n', b"\n", 1), baseline)
+        self.assertIn(self.log + "on", out.splitlines())
 
     def test_opt_in_requires_management_and_a_customer_endpoint(self):
         for hosts, mgmt in (("", "on"), ("s3.legacy.example=legacy", "on"),

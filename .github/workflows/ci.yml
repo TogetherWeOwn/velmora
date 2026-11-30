@@ -1377,6 +1377,7 @@ jobs:
           settings = ", ".join(f"{name}={value}" for name, value in scrub_vars) or "none (scrub off, eviction on)"
           print(f"scrub and fence settings in the generated config: {settings}")
           print(f"management entry in the generated config: {mgmt or 'off (unset)'}")
+          print(f"console downloads in the generated config: {'on' if presign == 'true' else 'off'}")
           print(f"record layout in the generated config: {layout}")
           class_list = f" ({','.join(classes)})" if classes else ""
           print(f"extra S3 hosts in the generated config: {len(classes)}{class_list}")
