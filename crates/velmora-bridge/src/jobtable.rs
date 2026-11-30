@@ -67,7 +67,12 @@ pub const JOB_QUIET_MS: i64 = 60_000;
 /// its own to go by: it renews its lease for as long as it runs.
 pub const JOB_WAIT_MS: i64 = 13 * 60 * 1000;
 
+/// Start grouped attempts in the first minute of the queue invocation.
+/// This leaves one minute to flush completed wakes after the last attempt.
+pub const JOB_GROUP_START_MS: i64 = 60_000;
+
 const _: () = assert!(JOB_WAIT_MS < JOB_MAX_AGE_MS - 2 * 60 * 1000);
+const _: () = assert!(JOB_GROUP_START_MS + JOB_WAIT_MS <= 14 * 60 * 1000);
 const _: () = assert!(JOB_BEAT_MS * 4 <= JOB_QUIET_MS);
 
 /// How a job ended for the invocation that waited for it
