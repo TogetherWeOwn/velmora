@@ -402,30 +402,6 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
-    /// `HEAD <message-id>` for presence. `Some(false)` is a `430` and
-    /// `None` means the command or feature is unsupported (500 or 503).
-    /// Correlate a `221` and consume its headers before reusing the session.
-    pub async fn head_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
-        validate_argument(message_id)?;
-        let reply = self.command(&format!("HEAD <{message_id}>")).await?;
-        match reply.code {
-            221 => {
-                if let Err(err) = parse_envelope(&reply.text, message_id) {
-                    self.transport.invalidate();
-                    return Err(err);
-                }
-                self.transport
-                    .read_dot_block(&mut Vec::new())
-                    .await
-                    .map_err(Error::Io)?;
-                Ok(Some(true))
-            }
-            430 => Ok(Some(false)),
-            500 | 503 if !is_limit_reply(&reply.text) => Ok(None),
-            _ => Err(self.classify(&reply, message_id)),
-        }
-    }
-
     /// `ARTICLE <message-id>`: appends the raw article (headers + body) to
     /// `out`. The `220` envelope is correlated with the requested article
     /// before any byte is read: a rejection appends nothing and invalidates

@@ -286,12 +286,6 @@ impl NntpSession for CountedSession {
         end(&self.slow);
         found
     }
-    async fn head_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
-        begin(&self.slow, "head");
-        let found = NntpSession::head_exists(self.client(), message_id).await;
-        end(&self.slow);
-        found
-    }
     async fn size(&mut self, message_id: &str, how: SizeCommand) -> Result<SizeOutcome> {
         begin(&self.slow, "size");
         let found = NntpSession::size(self.client(), message_id, how).await;

@@ -454,10 +454,6 @@ pub trait NntpSession {
     }
     /// `false` = 430.
     async fn stat(&mut self, message_id: &str) -> Result<bool>;
-    /// `HEAD` presence: `Some(false)` is a 430, `None` is unsupported.
-    async fn head_exists(&mut self, _message_id: &str) -> Result<Option<bool>> {
-        Ok(None)
-    }
     /// Asks whether the article is there and for the size the provider
     /// reports for it, with `how`. A session that has no such command
     /// asks with `STAT`: present, size unknown.

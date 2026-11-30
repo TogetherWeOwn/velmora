@@ -16,8 +16,7 @@
 //! # A check
 //!
 //! - Each counting backbone has separate STAT and full read-back clocks.
-//!   STAT checks every article. A miss needs a 430 from HEAD on the same
-//!   connection, or from BODY when HEAD is unsupported. A full check
+//!   STAT checks every article without downloading its body. A full check
 //!   verifies every article and the assembled ciphertext on that backbone
 //!   alone, including the hashes of any parity articles.
 //! - Only a confirmed loss uses the multi-backbone cold reader to source
@@ -106,7 +105,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fetch::ProviderSession;
 use crate::fetch::{
-    cold_step_bytes, read_articles, scrub_stat, ColdFetch, ColdReader, ColdStats, StatConfirms,
+    ask_articles_together, cold_step_bytes, read_articles, ColdFetch, ColdReader, ColdStats,
 };
 use crate::jobtable::JOB_MAX_AGE_MS;
 use crate::plan::StoredPlan;
@@ -122,10 +121,6 @@ use crate::verify::{release_backbones, MISSING_BACKOFF_SECS, REVERIFY_SECS};
 
 /// Extents read from the due list per catalogue call.
 pub const SCRUB_PAGE: u32 = 8;
-
-/// Extra commands per run to confirm STAT misses. Each HEAD and BODY
-/// counts separately, with room for both on a full batch of articles.
-const STAT_CONFIRM_COMMANDS_PER_RUN: u32 = 2 * crate::ports::ASK_MANY as u32;
 
 /// The breaker trips when at least this many extents of a run lack
 /// articles on one backbone...
@@ -312,7 +307,6 @@ struct Walk<'w, 's, C: Catalog, N: NntpConnector, T: Clock> {
     completed_checks: bool,
     /// The copy-check sessions, kept from one extent to the next.
     stats: &'w mut Vec<ProviderSession<'s, C, N, T>>,
-    stat_confirms: StatConfirms,
     /// Providers that refused this run's login: not asked again in it.
     refused: Vec<String>,
     /// Backbones whose scheduled check could not finish in this run.
@@ -442,9 +436,7 @@ where
                 let now = self.clock.now();
                 // The lease only: the incidents and totals stay as they are.
                 let _ = self.catalog.scrub_free(token, now).await;
-                crate::trace::scrub_run(|| {
-                    "ended=stopped before the first extent stat_miss_head_hit=0".to_owned()
-                });
+                crate::trace::scrub_run(|| "ended=stopped before the first extent".to_owned());
                 return Err(e);
             }
         };
@@ -471,11 +463,6 @@ where
             deferred_checks: false,
             completed_checks: false,
             stats: &mut stats,
-            stat_confirms: StatConfirms {
-                remaining: STAT_CONFIRM_COMMANDS_PER_RUN,
-                deadline: started.plus_secs(self.cfg.scrub.run_secs),
-                head_hits: Default::default(),
-            },
             refused: Vec::new(),
             unavailable: Vec::new(),
             blocked_repins: 0,
@@ -490,7 +477,6 @@ where
         let mut body_blocked = core::mem::take(&mut walk.body_blocked);
         let mut clean = core::mem::take(&mut walk.clean);
         let no_copy_progress = !walk.completed_checks && walk.deferred_checks;
-        let head_hits = core::mem::take(&mut walk.stat_confirms.head_hits);
         ProviderSession::close_all(stats).await;
         reader.close().await;
         run.ended = ended;
@@ -525,8 +511,7 @@ where
         crate::trace::scrub_run(|| {
             format!(
                 "checked={} ok={} suspect={} repaired={} unrecoverable={} stalled={} \
-                 bytes={} refetched={} ended={} ms={} stat_miss_head_hit={} \
-                 stat_miss_head_hit_by_backbone={head_hits:?}",
+                 bytes={} refetched={} ended={} ms={}",
                 run.checked,
                 run.ok,
                 run.suspect,
@@ -536,8 +521,7 @@ where
                 run.bytes_read,
                 run.refetched,
                 run.ended.as_str(),
-                now.0 - started.0,
-                head_hits.values().sum::<u32>(),
+                now.0 - started.0
             )
         });
         Ok(Some(run))
@@ -1490,8 +1474,16 @@ where
             } else {
                 None
             };
-            let full = check.full.then_some((extent, walk.sample_week));
-            let answer = self.presence(&holder, walk, plan, providers, full).await;
+            let answer = self
+                .presence(
+                    &holder,
+                    walk.stats,
+                    &mut walk.refused,
+                    plan,
+                    providers,
+                    check.full.then_some((extent, walk.sample_week)),
+                )
+                .await;
             let now = self.clock.now();
             match answer {
                 Ok(Presence::Complete { intact, bytes }) => {
@@ -1602,20 +1594,14 @@ where
     async fn presence<'s>(
         &'s self,
         holder: &str,
-        walk: &mut Walk<'_, 's, C, N, T>,
+        stats: &mut Vec<ProviderSession<'s, C, N, T>>,
+        refused: &mut Vec<String>,
         plan: &[ArticleRow],
         providers: &[&'s ProviderConfig],
         // A full read of the extent, and the week of the sample's count
         // that read must begin within.
         full: Option<(&ExtentRow, Option<i64>)>,
     ) -> core::result::Result<Presence, Halt> {
-        let Walk {
-            stats,
-            refused,
-            stat_confirms,
-            ..
-        } = walk;
-        let stats = &mut **stats;
         let now = self.clock.now();
         // The run's sessions sit unused while the pool is read: they are
         // ended if the first of their slots would run out first, as in
@@ -1742,20 +1728,15 @@ where
                             return Ok(Presence::Unread);
                         }
                         let checked = match full {
-                            None => scrub_stat(&mut session, &rows, stat_confirms, &self.budget)
+                            None => ask_articles_together(&mut session, None, &rows, None)
                                 .await
-                                .map(|found| match found {
-                                    Some(intact) => Presence::Complete { intact, bytes: 0 },
-                                    None => Presence::Unknown,
-                                }),
-                            Some((extent, _)) => Self::body_copy(&mut session, extent, &rows)
-                                .await
-                                .map(|(intact, bytes)| Presence::Complete { intact, bytes }),
+                                .map(|tally| (tally.ok as usize == rows.len(), 0)),
+                            Some((extent, _)) => Self::body_copy(&mut session, extent, &rows).await,
                         };
                         match checked {
-                            Ok(presence) => {
+                            Ok((intact, bytes)) => {
                                 stats.push(session);
-                                return Ok(presence);
+                                return Ok(Presence::Complete { intact, bytes });
                             }
                             // A kept session whose slot expired: a new one.
                             Err(Stop::NoPermit) if reused => {

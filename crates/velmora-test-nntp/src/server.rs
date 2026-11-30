@@ -117,9 +117,6 @@ struct Spool {
     drop_logins: usize,
     /// While true, `STAT` answers `430` for articles in the `POST` spool.
     stat_lag: bool,
-    /// Runtime override for HEAD replies, including for missing articles.
-    head_reply: Option<u16>,
-    head_requests: usize,
     /// While true, `BODY` answers `430` for articles in the `POST` spool
     /// although `STAT` finds them.
     body_gone: bool,
@@ -167,8 +164,6 @@ impl Shared {
             drop_stats: 0,
             drop_logins: 0,
             stat_lag: false,
-            head_reply: None,
-            head_requests: 0,
             body_gone: false,
             late_bodies: 0,
             limit_482: false,
@@ -378,15 +373,6 @@ impl TestNntpServer {
     /// serves them (a provider whose `STAT` lags right after a `POST`).
     pub async fn set_stat_lag(&self, lag: bool) {
         self.shared.spool.lock().await.stat_lag = lag;
-    }
-
-    /// Return this status for HEAD regardless of the article's presence.
-    pub async fn set_head_reply(&self, code: u16) {
-        self.shared.spool.lock().await.head_reply = Some(code);
-    }
-
-    pub async fn head_requests(&self) -> usize {
-        self.shared.spool.lock().await.head_requests
     }
 
     /// Whether the size in `HEAD` is given as `X-Received-Bytes:`, the
@@ -744,19 +730,6 @@ async fn handle_connection(
             "ARTICLE" | "BODY" | "HEAD" | "STAT" => {
                 if !check_auth(&shared.config, &authed, &mut writer).await {
                     continue;
-                }
-                if cmd == "HEAD" {
-                    let reply = {
-                        let mut spool = shared.spool.lock().await;
-                        spool.head_requests += 1;
-                        spool.head_reply
-                    };
-                    if let Some(code) = reply {
-                        let _ = writer
-                            .write_all(format!("{code} Test reply\r\n").as_bytes())
-                            .await;
-                        continue;
-                    }
                 }
                 // Fixture corpus first, then the per-instance POST spool;
                 // hidden IDs answer 430 as if missing (propagation gaps).
