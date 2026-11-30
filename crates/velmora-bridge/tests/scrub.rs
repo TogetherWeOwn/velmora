@@ -7,7 +7,8 @@
 mod nntp_support;
 mod service_support;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use nntp_support::{dial, nntp_config, TcpConnector, PASS, USER};
 use service_support::*;
@@ -604,9 +605,25 @@ async fn stat_miss_confirmation_falls_back_to_body_only_when_head_is_unsupported
             beta.set_stat_lag(true).await;
         }
         let before = w.bridge().nntp.connects_to("p1");
+        let hooked = Rc::new(Cell::new(false));
+        nntp_support::before_body({
+            let hooked = hooked.clone();
+            move |provider, _| {
+                if provider != "p1" {
+                    return None;
+                }
+                let hooked = hooked.clone();
+                Some(Box::pin(async move { hooked.set(true) }))
+            }
+        });
 
         let run = w.scrub().await;
+        nntp_support::before_body(|_, _| None);
 
+        assert!(
+            hooked.get(),
+            "confirmation BODY must await the fixture hook"
+        );
         assert_eq!(run.suspect, u32::from(missing));
         assert_eq!(w.result(&o).await, expected);
         assert_eq!(stat_loss(&w, &o).await == "NULL", !missing);

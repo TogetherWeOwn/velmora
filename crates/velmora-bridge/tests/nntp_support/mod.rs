@@ -225,6 +225,17 @@ impl CountedSession {
     fn client(&mut self) -> &mut NntpClient<NativeTlsTransport> {
         self.inner.as_mut().expect("session in use after quit")
     }
+
+    async fn wait_before_body(&self, message_id: &str) {
+        let wait = BEFORE_BODY.with(|g| {
+            g.borrow_mut()
+                .as_mut()
+                .and_then(|f| f(&self.provider, message_id))
+        });
+        if let Some(wait) = wait {
+            wait.await;
+        }
+    }
 }
 
 impl NntpSession for CountedSession {
@@ -274,14 +285,7 @@ impl NntpSession for CountedSession {
     }
     async fn body(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<BodyOutcome> {
         begin(&self.slow, "body");
-        let wait = BEFORE_BODY.with(|g| {
-            g.borrow_mut()
-                .as_mut()
-                .and_then(|f| f(&self.provider, message_id))
-        });
-        if let Some(wait) = wait {
-            wait.await;
-        }
+        self.wait_before_body(message_id).await;
         let found = NntpSession::body(self.client(), message_id, out).await;
         end(&self.slow);
         found
@@ -294,6 +298,7 @@ impl NntpSession for CountedSession {
     }
     async fn body_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
         begin(&self.slow, "body");
+        self.wait_before_body(message_id).await;
         let found = NntpSession::body_exists(self.client(), message_id).await;
         end(&self.slow);
         found
