@@ -1250,7 +1250,7 @@ async fn cold_get_waits_for_the_first_put_before_exposing_the_body() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cold_get_can_fill_the_next_extent_while_the_first_put_waits() {
-    use futures_util::future::FutureExt;
+    use futures_util::future::{select, Either, FutureExt};
     use tokio::sync::oneshot;
 
     tokio::task::LocalSet::new()
@@ -1276,12 +1276,17 @@ async fn cold_get_can_fill_the_next_extent_while_the_first_put_waits() {
                 &[],
                 Vec::new(),
             );
-            let mut handle = Box::pin(Rc::clone(&rig.bridge).handle(req.into_request()));
-            assert!(handle.as_mut().now_or_never().is_none());
-            eventually("the second extent was filled beside the first", || {
-                cached(rig, &extents[1])
-            })
-            .await;
+            // Keep polling the request while waiting: a PostgreSQL
+            // catalogue needs the request driven before it starts any fill.
+            let handle = Box::pin(Rc::clone(&rig.bridge).handle(req.into_request()));
+            let second_filled = Box::pin(eventually(
+                "the second extent was filled beside the first",
+                || cached(rig, &extents[1]),
+            ));
+            let mut handle = match select(handle, second_filled).await {
+                Either::Left(_) => panic!("GET responded while its first cache put was pending"),
+                Either::Right(((), handle)) => handle,
+            };
             assert!(!cached(rig, &extents[0]));
             assert!(handle.as_mut().now_or_never().is_none());
             finish.send(()).unwrap();
