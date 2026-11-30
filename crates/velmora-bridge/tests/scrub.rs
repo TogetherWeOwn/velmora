@@ -6293,6 +6293,36 @@ async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
     );
 }
 
+/// A protected cold fill remains reclaimable after a backbone retires.
+#[tokio::test(flavor = "current_thread")]
+async fn eviction_reclaims_a_protected_cold_fill_without_deleting_safety() {
+    let mut w = world().await;
+    let o = w.released("a", 166).await;
+    let key = o.extent.safety_key();
+    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
+    let size = cipher.len() as u64;
+    usenet_only(&w, &o).await;
+    cfg_mut(&mut w).providers[1].release = false;
+    read_cold(&w, &o, "a").await;
+    cfg_mut(&mut w).hot_cap_bytes = size;
+
+    // A counted blob without a checked digest cannot back eviction.
+    assert!(w.bridge().safety.forget_digest(&key));
+    assert_eq!(w.bridge().evict_batch(0).await.unwrap(), 0);
+    assert!(w.bridge().cache.contains(&o.extent.cache_key()));
+    put_safety_copy(&w, &o, "a", cipher.clone()).await;
+
+    let c = &w.bridge().catalog;
+    assert_eq!(c.evictable_bytes().await.unwrap(), size * 2);
+    assert_eq!(w.bridge().evict_batch(0).await.unwrap(), size);
+    assert_eq!(c.evictable_bytes().await.unwrap(), size);
+    assert!(!w.bridge().cache.contains(&o.extent.cache_key()));
+    assert_eq!(
+        w.bridge().safety.stored(&key).map(|blob| blob.bytes),
+        Some(cipher)
+    );
+}
+
 /// A failed safety write prevents both the cache fill and the GET. The
 /// next read can retry the fill.
 #[tokio::test(flavor = "current_thread")]

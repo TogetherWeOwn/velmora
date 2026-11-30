@@ -371,6 +371,7 @@ impl Hot {
             cache_bytes: self.num(extent, "hot_cache_bytes").unwrap() as u64,
             seq: self.num(extent, "evict_seq").unwrap() as u64,
             pinned: state == "held" || state == "releasing",
+            keep_released_safety: false,
         }
     }
 

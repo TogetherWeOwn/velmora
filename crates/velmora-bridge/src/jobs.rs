@@ -846,7 +846,7 @@ where
             (None, _) => stored,
         };
         let (rule, counting) = self.evict_rule();
-        let window = self
+        let mut window = self
             .catalog
             // A marker's step evicts nothing: the whole window is its, not
             // only as far as a batch of rows that may go.
@@ -907,7 +907,12 @@ where
                 // counted, and its bytes are no longer part of what this
                 // drain has to free: they would make it take other copies.
                 if !present? {
-                    excess = excess.saturating_sub(self.forget_gone_fill(&kept.row).await?);
+                    let forgotten = self.forget_gone_fill(&kept.row).await?;
+                    excess = excess.saturating_sub(forgotten);
+                    if forgotten > 0 {
+                        // Its cache-only candidate now has a stale claim.
+                        window.rows.retain(|row| row.extent != kept.row.extent);
+                    }
                     continue;
                 }
                 if !kept.promote {
@@ -1220,29 +1225,21 @@ where
         if !self.catalog.begin_evict(row).await? {
             return Ok(Evicted::Contended);
         }
-        if row.pinned {
-            // The cache fill of a pinned extent may be its only R2 copy
-            // until its safety copy is in place (a repair that could not
-            // write it yet, or other bytes under the key): checked after
-            // the claim, by what the store checked at the put, and then
-            // the claim again. The scrub moves the sequence before it
-            // deletes a safety object, and never deletes one whose digest
-            // the store checked, so the copy found here is still there
-            // when the fill goes.
+        if row.cache_only() {
+            // A cache-only claim needs a verified safety blob and a
+            // fresh sequence after that check. The scrub moves the
+            // sequence before removing a safety blob and retains a
+            // matching blob with an R2-checked digest.
             if !self.safety_in_place(&row.extent).await? {
                 return Ok(Evicted::Kept);
             }
-            if self.catalog.evict_safety_still_ok(row, None).await? == EvictCheck::Moved {
-                return Ok(Evicted::Contended);
+            let counting = counting.filter(|_| row.keep_released_safety);
+            match self.catalog.evict_safety_still_ok(row, counting).await? {
+                EvictCheck::Moved => return Ok(Evicted::Contended),
+                EvictCheck::Keep if row.keep_released_safety => return Ok(Evicted::Kept),
+                _ => {}
             }
-        }
-        // Both keys go whatever the counts say, so a copy the catalogue
-        // did not count goes too. The one exception is the safety copy of
-        // a pinned extent, which is not part of the claim.
-        // The safety copy only if nothing pinned the extent again since
-        // the begin (the scrub re-pins a released extent and puts its
-        // copy back) and, with the scrub on, no loss of it is on record.
-        if !row.pinned {
+        } else {
             // Re-pinned since the begin, or, with the scrub on, a loss of
             // the extent was recorded after the listing: either R2 copy
             // may be what the repair needs (the cache fill can be the
@@ -1256,15 +1253,20 @@ where
                 EvictCheck::Keep => return Ok(Evicted::Kept),
                 EvictCheck::Moved => return Ok(Evicted::Contended),
             }
-        }
-        if !row.pinned {
             delete_blob(&self.safety, &row.extent.safety_key()).await?;
         }
         delete_blob(&self.cache, &row.extent.cache_key()).await?;
         // `false`: a cold read refilled the cache, or another eviction
         // took the extent, since `begin_evict`. The counts stand, and
         // what this drain still has to evict is no longer known.
-        Ok(match self.catalog.finish_evict(row).await? {
+        let finished = if row.keep_released_safety {
+            self.catalog
+                .hot_forget(&row.extent, row.seq.saturating_add(1), false, true)
+                .await?
+        } else {
+            self.catalog.finish_evict(row).await?
+        };
+        Ok(match finished {
             true => Evicted::Freed(row.evictable_bytes()),
             false => Evicted::Contended,
         })
