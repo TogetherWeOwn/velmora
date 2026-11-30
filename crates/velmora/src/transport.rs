@@ -81,28 +81,22 @@ pub struct BufferedTransport<T: Transport> {
 /// a call out of the runtime (a Workers socket).
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Borrow-safe cancellation cleanup for [`BufferedTransport::read_dot_block`].
-///
-/// The guard owns both mutable borrows for the duration of the dot-block
-/// read, so every line append goes through it. If the read completes, the
-/// caller disarms the guard and keeps the output. If the inner operation
-/// returns `Err` or the awaiting future is dropped after its first poll, the
-/// guard is still armed when it is dropped and restores the caller's original
-/// output prefix while poisoning the connection. The guard is only created
-/// after the first poll starts running the `async` body, so dropping the
-/// future before its first poll performs no cleanup and causes no false
-/// poisoning. No `unsafe` code, protocol changes, or read-line redesign.
+/// Cleans up a cancelled or failed collected or discarded dot-block read.
+/// For a collected read, the guard also restores the original output prefix.
+/// The guard is created on the first poll and disarmed only after the
+/// terminator, so dropping an unpolled future leaves the stream untouched.
 struct DotBlockCancelGuard<'a, T: Transport> {
     transport: &'a mut BufferedTransport<T>,
-    out: &'a mut Vec<u8>,
-    start: usize,
+    out: Option<(&'a mut Vec<u8>, usize)>,
     armed: bool,
 }
 
 impl<T: Transport> Drop for DotBlockCancelGuard<'_, T> {
     fn drop(&mut self) {
         if self.armed {
-            self.out.truncate(self.start);
+            if let Some((out, start)) = &mut self.out {
+                out.truncate(*start);
+            }
             self.transport.invalidate();
         }
     }
@@ -136,6 +130,7 @@ impl<T: Transport> Drop for InvalidateOnDrop<'_, T> {
 
 impl<T: Transport> DotBlockCancelGuard<'_, T> {
     async fn run(&mut self) -> io::Result<()> {
+        let mut remaining = self.transport.max_article_bytes;
         loop {
             // The cancel guard already covers this await: an error or a
             // dropped future rolls `out` back and poisons the connection.
@@ -149,18 +144,17 @@ impl<T: Transport> DotBlockCancelGuard<'_, T> {
             } else {
                 line
             };
-            let remaining = self
-                .transport
-                .max_article_bytes
-                .saturating_sub(self.out.len() - self.start);
-            if content.len() + 2 > remaining {
+            let Some(next) = remaining.checked_sub(content.len() + 2) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     ARTICLE_LIMIT_ERROR,
                 ));
+            };
+            remaining = next;
+            if let Some((out, _)) = &mut self.out {
+                out.extend_from_slice(content);
+                out.extend_from_slice(b"\r\n");
             }
-            self.out.extend_from_slice(content);
-            self.out.extend_from_slice(b"\r\n");
         }
     }
 }
@@ -304,12 +298,24 @@ impl<T: Transport> BufferedTransport<T> {
     /// poisoning; dropping before the first poll runs no code and leaves the
     /// connection untouched.
     pub async fn read_dot_block(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.consume_dot_block(Some(out)).await
+    }
+
+    /// Consumes a complete bounded dot-block without collecting its contents.
+    /// Like a collected read, an error or cancellation invalidates the stream.
+    pub(crate) async fn discard_dot_block(&mut self) -> io::Result<()> {
+        self.consume_dot_block(None).await
+    }
+
+    async fn consume_dot_block(&mut self, out: Option<&mut Vec<u8>>) -> io::Result<()> {
         self.ensure_usable()?;
-        let start = out.len();
+        let out = out.map(|buffer| {
+            let start = buffer.len();
+            (buffer, start)
+        });
         let mut guard = DotBlockCancelGuard {
             transport: self,
             out,
-            start,
             armed: true,
         };
         let result = guard.run().await;

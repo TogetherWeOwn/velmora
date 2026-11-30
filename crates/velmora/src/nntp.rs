@@ -402,6 +402,30 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
+    /// `HEAD <message-id>` for presence. `Some(false)` is a `430` and
+    /// `None` means the command or feature is unsupported (500 or 503).
+    /// Correlate a `221` and consume its headers before reusing the session.
+    pub async fn head_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
+        validate_argument(message_id)?;
+        let reply = self.command(&format!("HEAD <{message_id}>")).await?;
+        match reply.code {
+            221 => {
+                if let Err(err) = parse_envelope(&reply.text, message_id) {
+                    self.transport.invalidate();
+                    return Err(err);
+                }
+                self.transport
+                    .discard_dot_block()
+                    .await
+                    .map_err(Error::Io)?;
+                Ok(Some(true))
+            }
+            430 => Ok(Some(false)),
+            500 | 503 if !is_limit_reply(&reply.text) => Ok(None),
+            _ => Err(self.classify(&reply, message_id)),
+        }
+    }
+
     /// `ARTICLE <message-id>`: appends the raw article (headers + body) to
     /// `out`. The `220` envelope is correlated with the requested article
     /// before any byte is read: a rejection appends nothing and invalidates
@@ -428,6 +452,20 @@ impl<T: Transport> NntpClient<T> {
     /// any byte is read, and a rejection appends nothing and invalidates
     /// the connection.
     pub async fn body_to(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<()> {
+        self.receive_body(message_id, Some(out)).await
+    }
+
+    /// Confirms presence by draining a bounded BODY response. The contents
+    /// are discarded, and the connection can be reused only after the terminator.
+    pub async fn body_exists(&mut self, message_id: &str) -> Result<bool> {
+        match self.receive_body(message_id, None).await {
+            Ok(()) => Ok(true),
+            Err(Error::ArticleNotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn receive_body(&mut self, message_id: &str, out: Option<&mut Vec<u8>>) -> Result<()> {
         validate_argument(message_id)?;
         let reply = self.command(&format!("BODY <{message_id}>")).await?;
         match reply.code {
@@ -436,7 +474,11 @@ impl<T: Transport> NntpClient<T> {
                     self.transport.invalidate();
                     return Err(err);
                 }
-                self.transport.read_dot_block(out).await.map_err(Error::Io)
+                match out {
+                    Some(out) => self.transport.read_dot_block(out).await,
+                    None => self.transport.discard_dot_block().await,
+                }
+                .map_err(Error::Io)
             }
             _ => Err(self.classify(&reply, message_id)),
         }
