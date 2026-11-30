@@ -183,6 +183,7 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
             catalog: &rig.bridge.catalog,
             safety: &rig.bridge.safety,
             maintenance: rig.bridge.cfg.maintenance,
+            presign: None,
         };
         let got = admit(&plane, &hashes, req.into_request()).await;
         assert!(got.is_ok(), "{token}");

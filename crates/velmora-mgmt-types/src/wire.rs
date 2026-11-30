@@ -624,8 +624,9 @@ pub enum PresignOp {
 }
 
 /// `POST …/objects/presign`. Each call mints a new URL, and no URL is
-/// ever stored, so it takes no `Idempotency-Key`. The acting principal
-/// needs a grant on the bucket.
+/// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
+/// to the tenant. The URL is signed with the tenant's internal key and
+/// redeems against that key's current access to the object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {

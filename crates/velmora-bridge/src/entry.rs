@@ -58,9 +58,19 @@ pub const S3_KEY_PREFIX: &str = "AKVL";
 pub const APP_PASSWORD_PREFIX: &str = "APVL";
 
 /// Id prefix reserved for a tenant's internal key, which velmora alone
-/// holds to sign presigned URLs (not minted yet). No route of the management plane
-/// lists, counts, reads, changes or revokes a key with it.
+/// holds to sign presigned URLs. Tenant key routes do not list, count,
+/// read, change or revoke these keys.
 pub const INTERNAL_KEY_PREFIX: &str = "AIVL";
+
+pub(crate) fn is_internal_key(access_key_id: &str) -> bool {
+    access_key_id.starts_with(INTERNAL_KEY_PREFIX)
+}
+
+/// Longest validity of an internal key's presigned download URL.
+pub(crate) const INTERNAL_PRESIGN_MAX_S: u32 = 900;
+
+#[cfg(feature = "tenancy-catalogue")]
+const _: () = assert!(INTERNAL_PRESIGN_MAX_S == velmora_mgmt_types::wire::MAX_PRESIGN_EXPIRES_S);
 
 /// What a credential is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

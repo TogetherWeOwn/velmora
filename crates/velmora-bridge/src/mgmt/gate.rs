@@ -68,6 +68,13 @@ use crate::types::{Body, S3Request, Tenant, TenantState, TenantSuspensionMode};
 /// every call `503`. Any other value refuses the configuration.
 pub const SWITCH: &str = "MGMT_ENTRY";
 
+/// Separate opt-in for issuing new console download links.
+pub const PRESIGN_SWITCH: &str = "MGMT_OBJECTS_PRESIGN";
+
+pub fn presign_enabled(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
 /// The most bytes of a request target (path and query).
 pub const MAX_TARGET_BYTES: usize = 8 * 1024;
 
@@ -88,6 +95,8 @@ pub struct Plane<'a, C, B> {
     pub catalog: &'a C,
     pub safety: &'a B,
     pub maintenance: Maintenance,
+    /// S3 endpoint configuration, provided only when issuance is enabled.
+    pub presign: Option<&'a crate::config::BridgeConfig>,
 }
 
 /// The configuration of the entry point, read per request (vars and

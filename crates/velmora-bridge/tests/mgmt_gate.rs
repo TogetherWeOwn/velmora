@@ -92,6 +92,7 @@ impl Fx {
             catalog: &self.cat,
             safety: &self.safety,
             maintenance: *self.maintenance.borrow(),
+            presign: None,
         }
     }
 

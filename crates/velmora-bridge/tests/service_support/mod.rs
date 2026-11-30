@@ -1363,13 +1363,26 @@ pub fn presign_request(
     extra: &[(&str, &str)],
     host: &str,
 ) -> Req {
+    presign_request_for_ttl(signer, now, method, raw_path, extra, host, 3600)
+}
+
+pub fn presign_request_for_ttl(
+    signer: &Signer,
+    now: UnixMs,
+    method: Method,
+    raw_path: &str,
+    extra: &[(&str, &str)],
+    host: &str,
+    expires_s: u32,
+) -> Req {
     let (stamp, scope, key) = signer.scope(now);
     let credential = format!("{}/{scope}", signer.akid);
+    let expires = expires_s.to_string();
     let mut q: Vec<(String, String)> = [
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
         ("X-Amz-Credential", credential.as_str()),
         ("X-Amz-Date", stamp.as_str()),
-        ("X-Amz-Expires", "3600"),
+        ("X-Amz-Expires", expires.as_str()),
         ("X-Amz-SignedHeaders", "host"),
     ]
     .iter()

@@ -216,6 +216,9 @@ impl<S: Sql> SqlCatalog<S> {
         tenant: &str,
         akid: &str,
     ) -> Result<Option<MgmtKey>> {
+        if crate::entry::is_internal_key(akid) {
+            return Ok(None);
+        }
         let rows = self.sql.query(REVOKED, &[text(akid), text(tenant)]).await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);

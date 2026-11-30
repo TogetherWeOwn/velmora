@@ -31,6 +31,7 @@
 
 pub mod gate;
 mod keys;
+mod presign;
 pub mod route;
 mod routes;
 pub mod token;

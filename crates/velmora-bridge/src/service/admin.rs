@@ -1244,7 +1244,11 @@ async fn list_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
         .map(|k| {
             json!({
                 "access_key_id": k.access_key_id,
-                "kind": KeyKind::of(&k.access_key_id).as_str(),
+                "kind": if crate::entry::is_internal_key(&k.access_key_id) {
+                    "internal"
+                } else {
+                    KeyKind::of(&k.access_key_id).as_str()
+                },
                 "status": k.status.as_str(),
                 "created_at": k.created_at.0,
                 "grants": k.grants.iter().map(|(bucket, perm)| json!({
@@ -1284,6 +1288,17 @@ async fn put_grant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
         .await
         .or_internal()?
         .ok_or_else(no_bucket)?;
+    if crate::entry::is_internal_key(akid) {
+        return if bridge.catalog.access_key_exists(akid).await.or_internal()? {
+            Err(fail(
+                400,
+                "InvalidArgument",
+                "Internal key grants cannot be changed.",
+            ))
+        } else {
+            Err(no_access_key())
+        };
+    }
     match bridge
         .catalog
         .put_grant_if_present(akid, &bucket.id, perm)
@@ -1463,6 +1478,21 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
                 "The catalogue is behind its rollback stamp: replay the recovery records first.",
             )),
         };
+    if let Some(id) = plan
+        .keys()
+        .iter()
+        .find(|id| crate::entry::is_internal_key(id))
+    {
+        return if bridge.catalog.access_key_exists(id).await.or_internal()? {
+            Err(fail(
+                400,
+                "InvalidArgument",
+                "Internal keys cannot be assigned.",
+            ))
+        } else {
+            Err(no_access_key())
+        };
+    }
     let outcome = reassign::assign(
         &bridge.catalog,
         &bridge.safety,

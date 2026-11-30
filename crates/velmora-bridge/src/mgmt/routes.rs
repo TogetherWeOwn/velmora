@@ -18,7 +18,7 @@ use velmora_mgmt_types::{
 
 use super::{
     gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, NOT_NOW_RETRY_AFTER_SECS},
-    keys,
+    keys, presign,
     route::Call,
 };
 use crate::{
@@ -207,7 +207,10 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             let input: wire::ObjectList = parse_request(&admitted.body)?;
             json(200, &list_objects(catalog, owner, input).await?)
         }
-        // Other admitted handlers are not built yet.
+        Call::Presign { .. } => match plane.presign {
+            Some(cfg) => presign::serve(catalog, cfg, owner, &admitted, now, kek, log_event).await,
+            None => Ok(Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS)),
+        },
         _ => Ok(Answer::unavailable(NOT_NOW_RETRY_AFTER_SECS)),
     }
 }
@@ -294,7 +297,7 @@ fn stored_response(answer: &StoredAnswer) -> Answer {
     }
 }
 
-fn from_store<T>(result: CatalogueResult<T>) -> Result<T, Code> {
+pub(super) fn from_store<T>(result: CatalogueResult<T>) -> Result<T, Code> {
     result.map_err(|_| Code::ServiceUnavailable)
 }
 
@@ -304,11 +307,11 @@ fn safe_integer(value: u64) -> Result<u64, Code> {
         .ok_or(Code::InternalError)
 }
 
-fn timestamp(instant: UnixMs) -> Result<u64, Code> {
+pub(super) fn timestamp(instant: UnixMs) -> Result<u64, Code> {
     safe_integer(u64::try_from(instant.0).map_err(|_| Code::InternalError)?)
 }
 
-fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> {
+pub(super) fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> {
     Ok(Answer {
         status,
         code: "",
@@ -354,7 +357,7 @@ fn bucket_answer(row: OwnedBucket) -> Result<wire::Bucket, Code> {
     })
 }
 
-async fn owned<S: Sql>(
+pub(super) async fn owned<S: Sql>(
     catalog: &SqlCatalog<S>,
     owner: &str,
     id: &str,

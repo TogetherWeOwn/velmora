@@ -10,6 +10,7 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::chunked::{Streaming, StreamingSeed};
 use super::{canonical_request, decimal, hex, unhex, ErrorCode, Headers, Policy, Result, Target};
@@ -335,7 +336,8 @@ pub fn verify(
 
 /// The SigV4 signing key for `s3` in `region` on `date` (`YYYYMMDD`).
 pub(crate) fn signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
-    let mut prefixed = b"AWS4".to_vec();
+    let mut prefixed = Zeroizing::new(Vec::with_capacity(4 + secret.len()));
+    prefixed.extend_from_slice(b"AWS4");
     prefixed.extend_from_slice(secret);
     let date_key = hmac(&prefixed, date.as_bytes());
     let region_key = hmac(&date_key, region.as_bytes());

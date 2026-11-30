@@ -1129,6 +1129,40 @@ async fn cold_read_refills_the_cache_from_usenet() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn an_internal_presigned_get_uses_the_verified_cold_fill() {
+    use velmora_s3_proto::sign::{object_path, presign_get, SigningKey};
+
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(13, 1_500_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    assert!(rig.bridge.cache.keys().is_empty());
+    let signer = rig
+        .key("AIVLCOLDFIXTURE", secret(), KeyStatus::Active)
+        .await;
+    rig.grant(&signer.akid, &cold.bucket, Perm::Ro).await;
+    let key = SigningKey {
+        access_key: &signer.akid,
+        secret: signer.secret.as_bytes(),
+        region: &signer.region,
+    };
+    let path = object_path(BUCKET, "cold.bin").unwrap();
+    let target = presign_get(&key, HOST, false, rig.now().secs().0, 900, &path).unwrap();
+    let response = rig
+        .send(Req {
+            method: Method::Get,
+            target,
+            headers: vec![("host".into(), HOST.into())],
+            body: Vec::new(),
+        })
+        .await;
+    assert!(response.expect(200).body == body);
+    let cached = rig.bridge.cache.stored(&extent.id.cache_key()).unwrap();
+    assert_eq!(sha256(&cached.bytes), extent.cipher_sha256);
+}
+
 /// An object of several extents on Usenet only: every extent posted and
 /// evicted, except those of `keep` (left in the cache) and of `lost`
 /// (evicted without ever being posted).

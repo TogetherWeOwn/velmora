@@ -172,7 +172,7 @@ pub(super) fn from_proto(r: velmora_s3_proto::Response) -> S3Response {
 /// `host` (one of the configured hosts, see [`signed_host`]). An upload
 /// is capped at the largest PutObject body; UploadPart has its own
 /// policy, capped at one extent.
-pub(super) fn policy(cfg: &BridgeConfig, host: &str) -> Result<Policy, S3Response> {
+pub(crate) fn policy(cfg: &BridgeConfig, host: &str) -> Result<Policy, S3Response> {
     policy_with(cfg, host, CONTROL_XML_BYTES, cfg.max_put_bytes)
 }
 
@@ -390,6 +390,9 @@ impl Authority for OneKey {
         if principal != self.principal {
             return false;
         }
+        if crate::entry::is_internal_key(&self.akid) && !internal_key_request(method, target) {
+            return false;
+        }
         if target.bucket.is_empty() {
             // The service root: any valid key may list its own buckets.
             return method == "GET";
@@ -408,6 +411,31 @@ impl Authority for OneKey {
             Some(Perm::Ro) => matches!(method, "GET" | "HEAD"),
         }
     }
+}
+
+/// Internal keys can only authorize a presigned GET of one object.
+fn internal_key_request(method: &str, target: &Target) -> bool {
+    const PARAMS: [&[u8]; 6] = [
+        b"X-Amz-Algorithm",
+        b"X-Amz-Credential",
+        b"X-Amz-Date",
+        b"X-Amz-Expires",
+        b"X-Amz-SignedHeaders",
+        b"X-Amz-Signature",
+    ];
+    let query = target.query();
+    // The verifier has already rejected duplicate names.
+    method == "GET"
+        && target.key.as_ref().is_some_and(|k| !k.is_empty())
+        && query.len() == PARAMS.len()
+        && query
+            .iter()
+            .all(|(name, _)| PARAMS.contains(&name.as_slice()))
+        && query
+            .iter()
+            .find(|(name, _)| name == b"X-Amz-Expires")
+            .and_then(|(_, value)| std::str::from_utf8(value).ok()?.parse::<u32>().ok())
+            .is_some_and(|ttl| (1..=crate::entry::INTERNAL_PRESIGN_MAX_S).contains(&ttl))
 }
 
 /// The isolation rule of the S3 path: a key acts only on buckets whose
