@@ -64,3 +64,15 @@ test("a failing read in one shard does not hide another shard over threshold", a
   await minute(env, now);
   assert.equal(env.ALERT_EMAIL.sent.length, 1);
 });
+
+test("a persistent queue breach backs off after the second page", async () => {
+  const env = fixture();
+  env.POST_Q = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 3 * MIN }) };
+  await minute(env, now);
+  await minute(env, now + 60 * MIN);
+  assert.equal(env.ALERT_EMAIL.sent.length, 2);
+  await minute(env, now + 120 * MIN);
+  assert.equal(env.ALERT_EMAIL.sent.length, 2);
+  await minute(env, now + 180 * MIN);
+  assert.equal(env.ALERT_EMAIL.sent.length, 3);
+});

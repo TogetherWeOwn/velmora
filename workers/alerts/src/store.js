@@ -123,11 +123,11 @@ export function reminderGap(sentInRun) {
 
 /**
  * The wait after the `sentInRun`-th email of a row: reminder backoff for
- * cron and mail conditions; one hour for reports (host, ci), each a new event.
+ * cron, queue and mail conditions; one hour for reports (host, ci), each a new event.
  */
 export function gapFor(row, sentInRun) {
   if (row.source === "cron" && row.key.startsWith("recovery-copy-")) return sentInRun <= 0 ? HOUR : DAY;
-  return row.source === "cron" || row.source.startsWith("mail:") ? reminderGap(sentInRun) : HOUR;
+  return row.source === "cron" || row.source === "queue" || row.source.startsWith("mail:") ? reminderGap(sentInRun) : HOUR;
 }
 
 /**
