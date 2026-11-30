@@ -1,6 +1,7 @@
 name = "velmora-alerts"
 main = "src/worker.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 # The account id comes from the deploy environment (CLOUDFLARE_ACCOUNT_ID),
@@ -33,12 +34,10 @@ database_name = "velmora-alerts"
 database_id = "<from wrangler d1 create velmora-alerts>"
 migrations_dir = "migrations"
 
-# The S3 Worker's catalogue, read only (a few rows per check; see
-# src/catalog.js). Leave it out and the catalogue checks do not run.
-[[d1_databases]]
-binding = "CATALOG"
-database_name = "velmora-catalog"
-database_id = "<the S3 Worker's catalogue id>"
+# Use the S3 Worker's uncached read-only PostgreSQL pool.
+[[hyperdrive]]
+binding = "CATALOG_PG_R"
+id = "<read Hyperdrive config ID>"
 
 # The catalogue export bucket, listed once an hour. Optional.
 [[r2_buckets]]
