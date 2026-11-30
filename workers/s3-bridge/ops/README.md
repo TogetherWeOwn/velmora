@@ -2614,3 +2614,33 @@ After the Class C gate passes, upload a temporary five-part object using 8 MiB
 parts. Wait for all five extents to release, check the read-back checksum,
 then delete the object and verify teardown. Include the probe in the production
 health watch.
+
+## Tenant billing traffic
+
+The management plane serves `/usage` and `/usage/days` with `usage:read`.
+`TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
+managed tenant. It is set in bytes and does not impose a write-path limit.
+Billing plans and download allowances are owned by the caller. The
+`downloads` snapshot shows bytes recorded since the start of the current UTC
+calendar month.
+
+The Worker counts authenticated tenant S3 requests and successful object
+GET response chunks. A ranged response counts its emitted bytes. Fan-out
+counts at the client stream, including chunks accepted before an interrupted
+response, and excludes internal range requests. Each isolate batches counts
+by tenant and UTC day under `waitUntil`. Separate tenant instances in the
+existing SQLite Durable Object namespace hold the totals and deduplicate
+batch retries. The S3 response does not wait for a metering write.
+
+Closed days become final 30 seconds after midnight UTC to allow an in-flight
+batch to settle. An idle day is filled in at read time. Set
+`TENANT_USAGE_START_DAY` to the first full UTC day covered by the deployment.
+Days between a tenant's creation and that date are under review. A distinct
+batch that arrives after its day finalized marks that day under review and
+keeps its finalized total. The daily upload and peak storage fields are
+reserved and return zero. Current storage still comes from the catalogue.
+
+A `tenant_usage_flush_failed` log means the Worker exhausted its retries
+and some usage could be missing. If metering is interrupted or the Worker is
+rolled back across this change, hold billing for the affected interval
+until it has been reconciled.

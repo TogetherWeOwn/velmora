@@ -27,11 +27,12 @@ use velmora_s3_proto::mutation::{delete_result, parse_delete, DeleteOutcome};
 use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidator};
 
 use super::common::{
-    authenticate, catalog_error, check_precondition, conditional_gate, internal, mutation_gate,
-    policy_with, restore_gate, s3_error, signed_host, writes_refused,
+    authenticate_observed, catalog_error, check_precondition, conditional_gate, internal,
+    mutation_gate, policy_with, restore_gate, s3_error, signed_host, writes_refused,
 };
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::keepalive::Deferred;
+use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::recovery::{tombstone_id, write_tombstone, write_tombstones, NewTombstone};
 use crate::types::{
@@ -119,10 +120,11 @@ pub(super) async fn delete_object<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
     _key: &str,
 ) -> S3Response {
-    match delete(bridge, req).await {
+    match delete(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -130,8 +132,9 @@ pub(super) async fn delete_object<
 async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
     match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
         None => delete_key(bridge, bucket, key)
@@ -607,9 +610,10 @@ pub(super) async fn delete_objects<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
 ) -> S3Response {
-    match delete_many(bridge, req).await {
+    match delete_many(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -638,9 +642,10 @@ async fn delete_many<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
     // POST: `authenticate` requires a read-write grant on the bucket.
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };

@@ -68,6 +68,7 @@ async fn mgmt(
             safety: &bridge.safety,
             maintenance: bridge.cfg.maintenance,
             presign: gate::presign_enabled(switch).then_some(&bridge.cfg),
+            meter: None,
         },
         &config,
         S3Request {

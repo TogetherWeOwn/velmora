@@ -15,7 +15,8 @@ use std::rc::Rc;
 use velmora_s3_proto::multipart_listing::{ListParts, ListUploads, PartEntry, UploadEntry};
 use velmora_s3_proto::{ErrorCode, Target};
 
-use super::common::{authenticate, from_proto, internal, s3_error};
+use super::common::{authenticate_observed, from_proto, internal, s3_error};
+use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, UploadTarget};
 use crate::types::{S3Request, S3Response, UploadId, UploadListQuery, UploadState};
 
@@ -35,9 +36,10 @@ pub(super) async fn list_uploads<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
 ) -> S3Response {
-    match uploads(bridge, req).await {
+    match uploads(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -45,8 +47,9 @@ pub(super) async fn list_uploads<
 async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
@@ -125,10 +128,11 @@ pub(super) async fn list_parts<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
     _key: &str,
 ) -> S3Response {
-    match parts(bridge, req).await {
+    match parts(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -136,8 +140,9 @@ pub(super) async fn list_parts<
 async fn parts<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
     let id = upload_id(&authed.target)?;
     let paging = ListParts::parse(&authed.target).map_err(s3_error)?;

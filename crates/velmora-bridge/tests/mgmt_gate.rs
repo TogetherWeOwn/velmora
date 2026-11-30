@@ -93,6 +93,7 @@ impl Fx {
             safety: &self.safety,
             maintenance: *self.maintenance.borrow(),
             presign: None,
+            meter: None,
         }
     }
 

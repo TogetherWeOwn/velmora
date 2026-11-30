@@ -69,7 +69,15 @@ async fn serve(req: Request, env: &Env, ctx: &Context) -> Served {
         }
         Err(_) => return unrouted(gate::misconfigured()),
     };
+    let meter = match crate::usage::UsageMeter::from_env(env) {
+        Ok(meter) => meter,
+        Err(var) => {
+            console_error!("invalid management configuration: {var}");
+            return unrouted(gate::misconfigured());
+        }
+    };
     let plane = gate::Plane {
+        meter: Some(&meter),
         catalog: &bridge.catalog,
         safety: &bridge.safety,
         maintenance: bridge.cfg.maintenance,

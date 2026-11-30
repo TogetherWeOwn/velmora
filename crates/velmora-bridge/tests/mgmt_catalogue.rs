@@ -156,6 +156,7 @@ fn plane<'a, S: Sql>(
         safety,
         maintenance: Maintenance::Off,
         presign: None,
+        meter: None,
     }
 }
 
@@ -1287,4 +1288,118 @@ async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
         .code,
         "bad_request"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
+    use futures_util::future::LocalBoxFuture;
+    use velmora_bridge::mgmt::contract::{position::Day, Code};
+    use velmora_bridge::mgmt::usage::{day_index, Meter, TrafficDay, DAY_MS, SETTLE_MS};
+
+    let dec1 = day_index(Day::parse("2026-12-01").unwrap());
+    struct MeterFixture(i64);
+    impl Meter for MeterFixture {
+        fn storage_limit_bytes(&self) -> Option<u64> {
+            Some(1 << 40)
+        }
+
+        fn coverage_start(&self) -> i64 {
+            self.0 - 2
+        }
+
+        fn read(
+            &self,
+            tenant: &str,
+            first: i64,
+            last: i64,
+        ) -> LocalBoxFuture<'_, Result<Vec<TrafficDay>, Code>> {
+            let day = self.0 - 1;
+            let rows = if tenant == TENANT && (first..=last).contains(&day) {
+                vec![TrafficDay {
+                    day,
+                    downloaded_bytes: 23,
+                    requests: 2,
+                    under_review: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            Box::pin(async { Ok(rows) })
+        }
+    }
+
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let meter = MeterFixture(dec1);
+    let plane = gate::Plane {
+        meter: Some(&meter),
+        ..plane(&cat, &safety)
+    };
+    let read = |tenant, suffix, ms, token| {
+        let path = format!("/v1/tenants/{tenant}/usage{suffix}");
+        let req = request("GET", &path, token, None, None, None);
+        let plane = &plane;
+        async move {
+            gate::serve(
+                plane,
+                &config(),
+                req,
+                UnixMs(ms),
+                &TestKek::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .answer
+        }
+    };
+    let midnight = dec1 * DAY_MS;
+    let settled = midnight + SETTLE_MS;
+    let query = "/days?after_day=2026-11-27&limit=1";
+    let first = read(TENANT, query, settled, STD).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(body(&first)["items"][0]["status"], "under_review");
+    assert_eq!(body(&first)["next"], "d2026-11-28");
+
+    let page = "/days?after_day=2026-11-27&after=d2026-11-28&limit=2";
+    let before = body(&read(TENANT, page, midnight + SETTLE_MS - 1, STD).await);
+    assert_eq!(before["items"][1]["status"], "provisional");
+    let ready = body(&read(TENANT, page, settled, STD).await);
+    assert_eq!(ready["next"], "d2026-11-30");
+    assert_eq!(
+        ready["items"][0],
+        json!({
+            "day": "2026-11-29", "status": "final", "peak_stored_bytes": 0,
+            "uploaded_bytes": 0, "downloaded_bytes": 0, "requests_approx": 0
+        })
+    );
+    assert_eq!(ready["items"][1]["status"], "final");
+    assert_eq!(ready["items"][1]["downloaded_bytes"], 23);
+    assert_eq!(ready["items"][1]["requests_approx"], 2);
+
+    let other = body(&read(OTHER_T, page, settled, STD).await);
+    assert_eq!(other["items"][1]["status"], "final");
+    assert_eq!(other["items"][1]["downloaded_bytes"], 0);
+    assert_eq!(other["items"][1]["requests_approx"], 0);
+    let today = body(&read(TENANT, "/days?after=d2026-11-30", settled, STD).await);
+    assert_eq!(today["items"][0]["day"], "2026-12-01");
+    assert_eq!(today["items"][0]["status"], "provisional");
+    assert_eq!(today["next"], Value::Null);
+    assert_eq!(
+        read(TENANT, "/days?after=nposition", settled, STD)
+            .await
+            .code,
+        "invalid_position"
+    );
+    assert_eq!(
+        read(TENANT, page, settled, "bad-token").await.code,
+        "unauthenticated"
+    );
+
+    let november = body(&read(TENANT, "", midnight - 1, STD).await);
+    assert_eq!(november["storage_limit_bytes"], 1_u64 << 40);
+    assert_eq!(november["downloads"]["used_bytes"], 23);
+    let december = body(&read(TENANT, "", settled, STD).await);
+    assert_eq!(december["downloads"]["period_start_ms"], midnight);
+    assert_eq!(december["downloads"]["used_bytes"], 0);
 }

@@ -12,7 +12,7 @@
 //! | GET, DELETE | `/v1/tenants/{t}/buckets/{b}` | read, delete an empty bucket | `tenants:read`, `buckets:delete` (confirmed) |
 //! | GET, POST | `/v1/tenants/{t}/keys` | list, create | `tenants:read`, `keys:write` |
 //! | GET, PATCH, DELETE | `/v1/tenants/{t}/keys/{k}` | read, update, revoke | `tenants:read`, `keys:write`, `keys:write` |
-//! | GET | `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/buckets` | usage | `usage:read` |
+//! | GET | `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/days`, `/v1/tenants/{t}/usage/buckets` | usage | `usage:read` |
 //! | POST | `/v1/tenants/{t}/objects/list` | `objects.list` | `objects:list` |
 //! | POST | `/v1/tenants/{t}/objects/presign` | `objects.presign` | `objects:presign_read` |
 //!
@@ -56,6 +56,7 @@ pub enum Call {
     KeyUpdate { tenant: String, key: String },
     KeyRevoke { tenant: String, key: String },
     Usage { tenant: String },
+    UsageDays { tenant: String },
     UsageBuckets { tenant: String },
     ObjectList { tenant: String },
     Presign { tenant: String },
@@ -71,6 +72,7 @@ const BUCKET: &str = "/v1/tenants/{t}/buckets/{b}";
 const KEYS: &str = "/v1/tenants/{t}/keys";
 const KEY: &str = "/v1/tenants/{t}/keys/{k}";
 const USAGE: &str = "/v1/tenants/{t}/usage";
+const USAGE_DAYS: &str = "/v1/tenants/{t}/usage/days";
 const USAGE_BUCKETS: &str = "/v1/tenants/{t}/usage/buckets";
 const OBJECTS_LIST: &str = "/v1/tenants/{t}/objects/list";
 const OBJECTS_PRESIGN: &str = "/v1/tenants/{t}/objects/presign";
@@ -90,6 +92,7 @@ pub const SERVED: &[(&str, &str)] = &[
     ("PATCH", KEY),
     ("DELETE", KEY),
     ("GET", USAGE),
+    ("GET", USAGE_DAYS),
     ("GET", USAGE_BUCKETS),
     ("POST", OBJECTS_LIST),
     ("POST", OBJECTS_PRESIGN),
@@ -135,6 +138,7 @@ impl Call {
                 key: ids.k.clone()?,
             },
             ("GET", USAGE) => Call::Usage { tenant: t() },
+            ("GET", USAGE_DAYS) => Call::UsageDays { tenant: t() },
             ("GET", USAGE_BUCKETS) => Call::UsageBuckets { tenant: t() },
             ("POST", OBJECTS_LIST) => Call::ObjectList { tenant: t() },
             ("POST", OBJECTS_PRESIGN) => Call::Presign { tenant: t() },
@@ -160,6 +164,7 @@ impl Call {
             Call::KeyUpdate { .. } => ("PATCH", KEY),
             Call::KeyRevoke { .. } => ("DELETE", KEY),
             Call::Usage { .. } => ("GET", USAGE),
+            Call::UsageDays { .. } => ("GET", USAGE_DAYS),
             Call::UsageBuckets { .. } => ("GET", USAGE_BUCKETS),
             Call::ObjectList { .. } => ("POST", OBJECTS_LIST),
             Call::Presign { .. } => ("POST", OBJECTS_PRESIGN),
@@ -181,7 +186,9 @@ impl Call {
             Call::KeyCreate { .. } | Call::KeyUpdate { .. } | Call::KeyRevoke { .. } => {
                 Scope::KeysWrite
             }
-            Call::Usage { .. } | Call::UsageBuckets { .. } => Scope::UsageRead,
+            Call::Usage { .. } | Call::UsageDays { .. } | Call::UsageBuckets { .. } => {
+                Scope::UsageRead
+            }
             Call::ObjectList { .. } => Scope::ObjectsList,
             Call::Presign { .. } => Scope::ObjectsPresignRead,
         }
@@ -202,6 +209,7 @@ impl Call {
             | Call::KeyUpdate { tenant, .. }
             | Call::KeyRevoke { tenant, .. }
             | Call::Usage { tenant }
+            | Call::UsageDays { tenant }
             | Call::UsageBuckets { tenant }
             | Call::ObjectList { tenant }
             | Call::Presign { tenant } => Some(tenant),

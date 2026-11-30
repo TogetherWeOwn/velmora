@@ -206,6 +206,9 @@ impl DurableObject for PermitGate {
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
+        if req.path() == crate::usage::PATH {
+            return crate::usage::serve(&self.state, req).await;
+        }
         let gate = match self.ready(None).await {
             Ok(gate) => gate,
             Err(e) => return Response::error(e, 500),

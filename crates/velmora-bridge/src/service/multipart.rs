@@ -504,6 +504,7 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    observed.record_principal(&verified.principal);
     // `authorize` passed, so the bucket exists and the grant is `rw`.
     let bucket = bucket.ok_or(ErrorCode::NoSuchBucket)?;
     // A replay that was started and did not end: see `restore_gate`.
@@ -616,15 +617,17 @@ pub(super) async fn create<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
     _key: &str,
 ) -> S3Response {
-    respond(create_inner(bridge, req).await)
+    respond(create_inner(bridge, req, observed).await)
 }
 
 async fn create_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
     C: Catalog,
@@ -634,7 +637,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let a = authenticate(bridge, &req, &mut RequestObservation::default()).await?;
+    let a = authenticate(bridge, &req, observed).await?;
     refuse_conditional(&a.headers)?;
     // Parts are verified against their own checksums; a whole-object
     // checksum is never computed, so only the FULL_OBJECT shape (whose
@@ -1727,15 +1730,17 @@ pub(super) async fn abort<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
     _key: &str,
 ) -> S3Response {
-    respond(abort_inner(bridge, req).await)
+    respond(abort_inner(bridge, req, observed).await)
 }
 
 async fn abort_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
     C: Catalog,
@@ -1745,7 +1750,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let a = authenticate(bridge, &req, &mut RequestObservation::default()).await?;
+    let a = authenticate(bridge, &req, observed).await?;
     refuse_conditional(&a.headers)?;
     let id = upload_id(&a.target)?;
     let target = UploadTarget {

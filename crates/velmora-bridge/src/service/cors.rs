@@ -1,6 +1,7 @@
 //! Signed bucket CORS configuration and unauthenticated browser preflight.
 
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
+use crate::metrics::RequestObservation;
 use crate::{
     BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, Method, NntpConnector, RespBody,
     S3Request, S3Response,
@@ -11,8 +12,8 @@ use velmora_s3_proto::mutation::{
 use velmora_s3_proto::{ErrorCode, Target, UploadValidator};
 
 use super::common::{
-    authenticate, catalog_error, mutation_gate, policy, policy_with, restore_gate, s3_error,
-    signed_host,
+    authenticate_observed, catalog_error, mutation_gate, policy, policy_with, restore_gate,
+    s3_error, signed_host,
 };
 
 const PREFLIGHT_VARY: &str =
@@ -215,12 +216,14 @@ pub(super) async fn configuration<
 >(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> S3Response {
     async fn handle<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
         bridge: &Bridge<C, B, N, J, K, T>,
         req: S3Request,
+        observed: &mut RequestObservation,
     ) -> Result<S3Response, S3Response> {
-        let authed = authenticate(bridge, &req).await?;
+        let authed = authenticate_observed(bridge, &req, observed).await?;
         let bucket = authed
             .bucket
             .as_ref()
@@ -300,5 +303,7 @@ pub(super) async fn configuration<
             }
         }
     }
-    handle(bridge, req).await.unwrap_or_else(|resp| resp)
+    handle(bridge, req, observed)
+        .await
+        .unwrap_or_else(|resp| resp)
 }

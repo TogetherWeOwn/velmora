@@ -325,7 +325,7 @@ where
         };
         let mut response = match classify(&req.method, &target) {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
-            Route::ListBuckets => list::list_buckets(&self, req).await,
+            Route::ListBuckets => list::list_buckets(&self, req, observed).await,
             Route::CreateBucket { bucket } => {
                 if bucket::is_sigv4(&req) {
                     bucket::create_bucket_signed(&self, req, observed).await
@@ -335,30 +335,39 @@ where
             }
             Route::DeleteBucket { bucket } => {
                 if bucket::is_sigv4(&req) {
-                    bucket::delete_bucket_signed(&self, req).await
+                    bucket::delete_bucket_signed(&self, req, observed).await
                 } else {
                     admin::delete_bucket_s3(&self, req, bucket).await
                 }
             }
-            Route::DeleteObjects { bucket } => delete::delete_objects(&self, req, bucket).await,
+            Route::DeleteObjects { bucket } => {
+                delete::delete_objects(&self, req, observed, bucket).await
+            }
             Route::ListMultipartUploads { bucket } => {
-                multipart_list::list_uploads(&self, req, bucket).await
+                multipart_list::list_uploads(&self, req, observed, bucket).await
             }
             Route::ListParts { bucket, key } => {
-                multipart_list::list_parts(&self, req, bucket, key).await
+                multipart_list::list_parts(&self, req, observed, bucket, key).await
             }
             Route::HeadBucket { .. } => bucket::head_bucket(&self, req, observed).await,
-            Route::GetBucketLocation { .. } => bucket::get_bucket_location(&self, req).await,
-            Route::BucketCors { .. } if cors_enabled => cors::configuration(&self, req).await,
-            Route::ListObjects { bucket } => list::list_objects(&self, req, bucket).await,
+            Route::GetBucketLocation { .. } => {
+                bucket::get_bucket_location(&self, req, observed).await
+            }
+            Route::BucketCors { .. } if cors_enabled => {
+                cors::configuration(&self, req, observed).await
+            }
+            Route::ListObjects { bucket } => list::list_objects(&self, req, observed, bucket).await,
             Route::PutObject { .. } => put::put_object(&self, req, observed).await,
-            Route::GetObject { .. } => get::get_object(&self, req, observed, hit_flush).await,
+            Route::GetObject { .. } => {
+                observed.mark_object_get();
+                get::get_object(&self, req, observed, hit_flush).await
+            }
             Route::HeadObject { .. } => get::head_object(&self, req, observed).await,
             Route::DeleteObject { bucket, key } => {
-                delete::delete_object(&self, req, bucket, key).await
+                delete::delete_object(&self, req, observed, bucket, key).await
             }
             Route::CreateMultipartUpload { bucket, key } => {
-                multipart::create(&self, req, bucket, key).await
+                multipart::create(&self, req, observed, bucket, key).await
             }
             Route::UploadPart { .. } => multipart::upload_part(&self, req, observed).await,
             Route::CompleteMultipartUpload { .. } => {
@@ -366,7 +375,7 @@ where
                 multipart::complete(&self, req, observed).await
             }
             Route::AbortMultipartUpload { bucket, key } => {
-                multipart::abort(&self, req, bucket, key).await
+                multipart::abort(&self, req, observed, bucket, key).await
             }
             // A host that is not this endpoint is the likelier cause
             // (virtual-hosted style shifts the bucket out of the path), so

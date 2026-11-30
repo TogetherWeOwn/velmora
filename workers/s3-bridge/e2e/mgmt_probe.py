@@ -20,6 +20,7 @@ either reaches argv or the output.
 """
 
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import json
@@ -104,6 +105,18 @@ def main():
           (status, body[:300]))
     check("tenant read: JSON, not stored", headers.get("content-type") == "application/json"
           and headers.get("cache-control") == "no-store", status)
+    status, _, body = send("GET", f"{t}/usage", via="mgmt", token=std)
+    check("managed usage reports quota and downloads",
+          status == 200 and json.loads(body)["storage_limit_bytes"] == 1 << 40
+          and json.loads(body)["downloads"]["used_bytes"] == 0, (status, body[:300]))
+    # Choose a closed UTC day outside the midnight settlement interval.
+    closed = datetime.now(timezone.utc).date() - timedelta(days=2)
+    after = closed - timedelta(days=1)
+    status, _, body = send("GET", f"{t}/usage/days?after_day={after}&limit=1", via="mgmt", token=std)
+    idle = json.loads(body)["items"][0] if status == 200 else {}
+    check("idle UTC day finalizes at zero", idle.get("day") == str(closed)
+          and idle.get("status") == "final" and idle.get("downloaded_bytes") == 0
+          and idle.get("requests_approx") == 0, (status, body[:300]))
     bucket_request = '{"name":"e2e-mgmt-created"}'
     status, _, created = send("POST", f"{t}/buckets", via="mgmt", token=std, headers=write, body=bucket_request)
     check("MgmtEntry creates a tenant bucket", status == 201 and json.loads(created)["name"] == "e2e-mgmt-created",

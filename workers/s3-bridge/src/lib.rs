@@ -30,6 +30,7 @@ mod r2;
 mod recovery_audit;
 mod recovery_log;
 mod request_log;
+mod usage;
 
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -307,8 +308,25 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // A body in sub-ranges: the first one is opened before the status is
     // known to the client.
     let mut get = got.into_inner().unwrap_or_else(initial);
-    let (status, out) =
-        fanout::respond(&env, &ctx, resp, &request_id, &mut get, cors_enabled).await;
+    let recorder = get
+        .meter_tenant()
+        .map(|tenant| usage::Recorder::new(tenant, Rc::clone(&ctx), &env));
+    if let Some(recorder) = &recorder {
+        recorder.request();
+    }
+    let download = (get.is_object_get() && matches!(resp.status, 200 | 206))
+        .then_some(recorder)
+        .flatten();
+    let (status, out) = fanout::respond(
+        &env,
+        &ctx,
+        resp,
+        &request_id,
+        &mut get,
+        cors_enabled,
+        download,
+    )
+    .await;
     // HTTP conversion can itself turn a response into a 500: the line has
     // the status the client got and, for a 5xx, what the handler observed
     // of it (stage, error variant, provider code; names and numbers only).

@@ -68,6 +68,7 @@ async fn mgmt(
             safety: &b.safety,
             maintenance: Maintenance::Off,
             presign: None,
+            meter: None,
         },
         &config,
         req,
