@@ -287,6 +287,7 @@ impl Fx {
             release_at_verify: false,
             verify_delay_secs: VERIFY_DELAY_SECS,
             post_sockets: 4,
+            post_batch_size: 1,
             cold_sockets: 4,
             propagation_grace_secs: 21_600,
             newsgroups: vec!["alt.binaries.test".to_string()],
@@ -1835,6 +1836,7 @@ impl Obj {
             generation: self.generation.clone(),
             stage,
             at,
+            additional_extents: Vec::new(),
         }
     }
 }

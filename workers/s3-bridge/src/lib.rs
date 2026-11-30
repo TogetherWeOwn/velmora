@@ -372,7 +372,6 @@ async fn handle_queue(
             return Err(worker::Error::RustError("config refused".into()));
         }
     };
-    use velmora_bridge::metrics::job_weight;
     let sample = if metrics::bind(&env) {
         metrics::sample_binding(&env)
     } else {
@@ -392,41 +391,9 @@ async fn handle_queue(
             msg.ack();
             continue;
         };
-        let outcome = match &job {
-            // Never through `run_job`, which reads the catalogue. A job
-            // of another version is dropped: the next pass does the work.
-            Job::RecoveryCopy { v, pass, cursor } => {
-                if *v == JOB_VERSION {
-                    recovery_copy(&env, &ctx, &bridge, *pass, cursor).await
-                } else {
-                    console_error!("recovery copy: a job of another version was dropped");
-                    JobOutcome::Ack
-                }
-            }
-            _ => {
-                let observation = job
-                    .extent()
-                    .and_then(|_| job_weight(sample))
-                    .map(|weight| (queue.clone(), weight));
-                let post = matches!(
-                    job,
-                    Job::Extent {
-                        stage: OutboxStage::Post,
-                        ..
-                    } | Job::Wake {
-                        stage: OutboxStage::Post,
-                        ..
-                    }
-                );
-                let (b, j) = (Rc::clone(&bridge), job.clone());
-                queue_attempt::run_in_table(env::WorkerClock, post, observation, async move {
-                    b.run_job(&j).await
-                })
-                .await
-            }
-        };
-        log_post_trace(&job, &outcome);
-        plan_hint(&env, &bridge, &job, &outcome).await;
+        let outcome = job
+            .deliver(|job| run_queue_job(&env, &ctx, &bridge, &queue, sample, job))
+            .await;
         match outcome {
             JobOutcome::Ack => msg.ack(),
             JobOutcome::Retry { delay_secs } => msg.retry_with_options(
@@ -441,6 +408,52 @@ async fn handle_queue(
         console_log!("{line}");
     }
     Ok(())
+}
+
+async fn run_queue_job(
+    env: &Env,
+    ctx: &Context,
+    bridge: &Rc<env::WorkerBridge>,
+    queue: &str,
+    sample: u32,
+    job: Job,
+) -> JobOutcome {
+    let outcome = match &job {
+        // Never through the catalogue. The next recovery copy pass
+        // replaces a job dropped because it uses another version.
+        Job::RecoveryCopy { v, pass, cursor } => {
+            if *v == JOB_VERSION {
+                recovery_copy(env, ctx, bridge, *pass, cursor).await
+            } else {
+                console_error!("recovery copy: a job of another version was dropped");
+                JobOutcome::Ack
+            }
+        }
+        _ => {
+            let observation = job
+                .extent()
+                .and_then(|_| velmora_bridge::metrics::job_weight(sample))
+                .map(|weight| (queue.to_owned(), weight));
+            let post = matches!(
+                job,
+                Job::Extent {
+                    stage: OutboxStage::Post,
+                    ..
+                } | Job::Wake {
+                    stage: OutboxStage::Post,
+                    ..
+                }
+            );
+            let (b, j) = (Rc::clone(bridge), job.clone());
+            queue_attempt::run_in_table(env::WorkerClock, post, observation, async move {
+                b.run_job(&j).await
+            })
+            .await
+        }
+    };
+    log_post_trace(&job, &outcome);
+    plan_hint(env, bridge, &job, &outcome).await;
+    outcome
 }
 
 /// Drops the jobs of invocations that are gone, and says when the byte

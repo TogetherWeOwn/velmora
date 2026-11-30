@@ -907,6 +907,8 @@ fn config_rejects_invalid_and_unsafe_values() {
         ("POST_SOCKETS", "0"),
         ("POST_SOCKETS", "9"),
         ("POST_SOCKETS", "four"),
+        ("POST_BATCH_SIZE", "0"),
+        ("POST_BATCH_SIZE", "6"),
         ("COLD_SOCKETS", "0"),
         ("COLD_SOCKETS", "9"),
         ("PROPAGATION_GRACE_SECS", "-1"),
@@ -1346,6 +1348,7 @@ fn job_json_is_small_and_strict() {
         generation: GenerationId::mint(T0, [0xff; 8]),
         stage: OutboxStage::Release,
         at: UnixMs(i64::MAX),
+        additional_extents: Vec::new(),
     };
     let json = wake.to_json();
     assert!(json.len() < 200, "{} bytes", json.len());
@@ -1362,6 +1365,48 @@ fn job_json_is_small_and_strict() {
     assert_eq!(Job::from_json(&evict.to_json()).unwrap(), evict);
     assert!(Job::from_json(r#"{"t":"evict","v":1}"#).is_err());
     assert!(Job::from_json(r#"{"t":"nope","v":1}"#).is_err());
+}
+
+#[tokio::test]
+async fn grouped_post_turns_each_extent_into_an_individual_attempt() {
+    let extents = [
+        ExtentId::mint([1; 13]),
+        ExtentId::mint([2; 13]),
+        ExtentId::mint([3; 13]),
+    ];
+    let generation = GenerationId::mint(T0, [2; 8]);
+    let wake = Job::Wake {
+        v: JOB_VERSION,
+        extent: extents[0].clone(),
+        generation: generation.clone(),
+        stage: OutboxStage::Post,
+        at: T0,
+        additional_extents: extents[1..].to_vec(),
+    };
+    let json = wake.to_json();
+    assert_eq!(Job::from_json(&json).unwrap(), wake);
+    let mut attempts = Vec::new();
+    let result = wake
+        .deliver(|job| {
+            let outcome = if job.extent() == Some(&extents[1]) {
+                JobOutcome::Retry { delay_secs: 60 }
+            } else {
+                JobOutcome::Ack
+            };
+            attempts.push(job);
+            std::future::ready(outcome)
+        })
+        .await;
+    assert_eq!(result, JobOutcome::Retry { delay_secs: 60 });
+    assert_eq!(
+        attempts,
+        extents.map(|extent| Job::Extent {
+            v: JOB_VERSION,
+            extent,
+            generation: generation.clone(),
+            stage: OutboxStage::Post,
+        })
+    );
 }
 
 // ---------------------------------------------------------------------------

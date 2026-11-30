@@ -782,6 +782,7 @@ where
                 generation,
                 stage,
                 at,
+                additional_extents: Vec::new(),
             },
         };
         let delay = delay_secs.min(MAX_QUEUE_DELAY_SECS);

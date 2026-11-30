@@ -462,6 +462,11 @@ where
 {
     /// Runs one queue job to an outcome. Never panics on a stale job.
     pub async fn run_job(&self, job: &Job) -> JobOutcome {
+        job.deliver(|job| async move { self.run_one_job(&job).await })
+            .await
+    }
+
+    async fn run_one_job(&self, job: &Job) -> JobOutcome {
         if self.cfg.maintenance == Maintenance::Restore {
             // The outbox keeps the obligation; the dispatcher re-sends it
             // once maintenance has ended and the row's mark has aged.

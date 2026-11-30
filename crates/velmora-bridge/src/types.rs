@@ -1573,6 +1573,9 @@ pub struct ListPage {
 /// Current job message version.
 pub const JOB_VERSION: u8 = 1;
 
+/// Bound the number of post attempts run in one queue invocation.
+pub const MAX_POSTS_PER_MESSAGE: usize = 5;
+
 /// Queue message: a reference only (under 200 bytes of JSON). The D1
 /// `outbox` row is the durable obligation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1595,6 +1598,9 @@ pub enum Job {
         generation: GenerationId,
         stage: OutboxStage,
         at: UnixMs,
+        /// Other extents from the same publication in an immediate post wake.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_extents: Vec<ExtentId>,
     },
     Gc {
         v: u8,
@@ -1636,6 +1642,51 @@ impl Job {
             Job::Extent { extent, .. } | Job::Wake { extent, .. } => Some(extent),
             _ => None,
         }
+    }
+
+    /// Runs the extents of a post wake in order, retaining the per-extent
+    /// lease, trace and recovery hint. A retry replays the envelope, so
+    /// completed extents are skipped by their outbox claims.
+    pub async fn deliver<F, Fut>(&self, mut run: F) -> JobOutcome
+    where
+        F: FnMut(Job) -> Fut,
+        Fut: core::future::Future<Output = JobOutcome>,
+    {
+        let Self::Wake {
+            v,
+            extent,
+            generation,
+            stage,
+            additional_extents,
+            ..
+        } = self
+        else {
+            return run(self.clone()).await;
+        };
+        if additional_extents.is_empty() {
+            return run(self.clone()).await;
+        }
+        if *stage != OutboxStage::Post
+            || *v != JOB_VERSION
+            || additional_extents.len() >= MAX_POSTS_PER_MESSAGE
+        {
+            return JobOutcome::Ack;
+        }
+        let mut retry = None::<u32>;
+        for extent in core::iter::once(extent).chain(additional_extents) {
+            let job = Self::Extent {
+                v: *v,
+                extent: extent.clone(),
+                generation: generation.clone(),
+                stage: OutboxStage::Post,
+            };
+            if let JobOutcome::Retry { delay_secs } = run(job).await {
+                retry = Some(retry.map_or(delay_secs, |prev| prev.max(delay_secs)));
+            }
+        }
+        retry.map_or(JobOutcome::Ack, |delay_secs| JobOutcome::Retry {
+            delay_secs,
+        })
     }
 }
 
