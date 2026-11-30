@@ -1614,12 +1614,41 @@ where
                     return Err(busy());
                 }
             }
-            let Some(mut work) =
-                reserved.or_else(|| room.try_charge_in_turn(need.saturating_add(rebuild)))
-            else {
-                wait_stage = Stage::Budget;
-                continue;
-            };
+            let mut work =
+                match reserved.or_else(|| room.try_charge_in_turn(need.saturating_add(rebuild))) {
+                    Some(work) => work,
+                    None if attempt == 0 => {
+                        // Wait in the normal admission queue before spending any of
+                        // the retries for a read that actually reached a provider.
+                        self.hang_up().await;
+                        let work =
+                            Spent::time(&bridge.clock, &self.spent.wait, room.charge_in_turn(need))
+                                .await
+                                .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?;
+
+                        // Another range can fill this extent while we wait. Reuse
+                        // that copy under the charge we already hold.
+                        let cached = Spent::time(
+                            &bridge.clock,
+                            &self.spent.warm,
+                            warm(&bridge.cache, &extent.id.cache_key(), span),
+                        )
+                        .await;
+                        if let Some(plain) = cached
+                            .and_then(|src| open(&bridge.kek, bucket, piece, span.start, &src))
+                        {
+                            let item = retain(&room, work, plain)
+                                .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+                            stamp_read(bridge, &extent.id, true).await;
+                            return Ok(Prepared::Warm(item));
+                        }
+                        work
+                    }
+                    None => {
+                        wait_stage = Stage::Budget;
+                        continue;
+                    }
+                };
             let reader = match &mut self.reader {
                 Some(reader) => reader,
                 none => none.insert(

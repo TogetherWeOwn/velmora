@@ -3182,6 +3182,51 @@ async fn a_verified_cold_extent_that_cannot_be_opened_reports_decrypt() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cold_read_waits_for_transient_budget_pressure_before_fetching() {
+    let held = Rc::new(RefCell::new(None));
+    let waited = Rc::new(Cell::new(0));
+    let sleeper: Sleeper = {
+        let held = Rc::clone(&held);
+        let waited = Rc::clone(&waited);
+        Rc::new(move |ms| {
+            if is_watch(ms) {
+                return Box::pin(std::future::pending());
+            }
+            if ms != CHARGE_POLL_MS {
+                return Box::pin(async {});
+            }
+            let (held, waited) = (Rc::clone(&held), Rc::clone(&waited));
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                waited.set(waited.get() + ms);
+                if waited.get() >= 1_500 {
+                    held.borrow_mut().take();
+                }
+            })
+        })
+    };
+    let cold = cold_rig_with(4, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let body = pattern(30, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+
+    let budget = &rig.bridge.budget;
+    let need =
+        velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+    // Let the initial cache lookup proceed but block the cold working
+    // set for longer than the old interrupted-read retry allowance.
+    *held.borrow_mut() = Some(budget.try_charge(budget.capacity() - need + 1).unwrap());
+    let response = get_range(rig, &cold.signer, "cold.bin", "bytes=0-9").await;
+
+    response.expect(206);
+    assert_eq!(response.body, body[..10]);
+    assert!(cached(rig, &extent));
+    assert!(waited.get() >= 1_500);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cold_read_without_budget_for_the_extent_is_slow_down() {
     let cold = cold_rig().await;
     let rig = &cold.rig;
