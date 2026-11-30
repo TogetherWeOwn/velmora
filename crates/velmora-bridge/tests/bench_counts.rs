@@ -865,7 +865,7 @@ impl Bench {
         // VELMORA_TEST_PG_URL selects the production backend, PostgreSQL
         // (a disposable schema, `src/testkit_pg.rs`); without it D1's
         // SQLite with the rows-written meter.
-        let sql = TestSql::with_schema_unarmed().expect("schema");
+        let sql = TestSql::with_schema_unarmed_unrecorded().expect("schema");
         if sql.dialect() == Dialect::Sqlite {
             sql.sqlite().meter_writes().expect("write meter");
         }

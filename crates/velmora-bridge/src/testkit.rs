@@ -72,6 +72,13 @@ impl TestSql {
         Self::open(true, false)
     }
 
+    /// The cost bench: unarmed like the replay's start, and kept out of the
+    /// statement-coverage recording (it runs a bench-only setup statement,
+    /// `ARM_USAGE`, through the catalogue so the trace replays it).
+    pub fn with_schema_unarmed_unrecorded() -> Result<Self> {
+        Self::open(false, false)
+    }
+
     fn open(armed: bool, _record: bool) -> Result<Self> {
         if Self::postgres_selected() {
             #[cfg(feature = "testkit-pg")]
