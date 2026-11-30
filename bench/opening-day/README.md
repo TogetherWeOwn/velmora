@@ -101,3 +101,86 @@ capacity result is inconclusive. Capture a clean rerun after any fix. For the re
 restore a staging-only synthetic snapshot into a fresh isolated target and read back and
 hash the same small and multipart fixtures, including a download after discarding the isolated
 hot-cache copy.
+
+## Capacity runs
+
+See [the capacity assessment](CAPACITY.md) for current evidence and the headroom criteria.
+At 2×, 5× or 10×, start two, five or ten copies on independent generators. Each copy
+uses its own disjoint 350-account staging roster and unique run ID, shares the same
+explicitly verified staging origin, and receives its own portion of the aggregate offered
+byte budget. Cross-check the rosters for duplicate tenants and buckets before running.
+Synchronize generator clocks and pass the same future `--ramp-start` UTC timestamp to
+each shard. Allow enough lead time for all shards to seed and verify. Reconcile the
+`ramp_started` and `finished` markers to verify overlapping hold windows, plus local
+CPU, memory, network and client errors to verify offered load.
+
+Compare per-minute offered requests and bytes with accepted bytes and completions
+from the receipts. Offered bytes are assigned to the request start. Completed
+wire bytes are assigned to completion. Retain both when comparing staging
+service rates. Cleanup every run ID with its original fixture roster.
+
+## Paired GET cost
+
+Keep receipts and invocation evidence in a private directory. Use unsampled
+data for the dedicated staging Worker and any Worker service bindings invoked by
+GETs. Filter to the exact staging deployment and run window. Correlate the
+client's validated `cf_ray` with the edge request's trace and its attributable
+child calls, then write one JSONL object per edge GET. Use Cloudflare invocation
+CPU in milliseconds and the actual billable Worker request count for the
+invocation tree. Workers Standard charges one edge request plus CPU across same-account
+service bindings. Verify that the trace export captures and joins them in a smoke
+run before trusting the cost estimate. Keep the safe numeric fields and Ray ID only.
+If the exporter cannot attribute downstream CPU, leave the full estimate unavailable.
+[Workers billing](https://developers.cloudflare.com/workers/platform/pricing/#service-bindings) ·
+[Invocation CPU evidence](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/account/workers_trace_events/)
+
+```json
+{"cf_ray":"0000000000000001","cpu_ms":2.7,"billed_requests":1}
+```
+
+```sh
+python3 bench/opening-day/get_cost.py --receipts shard-a.jsonl shard-b.jsonl --traces get-traces.jsonl
+```
+
+The estimator includes every invocation started in the hold period. It reports paired
+coverage and withholds the rate and interval if an attempt cannot be matched or there
+are fewer than 30 attempts or 10 observed minutes. Transient failures still cost
+CPU/requests when billed. The rate divides those costs by verified bytes. The interval
+uses a percentile bootstrap over minutes across all aligned shards. Treat it as a
+within-run interval and use independent, fully drained runs for between-run variation.
+Use a distinct staged cache state when collecting cold-read costs.
+
+## Headroom observations
+
+Run `python3 bench/opening-day/headroom.py observations.json` with a single
+document containing the production read-only telemetry. Specify the last
+closed observation window in UTC minutes, expected scopes by registered metric,
+and one latest reading for each. Use non-identifying scope aliases and maintain the expected
+inventory independently of the telemetry, so losing a queue or pool reading is visible.
+`history` maps each of the last seven completed UTC days to that day's observed peak
+and matching capacity.
+
+```json
+{
+  "as_of": "2026-11-30T04:15:00Z",
+  "inventory": {"hyperdrive-connections": ["write", "read"]},
+  "readings": {
+    "hyperdrive-connections:write": {
+      "window_end": "2026-11-30T04:15:00Z",
+      "peak": 4,
+      "capacity": 5,
+      "history": {}
+    }
+  }
+}
+```
+
+Every expected scope produces `critical` at 70% or higher, `forecast` if a
+positive 7-day trend projects 70% or higher within 21 days, `warning` at 50%
+or higher, or `healthy`. Missing capacity, scope, or window data produces
+`missing`. Incomplete history or changed capacity leaves prediction unavailable
+and the current peak can still alert. Dynamic budgets use the approved ceiling for the
+resource. Use the most constrained shard or per-invocation shape, and keep per-shard
+results visible. For near-unbounded allocations, record the operational
+or spend envelope as the denominator. For binary retention, use the required product
+age as demand and the second-longest verified independent backbone horizon as capacity.

@@ -120,6 +120,14 @@ class BudgetExhausted(Exception):
 @dataclass
 class DownloadProgress:
     bytes_read: int = 0
+    ray: str | None = None
+
+
+def cf_ray(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"([0-9a-f]{16,32})(?:-[a-z]{3})?", value, re.IGNORECASE)
+    return match[1].lower() if match else None
 
 
 class Run:
@@ -163,6 +171,11 @@ class Run:
         except (BotoCoreError, ClientError, OSError) as error:
             status, code, retry = send_error(error)
             response = None
+            if download is not None and isinstance(error, ClientError):
+                headers = error.response.get("ResponseMetadata", {}).get(
+                    "HTTPHeaders", {}
+                )
+                download.ray = cf_ray(headers.get("cf-ray", ""))
         self.record(
             op=operation,
             actor=actor,
@@ -173,7 +186,12 @@ class Run:
             code=code,
             retry_after=retry,
             bytes=size if response is not None else 0,
+            offered_upload_bytes=size,
             download_bytes=download.bytes_read if download is not None else 0,
+            cf_ray=download.ray if download is not None else None,
+            download_verified=response is not None and response.get("matches", False)
+            if download is not None
+            else None,
             first_byte=response.get("first_byte") if response is not None else None,
         )
         return response
@@ -184,6 +202,8 @@ class Run:
         def read(progress):
             started = time.monotonic()
             response = client.get_object(Bucket=account.bucket, Key=key)
+            headers = response["ResponseMetadata"].get("HTTPHeaders", {})
+            progress.ray = cf_ray(headers.get("cf-ray", ""))
             digest = hashlib.sha256()
             with closing(response["Body"]) as body:
                 first = body.read(1)
@@ -358,6 +378,7 @@ def summarize(path):
             "first_byte": [],
             "non503_5xx": 0,
             "bad_503": 0,
+            "offered_upload_bytes": 0,
         }
     )
     integrity = defaultdict(Counter)
@@ -387,6 +408,9 @@ def summarize(path):
             row = groups[phase, op]
             status = point["status"]
             row["total"] += 1
+            row["offered_upload_bytes"] += point.get(
+                "offered_upload_bytes", point["bytes"]
+            )
             row["status"][status] += 1
             if point["code"]:
                 row["code"][point["code"]] += 1
@@ -438,6 +462,9 @@ def summarize(path):
             row.update(
                 req_per_second=completed["requests"] / duration,
                 upload_MB_per_second=completed["upload"] / duration / 10**6,
+                offered_upload_MB_per_second=row["offered_upload_bytes"]
+                / duration
+                / 10**6,
                 download_MB_per_second=completed["download"] / duration / 10**6,
             )
         by_phase.setdefault(phase, {})[op] = row
@@ -544,6 +571,11 @@ def execute(args, accounts, prefix):
                     "could not seed and verify all staging fixture buckets"
                 )
         with ThreadPoolExecutor(max_workers=len(accounts)) as uploaders:
+            if args.ramp_start:
+                delay = (args.ramp_start - datetime.now(UTC)).total_seconds()
+                if delay <= 0:
+                    raise ValueError("the shard missed the scheduled ramp start")
+                run.stop.wait(delay)
             run.started = time.monotonic()
             run.record(
                 op="marker", name="ramp_started", utc=datetime.now(UTC).isoformat()
@@ -566,10 +598,26 @@ def execute(args, accounts, prefix):
             except BaseException:
                 run.stop.set()
                 raise
-        run.record(op="marker", name="finished", utc=datetime.now(UTC).isoformat())
+        run.record(
+            op="marker",
+            name="finished",
+            utc=datetime.now(UTC).isoformat(),
+            seconds=run.elapsed(),
+            stopped=run.stop.is_set(),
+        )
     summary = summarize(args.receipt)
     print(json.dumps(summary, indent=2))
     return int(run.stop.is_set() or not verified_both_upload_classes(summary))
+
+
+def utc_timestamp(value):
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("use an ISO 8601 UTC timestamp") from error
+    if timestamp.tzinfo is None or timestamp.utcoffset().total_seconds() != 0:
+        raise argparse.ArgumentTypeError("use an ISO 8601 UTC timestamp")
+    return timestamp
 
 
 def main():
@@ -580,6 +628,11 @@ def main():
     parser.add_argument("--run-id")
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--max-upload-gb", type=int)
+    parser.add_argument(
+        "--ramp-start",
+        type=utc_timestamp,
+        help="shared UTC ramp start for disjoint generator shards",
+    )
     args = parser.parse_args()
     if args.action in ("run", "summarize") and args.receipt is None:
         parser.error("--receipt is required")
@@ -592,6 +645,10 @@ def main():
         parser.error("--run-id requires 8–40 lowercase letters, digits or hyphens")
     if args.action == "run" and (args.max_upload_gb is None or args.max_upload_gb < 1):
         parser.error("--max-upload-gb must be positive")
+    if args.ramp_start and (
+        args.action != "run" or args.ramp_start <= datetime.now(UTC)
+    ):
+        parser.error("--ramp-start requires a future UTC timestamp and the run action")
     try:
         accounts = manifest(args.fixtures, args.staging_origin)
         if args.action == "validate":
