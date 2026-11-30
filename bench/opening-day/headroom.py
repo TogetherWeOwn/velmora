@@ -74,8 +74,10 @@ def forecast(history, day, peak, capacity):
             return None
         ratios.append(ratio)
     slope = linear_regression(range(TREND_DAYS), ratios).slope
+    if slope <= 0:
+        return peak
     # A partial day can be lower than yesterday even as the peak trend rises.
-    return min(1.0, max(peak, ratios[-1]) + max(0.0, slope) * HORIZON_DAYS)
+    return min(1.0, max(peak, ratios[-1]) + slope * HORIZON_DAYS)
 
 
 def evaluate(document):

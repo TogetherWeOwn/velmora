@@ -66,6 +66,14 @@ class CapacityTest(unittest.TestCase):
         self.assertIsNone(row()["projected_utilization"])
         del trend["2026-11-24"]
         self.assertIsNone(row()["projected_utilization"])
+        obs["history"] = {
+            (day - timedelta(days=7 - i)).isoformat(): {
+                "peak": 85 - 2 * i,
+                "capacity": 100,
+            }
+            for i in range(7)
+        }
+        self.assertEqual(row()["state"], "healthy")
 
     def test_mixed_get_cost_counts_failed_request_cost_and_requires_complete_coverage(
         self,
