@@ -13,8 +13,8 @@ use std::rc::{Rc, Weak};
 use velmora::rng::SystemRng;
 use velmora::yenc::decode_part_to;
 use velmora_bridge::fetch::{
-    cold_fetch_bytes, cold_rebuild_bytes, cold_step_bytes, ColdFetch, ColdStats, COLD_JITTER_MS,
-    COLD_POLL_MS, COLD_WAIT_MS,
+    cold_rebuild_bytes, cold_step_bytes, ColdFetch, ColdStats, COLD_JITTER_MS, COLD_POLL_MS,
+    COLD_WAIT_MS,
 };
 use velmora_bridge::ingress::{ByteBudget, Sleeper, Spawner, CHARGE_POLL_MS};
 use velmora_bridge::metrics::{GetFailureStage, GetObservation};
@@ -376,7 +376,7 @@ async fn cold_get_with_retry_rebuild_room_taken(expired: bool) {
     let sleeper: Sleeper = {
         let (polls, released) = (polls.clone(), released.clone());
         Rc::new(move |ms| {
-            if ms > CHARGE_POLL_MS {
+            if !service_support::cold_get_backoff(ms) {
                 return Box::pin(std::future::pending());
             }
             let poll = polls.get() + 1;
@@ -404,41 +404,23 @@ async fn cold_get_with_retry_rebuild_room_taken(expired: bool) {
     let step = cold_step_bytes(extent.cipher_size, bridge.cfg.cold_sockets);
     let rebuild = cold_rebuild_bytes(parity.articles[0].cipher_len, 1);
     let base = budget.capacity() - step - rebuild;
-    let block_first = budget.try_charge(base + 1).unwrap();
-    let trip = &bridge.cache.trip;
+    let block = budget.try_charge(base + 1).unwrap();
     let competitor = async {
         while polls.get() == 0 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            budget.in_use(),
-            base + 1,
-            "the read waits without its charge"
-        );
-        drop(block_first);
-        let _base = budget.try_charge(base).unwrap();
-        trip.arm(0, service_support::Trip::Stall);
+        assert_eq!(body_requests(&bridge.nntp), 4);
+        assert_eq!(budget.in_use(), base + 1, "the cold retry holds no bytes");
         released.set(1);
-        while !trip.tripped() {
-            tokio::task::yield_now().await;
-        }
-        let taken = budget
-            .try_charge(rebuild)
-            .expect("retry has not reserved rebuild room across warm");
-        trip.release();
         while polls.get() < 2 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            budget.in_use(),
-            base + rebuild,
-            "the retry waits without its charge"
-        );
+        assert_eq!(body_requests(&bridge.nntp), 4, "no doomed data pass");
         if expired {
-            bridge.clock.advance_ms(i64::from(COLD_WAIT_MS) + 1);
+            bridge.clock.advance_ms(2_000);
         }
-        drop(taken);
-        released.set(u32::MAX);
+        drop(block);
+        released.set(2);
     };
     let (response, ()) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -446,39 +428,26 @@ async fn cold_get_with_retry_rebuild_room_taken(expired: bool) {
     )
     .await
     .expect("the cold GET and competitor finish");
-
-    let bodies = bridge
-        .nntp
-        .calls()
-        .iter()
-        .filter(|call| call.0 == "body")
-        .count();
-    // Each pass makes four data requests (including the second ask for
-    // the lost article); only a second pass fetches a parity article.
     if expired {
-        assert_eq!(
-            (response.status, response.code().as_str()),
-            (503, "SlowDown")
-        );
-        assert_eq!(bodies, 4, "a full download started past the deadline");
+        response.expect_error(503, "SlowDown");
+        assert_eq!(body_requests(&bridge.nntp), 4);
     } else {
         response.expect(200);
-        assert!(response.body == body);
-        assert_eq!(bodies, 4 + 5, "a third full download was made");
+        assert_eq!(response.body, body);
+        assert_eq!(body_requests(&bridge.nntp), 4 + 5);
     }
     assert_eq!(budget.in_use(), 0);
 }
 
-/// The next extent fits beside this GET's previous write, but its
-/// rebuild does not. Releasing the write must let that rebuild finish
-/// without another pass for the next extent's data.
+/// A delayed cache write gates the first extent. Once it completes the
+/// second extent's rebuild fits into the remaining request budget.
 #[tokio::test]
-async fn cold_get_waits_for_its_own_cache_write_before_giving_up_a_rebuild() {
+async fn cold_get_rebuilds_after_a_confirmed_cache_write() {
     cold_get_with_held_cache_write(WriteFinish::WriteFirst).await;
 }
 
 #[tokio::test]
-async fn cold_get_reopens_a_slot_if_the_cache_write_outlasts_it() {
+async fn cold_get_rebuilds_if_the_prior_cache_write_outlasts_its_slot() {
     cold_get_with_held_cache_write(WriteFinish::BothReady).await;
 }
 
@@ -496,44 +465,27 @@ enum WriteFinish {
 
 async fn cold_get_with_held_cache_write(finish: WriteFinish) {
     const FIRST: usize = THREE + 100_000;
-    const DATA_REQUESTS: usize = 3 + 4;
     let target = Rc::new(RefCell::new(Weak::<
         service_support::TestBridge<TcpConnector>,
     >::new()));
     let sleeper: Sleeper = {
         let target = Rc::clone(&target);
         Rc::new(move |ms| {
-            let retry = (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms);
-            let idle = ms == (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
-            // The good path waits for the write with the socket idle.
-            // The old path waits to retry. Hold the write through the
-            // data pass in both cases, then let it finish.
-            if retry || idle {
-                if let Some(bridge) = target.borrow().upgrade() {
-                    if body_requests(&bridge.nntp) == DATA_REQUESTS {
-                        assert!(bridge.cache.held.get());
-                        if idle && finish == WriteFinish::TimerFirst {
-                            assert_eq!(bridge.nntp.live(), 1);
-                            bridge.clock.advance_ms(i64::from(ms));
-                            return Box::pin(std::future::ready(()));
-                        }
-                        bridge.cache.hold_put_prefix.replace(None);
-                        if idle && finish == WriteFinish::BothReady {
-                            // The task resumes after the slot expired;
-                            // both the write and the timer can finish now.
-                            bridge
-                                .clock
-                                .advance_ms(i64::from(READ_PERMIT_SECS) * 1000 + 1);
-                            return Box::pin(std::future::ready(()));
-                        }
-                    }
+            let target = Rc::clone(&target);
+            Box::pin(std::future::poll_fn(move |_| {
+                let bridge = target.borrow().upgrade().unwrap();
+                if finish == WriteFinish::TimerFirst
+                    && ms > CHARGE_POLL_MS
+                    && ms != 12_000
+                    && bridge.cache.held.get()
+                    && bridge.cache.hold_put_prefix.borrow().is_some()
+                {
+                    bridge.clock.advance_ms(i64::from(ms));
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
                 }
-            }
-            if retry {
-                Box::pin(std::future::ready(()))
-            } else {
-                Box::pin(std::future::pending())
-            }
+            }))
         })
     };
     let body = marked_plaintext(FIRST + THREE);
@@ -548,44 +500,45 @@ async fn cold_get_with_held_cache_write(finish: WriteFinish) {
     let [first, second] = cold.extents.as_slice() else {
         panic!("expected two extents");
     };
+    let first_plan = bridge.catalog.stored_plan(&first.id).await.unwrap();
     let stored = bridge.catalog.stored_plan(&second.id).await.unwrap();
     let parity = stored
         .parity_plan(&second.id, second.cipher_size)
         .unwrap()
         .unwrap();
     cold.nntp.server().hide(&stored.rows[1].message_id).await;
-    let need = cold_step_bytes(second.cipher_size, 1);
-    let lean = cold_fetch_bytes(second.cipher_size, 1);
-    let rebuild = cold_rebuild_bytes(parity.articles[0].cipher_len, 1);
-    let available = need + rebuild;
-    assert!(first.cipher_size + lean <= available);
-    assert!(first.cipher_size + lean + rebuild > available);
+    let available = cold_step_bytes(second.cipher_size, 1)
+        + cold_rebuild_bytes(parity.articles[0].cipher_len, 1);
     let held = bridge
         .budget
         .try_charge(bridge.budget.capacity() - available)
         .unwrap();
+    let connects = bridge.nntp.connects();
     bridge
         .cache
         .hold_put_prefix
         .replace(Some(first.id.cache_key()));
 
-    let now = bridge.clock.now();
     let release = async {
-        if finish != WriteFinish::TimerFirst {
-            return;
-        }
-        // Only the idle timer moves the test clock. Keep the write held
-        // until the socket closed and its still-live permit was freed.
-        while bridge.clock.now() == now || bridge.nntp.live() != 0 {
+        while !bridge.cache.held.get() {
             tokio::task::yield_now().await;
         }
-        let load = bridge
-            .catalog
-            .provider_load(bridge.clock.now())
-            .await
-            .unwrap();
-        assert_eq!(load[0].held, 0, "idle permit was not released");
-        assert_eq!(body_requests(&bridge.nntp), DATA_REQUESTS);
+        assert_eq!(body_requests(&bridge.nntp), first_plan.rows.len());
+        match finish {
+            WriteFinish::WriteFirst => assert_eq!(bridge.nntp.live(), 1),
+            WriteFinish::BothReady => bridge.clock.advance_secs(READ_PERMIT_SECS),
+            WriteFinish::TimerFirst => {
+                while bridge.nntp.live() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                let load = bridge
+                    .catalog
+                    .provider_load(bridge.clock.now())
+                    .await
+                    .unwrap();
+                assert_eq!(load[0].held, 0, "idle permit was not released");
+            }
+        }
         assert!(bridge.cache.hold_put_prefix.replace(None).is_some());
     };
     let (response, ()) = tokio::time::timeout(
@@ -596,9 +549,13 @@ async fn cold_get_with_held_cache_write(finish: WriteFinish) {
     .expect("the cold GET finishes");
     response.expect(200);
     assert!(response.body == body);
+    assert_eq!(response.stream_error, None);
+    // This handler drives its stream on demand, so the second extent
+    // will also open a socket after the first piece is pulled.
+    assert_eq!(bridge.nntp.connects() - connects, 2);
     assert_eq!(
         body_requests(&bridge.nntp),
-        DATA_REQUESTS + 1,
+        first_plan.rows.len() + stored.rows.len() + 2,
         "the second extent's data were downloaded twice"
     );
     drop(held);
@@ -665,9 +622,6 @@ async fn cold_get_after_a_client_stall(has_unstarted_piece: bool) {
         cold.nntp.server().hide(&missing.message_id).await;
         bridge.clock.set(shard.posted_at.unwrap().plus_secs(86_400));
         let key = cold.extents[1].id.cache_key();
-        if !has_unstarted_piece {
-            bridge.cache.fail_put_prefix.replace(Some(key.clone()));
-        }
 
         let response = Rc::clone(bridge).handle(cold.request(&[])).await;
         assert_eq!(response.status, 200);
@@ -675,12 +629,14 @@ async fn cold_get_after_a_client_stall(has_unstarted_piece: bool) {
             panic!("a GET body is a stream");
         };
         // Allow the second piece to prefetch, then let it expire unread.
-        while !bridge.cache.puts.borrow().iter().any(|(k, _)| *k == key) {
+        let prefetched = FIRST + if has_unstarted_piece { FIRST } else { THREE };
+        while !bridge.cache.contains(&key) || bridge.budget.in_use() != prefetched as u64 {
             tokio::task::yield_now().await;
         }
         let first_dials = bridge.nntp.connects_to("p1");
         if !has_unstarted_piece {
-            // The prefetched rebuild succeeded, but its cache write failed.
+            // The rebuild was cached, then an eviction removed its copy.
+            assert!(bridge.cache.lose(&key));
             assert!(first_dials > 0, "the prefetch must ask the parity holder");
             bridge.clock.advance_ms(1);
         }
@@ -752,17 +708,17 @@ async fn cold_get_after_a_client_stall(has_unstarted_piece: bool) {
 }
 
 #[tokio::test]
-async fn cold_get_reads_newly_eligible_parity_after_the_cache_write() {
+async fn cold_get_reads_newly_eligible_parity_after_the_data_pass() {
     cold_get_across_retention_cutoff(Cutoff::NewParity).await;
 }
 
 #[tokio::test]
-async fn cold_get_retries_newly_eligible_data_after_the_cache_write() {
+async fn cold_get_retries_newly_eligible_data_after_the_data_pass() {
     cold_get_across_retention_cutoff(Cutoff::NewData).await;
 }
 
 #[tokio::test]
-async fn cold_get_reads_previously_eligible_parity_after_the_cache_write() {
+async fn cold_get_reads_previously_eligible_parity_after_the_data_pass() {
     cold_get_across_retention_cutoff(Cutoff::PreviousParity).await;
 }
 
@@ -902,7 +858,7 @@ async fn cold_get_with_failed_fallback(failure: FallbackFailure) {
 }
 
 #[tokio::test]
-async fn cold_get_combines_newly_eligible_data_with_parity_after_the_cache_write() {
+async fn cold_get_combines_newly_eligible_data_with_parity_after_the_data_pass() {
     cold_get_across_retention_cutoff(Cutoff::Mixed).await;
 }
 
@@ -972,7 +928,7 @@ async fn cold_get_retries_when_final_parity_check_finds_an_unasked_reader() {
     let sleeper: Sleeper = {
         let backoffs = Rc::clone(&backoffs);
         Rc::new(move |ms| {
-            if (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms) {
+            if service_support::cold_get_backoff(ms) {
                 backoffs.set(backoffs.get() + 1);
                 Box::pin(std::future::ready(()))
             } else {
@@ -1050,7 +1006,7 @@ async fn cold_get_across_cutoff_without_a_prior_cache_write(
     let sleeper = (refusals > 0).then(|| {
         let backoffs = Rc::clone(&backoffs);
         let sleep: Sleeper = Rc::new(move |ms| {
-            if (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms) {
+            if service_support::cold_get_backoff(ms) {
                 backoffs.set(backoffs.get() + 1);
                 Box::pin(std::future::ready(()))
             } else {
@@ -1102,7 +1058,7 @@ async fn cold_get_across_cutoff_without_a_prior_cache_write(
 }
 
 #[tokio::test]
-async fn cold_get_drives_the_prior_cache_write_during_the_data_fallback() {
+async fn cold_get_finishes_the_prior_cache_write_before_the_data_fallback() {
     let first_len = THREE + 100_000;
     let body = marked_plaintext(first_len + THREE);
     let cold = posted_for_get(&body, true, true, None, |cfg| {
@@ -1128,14 +1084,9 @@ async fn cold_get_drives_the_prior_cache_write_during_the_data_fallback() {
     cold.nntp.servers[0].hide(&missing.message_id).await;
     cold.nntp.servers[0].hide(&shard.message_id).await;
 
-    // Leave enough budget for parity without settling the held write.
     let cutoff = missing.posted_at.unwrap().plus_secs(2 * 86_400);
     bridge.clock.set(cutoff);
     let cache_key = first.id.cache_key();
-    bridge
-        .cache
-        .hold_put_prefix
-        .replace(Some(cache_key.clone()));
     let observed = Rc::new(Cell::new(false));
     before_body({
         let bridge = Rc::downgrade(bridge);
@@ -1145,29 +1096,16 @@ async fn cold_get_drives_the_prior_cache_write_during_the_data_fallback() {
         move |provider, message_id| {
             let bridge = bridge.upgrade().unwrap();
             if provider == "p0" && message_id == parity_id && bridge.clock.now() == cutoff {
-                assert!(
-                    bridge.cache.held.get(),
-                    "parity must start beside the held write"
-                );
+                assert!(bridge.cache.contains(&cache_key));
                 bridge.clock.advance_ms(1);
             }
-            if provider != "p1" || message_id != missing_id {
-                return None;
-            }
-            assert!(bridge.cache.hold_put_prefix.replace(None).is_some());
-            let key = cache_key.clone();
-            let observed = Rc::clone(&observed);
-            Some(Box::pin(async move {
-                while bridge.cache.head(&key).await.unwrap().is_none() {
-                    tokio::task::yield_now().await;
-                }
+            if provider == "p1" && message_id == missing_id {
                 observed.set(true);
-            }))
+            }
+            None
         }
     });
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), cold.get())
-        .await
-        .expect("the first cache write must complete while the fallback BODY is pending");
+    let response = cold.get().await;
     response.expect(200);
     assert!(
         observed.get(),
@@ -1222,8 +1160,8 @@ enum Cutoff {
     Mixed,
 }
 
-/// A reader crosses its retention cutoff while the rebuild waits for
-/// the previous extent's cache write.
+/// A reader crosses its retention cutoff at the end of the data pass,
+/// before the parity pass of a multi-extent cold GET.
 async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     let short_reader_lapses = matches!(cutoff, Cutoff::PreviousParity | Cutoff::PreviousParityBusy);
     let refusals = match cutoff {
@@ -1247,44 +1185,26 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     let target = Rc::new(RefCell::new(Weak::<
         service_support::TestBridge<TcpConnector>,
     >::new()));
-    let released = Rc::new(Cell::new(false));
+    let crossed = Rc::new(Cell::new(false));
     let sleeper: Sleeper = {
         let target = Rc::clone(&target);
-        let released = Rc::clone(&released);
         let data_requests = Rc::clone(&data_requests);
         let backoffs = Rc::clone(&backoffs);
         Rc::new(move |ms| {
-            let retry = (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms);
-            let idle = ms == (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
-            if retry || idle {
-                if let Some(bridge) = target.borrow().upgrade() {
-                    if body_requests(&bridge.nntp) == data_requests.get() && !released.get() {
-                        assert!(bridge.cache.held.get());
-                        assert!(bridge.cache.hold_put_prefix.replace(None).is_some());
-                        // Force the still-open short-retention session
-                        // to close at the wait so parity has to take a slot.
-                        let elapsed = if cutoff == Cutoff::PreviousParityBusy {
-                            i64::from((READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000)
-                        } else {
-                            1
-                        };
-                        bridge.clock.advance_ms(elapsed);
-                        released.set(true);
-                    }
-                    if retry && cutoff == Cutoff::BusyInFallbackToo {
-                        bridge.catalog.sql.with_conn(|c| {
-                            let count: u32 = c
-                                .query_row("SELECT COUNT(*) FROM parity_refusals", [], |r| r.get(0))
-                                .unwrap();
-                            assert_eq!(count, 2, "both passes must be refused before the backoff");
-                        });
-                        assert_eq!(
-                            body_requests(&bridge.nntp),
-                            data_requests.get() + 2,
-                            "the fallback must not re-ask articles already answered in this attempt"
-                        );
-                    }
-                }
+            let retry = service_support::cold_get_backoff(ms);
+            if retry && cutoff == Cutoff::BusyInFallbackToo {
+                let bridge = target.borrow().upgrade().unwrap();
+                bridge.catalog.sql.with_conn(|c| {
+                    let count: u32 = c
+                        .query_row("SELECT COUNT(*) FROM parity_refusals", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(count, 2, "both passes must be refused before the backoff");
+                });
+                assert_eq!(
+                    body_requests(&bridge.nntp),
+                    data_requests.get() + 2,
+                    "the fallback must not re-ask articles already answered in this attempt"
+                );
             }
             if retry {
                 backoffs.set(backoffs.get() + 1);
@@ -1370,25 +1290,27 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
         });
     }
 
-    let lean = cold_fetch_bytes(second.cipher_size, 1);
-    let rebuild = cold_rebuild_bytes(shard.cipher_len, gaps as u64);
-    let available = cold_step_bytes(second.cipher_size, 1) + rebuild;
-    assert!(first.cipher_size + lean <= available);
-    assert!(first.cipher_size + lean + rebuild > available);
-    let held = bridge
-        .budget
-        .try_charge(bridge.budget.capacity() - available)
-        .unwrap();
-    bridge
-        .cache
-        .hold_put_prefix
-        .replace(Some(first.id.cache_key()));
+    before_body({
+        let target = Rc::clone(&target);
+        let crossed = Rc::clone(&crossed);
+        move |_, _| {
+            let bridge = target.borrow().upgrade().unwrap();
+            if body_requests(&bridge.nntp) == data_requests.get() {
+                bridge.clock.advance_ms(1);
+                crossed.set(true);
+            }
+            None
+        }
+    });
 
     let response = tokio::time::timeout(std::time::Duration::from_secs(5), cold.get())
         .await
         .expect("the cold GET finishes");
     response.expect(200);
-    assert!(released.get(), "the write must cross the retention cutoff");
+    assert!(
+        crossed.get(),
+        "the data pass must cross the retention cutoff"
+    );
     assert_eq!(
         response.body.len(),
         expected_len,
@@ -1418,8 +1340,6 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
         assert_eq!(load.iter().map(|p| p.held).collect::<Vec<_>>(), [0, 0]);
         assert_eq!(bridge.nntp.live(), 0);
     }
-    eprintln!("cold GET returned {} bytes", response.body.len());
-    drop(held);
     assert_eq!(bridge.budget.in_use(), 0);
 }
 
@@ -1461,7 +1381,11 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
             let wait = if ms == CHARGE_POLL_MS {
                 budget_wait.set(true);
                 3
-            } else if (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms) {
+            } else if if drill {
+                (COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms)
+            } else {
+                service_support::cold_get_backoff(ms)
+            } {
                 let wait = backoffs.get() + 1;
                 backoffs.set(wait);
                 wait
@@ -1492,6 +1416,7 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
     let base = bridge.budget.capacity() - step - rebuild;
     let base = bridge.budget.try_charge(base).unwrap();
     let short_first = bridge.budget.try_charge(1).unwrap();
+    let get_shortfall = RefCell::<Option<_>>::new(None);
     let competitor = async {
         while backoffs.get() == 0 {
             tokio::task::yield_now().await;
@@ -1517,6 +1442,16 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
         assert_eq!(body_requests(&bridge.nntp), 4, "the second try had no slot");
         for permit in permits {
             bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+        if !drill {
+            // Hold the rebuild's last byte through the final attempt. A
+            // preceding slot refusal cannot discard the known shortfall.
+            *get_shortfall.borrow_mut() = Some(bridge.budget.try_charge(1).unwrap());
+            if charge_at_deadline {
+                bridge.clock.advance_ms(2_000);
+            }
+            released.set(2);
+            return;
         }
         let trip = &bridge.cache.trip;
         if charge_at_deadline {
@@ -1556,6 +1491,25 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
     )
     .await
     .expect("the cold read and competitor finish");
+    if !drill {
+        assert_eq!(
+            (response.status, response.code().as_str()),
+            (503, "SlowDown")
+        );
+        assert_eq!(body_requests(&bridge.nntp), 4);
+        let mut expected = GetObservation::default();
+        expected.record_size(body.len() as u64);
+        expected.mark_stage(if charge_at_deadline {
+            GetFailureStage::SlotWait
+        } else {
+            GetFailureStage::Budget
+        });
+        assert_eq!(observation, expected);
+        drop(get_shortfall);
+        drop(base);
+        assert_eq!(bridge.budget.in_use(), 0);
+        return;
+    }
     if charge_at_deadline {
         assert_eq!(
             (response.status, response.code().as_str()),

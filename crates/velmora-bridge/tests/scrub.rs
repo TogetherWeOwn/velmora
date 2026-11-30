@@ -6257,27 +6257,26 @@ async fn read_cold(w: &World, o: &Obj, name: &str) {
     assert_eq!(r.body, o.plain, "the object reads back");
 }
 
-/// A cold fill of an extent that is not releasable under the rule now,
-/// with no safety copy, writes its verified bytes to the safety store,
-/// not the cache: no cache-only copy is left for the lifecycle rule to
-/// take, and the fill holds one buffer.
+/// An unreleasable extent needs a durable R2 fill. Its only write and
+/// serving read go to SAFETY.
 #[tokio::test(flavor = "current_thread")]
-async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
+async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
     let mut w = world().await;
     let o = w.released("a", 162).await;
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
     usenet_only(&w, &o).await;
     cfg_mut(&mut w).providers[1].release = false;
+    let cache_puts = w.bridge().cache.puts.borrow().len();
+    let safety_puts = w.bridge().safety.puts.borrow().len();
+    let safety_gets = w.bridge().safety.gets_under(&key);
     read_cold(&w, &o, "a").await;
+    assert_eq!(w.bridge().cache.puts.borrow().len(), cache_puts);
+    assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts + 1);
+    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 2);
     assert_eq!(
         w.bridge().safety.stored(&key).map(|b| b.bytes),
-        Some(cipher),
-        "the fill's bytes are its safety copy"
-    );
-    assert!(
-        !w.bridge().cache.contains(&o.extent.cache_key()),
-        "and the cache took no second copy"
+        Some(cipher)
     );
     assert_ne!(
         w.scalar(
@@ -6285,15 +6284,12 @@ async fn a_cold_fill_of_an_unreleasable_extent_writes_its_safety_copy() {
             &o.extent
         )
         .await,
-        "0",
-        "and counted"
+        "0"
     );
 }
 
-/// The safety write of such a fill fails: the read still answers, and
-/// nothing is written to the cache either, so no cache-only copy is left
-/// to expire unprotected, by a failure or by a request cancelled between
-/// two writes. The next read writes the copy.
+/// A failed safety write prevents both the cache fill and the GET. The
+/// next read can retry the fill.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     let mut w = world().await;
@@ -6303,7 +6299,10 @@ async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     usenet_only(&w, &o).await;
     cfg_mut(&mut w).providers[1].release = false;
     *w.bridge().safety.fail_put_prefix.borrow_mut() = Some("x/".to_string());
-    read_cold(&w, &o, "a").await;
+    w.rig
+        .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     *w.bridge().safety.fail_put_prefix.borrow_mut() = None;
     assert!(!w.has_safety(&o), "the write failed");
     assert!(

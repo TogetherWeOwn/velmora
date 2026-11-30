@@ -1490,12 +1490,12 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_stalled_ghost_write_keeps_the_refill_back_and_closes_idle_sockets() {
+async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
     stalled_ghost_write(false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_ghost_timeout_serves_verified_bytes_without_refilling_or_stamping() {
+async fn a_ghost_timeout_fails_the_get_without_refilling_or_stamping() {
     stalled_ghost_write(true).await;
 }
 
@@ -1567,38 +1567,18 @@ async fn stalled_ghost_write(time_out: bool) {
         "a served miss must not depend on the body continuing to drive its cache refill"
     );
     assert!(hot.bridge().nntp.live() > 0);
-    hot.bridge().clock.advance_secs(READ_PERMIT_SECS);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        std::future::poll_fn(|cx| {
-            assert!(
-                handle.as_mut().poll(cx).is_pending(),
-                "miss write is still stalled"
-            );
-            if hot.bridge().nntp.live() == 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await
-    .expect("idle provider socket closes before the stalled miss write resumes");
     assert!(
         !hot.has_cache(&xs[0]),
         "refill must not race the ghost write"
     );
     if time_out {
-        hot.bridge()
-            .clock
-            .advance_ms(i64::from(velmora_bridge::fetch::COLD_WAIT_MS));
+        hot.bridge().clock.advance_ms(12_000);
         let resp = tokio::time::timeout(Duration::from_secs(5), async {
             Resp::collect(handle.await).await
         })
         .await
-        .expect("verified GET completes while ghost is still stalled");
-        resp.expect(200);
-        assert!(resp.body == Hot::body("cold-drop"));
+        .expect("the GET fails while the ghost write is still stalled");
+        resp.expect_error(503, "ServiceUnavailable");
         assert!(!hot.has_cache(&xs[0]));
         assert_eq!(hot.num(&xs[0], "last_read_at"), before);
         assert_eq!(hot.bridge().nntp.live(), 0);
@@ -2030,17 +2010,20 @@ async fn a_cache_fill_is_never_written_uncounted() {
     };
     evict().await;
 
-    // The count before the write fails: nothing is written. The bytes
-    // are verified all the same, so the read succeeds.
+    // The count before the write fails: nothing is written or served.
     sql.fail_matching.replace(Some((COUNT_FILL, 0)));
-    hot.get_ok("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
     // The write happens and the count after it never runs (the request
     // was cancelled, or the catalogue failed): the copy is counted.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
-    hot.get_ok("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
@@ -2065,7 +2048,9 @@ async fn a_cache_fill_is_never_written_uncounted() {
     // The write itself fails after the first count: the count stands for
     // a copy that does not exist, and the next eviction corrects it.
     hot.bridge().cache.fail_put.set(true);
-    hot.get("filled").await;
+    hot.get("filled")
+        .await
+        .expect_error(503, "ServiceUnavailable");
     hot.bridge().cache.fail_put.set(false);
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));

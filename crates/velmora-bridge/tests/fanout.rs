@@ -50,6 +50,7 @@ struct Faults {
     transport: bool,
     wrong_length: bool,
     status: Option<u16>,
+    no_retry: bool,
 }
 
 /// The service binding and the client's stream, in memory: a sub-request
@@ -124,6 +125,11 @@ impl SubPipe for Loopback<'_> {
             .and_then(|(_, v)| v.parse().ok());
         Ok(SubResponse {
             status: self.faults.status.unwrap_or(resp.status),
+            no_retry: self.faults.no_retry
+                || resp
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == fanout::NO_RETRY_HEADER && value == "1"),
             length: if self.faults.wrong_length {
                 Some(1)
             } else {
@@ -737,6 +743,24 @@ async fn a_sub_range_that_cannot_start_is_retried_then_aborts() {
     assert_eq!(*pipe.slept.borrow(), [500, 2000]);
     // No refusal is left unread: each of the three was cancelled.
     assert_eq!(pipe.discarded.get(), 3);
+}
+
+#[tokio::test]
+async fn a_sub_range_with_a_spent_cold_allowance_is_not_retried() {
+    let (rig, bucket, signer, _) = seeded(Some(CHUNK)).await;
+    let extents = rig.live(&bucket, "big").await.unwrap().1;
+    let lost = &extents[4];
+    assert!(rig.bridge.safety.lose(&lost.id.safety_key()));
+    let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[("range", "bytes=24-")]).await);
+    let mut pipe = Loopback::new(&rig);
+    pipe.faults.no_retry = true;
+    assert_eq!(
+        drive(&fan, &pipe).await.unwrap_err(),
+        FanoutError::Status(503)
+    );
+    assert_eq!(pipe.sent.borrow().len(), 2);
+    assert!(pipe.slept.borrow().is_empty());
+    assert!(pipe.aborted.get());
 }
 
 #[tokio::test]

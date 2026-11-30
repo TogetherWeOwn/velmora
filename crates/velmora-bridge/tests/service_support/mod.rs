@@ -25,6 +25,10 @@ pub const T0: UnixMs = UnixMs(1_800_000_000_000);
 pub const HOST: &str = "s3.test";
 pub const REGION: &str = "auto";
 pub const AKID: &str = "AKIDTESTKEY000000001";
+pub fn cold_get_backoff(ms: u32) -> bool {
+    (200..=300).contains(&ms) || (600..=900).contains(&ms)
+}
+
 pub const MIB: usize = 1024 * 1024;
 /// The `owner` of every bucket and the `principal` of every key the rig
 /// makes: the value production rows hold before tenancy (`admin`).

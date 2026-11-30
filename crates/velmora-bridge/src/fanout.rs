@@ -63,6 +63,8 @@ pub const INTERNAL_TARGET: &str = "/_fanout";
 /// The header that carries the token. Its name has `token` in it: the
 /// platform's request logs leave out the value of such a header.
 pub const TOKEN_HEADER: &str = "x-velmora-fanout-token";
+/// Internal leaf response marker. A cold piece already owns its retries.
+pub const NO_RETRY_HEADER: &str = "x-velmora-fanout-no-retry";
 /// How long a token is good for, from the moment the front mints it. It
 /// only has to cover the start of one sub-request; the front mints one
 /// per sub-request, just before it is sent.
@@ -453,6 +455,7 @@ impl FanoutError {
 /// The answer to one sub-request, body unread.
 pub struct SubResponse<B> {
     pub status: u16,
+    pub no_retry: bool,
     /// `Content-Length`, if declared.
     pub length: Option<u64>,
     pub body: B,
@@ -561,7 +564,11 @@ impl Fanout {
                     pipe.discard(resp.body).await;
                     return Err((FanoutError::Length, None));
                 }
-                503 if index > 0 && attempt < RETRY_PAUSE_MS.len() && self.retries.get() > 0 => {
+                503 if !resp.no_retry
+                    && index > 0
+                    && attempt < RETRY_PAUSE_MS.len()
+                    && self.retries.get() > 0 =>
+                {
                     self.retries.set(self.retries.get() - 1);
                     pipe.discard(resp.body).await;
                     pipe.sleep(RETRY_PAUSE_MS[attempt]).await;
