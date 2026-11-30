@@ -941,6 +941,125 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     }
 }
 
+/// Additional NNTP commands shared by every STAT check in one scrub run.
+pub(crate) struct StatConfirms {
+    pub(crate) remaining: u32,
+    pub(crate) deadline: UnixMs,
+    pub(crate) head_hits: std::collections::BTreeMap<String, u32>,
+}
+
+impl StatConfirms {
+    fn take(&mut self, now: UnixMs) -> bool {
+        if self.remaining == 0 || now >= self.deadline {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+/// Whether this copy has every planned article. `None` leaves the copy
+/// due when a STAT miss could not be confirmed within the run's budget.
+pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
+    session: &mut ProviderSession<'_, C, N, T>,
+    mut rows: &[&ArticleRow],
+    confirms: &mut StatConfirms,
+    budget: &ByteBudget,
+) -> core::result::Result<Option<bool>, Stop> {
+    while !rows.is_empty() {
+        let (batch, rest) = rows.split_at(rows.len().min(ASK_MANY));
+        let Some(answers) = ask_together(session, None, batch, None).await? else {
+            break;
+        };
+        for (row, answer) in batch.iter().zip(answers) {
+            if answer == SizeOutcome::Missing {
+                let found = confirm_stat_miss(session, row, confirms, budget).await?;
+                if found != Some(true) {
+                    return Ok(found);
+                }
+            }
+        }
+        rows = rest;
+    }
+    // A failed pipeline yields no evidence. As in the regular STAT pass,
+    // ask its rows individually, with the same reconnect limit.
+    let mut reconnects = 0;
+    for row in rows {
+        session.keep(None).await?;
+        let checked = read_one(
+            session,
+            None,
+            row,
+            Ask::Stat,
+            &mut Vec::new(),
+            &mut reconnects,
+        )
+        .await?;
+        if matches!(checked, Checked::Missing) {
+            let found = confirm_stat_miss(session, row, confirms, budget).await?;
+            if found != Some(true) {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(Some(true))
+}
+
+async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
+    session: &mut ProviderSession<'_, C, N, T>,
+    row: &ArticleRow,
+    confirms: &mut StatConfirms,
+    budget: &ByteBudget,
+) -> core::result::Result<Option<bool>, Stop> {
+    // Reserve space for one dot block. Never wait for memory with the
+    // connection open: a later run can retry the still-due check.
+    let Some(_charge) = budget.try_charge_job(COLD_SOCKET_BYTES) else {
+        return Ok(None);
+    };
+    let clock = session.clock;
+    let id = &row.message_id;
+    let result = async {
+        session.keep(None).await?;
+        // Use the live connection that answered STAT. `session()` could
+        // otherwise open a socket that never saw the original request.
+        let client = session.session.as_mut().ok_or(Stop::NoPermit)?;
+        if !confirms.take(clock.now()) {
+            return Ok(None);
+        }
+        if let Some(found) = crate::trace::observe_wire(clock, client.head_exists(id))
+            .await
+            .map_err(Stop::Session)?
+        {
+            if found {
+                let name = crate::verify::label(&session.provider.backbone);
+                *confirms.head_hits.entry(name).or_default() += 1;
+            }
+            return Ok(Some(found));
+        }
+
+        session.keep(None).await?;
+        let client = session.session.as_mut().ok_or(Stop::NoPermit)?;
+        if !confirms.take(clock.now()) {
+            return Ok(None);
+        }
+        let mut wire = Vec::new();
+        let found = crate::trace::observe_wire(clock, client.body(id, &mut wire))
+            .await
+            .map_err(Stop::Session)?;
+        Ok(Some(found == BodyOutcome::Found))
+    }
+    .await;
+    match result {
+        Ok(Some(_)) => session.note_ok(),
+        Err(Stop::Session(ref e)) => {
+            session.note_err(e);
+            session.discard();
+        }
+        _ => {}
+    }
+    result
+}
+
 /// Longest a cold read keeps retrying while every provider slot it could
 /// use is taken, before `503 SlowDown`. Clients fan one download out into
 /// many concurrent range reads, more than a provider has connections.
