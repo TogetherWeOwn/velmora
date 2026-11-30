@@ -6323,6 +6323,36 @@ async fn eviction_reclaims_a_protected_cold_fill_without_deleting_safety() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_protected_cold_fill_rejects_oversized_safety_readback() {
+    let mut w = world().await;
+    let o = w.released("a", 167).await;
+    let key = o.extent.safety_key();
+    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
+    put_safety_copy(&w, &o, "a", cipher).await;
+    cfg_mut(&mut w).providers[1].release = false;
+    let bridge = Rc::downgrade(&w.rig.bridge);
+    let safety = &w.bridge().safety;
+    safety.fail_next_get.set(true);
+    safety.after_identity.replace(Some(Box::new(move |key| {
+        let bridge = bridge.upgrade().unwrap();
+        // The warm GET missed. Change the verified safety blob between
+        // its identity check and the protected fill's readback.
+        assert!(bridge.safety.corrupt(key, |bytes| bytes.push(0)));
+        bridge.safety.fail_next_get.set(true);
+    })));
+
+    w.rig
+        .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    assert!(
+        safety.fail_next_get.get(),
+        "the fill used the size-checked read instead of a plain GET"
+    );
+    assert!(!w.bridge().cache.contains(&o.extent.cache_key()));
+}
+
 /// A failed safety write prevents both the cache fill and the GET. The
 /// next read can retry the fill.
 #[tokio::test(flavor = "current_thread")]

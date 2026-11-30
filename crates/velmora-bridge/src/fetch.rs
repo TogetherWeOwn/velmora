@@ -18,8 +18,8 @@ use crate::plan::StoredPlan;
 use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
-    NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_SLACK_SECS,
+    NntpSession, Permit, PermitClass, ReadAheadBlob, SizeOutcome, ASK_MANY, QUIT_SECS,
+    READ_PERMIT_SECS, READ_SLACK_SECS,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -2798,11 +2798,20 @@ where
     pub(crate) async fn cache_fill(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
         let cipher = if self.unreleasable_now(extent) {
             self.fill_safety_copy(extent, cipher).await?;
-            self.safety
-                .get(&extent.id.safety_key(), None)
+            // Admit the body using its own response size. The copy
+            // may have changed since the safety identity check.
+            match self
+                .safety
+                .get_for_read_ahead(&extent.id.safety_key(), |size| size == extent.cipher_size)
                 .await?
-                .filter(|bytes| bytes.len() as u64 == extent.cipher_size)
-                .ok_or_else(|| BridgeError::Blob("cold fill: missing safety copy".into()))?
+            {
+                ReadAheadBlob::Body(bytes) if bytes.len() as u64 == extent.cipher_size => bytes,
+                _ => {
+                    return Err(BridgeError::Blob(
+                        "cold fill: invalid safety readback".into(),
+                    ))
+                }
+            }
         } else {
             cipher
         };
