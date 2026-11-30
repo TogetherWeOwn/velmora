@@ -13,6 +13,7 @@
 
 import { evaluate, figures, readingOf } from "./checks.js";
 import { readSnapshot } from "./catalog.js";
+import { readQueueLag } from "./queue-lag.js";
 import * as store from "./store.js";
 import { alertMessage, digestMessage, send } from "./email.js";
 
@@ -110,10 +111,10 @@ async function capNotice(env, now) {
   }
 }
 
-async function heartbeat(env, ok) {
-  if (!env.HEARTBEAT_URL) return;
+async function heartbeat(url, ok) {
+  if (!url) return;
   try {
-    await fetch(ok ? env.HEARTBEAT_URL : `${env.HEARTBEAT_URL}/fail`, { method: "POST" });
+    await fetch(ok ? url : `${url}/fail`, { method: "POST" });
   } catch {
     // The monitor notices the missing ping.
   }
@@ -165,6 +166,31 @@ export async function tick(env, now) {
     sendFailures: results.filter((r) => r === "failed").length,
     snap,
   };
+}
+
+export async function queueLagTick(env, now) {
+  let ok = true;
+  const readings = await readQueueLag(env, now);
+  for (const { kind, oldest, limit, missing } of readings) {
+    const key = `queue-lag:${kind}`;
+    if (oldest > limit) {
+      const row = await store.observe(env.STATE, {
+        key, source: "queue", title: `Old ${kind} queue messages`,
+        detail: `Oldest known message: ${oldest} seconds. Threshold: ${limit} seconds.`,
+      }, now);
+      if (await maybeSend(env, row, now, 0) === "failed") {
+        console.error(`queue lag alert send failed: ${kind}`);
+        ok = false;
+      }
+    } else if (!missing) {
+      await store.resolveQueueLag(env.STATE, key, now);
+    }
+    if (missing) {
+      console.error(`queue lag readings incomplete: ${kind}`);
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 export async function digest(env, now) {
@@ -259,6 +285,19 @@ export default {
 
   async scheduled(event, env, ctx) {
     const now = event.scheduledTime ?? Date.now();
+    if (event.cron === "* * * * *") {
+      if (!env.QUEUE_LAG_BINDINGS?.trim()) return;
+      const url = env.QUEUE_LAG_HEARTBEAT_URL;
+      const sharedMonitor = url && url === env.HEARTBEAT_URL;
+      if (sharedMonitor) console.error("Queue lag requires a separate heartbeat URL");
+      let ok = false;
+      try {
+        ok = await queueLagTick(env, now);
+      } finally {
+        if (url && !sharedMonitor) ctx.waitUntil(heartbeat(url, ok));
+      }
+      return;
+    }
     // The heartbeat reports failure when the run threw or an email could
     // not be sent, so a broken email path is seen from outside.
     let ok = false;
@@ -289,7 +328,7 @@ export default {
       }
       console.log(`alerts tick: holding=${r.conditions.join(",") || "none"} emailed=${r.sent} failed=${r.sendFailures}`);
     } finally {
-      ctx.waitUntil(heartbeat(env, ok));
+      ctx.waitUntil(heartbeat(env.HEARTBEAT_URL, ok));
     }
   },
 

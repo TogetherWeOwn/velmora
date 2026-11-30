@@ -14,6 +14,7 @@ ever written there. Each condition below emails when it holds:
 |---|---|---|
 | `posting-stalled` | the oldest due post row has been due 30 min and has not changed since the last tick (a post job's every outcome moves it, and the dispatcher sends the oldest first) | 30 min more |
 | `post-failing`, `verify-failing` | at least half of the 20 soonest rows of the stage (3 rows or more) have `FAILING_ATTEMPTS` (3) or more attempts: jobs run and fail, which moves the head and hides it from the two checks around this one | 30 min |
+| `queue-lag:post`, `queue-lag:verify` | the oldest message in an enabled queue type exceeds its staging threshold | on the next minute tick |
 | `verify-backlog` | the oldest due verify row has waited over `VERIFY_BACKLOG_ALERT_SECS` (12 h) | at once |
 | `dlq` | at least `DLQ_ALERT_MIN` (1) messages reached the dead-letter queue in the last hour | at once |
 | `outbox-dead` | outbox rows are in stage `dead` | at once |
@@ -67,8 +68,8 @@ key do not add another occurrence within the eight-day retention window.
   dead-lettered job's outbox row is still due, and the S3 Worker's
   dispatcher sends it again, so acknowledging loses no work.
 - **Failed send:** the claim is given back and the next tick retries.
-- **Outside monitor (optional):** set `HEARTBEAT_URL`, and every check run
-  pings it (`<url>/fail` if the run threw or an email could not be sent). If the pings stop, the outside
+- **Outside monitor (optional):** set `HEARTBEAT_URL` for catalogue checks and digests. Their runs
+  ping it (`<url>/fail` if the run threw or an email could not be sent). If the pings stop, the outside
   monitor emails you.
 
 ## Cost
@@ -82,7 +83,8 @@ domain. The rest:
 - a few thousand writes to the Worker's own D1;
 - about 720 R2 list calls a month.
 
-All of it is well inside the included usage.
+These figures apply to the default schedule. The opt-in queue-lag check adds up to
+43,200 minute ticks per 30-day month, with one metrics call per configured shard each tick.
 
 ## Setup
 
@@ -124,3 +126,29 @@ The tests run the real SQL:
 - this Worker's migrations;
 - the S3 Worker's catalogue schema, built from
   `workers/s3-bridge/migrations`.
+
+## Queue lag in staging
+
+Queue lag uses queue producer metrics. It is off until the alerts deployment has both
+`QUEUE_LAG_BINDINGS` and a `* * * * *` cron trigger. Use a comma-separated list of the
+producer binding names for all post and verify shards, matching the S3 Worker names.
+Attach only the staging queues when deploying to staging. Set `QUEUE_LAG_POST_SECONDS`
+and `QUEUE_LAG_VERIFY_SECONDS` for the queue types listed. Pick thresholds that account
+for intentional message delays. The alert state and email destination should also be
+specific to staging. To monitor the minute checks externally, set
+`QUEUE_LAG_HEARTBEAT_URL` to a separate dead-man monitor URL. Failed reads, configuration
+errors, and failed email sends ping its `/fail` endpoint. Queue and catalogue health
+have separate monitors so one runner's success cannot clear the other's failure.
+If both settings use the same URL, queue checks still run and email as usual.
+The Worker logs the configuration error and suppresses the queue heartbeat.
+
+The first minute tick that sees an oldest timestamp beyond its threshold records a page.
+A partial metrics failure preserves an existing alert. A complete below-threshold
+reading resolves it, including if the email failed or was capped before recovery. Existing
+per-key reminders and daily email limits apply.
+
+For an acceptance test, hold consumption on one isolated queue, enqueue a synthetic
+message, and record the threshold crossing and email arrival times. Verify that the
+first page arrives within five minutes, then resume consumption and verify recovery.
+Repeat with a working shard and an unavailable metrics binding to exercise partial
+reads. Keep the thresholds, elapsed time and redacted results in the drill receipt.

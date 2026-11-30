@@ -70,13 +70,21 @@ export async function resolveCron(db, activeKeys, now, keep = () => false) {
   return gone;
 }
 
+/** A complete, fresh queue reading may close its own alert. */
+export async function resolveQueueLag(db, key, now) {
+  await db.prepare(
+    "UPDATE alerts SET active = 0, resolved_at = ?2, seen_unsent = 0 " +
+      "WHERE key = ?1 AND source = 'queue' AND active = 1 AND last_seen_at < ?2",
+  ).bind(key, now).run();
+}
+
 /** Event alerts (host, ci) reported again after their last email: retried by the tick. */
 export async function unsentEvents(db) {
   return (
     await db
       .prepare(
         "SELECT key, source, severity, title, detail, active_since, last_seen_at, last_sent_at, seen_unsent, sent_in_run " +
-          "FROM alerts WHERE source <> 'cron' AND active = 1 AND severity = 'page' AND seen_unsent > 0",
+          "FROM alerts WHERE source NOT IN ('cron', 'queue') AND active = 1 AND severity = 'page' AND seen_unsent > 0",
       )
       .all()
   ).results ?? [];
@@ -87,7 +95,7 @@ export async function expireEvents(db, now) {
   await db
     .prepare(
       "UPDATE alerts SET active = 0, resolved_at = ?1, seen_unsent = 0 " +
-        "WHERE source <> 'cron' AND active = 1 AND last_seen_at < ?2 " +
+        "WHERE source NOT IN ('cron', 'queue') AND active = 1 AND last_seen_at < ?2 " +
         "  AND (seen_unsent = 0 OR severity <> 'page')",  // never drop a report not yet emailed
     )
     .bind(now, now - EVENT_TTL)
@@ -115,11 +123,11 @@ export function reminderGap(sentInRun) {
 
 /**
  * The wait after the `sentInRun`-th email of a row: reminder backoff for
- * cron and mail conditions; one hour for reports (host, ci), each a new event.
+ * cron, queue and mail conditions; one hour for reports (host, ci), each a new event.
  */
 export function gapFor(row, sentInRun) {
   if (row.source === "cron" && row.key.startsWith("recovery-copy-")) return sentInRun <= 0 ? HOUR : DAY;
-  return row.source === "cron" || row.source.startsWith("mail:") ? reminderGap(sentInRun) : HOUR;
+  return row.source === "cron" || row.source === "queue" || row.source.startsWith("mail:") ? reminderGap(sentInRun) : HOUR;
 }
 
 /**
