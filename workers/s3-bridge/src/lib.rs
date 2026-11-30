@@ -391,8 +391,10 @@ async fn handle_queue(
             msg.ack();
             continue;
         };
-        let outcome = job
-            .deliver(|job| run_queue_job(&env, &ctx, &bridge, &queue, sample, job))
+        let outcome = bridge
+            .deliver_job(&job, |job, wakes| {
+                run_queue_job(&env, &ctx, &bridge, &queue, sample, job, wakes)
+            })
             .await;
         match outcome {
             JobOutcome::Ack => msg.ack(),
@@ -417,6 +419,7 @@ async fn run_queue_job(
     queue: &str,
     sample: u32,
     job: Job,
+    wakes: Option<Rc<velmora_bridge::jobs::VerifyWakes>>,
 ) -> JobOutcome {
     let outcome = match &job {
         // Never through the catalogue. The next recovery copy pass
@@ -446,7 +449,7 @@ async fn run_queue_job(
             );
             let (b, j) = (Rc::clone(bridge), job.clone());
             queue_attempt::run_in_table(env::WorkerClock, post, observation, async move {
-                b.run_job(&j).await
+                b.run_attempt(&j, wakes.as_deref()).await
             })
             .await
         }

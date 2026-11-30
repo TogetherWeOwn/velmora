@@ -1976,6 +1976,25 @@ async fn a_wake_up_cannot_release_early() {
     assert_eq!(fx.dump().await, before);
 }
 
+#[tokio::test]
+async fn an_early_verify_envelope_is_forwarded_whole() {
+    let fx = Fx::new().await;
+    let wake = Job::Wake {
+        v: JOB_VERSION,
+        extent: ExtentId::mint([1; 13]),
+        generation: GenerationId::mint(T0, [2; 8]),
+        stage: OutboxStage::Verify,
+        at: T0.plus_secs(30),
+        additional_extents: vec![ExtentId::mint([3; 13])],
+    };
+    let calls = fx.bridge.catalog.sql.calls.get();
+    assert_eq!(fx.bridge.run_job(&wake).await, JobOutcome::Ack);
+    assert_eq!(fx.bridge.catalog.sql.calls.get(), calls);
+    let sent = fx.bridge.jobs.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((&sent[0].job, sent[0].delay_secs), (&wake, 30));
+}
+
 /// The dispatcher alone (every wake-up lost) against 5,000 verified
 /// extents whose minimum age of a day ends at the same moment: nothing
 /// is sent before that, then 2,000 jobs per run, each extent once, and

@@ -33,7 +33,9 @@
 //!   extent's verified cache fill, so that the cache's lifecycle rule
 //!   cannot take the extent's last R2 copy.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use sha2::{Digest, Sha256};
 
@@ -451,6 +453,12 @@ pub(crate) const RETRY: JobOutcome = JobOutcome::Retry {
     delay_secs: INFRA_RETRY_SECS,
 };
 
+/// Verify wakes to send once the post envelope has run. Each row keeps
+/// its own due time and send mark for independent dispatcher recovery.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct VerifyWakes(pub(crate) RefCell<Vec<(Lease, UnixMs)>>);
+
 impl<C, B, N, J, K, T> Bridge<C, B, N, J, K, T>
 where
     C: Catalog,
@@ -462,11 +470,34 @@ where
 {
     /// Runs one queue job to an outcome. Never panics on a stale job.
     pub async fn run_job(&self, job: &Job) -> JobOutcome {
-        job.deliver(|job| async move { self.run_one_job(&job).await })
-            .await
+        self.deliver_job(job, |job, wakes| async move {
+            self.run_attempt(&job, wakes.as_deref()).await
+        })
+        .await
     }
 
-    async fn run_one_job(&self, job: &Job) -> JobOutcome {
+    /// Runs an envelope through the adapter's per-extent event handler.
+    #[doc(hidden)]
+    pub async fn deliver_job<F, Fut>(&self, job: &Job, mut run: F) -> JobOutcome
+    where
+        F: FnMut(Job, Option<Rc<VerifyWakes>>) -> Fut,
+        Fut: core::future::Future<Output = JobOutcome>,
+    {
+        if job.is_wake_group() && self.wake_early(job).is_some() {
+            // Forward a wake that came early as one message.
+            return self.run_attempt(job, None).await;
+        }
+        let wakes = job.groups_posts().then(|| Rc::new(VerifyWakes::default()));
+        let outcome = job.deliver(|job| run(job, wakes.clone())).await;
+        if let Some(wakes) = wakes {
+            let queued = wakes.0.take();
+            self.send_verify_wakes(queued).await;
+        }
+        outcome
+    }
+
+    #[doc(hidden)]
+    pub async fn run_attempt(&self, job: &Job, wakes: Option<&VerifyWakes>) -> JobOutcome {
         if self.cfg.maintenance == Maintenance::Restore {
             // The outbox keeps the obligation; the dispatcher re-sends it
             // once maintenance has ended and the row's mark has aged.
@@ -506,14 +537,14 @@ where
                 extent,
                 generation,
                 stage,
-            } if *v == JOB_VERSION => self.run_extent(extent, generation, *stage).await,
+            } if *v == JOB_VERSION => self.run_extent(extent, generation, *stage, wakes).await,
             Job::Wake {
                 v,
                 extent,
                 generation,
                 stage,
                 ..
-            } if *v == JOB_VERSION => self.run_extent(extent, generation, *stage).await,
+            } if *v == JOB_VERSION => self.run_extent(extent, generation, *stage, wakes).await,
             Job::Gc { v } if *v == JOB_VERSION => self.run_gc().await,
             Job::Evict { v, remaining } if *v == JOB_VERSION => {
                 match self.evict_batch(*remaining).await {
@@ -558,6 +589,7 @@ where
         extent: &ExtentId,
         generation: &GenerationId,
         stage: OutboxStage,
+        wakes: Option<&VerifyWakes>,
     ) -> JobOutcome {
         if !matches!(
             stage,
@@ -588,10 +620,14 @@ where
             };
         });
         if stage != OutboxStage::Post {
-            return self.run_leased(&lease, extent, generation, stage).await;
+            return self
+                .run_leased(&lease, extent, generation, stage, wakes)
+                .await;
         }
         crate::trace::begin(extent, started);
-        let outcome = self.run_leased(&lease, extent, generation, stage).await;
+        let outcome = self
+            .run_leased(&lease, extent, generation, stage, wakes)
+            .await;
         crate::trace::finish(extent, self.clock.now());
         outcome
     }
@@ -603,6 +639,7 @@ where
         extent: &ExtentId,
         generation: &GenerationId,
         stage: OutboxStage,
+        wakes: Option<&VerifyWakes>,
     ) -> JobOutcome {
         let row = match self.catalog.job_extent(extent, generation).await {
             Ok(Some(row)) => row,
@@ -640,7 +677,7 @@ where
             return settle(&self.catalog, &self.clock, lease, Stop::NoPermit).await;
         };
         match stage {
-            OutboxStage::Post => self.post_stage(lease, &row).await,
+            OutboxStage::Post => self.post_with_wakes(lease, &row, wakes).await,
             OutboxStage::Verify => self.verify_stage(lease, &row).await,
             _ => self.release_stage(lease, &row).await,
         }

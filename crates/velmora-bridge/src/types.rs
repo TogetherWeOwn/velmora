@@ -1598,7 +1598,7 @@ pub enum Job {
         generation: GenerationId,
         stage: OutboxStage,
         at: UnixMs,
-        /// Other extents from the same publication in an immediate post wake.
+        /// Other extents from the same publication and stage.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_extents: Vec<ExtentId>,
     },
@@ -1644,7 +1644,24 @@ impl Job {
         }
     }
 
-    /// Runs the extents of a post wake in order, retaining the per-extent
+    pub(crate) fn groups_posts(&self) -> bool {
+        self.is_wake_group()
+            && matches!(
+                self,
+                Self::Wake {
+                    stage: OutboxStage::Post,
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn is_wake_group(&self) -> bool {
+        matches!(self, Self::Wake {
+            v: JOB_VERSION, stage: OutboxStage::Post | OutboxStage::Verify, additional_extents, ..
+        } if !additional_extents.is_empty() && additional_extents.len() < MAX_POSTS_PER_MESSAGE)
+    }
+
+    /// Runs the extents of a due wake in order, retaining the per-extent
     /// lease, trace and recovery hint. A retry replays the envelope, so
     /// completed extents are skipped by their outbox claims.
     pub async fn deliver<F, Fut>(&self, mut run: F) -> JobOutcome
@@ -1666,7 +1683,7 @@ impl Job {
         if additional_extents.is_empty() {
             return run(self.clone()).await;
         }
-        if *stage != OutboxStage::Post
+        if !matches!(stage, OutboxStage::Post | OutboxStage::Verify)
             || *v != JOB_VERSION
             || additional_extents.len() >= MAX_POSTS_PER_MESSAGE
         {
@@ -1678,7 +1695,7 @@ impl Job {
                 v: *v,
                 extent: extent.clone(),
                 generation: generation.clone(),
-                stage: OutboxStage::Post,
+                stage: *stage,
             };
             if let JobOutcome::Retry { delay_secs } = run(job).await {
                 retry = Some(retry.map_or(delay_secs, |prev| prev.max(delay_secs)));
