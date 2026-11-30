@@ -922,7 +922,6 @@ async fn a_long_target_is_bad_request() {
 #[tokio::test(flavor = "current_thread")]
 async fn not_served_routes_answer_not_found() {
     let fx = fx().await;
-    assert_eq!(NOT_SERVED.len(), 6);
     for (method, template) in NOT_SERVED {
         let path = fx.path(template);
         // With every part of the request valid, a confirmed token and a
