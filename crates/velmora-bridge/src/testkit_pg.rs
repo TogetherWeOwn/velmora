@@ -155,6 +155,8 @@ fn prepare_config(config: &Config) -> Result<Config> {
 
 pub(crate) async fn connect(config: &Config) -> Result<(Client, JoinHandle<()>)> {
     let config = prepare_config(config)?;
+    // Every connection the server accepts costs it one transaction (login).
+    SESSION_CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if config.get_ssl_mode() == SslMode::Disable {
         let (client, connection) = config
             .connect(NoTls)
@@ -192,6 +194,24 @@ const MAX_IDLE_SESSIONS: usize = 4;
 const RESET_SESSION: &str = "CLOSE ALL; RESET ALL; UNLISTEN *; \
     SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES";
 
+// Session resets that reached the server. Each is one transaction of the
+// test pool only (production sessions come from Hyperdrive), so the bench
+// adds them to its native count when it checks it against the server's.
+static SESSION_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static SESSION_CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Connections the test kit has opened so far in this process (each costs
+/// the server one login transaction; production logins belong to Hyperdrive).
+pub fn session_connects() -> u64 {
+    SESSION_CONNECTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-pool session resets completed so far in this process.
+pub fn session_resets() -> u64 {
+    SESSION_RESETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct AbortOnDrop<T>(JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -211,6 +231,14 @@ struct PendingSession {
 struct SessionPool(Mutex<Vec<PendingSession>>);
 
 impl SessionPool {
+    /// Finish every reset this runtime started and close those sessions, so
+    /// none is cut off half-sent when the runtime ends.
+    async fn settle(&self, runtime: Id) {
+        while let Some(mut pending) = self.take_pending(runtime) {
+            let _ = (&mut pending.reset.0).await;
+        }
+    }
+
     fn take_pending(&self, runtime: Id) -> Option<PendingSession> {
         let mut pending = self.0.lock().unwrap();
         // Only the originating runtime can drive the socket and reset task.
@@ -240,7 +268,9 @@ impl SessionPool {
             // Start reset now, even if no later operation checks out this
             // session. Do not delay the caller of an already confirmed write.
             let reset = tokio::spawn(async move {
-                session.0.batch_execute(RESET_SESSION).await.ok()?;
+                let reset = session.0.batch_execute(RESET_SESSION).await;
+                SESSION_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                reset.ok()?;
                 Some(session)
             });
             pending.push(PendingSession {
@@ -255,6 +285,15 @@ impl SessionPool {
 pub struct NativePgConnect {
     config: Config,
     pool: Option<Arc<SessionPool>>,
+}
+
+impl NativePgConnect {
+    /// See [`SessionPool::settle`]; for the current runtime.
+    pub(super) async fn settle(&self) {
+        if let Some(pool) = &self.pool {
+            pool.settle(Handle::current().id()).await;
+        }
+    }
 }
 
 impl PgConnect for NativePgConnect {
@@ -459,15 +498,24 @@ impl TestPostgres {
         management(move || async move {
             let db = PgSql::new(
                 connector.clone(),
-                connector,
+                connector.clone(),
                 PgConfig {
                     lock_key,
                     write_tx: write_tx(),
                     ..PgConfig::default()
                 },
             );
-            db.query(&sql, &params).await
+            let rows = db.query(&sql, &params).await;
+            // This runtime ends with the call: finish its session's reset
+            // rather than abort it mid-flight.
+            connector.settle().await;
+            rows
         })
+    }
+
+    /// Finish the session resets started on the current runtime.
+    pub(super) async fn settle(&self) {
+        self.connector.settle().await;
     }
 
     pub(super) fn fixture_script(&self, script: &str) -> Result<()> {

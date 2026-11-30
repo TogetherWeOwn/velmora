@@ -6,18 +6,19 @@
     "d1": "https://developers.cloudflare.com/d1/platform/pricing/",
     "r2": "https://developers.cloudflare.com/r2/pricing/",
     "queues": "https://developers.cloudflare.com/queues/platform/pricing/",
-    "durable_objects": "https://developers.cloudflare.com/durable-objects/platform/pricing/"
+    "durable_objects": "https://developers.cloudflare.com/durable-objects/platform/pricing/",
+    "pg": "https://planetscale.com/pricing (PS-40 price as read on the cutover runbook, 2026-11-27)"
   },
   "usd": {
-    "workers_requests_per_m": 0.30,
+    "workers_requests_per_m": 0.3,
     "workers_cpu_ms_per_m": 0.02,
     "d1_rows_read_per_m": 0.001,
-    "d1_rows_written_per_m": 1.00,
+    "d1_rows_written_per_m": 1.0,
     "d1_storage_gb_month": 0.75,
     "r2_storage_gb_month": 0.015,
-    "r2_class_a_per_m": 4.50,
+    "r2_class_a_per_m": 4.5,
     "r2_class_b_per_m": 0.36,
-    "queues_ops_per_m": 0.40,
+    "queues_ops_per_m": 0.4,
     "do_requests_per_m": 0.15
   },
   "included_per_month": {
@@ -35,5 +36,14 @@
     "A queue message is billed as three operations (write, read, delete) per 64 KB; each redelivery is one more read.",
     "R2 egress is free; DeleteObject is free.",
     "GB is decimal (1e9 bytes); TB is 1e12 bytes of plaintext."
-  ]
+  ],
+  "pg": {
+    "plan": "PlanetScale Postgres PS-40, single node (1/2 vCPU, 4 GiB, disk in the plan), AWS us-east-1, the Kofra catalogue since 2026-11-27 14:22Z",
+    "usd_per_month": 28.0,
+    "capacity_write_txns_per_min": 10800,
+    "capacity_reads_per_min": 1500,
+    "minutes_per_month": 43800,
+    "capacity_source": "G-L load test on PS-40, 2026-11-27 14:44-15:23Z (docs/lanes/pg-cutover-prod.md, receipt gl5-20261127.json): 10,800 write transactions/min with 1,500 reads/min held every minute at Postgres CPU 100%.",
+    "pricing": "Flat-priced: a transaction (read or write) is charged its share of the node's measured capacity, usd_per_month / ((write + read capacity per min) x minutes_per_month). A read is priced like a write transaction (it is lighter: conservative). This is load share, not a marginal bill: the money moves when the load needs the next size (PS-80). Hyperdrive has no per-query charge on Workers Paid."
+  }
 }

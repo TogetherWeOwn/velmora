@@ -6,8 +6,43 @@ after.
 ## Layer 1: local and deterministic
 
 ```sh
-bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>]
+bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>] [--backend pg|d1]
 ```
+
+### Backend: the one production runs on
+
+The run measures the catalogue production selects: `CATALOG_BACKEND` in the
+top-level `[vars]` of this checkout's `workers/s3-bridge/wrangler.toml`
+(`pg` or `pg-frozen` is PostgreSQL through Hyperdrive; anything else is D1).
+A measured commit (`--ref`) that selects another backend is refused, and so
+is `--backend` naming one production does not use, unless
+`BENCH_ALLOW_NONPROD=1` (a comparison, never a cost figure).
+`results.json` says which (`backend`).
+
+PostgreSQL (production since 2026-11-27): the rig runs on a disposable
+schema of the database in `VELMORA_TEST_PG_URL` (environment, or the 0600
+file named by `BENCH_PG_ENV` holding that one line; never printed). The
+database is the bench's alone: `bench/pg_stats.py` refuses to start when
+another session uses it, reads the server's transaction counts
+(`pg_stat_database`) before and after, and `report.py` compares them with
+the native meter. Every read is one autocommit transaction, every write
+call one explicit transaction (BEGIN, four `SET LOCAL`s, the W1 advisory
+lock, its statements, COMMIT: one round trip unless it is too large for one
+request), so the two agree once the rig's own transactions are added: rig
+queries, the test pool's session resets and logins (both test-only:
+Hyperdrive owns production sessions), schema setup and teardown, and the
+probes' own. Measured on PostgreSQL 18.6: 6 transactions apart at every
+scale (source not identified); the run fails when they are more than
+`PG_CHECK_TOLERANCE` (10) apart. No D1 replay runs. The bench database
+disables autovacuum on tables it creates (an event trigger), so background
+work does not land in the counts.
+
+The PostgreSQL plan is flat-priced (`prices.json` `pg`: PlanetScale PS-40,
+$28 a month): there is no per-query bill. The model prices its load share,
+`pg_load`: every transaction (read or write) costs
+`usd_per_month / ((capacity_write_txns_per_min + capacity_reads_per_min) *
+minutes_per_month)`, the plan's measured capacity. It is what a TB of
+ingest uses of the plan, not money that moves until the plan has to grow.
 
 - Runs `crates/velmora-bridge/tests/bench_counts.rs`: the real `Bridge` over
   the SQLite catalogue, in-memory blob stores and a real NNTP client against

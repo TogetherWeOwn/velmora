@@ -42,7 +42,9 @@ mod postgres;
 ))]
 pub(crate) use postgres::connect as connect_test_postgres;
 #[cfg(feature = "testkit-pg")]
-pub use postgres::TestPostgres;
+pub use postgres::{
+    session_connects as pg_session_connects, session_resets as pg_session_resets, TestPostgres,
+};
 
 /// Selects the catalogue fixture explicitly requested by the test environment.
 /// A configured PostgreSQL connection that fails never falls back to SQLite.
@@ -136,6 +138,16 @@ impl TestSql {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => db.fixture_sql.batch(stmts).await,
+        }
+    }
+
+    /// PostgreSQL: finish the test pool's pending session resets on this
+    /// runtime (a no-op on SQLite). A caller comparing its own count with the
+    /// server's settles first.
+    pub async fn settle(&self) {
+        #[cfg(feature = "testkit-pg")]
+        if let Self::Postgres(db) = self {
+            db.settle().await;
         }
     }
 

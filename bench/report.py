@@ -51,6 +51,10 @@ FIELDS = [
     ("d1_statements", "D1 stmts"),
     ("d1_rows_read", "D1 rows read"),
     ("d1_rows_written", "D1 rows written"),
+    ("pg_reads", "PG reads"),
+    ("pg_write_txns", "PG write tx"),
+    ("pg_round_trips", "PG RTTs"),
+    ("pg_statements", "PG stmts"),
     ("r2_class_a", "R2 A"),
     ("r2_class_b", "R2 B"),
     ("r2_mib_in", "R2 MiB in"),
@@ -64,9 +68,24 @@ FIELDS = [
 ]
 
 
+def backend(counts):
+    return counts.get("backend", "d1")
+
+
 def load(run):
     run = Path(run)
     counts = json.loads((run / "counts.json").read_text())
+    if backend(counts) == "pg":
+        # No D1 here: the figures are the native meter's, checked against
+        # the server's own counters (pg_check).
+        labels = {}
+        for label, c in counts["counts"].items():
+            c = dict(c)
+            c["r2_mib_in"] = c["r2_bytes_in"] / MIB
+            c["r2_mib_out"] = c["r2_bytes_out"] / MIB
+            c["wall_ms"] = c["wall_us"] / 1000
+            labels[label] = c
+        return counts, {"calls": 0, "disagreements": 0, "by_label": {}, "top_statements": []}, labels
     d1 = json.loads((run / "d1.json").read_text())
     if d1.get("disagreements"):
         sys.exit(f"{run}: the D1 replay disagrees with the native run ({d1['disagreements']} calls)")
@@ -118,7 +137,76 @@ def rows_written_check(labels):
     }
 
 
+# The transactions PostgreSQL commits or rolls back for the bench that are
+# not catalogue calls and not counted by the rig: schema setup and teardown
+# (one each, src/testkit_pg.rs) and the teardown's login (after the rig
+# writes its counts). pg_stats.py's own queries are counted by it
+# (probe_xacts) and added to these.
+PG_FIXED_XACTS = 3
+# Measured 2026-11-30 on PostgreSQL 18.6: after everything above, the server
+# counts 6 more transactions than the meter, the same at --tiny 2 (5,331)
+# and full scale (131,439), five runs; their source is not identified. The
+# check allows a fixed 10, not a share of the run: a metering error in any
+# catalogue call (tens to thousands per run) still fails it.
+PG_CHECK_TOLERANCE = 10
+
+
+def pg_check(counts, labels, stats):
+    """The native meter's transactions against the server's own count
+    (pg_stat_database of the bench's dedicated database, before and after).
+    Every read is one autocommit transaction and every write call one
+    explicit transaction, so the two agree exactly when the meter is right."""
+    reads = sum(c.get("pg_reads", 0) for c in labels.values())
+    writes = sum(c.get("pg_write_txns", 0) for c in labels.values())
+    fixture = counts.get("fixture_calls", 0)
+    # The test pool resets a session it takes back: one transaction each,
+    # a rig cost production never pays (Hyperdrive owns those sessions).
+    resets = counts.get("pg_session_resets", 0)
+    # Every login is a transaction too (the rig's connections; the probes'
+    # own logins are in probe_xacts).
+    logins = counts.get("pg_session_connects", 0)
+    fixed = PG_FIXED_XACTS + (stats or {}).get("probe_xacts", 0)
+    native = reads + writes + fixture + resets + logins + fixed
+    observed = None
+    if stats:
+        b, a = stats["before"], stats["after"]
+        observed = (a["xact_commit"] + a["xact_rollback"]) - (b["xact_commit"] + b["xact_rollback"])
+    off = None if observed is None else abs(native - observed)
+    return {
+        "kind": "pg",
+        "native": native,
+        "native_parts": {"reads": reads, "write_txns": writes, "rig_queries": fixture, "session_resets": resets, "logins": logins, "fixed": fixed},
+        "observed": observed,
+        "rows_changed_observed": None if not stats else sum(
+            stats["after"][k] - stats["before"][k] for k in ("tup_inserted", "tup_updated", "tup_deleted")),
+        "other_sessions": (stats or {}).get("other_sessions"),
+        "off": off,
+        "tolerance": PG_CHECK_TOLERANCE,
+        "labels": len(labels),
+        # No server figures, no catalogue writes, or another session in
+        # the database: nothing valid to compare.
+        "ok": bool(stats) and writes > 0 and not stats.get("other_sessions") and off <= PG_CHECK_TOLERANCE,
+    }
+
+
+def pg_check_line(chk):
+    if chk["observed"] is None:
+        return "FAILED, PostgreSQL check: no server counters for this run (run it with bench/run-local.sh)."
+    if chk.get("other_sessions"):
+        return f"FAILED, PostgreSQL check: {chk['other_sessions']} other session(s) used the bench database during the run."
+    p = chk["native_parts"]
+    if chk["ok"]:
+        return (f"PostgreSQL check: the native meter's {chk['native']:,} transactions match the server's {chk['observed']:,} "
+                f"({chk['off']} apart, allowed {chk['tolerance']}; "
+                f"{p['reads']:,} reads, {p['write_txns']:,} write transactions, {p['rig_queries']:,} rig queries, {p['session_resets']:,} test-pool session resets, {p['logins']:,} logins, {p['fixed']} fixed).")
+    return (f"FAILED, PostgreSQL check: the native meter gives {chk['native']:,} transactions "
+            f"({p['reads']:,} reads, {p['write_txns']:,} writes, {p['rig_queries']:,} rig, {p['session_resets']:,} resets, {p['logins']:,} logins, {p['fixed']} fixed), "
+            f"the server {chk['observed']:,}: {chk['off']:,} apart (allowed {chk['tolerance']}). The figures of this run are not valid.")
+
+
 def check_line(chk):
+    if chk.get("kind") == "pg":
+        return pg_check_line(chk)
     if not chk["ok"] and not chk["labels_differing"]:
         return f"FAILED, rows-written check: nothing to compare ({chk['labels']} labels, {chk['d1']:,} rows in the replay)."
     if not chk["labels_differing"]:
@@ -202,6 +290,10 @@ def model(counts, labels, prices, cpu):
     # post) and the minimum age, not their sum.
     hold_days = max(int(vars_.get("SAFETY_MIN_AGE_SECS", 0)), int(vars_.get("VERIFY_DELAY_SECS", 0))) / 86400
 
+    pg = prices.get("pg", {})
+    pg_units_month = (pg.get("capacity_write_txns_per_min", 0) + pg.get("capacity_reads_per_min", 0)) * pg.get("minutes_per_month", 43800)
+    pg_unit = pg["usd_per_month"] / pg_units_month if pg_units_month else 0.0
+
     def dollars(c, cpu_ms=0.0):
         return {
             "workers_requests": c.get("invocations", 0) * usd["workers_requests_per_m"] / 1e6,
@@ -211,6 +303,9 @@ def model(counts, labels, prices, cpu):
             "r2_class_a": c.get("r2_class_a", 0) * usd["r2_class_a_per_m"] / 1e6,
             "r2_class_b": c.get("r2_class_b", 0) * usd["r2_class_b_per_m"] / 1e6,
             "queues": (3 * c.get("queue_messages", 0) + c.get("queue_redeliveries", 0)) * usd["queues_ops_per_m"] / 1e6,
+            # PostgreSQL is a flat-priced node: its share of the node's
+            # measured capacity (prices.json "pg"), counted in transactions.
+            "pg_load": (c.get("pg_reads", 0) + c.get("pg_write_txns", 0)) * pg_unit,
         }
 
     def scale(d, k):
@@ -241,7 +336,10 @@ def model(counts, labels, prices, cpu):
 
     cat_bytes = counts.get("catalogue_bytes", {}).get("per_extent", 0)
     stored_tb_month = {
-        "d1_storage": EXTENTS_PER_TB * cat_bytes / 1e9 * usd["d1_storage_gb_month"],
+        # D1 bills storage per GB; the PostgreSQL node includes its disk
+        # (prices.json "pg"), so on PostgreSQL the bytes are shown, not priced.
+        **({"pg_storage_in_plan": 0.0} if backend(counts) == "pg" else
+           {"d1_storage": EXTENTS_PER_TB * cat_bytes / 1e9 * usd["d1_storage_gb_month"]}),
         "r2_storage_released": 0.0,
     }
     # Absent or empty is the Worker's default (100 GiB); 0 keeps nothing hot.
@@ -283,8 +381,10 @@ def render(name, counts, d1, labels, m, chk):
     L = [f"# Local benchmark: {name}", ""]
     L += [
         "Layer 1 (native rig, fake NNTP, production `[vars]` with the overrides in tests/bench_counts.rs). "
-        "Figures per call; D1 rows read and written are D1's own counters from the replay through local D1; "
-        "native ms is the wall time of the native run (indicative only).",
+        + ("Catalogue: PostgreSQL (the production backend), native meter checked against the server's transaction count; "
+           if backend(counts) == "pg" else
+           "Figures per call; D1 rows read and written are D1's own counters from the replay through local D1; ")
+        + "native ms is the wall time of the native run (indicative only).",
         "",
         check_line(chk),
         "",
@@ -430,6 +530,10 @@ def main(argv):
     cpu = load_cpu(opts["--cpu"]) if "--cpu" in opts else None
     name = opts.get("--name", run.name)
     counts, d1, labels = load(run)
+    pg_mode = backend(counts) == "pg"
+    if pg_mode and "pg" not in prices:
+        sys.exit("prices.json has no \"pg\" section: a PostgreSQL run cannot be priced")
+    stats = json.loads(Path(opts["--pg-stats"]).read_text()) if "--pg-stats" in opts else None
     # The cost model is for 16 MiB extents (one 16 MiB part = one extent).
     # Another size still gets its tables; the model is marked not valid.
     extent = int(str(counts["vars"].get("MAX_EXTENT_BYTES", EXTENT)).strip() or EXTENT)
@@ -437,13 +541,13 @@ def main(argv):
     if extent != EXTENT:
         m["not_valid"] = f"MAX_EXTENT_BYTES={extent}: the cost model assumes {EXTENT}-byte extents; its $ figures do not apply"
         print("WARNING, " + m["not_valid"], file=sys.stderr)
-    chk = rows_written_check(labels)
+    chk = pg_check(counts, labels, stats) if pg_mode else rows_written_check(labels)
     if not chk["ok"]:
         # Recorded with the model, so whatever reads results.json (and
         # --compare) sees it, not only this run's exit status.
-        m["not_valid"] = "; ".join(
-            x for x in (m.get("not_valid"), f"the rows-written check FAILED ({chk['rows_off']:,} rows apart, allowed {chk['tolerance']})") if x
-        )
+        what = (f"the PostgreSQL check FAILED ({pg_check_line(chk)})" if pg_mode else
+                f"the rows-written check FAILED ({chk['rows_off']:,} rows apart, allowed {chk['tolerance']})")
+        m["not_valid"] = "; ".join(x for x in (m.get("not_valid"), what) if x)
     ops = {k[3:]: per(v, counts["calls"].get(k, 1)) for k, v in labels.items() if k.startswith("op:")}
     stages = {}
     for k, v in labels.items():
@@ -459,7 +563,11 @@ def main(argv):
         "late_queue_secs": counts.get("late_queue_secs", 0),
         "classes": counts["classes"],
         "replay": {"calls": d1["calls"], "disagreements": d1["disagreements"]},
-        "rows_written_check": chk,
+        "backend": backend(counts),
+        "pg_write_tx": counts.get("pg_write_tx") if pg_mode else None,
+        "catalogue_bytes": counts.get("catalogue_bytes"),
+        "rows_written_check": None if pg_mode else chk,
+        "pg_check": chk if pg_mode else None,
         "ops": ops,
         "stages": stages,
         "model": m,
@@ -468,7 +576,7 @@ def main(argv):
     (run / "results.json").write_text(json.dumps(result, indent=1, allow_nan=False))
     (run / "results.md").write_text(render(name, counts, d1, labels, m, chk))
     print(f"report: {run / 'results.md'}")
-    if chk["labels_differing"] or not chk["ok"]:
+    if pg_mode or chk["labels_differing"] or not chk["ok"]:
         print(check_line(chk), file=sys.stderr)
     if not chk["ok"]:
         sys.exit(1)
