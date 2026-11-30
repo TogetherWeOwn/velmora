@@ -135,7 +135,7 @@ INFLIGHT_BUDGET_BYTES = "50331648"   # 48 MiB per isolate: what requests may cha
 # 119 MiB and none ran out of memory
 # (MAX_JOB_BUDGET_BYTES in config.rs).
 JOB_BUDGET_BYTES = "94371840"        # 90 MiB per isolate
-GC_MODE = "off"                      # off | disposable
+GC_MODE = "off"                      # off | disposable; neither erases recovery records (see ops/README.md)
 HOT_CAP_BYTES = "107374182400"       # 100 GiB of evictable R2 bytes; pinned (unverified) bytes are never counted or evicted
 MAINTENANCE = "off"                  # off | restore
 # Sockets per post job, spread over the posting tier. A post job charges
@@ -218,7 +218,7 @@ PERMITS = "do"
 #     GC_MODE says. It takes nothing an object, a server-side copy or an open upload refers to, nothing of a key that has a
 #     write whose outcome is not known, and nothing while a replay is under way, for 31 days after one ended, or while the
 #     catalogue is behind its rollback stamp.
-#     Not set here: read "Upload parts that left their upload" in ops/README.md before turning it on.
+GC_ORPHANS = "on"                   # Follow "Upload parts that left their upload" in ops/README.md before deploy or restore.
 #   CATALOGUE_ID (main): names this catalogue in its rollback stamp keys in SAFETY (rs/<id>/<counter>). Never change it for a catalogue in use.
 #   POST_SOCKETS (4): connections one post job opens, 1 to 8, each on its own provider permit.
 #     A job is one source address to a provider, however many connections it holds there.

@@ -1456,6 +1456,13 @@ pass starts then).
    Worker rollback: put the time from which only versions with the
    mark have served in place of `applied_at` when it is the later one.
 
+   On PostgreSQL use a verified catalogue snapshot and the effective
+   Worker deploy time. The D1 migration ledger is absent from the
+   PostgreSQL catalogue. In the snapshot, count `staged` extents with
+   `created_at` earlier than that time. For a cutover snapshot, also
+   verify the catalogue has had no restore or pre-mark writer since
+   that snapshot. Keep the unindexed count off the production primary.
+
    If it does not, leave the switch off until every key that had an
    upload before that time has been written again: PUT an object
    to it, and DELETE that object after if the key should hold none. A
@@ -1527,6 +1534,48 @@ parts that were not collected yet: their copies stay in `SAFETY`.
 
 With the switch off nothing is deleted, and the rows stay for a later
 run with the switch on.
+
+## Object deletion and recovery copies
+
+An accepted object deletion removes the live object pointer. A
+server-side copy can continue to reference the same extents. The
+catalogue queues GC when the last live generation stops referencing
+an extent and no open upload uses it. With `GC_MODE = "off"` those
+rows stay queued. `GC_ORPHANS` covers only unpublished upload parts
+and removes their `SAFETY` blobs. The `CACHE` lifecycle expires blobs
+30 days from storage, independently of the object deletion time.
+
+The live PostgreSQL catalogue stores each wrapped FileKey in
+`extents.wrapped_file_key`. Single-document generation records under
+`m/g_…` embed those wraps, including in each copy's manifest. For a
+segmented manifest the wraps are in `m/seg/…`, and the head holds the
+bucket key wrap and the segment digests. Tenant layout stores those
+record types under `m/x/<tenant>/`. The tombstones in `m/del/` carry
+the object name and deletion order. The plans in `m/art/` and their
+addenda carry article locations. Tombstones and plans contain no
+FileKey wraps. Retain the deletion order until recovery can no longer
+resurrect an older generation of the key.
+
+The off-site recovery store retains versions of the copied records.
+Its Worker credential has no delete permission. A delete marker or
+the disappearance of a record from an ordinary listing leaves older
+versions retrievable. A purge must account for all versions and for
+any exported recovery kits that contain the wraps. Posted Usenet
+articles remain as ciphertext. A FileKey wrap remains usable by
+anyone who can unwrap its bucket key.
+
+For bucket erasure, account for all copies of the bucket key wrap,
+including bucket rows, generation records and access exports. The
+usual bucket-delete route refuses a bucket that has held data.
+
+PlanetScale's scheduled backups retain catalogue rows for two days
+under the default policy. Point-in-time recovery retains WAL from the
+oldest available backup onward. Protected backups, custom policies
+and restored branches can retain older rows. Check the live policy
+and outstanding copies before quoting a deadline. Hyperdrive uses
+uncached catalogue queries in production. The frozen D1 catalogue
+and any retained catalogue exports or cutover snapshots have their
+own expiry and can still contain pre-cutover wraps.
 
 ## Packed article plans
 
