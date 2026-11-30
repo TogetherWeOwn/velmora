@@ -8,8 +8,7 @@
 //                            (bearer INGEST_TOKEN)
 //   GET /                    "ok", for an uptime check
 //
-// It is its own Worker so that a broken S3 Worker cannot silence it, and so
-// that changing it never redeploys the S3 Worker.
+// The alerts Worker can run even when the S3 Worker is unavailable.
 
 import { evaluate, figures, readingOf } from "./checks.js";
 import { readSnapshot } from "./catalog.js";

@@ -968,6 +968,8 @@ jobs:
     environment: production
     permissions:
       contents: read
+    outputs:
+      fresh: ${{ steps.fresh.outputs.fresh }}
     # One production deploy at a time; a running deploy is never cancelled.
     concurrency:
       group: deploy-production
@@ -992,21 +994,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.fresh.outputs.fresh == 'true'
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - id: alerts
-        name: Detect alerts Worker changes
-        if: steps.fresh.outputs.fresh == 'true'
-        run: |
-          set -euo pipefail
-          paths=$(git diff --name-only HEAD^1 HEAD -- workers/alerts ':!workers/alerts/test' ':!workers/alerts/README.md')
-          if [ -n "$paths" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install production alerts dependencies
-        if: steps.alerts.outputs.changed == 'true'
-        working-directory: workers/alerts
-        run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.fresh.outputs.fresh == 'true'
         with:
@@ -1517,17 +1505,6 @@ jobs:
             echo "smoke: expected HTTP 403 AccessDenied for an unsigned GET, last got ${code} (host index ${index})"
             exit 1
           done
-      - name: Deploy and smoke-test the alerts Worker
-        if: steps.alerts.outputs.changed == 'true'
-        working-directory: workers/alerts
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
-          VELMORA_ALERTS_FROM: ${{ vars.VELMORA_ALERTS_FROM }}
-          VELMORA_ALERTS_STATE_ID: ${{ vars.VELMORA_ALERTS_STATE_ID }}
-          VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
-        run: bash tools/deploy.sh
       # On any failure or cancellation after the rollback target was
       # recorded: roll back to that exact version, but only when the active
       # version is the one this run deployed (from the wrangler output), so
@@ -1609,8 +1586,48 @@ jobs:
             echo "- Previous version id: \`${PREV_VERSION:-none}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Emails the operator when the production deploy fails (it then rolls
-  # back) or its build fails, through the alerts Worker's report endpoint
+  # Apply the alerts rollout only after the S3 Worker smoke check has passed.
+  # A separate job keeps alerts failures from rolling back the S3 Worker.
+  deploy-alerts:
+    name: deploy alerts (production)
+    needs: [deploy]
+    if: needs.deploy.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - id: fresh
+        name: Check that this commit is still the tip of main
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          persist-credentials: false
+      - name: Install pinned Wrangler
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Deploy and smoke-test the alerts Worker
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/alerts
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
+          VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
+        run: bash tools/deploy.sh
+
+  # Reports a failed production build or deploy through the alerts Worker
   # (workers/alerts). Both values live in the `production` environment:
   # vars.ALERTS_INGEST_URL and secrets.ALERTS_INGEST_TOKEN; without them
   # this job only writes a warning. It never fails the run itself. The
@@ -1622,8 +1639,8 @@ jobs:
     # whose tests fail (a compile error fails both). That commit could
     # never deploy, and ci-ok already shows it; as before the build moved
     # beside the tests, a build failure is reported only when ci-ok passed.
-    needs: [ci-ok, deploy-build, deploy]
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && ((needs.deploy-build.result == 'failure' && needs.ci-ok.result == 'success') || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled') }}
+    needs: [ci-ok, deploy-build, deploy, deploy-alerts]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && ((needs.deploy-build.result == 'failure' && needs.ci-ok.result == 'success') || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs.deploy-alerts.result == 'failure' || needs.deploy-alerts.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: production
@@ -1636,6 +1653,7 @@ jobs:
           ALERTS_INGEST_TOKEN: ${{ secrets.ALERTS_INGEST_TOKEN }}
           BUILD_RESULT: ${{ needs.deploy-build.result }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
+          ALERTS_DEPLOY_RESULT: ${{ needs.deploy-alerts.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
@@ -1643,11 +1661,14 @@ jobs:
             echo "::warning::deploy alert not sent: ALERTS_INGEST_URL or ALERTS_INGEST_TOKEN is not set in the production environment"
             exit 0
           fi
-          body=$(jq -n --arg sha "$GITHUB_SHA" --arg b "$BUILD_RESULT" --arg d "$DEPLOY_RESULT" --arg run "$RUN_URL" '{
-            source: "ci", key: "deploy-failed",
-            title: "Production deploy failed",
+          body=$(jq -n --arg sha "$GITHUB_SHA" --arg b "$BUILD_RESULT" --arg d "$DEPLOY_RESULT" --arg a "$ALERTS_DEPLOY_RESULT" --arg run "$RUN_URL" '
+            ($a == "failure" or $a == "cancelled") as $alerts_failed | {
+            source: "ci",
+            key: (if $alerts_failed then "alerts-deploy-failed" else "deploy-failed" end),
+            title: (if $alerts_failed then "Alerts production rollout failed" else "Production deploy failed" end),
             detail: ("Commit \($sha): deploy build \($b), deploy \($d). "
               + (if $b == "failure" then "The build failed, so nothing was deployed; production is unchanged."
+                 elif $alerts_failed then "See the alerts deploy job for the rollout and rollback result."
                  else "The deploy job rolls back to the version before it when it can; whether it did, or asks for a manual check, is in the run'"'"'s \"Roll back to the recorded version\" step." end)
               + " Run: \($run)")}')
           if printf 'Authorization: Bearer %s\n' "$ALERTS_INGEST_TOKEN" \

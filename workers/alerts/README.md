@@ -1,8 +1,7 @@
 # velmora-alerts
 
 A small Worker that emails the operator when velmora needs attention. It
-runs apart from the S3 Worker, so a broken S3 Worker cannot silence it,
-and changing it never redeploys the S3 Worker.
+runs apart from the S3 Worker, so it can still run when S3 is unavailable.
 
 ## What it watches
 
@@ -96,11 +95,10 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    is any address on that zone.
 2. **State database.** `wrangler d1 create velmora-alerts`, then
    `wrangler d1 migrations apply velmora-alerts --remote`.
-3. **Production config.** Use the protected `deploy (production)` job in
-   `.github/workflows/ci.yml`. It deploys the alerts Worker when its
-   deployable files change and takes these variables from the production
-   environment:
-   - `VELMORA_ALERTS_FROM` and `VELMORA_ALERTS_STATE_ID`;
+3. **Production config.** The protected `deploy alerts (production)` job in
+   `.github/workflows/ci.yml` compares the checked-out alerts revision to
+   the active version. It retains the active Worker's sender and state
+   database and takes these variables from the production environment:
    - `VELMORA_HYPERDRIVE_READ_ID`, shared with the S3 Worker;
    - `ALERTS_INGEST_URL`, the alerts Worker URL used by the smoke check.
 4. **Secrets.** For initial setup, use the rendered alerts config and pass
