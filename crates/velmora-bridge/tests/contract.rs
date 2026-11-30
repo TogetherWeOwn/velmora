@@ -634,8 +634,7 @@ fn missing_secret_fails_closed() {
     {
         let mut vars = full.clone();
         vars.remove(name);
-        // The one setting with a default: without it the cap is 100 GiB.
-        // No value of it can cost data, so there is nothing to fail closed.
+        // Without an explicit hot cap, the limit is 100 GiB.
         if name == "HOT_CAP_BYTES" {
             assert_eq!(load(&vars).unwrap().hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
             continue;
@@ -645,6 +644,13 @@ fn missing_secret_fails_closed() {
             assert_eq!(load(&vars).unwrap().post_sockets, DEFAULT_POST_SOCKETS);
             vars.insert(name.clone(), "  ".into());
             assert_eq!(load(&vars).unwrap().post_sockets, DEFAULT_POST_SOCKETS);
+            continue;
+        }
+        // An absent or blank batch size preserves single-extent messages.
+        if name == "POST_BATCH_SIZE" {
+            assert_eq!(load(&vars).unwrap().post_batch_size, 1);
+            vars.insert(name.clone(), "  ".into());
+            assert_eq!(load(&vars).unwrap().post_batch_size, 1);
             continue;
         }
         // Connections of a read from Usenet: absent or blank is the
