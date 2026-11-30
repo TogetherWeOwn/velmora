@@ -98,6 +98,8 @@ struct Counts {
     queue_messages: u64,
     /// Of `queue_messages`: eviction steps (a drain or a sweep).
     queue_evict_messages: u64,
+    /// Of `queue_messages`: scheduled garbage collection.
+    queue_gc_messages: u64,
     queue_redeliveries: u64,
     nntp_connects: u64,
     nntp_posts: u64,
@@ -467,10 +469,12 @@ struct MeterJobs {
 impl JobSink for MeterJobs {
     async fn send(&self, job: &Job, delay_secs: u32) -> Result<()> {
         let evict = matches!(job, Job::Evict { .. });
+        let gc = matches!(job, Job::Gc { .. });
         self.hub.add(|c| {
             c.queue_sends += 1;
             c.queue_messages += 1;
             c.queue_evict_messages += u64::from(evict);
+            c.queue_gc_messages += u64::from(gc);
         });
         self.inner.send(job, delay_secs).await
     }
@@ -1853,14 +1857,18 @@ async fn bench_counts_smoke_release_at_verify() {
 /// claim that finds nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_smoke() {
-    let b = scenario(&SMOKE, None, true, &[]).await;
+    let b = scenario(&SMOKE, None, true, &[("GC_ORPHANS", "on")]).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_release_at_verify() {
-    let set = [("SAFETY_MIN_AGE_SECS", "0"), ("RELEASE_AT_VERIFY", "on")];
+    let set = [
+        ("SAFETY_MIN_AGE_SECS", "0"),
+        ("RELEASE_AT_VERIFY", "on"),
+        ("GC_ORPHANS", "on"),
+    ];
     let b = scenario(&SMOKE, None, true, &set).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
@@ -1869,10 +1877,9 @@ async fn bench_counts_late_queue_release_at_verify() {
 fn assert_no_duplicate_dispatch(b: &Bench) {
     let counts = b.hub.counts.borrow();
     let cron = &counts["stage:cron"];
-    // An eviction step the dispatcher starts (here the first sweep of the
-    // eviction order under the rule) is not a job sent again.
+    // Eviction and garbage collection originate in the dispatcher.
     assert_eq!(
-        cron.queue_messages - cron.queue_evict_messages,
+        cron.queue_messages - cron.queue_evict_messages - cron.queue_gc_messages,
         0,
         "the dispatcher sent a job again"
     );

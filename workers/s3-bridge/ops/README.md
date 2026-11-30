@@ -1387,12 +1387,13 @@ extent goes when all of this holds in one batch of the catalogue:
 **Why 31 days.** Nothing a request or a job does brings a dropped part
 back: its extent id is never issued again, and only an open upload
 that lists an extent can publish it. A database taken back to before
-the drop does list it. Time Travel reaches 30 days, so a part that was
-dropped longer ago is dropped in every state the database can return
-to, as long as it was not restored in that time ("After a restore"
-below); the 31st day is the margin between the clocks. A database taken
-back to before a part was collected still has the part dropped with
-its row open, and the collector deletes the absent copy once more.
+the drop does list it. D1 Time Travel reaches 30 days. For PostgreSQL,
+check the actual PlanetScale backup and WAL retention and the age of
+any protected backup or retained branch. Use only restore sources
+within 30 days for the normal restore procedure while collection is
+enabled. The 31st day is the margin between clocks. A database taken
+back to before collection still has the part dropped with its row
+open, and the collector deletes the absent copy once more.
 
 **A write whose outcome is not known.** CompleteMultipartUpload stores
 its recovery record, which names the parts it was given, before its
@@ -1434,6 +1435,12 @@ unknown uploads in that bucket wait for a marked key, as found at that
 time. `orphans` is the position of the scan (`rest:<time>`: the next
 pass starts then).
 
+The `wrangler d1` commands above are for a D1 catalogue. For PostgreSQL,
+check marks in a verified catalogue snapshot, using the same join and
+`unpublished <> 0` predicate. Read the current scan position on the
+active PostgreSQL catalogue with a read-only role and an indexed
+lookup (`WHERE k = 'orphans'` or `WHERE k = 'orphans:bucket:<id>'`).
+
 **Before turning it on.**
 
 1. A record stored before the catalogue had `key_floors` (migration
@@ -1455,6 +1462,14 @@ pass starts then).
    while after the migration was applied, and serves again after a
    Worker rollback: put the time from which only versions with the
    mark have served in place of `applied_at` when it is the later one.
+
+   On PostgreSQL use a verified catalogue snapshot and the time from
+   which only Workers that set the mark have served. The D1 migration
+   ledger is absent from the PostgreSQL catalogue. In the snapshot run
+   `SELECT count(*) FROM extents WHERE state = 'staged' AND created_at < :cutoff_ms`,
+   where `cutoff_ms` is that time in Unix milliseconds. For a cutover
+   snapshot, verify there has been no restore or pre-mark writer since
+   the snapshot. Keep the unindexed count off the production primary.
 
    If it does not, leave the switch off until every key that had an
    upload before that time has been written again: PUT an object
@@ -1496,12 +1511,11 @@ those are then refused for the rest of the day without another read of
 the uploads. Two jobs that run at the same moment on an answer that is
 a day old both ask: the read is then done once for each of them.
 
-**After a restore.** Time Travel cannot reach back past the 31 days on
-the history the database is on. It can return to a state of a history
-that an earlier restore left, for 30 days after that restore, and such
-a state may list in an open upload a part that was dropped, and since
-collected, on the history that was kept. So the collector deletes
-nothing until 31 days after the last replay ended
+**After a restore.** A restore from within the normal window can still
+return to an earlier branch of the catalogue's history. That branch
+may list in an open upload a part that was dropped and collected on
+the history that was kept. So the collector deletes nothing until
+31 days after the last replay ended
 (`SELECT state, finished_at FROM restore_state`): a catalogue that was
 taken back takes no write before a replay has run to its end, and by
 then every state of a history left before it is out of reach.
@@ -1513,20 +1527,69 @@ trace of the time it was away. So two rules stay as well, for every
 Time Travel restore, also one that undoes another, and also one that
 the rollback check did not report:
 
-1. set `GC_ORPHANS` to off and leave it off for 31 days;
+1. Before starting a production restore, ship `GC_ORPHANS = "off"`
+   through the protected deploy workflow and verify the live setting.
+   Keep the setting off in `main` across deployments for 31 days
+   after the last restore. A dashboard override alone is lost on a
+   deploy from checked-in configuration.
 2. run the replay to its end before the switch goes back on. A restore
    can take away the mark of a write whose outcome is not known while
    its record stays; the replay publishes such a record and takes its
    parts into the object, so they are not collected.
 
-A database loaded from an export file that is older than 31 days can
-list, in an open upload, a part whose copy was collected since. The
-replay counts such rows in `held_missing_total`; abort the uploads they
-belong to. A catalogue rebuilt from the records alone does not know the
+A restore from an older export, backup, or retained branch can list
+parts that have already been collected. Keep writes and collection
+off while replay checks for missing parts in `held_missing_total`.
+Identify and abort every affected upload before reopening writes.
+A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 
 With the switch off nothing is deleted, and the rows stay for a later
 run with the switch on.
+
+## Object deletion and recovery copies
+
+An accepted object deletion removes the live object pointer. A
+server-side copy can continue to reference the same extents. The
+catalogue queues GC when the last live generation stops referencing
+an extent and no open upload uses it. With `GC_MODE = "off"` those
+rows stay queued. `GC_ORPHANS` covers only dropped upload parts
+and removes their `SAFETY` blobs. The production `CACHE` bucket's
+configured lifecycle expires blobs 30 days from storage, independently
+of the object deletion time. Check the live R2 lifecycle before quoting
+its retention.
+
+The live PostgreSQL catalogue stores each wrapped FileKey in
+`extents.wrapped_file_key`. Single-document generation records under
+`m/g_…` embed those wraps, including in each copy's manifest. For a
+segmented manifest the wraps are in `m/seg/…`, and the head holds the
+bucket key wrap and the segment digests. Tenant layout stores those
+record types under `m/x/<tenant>/`. The tombstones in `m/del/` carry
+the object name and deletion order. The plans in `m/art/` and their
+addenda carry article locations. Tombstones and plans contain no
+FileKey wraps. Retain the deletion order until recovery can no longer
+resurrect an older generation of the key.
+
+The off-site recovery store retains versions of the copied records.
+Its Worker credential has no delete permission. A delete marker or
+the disappearance of a record from an ordinary listing leaves older
+versions retrievable. A purge must account for all versions and for
+any exported recovery kits that contain the wraps. Posted Usenet
+articles remain as ciphertext. A FileKey wrap remains usable by
+anyone who can unwrap its bucket key.
+
+For bucket erasure, account for all copies of the bucket key wrap,
+including bucket rows, generation records and access exports. The
+usual bucket-delete route refuses a bucket that has held data.
+
+The current production PlanetScale schedule retains backups for two
+days. Point-in-time recovery retains WAL from the
+oldest available backup onward. Protected backups, custom policies
+and restored branches can retain older rows. Check the live policy
+and outstanding copies before quoting a deadline. Hyperdrive uses
+uncached catalogue queries in production. The frozen D1 catalogue
+and any retained catalogue exports or cutover snapshots have their
+own expiry and can still contain pre-cutover wraps.
 
 ## Packed article plans
 

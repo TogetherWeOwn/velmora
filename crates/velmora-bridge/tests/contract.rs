@@ -261,9 +261,6 @@ fn load(vars: &BTreeMap<String, String>) -> std::result::Result<BridgeConfig, Co
 #[test]
 fn config_loads_from_documented_vars() {
     let (prod, dev) = wrangler_vars();
-    // The file sets no GC_ORPHANS, in either environment: the collector
-    // of orphaned upload parts is turned on by the operator alone.
-    assert!(!prod.contains_key("GC_ORPHANS") && !dev.contains_key("GC_ORPHANS"));
 
     // Until deploy fills in the account subdomain, prod refuses to start.
     let mut shipped = with_secrets(prod.clone(), &prod_providers());
@@ -324,7 +321,7 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_put_bytes, MAX_PUT_BYTES_LIMIT);
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
     assert!(!cfg.intent_sweep);
-    // Upload parts that left their upload are not collected.
+    // Production activation has its own hosted drill and release.
     assert!(!cfg.gc_orphans);
     // One object holds at most 10 000 extents unless the variable says
     // fewer.
@@ -673,6 +670,14 @@ fn missing_secret_fails_closed() {
                     assert_eq!(cfg.max_put_bytes, MAX_PUT_BYTES_LIMIT);
                     assert!(!cfg.intent_sweep);
                 }
+                vars.insert(name.clone(), "  ".into());
+            }
+            continue;
+        }
+        // Omitting the orphan collector switch keeps dropped parts.
+        if name == "GC_ORPHANS" {
+            for _ in 0..2 {
+                assert!(!load(&vars).unwrap().gc_orphans);
                 vars.insert(name.clone(), "  ".into());
             }
             continue;
