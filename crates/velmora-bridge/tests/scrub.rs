@@ -24,6 +24,7 @@ const PLAIN: usize = 1_000_000;
 
 thread_local! {
     static ALERTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static RUN_LOG: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn note_alert(line: &str) {
@@ -32,6 +33,14 @@ fn note_alert(line: &str) {
 
 fn alerts() -> Vec<String> {
     ALERTS.with(|a| a.borrow().clone())
+}
+
+async fn stat_loss(w: &World, o: &Obj) -> String {
+    w.scalar(
+        "SELECT stat_loss_at FROM scrub_copies WHERE extent_id = ?1 AND backbone = 'beta'",
+        &o.extent,
+    )
+    .await
 }
 
 struct World {
@@ -499,6 +508,150 @@ async fn nothing_is_read_before_the_first_copy_deadline() {
     let run = w.scrub().await;
     assert_eq!((run.checked, run.ended), (0, ScrubEnd::Idle));
     assert_eq!(w.result(&o).await, "NULL");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_head_hit_keeps_the_copy_healthy() {
+    let w = world().await;
+    let o = w.released("stat-false-negative", 1).await;
+    w.advance_secs(31 * DAY_SECS);
+    let beta = &w.servers[1];
+    beta.set_stat_lag(true).await;
+    let before = w.bridge().nntp.connects_to("p1");
+    velmora_bridge::trace::log_scrub_runs(|line| {
+        RUN_LOG.with(|log| line.clone_into(&mut log.borrow_mut()))
+    });
+
+    let run = w.scrub().await;
+
+    assert_eq!((run.ok, run.suspect), (1, 0));
+    assert_eq!(w.result(&o).await, "ok");
+    assert_eq!(stat_loss(&w, &o).await, "NULL");
+    assert_eq!(beta.head_requests().await, w.plan(&o).await.len());
+    assert_eq!(w.bridge().nntp.connects_to("p1") - before, 1);
+    assert_eq!(run.bytes_read, 0);
+    let log = RUN_LOG.with(|log| log.borrow().clone());
+    assert!(log.contains("stat_miss_head_hit=2 "), "{log}");
+    assert!(
+        log.contains(r#"stat_miss_head_hit_by_backbone={"beta": 2}"#),
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_double_430_records_loss() {
+    let w = world().await;
+    let o = w.released("stat-and-head-miss", 2).await;
+    w.advance_secs(31 * DAY_SECS);
+    w.hide(1, &o, 1).await;
+    let now = w.bridge().clock.now();
+
+    let run = w.scrub().await;
+
+    assert_eq!((run.suspect, run.repaired), (1, 0));
+    assert_eq!(w.result(&o).await, "suspect");
+    assert_eq!(stat_loss(&w, &o).await, now.0.to_string());
+    assert_eq!(w.servers[1].head_requests().await, 1);
+    assert_eq!(w.clocks(&o, "beta").await.0, now.plus_secs(3600));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_head_errors_leave_the_check_due() {
+    for code in [400, 403, 431, 480, 501, 502] {
+        let w = world().await;
+        let o = w.released("stat-miss-head-error", 3).await;
+        w.advance_secs(31 * DAY_SECS);
+        w.hide(1, &o, 1).await;
+        w.servers[1].set_head_reply(code).await;
+        let due = w.clocks(&o, "beta").await;
+
+        let run = w.scrub().await;
+
+        assert_eq!(run.suspect, 0, "HEAD returned {code}");
+        assert_eq!(w.result(&o).await, "NULL");
+        assert_eq!(stat_loss(&w, &o).await, "NULL");
+        assert_eq!(w.clocks(&o, "beta").await, due);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_stat_disconnects_leave_the_check_due() {
+    let w = world().await;
+    let o = w.released("stat-disconnects", 6).await;
+    w.advance_secs(31 * DAY_SECS);
+    let beta = &w.servers[1];
+    beta.drop_next_stats(ASK_MANY).await;
+    let due = w.clocks(&o, "beta").await;
+
+    assert_eq!(w.scrub().await.suspect, 0);
+
+    assert_eq!(beta.head_requests().await, 0);
+    assert_eq!(stat_loss(&w, &o).await, "NULL");
+    assert_eq!(w.clocks(&o, "beta").await, due);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_falls_back_to_body_only_when_head_is_unsupported() {
+    for (code, missing, expected) in [(500, false, "ok"), (503, true, "suspect")] {
+        let w = world().await;
+        let o = w.released("unsupported-head", 4).await;
+        w.advance_secs(31 * DAY_SECS);
+        let beta = &w.servers[1];
+        beta.set_head_reply(code).await;
+        if missing {
+            w.hide(1, &o, 1).await;
+        } else {
+            beta.set_stat_lag(true).await;
+        }
+        let before = w.bridge().nntp.connects_to("p1");
+
+        let run = w.scrub().await;
+
+        assert_eq!(run.suspect, u32::from(missing));
+        assert_eq!(w.result(&o).await, expected);
+        assert_eq!(stat_loss(&w, &o).await == "NULL", !missing);
+        assert_eq!(w.bridge().nntp.connects_to("p1") - before, 1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_interrupted_body_does_not_record_loss() {
+    let w = world().await;
+    let o = w.released("interrupted-confirm-body", 5).await;
+    w.advance_secs(31 * DAY_SECS);
+    let beta = &w.servers[1];
+    beta.set_stat_lag(true).await;
+    beta.set_head_reply(500).await;
+    beta.drop_next_bodies(1).await;
+    let due = w.clocks(&o, "beta").await;
+
+    assert_eq!(w.scrub().await.suspect, 0);
+
+    assert_eq!(stat_loss(&w, &o).await, "NULL");
+    assert_eq!(w.clocks(&o, "beta").await, due);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stat_miss_confirmation_body_fallback_spends_the_same_run_budget() {
+    let w = world().await;
+    // Two articles per extent. Each HEAD + BODY spends two commands.
+    let completed = ASK_MANY / 2;
+    for idx in 0..=completed {
+        w.released(&format!("confirm-budget-{idx}"), idx as u8)
+            .await;
+    }
+    w.advance_secs(31 * DAY_SECS);
+    let beta = &w.servers[1];
+    beta.set_head_reply(500).await;
+    beta.set_stat_lag(true).await;
+
+    let first = w.scrub().await;
+
+    assert_eq!((first.ok, first.suspect), (completed as u32, 0));
+    assert_eq!(beta.head_requests().await, ASK_MANY);
+    let second = w.scrub().await;
+    assert_eq!((second.ok, second.suspect), (1, 0));
+    assert_eq!(beta.head_requests().await, ASK_MANY + 2);
 }
 
 /// On a healthy monthly STAT pass only the STAT clocks move. Nothing is
