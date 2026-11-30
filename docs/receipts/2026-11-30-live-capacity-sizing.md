@@ -64,19 +64,25 @@ drill Worker would consume billed CPU and requests, so F1 stayed at zero posts.
 For planning, assume 150 MiB/s of peak logical ingest and 3.5 decimal TB/day
 sustained (10 GB per account across 350 accounts), equivalent to 38.63 MiB/s.
 The peak scenario assumes 86 MiB/s of small PUTs and 64 MiB/s of multipart
-traffic. Assuming direct posting carries all of that ingest once, the targets
-are 300 MiB/s peak and 115.90 MiB/s sustained. The assumptions precede any
-increase for retries, redundancy, or protocol overhead.
+traffic. Assume the direct accounts post one copy of all logical ingest before
+any allowance for retries, redundancy, or protocol overhead. The capacity
+targets are 300 MiB/s at 2× peak demand and 115.90 MiB/s at 3× sustained demand.
+[Headroom criteria](../../bench/opening-day/CAPACITY.md#workload-and-acceptance)
 
-At the configured posting slots, scaling 36.03 MiB/s at 32 sessions for A and
-125.58 MiB/s at 60 for B gives 174.32 MiB/s of modeled combined burst. A new
-50-connection account with one read reserve and A's modeled per-slot rate adds
-55.18 MiB/s. Those assumptions give **three additional accounts for peak**.
+The November 23 drills supplied the lower measured rates used in the model.
+Account A's 32-session burst delivered 36.033 MiB/s, the lowest per-session rate
+in its session ramp. Account B's run with five Workers and 12 sessions per
+Worker delivered 125.58 MiB/s, the lowest of four 90-second runs at 60 sessions.
+Scaling those rates to 47 and 58 posting slots gives 174.32 MiB/s as the combined
+peak estimate. A new 50-connection account with one read reserve and A's modeled
+per-slot rate adds 55.18 MiB/s. Those assumptions give **three additional accounts
+for the 2× peak target**.
 The sustained count needs measured three-minute rates for the existing and
-prospective accounts. With sustained rates `A`, `B`, and `N` (MiB/s per new
-account), it is `ceil(max(0, 115.90 - A - B) / N)`. Use the higher count once
-measured. The three-account scenario is a planning estimate, and the purchase
-recommendation is zero pending measurement.
+prospective accounts. With existing sustained rates `A` and `B`, new-account
+sustained rate `N`, and sustained demand `D`, all in MiB/s, the count is
+`ceil(max(0, 3 × D - A - B) / N)`. Use the higher of the peak and sustained
+counts once measured. The three-account scenario is a planning estimate, and
+the purchase recommendation is zero pending measurement.
 
 ## Cost decisions and teardown
 
