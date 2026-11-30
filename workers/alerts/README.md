@@ -14,6 +14,7 @@ ever written there. Each condition below emails when it holds:
 |---|---|---|
 | `posting-stalled` | the oldest due post row has been due 30 min and has not changed since the last tick (a post job's every outcome moves it, and the dispatcher sends the oldest first) | 30 min more |
 | `post-failing`, `verify-failing` | at least half of the 20 soonest rows of the stage (3 rows or more) have `FAILING_ATTEMPTS` (3) or more attempts: jobs run and fail, which moves the head and hides it from the two checks around this one | 30 min |
+| `queue-lag:post`, `queue-lag:verify` | the oldest message in an enabled queue type exceeds its staging threshold | on the next minute tick |
 | `verify-backlog` | the oldest due verify row has waited over `VERIFY_BACKLOG_ALERT_SECS` (12 h) | at once |
 | `dlq` | at least `DLQ_ALERT_MIN` (1) messages reached the dead-letter queue in the last hour | at once |
 | `outbox-dead` | outbox rows are in stage `dead` | at once |
@@ -82,7 +83,8 @@ domain. The rest:
 - a few thousand writes to the Worker's own D1;
 - about 720 R2 list calls a month.
 
-All of it is well inside the included usage.
+These figures apply to the default schedule. The opt-in queue-lag check adds up to
+43,200 minute ticks per 30-day month, with one metrics call per configured shard each tick.
 
 ## Setup
 
@@ -137,7 +139,8 @@ specific to staging.
 
 The first minute tick that sees an oldest timestamp beyond its threshold records a page.
 A partial metrics failure preserves an existing alert. A complete below-threshold
-reading resolves it. Existing per-key reminders and daily email limits apply.
+reading resolves it, including if the email failed or was capped before recovery. Existing
+per-key reminders and daily email limits apply.
 
 For an acceptance test, hold consumption on one isolated queue, enqueue a synthetic
 message, and record the threshold crossing and email arrival times. Verify that the

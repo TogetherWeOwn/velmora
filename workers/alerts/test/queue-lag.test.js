@@ -57,7 +57,7 @@ test("minute tick is dormant without queue configuration", async () => {
   await minute({}, now);
 });
 
-test("a failing read in one shard does not hide another shard over threshold", async () => {
+test("an invalid timestamp in one shard does not hide another shard over threshold", async () => {
   const env = fixture();
   env.POST_Q = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: NaN }) };
   env.POST_Q2 = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 180_000 }) };
@@ -75,4 +75,16 @@ test("a persistent queue breach backs off after the second page", async () => {
   assert.equal(env.ALERT_EMAIL.sent.length, 2);
   await minute(env, now + 180 * MIN);
   assert.equal(env.ALERT_EMAIL.sent.length, 3);
+});
+
+test("verify supports eight consecutive shards and rejects a gap", async () => {
+  const env = fixture();
+  const names = ["VERIFY_Q", ...Array.from({ length: 7 }, (_, i) => `VERIFY_Q${i + 2}`)];
+  env.QUEUE_LAG_BINDINGS = names.join(",");
+  for (const name of names) env[name] = empty;
+  env.VERIFY_Q8 = { metrics: async () => ({ backlogCount: 1, oldestMessageTimestamp: now - 660_000 }) };
+  await minute(env, now);
+  assert.equal(env.ALERT_EMAIL.sent.length, 1);
+  env.QUEUE_LAG_BINDINGS = "VERIFY_Q,VERIFY_Q3";
+  await assert.rejects(minute(env, now), /Non-contiguous queue lag bindings/);
 });

@@ -1,4 +1,4 @@
-const BINDING = /^(?:POST_Q[2-8]?|VERIFY_Q[2-4]?)$/;
+const BINDING = /^(POST|VERIFY)_Q[2-8]?$/;
 const TIMEOUT_MS = 2500;
 
 async function age(binding, now) {
@@ -38,9 +38,11 @@ export async function readQueueLag(env, now) {
   }
 
   return Promise.all(kinds.map(async (kind) => {
-    const readings = await Promise.all(
-      names.filter((name) => name.startsWith(kind + "_")).map((name) => age(env[name], now)),
-    );
+    const shards = names.filter((name) => name.startsWith(kind + "_")).sort();
+    if (shards.some((name, index) => name !== `${kind}_Q${index === 0 ? "" : index + 1}`)) {
+      throw new Error("Non-contiguous queue lag bindings");
+    }
+    const readings = await Promise.all(shards.map((name) => age(env[name], now)));
     const oldest = Math.floor(Math.max(0, ...readings) / 1000);
     return { kind: kind.toLowerCase(), oldest, limit: limits[kind], missing: readings.includes(null) };
   }));
