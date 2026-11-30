@@ -49,7 +49,7 @@ use velmora_bridge::crypto::{wrap_bdk, wrap_secret, DataKey};
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::recovery::Unpublished;
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, RusqliteSql, TestKek};
+use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, TestKek, TestSql};
 use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
@@ -109,6 +109,21 @@ struct Counts {
     /// row was not due, leased, or already past the job's stage).
     outbox_claims: u64,
     outbox_empty_claims: u64,
+    /// PostgreSQL catalogue (`VELMORA_TEST_PG_URL`, the production backend):
+    /// adapter calls; reads (one round trip, one autocommit transaction
+    /// each); write transactions (BEGIN READ WRITE, the W1 advisory lock,
+    /// the statements, COMMIT: one round trip on the single-Sync transport,
+    /// one per statement when a request is too large for it); every
+    /// statement the server runs, prelude and COMMIT included; rows
+    /// returned; failed calls. Zero on the D1 rig, and the `d1_*` figures
+    /// are zero here.
+    pg_calls: u64,
+    pg_reads: u64,
+    pg_write_txns: u64,
+    pg_round_trips: u64,
+    pg_statements: u64,
+    pg_rows_returned: u64,
+    pg_errors: u64,
 }
 
 /// The label in force and everything charged so far.
@@ -119,6 +134,10 @@ struct Hub {
     calls: RefCell<BTreeMap<String, u64>>,
     trace: RefCell<Option<BufWriter<File>>>,
     seq: Cell<u64>,
+    /// Rig queries outside the meter (`Bench::sql_now`): one autocommit
+    /// transaction each on PostgreSQL, for the cross-check with the
+    /// server's own transaction count.
+    fixture_calls: Cell<u64>,
 }
 
 impl Hub {
@@ -171,15 +190,88 @@ fn param_json(v: &SqlValue) -> serde_json::Value {
     }
 }
 
-/// D1 behind the meter.
+/// The catalogue behind the meter: D1 (SQLite) or PostgreSQL.
 struct MeterSql {
-    inner: RusqliteSql,
+    inner: TestSql,
     hub: Rc<Hub>,
+    pg_pipeline: bool,
+}
+
+/// The statements of one write transaction on PostgreSQL besides its own:
+/// BEGIN READ WRITE, four `SET LOCAL`s, the W1 advisory lock and COMMIT
+/// (`src/pg/batch.rs`, PRELUDE, LOCK, COMMIT).
+const PG_TX_OVERHEAD: u64 = 7;
+
+#[cfg(feature = "testkit-pg")]
+use velmora_bridge::{
+    pg::WriteTx,
+    testkit::{pg_session_connects, pg_session_resets, pg_write_tx},
+};
+/// Test-pool session resets (none without the PostgreSQL rig).
+#[cfg(not(feature = "testkit-pg"))]
+fn pg_session_resets() -> u64 {
+    0
+}
+#[cfg(not(feature = "testkit-pg"))]
+fn pg_session_connects() -> u64 {
+    0
+}
+
+/// Write transactions sent one statement per Sync because they were too
+/// large for one request (`src/pg/batch.rs`). None without PostgreSQL.
+#[cfg(feature = "pg")]
+fn pg_fallbacks() -> u64 {
+    velmora_bridge::pg::oversize_fallbacks()
+}
+#[cfg(not(feature = "pg"))]
+fn pg_fallbacks() -> u64 {
+    0
+}
+
+#[cfg(feature = "pg")]
+fn pg_read_only(sql: &str) -> bool {
+    velmora_bridge::pg::is_postgres_read_only(sql)
+}
+#[cfg(not(feature = "pg"))]
+fn pg_read_only(_: &str) -> bool {
+    unreachable!("PostgreSQL rig without the pg feature")
 }
 
 impl MeterSql {
+    fn pg(&self) -> bool {
+        self.inner.dialect() == Dialect::Postgres
+    }
+
     fn written(&self) -> u64 {
-        self.inner.writes().billed()
+        if self.pg() {
+            0
+        } else {
+            self.inner.sqlite().writes().billed()
+        }
+    }
+
+    /// One PostgreSQL call: a read (`write` false) or a write transaction
+    /// of `statements` statements.
+    fn charge_pg(&self, write: bool, statements: u64, returned: u64, fallbacks: u64, ok: bool) {
+        self.hub.add(|c| {
+            c.pg_calls += 1;
+            c.pg_rows_returned += returned;
+            c.pg_errors += u64::from(!ok);
+            if write {
+                c.pg_write_txns += 1;
+                let all = statements + PG_TX_OVERHEAD;
+                c.pg_statements += all;
+                c.pg_round_trips += if self.pg_pipeline || fallbacks > 0 {
+                    all
+                } else {
+                    1
+                };
+            } else {
+                c.pg_reads += 1;
+                c.pg_statements += 1;
+                c.pg_round_trips += 1;
+            }
+        });
     }
 
     fn charge(&self, statements: u64, batch: bool, returned: u64, written: u64, ok: bool) {
@@ -195,11 +287,22 @@ impl MeterSql {
 }
 
 impl Sql for MeterSql {
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         let before = self.written();
+        let fb = pg_fallbacks();
         let out = self.inner.query(sql, params).await;
         let returned = out.as_ref().map_or(0, |r| r.len() as u64);
-        self.charge(1, false, returned, self.written() - before, out.is_ok());
+        if self.pg() {
+            let write = !pg_read_only(sql);
+            let fb = pg_fallbacks() - fb;
+            self.charge_pg(write, 1, returned, fb, out.is_ok());
+        } else {
+            self.charge(1, false, returned, self.written() - before, out.is_ok());
+        }
         if sql.starts_with(CLAIM_SQL) {
             self.hub.add(|c| {
                 c.outbox_claims += 1;
@@ -212,8 +315,14 @@ impl Sql for MeterSql {
 
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         let before = self.written();
+        let fb = pg_fallbacks();
         let out = self.inner.exec(sql, params).await;
-        self.charge(1, false, 0, self.written() - before, out.is_ok());
+        if self.pg() {
+            let fb = pg_fallbacks() - fb;
+            self.charge_pg(true, 1, 0, fb, out.is_ok());
+        } else {
+            self.charge(1, false, 0, self.written() - before, out.is_ok());
+        }
         self.hub.trace("e", &[(sql, params)], out.is_ok());
         out
     }
@@ -222,8 +331,17 @@ impl Sql for MeterSql {
         let traced: Vec<(&'static str, Vec<SqlValue>)> = stmts.clone();
         let n = stmts.len() as u64;
         let before = self.written();
+        let fb = pg_fallbacks();
         let out = self.inner.batch(stmts).await;
-        self.charge(n, true, 0, self.written() - before, out.is_ok());
+        if self.pg() {
+            // An empty batch sends nothing (`PgSql::batch`).
+            if n > 0 {
+                let fb = pg_fallbacks() - fb;
+                self.charge_pg(true, n, 0, fb, out.is_ok());
+            }
+        } else {
+            self.charge(n, true, 0, self.written() - before, out.is_ok());
+        }
         let view: Vec<(&str, &[SqlValue])> =
             traced.iter().map(|(q, p)| (*q, p.as_slice())).collect();
         self.hub.trace("b", &view, out.is_ok());
@@ -752,12 +870,22 @@ impl Bench {
         // does) and switches them on with a traced call, below, so the
         // native run and the replay run the same statements from the same
         // state.
-        let sql = RusqliteSql::with_schema_unarmed().expect("schema");
-        sql.meter_writes().expect("write meter");
+        // VELMORA_TEST_PG_URL selects the production backend, PostgreSQL
+        // (a disposable schema, `src/testkit_pg.rs`); without it D1's
+        // SQLite with the rows-written meter.
+        let sql = TestSql::with_schema_unarmed_unrecorded().expect("schema");
+        if sql.dialect() == Dialect::Sqlite {
+            sql.sqlite().meter_writes().expect("write meter");
+        }
+        #[cfg(feature = "testkit-pg")]
+        let pg_pipeline = sql.dialect() == Dialect::Postgres && pg_write_tx() == WriteTx::Pipeline;
+        #[cfg(not(feature = "testkit-pg"))]
+        let pg_pipeline = false;
         let bridge = Rc::new(Bridge {
             catalog: SqlCatalog::new(MeterSql {
                 inner: sql,
                 hub: Rc::clone(&hub),
+                pg_pipeline,
             }),
             safety: MeterBlobs {
                 inner: MemBlobStore::new(),
@@ -847,25 +975,34 @@ impl Bench {
         }
     }
 
-    fn sql_rows(&self, sql: &str) -> Vec<(String, i64)> {
-        self.bridge.catalog.sql.inner.with_conn(|c| {
-            let mut stmt = c.prepare(sql).expect("bench query");
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-                .expect("bench query")
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .expect("bench rows");
-            rows
-        })
-    }
-
-    fn sql_count(&self, sql: &str) -> i64 {
+    /// A rig query (not catalogue work, so not metered), on either backend.
+    /// Its transactions are counted for the PostgreSQL cross-check.
+    fn sql_now(&self, sql: &str, params: &[SqlValue]) -> Vec<Row> {
+        self.hub.fixture_calls.set(self.hub.fixture_calls.get() + 1);
         self.bridge
             .catalog
             .sql
             .inner
-            .with_conn(|c| c.query_row(sql, [], |r| r.get(0)))
-            .expect("count")
+            .fixture_query_now(sql, params)
+            .expect("bench query")
+    }
+
+    fn sql_rows(&self, sql: &str) -> Vec<(String, i64)> {
+        self.sql_now(sql, &[])
+            .into_iter()
+            .map(|r| match (&r[0], &r[1]) {
+                (SqlValue::Text(t), SqlValue::Int(i)) => (t.clone(), *i),
+                other => panic!("bench rows: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn sql_count(&self, sql: &str) -> i64 {
+        match self.sql_now(sql, &[]).first().and_then(|r| r.first()) {
+            Some(SqlValue::Int(i)) => *i,
+            Some(SqlValue::Null) | None => 0,
+            other => panic!("count: {other:?}"),
+        }
     }
 
     /// One S3 request under `label`, signed at the rig's clock.
@@ -1003,14 +1140,18 @@ impl Bench {
             .catalog
             .sql
             .inner
-            .with_conn(|c| {
-                c.query_row(
-                    "SELECT key FROM generations WHERE id = ?1",
-                    [g.as_str()],
-                    |r| r.get::<_, String>(0),
-                )
-            })
+            .fixture_query_now(
+                {
+                    self.hub.fixture_calls.set(self.hub.fixture_calls.get() + 1);
+                    "SELECT key FROM generations WHERE id = ?1"
+                },
+                &[SqlValue::Text(g.as_str().to_string())],
+            )
             .ok()
+            .and_then(|rows| match rows.into_iter().next()?.into_iter().next()? {
+                SqlValue::Text(k) => Some(k),
+                _ => None,
+            })
             .and_then(|k| k.split('/').next().map(str::to_string))
             .unwrap_or_else(|| "gone".to_string());
         format!("stage:{class}:{stage}")
@@ -1203,21 +1344,21 @@ impl Bench {
     }
 
     fn note_class(&mut self, class: &str, objects: u64) {
-        let (n, size): (i64, i64) = self.bridge.catalog.sql.inner.with_conn(|c| {
-            c.query_row(
-                &format!(
-                    "SELECT count(DISTINCT x.extent_id), IFNULL(SUM(e.plain_size), 0) FROM \
-                     (SELECT ge.extent_id FROM generation_extents ge JOIN generations g \
-                      ON g.id = ge.generation_id WHERE g.key LIKE '{class}/%' \
-                      UNION SELECT e.id FROM extents e JOIN generations g \
-                      ON g.id = e.generation_id WHERE g.key LIKE '{class}/%') x \
-                     JOIN extents e ON e.id = x.extent_id"
-                ),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("class extents")
-        });
+        let row = self.sql_now(
+            &format!(
+                "SELECT count(DISTINCT x.extent_id), CAST(COALESCE(SUM(e.plain_size), 0) AS BIGINT) FROM \
+                 (SELECT ge.extent_id FROM generation_extents ge JOIN generations g \
+                  ON g.id = ge.generation_id WHERE g.key LIKE '{class}/%' \
+                  UNION SELECT e.id FROM extents e JOIN generations g \
+                  ON g.id = e.generation_id WHERE g.key LIKE '{class}/%') x \
+                 JOIN extents e ON e.id = x.extent_id"
+            ),
+            &[],
+        );
+        let (n, size) = match row.first().map(Vec::as_slice) {
+            Some([SqlValue::Int(n), SqlValue::Int(size)]) => (*n, *size),
+            other => panic!("class extents: {other:?}"),
+        };
         self.classes
             .insert(class.to_string(), (n as u64, size as u64, objects));
     }
@@ -1508,13 +1649,24 @@ fn report(b: &Bench, scale: &str) -> serde_json::Value {
         })
         .collect();
     // Bytes in use in the catalogue (pages less their free part).
-    let used = b.sql_count("SELECT SUM(pgsize - unused) FROM dbstat");
+    let pg = b.bridge.catalog.sql.dialect() == Dialect::Postgres;
+    let used = b.sql_count(if pg {
+        "SELECT CAST(COALESCE(SUM(pg_total_relation_size(c.oid)), 0) AS BIGINT) FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')"
+    } else {
+        "SELECT SUM(pgsize - unused) FROM dbstat"
+    });
     let extents = b.sql_count("SELECT count(*) FROM extents");
     serde_json::json!({
         "scale": scale,
         "vars": vars,
         "bench_vars": bench_vars,
         "late_queue_secs": if b.late { LATE_SECS } else { 0 },
+        "backend": if pg { "pg" } else { "d1" },
+        "pg_write_tx": if b.bridge.catalog.sql.pg_pipeline { "pipeline" } else { "single-sync" },
+        // Rig queries after this report add to these (none follow it).
+        "fixture_calls": b.hub.fixture_calls.get(),
         "classes": classes,
         "calls": *b.hub.calls.borrow(),
         "counts": *b.hub.counts.borrow(),
@@ -1534,7 +1686,12 @@ fn report(b: &Bench, scale: &str) -> serde_json::Value {
 fn sanity(b: &Bench) {
     let counts = b.hub.counts.borrow();
     let sum = |f: fn(&Counts) -> u64| counts.values().map(f).sum::<u64>();
-    assert!(sum(|c| c.d1_rows_written) > 0, "no D1 write metered");
+    if b.bridge.catalog.sql.dialect() == Dialect::Postgres {
+        assert!(sum(|c| c.pg_write_txns) > 0, "no PostgreSQL write metered");
+        assert_eq!(sum(|c| c.d1_calls), 0, "D1 metered on the PostgreSQL rig");
+    } else {
+        assert!(sum(|c| c.d1_rows_written) > 0, "no D1 write metered");
+    }
     assert!(sum(|c| c.r2_class_a) > 0, "no R2 put metered");
     assert!(sum(|c| c.nntp_posts) > 0, "no post metered");
     assert!(sum(|c| c.nntp_bodies) > 0, "no cold read metered");
@@ -1581,6 +1738,10 @@ fn sanity(b: &Bench) {
 /// them on too (it starts from the migrations, which leave them off).
 #[tokio::test(flavor = "current_thread")]
 async fn bench_trace_switches_the_counters_on_first() {
+    // The D1 trace and its replay exist on the D1 rig only.
+    if TestSql::postgres_selected() {
+        return;
+    }
     // A directory of its own (create_dir refuses one that is already
     // there), removed when the test ends, also on a failed assertion.
     struct Gone(std::path::PathBuf);
@@ -1625,12 +1786,12 @@ async fn bench_counts_smoke() {
     let b = scenario(&SMOKE, None, false, &[]).await;
     sanity(&b);
     let json = report(&b, "smoke");
-    assert!(
-        json["counts"]["op:put_big"]["d1_calls"]
-            .as_u64()
-            .unwrap_or(0)
-            > 0
-    );
+    let calls = if json["backend"] == "pg" {
+        "pg_calls"
+    } else {
+        "d1_calls"
+    };
+    assert!(json["counts"]["op:put_big"][calls].as_u64().unwrap_or(0) > 0);
     // With the switch off, a release job asks again (four rows per
     // extent). With inline release and no minimum age the two verify
     // rows suffice; a positive minimum age can give a mix of both.
@@ -1728,7 +1889,10 @@ async fn bench_counts_full() {
         std::env::var("VELMORA_BENCH_OUT").expect("VELMORA_BENCH_OUT names the output directory");
     let dir = std::path::Path::new(&out);
     std::fs::create_dir_all(dir).expect("output directory");
-    let trace = File::create(dir.join("d1-trace.jsonl")).expect("trace file");
+    // The D1 trace feeds the D1 replay; the PostgreSQL rig is checked
+    // against the server's own counters instead (bench/run-local.sh).
+    let trace = (!TestSql::postgres_selected())
+        .then(|| File::create(dir.join("d1-trace.jsonl")).expect("trace file"));
     // VELMORA_BENCH_TINY: more (or fewer) keys under `tiny/`, to see how
     // a figure grows with the size of the catalogue.
     let tiny = std::env::var("VELMORA_BENCH_TINY")
@@ -1739,9 +1903,17 @@ async fn bench_counts_full() {
     // VELMORA_BENCH_LATE_QUEUE=1: every message is delivered after a
     // dispatcher run (`bench/run-local.sh --late-queue`).
     let late = std::env::var("VELMORA_BENCH_LATE_QUEUE").is_ok_and(|v| v == "1");
-    let b = scenario(&scale, Some(trace), late, &[]).await;
+    let b = scenario(&scale, trace, late, &[]).await;
     sanity(&b);
-    let json = report(&b, "full");
+    let mut json = report(&b, "full");
+    // Every rig query of the run, the report's own included.
+    json["fixture_calls"] = b.hub.fixture_calls.get().into();
+    // No session reset may still be in flight when the counts are read.
+    b.bridge.catalog.sql.inner.settle().await;
+    // The test pool's session resets (one transaction each, never sent in
+    // production, where Hyperdrive owns the sessions).
+    json["pg_session_resets"] = pg_session_resets().into();
+    json["pg_session_connects"] = pg_session_connects().into();
     std::fs::write(
         dir.join("counts.json"),
         serde_json::to_string_pretty(&json).expect("json"),

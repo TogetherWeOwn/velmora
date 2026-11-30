@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 # run-local.sh: layer 1 of the benchmark, one command.
 #
-#   bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>]
+#   bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>] [--backend pg|d1]
+#
+# BACKEND: the catalogue the run measures is the one production selects
+# (CATALOG_BACKEND of the top-level [vars] of this checkout's
+# workers/s3-bridge/wrangler.toml: pg or pg-frozen is PostgreSQL). A
+# measured commit that selects another backend is refused, and so is
+# --backend naming a backend production does not use, unless
+# BENCH_ALLOW_NONPROD=1 (a comparison, never a cost figure). PostgreSQL
+# runs the rig on a disposable schema of the database in
+# VELMORA_TEST_PG_URL (environment, or the 0600 file BENCH_PG_ENV holding
+# that one line), which no other session may use during the run;
+# bench/pg_stats.py reads the server's transaction counts before and after,
+# and report.py fails the run unless the native meter equals them.
 #
 # Runs the scenario of crates/velmora-bridge/tests/bench_counts.rs (native
 # rig, fake NNTP, the production [vars]), replays its D1 trace through the
@@ -22,8 +34,8 @@
 # tests/bench_counts.rs is copied into it, and the worktree is removed at
 # the end. Without --ref the working tree itself is measured.
 #
-# Nothing here touches the network except `npm ci` (pinned by
-# workers/s3-bridge/package-lock.json) on the first run. Scratch and build
+# PostgreSQL connects to the dedicated bench database. D1 replay installs
+# its pinned Wrangler on the first run. Scratch and build
 # output go under $BENCH_WORK (default /var/tmp/velmora-bench); a --ref run
 # has its own directory there (checkout and cargo target), removed at the
 # end, so runs of the same ref may overlap.
@@ -34,7 +46,7 @@ unset CDPATH
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 WORK=${BENCH_WORK:-/var/tmp/velmora-bench}
-REF='' NAME='' OUT='' TINY='' CPU='' LATE=''
+REF='' NAME='' OUT='' TINY='' CPU='' LATE='' BACKEND=''
 while (($#)); do
   case $1 in
     --ref) REF=$2; shift 2 ;;
@@ -43,6 +55,7 @@ while (($#)); do
     --tiny) TINY=$2; shift 2 ;;
     --late-queue) LATE=1; shift ;;
     --cpu) CPU=$2; shift 2 ;;
+    --backend) BACKEND=$2; shift 2 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -88,13 +101,37 @@ if [[ -n $REF ]]; then
   SRC=$RUN/src
   git -C "$REPO" worktree add --detach "$SRC" "$SHA" >/dev/null \
     || { log "FAILED: no checkout of $REF ($SHA) in $SRC"; exit 1; }
-  cp "$REPO/crates/velmora-bridge/tests/bench_counts.rs" "$SRC/crates/velmora-bridge/tests/bench_counts.rs"
+  # The instrument is this checkout's: the bench test and the test kit it
+  # counts the server's transactions with (both test-only code).
+  for f in tests/bench_counts.rs src/testkit.rs src/testkit_pg.rs; do
+    cp "$REPO/crates/velmora-bridge/$f" "$SRC/crates/velmora-bridge/$f"
+  done
   TARGET=$RUN/target
 else
   SHA=$(git -C "$REPO" rev-parse --short=7 HEAD)
   [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]] || SHA="$SHA-dirty"
   TARGET=${CARGO_TARGET_DIR:-$WORK/target-worktree}
 fi
+# The backend production selects (this checkout: the evaluator's) and the
+# one the measured commit selects must be the same, and the run measures it.
+PROD=$(python3 -I "$HERE/pg_stats.py" backend "$REPO/workers/s3-bridge/wrangler.toml")
+CAND=$(python3 -I "$HERE/pg_stats.py" backend "$SRC/workers/s3-bridge/wrangler.toml")
+if [[ $CAND != "$PROD" ]]; then
+  log "FAILED: $SHA selects the $CAND catalogue; production selects $PROD"; exit 1
+fi
+BACKEND=${BACKEND:-$PROD}
+case $BACKEND in pg | d1) ;; *) log "FAILED: --backend $BACKEND (pg or d1)"; exit 1 ;; esac
+if [[ $BACKEND != "$PROD" && ${BENCH_ALLOW_NONPROD:-} != 1 ]]; then
+  log "FAILED: --backend $BACKEND, but production runs on $PROD (BENCH_ALLOW_NONPROD=1 for a comparison only)"; exit 1
+fi
+if [[ $BACKEND == pg && -z ${VELMORA_TEST_PG_URL:-} ]]; then
+  [[ -n ${BENCH_PG_ENV:-} && -f $BENCH_PG_ENV && -O $BENCH_PG_ENV ]] && ! writable_by_others "$BENCH_PG_ENV" \
+    && [[ $(stat -c %a "$BENCH_PG_ENV") == 600 ]] \
+    || { log "FAILED: a PostgreSQL run needs VELMORA_TEST_PG_URL or BENCH_PG_ENV (a 0600 file of ours)"; exit 1; }
+  VELMORA_TEST_PG_URL=$(sed -n 's/^VELMORA_TEST_PG_URL=//p' "$BENCH_PG_ENV" | head -n 1)
+  [[ -n $VELMORA_TEST_PG_URL ]] || { log "FAILED: no VELMORA_TEST_PG_URL line in BENCH_PG_ENV"; exit 1; }
+fi
+[[ $BACKEND == pg ]] && export VELMORA_TEST_PG_URL || unset VELMORA_TEST_PG_URL
 # A BENCH_VARS run without --name or --out gets its own name, so it never
 # overwrites the plain run of the same commit it is compared against.
 # The readable part is the keys only (a value never reaches a name or the
@@ -138,7 +175,7 @@ if [[ -n $CPU ]]; then
   # Checked before the run, not after it has replaced the measurements.
   python3 -I "$HERE/report.py" --check-cpu "$CPU" || { log "FAILED: --cpu $CPU"; exit 1; }
 fi
-log "measuring $NAME ($SRC) into $OUT${BV_KEYS:+ with BENCH_VARS keys $BV_KEYS}"
+log "measuring $NAME ($SRC, $BACKEND catalogue) into $OUT${BV_KEYS:+ with BENCH_VARS keys $BV_KEYS}"
 
 # Pinned wrangler (local D1 runtime), installed once per lockfile: runs of
 # checkouts that pin different versions never share an install. One run
@@ -158,23 +195,40 @@ install_wrangler() {
     (cd "$NODE_DIR" && npm ci --no-audit --no-fund >/dev/null)
   fi
 }
-if command -v flock >/dev/null; then
-  (flock 9; install_wrangler) 9>"$NODE_DIR.lock"
-else
-  install_wrangler
+if [[ $BACKEND == d1 ]]; then
+  if command -v flock >/dev/null; then
+    (flock 9; install_wrangler) 9>"$NODE_DIR.lock"
+  else
+    install_wrangler
+  fi
 fi
 
 t=$(date +%s)
+FEATURES=''
+if [[ $BACKEND == pg ]]; then
+  FEATURES='--features testkit-pg'
+  python3 -I "$HERE/pg_stats.py" before >"$OUT/pg-before.json" || { log "FAILED: the PostgreSQL snapshot before the run"; exit 1; }
+fi
 (
   cd "$SRC"
   export CARGO_TARGET_DIR=$TARGET CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
   export VELMORA_BENCH_OUT=$OUT ${TINY:+VELMORA_BENCH_TINY=$TINY} ${LATE:+VELMORA_BENCH_LATE_QUEUE=1} VELMORA_BENCH_VARS=${BENCH_VARS:-}
-  cargo test -q -p velmora-bridge --test bench_counts -- --ignored --exact bench_counts_full >"$OUT/cargo.log" 2>&1
+  cargo test -q -p velmora-bridge $FEATURES --test bench_counts -- --ignored --exact bench_counts_full >"$OUT/cargo.log" 2>&1
 ) || { tail -n 40 "$OUT/cargo.log" >&2; log "FAILED: the native run (log: $OUT/cargo.log)"; exit 1; }
 log "native run done in $(($(date +%s) - t)) s"
 # New measurements are in: a report from an earlier run here must not sit
 # beside them. (A run refused before this point leaves the old one.)
 rm -f "$OUT/results.json" "$OUT/results.md"
+
+if [[ $BACKEND == pg ]]; then
+  python3 -I "$HERE/pg_stats.py" after "$OUT/pg-before.json" >"$OUT/pg-stats.json" \
+    || { log "FAILED: the PostgreSQL snapshot after the run"; exit 1; }
+  rm -f "$OUT/d1.json" "$OUT/d1-trace.jsonl.gz"
+  python3 -I "$HERE/report.py" "$OUT" --name "$NAME" --production-backend "$PROD" --pg-stats "$OUT/pg-stats.json" ${CPU:+--cpu "$CPU"} >&2 \
+    || { log "FAILED: the report (the native meter and PostgreSQL's own count differ, or a bad input): $OUT/results.md"; exit 1; }
+  echo "$OUT/results.md"
+  exit 0
+fi
 
 t=$(date +%s)
 D1_WORK=$(mktemp -d "$WORK/d1.XXXXXX")
@@ -184,6 +238,6 @@ rm -rf "$D1_WORK"
 log "D1 replay done in $(($(date +%s) - t)) s: $(tail -n 1 "$OUT/replay.log")"
 gzip -f "$OUT/d1-trace.jsonl"
 
-python3 -I "$HERE/report.py" "$OUT" --name "$NAME" ${CPU:+--cpu "$CPU"} >&2 \
+python3 -I "$HERE/report.py" "$OUT" --name "$NAME" --production-backend "$PROD" ${CPU:+--cpu "$CPU"} >&2 \
   || { log "FAILED: the report (native and replay rows written differ beyond the noise, or a bad input): $OUT/results.md"; exit 1; }
 echo "$OUT/results.md"

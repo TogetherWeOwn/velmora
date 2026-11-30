@@ -6,11 +6,58 @@ after.
 ## Layer 1: local and deterministic
 
 ```sh
-bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>]
+bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] [--late-queue] [--cpu <cpu.json>] [--backend pg|d1]
 ```
 
+### Backend: the one production runs on
+
+The run measures the catalogue production selects: `CATALOG_BACKEND` in the
+top-level `[vars]` of this checkout's `workers/s3-bridge/wrangler.toml`
+(`pg` or `pg-frozen` is PostgreSQL through Hyperdrive; anything else is D1).
+A measured commit (`--ref`) that selects another backend is refused, and so
+is `--backend` naming one production does not use, unless
+`BENCH_ALLOW_NONPROD=1` (a comparison, never a cost figure).
+`results.json` records both backends and marks comparison-only costs invalid.
+
+PostgreSQL (production since 2026-11-27): the rig runs on a disposable
+schema of the database in `VELMORA_TEST_PG_URL` (environment, or the 0600
+file named by `BENCH_PG_ENV` holding one line of the form
+`VELMORA_TEST_PG_URL=<URL>`). The
+database is the bench's alone: `bench/pg_stats.py` refuses to start when
+another session uses it, reads the server's transaction counts
+and cumulative session counts (`pg_stat_database`) before and after, and
+`report.py` compares them with the native meter. An unexpected session
+invalidates the run even if it disconnected before the final sample.
+Every read is one autocommit transaction, every write
+call one explicit transaction (BEGIN, four `SET LOCAL`s, the W1 advisory
+lock, its statements, COMMIT). Writes use one Sync by default and one Sync
+per statement in `VELMORA_TEST_PG_WRITE_TX=pipeline` or on oversize fallback.
+The transaction counts include the rig's own transactions: rig
+queries, the test pool's session resets and logins (both test-only:
+Hyperdrive owns production sessions), schema setup and teardown, and the
+probes' own. Measured on PostgreSQL 18.6: 6 transactions apart at every
+scale (source not identified); the run fails when they are more than
+`PG_CHECK_TOLERANCE` (10) apart. No D1 replay runs. To keep background
+transactions out of the cross-check, use a dedicated bench database with
+autovacuum disabled for its fixture tables. The runner leaves database
+configuration to its operator.
+
+The PostgreSQL plan is flat-priced (`prices.json` `pg`: PlanetScale PS-40,
+$28 a month): there is no per-query bill. The model prices its load share,
+`pg_load`: every transaction (read or write) costs
+`usd_per_month / ((capacity_write_txns_per_min + capacity_reads_per_min) *
+minutes_per_month)`, the plan's measured capacity. It is what a TB of
+ingest uses of the plan, not money that moves until the plan has to grow.
+
+The capacity input comes from a 39-minute PS-40 cutover drill on
+2026-11-27 in AWS us-east-1. Seven writers sustained 10,800 transactions/min
+(slowest minute 10,796) alongside three readers issuing 1,500 reads/min.
+Postgres CPU reached 100%, write-lock p99 was 13 ms, loaded read p95 was
+16–17 ms, and the drill recorded zero failed operations or full queues.
+See [the load tool](../workers/pg-load/README.md) for the workload.
+
 - Runs `crates/velmora-bridge/tests/bench_counts.rs`: the real `Bridge` over
-  the SQLite catalogue, in-memory blob stores and a real NNTP client against
+  PostgreSQL (SQLite for D1 runs), in-memory blob stores and a real NNTP client against
   the in-process fake server, with the top-level `[vars]` of
   `workers/s3-bridge/wrangler.toml` (the overrides are listed in the test:
   dev environment for plaintext loopback providers, `VERIFY_MODE=light`,
@@ -18,7 +65,8 @@ bench/run-local.sh [--ref <git ref>] [--name <name>] [--out <dir>] [--tiny <n>] 
   provider on a backbone that does not count, two read providers on two that
   do).
 - Every port is metered and every figure is charged to the operation or
-  stage that ran: D1 calls, statements, rows written (the rows-written meter),
+  stage that ran: PostgreSQL transactions, statements and Syncs (or D1 calls,
+  statements and rows written),
   R2 operations by price class and bytes, queue messages and redeliveries,
   NNTP connects, posts, STAT/size asks and bodies, invocations.
 - The D1 trace of the run is replayed in order through the local D1 runtime

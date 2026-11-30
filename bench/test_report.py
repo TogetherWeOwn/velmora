@@ -122,5 +122,56 @@ class ReportRun(unittest.TestCase):
         self.assertEqual(text.count("rows-written check FAILED"), 1)
 
 
+
+class PgCheck(unittest.TestCase):
+    """The PostgreSQL run's native meter against the server's own count."""
+
+    LABELS = {"put": {"pg_reads": 100, "pg_write_txns": 50}, "get": {"pg_reads": 30, "pg_write_txns": 0}}
+    COUNTS = {"fixture_calls": 5, "pg_session_resets": 120, "pg_session_connects": 8}
+
+    def stats(self, observed, others=0, extra_sessions=0):
+        z = {"xact_commit": 1000, "xact_rollback": 0, "tup_inserted": 0, "tup_updated": 0,
+             "tup_deleted": 0, "sessions": 50, "stats_reset": None}
+        a = dict(z, xact_commit=1000 + observed, sessions=61 + extra_sessions)
+        return {"before": z, "after": a, "probe_xacts": 4, "probe_sessions": 2, "other_sessions": others}
+
+    def native(self):
+        return 130 + 50 + 5 + 120 + 8 + report.PG_FIXED_XACTS + 4
+
+    def test_server_count_equal_to_the_meter_passes(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native()))
+        self.assertTrue(chk["ok"], chk)
+        self.assertEqual(chk["off"], 0)
+
+    def test_the_fixed_residual_passes(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 6))
+        self.assertTrue(chk["ok"], chk)
+
+    def test_a_missed_call_class_fails(self):
+        # The real mistake: the meter misses one transaction per read call
+        # (130 reads here), as an unmetered statement per call would.
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 130))
+        self.assertFalse(chk["ok"])
+        self.assertIn("FAILED", report.check_line(chk))
+
+    def test_another_session_fails(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native(), others=1))
+        self.assertFalse(chk["ok"])
+
+    def test_session_that_disconnected_fails_even_within_transaction_tolerance(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 1, extra_sessions=1))
+        self.assertFalse(chk["ok"])
+        self.assertIn("+1 unexpected sessions", report.check_line(chk))
+
+    def test_no_server_counts_fails(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, None)
+        self.assertFalse(chk["ok"])
+        self.assertIn("no server counters", report.check_line(chk))
+
+    def test_no_writes_fails(self):
+        labels = {"get": {"pg_reads": 30, "pg_write_txns": 0}}
+        chk = report.pg_check(self.COUNTS, labels, self.stats(30 + 5 + 120 + 8 + report.PG_FIXED_XACTS + 4))
+        self.assertFalse(chk["ok"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,10 @@ mod postgres;
 ))]
 pub(crate) use postgres::connect as connect_test_postgres;
 #[cfg(feature = "testkit-pg")]
-pub use postgres::TestPostgres;
+pub use postgres::{
+    session_connects as pg_session_connects, session_resets as pg_session_resets,
+    write_tx as pg_write_tx, TestPostgres,
+};
 
 /// Selects the catalogue fixture explicitly requested by the test environment.
 /// A configured PostgreSQL connection that fails never falls back to SQLite.
@@ -68,6 +71,13 @@ impl TestSql {
     /// For port tests that execute synthetic statements, not catalogue paths.
     pub fn with_schema_unrecorded() -> Result<Self> {
         Self::open(true, false)
+    }
+
+    /// The cost bench: unarmed like the replay's start, and kept out of the
+    /// statement-coverage recording (it runs a bench-only setup statement,
+    /// `ARM_USAGE`, through the catalogue so the trace replays it).
+    pub fn with_schema_unarmed_unrecorded() -> Result<Self> {
+        Self::open(false, false)
     }
 
     fn open(armed: bool, _record: bool) -> Result<Self> {
@@ -136,6 +146,16 @@ impl TestSql {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => db.fixture_sql.batch(stmts).await,
+        }
+    }
+
+    /// PostgreSQL: finish the test pool's pending session resets on this
+    /// runtime (a no-op on SQLite). A caller comparing its own count with the
+    /// server's settles first.
+    pub async fn settle(&self) {
+        #[cfg(feature = "testkit-pg")]
+        if let Self::Postgres(db) = self {
+            db.settle().await;
         }
     }
 
