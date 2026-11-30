@@ -2633,9 +2633,10 @@ existing SQLite Durable Object namespace hold the totals and deduplicate
 batch retries. The S3 response does not wait for a metering write.
 
 Closed days become final 30 seconds after midnight UTC to allow an in-flight
-batch to settle. An idle day is filled in at read time. Set
-`TENANT_USAGE_START_DAY` to the first full UTC day covered by the deployment.
-Days between a tenant's creation and that date are under review. A distinct
+batch to settle. An idle day is filled in at read time. The first cron tick
+or usage-days read persists the following UTC day as the start of covered
+production traffic. Days between a tenant's creation and that cutoff are
+under review. A distinct
 batch that arrives after its day finalized marks that day under review and
 keeps its finalized total. The daily upload and peak storage fields are
 reserved and return zero. Current storage still comes from the catalogue.

@@ -375,7 +375,7 @@ pub struct RequestObservation {
     size: SizeClass,
     complete_multipart: bool,
     tenant: Option<MeterTenant>,
-    object_get: bool,
+    metered_download: bool,
 }
 
 // The GET and fan-out paths use this same observation and stage vocabulary.
@@ -396,12 +396,12 @@ impl RequestObservation {
         self.tenant
     }
 
-    pub(crate) fn mark_object_get(&mut self) {
-        self.object_get = true;
+    pub(crate) fn mark_metered_download(&mut self) {
+        self.metered_download = self.tenant.is_some();
     }
 
-    pub fn is_object_get(&self) -> bool {
-        self.object_get
+    pub fn meters_download(&self) -> bool {
+        self.metered_download
     }
 
     /// Classify the full object size, even for a range GET. Do not retain

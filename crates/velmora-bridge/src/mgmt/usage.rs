@@ -1,7 +1,6 @@
 //! Billing reads the tenant's daily traffic totals. Empty calendar days
 //! are filled on read, so an idle tenant needs no writes or scheduled job.
 
-use chrono::{Datelike, NaiveDate};
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use velmora_mgmt_types::{
@@ -11,6 +10,8 @@ use velmora_mgmt_types::{
     wire::{DayStatus, Downloads, Page, UsageDay},
     Code,
 };
+
+use velmora_s3_proto::{civil_from_days, days_from_civil};
 
 use crate::{Tenant, UnixMs};
 
@@ -29,7 +30,7 @@ pub struct TrafficDay {
 pub trait Meter {
     fn storage_limit_bytes(&self) -> Option<u64>;
     /// First UTC day intended to have full metering coverage.
-    fn coverage_start(&self) -> i64;
+    fn coverage_start(&self) -> LocalBoxFuture<'_, Result<i64, Code>>;
     /// Sparse, ascending traffic rows within the inclusive range.
     fn read(
         &self,
@@ -44,24 +45,15 @@ pub fn utc_day(now: UnixMs) -> i64 {
 }
 
 pub fn day_index(day: Day) -> i64 {
-    let date = NaiveDate::from_ymd_opt(day.year().into(), day.month().into(), day.day().into())
-        .expect("validated day");
-    i64::from(date.to_epoch_days())
-}
-
-fn date(day: i64) -> Result<NaiveDate, Code> {
-    i32::try_from(day)
-        .ok()
-        .and_then(NaiveDate::from_epoch_days)
-        .ok_or(Code::InternalError)
+    days_from_civil(day.year().into(), day.month().into(), day.day().into())
 }
 
 fn wire_day(day: i64) -> Result<Day, Code> {
-    let date = date(day)?;
+    let (year, month, date) = civil_from_days(day);
     Day::new(
-        u16::try_from(date.year()).map_err(|_| Code::InternalError)?,
-        date.month() as u8,
-        date.day() as u8,
+        u16::try_from(year).map_err(|_| Code::InternalError)?,
+        month as u8,
+        date as u8,
     )
     .ok_or(Code::InternalError)
 }
@@ -89,12 +81,14 @@ pub(super) async fn days(
             next: None,
         });
     }
-    let traffic = meter.read(&tenant.id, first, last).await?;
+    let (traffic, coverage_start) =
+        futures_util::future::try_join(meter.read(&tenant.id, first, last), meter.coverage_start())
+            .await?;
     let mut rows = traffic.into_iter().peekable();
     let items = (first..=last)
         .map(|day| {
             let row = rows.next_if(|row| row.day == day).unwrap_or_default();
-            let status = if row.under_review || (day >= created && day < meter.coverage_start()) {
+            let status = if row.under_review || (day >= created && day < coverage_start) {
                 DayStatus::UnderReview
             } else if finalized(day, now) {
                 DayStatus::Final
@@ -133,8 +127,8 @@ pub(super) async fn downloads(
     now: UnixMs,
 ) -> Result<Downloads, Code> {
     let today = utc_day(now);
-    let date = date(today)?;
-    let first = today - i64::from(date.day0());
+    let (_, _, date) = civil_from_days(today);
+    let first = today - i64::from(date - 1);
     let used_bytes = meter
         .read(tenant, first, today)
         .await?

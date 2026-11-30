@@ -314,9 +314,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if let Some(recorder) = &recorder {
         recorder.request();
     }
-    let download = (get.is_object_get() && matches!(resp.status, 200 | 206))
-        .then_some(recorder)
-        .flatten();
+    let download = recorder.filter(|_| get.meters_download());
     let (status, out) = fanout::respond(
         &env,
         &ctx,
@@ -701,6 +699,14 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             return;
         }
     };
+    if !bridge.cfg.is_dev() {
+        let env = env.clone();
+        ctx.wait_until(async move {
+            if usage::coverage_start(&env).await.is_err() {
+                console_error!("tenant_usage_coverage_failed");
+            }
+        });
+    }
     // Before the dispatcher and apart from it: the copy reads no
     // catalogue, so a dispatcher that fails or does not return cannot
     // keep a pass from starting.

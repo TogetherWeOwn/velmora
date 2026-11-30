@@ -359,8 +359,11 @@ where
             Route::ListObjects { bucket } => list::list_objects(&self, req, observed, bucket).await,
             Route::PutObject { .. } => put::put_object(&self, req, observed).await,
             Route::GetObject { .. } => {
-                observed.mark_object_get();
-                get::get_object(&self, req, observed, hit_flush).await
+                let response = get::get_object(&self, req, observed, hit_flush).await;
+                if matches!(response.status, 200 | 206) {
+                    observed.mark_metered_download();
+                }
+                response
             }
             Route::HeadObject { .. } => get::head_object(&self, req, observed).await,
             Route::DeleteObject { bucket, key } => {

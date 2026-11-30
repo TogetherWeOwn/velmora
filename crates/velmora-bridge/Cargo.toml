@@ -18,7 +18,7 @@ path = "src/lib.rs"
 testkit = ["dep:rusqlite", "tenancy-catalogue"]
 # The management catalogue and the management entry point (`mgmt`). The
 # S3 Worker enables it; the entry point stays off until `MGMT_ENTRY=on`.
-tenancy-catalogue = ["dep:velmora-mgmt-types", "dep:chrono"]
+tenancy-catalogue = ["dep:velmora-mgmt-types"]
 pg = ["dep:tokio-postgres", "dep:bytes"]
 # Native/drill-only negative control. Never enable in the S3 Worker.
 pg-test-unlocked = ["pg"]
@@ -32,7 +32,6 @@ testkit-pg = ["testkit", "pg", "tokio-postgres/runtime", "dep:tokio", "dep:nativ
 velmora = { version = "0.1.0", path = "../velmora", default-features = false }
 velmora-s3-proto = { version = "0.1.0", path = "../velmora-s3-proto" }
 velmora-mgmt-types = { version = "0.1.0", path = "../velmora-mgmt-types", optional = true }
-chrono = { version = "0.4", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

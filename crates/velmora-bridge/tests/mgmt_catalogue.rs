@@ -1303,8 +1303,8 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
             Some(1 << 40)
         }
 
-        fn coverage_start(&self) -> i64 {
-            self.0 - 2
+        fn coverage_start(&self) -> LocalBoxFuture<'_, Result<i64, Code>> {
+            Box::pin(async { Ok(self.0 - 2) })
         }
 
         fn read(
