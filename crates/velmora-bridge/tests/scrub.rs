@@ -6339,16 +6339,16 @@ async fn a_protected_cold_fill_rejects_oversized_safety_readback() {
         // The warm GET missed. Change the verified safety blob between
         // its identity check and the protected fill's readback.
         assert!(bridge.safety.corrupt(key, |bytes| bytes.push(0)));
-        bridge.safety.fail_next_get.set(true);
     })));
 
     w.rig
         .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
         .await
         .expect_error(503, "ServiceUnavailable");
-    assert!(
-        safety.fail_next_get.get(),
-        "the fill used the size-checked read instead of a plain GET"
+    assert_eq!(
+        safety.read_ahead_skips.get(),
+        1,
+        "the store declined the oversized response before copying the body"
     );
     assert!(!w.bridge().cache.contains(&o.extent.cache_key()));
 }
