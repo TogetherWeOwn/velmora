@@ -2506,3 +2506,12 @@ Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integrati
 cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
 and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
 an existing shared or production cluster.
+
+### Rolling back grouped queue notifications
+
+For a planned downgrade to a Worker that predates grouped wakes, deploy
+`POST_BATCH_SIZE = "1"` with the current Worker first. Let existing post
+and verify messages, including delayed wakes, drain before downgrading.
+An immediate rollback can leave grouped messages unreadable by the old
+consumer. The dispatcher will resend their durable outbox rows after the
+existing resend window.

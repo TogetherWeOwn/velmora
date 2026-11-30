@@ -252,7 +252,8 @@ if [[ $MODE == local ]]; then
       # Where provider permits come from; unset leaves the shipped var.
       case ${E2E_PERMITS:-} in
         '') ;;
-        d1 | do) printf 'PERMITS=%s\n' "$E2E_PERMITS" ;;
+        d1) printf 'PERMITS=d1\n' ;;
+        do) printf 'PERMITS=do\nPOST_BATCH_SIZE=5\n' ;;
         *) fail "E2E_PERMITS" "d1 or do" "$E2E_PERMITS" ;;
       esac
     } >"$WORKER_DIR/.dev.vars"
@@ -1156,6 +1157,14 @@ run_aws "CompleteMultipartUpload a/assembled.bin" "${S3API[@]}" complete-multipa
   --bucket "$SB" --key a/assembled.bin --upload-id "$PC_ID" --multipart-upload \
   "$(jq -nc --arg a "$PC_E1" --arg b "$PC_E2" \
     '{Parts: [{PartNumber: 1, ETag: $a}, {PartNumber: 2, ETag: $b}]}')" >/dev/null
+if [[ $MODE == local && ${E2E_PERMITS:-} == do ]]; then
+  # This leg sends a single post wake for the two published parts.
+  # Wait for both to verify before reading back the assembled object.
+  if ! poll "$STEP4_TIMEOUT" "$STEP4_EVERY" stage_reached assembled.bin; then
+    json=$(adm "GET /_admin/objects/$SB/a/assembled.bin" "$BASE/_admin/objects/$SB/a/assembled.bin")
+    fail "both assembled extents verified" "two extents with recorded checks" "$json"
+  fi
+fi
 dd if="$T/big.bin" of="$T/assembled-want.bin" bs=1M iflag=skip_bytes,count_bytes \
   skip="$PC_FROM" count="$PC_LEN" status=none
 cat "$T/small.bin" >>"$T/assembled-want.bin"
