@@ -1380,3 +1380,115 @@ async fn a_failed_segment_never_publishes_and_retry_recovers_the_actual_bytes() 
     read.expect(200);
     assert_eq!(sha256(&read.body), sha256(&actual));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn configured_ingress_accepts_a_part_with_more_than_sixteen_slices() {
+    let mut cfg = config(Vec::new());
+    cfg.max_put_bytes = 190 * MIB as u64;
+    let rig = rig_with_selected(NoNntp, cfg);
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = create(&rig, &signer, KEY).await;
+    let data = body(5, 129 * MIB);
+    let etags = [part(&rig, &signer, &id, 1, &data).await];
+    assert_eq!(staged(&rig).len(), 17);
+    assert!(complete(&rig, &signer, &id, &etags)
+        .await
+        .text()
+        .contains("CompleteMultipartUploadResult"));
+    let read = get(&rig, &signer, KEY).await;
+    read.expect(200);
+    assert_eq!(sha256(&read.body), sha256(&data));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn segmented_completion_handles_page_crossings_and_part_changes() {
+    use std::rc::Rc;
+    use velmora_bridge::recovery::{read_stored_generation, Layout, StoredGeneration};
+
+    enum Mutation {
+        Replace,
+        Abort,
+    }
+
+    for mutation in [None, Some(Mutation::Replace), Some(Mutation::Abort)] {
+        let mut cfg = config(Vec::new());
+        cfg.records = Layout::default_tenant();
+        cfg.max_object_extents = config::MAX_OBJECT_EXTENTS_LIMIT;
+        let rig = rig_with_selected(NoNntp, cfg);
+        let (bucket, signer) = rig.standard(BUCKET).await;
+        let id = create(&rig, &signer, KEY).await;
+        stage_large_upload(&rig, &bucket, &id, 128).await;
+        let layout = &rig.bridge.cfg.records;
+        let mut expected = None;
+        if let Some(mutation) = mutation {
+            expected = Some(match mutation {
+                Mutation::Replace => "InvalidPart",
+                Mutation::Abort => "NoSuchUpload",
+            });
+            let callback_rig = Rig {
+                bridge: Rc::clone(&rig.bridge),
+            };
+            let callback_signer = signer.clone();
+            let callback_id = id.clone();
+            rig.bridge
+                .safety
+                .before_put_async
+                .replace(Some(Box::new(move |name| {
+                    Box::pin(async move {
+                        assert!(name.ends_with("/00000") && name.contains("/seg/"));
+                        match mutation {
+                            Mutation::Replace => {
+                                part(
+                                    &callback_rig,
+                                    &callback_signer,
+                                    &callback_id,
+                                    256,
+                                    &body(5, 5 * MIB),
+                                )
+                                .await;
+                            }
+                            Mutation::Abort => {
+                                abort(&callback_rig, &callback_signer, &callback_id)
+                                    .await
+                                    .expect(204);
+                            }
+                        }
+                    })
+                })));
+        }
+        let etags = vec![md5_etag(b"part"); 256];
+        let complete = complete(&rig, &signer, &id, &etags).await;
+        let generation = rig
+            .bridge
+            .catalog
+            .live_generation(&bucket.id, KEY)
+            .await
+            .unwrap();
+        if let Some(code) = expected {
+            assert_eq!(complete.code(), code);
+            assert!(generation.is_none());
+            assert!(rig
+                .bridge
+                .safety
+                .list(&layout.generation_prefix(), "", 1)
+                .await
+                .unwrap()
+                .is_empty());
+        } else {
+            let generation = generation.unwrap();
+            let key = layout.generation_key(&generation.id);
+            let record = read_stored_generation(&rig.bridge.safety, &rig.bridge.kek, &key)
+                .await
+                .unwrap();
+            let Some(StoredGeneration::Segmented(head)) = record else {
+                panic!("expected a segmented head");
+            };
+            assert_eq!(generation.extent_count, 10_240);
+            assert_eq!(head.generation(), generation);
+            assert_eq!(
+                head.segments.iter().map(|s| s.count).collect::<Vec<_>>(),
+                [4096, 4096, 2048]
+            );
+        }
+    }
+}

@@ -1249,7 +1249,10 @@ across 10,000 parts, including space for a short extent in each part. A
 1 GiB GET fan-out setting can cover a 5 TiB response. `MAX_PUT_BYTES`
 accepts up to 5 GiB of decoded payload. Leave headroom under the ingress
 plan's request body limit for transfer framing. The S3 limit of 10,000 parts
-per upload still applies.
+per upload still applies. Before raising the extent limit, drill replay from
+R2 through the hosted Worker at the intended extent count. The format limit
+of 786,432 extents measures record capacity. Local catalogue publication
+and replay tests cover 327,680 synthetic extents.
 
 On an endpoint with a 100 MiB request cap, 99 MiB of decoded data per part
 can carry up to 1,038,090,240,000 bytes in 10,000 parts if the framing fits.

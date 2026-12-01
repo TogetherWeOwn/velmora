@@ -81,7 +81,18 @@ macro_rules! adopt_pg {
     };
 }
 
-const ADOPT_RECORD_PG: &str = adopt_pg!(placed_pg!());
+// Resolve each extent by primary key and update that tuple in this
+// statement. The replay guard excludes catalogue writers during the
+// restore. This avoids scanning or hashing the whole extent table
+// once per recovery placement chunk.
+const ADOPT_RECORD_PG: &str = concat!(
+    placed_pg!(),
+    " , staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
+        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL OFFSET 0) e) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
+);
 const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!());
 
 // Each selected part contributes its first extent and its later pieces.
@@ -176,8 +187,9 @@ const REFERENCE_SHARED: &str = concat!(
 const REFERENCE_SHARED_PG: &str = concat!(
     placed_pg!(),
     "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
-     SELECT ?1, m.seq, e.id, m.off FROM m JOIN extents e ON e.id = m.extent_id \
-      WHERE e.bucket_id = ?3 AND e.state = 'committed' AND e.generation_id <> ?1 \
+     SELECT ?1, m.seq, e.id, m.off FROM m CROSS JOIN LATERAL \
+      (SELECT id FROM extents WHERE id = m.extent_id AND bucket_id = ?3 \
+        AND state = 'committed' AND generation_id <> ?1 OFFSET 0) e \
      ON CONFLICT (generation_id, seq) DO NOTHING"
 );
 

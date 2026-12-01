@@ -706,14 +706,19 @@ async fn a_replay_sends_two_statements_per_value_of_placements() {
         assert_eq!(pair[0].1, pair[1].1);
         assert_eq!(pair[0].1.len(), 3);
     }
-    // Both paths adopt with the same statement: a Complete adds only
-    // the condition that the extent is a part of its upload.
     let record = set[0].0;
     let live = Fx::new(false).await;
     let s = live.staged(&live.bucket, KEY, 3, |_| 100).await;
     assert_eq!(live.complete(&s, None).await, Guard::Applied(()));
     let upload = live.last_set_statements()[0].0;
-    assert!(upload.starts_with(record) && upload.len() > record.len());
+    if TestSql::postgres_selected() {
+        assert!(record.contains("CROSS JOIN LATERAL"));
+        assert!(record.contains("extents.ctid = s.ctid"));
+        assert!(upload.contains("upload_parts"));
+    } else {
+        // SQLite adds only the upload membership condition.
+        assert!(upload.starts_with(record) && upload.len() > record.len());
+    }
 }
 
 // ---------------------------------------------------------------------------
