@@ -50,9 +50,9 @@ def fetch_events(worker, ray, start):
             "timeframe": {"from": start, "to": int(time.time() * 1000)},
             "parameters": {
                 "filters": [
-                    {"key": "$metadata.service", "type": "string", "operation": "eq", "value": worker}
+                    {"key": "$metadata.service", "type": "string", "operation": "eq", "value": worker},
+                    {"key": "$metadata.rayId", "type": "string", "operation": "eq", "value": ray},
                 ],
-                "needle": {"value": ray},
             },
         }).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
@@ -73,17 +73,16 @@ def check_fixture(url, worker, query, label, marker):
         events = fetch_events(worker, ray, start)
         invocation_log = root_span = False
         for event in events:
-            raw = json.dumps(event)
-            if ray not in raw:
+            metadata = event.get("$metadata", {})
+            if metadata.get("rayId") != ray:
                 raise SystemExit("Telemetry query returned an unrelated invocation")
-            decoded = urllib.parse.unquote_plus(raw)
+            decoded = urllib.parse.unquote_plus(json.dumps(event))
             if any(value in decoded for value in private_values):
                 raise SystemExit(f"{label} fixture values appeared in telemetry")
             if any(f"{name.lower()}=" in decoded.lower() for name in query):
                 raise SystemExit(f"{label} fixture query appeared in telemetry")
             if "/v1/alert" not in decoded:
                 continue
-            metadata = event.get("$metadata", {})
             invocation_log |= metadata.get("type") == "cf-worker-event"
             root_span |= metadata.get("type") == "span" and not metadata.get("parentSpanId")
         if invocation_log and root_span:

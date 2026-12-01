@@ -131,8 +131,8 @@ SQLite and the S3 Worker's catalogue SQL on PostgreSQL, using the schema
 and indexes in `workers/s3-bridge/pg`.
 
 Use an isolated hosted Alerts deployment to test Cloudflare's query
-redaction. With the Cloudflare account ID and an observability read
-token in the environment, run:
+redaction. Set `CLOUDFLARE_ACCOUNT_ID` and an observability read token
+in `CLOUDFLARE_API_TOKEN`, then run:
 
 ```sh
 python3 -I test/observability-redaction.py STAGING_WORKER STAGING_URL
