@@ -2005,6 +2005,8 @@ pub struct Answer<'a> {
     pub bytes_out: u64,
     /// The S3 error code of an error document (`NoSuchKey`).
     pub s3_code: Option<&'a str>,
+    /// The request had `x-amz-copy-source`: a PUT is a copy.
+    pub copy: bool,
 }
 
 /// [`settled_log_line`] as the one structured (JSON) line Workers Logs
@@ -2060,7 +2062,18 @@ pub fn record(
     } else if method == "OPTIONS" {
         "PreflightRequest"
     } else {
-        classify(&Method::parse(method), raw_target).name()
+        match classify(&Method::parse(method), raw_target) {
+            Route::PutObject { .. } if answer.copy => "CopyObject",
+            Route::UploadPart { .. } if answer.copy => "UploadPartCopy",
+            Route::ListObjects { .. }
+                if raw_target
+                    .split_once('?')
+                    .is_some_and(|(_, q)| q.split('&').any(|p| p == "list-type=2")) =>
+            {
+                "ListObjectsV2"
+            }
+            route => route.name(),
+        }
     };
     let bucket = path
         .strip_prefix('/')

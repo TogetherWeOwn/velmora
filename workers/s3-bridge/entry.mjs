@@ -44,6 +44,7 @@ export * from "./build/index.js";
 // Rust request record is (src/request_log.rs). Nothing is read from the
 // thrown value, the target or a header other than `cf-ray`.
 async function answered(request, fetch) {
+  const started = Date.now();
   try {
     return await fetch();
   } catch {
@@ -64,7 +65,11 @@ async function answered(request, fetch) {
           : null,
       op: "unrouted",
       method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : "-",
+      bucketHash: null,
       status: 500,
+      durationMs: Math.max(0, Date.now() - started),
+      bytesIn: Number(/^\d{1,15}$/.exec(request.headers.get("content-length") ?? "")?.[0] ?? 0),
+      bytesOut: 0,
       errorClass: "thrown",
       stage: "other",
       err: "Thrown",

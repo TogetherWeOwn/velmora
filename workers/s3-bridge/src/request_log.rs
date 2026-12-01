@@ -92,6 +92,7 @@ mod tests {
                 bytes_in: 5,
                 bytes_out: 0,
                 s3_code: None,
+                copy: false,
             },
         }
     }

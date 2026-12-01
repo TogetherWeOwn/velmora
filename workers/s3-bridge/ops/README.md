@@ -2489,11 +2489,13 @@ credentials), a header or a body. To find the bucket of a record, hash the
 member's bucket name the same way and compare.
 
 `entry.mjs` answers a throw from the Rust Worker with an S3 `InternalError`
-that carries the same ID, and writes a record with `errorClass` `thrown`.
+that carries the same ID, and writes a record with `errorClass` `thrown`,
+`op` `unrouted` and `bucketHash` `null`.
 
 To look up an ID a member quotes:
 
-1. Drop the data center suffix after the hyphen, if any.
+1. If the member quoted a `cf-ray` value, drop its three-letter data center
+   suffix (`-CDG`). Keep an ID ending in `-local` as it is.
 2. In the Cloudflare dashboard, open the `velmora-s3` Worker, then
    **Observability** and **Events**. Workers Logs must be on for the Worker.
 3. Choose a time range that includes the request. Filter on `requestId` equals

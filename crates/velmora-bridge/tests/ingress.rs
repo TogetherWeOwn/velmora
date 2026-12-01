@@ -1465,6 +1465,7 @@ fn record_names_the_operation_and_hashes_the_bucket() {
         bytes_in: 0,
         bytes_out: 1234,
         s3_code: None,
+        copy: false,
     };
     let line = ingress::record("GET", presigned, "8f1c2a3b4c5d6e7f", 200, &answer, None);
     for secret in [
@@ -1497,7 +1498,8 @@ fn record_names_the_operation_and_hashes_the_bucket() {
 
     for (method, target, op) in [
         ("GET", "/", "ListBuckets"),
-        ("GET", "/b?list-type=2", "ListObjects"),
+        ("GET", "/b?list-type=2", "ListObjectsV2"),
+        ("GET", "/b", "ListObjects"),
         ("PUT", "/b/k", "PutObject"),
         ("HEAD", "/b/k", "HeadObject"),
         ("DELETE", "/b/k", "DeleteObject"),
@@ -1515,6 +1517,18 @@ fn record_names_the_operation_and_hashes_the_bucket() {
             "{method} {target}"
         );
     }
+    let copy = ingress::Answer {
+        copy: true,
+        ..answer
+    };
+    assert_eq!(
+        record_json("PUT", "/b/k", "-", 200, &copy)["op"],
+        "CopyObject"
+    );
+    assert_eq!(
+        record_json("PUT", "/b/k?partNumber=1&uploadId=x", "-", 200, &copy)["op"],
+        "UploadPartCopy"
+    );
 }
 
 #[test]
@@ -1586,4 +1600,22 @@ fn error_code_reads_only_error_documents() {
     assert_eq!(with_id.error_code(), Some("NoSuchKey"));
     let ok = velmora_bridge::S3Response::error(200, "NoSuchKey", "m");
     assert_eq!(ok.error_code(), None);
+}
+
+#[test]
+fn a_passed_on_error_names_this_request_id_only() {
+    let child =
+        velmora_bridge::S3Response::error(503, "SlowDown", "Please reduce your request rate.")
+            .with_request_id("18f1c2a3b4c5d6e7f0-local");
+    let parent = child.with_request_id("8f1c2a3b4c5d6e7f");
+    let velmora_bridge::RespBody::Bytes(body) = &parent.body else {
+        panic!("an error has a body")
+    };
+    let text = String::from_utf8_lossy(body).into_owned();
+    assert!(!text.contains("-local"), "{text}");
+    assert!(
+        text.ends_with("<Message>Please reduce your request rate.</Message><RequestId>8f1c2a3b4c5d6e7f</RequestId><HostId>8f1c2a3b4c5d6e7f</HostId></Error>"),
+        "{text}"
+    );
+    assert_eq!(parent.error_code(), Some("SlowDown"));
 }

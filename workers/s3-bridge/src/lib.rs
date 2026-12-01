@@ -148,6 +148,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .unwrap_or(0)
     };
     let bytes_in = length(req.headers());
+    // A PUT with this header is a copy (`CopyObject`, `UploadPartCopy`),
+    // for the request record.
+    let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
     // A sub-request of a large GET is this Worker calling itself: the
     // GET it belongs to is the request that is counted. Set below, and
     // only for a request whose token verifies: the header alone, which
@@ -253,6 +256,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     bytes_in,
                     bytes_out: length(out.headers()),
                     s3_code: s3_code.as_deref(),
+                    copy,
                 },
             }
             .finish(intended, out.status_code(), &mut observed);
@@ -294,6 +298,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     bytes_in,
                     bytes_out: length(out.headers()),
                     s3_code: s3_code.as_deref(),
+                    copy,
                 },
             }
             .finish(e.status(), out.status_code(), &mut observed);
@@ -341,7 +346,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     } else {
         None
     };
-    let s3_code = resp.error_code().map(str::to_owned);
+    let (planned, s3_code) = (resp.status, resp.error_code().map(str::to_owned));
     let (status, out) = fanout::respond(
         &env,
         &ctx,
@@ -365,7 +370,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
             bytes_in,
             bytes_out: length(out.headers()),
-            s3_code: s3_code.as_deref(),
+            // A sub-request's error passed on, or a conversion failure,
+            // changed the answer: the planned code no longer names it.
+            s3_code: s3_code.as_deref().filter(|_| out.status_code() == planned),
+            copy,
         },
     }
     .finish(status, out.status_code(), &mut get);
@@ -864,7 +872,12 @@ mod request_log_wiring {
             .split("#[cfg(test)]\nmod request_log_wiring")
             .next()
             .unwrap();
-        for direct in ["ingress::log_line", "settled_log_line("] {
+        for direct in [
+            "ingress::log_line",
+            "settled_log_line(",
+            "ingress::record(",
+            "settled_record(",
+        ] {
             assert!(!code.contains(direct), "{direct} bypasses request_log");
         }
         let calls: Vec<&str> = code

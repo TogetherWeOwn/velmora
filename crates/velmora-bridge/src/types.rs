@@ -2386,13 +2386,15 @@ impl S3Response {
             n.eq_ignore_ascii_case("content-type") && v.eq_ignore_ascii_case("application/xml")
         });
         if let (true, true, RespBody::Bytes(body)) = (self.status >= 400, xml, &mut self.body) {
-            if body.starts_with(ERROR_OPEN.as_bytes())
-                && body.ends_with(ERROR_CLOSE.as_bytes())
-                && !body
+            if body.starts_with(ERROR_OPEN.as_bytes()) && body.ends_with(ERROR_CLOSE.as_bytes()) {
+                // A document that already names an ID (a sub-request's,
+                // passed on) names this request's instead: the ID and its
+                // host are the last elements this method writes.
+                let end = body
                     .windows(b"<RequestId>".len())
-                    .any(|w| w == b"<RequestId>")
-            {
-                body.truncate(body.len() - ERROR_CLOSE.len());
+                    .rposition(|w| w == b"<RequestId>")
+                    .unwrap_or(body.len() - ERROR_CLOSE.len());
+                body.truncate(end);
                 body.extend_from_slice(
                     format!("<RequestId>{id}</RequestId><HostId>{id}</HostId>{ERROR_CLOSE}")
                         .as_bytes(),
