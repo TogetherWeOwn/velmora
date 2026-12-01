@@ -141,7 +141,9 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     console.log = original;
   }
   assert.equal(lines.length, 3);
-  const record = lines[0];
+  const record = { ...lines[0] };
+  assert.ok(Number.isFinite(record.durationMs) && record.durationMs >= 0, String(record.durationMs));
+  record.durationMs = 0;
   assert.deepEqual(record, {
     msg: "req",
     requestId: "a634c543b84792ce",
@@ -150,9 +152,9 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     method: "PUT",
     bucketHash: null,
     status: 500,
-    durationMs: record.durationMs,
+    durationMs: 0,
     bytesIn: 0,
-    bytesOut: record.bytesOut,
+    bytesOut: 222,
     errorClass: "thrown",
     stage: "other",
     err: "Thrown",
@@ -162,8 +164,7 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     for (const fragment of ["secret", "Signature", "AWS4", "trap"])
       assert.ok(!JSON.stringify(line).includes(fragment), "a request fragment is in the record");
   assert.equal(lines[2].cfRay, null);
-  // The PUT's XML document; the HEAD answer has no body.
-  assert.ok(record.bytesOut > 200, String(record.bytesOut));
+  // The HEAD answer has no body.
   assert.equal(lines[1].bytesOut, 0);
 });
 
