@@ -2973,6 +2973,141 @@ async fn a_waiting_read_refuses_before_an_abandoned_slot_expires() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cold_ranges_queue_when_one_read_can_take_all_provider_slots() {
+    let advance = Rc::new(tokio::sync::Notify::new());
+    let started = Rc::new(tokio::sync::Notify::new());
+    let release = Rc::new(tokio::sync::Notify::new());
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let advance = Rc::clone(&advance);
+        Rc::new(move |ms| {
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            let last = first + velmora_bridge::fetch::COLD_JITTER_MS;
+            if (first..=last).contains(&ms) {
+                advance.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = cold_rig_with(2, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let first = pattern(51, 1_500_000);
+    let second = pattern(52, 1_500_000);
+    let first_extent = cold.put_and_post("first.bin", &first).await;
+    let second_extent = cold.put_and_post("second.bin", &second).await;
+    evict(rig, &first_extent).await;
+    evict(rig, &second_extent).await;
+
+    nntp_support::before_body({
+        let started = Rc::clone(&started);
+        let release = Rc::clone(&release);
+        let began = Cell::new(false);
+        move |_, _| {
+            if began.replace(true) {
+                return None;
+            }
+            started.notify_one();
+            let release = Rc::clone(&release);
+            Some(Box::pin(async move { release.notified().await }))
+        }
+    });
+
+    let first_get = get_range(rig, &cold.signer, "first.bin", "bytes=0-9");
+    let second_get = async {
+        started.notified().await;
+        let result = get_range(rig, &cold.signer, "second.bin", "bytes=0-9").await;
+        advance.notify_one();
+        result
+    };
+    let unblock = async {
+        advance.notified().await;
+        release.notify_one();
+    };
+    let (a, b, ()) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join3(first_get, second_get, unblock),
+    )
+    .await
+    .expect("both ranges should finish");
+
+    a.expect(206);
+    b.expect(206);
+    assert_eq!(a.body, first[..10]);
+    assert_eq!(b.body, second[..10]);
+    assert!(cached(rig, &first_extent));
+    assert!(cached(rig, &second_extent));
+    assert_eq!(rig.bridge.nntp.live(), 0);
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_body_yields_at_the_next_extent_to_a_waiting_range() {
+    let started = Rc::new(tokio::sync::Notify::new());
+    let peer_queued = Rc::new(tokio::sync::Notify::new());
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let peer_queued = Rc::clone(&peer_queued);
+        Rc::new(move |ms| {
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            if (first..=first + velmora_bridge::fetch::COLD_JITTER_MS).contains(&ms) {
+                peer_queued.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = cold_rig_with(2, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let parts = [pattern(53, 300_000), pattern(54, 300_000)];
+    cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    let peer = pattern(55, 300_000);
+    let peer_extent = cold.put_and_post("peer.bin", &peer).await;
+    evict(rig, &peer_extent).await;
+
+    nntp_support::before_body({
+        let started = Rc::clone(&started);
+        let peer_queued = Rc::clone(&peer_queued);
+        let began = Cell::new(false);
+        move |_, _| {
+            if began.replace(true) {
+                return None;
+            }
+            started.notify_one();
+            let peer_queued = Rc::clone(&peer_queued);
+            Some(Box::pin(async move { peer_queued.notified().await }))
+        }
+    });
+
+    let body_done = Cell::new(false);
+    let body_get = async {
+        let response = get(rig, &cold.signer, "multi", &[]).await;
+        body_done.set(true);
+        response
+    };
+    let peer_get = async {
+        started.notified().await;
+        let response = get_range(rig, &cold.signer, "peer.bin", "bytes=0-9").await;
+        (response, body_done.get())
+    };
+    let (a, (b, body_completed_first)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join(body_get, peer_get),
+    )
+    .await
+    .expect("both downloads should finish");
+
+    a.expect(200);
+    b.expect(206);
+    assert_eq!(a.body, parts.concat());
+    assert_eq!(b.body, peer[..10]);
+    assert!(
+        !body_completed_first,
+        "the body kept the turn across extents"
+    );
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert_eq!(rig.bridge.nntp.live(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
@@ -3179,6 +3314,51 @@ async fn a_verified_cold_extent_that_cannot_be_opened_reports_decrypt() {
     observed_get(rig, req.into_request(), "decrypt", "le_1gib")
         .await
         .expect_error(503, "ServiceUnavailable");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cold_read_waits_for_transient_budget_pressure_before_fetching() {
+    let held = Rc::new(RefCell::new(None));
+    let waited = Rc::new(Cell::new(0));
+    let sleeper: Sleeper = {
+        let held = Rc::clone(&held);
+        let waited = Rc::clone(&waited);
+        Rc::new(move |ms| {
+            if is_watch(ms) {
+                return Box::pin(std::future::pending());
+            }
+            if ms != CHARGE_POLL_MS {
+                return Box::pin(async {});
+            }
+            let (held, waited) = (Rc::clone(&held), Rc::clone(&waited));
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                waited.set(waited.get() + ms);
+                if waited.get() >= 1_500 {
+                    held.borrow_mut().take();
+                }
+            })
+        })
+    };
+    let cold = cold_rig_with(4, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let body = pattern(30, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+
+    let budget = &rig.bridge.budget;
+    let need =
+        velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+    // Let the initial cache lookup proceed but block the cold working
+    // set for longer than the old interrupted-read retry allowance.
+    *held.borrow_mut() = Some(budget.try_charge(budget.capacity() - need + 1).unwrap());
+    let response = get_range(rig, &cold.signer, "cold.bin", "bytes=0-9").await;
+
+    response.expect(206);
+    assert_eq!(response.body, body[..10]);
+    assert!(cached(rig, &extent));
+    assert!(waited.get() >= 1_500);
+    assert_eq!(budget.in_use(), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3660,6 +3840,89 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
     assert_eq!(cold.bodies() - before, 4 + 5);
     assert_eq!(budget.in_use(), 0);
     assert_eq!(cold.rig.bridge.nntp.live(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_range_keeps_its_admission_turn_while_waiting_to_rebuild() {
+    let retrying = Rc::new(tokio::sync::Notify::new());
+    let peer_responded_or_queued = Rc::new(tokio::sync::Notify::new());
+    let pressure: Rc<RefCell<Option<Charge>>> = Rc::default();
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let retrying = Rc::clone(&retrying);
+        let peer = Rc::clone(&peer_responded_or_queued);
+        let pressure = Rc::clone(&pressure);
+        Rc::new(move |ms| {
+            if ms == CHARGE_POLL_MS {
+                let retrying = Rc::clone(&retrying);
+                let peer = Rc::clone(&peer);
+                let pressure = Rc::clone(&pressure);
+                return Box::pin(async move {
+                    retrying.notify_one();
+                    peer.notified().await;
+                    pressure.borrow_mut().take();
+                });
+            }
+            if cold_get_backoff(ms) {
+                return Box::pin(std::future::pending());
+            }
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            if (first..=first + velmora_bridge::fetch::COLD_JITTER_MS).contains(&ms) {
+                peer.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = parity_cold_with(Some(sleeper)).await;
+    let rig = &cold.rig;
+    let first = pattern(81, 1_500_000);
+    let second = pattern(82, 300_000);
+    let extent = cold.put_and_post("rebuild.bin", &first).await;
+    let peer_extent = cold.put_and_post("peer.bin", &second).await;
+    let (data, parity) = stripe(&cold, &extent).await;
+    cold.lose([&data[1]]).await;
+    evict(rig, &extent).await;
+    evict(rig, &peer_extent).await;
+
+    let budget = &rig.bridge.budget;
+    let step =
+        velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+    let rebuild = velmora_bridge::fetch::cold_rebuild_bytes(parity[0].cipher_len, 1);
+    *pressure.borrow_mut() = Some(
+        budget
+            .try_charge(budget.capacity() - step - rebuild + 1)
+            .unwrap(),
+    );
+
+    let rebuilt_first = Cell::new(false);
+    let rebuild_get = async {
+        let response = get_range(rig, &cold.signer, "rebuild.bin", "bytes=0-9").await;
+        rebuilt_first.set(true);
+        response
+    };
+    let peer_get = async {
+        retrying.notified().await;
+        let response = get_range(rig, &cold.signer, "peer.bin", "bytes=0-9").await;
+        peer_responded_or_queued.notify_one();
+        (response, rebuilt_first.get())
+    };
+    let (a, (b, first_completed)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join(rebuild_get, peer_get),
+    )
+    .await
+    .expect("both ranges should finish");
+
+    a.expect(206);
+    b.expect(206);
+    assert_eq!(a.body, first[..10]);
+    assert_eq!(b.body, second[..10]);
+    assert!(
+        first_completed,
+        "the queued range jumped ahead of the rebuild"
+    );
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(rig.bridge.nntp.live(), 0);
 }
 
 thread_local! {

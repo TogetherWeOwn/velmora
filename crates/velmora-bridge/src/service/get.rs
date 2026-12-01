@@ -27,9 +27,9 @@ use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
-    FillStore,
+    FillStore, COLD_WAIT_MS,
 };
-use crate::ingress::{ByteBudget, Charge, Sleeper, Spawner};
+use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{
@@ -1360,6 +1360,7 @@ where
 {
     bridge: &'b Bridge<C, B, N, J, K, T>,
     reader: Option<ColdReader<'b, C, N, T>>,
+    read_turn: Option<ColdReadTurn<'b>>,
     spent: Rc<Spent>,
     /// The byte budget, counting what this body holds: its charges are
     /// taken through it.
@@ -1420,6 +1421,7 @@ where
         Self {
             bridge,
             reader: None,
+            read_turn: None,
             spent: Rc::default(),
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
@@ -1430,6 +1432,11 @@ where
 
     /// Ends the connections and frees their slots.
     async fn hang_up(&mut self) {
+        self.close_reader().await;
+        self.read_turn = None;
+    }
+
+    async fn close_reader(&mut self) {
         if let Some(reader) = self.reader.take() {
             let stats = reader.stats();
             reader.close().await;
@@ -1580,14 +1587,63 @@ where
         let extent = &piece.extent;
         let room = Rc::clone(&self.room);
         let need = cold_step_bytes(extent.cipher_size, bridge.cfg.cold_sockets);
+        let read_slots: u32 = bridge
+            .cfg
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled && provider.read)
+            .map(|provider| provider.max_conns)
+            .sum();
+        let narrow_pool = read_slots > 0 && read_slots < bridge.cfg.cold_sockets;
         let waiter = WAITERS.fetch_add(1, Ordering::Relaxed);
+        // If one read can take the entire configured pool, queue
+        // alongside local peers before reserving memory or trying
+        // the global provider permits.
+        if narrow_pool
+            && self
+                .read_turn
+                .as_ref()
+                .is_some_and(|turn| !turn.renew_if_uncontended(bridge.clock.now()))
+        {
+            self.hang_up().await;
+        }
+        if narrow_pool && self.read_turn.is_none() {
+            let busy = || ReadFail::ColdBusy(Stage::SlotWait);
+            let deadline = first_eligible_at.plus_ms(i64::from(COLD_WAIT_MS));
+            let waiting = bridge.budget.wait_for_cold_read_turn(waiter, deadline);
+            let mut left = COLD_WAIT_MS;
+            loop {
+                let now = bridge.clock.now();
+                if let Some(turn) = waiting.try_enter(now) {
+                    self.read_turn = Some(turn);
+                    break;
+                }
+                let sleep = room.sleeper().ok_or_else(busy)?;
+                let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
+                    return Err(busy());
+                };
+                let delay = cold_poll_ms((now.0 as u64) ^ waiter ^ u64::from(left))
+                    .min(remaining)
+                    .min(left);
+                // The timer belongs to the waiting request. Waking a
+                // future directly from another Worker request can
+                // resume it in the wrong I/O context.
+                Spent::time(&bridge.clock, &self.spent.wait, sleep(delay)).await;
+                left -= delay;
+                if left == 0 || bridge.clock.now() >= deadline {
+                    return Err(busy());
+                }
+            }
+        }
         let mut rebuild = 0u64;
         let mut wait_stage = Stage::Budget;
         let mut retry_deadline = None;
         for attempt in 0..=INTERRUPTED_RETRIES {
             let mut reserved = None;
             if attempt > 0 {
-                self.hang_up().await;
+                // Keep the admission turn and close the provider sessions
+                // while the read waits to retry.
+                self.close_reader().await;
                 let busy = || ReadFail::ColdBusy(wait_stage);
                 let sleep = bridge.budget.sleeper().ok_or_else(busy)?;
                 let now = bridge.clock.now();
@@ -1614,12 +1670,42 @@ where
                     return Err(busy());
                 }
             }
-            let Some(mut work) =
-                reserved.or_else(|| room.try_charge_in_turn(need.saturating_add(rebuild)))
-            else {
-                wait_stage = Stage::Budget;
-                continue;
-            };
+            let mut work =
+                match reserved.or_else(|| room.try_charge_in_turn(need.saturating_add(rebuild))) {
+                    Some(work) => work,
+                    None if attempt == 0 => {
+                        // Wait in the normal admission queue before spending any of
+                        // the retries for a read that actually reached a provider.
+                        self.close_reader().await;
+                        let work =
+                            Spent::time(&bridge.clock, &self.spent.wait, room.charge_in_turn(need))
+                                .await
+                                .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?;
+
+                        // Another range can fill this extent while we wait. Reuse
+                        // that copy under the charge we already hold.
+                        let cached = Spent::time(
+                            &bridge.clock,
+                            &self.spent.warm,
+                            warm(&bridge.cache, &extent.id.cache_key(), span),
+                        )
+                        .await;
+                        if let Some(plain) = cached
+                            .and_then(|src| open(&bridge.kek, bucket, piece, span.start, &src))
+                        {
+                            let item = retain(&room, work, plain)
+                                .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+                            self.read_turn = None;
+                            stamp_read(bridge, &extent.id, true).await;
+                            return Ok(Prepared::Warm(item));
+                        }
+                        work
+                    }
+                    None => {
+                        wait_stage = Stage::Budget;
+                        continue;
+                    }
+                };
             let reader = match &mut self.reader {
                 Some(reader) => reader,
                 none => none.insert(
@@ -1632,12 +1718,18 @@ where
             if rebuild > 0 {
                 reader.fund(work.split_off(rebuild));
             }
-            let read = Spent::time(
+            let fetching = Spent::time(
                 &bridge.clock,
                 &self.spent.read,
                 reader.fetch_at(extent, first_eligible_at),
-            )
-            .await;
+            );
+            let read = match &self.read_turn {
+                Some(turn) => turn
+                    .keep_during(&bridge.clock, room.sleeper(), fetching)
+                    .await
+                    .ok_or(ReadFail::ColdBusy(Stage::SlotWait))?,
+                None => fetching.await,
+            };
             let shortfall = reader.settle();
             rebuild = rebuild.max(shortfall);
             wait_stage = match read {
