@@ -462,6 +462,10 @@ async fn plan<
             .map_err(|e| lookup_failed(observed, &e))?,
     }
     .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
+    // A live pointer is served only for the object it was asked for.
+    if generation.bucket_id != bucket.id || generation.key != key {
+        return Err(internal());
+    }
 
     observed.record_size(generation.size);
     observed.mark_stage(if head { Stage::Other } else { Stage::Plan });

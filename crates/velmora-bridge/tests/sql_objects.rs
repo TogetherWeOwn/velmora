@@ -1581,7 +1581,7 @@ async fn authority_reads_what_the_lookups_read_in_turn() {
     // A bucket without a grant; no generation asked for.
     let found = fx.cat.authority(key, "beta", None).await.unwrap();
     assert!(found.key.is_some());
-    assert_eq!((found.bucket, found.perm), (Some(beta), None));
+    assert_eq!((found.bucket, found.perm), (Some(beta.clone()), None));
     assert_eq!(found.generation, None);
 
     // An object that is not there; a bucket that is not there; no bucket.
@@ -1594,16 +1594,37 @@ async fn authority_reads_what_the_lookups_read_in_turn() {
     let found = fx.cat.authority(key, "nosuch", Some("doc")).await.unwrap();
     assert!(found.key.is_some());
     assert_eq!((found.bucket, found.perm), (None, None));
-    assert_eq!(found.generation, Some(None));
+    assert_eq!(found.generation, None);
     let found = fx.cat.authority(key, "", None).await.unwrap();
     assert!(found.key.is_some() && found.bucket.is_none() && found.perm.is_none());
+
+    // The object is not looked at without a grant on the bucket ...
+    fx.put(&beta.id, "doc", T0).await;
+    let found = fx.cat.authority(key, "beta", Some("doc")).await.unwrap();
+    assert_eq!(found.generation, None);
+    // ... nor for a key of another principal, grant or not.
+    let stranger = AccessKeyRow {
+        principal: "stranger".into(),
+        ..access_key("AKVL00000000000000ST", KeyStatus::Active)
+    };
+    fx.cat.create_access_key(&stranger).await.unwrap();
+    fx.cat
+        .put_grant(&stranger.access_key_id, &alpha.id, Perm::Rw)
+        .await
+        .unwrap();
+    let found = fx
+        .cat
+        .authority(&stranger.access_key_id, "alpha", Some("doc"))
+        .await
+        .unwrap();
+    assert_eq!((found.perm, found.generation), (Some(Perm::Rw), None));
 
     // A disabled key and an unknown one read nothing at all.
     for akid in [off, "AKVL00000000000000NO"] {
         let found = fx.cat.authority(akid, "alpha", Some("doc")).await.unwrap();
         assert!(found.key.is_none(), "{akid}");
         assert_eq!((found.bucket, found.perm), (None, None), "{akid}");
-        assert_eq!(found.generation, Some(None), "{akid}");
+        assert_eq!(found.generation, None, "{akid}");
     }
 }
 

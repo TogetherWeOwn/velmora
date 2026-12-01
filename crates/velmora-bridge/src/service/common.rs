@@ -612,35 +612,48 @@ where
     let mut bucket = None;
     let mut generation = None;
     if !authority.akid.is_empty() {
-        // The key, the bucket and the grant in one catalogue read, with the
-        // object's live generation when the caller reads one. Each part is
-        // used exactly as the lookup in turn would have answered it.
-        let object = target
-            .key
-            .as_deref()
-            .filter(|key| read_object && !key.is_empty());
-        let found = bridge
-            .catalog
-            .authority(&authority.akid, &target.bucket, object)
-            .await
-            .map_err(|e| noted(fault, e))?;
-        let row = found
-            .key
-            .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
         // revocation record is the authority then (one head per request,
-        // in this mode only). Multipart refuses every request earlier.
-        let row = match row {
-            Some(row) if bridge.cfg.maintenance == Maintenance::Restore => {
-                let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
+        // in this mode only), checked before anything else is read.
+        // Multipart refuses every request earlier.
+        let revoked = if bridge.cfg.maintenance == Maintenance::Restore {
+            match bridge
+                .catalog
+                .access_key(&authority.akid)
+                .await
+                .map_err(|e| noted(fault, e))?
+                .filter(|row| row.status == KeyStatus::Active)
+            {
+                Some(row) => revocation_recorded(&bridge.safety, &row.access_key_id)
                     .await
-                    .map_err(|e| noted_internal(fault, &e))?;
-                (!revoked).then_some(row)
+                    .map_err(|e| noted_internal(fault, &e))?,
+                None => false,
             }
-            other => other,
+        } else {
+            false
         };
+        // The key, the bucket and the grant in one catalogue read, with the
+        // object's live generation when the caller reads one and the key
+        // may read it. Each part is used exactly as the lookup in turn
+        // would have answered it.
+        let object = target
+            .key
+            .as_deref()
+            .filter(|key| read_object && !key.is_empty());
+        let found = if revoked {
+            crate::ports::Authority::default()
+        } else {
+            bridge
+                .catalog
+                .authority(&authority.akid, &target.bucket, object)
+                .await
+                .map_err(|e| noted(fault, e))?
+        };
+        let row = found
+            .key
+            .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
             let secret = unwrap_secret(
                 &bridge.kek,
@@ -657,10 +670,8 @@ where
             if let Some(b) = &bucket {
                 authority.foreign = !owned_by(b, &authority.principal);
                 authority.perm = found.perm;
-                generation = found.generation.filter(|g| {
-                    g.as_ref()
-                        .is_none_or(|g| g.bucket_id == b.id && Some(g.key.as_str()) == object)
-                });
+                // Checked against the bucket and key by the reader.
+                generation = found.generation;
             }
         }
     }

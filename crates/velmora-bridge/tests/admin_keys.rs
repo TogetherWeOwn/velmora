@@ -411,6 +411,23 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     let r = rig.send(presign(&doomed, rig.now(), &probe)).await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
+    // The record is checked before the bucket is read: a bucket row that
+    // does not decode does not turn the refusal into an error.
+    let kek = |version: i64| {
+        let sql = &rig.bridge.catalog.sql.inner;
+        async move {
+            sql.fixture_exec(
+                "UPDATE buckets SET kek_version = ?1 WHERE name = ?2",
+                &[SqlValue::Int(version), SqlValue::Text(BUCKET.into())],
+            )
+            .await
+            .unwrap();
+        }
+    };
+    kek(-1).await;
+    let r = rig.call(&doomed, Method::Get, &probe, &[], &[], b"").await;
+    assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
+    kek(i64::from(bucket.kek_version)).await;
     let r = rig.call(&kept, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!(r.status, 200, "a key without a record still reads");
 

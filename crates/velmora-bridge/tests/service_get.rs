@@ -604,6 +604,42 @@ async fn held_extent_uses_one_safety_get_and_falls_back_to_cache() {
     assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
 }
 
+/// A live pointer that names another key's generation is never served as
+/// the object it was asked for, on a GET or a HEAD.
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_pointer_to_another_key_is_refused() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "first", b"first body")
+        .await
+        .expect(200);
+    rig.put(&signer, BUCKET, "second", b"second body")
+        .await
+        .expect(200);
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE objects SET generation_id = \
+               (SELECT generation_id FROM objects WHERE key = ?2) WHERE key = ?1",
+            &[
+                SqlValue::Text("first".into()),
+                SqlValue::Text("second".into()),
+            ],
+        )
+        .await
+        .unwrap();
+    get(&rig, &signer, "first", &[])
+        .await
+        .expect_error(500, "InternalError");
+    let head = rig
+        .call(&signer, Method::Head, &path(BUCKET, "first"), &[], &[], b"")
+        .await;
+    assert_eq!(head.status, 500);
+    get(&rig, &signer, "second", &[]).await.expect(200);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn tampered_copy_is_never_served() {
     let rig = rig_selected();

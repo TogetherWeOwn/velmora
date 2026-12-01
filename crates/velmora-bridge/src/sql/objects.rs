@@ -246,14 +246,14 @@ pub(super) async fn authority<S: Sql>(
     };
     let width = AUTHORITY_WIDTH
         + if object.is_some() {
-            GENERATION_WIDTH
+            1 + GENERATION_WIDTH
         } else {
             0
         };
     if row.len() != width {
         return Err(bad("authority width"));
     }
-    let generation = object.map(|_| row.split_off(AUTHORITY_WIDTH));
+    let object_cols = object.map(|_| row.split_off(AUTHORITY_WIDTH));
     let perm = match row.pop() {
         Some(SqlValue::Null) => None,
         Some(value) => Some(Cols::new(vec![value]).parsed(Perm::parse)?),
@@ -268,8 +268,21 @@ pub(super) async fn authority<S: Sql>(
     if (bucket.is_some() && key.is_none()) || (perm.is_some() && bucket.is_none()) {
         return Err(bad("authority rows"));
     }
-    let generation = match generation {
-        Some(cols) => Some(present(cols).map(generation_row).transpose()?),
+    // The generation is decoded only where it was read. A row that does not
+    // decode is left for the caller's own lookup, after authorization,
+    // rather than failing a request that may not be authorized.
+    let generation = match object_cols {
+        Some(mut cols) => match cols.first() {
+            Some(SqlValue::Int(1)) => {
+                let cols = cols.split_off(1);
+                match present(cols) {
+                    None => Some(None),
+                    Some(cols) => generation_row(cols).ok().map(Some),
+                }
+            }
+            Some(SqlValue::Int(0)) => None,
+            _ => return Err(bad("authority object flag")),
+        },
         None => None,
     };
     Ok(Authority {
@@ -1429,14 +1442,29 @@ const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
 
 const AUTHORITY: &str = concat!(authority_select!(), authority_from!());
 
-/// [`AUTHORITY`] and the live generation of `?3` in that bucket, as
-/// [`LIVE_GENERATION`] reads it.
+/// The key may read objects of the bucket: the bucket's owner is the key's
+/// principal (`service::common::owned_by`) and the key holds a grant on it.
+macro_rules! object_readable {
+    () => {
+        "(b.owner = k.principal AND EXISTS (SELECT 1 FROM grants gx \
+           WHERE gx.access_key_id = k.access_key_id AND gx.bucket_id = b.id))"
+    };
+}
+
+/// [`AUTHORITY`] and, only where the key may read the object, the live
+/// generation of `?3` in that bucket as [`LIVE_GENERATION`] reads it.
+/// Elsewhere no object row is looked at, and the column before the
+/// generation, 0, says that none was read.
 const AUTHORITY_OBJECT: &str = concat!(
     authority_select!(),
-    ", ",
+    ", CASE WHEN ",
+    object_readable!(),
+    " THEN 1 ELSE 0 END, ",
     generation_cols!(),
     authority_from!(),
-    " LEFT JOIN objects o ON o.bucket_id = b.id AND o.key = ?3 \
+    " LEFT JOIN objects o ON ",
+    object_readable!(),
+    " AND o.bucket_id = b.id AND o.key = ?3 \
      LEFT JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id"
 );
 
