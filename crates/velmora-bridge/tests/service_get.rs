@@ -4077,8 +4077,10 @@ async fn cold_read_speed() {
                 signer,
             };
             let rig = &cold.rig;
-            let parts: Vec<Vec<u8>> = (0..80 / part_mib)
-                .map(|i| pattern(40 + i as u8, (part_mib << 20) as usize))
+            // 80 MiB whatever the extent size: the last extent may be short.
+            let (object, part) = (80usize << 20, (part_mib << 20) as usize);
+            let parts: Vec<Vec<u8>> = (0..object.div_ceil(part))
+                .map(|i| pattern(40 + i as u8, part.min(object - i * part)))
                 .collect();
             let extents = cold_parts(&cold, "speed", &parts, &[], &[]).await;
             let whole = parts.concat();
@@ -4106,13 +4108,22 @@ async fn cold_read_speed() {
                 let RespBody::Stream(mut body) = response.body else {
                     panic!("expected an extent stream");
                 };
-                let mut got = Vec::with_capacity(whole.len());
-                let mut first_byte = None;
+                // Chunks are kept as they come and compared after the
+                // clock stopped: the copy is not part of the read.
+                let mut chunks = Vec::new();
+                let (mut first_byte, mut last_byte) = (None, None);
                 while let Some(chunk) = body.next().await {
-                    first_byte.get_or_insert_with(|| began.elapsed());
-                    got.extend_from_slice(&chunk.unwrap());
+                    let chunk = chunk.unwrap();
+                    if !chunk.is_empty() {
+                        let at = began.elapsed();
+                        first_byte.get_or_insert(at);
+                        last_byte = Some(at);
+                        chunks.push(chunk);
+                    }
                 }
-                let total = began.elapsed();
+                let total = last_byte.expect("an empty body");
+                let got = chunks.concat();
+                assert_eq!(got.len(), object);
                 assert!(got == whole, "a cold read returned other bytes");
                 println!(
                     "cold_read_speed run={run} part_mib={part_mib} sockets={sockets} bytes={} \

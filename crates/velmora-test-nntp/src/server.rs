@@ -1303,7 +1303,11 @@ async fn write_paced(
     bytes_per_sec: u64,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    const CHUNK: usize = 16 * 1024;
+    // At most 16 KiB, and small enough that writes are no more than
+    // 20 ms apart: a slow rate must not look like a stalled link.
+    let chunk = usize::try_from(bytes_per_sec / 50)
+        .unwrap_or(usize::MAX)
+        .clamp(1, 16 * 1024);
     let bps = bytes_per_sec.max(1) as f64;
     let stuffed = dot_stuff(data);
     let began = tokio::time::Instant::now();
@@ -1312,7 +1316,7 @@ async fn write_paced(
         if *shutdown.borrow() {
             return false;
         }
-        let end = (offset + CHUNK).min(stuffed.len());
+        let end = (offset + chunk).min(stuffed.len());
         let wrote = tokio::select! {
             _ = shutdown.changed() => return false,
             res = writer.write_all(&stuffed[offset..end]) => res,
