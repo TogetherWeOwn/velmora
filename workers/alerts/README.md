@@ -1,14 +1,14 @@
 # velmora-alerts
 
 A small Worker that emails the operator when velmora needs attention. It
-runs apart from the S3 Worker, so a broken S3 Worker cannot silence it,
-and changing it never redeploys the S3 Worker.
+runs apart from the S3 Worker, so it can still run when S3 is unavailable.
 
 ## What it watches
 
-Every 5 minutes it takes a few index-only readings of the S3 Worker's
-catalogue. Each statement reads at most 20 rows (measured), and nothing is
-ever written there. Each condition below emails when it holds:
+Every 5 minutes it reads the S3 Worker's PostgreSQL catalogue over the
+uncached, read-only Hyperdrive binding. The outbox and recovery-copy
+readings use indexed lookups with row or time bounds. Each condition
+below emails when it holds:
 
 | Key | Holds when | Emails after |
 |---|---|---|
@@ -19,6 +19,7 @@ ever written there. Each condition below emails when it holds:
 | `dlq` | at least `DLQ_ALERT_MIN` (1) messages reached the dead-letter queue in the last hour | at once |
 | `outbox-dead` | outbox rows are in stage `dead` | at once |
 | `provider-cooldown:<id>` | a provider is cooling (skipped) | 15 min |
+| `recovery-copy-*` | offsite copy passes fail, a sweep or walk goes stale, or an audit needs attention | at once |
 | `catalog-export-stale` | the newest export manifest in the export bucket is over 26 h old (listed hourly) | at once |
 | `check-error` | a reading failed (its check did not run) | 15 min |
 
@@ -79,7 +80,7 @@ destination address. That is free on every plan, and needs no sending
 domain. The rest:
 
 - 8,640 cron runs a month;
-- under 100,000 catalogue rows read a month;
+- ten PostgreSQL statements per catalogue snapshot;
 - a few thousand writes to the Worker's own D1;
 - about 720 R2 list calls a month.
 
@@ -94,14 +95,13 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    is any address on that zone.
 2. **State database.** `wrangler d1 create velmora-alerts`, then
    `wrangler d1 migrations apply velmora-alerts --remote`.
-3. **Config.** Copy `wrangler.toml` and fill in:
-   - `ALERT_FROM`;
-   - the state database id;
-   - the catalogue id.
-
-   Remove the `EXPORTS` binding if there is no export bucket. Keep the copy
-   out of the repository.
-4. **Deploy.** `wrangler deploy -c <copy>`, then set the secrets with the
+3. **Production config.** The protected `deploy alerts (production)` job in
+   `.github/workflows/ci.yml` compares the checked-out alerts revision to
+   the active version. It retains the active Worker's sender and state
+   database and takes these variables from the production environment:
+   - `VELMORA_HYPERDRIVE_READ_ID`, shared with the S3 Worker;
+   - `ALERTS_INGEST_URL`, the alerts Worker URL used by the smoke check.
+4. **Secrets.** For initial setup, use the rendered alerts config and pass
    values on stdin:
 
    ```sh
@@ -109,8 +109,7 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    wrangler secret put INGEST_TOKEN -c <copy>
    wrangler secret put HEARTBEAT_URL -c <copy>   # optional
    ```
-5. **CI.** In the `production` environment, set the variable
-   `ALERTS_INGEST_URL` (this Worker's URL) and the secret
+5. **CI reports.** In the `production` environment, set the secret
    `ALERTS_INGEST_TOKEN` (the same token).
 
 The thresholds are vars; their defaults are in `src/checks.js`.
@@ -118,14 +117,14 @@ The thresholds are vars; their defaults are in `src/checks.js`.
 ## Tests
 
 ```sh
-node --test test/*.test.js   # Node 22.13 or later (node:sqlite)
+npm ci --ignore-scripts
+ALERTS_TEST_PG_URL=postgresql://localhost/velmora_test npm test
 ```
 
-The tests run the real SQL:
-
-- this Worker's migrations;
-- the S3 Worker's catalogue schema, built from
-  `workers/s3-bridge/migrations`.
+Use Node 22.13 or later and a disposable PostgreSQL 18 database whose
+test role can create schemas. The tests run this Worker's state SQL on
+SQLite and the S3 Worker's catalogue SQL on PostgreSQL, using the schema
+and indexes in `workers/s3-bridge/pg`.
 
 ## Queue lag in staging
 

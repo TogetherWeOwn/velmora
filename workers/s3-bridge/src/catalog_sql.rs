@@ -156,12 +156,6 @@ impl CatalogSql {
         }
     }
 
-    /// Recovery telemetry still uses D1's SQL and binding, regardless of the
-    /// primary catalogue backend. Apply the same freeze policy to it.
-    pub fn recovery_log_from_env(env: &Env) -> core::result::Result<Self, &'static str> {
-        Self::d1_from_env(env, Backend::from_env(env)?.is_frozen())
-    }
-
     fn d1_from_env(env: &Env, frozen: bool) -> core::result::Result<Self, &'static str> {
         let db = D1Sql::new(env.d1("CATALOG").map_err(|_| "missing binding CATALOG")?);
         Ok(if frozen {

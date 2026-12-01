@@ -8,8 +8,7 @@
 //                            (bearer INGEST_TOKEN)
 //   GET /                    "ok", for an uptime check
 //
-// It is its own Worker so that a broken S3 Worker cannot silence it, and so
-// that changing it never redeploys the S3 Worker.
+// The alerts Worker can run even when the S3 Worker is unavailable.
 
 import { evaluate, figures, readingOf } from "./checks.js";
 import { readSnapshot } from "./catalog.js";
@@ -127,10 +126,11 @@ export async function tick(env, now) {
   // The export bucket is listed once an hour; between, the last reading holds.
   const lastExport = await store.getMeta(db, "export_check");
   const checkExport = !lastExport || now - lastExport.at >= store.HOUR;
-  const recoveryFirstSeen = env.CATALOG ? await store.getMeta(db, "recovery_copy_first_seen") : null;
+  const recoveryFirstSeenKey = "recovery_copy_pg_first_seen";
+  const recoveryFirstSeen = env.CATALOG_PG_R ? await store.getMeta(db, recoveryFirstSeenKey) : null;
   const snap = await readSnapshot(env, now, { checkExport, recoveryFirstSeen: recoveryFirstSeen ?? now });
   if (recoveryFirstSeen == null && snap.recovery !== undefined) {
-    await store.setMetaIfAbsent(db, "recovery_copy_first_seen", now);
+    await store.setMetaIfAbsent(db, recoveryFirstSeenKey, now);
   }
   if (env.EXPORTS) {
     if (checkExport && snap.exportNewestAt !== undefined) {
@@ -198,7 +198,7 @@ export async function digest(env, now) {
   const snap = await readSnapshot(env, now, { checkExport: true });
   const d = await store.digestData(db, now);
   d.readErrors = snap.errors;
-  const msg = digestMessage(d, env.CATALOG ? figures(snap) : [], now);
+  const msg = digestMessage(d, env.CATALOG_PG_R ? figures(snap) : [], now);
   await send(env, msg);
   await db.prepare("INSERT INTO sends(at, key, kind) VALUES (?1, 'digest', 'digest')").bind(now).run();
   await store.setMeta(db, "last_digest", now);

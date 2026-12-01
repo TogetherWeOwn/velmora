@@ -626,7 +626,7 @@ async fn persist_copy_job(
     report: velmora_bridge::copy::JobReport,
     problems: u64,
 ) {
-    let wrote = match catalog_sql::CatalogSql::recovery_log_from_env(&env) {
+    let wrote = match catalog_sql::CatalogSql::from_env(&env) {
         Ok(db) => log.job(&db, &report, problems).await.is_ok(),
         Err(_) => false,
     };
@@ -661,7 +661,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     if velmora_bridge::copy::pass_due(scheduled) {
         let env = env.clone();
         ctx.wait_until(async move {
-            let ok = match catalog_sql::CatalogSql::recovery_log_from_env(&env) {
+            let ok = match catalog_sql::CatalogSql::from_env(&env) {
                 Ok(db) => recovery_log::prune_tick(
                     &db,
                     scheduled,

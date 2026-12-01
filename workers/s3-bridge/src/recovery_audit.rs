@@ -33,7 +33,7 @@ fn random_start(now: UnixMs, slot: usize, fraction: f64) -> String {
 }
 
 pub async fn run(env: Env, pass: UnixMs, remote: S3Remote<FetchHttp>) {
-    let Ok(db) = CatalogSql::recovery_log_from_env(&env) else {
+    let Ok(db) = CatalogSql::from_env(&env) else {
         console_error!("recovery copy: audit telemetry database unavailable");
         return;
     };
