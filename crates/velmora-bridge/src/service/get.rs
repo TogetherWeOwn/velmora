@@ -1718,12 +1718,18 @@ where
             if rebuild > 0 {
                 reader.fund(work.split_off(rebuild));
             }
-            let read = Spent::time(
+            let fetching = Spent::time(
                 &bridge.clock,
                 &self.spent.read,
                 reader.fetch_at(extent, first_eligible_at),
-            )
-            .await;
+            );
+            let read = match &self.read_turn {
+                Some(turn) => turn
+                    .keep_during(&bridge.clock, room.sleeper(), fetching)
+                    .await
+                    .ok_or(ReadFail::ColdBusy(Stage::SlotWait))?,
+                None => fetching.await,
+            };
             let shortfall = reader.settle();
             rebuild = rebuild.max(shortfall);
             wait_stage = match read {

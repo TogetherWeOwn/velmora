@@ -31,9 +31,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::rc::Rc;
 
-use futures_util::future::LocalBoxFuture;
+use futures_util::future::{select, Either, LocalBoxFuture};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -758,6 +759,8 @@ struct BudgetState {
 }
 
 const COLD_TURN_MS: i64 = READ_PERMIT_SECS as i64 * 1000;
+const COLD_WAITER_IDLE_MS: i64 = 1_000;
+const COLD_TURN_RENEW_MS: u32 = READ_PERMIT_SECS * 1000 / 3;
 
 #[derive(Debug, Default)]
 struct ColdReadAdmission {
@@ -773,17 +776,40 @@ impl ColdReadAdmission {
             self.holder = None;
         }
     }
+
+    fn renew(&mut self, id: u64, now: UnixMs) -> bool {
+        if self
+            .holder
+            .is_some_and(|(holder, expires)| holder == id && now < expires)
+        {
+            self.holder = Some((id, now.plus_ms(COLD_TURN_MS)));
+            return true;
+        }
+        false
+    }
 }
 
 pub(crate) struct ColdReadWait<'a> {
     admission: &'a RefCell<ColdReadAdmission>,
     id: u64,
+    deadline: UnixMs,
 }
 
 impl<'a> ColdReadWait<'a> {
     pub(crate) fn try_enter(&self, now: UnixMs) -> Option<ColdReadTurn<'a>> {
         let mut state = self.admission.borrow_mut();
         state.expire(now);
+        if now >= self.deadline {
+            return None;
+        }
+        // A waiter refreshes its queue entry with each poll. A resumed
+        // request whose entry has expired joins behind the live waiters.
+        let expires = self.deadline.min(now.plus_ms(COLD_WAITER_IDLE_MS));
+        if let Some((_, deadline)) = state.waiting.iter_mut().find(|(id, _)| *id == self.id) {
+            *deadline = expires;
+        } else {
+            state.waiting.push_back((self.id, expires));
+        }
         if state.holder.is_some() || !state.waiting.front().is_some_and(|&(id, _)| id == self.id) {
             return None;
         }
@@ -815,11 +841,31 @@ impl ColdReadTurn<'_> {
     pub(crate) fn renew_if_uncontended(&self, now: UnixMs) -> bool {
         let mut state = self.admission.borrow_mut();
         state.expire(now);
-        if state.waiting.is_empty() && state.holder.is_some_and(|(id, _)| id == self.id) {
-            state.holder = Some((self.id, now.plus_ms(COLD_TURN_MS)));
-            return true;
+        state.waiting.is_empty() && state.renew(self.id, now)
+    }
+
+    /// Renew before fetching and throughout slow provider I/O. Only the
+    /// active request drives this timer, so a stopped request expires.
+    pub(crate) async fn keep_during<F: Future>(
+        &self,
+        clock: &impl Clock,
+        sleeper: Option<&Sleeper>,
+        work: F,
+    ) -> Option<F::Output> {
+        let mut work = core::pin::pin!(work);
+        loop {
+            if !self.admission.borrow_mut().renew(self.id, clock.now()) {
+                return None;
+            }
+            let Some(sleep) = sleeper else {
+                return Some(work.await);
+            };
+            if let Either::Left((result, _)) =
+                select(work.as_mut(), sleep(COLD_TURN_RENEW_MS)).await
+            {
+                return Some(result);
+            }
         }
-        false
     }
 }
 
@@ -1046,9 +1092,11 @@ impl ByteBudget {
     }
 
     pub(crate) fn wait_for_cold_read_turn(&self, id: u64, deadline: UnixMs) -> ColdReadWait<'_> {
-        let admission = &self.state.cold_reader;
-        admission.borrow_mut().waiting.push_back((id, deadline));
-        ColdReadWait { admission, id }
+        ColdReadWait {
+            admission: &self.state.cold_reader,
+            id,
+            deadline,
+        }
     }
 
     /// The limit of what background jobs charge
@@ -1421,8 +1469,10 @@ mod charge_tests {
         let first = budget.wait_for_cold_read_turn(1, deadline);
         let holder = first.try_enter(start).unwrap();
         let abandoned = budget.wait_for_cold_read_turn(2, start.plus_ms(1));
+        assert!(abandoned.try_enter(start).is_none());
         core::mem::forget(abandoned);
         let peer = budget.wait_for_cold_read_turn(3, deadline);
+        assert!(peer.try_enter(start).is_none());
         let now = start.plus_ms(1);
         assert!(!holder.renew_if_uncontended(now));
         drop(holder);
@@ -1431,6 +1481,65 @@ mod charge_tests {
         assert!(returning.try_enter(now).is_none());
         drop(peer.try_enter(now).unwrap());
         assert!(returning.try_enter(now).is_some());
+    }
+
+    #[test]
+    fn a_forgotten_head_waiter_stops_blocking_before_its_outer_deadline() {
+        let budget = ByteBudget::new(100);
+        let start = UnixMs::ZERO;
+        let deadline = start.plus_ms(40_000);
+        let first = budget.wait_for_cold_read_turn(1, deadline);
+        let holder = first.try_enter(start).unwrap();
+        let abandoned = budget.wait_for_cold_read_turn(2, deadline);
+        assert!(abandoned.try_enter(start).is_none());
+        core::mem::forget(abandoned);
+        drop(holder);
+
+        let live = budget.wait_for_cold_read_turn(3, deadline);
+        assert!(live.try_enter(start.plus_ms(999)).is_none());
+        assert!(live.try_enter(start.plus_ms(1_000)).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_fetch_keeps_its_admission_turn_past_one_lease() {
+        struct TestClock(Cell<UnixMs>);
+        impl Clock for TestClock {
+            fn now(&self) -> UnixMs {
+                self.0.get()
+            }
+        }
+
+        let budget = ByteBudget::new(100);
+        let start = UnixMs::ZERO;
+        let deadline = start.plus_ms(3 * COLD_TURN_MS);
+        let clock = Rc::new(TestClock(Cell::new(start)));
+        let sleeper: Sleeper = {
+            let clock = Rc::clone(&clock);
+            Rc::new(move |ms| {
+                let clock = Rc::clone(&clock);
+                Box::pin(async move { clock.0.set(clock.now().plus_ms(i64::from(ms))) })
+            })
+        };
+        let first = budget.wait_for_cold_read_turn(1, deadline);
+        let holder = first.try_enter(start).unwrap();
+        let live = budget.wait_for_cold_read_turn(2, deadline);
+        let fetch = futures_util::future::poll_fn(|_| {
+            let now = clock.now();
+            assert!(live.try_enter(now).is_none());
+            if now >= start.plus_ms(2 * COLD_TURN_MS) {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        });
+        assert_eq!(
+            holder
+                .keep_during(clock.as_ref(), Some(&sleeper), fetch)
+                .await,
+            Some(())
+        );
+        drop(holder);
+        assert!(live.try_enter(clock.now()).is_some());
     }
 
     #[test]
