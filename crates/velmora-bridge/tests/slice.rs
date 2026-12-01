@@ -3744,6 +3744,29 @@ async fn rows_written_per_extent_after_the_index_drops() {
     assert!(packed.1 <= 22, "rows written per object: {}", packed.1);
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "metering drill for the same 96 MiB upload with two slice sizes"]
+async fn rows_written_per_tb_for_sliced_parts() {
+    let bytes = test_bytes(7, 96 * MIB);
+    let mut totals = Vec::new();
+    for slice in ["8388608", "16777216"] {
+        let rig = Rig::with_vars(&[("MAX_PUT_BYTES", "103809024"), ("SLICE_BYTES", slice)]).await;
+        let label = "rows written per TB for sliced parts";
+        rig.setup_buckets_and_key(label).await;
+        let sql = &rig.bridge.catalog.sql;
+        let before = sql.writes();
+        let uploaded = rig
+            .multipart_put(label, "/slice/w/multipart.bin", &bytes, bytes.len())
+            .await;
+        expect_status(label, "CompleteMultipartUpload", 200, &uploaded);
+        let rows = sql.writes().since(&before).billed();
+        let per_tb = rows as f64 * 1e12 / bytes.len() as f64;
+        println!("slice {slice} B: {rows} rows for 96 MiB, {per_tb:.0} upload rows per TB");
+        totals.push(rows);
+    }
+    assert!(totals[1] < totals[0]);
+}
+
 /// Rows written by one PutObject of one extent, the common upload.
 async fn rows_written_per_put(dropped: bool) -> u64 {
     let rig = Rig::with_backbones(&[("PACKED_PLANS", "on")], 2).await;

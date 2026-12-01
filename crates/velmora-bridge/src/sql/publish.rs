@@ -19,7 +19,9 @@
 
 use super::objects::{text, Stmt};
 use crate::ports::{Dialect, SqlLimits, SqlValue};
-use crate::types::{BridgeError, BucketId, ExtentPlacement, GenerationId, Result, UploadId};
+use crate::types::{
+    BridgeError, BucketId, ExtentPlacement, GenerationId, PartPlacement, Result, UploadId,
+};
 
 /// The placements of one statement as `m(extent_id, seq, off)`, read
 /// from the value bound as `?2`.
@@ -33,9 +35,9 @@ macro_rules! placed {
 /// Adopts the staged extents of the value into generation `?1` of bucket
 /// `?3`.
 macro_rules! adopt {
-    () => {
+    ($input:expr) => {
         concat!(
-            placed!(),
+            $input,
             "UPDATE extents SET generation_id = ?1, seq = m.seq, plain_offset = m.off, \
                state = 'committed' FROM m \
               WHERE extents.id = m.extent_id AND +extents.bucket_id = ?3 \
@@ -46,7 +48,7 @@ macro_rules! adopt {
 
 /// A replay adopts whatever staged extent of the bucket the record
 /// names: its extents were put there, staged, from the same record.
-const ADOPT_RECORD: &str = adopt!();
+const ADOPT_RECORD: &str = adopt!(placed!());
 
 macro_rules! upload_source {
     () => {
@@ -58,7 +60,7 @@ macro_rules! upload_source {
 }
 
 /// A Complete adopts an extent only if a part of upload `?4` names it.
-const ADOPT_UPLOAD: &str = concat!(adopt!(), upload_source!());
+const ADOPT_UPLOAD: &str = concat!(adopt!(placed!()), upload_source!());
 
 macro_rules! placed_pg {
     () => {
@@ -68,9 +70,9 @@ macro_rules! placed_pg {
 }
 
 macro_rules! adopt_pg {
-    () => {
+    ($input:expr) => {
         concat!(
-            placed_pg!(),
+            $input,
             "UPDATE extents SET generation_id = ?1, seq = m.seq, plain_offset = m.off, \
                state = 'committed' FROM m \
               WHERE extents.id = m.extent_id AND extents.bucket_id = ?3 \
@@ -79,8 +81,97 @@ macro_rules! adopt_pg {
     };
 }
 
-const ADOPT_RECORD_PG: &str = adopt_pg!();
-const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(), upload_source!());
+// Resolve each extent by primary key and update that tuple in this
+// statement. The replay guard excludes catalogue writers during the
+// restore. This avoids scanning or hashing the whole extent table
+// once per recovery placement chunk.
+const ADOPT_RECORD_PG: &str = concat!(
+    placed_pg!(),
+    " , staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
+        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL OFFSET 0) e) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
+);
+const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!());
+
+// Each selected part contributes its first extent and its later pieces.
+// The first id ties the statement to the exact part validated by Complete.
+// The upload revision guard runs before this statement in the same batch.
+macro_rules! placed_parts {
+    ($selected:literal) => {
+        concat!(
+            "WITH selected(number, first_id, seq, off) AS (", $selected, "), ",
+            "parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
+                JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
+                                   AND p.extent_id = s.first_id), \
+             pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
+                 UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
+                     JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
+             m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
+                     p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
+                        ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+                     FROM pieces p JOIN extents e ON e.id = p.extent_id) "
+        )
+    };
+}
+
+const ADOPT_PARTS: &str = adopt!(placed_parts!(
+    "SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), \
+            json_extract(value,'$[2]'), json_extract(value,'$[3]') FROM json_each(?2)"
+));
+
+// Each lookup is constrained by a primary key or its prefix. Keep the
+// lateral queries separate so PostgreSQL cannot replace the bounded
+// probes with scans of the whole upload or extent catalogue per chunk.
+const ADOPT_PARTS_PG: &str = adopt_pg!(
+    "WITH selected(number, first_id, seq, off) AS (SELECT (j->>0)::bigint, j->>1, \
+                (j->>2)::bigint, (j->>3)::bigint FROM jsonb_array_elements(?2::jsonb) j), \
+     parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
+               CROSS JOIN LATERAL (SELECT part_number, extent_id FROM upload_parts \
+                 WHERE upload_id = ?4 AND part_number = s.number AND extent_id = s.first_id OFFSET 0) p), \
+     pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
+                 UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
+                 CROSS JOIN LATERAL (SELECT extent_id, piece FROM upload_part_extents \
+                   WHERE upload_id = ?4 AND part_number = p.part_number OFFSET 0) x), \
+     m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
+               p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
+                  ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+           FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents WHERE id = p.extent_id OFFSET 0) e) "
+);
+
+pub(super) fn adopt_parts_in(
+    dialect: Dialect,
+    g: &GenerationId,
+    bucket: &BucketId,
+    upload: &UploadId,
+    parts: &[PartPlacement],
+) -> Result<Vec<Stmt>> {
+    let window = match dialect {
+        Dialect::Sqlite => 64,
+        Dialect::Postgres => 256,
+    };
+    parts
+        .chunks(window)
+        .map(|window| {
+            let parts: Vec<_> = window
+                .iter()
+                .map(|p| (p.number, p.first.as_str(), p.seq, p.plain_offset))
+                .collect();
+            let bound = serde_json::to_string(&parts)
+                .map_err(|_| BridgeError::Invalid("invalid part placement"))?;
+            Ok((
+                dialect.pick(ADOPT_PARTS, ADOPT_PARTS_PG),
+                vec![
+                    text(g.as_str()),
+                    SqlValue::Text(bound),
+                    text(bucket.as_str()),
+                    text(upload.as_str()),
+                ],
+            ))
+        })
+        .collect()
+}
 
 /// References the extents of the value that another generation of the
 /// bucket holds: the two share them through a copy. An extent this
@@ -96,8 +187,9 @@ const REFERENCE_SHARED: &str = concat!(
 const REFERENCE_SHARED_PG: &str = concat!(
     placed_pg!(),
     "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
-     SELECT ?1, m.seq, e.id, m.off FROM m JOIN extents e ON e.id = m.extent_id \
-      WHERE e.bucket_id = ?3 AND e.state = 'committed' AND e.generation_id <> ?1 \
+     SELECT ?1, m.seq, e.id, m.off FROM m CROSS JOIN LATERAL \
+      (SELECT id FROM extents WHERE id = m.extent_id AND bucket_id = ?3 \
+        AND state = 'committed' AND generation_id <> ?1 OFFSET 0) e \
      ON CONFLICT (generation_id, seq) DO NOTHING"
 );
 
@@ -203,6 +295,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
     super::pg_manifest(&[
         (ADOPT_RECORD_PG, "TTT"),
         (ADOPT_UPLOAD_PG, "TTTT"),
+        (ADOPT_PARTS_PG, "TTTT"),
         (REFERENCE_SHARED_PG, "TTT"),
     ])
 }

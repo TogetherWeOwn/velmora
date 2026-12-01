@@ -1147,3 +1147,348 @@ async fn a_catalogue_restored_into_a_part_keeps_its_slices() {
     assert_eq!(blobs(&s.rig), all);
     assert_eq!(part.len(), SLICES);
 }
+
+/// Stages synthetic extents through the normal catalogue schema. Only
+/// their metadata is synthetic, so no test allocates TiB of plaintext.
+async fn stage_large_upload(rig: &Rig, bucket: &Bucket, upload: &str, pairs: u32) {
+    let db = &rig.bridge.catalog.sql.inner;
+    let extent_count = pairs * 80;
+    let sqlite = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < {extent_count}) "
+    );
+    let postgres = format!(
+        "WITH n(i) AS (SELECT generate_series(0, {})::bigint) ",
+        extent_count - 1
+    );
+    let sequence = db.fixture(&sqlite, &postgres);
+    let extent_id = db.fixture("printf('x_%026x', i)", "'x_' || lpad(to_hex(i), 26, '0')");
+    // Alternate part widths of 39 and 41 extents. Every pair of parts
+    // contributes exactly 80 extents, with many page and segment crossings.
+    let part = "2 * (i / 80) + CASE WHEN i % 80 < 39 THEN 1 ELSE 2 END";
+    let piece = "CASE WHEN i % 80 < 39 THEN i % 80 ELSE i % 80 - 39 END";
+    let id = SqlValue::Text(upload.to_owned());
+    db.fixture_exec(
+        &format!(
+            "{sequence}INSERT INTO extents(id, bucket_id, state, plain_size, cipher_size, \
+             media_header, wrapped_file_key, plain_md5, plain_sha256, cipher_sha256, safety_state, created_at) \
+             SELECT {extent_id}, ?1, 'staged', 16777216, 16777300, ?2, ?2, ?3, ?4, ?4, 'held', ?5 FROM n"
+        ),
+        &[
+            SqlValue::Text(bucket.id.as_str().to_owned()), SqlValue::Blob(vec![1; 64]),
+            SqlValue::Blob(vec![2; 16]), SqlValue::Blob(vec![3; 32]), SqlValue::Int(rig.now().0),
+        ],
+    ).await.unwrap();
+    db.fixture_exec(
+        &format!(
+            "{sequence}INSERT INTO upload_parts(upload_id, part_number, extent_id, size, etag, uploaded_at) \
+             SELECT ?1, {part}, {extent_id}, (CASE WHEN i % 80 = 0 THEN 39 ELSE 41 END) * 16777216, \
+             ?2, ?3 FROM n WHERE ({piece}) = 0"
+        ),
+        &[id.clone(), SqlValue::Text(md5_etag(b"part")), SqlValue::Int(rig.now().0)],
+    ).await.unwrap();
+    db.fixture_exec(
+        &format!(
+            "{sequence}INSERT INTO upload_part_extents(upload_id, part_number, extent_id, piece) \
+             SELECT ?1, {part}, {extent_id}, {piece} FROM n WHERE ({piece}) > 0"
+        ),
+        &[id],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "scale drill with 327,680 synthetic extents"]
+async fn completes_five_tib_with_the_same_order_in_recovery_and_catalogue() {
+    use velmora_bridge::recovery::{
+        read_segment, read_stored_generation, Layout, StoredGeneration,
+    };
+
+    let mut cfg = config(Vec::new());
+    cfg.records = Layout::default_tenant();
+    cfg.max_put_bytes = 700 * MIB as u64;
+    cfg.slice_bytes = 16 * MIB as u64;
+    cfg.max_object_extents = config::MAX_OBJECT_EXTENTS_LIMIT;
+    let rig = rig_with_selected(NoNntp, cfg);
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let id = create(&rig, &signer, KEY).await;
+    stage_large_upload(&rig, &bucket, &id, 4096).await;
+    let etags = vec![md5_etag(b"part"); 8192];
+    let db = &rig.bridge.catalog.sql.inner;
+    let part_id = [SqlValue::Text(id.clone())];
+    db.fixture_exec(
+        "UPDATE upload_parts SET size = size + 1 WHERE upload_id = ?1 AND part_number = 8192",
+        &part_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        complete(&rig, &signer, &id, &etags).await.code(),
+        "EntityTooLarge"
+    );
+    db.fixture_exec(
+        "UPDATE upload_parts SET size = size - 1 WHERE upload_id = ?1 AND part_number = 8192",
+        &part_id,
+    )
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let done = complete(&rig, &signer, &id, &etags).await;
+    eprintln!("5 TiB metadata completion took {:?}", started.elapsed());
+    done.expect(200);
+    assert!(
+        done.text().contains("CompleteMultipartUploadResult"),
+        "{}",
+        done.text()
+    );
+    let generation = rig
+        .bridge
+        .catalog
+        .live_generation(&bucket.id, KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generation.size, 5 * (1 << 40));
+    assert_eq!(generation.extent_count, 327_680);
+    let layout = &rig.bridge.cfg.records;
+    let key = layout.generation_key(&generation.id);
+    let record = read_stored_generation(&rig.bridge.safety, &rig.bridge.kek, &key)
+        .await
+        .unwrap();
+    let Some(StoredGeneration::Segmented(head)) = record else {
+        panic!("expected a segmented head");
+    };
+    assert_eq!(head.generation(), generation);
+    assert_eq!(head.segments.len(), 80);
+    let mut damaged = rig
+        .bridge
+        .safety
+        .get(&head.segment_key(layout, 0), None)
+        .await
+        .unwrap()
+        .unwrap();
+    damaged[0] ^= 1;
+    assert!(head
+        .open_segment(&rig.bridge.kek, layout, 0, &damaged)
+        .is_err());
+    drop(damaged);
+    let mut placements = Vec::with_capacity(generation.extent_count as usize);
+    for i in 0..head.segments.len() {
+        let records = read_segment(&rig.bridge.safety, &rig.bridge.kek, layout, &head, i)
+            .await
+            .unwrap();
+        let start = records[0].plain_offset;
+        let stop = start + head.segments[i].plain_size;
+        let published = rig
+            .bridge
+            .catalog
+            .extents_in(&generation.id, start, stop)
+            .await
+            .unwrap();
+        assert_eq!(published.len(), records.len());
+        for (extent, record) in published.iter().zip(records) {
+            assert_eq!(extent.id.as_str(), record.id);
+            assert_eq!(extent.seq, Some(record.seq));
+            assert_eq!(extent.plain_offset, Some(record.plain_offset));
+            assert_eq!(record.plain_offset, u64::from(record.seq) * 16 * MIB as u64);
+            placements.push(ExtentPlacement {
+                extent_id: ExtentId::new(record.id),
+                seq: record.seq,
+                plain_offset: record.plain_offset,
+            });
+        }
+    }
+    assert_eq!(complete(&rig, &signer, &id, &etags).await.body, done.body);
+    // Model the replay boundary after its bounded reads have populated
+    // staged extents. The publication inputs come from the sealed notes.
+    sql(
+        &rig,
+        "DELETE FROM upload_parts; DELETE FROM uploads; DELETE FROM outbox;
+         DELETE FROM objects; DELETE FROM generation_extents;
+         UPDATE extents SET state='staged', generation_id=NULL, seq=NULL, plain_offset=NULL;
+         DELETE FROM generations; DELETE FROM key_floors;",
+    );
+    let replayed = rig
+        .bridge
+        .catalog
+        .replay_publish(&head.generation(), &placements, rig.now())
+        .await
+        .unwrap();
+    assert_eq!(replayed, velmora_bridge::replay::ReplayPublish::Published);
+    assert_eq!(
+        rig.bridge
+            .catalog
+            .live_generation(&bucket.id, KEY)
+            .await
+            .unwrap(),
+        Some(generation)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_segment_never_publishes_and_retry_recovers_the_actual_bytes() {
+    use velmora_bridge::recovery::Layout;
+
+    let mut cfg = config(Vec::new());
+    cfg.records = Layout::default_tenant();
+    cfg.max_put_bytes = 99 * MIB as u64;
+    cfg.max_object_extents = config::MAX_OBJECT_EXTENTS_LIMIT;
+    let mut rig = rig_with_selected(NoNntp, cfg);
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let id = create(&rig, &signer, KEY).await;
+    stage_large_upload(&rig, &bucket, &id, 128).await;
+    // Replace part 1 with real data. The other staged parts force the
+    // paged route, but the client only asks to publish part 1.
+    let actual = body(5, 17 * MIB);
+    let etags = [part(&rig, &signer, &id, 1, &actual).await];
+    let layout = &rig.bridge.cfg.records;
+    rig.bridge
+        .safety
+        .fail_put_prefix
+        .replace(Some(format!("{}seg/", layout.root())));
+    let failed = complete(&rig, &signer, &id, &etags).await;
+    assert_eq!(failed.code(), "InternalError");
+    assert!(rig
+        .bridge
+        .safety
+        .list(&layout.generation_prefix(), "", 1)
+        .await
+        .unwrap()
+        .is_empty());
+    rig.head(&signer, BUCKET, KEY).await.expect(404);
+
+    rig.bridge.safety.fail_put_prefix.replace(None);
+    let success = complete(&rig, &signer, &id, &etags).await;
+    assert!(
+        success.text().contains("CompleteMultipartUploadResult"),
+        "{}",
+        success.text()
+    );
+    let read = get(&rig, &signer, KEY).await;
+    read.expect(200);
+    assert_eq!(sha256(&read.body), sha256(&actual));
+
+    sql(
+        &rig,
+        "DELETE FROM upload_part_extents; DELETE FROM upload_parts; DELETE FROM uploads; \
+        DELETE FROM gc; DELETE FROM outbox; DELETE FROM generation_extents; DELETE FROM objects; \
+        DELETE FROM extents; DELETE FROM generations; DELETE FROM key_floors;",
+    );
+    restore(&mut rig).await;
+    let read = get(&rig, &signer, KEY).await;
+    read.expect(200);
+    assert_eq!(sha256(&read.body), sha256(&actual));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn configured_ingress_accepts_a_part_with_more_than_sixteen_slices() {
+    let mut cfg = config(Vec::new());
+    cfg.max_put_bytes = 190 * MIB as u64;
+    let rig = rig_with_selected(NoNntp, cfg);
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = create(&rig, &signer, KEY).await;
+    let data = body(5, 129 * MIB);
+    let etags = [part(&rig, &signer, &id, 1, &data).await];
+    assert_eq!(staged(&rig).len(), 17);
+    assert!(complete(&rig, &signer, &id, &etags)
+        .await
+        .text()
+        .contains("CompleteMultipartUploadResult"));
+    let read = get(&rig, &signer, KEY).await;
+    read.expect(200);
+    assert_eq!(sha256(&read.body), sha256(&data));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn segmented_completion_handles_page_crossings_and_part_changes() {
+    use std::rc::Rc;
+    use velmora_bridge::recovery::{read_stored_generation, Layout, StoredGeneration};
+
+    enum Mutation {
+        Replace,
+        Abort,
+    }
+
+    for mutation in [None, Some(Mutation::Replace), Some(Mutation::Abort)] {
+        let mut cfg = config(Vec::new());
+        cfg.records = Layout::default_tenant();
+        cfg.max_object_extents = config::MAX_OBJECT_EXTENTS_LIMIT;
+        let rig = rig_with_selected(NoNntp, cfg);
+        let (bucket, signer) = rig.standard(BUCKET).await;
+        let id = create(&rig, &signer, KEY).await;
+        stage_large_upload(&rig, &bucket, &id, 128).await;
+        let layout = &rig.bridge.cfg.records;
+        let mut expected = None;
+        if let Some(mutation) = mutation {
+            expected = Some(match mutation {
+                Mutation::Replace => "InvalidPart",
+                Mutation::Abort => "NoSuchUpload",
+            });
+            let callback_rig = Rig {
+                bridge: Rc::clone(&rig.bridge),
+            };
+            let callback_signer = signer.clone();
+            let callback_id = id.clone();
+            rig.bridge
+                .safety
+                .before_put_async
+                .replace(Some(Box::new(move |name| {
+                    Box::pin(async move {
+                        assert!(name.ends_with("/00000") && name.contains("/seg/"));
+                        match mutation {
+                            Mutation::Replace => {
+                                part(
+                                    &callback_rig,
+                                    &callback_signer,
+                                    &callback_id,
+                                    256,
+                                    &body(5, 5 * MIB),
+                                )
+                                .await;
+                            }
+                            Mutation::Abort => {
+                                abort(&callback_rig, &callback_signer, &callback_id)
+                                    .await
+                                    .expect(204);
+                            }
+                        }
+                    })
+                })));
+        }
+        let etags = vec![md5_etag(b"part"); 256];
+        let complete = complete(&rig, &signer, &id, &etags).await;
+        let generation = rig
+            .bridge
+            .catalog
+            .live_generation(&bucket.id, KEY)
+            .await
+            .unwrap();
+        if let Some(code) = expected {
+            assert_eq!(complete.code(), code);
+            assert!(generation.is_none());
+            assert!(rig
+                .bridge
+                .safety
+                .list(&layout.generation_prefix(), "", 1)
+                .await
+                .unwrap()
+                .is_empty());
+        } else {
+            let generation = generation.unwrap();
+            let key = layout.generation_key(&generation.id);
+            let record = read_stored_generation(&rig.bridge.safety, &rig.bridge.kek, &key)
+                .await
+                .unwrap();
+            let Some(StoredGeneration::Segmented(head)) = record else {
+                panic!("expected a segmented head");
+            };
+            assert_eq!(generation.extent_count, 10_240);
+            assert_eq!(head.generation(), generation);
+            assert_eq!(
+                head.segments.iter().map(|s| s.count).collect::<Vec<_>>(),
+                [4096, 4096, 2048]
+            );
+        }
+    }
+}

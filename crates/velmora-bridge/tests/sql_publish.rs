@@ -706,14 +706,19 @@ async fn a_replay_sends_two_statements_per_value_of_placements() {
         assert_eq!(pair[0].1, pair[1].1);
         assert_eq!(pair[0].1.len(), 3);
     }
-    // Both paths adopt with the same statement: a Complete adds only
-    // the condition that the extent is a part of its upload.
     let record = set[0].0;
     let live = Fx::new(false).await;
     let s = live.staged(&live.bucket, KEY, 3, |_| 100).await;
     assert_eq!(live.complete(&s, None).await, Guard::Applied(()));
     let upload = live.last_set_statements()[0].0;
-    assert!(upload.starts_with(record) && upload.len() > record.len());
+    if TestSql::postgres_selected() {
+        assert!(record.contains("CROSS JOIN LATERAL"));
+        assert!(record.contains("extents.ctid = s.ctid"));
+        assert!(upload.contains("upload_parts"));
+    } else {
+        // SQLite adds only the upload membership condition.
+        assert!(upload.starts_with(record) && upload.len() > record.len());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1509,58 @@ async fn the_set_statements_write_no_row_more_than_the_per_extent_ones() {
     let (set, per_extent) = rows_written(233).await;
     assert_eq!(set, per_extent);
     assert!(set > 233);
+}
+
+#[tokio::test]
+async fn completing_from_part_starts_writes_the_same_number_of_rows() {
+    if TestSql::postgres_selected() {
+        return;
+    }
+    let mut totals = Vec::new();
+    for from_parts in [false, true] {
+        let fx = Fx::new(false).await;
+        let s = fx.staged_large().await;
+        let g = &s.commit.generation;
+        let target = target(&g.bucket_id, &g.key, &s.id);
+        let record = Recorded::for_test(&g.id);
+        let (_, staged) = fx.cat.upload(&target).await.unwrap().unwrap();
+        let parts = staged
+            .iter()
+            .filter_map(|row| {
+                let first = &row.extent_id;
+                let position = s.commit.placements.iter().find(|p| &p.extent_id == first)?;
+                Some(PartPlacement {
+                    number: row.part_number,
+                    first: first.clone(),
+                    seq: position.seq,
+                    plain_offset: position.plain_offset,
+                })
+            })
+            .collect();
+        fx.sql().db.sqlite().meter_writes().unwrap();
+        let applied = if from_parts {
+            let commit = CompleteUploadParts {
+                generation: g.clone(),
+                parts,
+                now: s.commit.now,
+            };
+            fx.cat
+                .complete_upload_parts(&target, s.revision, &DIGEST, &commit, None, record)
+                .await
+        } else {
+            fx.cat
+                .complete_upload(&target, s.revision, &DIGEST, &s.commit, None, record)
+                .await
+        }
+        .unwrap();
+        assert!(matches!(applied, PublishOutcome::Applied));
+        totals.push(fx.sql().db.sqlite().writes().billed());
+    }
+    println!(
+        "Complete write count at 233 extents: {} explicit, {} derived from parts",
+        totals[0], totals[1]
+    );
+    assert_eq!(totals[0], totals[1]);
 }
 
 /// The figure at the largest object of today (`MAX_OBJECT_EXTENTS`).

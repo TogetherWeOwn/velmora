@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use velmora_bridge::config::{
     BridgeConfig, ConfigError, Environment, GcMode, KekRing, Maintenance, DEFAULT_COLD_SOCKETS,
     DEFAULT_HOT_CAP_BYTES, DEFAULT_POST_SOCKETS, DEFAULT_SLICE_BYTES, MAX_EXTENT_BYTES_LIMIT,
-    MAX_JOB_BUDGET_BYTES, MAX_PUT_BYTES_LIMIT,
+    MAX_JOB_BUDGET_BYTES,
 };
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::jobs::RESEND_SECS;
@@ -318,7 +318,7 @@ fn config_loads_from_documented_vars() {
     // A PutObject body may be 99 MiB, stored in slices of 8 MiB. The
     // sweep of writes that were never published ships off in production.
     assert_eq!(cfg.max_put_bytes, 99 * 1024 * 1024);
-    assert_eq!(cfg.max_put_bytes, MAX_PUT_BYTES_LIMIT);
+    assert_eq!(cfg.max_put_bytes, (99 * 1024 * 1024));
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
     assert!(!cfg.intent_sweep);
     // Production activation has its own hosted drill and release.
@@ -339,7 +339,7 @@ fn config_loads_from_documented_vars() {
     assert!(cfg.server_side_copy);
     assert_eq!(
         (cfg.max_put_bytes, cfg.slice_bytes, cfg.intent_sweep),
-        (MAX_PUT_BYTES_LIMIT, DEFAULT_SLICE_BYTES, true)
+        ((99 * 1024 * 1024), DEFAULT_SLICE_BYTES, true)
     );
     assert!(!cfg.gc_orphans);
     // Dev sets no job budget: jobs and requests share the one limit.
@@ -670,7 +670,7 @@ fn missing_secret_fails_closed() {
                     assert_eq!(cfg.max_put_bytes, cfg.max_extent_bytes);
                     assert!(!cfg.intent_sweep);
                 } else {
-                    assert_eq!(cfg.max_put_bytes, MAX_PUT_BYTES_LIMIT);
+                    assert_eq!(cfg.max_put_bytes, (99 * 1024 * 1024));
                     assert!(!cfg.intent_sweep);
                 }
                 vars.insert(name.clone(), "  ".into());
@@ -929,7 +929,7 @@ fn config_rejects_invalid_and_unsafe_values() {
         ("PROPAGATION_GRACE_SECS", "6h"),
         // Below one extent, above what the edge lets through, not a number.
         ("MAX_PUT_BYTES", "16777215"),
-        ("MAX_PUT_BYTES", "103809025"),
+        ("MAX_PUT_BYTES", "5368709121"),
         ("MAX_PUT_BYTES", "99MiB"),
         // No slice, a slice above one extent, more than 16 slices in
         // the largest body (99 MiB in slices of 6 MiB are 17).
@@ -938,7 +938,7 @@ fn config_rejects_invalid_and_unsafe_values() {
         ("SLICE_BYTES", "6291456"),
         ("SLICE_BYTES", "8m"),
         ("MAX_OBJECT_EXTENTS", "0"),
-        ("MAX_OBJECT_EXTENTS", "10001"),
+        ("MAX_OBJECT_EXTENTS", "786433"),
         ("MAX_OBJECT_EXTENTS", "10k"),
         ("INTENT_SWEEP", "1"),
         ("INTENT_SWEEP", "ON"),
@@ -1281,6 +1281,24 @@ fn admin_read_token_host_and_metrics_sample() {
             invalid("METRICS_SAMPLE")
         );
     }
+}
+
+#[test]
+fn config_scales_part_size_with_the_ingress_plan() {
+    let (prod, _) = wrangler_vars();
+    let mut prod = with_secrets(prod, &prod_providers());
+    prod.insert("RECORD_LAYOUT".into(), "tenant".into());
+    prod.insert("MAX_OBJECT_EXTENTS".into(), "786432".into());
+    prod.insert("SLICE_BYTES".into(), (16 * 1024 * 1024).to_string());
+    for mib in [99_u64, 190, 475, 1024, 5120] {
+        let bytes = mib * 1024 * 1024;
+        prod.insert("MAX_PUT_BYTES".into(), bytes.to_string());
+        let cfg = load(&prod).unwrap();
+        assert_eq!(cfg.max_put_bytes, bytes);
+        assert!(u64::from(cfg.max_object_extents) > 327_680 + 10_000);
+    }
+    prod.remove("RECORD_LAYOUT");
+    assert!(matches!(load(&prod), Err(ConfigError::Refused(_))));
 }
 
 #[test]

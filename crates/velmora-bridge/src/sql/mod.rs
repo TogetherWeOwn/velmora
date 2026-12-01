@@ -127,12 +127,12 @@ use crate::recovery::Recorded;
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
-    CommitGeneration, CompleteUpload, CopyGeneration, DueRow, EvictCandidate, ExtentId,
-    ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow, HotStats,
-    IntentFence, IntentStats, JobExtent, ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload,
-    OutboxStage, OutboxStats, PartExtent, Perm, Precondition, ProviderConfig, ProviderFault,
-    ProviderLoad, Result, SafetyState, UnixMs, UploadListQuery, UploadPartRow, UploadRow,
-    VerificationRow, VerifyEscalation, WriteId,
+    CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
+    ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow,
+    HotStats, IntentFence, IntentStats, JobExtent, ListEntry, ListPage, ListQuery, ObjectStatus,
+    OpenUpload, OutboxStage, OutboxStats, PartExtent, Perm, Precondition, ProviderConfig,
+    ProviderFault, ProviderLoad, Result, SafetyState, UnixMs, UploadListQuery, UploadPartRow,
+    UploadRow, VerificationRow, VerifyEscalation, WriteId,
 };
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
@@ -664,10 +664,30 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        uploads::complete_upload(self, t, revision, digest, c, condition, record).await
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+    }
+    async fn complete_upload_parts(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<PublishOutcome> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
     }
     async fn upload_extents(&self, t: &UploadTarget<'_>, limit: u32) -> Result<Vec<PartExtent>> {
-        recovery::upload_extents(self, t, limit).await
+        recovery::upload_extents(self, t, limit, None).await
+    }
+    async fn upload_extents_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtent>> {
+        recovery::upload_extents(self, t, limit, Some((first, last))).await
     }
     async fn upload_extents_held(
         &self,

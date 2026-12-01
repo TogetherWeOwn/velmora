@@ -1810,6 +1810,15 @@ impl Catalog for MemCatalog {
     async fn upload_extents(&self, _: &UploadTarget<'_>, _: u32) -> Result<Vec<PartExtent>> {
         unused()
     }
+    async fn upload_extents_between(
+        &self,
+        _: &UploadTarget<'_>,
+        _: u16,
+        _: u16,
+        _: u32,
+    ) -> Result<Vec<PartExtent>> {
+        unused()
+    }
     async fn replay_probe(&self, _: &GenerationRow) -> Result<velmora_bridge::replay::ReplayProbe> {
         unused()
     }
@@ -1957,6 +1966,17 @@ impl Catalog for MemCatalog {
         _: u64,
         _: &[u8; 32],
         _: &CompleteUpload,
+        _: Option<&velmora_bridge::Precondition>,
+        _: Recorded,
+    ) -> Result<PublishOutcome> {
+        unused()
+    }
+    async fn complete_upload_parts(
+        &self,
+        _: &UploadTarget<'_>,
+        _: u64,
+        _: &[u8; 32],
+        _: &velmora_bridge::CompleteUploadParts,
         _: Option<&velmora_bridge::Precondition>,
         _: Recorded,
     ) -> Result<PublishOutcome> {

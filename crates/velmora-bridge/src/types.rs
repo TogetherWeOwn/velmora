@@ -1311,6 +1311,23 @@ pub struct CompleteUpload {
     pub now: UnixMs,
 }
 
+/// Where a validated multipart part begins in the completed object.
+#[derive(Debug)]
+pub struct PartPlacement {
+    pub number: u16,
+    pub first: ExtentId,
+    pub seq: u32,
+    pub plain_offset: u64,
+}
+
+/// Publication input for a segmented upload. The catalogue expands
+/// each selected part against the fenced upload revision.
+pub struct CompleteUploadParts {
+    pub generation: GenerationRow,
+    pub parts: Vec<PartPlacement>,
+    pub now: UnixMs,
+}
+
 /// `GET /_admin/status` catalogue figures.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OutboxStats {

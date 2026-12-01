@@ -19,13 +19,13 @@ use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, Restor
 pub use crate::types::Result;
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, Backlog, Bucket, BucketId,
-    ByteSpan, CommitGeneration, CompleteUpload, CopyGeneration, DueRow, EvictCandidate, EvictCheck,
-    ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow,
-    HotStats, IntentFence, IntentStats, Job, JobExtent, KekBytes, ListEntry, ListPage, ListQuery,
-    ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent, Perm, Precondition,
-    ProviderConfig, ProviderFault, ProviderLoad, Resend, SafetyState, SizeCommand, UnixMs,
-    UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState, VerificationRow,
-    VerifyEscalation, WriteId,
+    ByteSpan, CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow,
+    EvictCandidate, EvictCheck, ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep,
+    GenerationId, GenerationRow, HotStats, IntentFence, IntentStats, Job, JobExtent, KekBytes,
+    ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent,
+    Perm, Precondition, ProviderConfig, ProviderFault, ProviderLoad, Resend, SafetyState,
+    SizeCommand, UnixMs, UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState,
+    VerificationRow, VerifyEscalation, WriteId,
 };
 use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
@@ -1305,9 +1305,27 @@ pub trait Catalog {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome>;
+    /// Publishes a segmented upload from its validated part starts.
+    async fn complete_upload_parts(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<PublishOutcome>;
     /// The extent rows of the upload's current parts, ordered by part
     /// number and, within a part, in body order; at most `limit` of them.
     async fn upload_extents(&self, t: &UploadTarget<'_>, limit: u32) -> Result<Vec<PartExtent>>;
+    /// The same rows limited to the inclusive interval of part numbers.
+    async fn upload_extents_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtent>>;
     /// How many extents the upload holds under part numbers other than
     /// `except`. A count without a guard: Complete decides for real.
     async fn upload_extents_held(&self, upload: &UploadId, except: u16) -> Result<u64>;

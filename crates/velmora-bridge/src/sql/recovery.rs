@@ -128,20 +128,24 @@ pub(super) async fn upload_extents<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
     limit: u32,
+    between: Option<(u16, u16)>,
 ) -> Result<Vec<PartExtent>> {
-    let sql = UPLOAD_EXTENTS;
-    let rows = c
-        .sql
-        .query(
-            sql,
-            &[
-                text(t.id.as_str()),
-                text(t.bucket.as_str()),
-                text(t.key),
-                SqlValue::Int(i64::from(limit)),
-            ],
-        )
-        .await?;
+    let mut params = vec![
+        text(t.id.as_str()),
+        text(t.bucket.as_str()),
+        text(t.key),
+        SqlValue::Int(i64::from(limit)),
+    ];
+    let sql = if let Some((first, last)) = between {
+        params.extend([
+            SqlValue::Int(i64::from(first)),
+            SqlValue::Int(i64::from(last)),
+        ]);
+        UPLOAD_EXTENTS_BETWEEN
+    } else {
+        UPLOAD_EXTENTS
+    };
+    let rows = c.sql.query(sql, &params).await?;
     rows.into_iter()
         .map(|mut row| {
             if row.len() < 2 {
@@ -178,19 +182,24 @@ const RAISE_TOMBSTONE: &str =
 
 const DELETE_POINTER: &str = "DELETE FROM objects WHERE bucket_id = ?1 AND key = ?2";
 
-const UPLOAD_EXTENTS: &str = concat!(
-    "SELECT p.part_number, p.piece, ",
-    extent_cols!(),
-    " FROM \
-           (SELECT part_number, 0 AS piece, extent_id FROM upload_parts WHERE upload_id = ?1 \
-            UNION ALL \
-            SELECT part_number, piece, extent_id FROM upload_part_extents \
-             WHERE upload_id = ?1) p \
-         JOIN extents ON extents.id = p.extent_id \
-         WHERE extents.bucket_id = ?2 AND EXISTS \
-           (SELECT 1 FROM uploads u WHERE u.id = ?1 AND u.bucket_id = ?2 AND u.key = ?3) \
-         ORDER BY p.part_number, p.piece LIMIT ?4"
-);
+macro_rules! upload_extents {
+    ($range:literal) => {
+        concat!(
+            "SELECT p.part_number, p.piece, ", extent_cols!(), " FROM \
+                (SELECT part_number, 0 AS piece, extent_id FROM upload_parts WHERE upload_id = ?1",
+            $range,
+            " UNION ALL SELECT part_number, piece, extent_id FROM upload_part_extents WHERE upload_id = ?1",
+            $range,
+            ") p JOIN extents ON extents.id = p.extent_id \
+             WHERE extents.bucket_id = ?2 AND EXISTS \
+               (SELECT 1 FROM uploads u WHERE u.id = ?1 AND u.bucket_id = ?2 AND u.key = ?3) \
+             ORDER BY p.part_number, p.piece LIMIT ?4"
+        )
+    };
+}
+
+const UPLOAD_EXTENTS: &str = upload_extents!("");
+const UPLOAD_EXTENTS_BETWEEN: &str = upload_extents!(" AND part_number BETWEEN ?5 AND ?6");
 
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<Stmt> {
@@ -200,5 +209,6 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (RAISE_TOMBSTONE_PG, "TTT"),
         (DELETE_POINTER, "TT"),
         (UPLOAD_EXTENTS, "TTTI"),
+        (UPLOAD_EXTENTS_BETWEEN, "TTTIII"),
     ])
 }
