@@ -1381,9 +1381,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn safety_copy_written(&self, extent: &ExtentId) -> Result<()> {
         hot::safety_copy_written(self, extent).await
     }
-    async fn safety_copy_seen(&self, extent: &ExtentId) -> Result<()> {
-        hot::safety_copy_seen(self, extent).await
-    }
     async fn evict_rule_seen(&self) -> Result<Option<String>> {
         hot::evict_rule_seen(self).await
     }

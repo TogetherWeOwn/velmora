@@ -1081,18 +1081,6 @@ pub(crate) enum FillStore {
     Safety,
 }
 
-/// How far the R2 write of a cold fill got.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum FillWrite {
-    /// No write was sent: the store holds what it held before.
-    #[default]
-    NotSent,
-    /// A write was sent and its result is not known: it may land.
-    Sent(FillStore),
-    /// The store confirmed the write.
-    Stored(FillStore),
-}
-
 /// Result of a cold read of one extent from Usenet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColdFetch {
@@ -2815,15 +2803,16 @@ where
     /// A released extent that no longer qualifies is filled directly in
     /// SAFETY. The caller reads from the store that accepted the fill.
     ///
-    /// `wrote` follows the write, also for a caller that stops waiting.
+    /// `stored` is set as soon as the store confirms the write, so a
+    /// caller that stops waiting for the counts still learns of it.
     pub(crate) async fn cache_fill(
         &self,
         extent: &ExtentRow,
         cipher: Vec<u8>,
-        wrote: &Cell<FillWrite>,
+        stored: &Cell<Option<FillStore>>,
     ) -> Result<FillStore> {
-        if let FillStore::Safety = self.fill_store(extent) {
-            self.fill_safety_copy(extent, cipher, wrote).await?;
+        if self.unreleasable_now(extent) {
+            self.fill_safety_copy(extent, cipher, stored).await?;
             return Ok(FillStore::Safety);
         }
         let meta = BlobMeta {
@@ -2833,22 +2822,12 @@ where
         };
         let count = || self.catalog.record_cache_fill(&extent.id, self.clock.now());
         count().await?;
-        wrote.set(FillWrite::Sent(FillStore::Cache));
         self.cache
             .put(&extent.id.cache_key(), cipher, &meta)
             .await?;
-        wrote.set(FillWrite::Stored(FillStore::Cache));
+        stored.set(Some(FillStore::Cache));
         count().await?;
         Ok(FillStore::Cache)
-    }
-
-    /// The store a verified cold fill of `extent` is written to.
-    pub(crate) fn fill_store(&self, extent: &ExtentRow) -> FillStore {
-        if self.unreleasable_now(extent) {
-            FillStore::Safety
-        } else {
-            FillStore::Cache
-        }
     }
 
     /// Released, and not releasable by its evidence under the rule that
@@ -2873,7 +2852,7 @@ where
         &self,
         extent: &ExtentRow,
         cipher: Vec<u8>,
-        wrote: &Cell<FillWrite>,
+        stored: &Cell<Option<FillStore>>,
     ) -> Result<()> {
         let key = extent.id.safety_key();
         let written = async {
@@ -2884,9 +2863,8 @@ where
                 extent: &extent.id,
                 cipher_sha256: &extent.cipher_sha256,
             };
-            wrote.set(FillWrite::Sent(FillStore::Safety));
             self.safety.put(&key, cipher, &meta).await?;
-            wrote.set(FillWrite::Stored(FillStore::Safety));
+            stored.set(Some(FillStore::Safety));
             self.catalog
                 .gc_enqueue_scrub_safety(&extent.id, self.clock.now())
                 .await?;
@@ -2947,8 +2925,8 @@ where
             ColdFetch::Filled(cipher) => {
                 // Verified already: a cache that does not take the copy
                 // does not fail the read.
-                let wrote = Cell::default();
-                let _ = self.cache_fill(extent, cipher.clone(), &wrote).await;
+                let stored = Cell::default();
+                let _ = self.cache_fill(extent, cipher.clone(), &stored).await;
                 Ok(ColdFetch::Filled(cipher))
             }
             other => Ok(other),

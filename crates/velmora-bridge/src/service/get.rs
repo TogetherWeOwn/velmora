@@ -27,7 +27,7 @@ use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
-    FillStore, FillWrite, COLD_WAIT_MS,
+    FillStore, COLD_WAIT_MS,
 };
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
@@ -176,7 +176,6 @@ struct Piece {
 }
 
 /// Why a piece could not be produced.
-#[derive(Clone, Copy)]
 enum ReadFail {
     /// Out of byte budget or provider slots, or interrupted: `503 SlowDown`.
     Busy(Stage),
@@ -1432,6 +1431,10 @@ fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>
     }
 }
 
+/// Where the R2 write of one cold fill landed, once the store confirmed
+/// it.
+type StoredFill = Rc<Cell<Option<FillStore>>>;
+
 /// Keeps provider connections for the next cold extent. Each piece is
 /// read from R2, after a verified fill when both R2 tiers missed.
 struct Cold<'b, C, B, N, J, K, T>
@@ -1457,10 +1460,10 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
-    /// How far the last R2 write of a fill of this body got, by extent.
-    /// Kept by the fill as it goes, so a fill that was dropped still
-    /// tells what it stored.
-    writes: Rc<RefCell<HashMap<String, Rc<Cell<FillWrite>>>>>,
+    /// The store that confirmed a fill of this body, by extent. Set by
+    /// the fill as soon as the store answers, so a fill that was dropped
+    /// still tells what it stored.
+    stored: Rc<RefCell<HashMap<String, StoredFill>>>,
 }
 
 /// How many times a body that has begun waits
@@ -1516,7 +1519,7 @@ where
             mid: false,
             measure: false,
             no_cold_fill: false,
-            writes: Rc::default(),
+            stored: Rc::default(),
         }
     }
 
@@ -1655,13 +1658,13 @@ where
                 // made again (taken back from a stalled reader, or a
                 // prefetch that was dropped).
                 let stored = self
-                    .writes
+                    .stored
                     .borrow()
                     .get(extent.id.as_str())
-                    .map(|w| w.get());
+                    .and_then(|w| w.get());
                 R2Copies {
-                    cache: counted.cache || stored == Some(FillWrite::Stored(FillStore::Cache)),
-                    safety: counted.safety || stored == Some(FillWrite::Stored(FillStore::Safety)),
+                    cache: counted.cache || stored == Some(FillStore::Cache),
+                    safety: counted.safety || stored == Some(FillStore::Safety),
                 }
             });
         let (first, skipped) = stores(extent.safety_state, copies);
@@ -1677,96 +1680,17 @@ where
             return Err(ReadFail::ColdUnavailable(Stage::R2));
         }
         let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
-        let cold_fail = match cold {
-            Err(fail) => fail,
-            Ok(Prepared::Fill(fill)) => {
-                return Ok(Prepared::Fill(
-                    self.or_uncounted(bucket, piece, span, skipped, fill),
-                ));
-            }
-            warm => return warm,
+        let Err(cold_fail) = cold else {
+            return cold;
         };
-        // A copy the catalogue does not count still serves a read that
-        // the cold path could not.
+        // This attempt sent no write. A copy the catalogue does not count
+        // still serves a read the cold path could not.
         match self.warm(bucket, piece, span, &skipped).await {
             Ok(held) => {
                 self.hang_up().await;
                 Ok(Prepared::Warm(held))
             }
             Err(_) => Err(cold_fail),
-        }
-    }
-
-    /// `fill`, or when it fails, the piece from a store in `skipped`
-    /// other than one the fill sent a write to: a write whose result was
-    /// not confirmed is never read back. Both within [`COLD_FILL_MS`] of
-    /// the start, as the fill alone is, so the provider connections the
-    /// body keeps do not outlive their permits while the fallback runs.
-    fn or_uncounted<'p>(
-        &self,
-        bucket: &'p Bucket,
-        piece: &'p Piece,
-        span: ByteSpan,
-        skipped: Vec<bool>,
-        fill: LocalBoxFuture<'p, Item>,
-    ) -> LocalBoxFuture<'p, Item>
-    where
-        'b: 'p,
-    {
-        let bridge = self.bridge;
-        if skipped.is_empty() {
-            return fill;
-        }
-        let wrote = self.writes.borrow().get(piece.extent.id.as_str()).cloned();
-        let (room, spent, stamp) = (
-            Rc::clone(&self.room),
-            Rc::clone(&self.spent),
-            !self.no_cold_fill,
-        );
-        let either = async move {
-            let fail = match fill.await {
-                Ok(held) => return Ok(held),
-                Err(fail) => fail,
-            };
-            let sent = match wrote.map(|w| w.get()) {
-                Some(FillWrite::Sent(store) | FillWrite::Stored(store)) => Some(store),
-                Some(FillWrite::NotSent) => None,
-                // Not known what the fill did: neither store is safe.
-                None => return Err(fail),
-            };
-            let skipped: Vec<bool> = skipped
-                .into_iter()
-                .filter(|&cache| {
-                    let store = if cache {
-                        FillStore::Cache
-                    } else {
-                        FillStore::Safety
-                    };
-                    sent != Some(store)
-                })
-                .collect();
-            let Ok(work) = room.charge_in_turn(span.len + piece.len).await else {
-                return Err(fail);
-            };
-            let found = from_r2(bridge, bucket, piece, span, &skipped, &spent).await;
-            let Some((plain, from_cache)) = found else {
-                return Err(fail);
-            };
-            let held = retain(&room, work, plain).ok_or(fail)?;
-            if stamp {
-                stamp_read(bridge, &piece.extent.id, from_cache).await;
-            }
-            Ok(held)
-        };
-        match bridge.budget.sleeper() {
-            Some(sleep) => async move {
-                match select(core::pin::pin!(either), sleep(COLD_FILL_MS)).await {
-                    Either::Left((item, _)) => item,
-                    Either::Right(_) => Err(ReadFail::ColdUnavailable(Stage::R2)),
-                }
-            }
-            .boxed_local(),
-            None => either.boxed_local(),
         }
     }
 
@@ -1943,13 +1867,13 @@ where
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
                     let measure = self.measure;
-                    let wrote = Rc::new(Cell::new(FillWrite::NotSent));
+                    let stored = Rc::new(Cell::new(None));
                     {
-                        let mut writes = self.writes.borrow_mut();
+                        let mut all = self.stored.borrow_mut();
                         let id = extent.id.as_str();
                         // A write this body already stored is not forgotten.
-                        if !matches!(writes.get(id).map(|w| w.get()), Some(FillWrite::Stored(_))) {
-                            writes.insert(id.to_owned(), Rc::clone(&wrote));
+                        if all.get(id).and_then(|w| w.get()).is_none() {
+                            all.insert(id.to_owned(), Rc::clone(&stored));
                         }
                     }
                     let fill = async move {
@@ -1964,7 +1888,7 @@ where
                         let store = Spent::time(
                             &bridge.clock,
                             &spent.put,
-                            bridge.cache_fill(extent, cipher, &wrote),
+                            bridge.cache_fill(extent, cipher, &stored),
                         )
                         .await
                         .map_err(|_| ReadFail::ColdUnavailable(Stage::R2))?;

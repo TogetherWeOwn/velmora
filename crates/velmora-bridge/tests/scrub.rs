@@ -5972,42 +5972,6 @@ async fn a_lost_extents_only_fill_under_the_cap_is_written_at_the_sighting() {
         .any(|a| a.starts_with("scrub-protect ") && a.contains(o.extent.as_str())));
 }
 
-/// The same sighting when an earlier protection wrote the safety copy
-/// but lost its count: the intact copy is counted, not written again, so
-/// a GET reads it without going to Usenet first.
-#[tokio::test(flavor = "current_thread")]
-async fn a_lost_extents_uncounted_safety_copy_is_counted_at_the_sighting() {
-    let w = world().await;
-    let o = w.released("a", 152).await;
-    let key = o.extent.safety_key();
-    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
-    w.advance_secs(95_040);
-    cache_only(&w, &o, "a").await;
-    let extent = w.rig.live(&w.bucket, "a").await.unwrap().1.remove(0);
-    let meta = BlobMeta {
-        bucket: &extent.bucket_id,
-        extent: &extent.id,
-        cipher_sha256: &extent.cipher_sha256,
-    };
-    w.bridge().safety.put(&key, cipher, &meta).await.unwrap();
-    let count = "SELECT hot_safety_bytes FROM extents WHERE id = ?1";
-    assert_eq!(w.scalar(count, &o.extent).await, "0");
-    let puts = w.bridge().safety.puts.borrow().len();
-    let seq = "SELECT evict_seq FROM extents WHERE id = ?1";
-    let listed = w.scalar(seq, &o.extent).await;
-    w.advance_secs(29 * DAY_SECS + 77_760);
-    w.hide(0, &o, 0).await;
-    w.hide(1, &o, 0).await;
-    assert_eq!(w.scrub().await.suspect, 1);
-    assert_eq!(w.bridge().safety.puts.borrow().len(), puts);
-    // An eviction listed before the sighting still finishes.
-    assert_eq!(w.scalar(seq, &o.extent).await, listed);
-    assert_eq!(
-        w.scalar(count, &o.extent).await,
-        extent.cipher_size.to_string()
-    );
-}
-
 /// A rule change that retires a counting backbone, with the tier under
 /// its cap and the fill 29.9 days old: the dispatcher's check sweeps the
 /// whole eviction order and writes the fill to the safety store. With the

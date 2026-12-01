@@ -232,14 +232,6 @@ const SAFETY_WRITTEN: &str = "UPDATE extents SET hot_safety_bytes = cipher_size,
     evict_seq = evict_seq + 1 \
     WHERE id = ?1 AND safety_state = 'released' AND hot_safety_bytes IN (0, cipher_size)";
 
-// A released extent's safety copy was found intact (by size and digest)
-// with no count, as a count lost after its write leaves it. Counted
-// without moving the sequence: an eviction under way still finishes, and
-// as it deletes both keys whatever the counts say, its finish zeroing the
-// count is right.
-const SAFETY_SEEN: &str = "UPDATE extents SET hot_safety_bytes = cipher_size \
-    WHERE id = ?1 AND safety_state = 'released' AND hot_safety_bytes = 0";
-
 // The fingerprint of the rule a promote-only sweep last covered the whole
 // eviction index under.
 const EVICT_RULE_SEEN: &str = "SELECT v FROM scan_cursors WHERE k = 'evict-rule'";
@@ -564,13 +556,6 @@ pub(super) async fn safety_copy_written<S: Sql>(
     extent: &ExtentId,
 ) -> Result<()> {
     c.sql.exec(SAFETY_WRITTEN, &[text(extent.as_str())]).await?;
-    Ok(())
-}
-
-/// The scrub found a released extent's safety copy intact in the store
-/// ([`SAFETY_SEEN`]).
-pub(super) async fn safety_copy_seen<S: Sql>(c: &SqlCatalog<S>, extent: &ExtentId) -> Result<()> {
-    c.sql.exec(SAFETY_SEEN, &[text(extent.as_str())]).await?;
     Ok(())
 }
 
