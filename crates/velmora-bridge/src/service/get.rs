@@ -1675,11 +1675,14 @@ where
             let written = bridge.fill_store(extent) == FillStore::Cache;
             skipped.retain(|&cache| cache != written);
         }
+        if skipped.is_empty() {
+            return Err(cold_fail);
+        }
+        // Nothing more is read from Usenet for this piece: its admission
+        // turn and sessions are not held over the R2 read.
+        self.hang_up().await;
         match self.warm(bucket, piece, span, &skipped).await {
-            Ok(held) => {
-                self.hang_up().await;
-                Ok(Prepared::Warm(held))
-            }
+            Ok(held) => Ok(Prepared::Warm(held)),
             Err(_) => Err(cold_fail),
         }
     }
@@ -1734,6 +1737,10 @@ where
         let (_, mut skipped) = self.plan(piece);
         let written = self.bridge.fill_store(&piece.extent) == FillStore::Cache;
         skipped.retain(|&cache| cache != written);
+        if skipped.is_empty() {
+            return Err(fail);
+        }
+        self.hang_up().await;
         match self.warm(bucket, piece, span, &skipped).await {
             Ok(held) => Ok(held),
             Err(_) => Err(fail),
