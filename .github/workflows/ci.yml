@@ -965,8 +965,6 @@ jobs:
     environment: production
     permissions:
       contents: read
-    outputs:
-      fresh: ${{ steps.fresh.outputs.fresh }}
     # One production deploy at a time; a running deploy is never cancelled.
     concurrency:
       group: deploy-production
@@ -1588,12 +1586,12 @@ jobs:
   deploy-alerts:
     name: deploy alerts (production)
     needs: [deploy]
-    if: needs.deploy.outputs.fresh == 'true'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
     concurrency:
-      group: deploy-production
+      group: deploy-alerts-production
       cancel-in-progress: false
     env:
       WRANGLER_SEND_METRICS: "false"
