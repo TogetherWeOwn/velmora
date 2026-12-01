@@ -362,7 +362,7 @@ test("heartbeat reports failure when an email cannot be sent", async () => {
     console.error = realErr;
   }
   assert.deepEqual(pinged, ["https://hb.example.invalid/x/fail"]);
-  assert.ok(logged.every((m) => !m.includes("@")), "no address in logs");
+  assert.deepEqual(logged, ["alert email failed: E_RECIPIENT_NOT_ALLOWED"]);
 });
 
 function req(body, token = "test-ingest-token") {

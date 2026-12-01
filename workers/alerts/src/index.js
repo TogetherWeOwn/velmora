@@ -78,7 +78,7 @@ export async function maybeSend(env, row, now, forMs) {
   } catch (e) {
     await store.unclaimSend(env.STATE, claim, now);
     // The code only: a provider message may name the recipient.
-    console.error(`alert email failed for ${row.key}: ${e?.code ?? e?.name ?? "error"}`);
+    console.error(`alert email failed: ${e?.code ?? e?.name ?? "error"}`);
     return "failed";
   }
 }
