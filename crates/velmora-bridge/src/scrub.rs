@@ -2138,7 +2138,7 @@ where
             Ok(Some(blob)) if blob.is(extent.cipher_size, &extent.cipher_sha256) => {
                 // Counted, in case the count after an earlier write
                 // failed: a GET reads only the copies that are counted.
-                let _ = self.catalog.safety_copy_written(&extent.id).await;
+                let _ = self.catalog.safety_copy_seen(&extent.id).await;
                 return;
             }
             Ok(_) => {}

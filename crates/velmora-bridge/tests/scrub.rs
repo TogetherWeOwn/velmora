@@ -5993,11 +5993,15 @@ async fn a_lost_extents_uncounted_safety_copy_is_counted_at_the_sighting() {
     let count = "SELECT hot_safety_bytes FROM extents WHERE id = ?1";
     assert_eq!(w.scalar(count, &o.extent).await, "0");
     let puts = w.bridge().safety.puts.borrow().len();
+    let seq = "SELECT evict_seq FROM extents WHERE id = ?1";
+    let listed = w.scalar(seq, &o.extent).await;
     w.advance_secs(29 * DAY_SECS + 77_760);
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
     assert_eq!(w.scrub().await.suspect, 1);
     assert_eq!(w.bridge().safety.puts.borrow().len(), puts);
+    // An eviction listed before the sighting still finishes.
+    assert_eq!(w.scalar(seq, &o.extent).await, listed);
     assert_eq!(
         w.scalar(count, &o.extent).await,
         extent.cipher_size.to_string()

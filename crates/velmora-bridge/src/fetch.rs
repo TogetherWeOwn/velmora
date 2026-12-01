@@ -6,6 +6,8 @@
 //! decoded, and compared with the SHA-256 stored in its plan row before
 //! anything uses its bytes.
 
+use core::cell::Cell;
+
 use futures_util::future::{join_all, select, Either, LocalBoxFuture};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora::rs::{reconstruct, DataShard, ParityShard};
@@ -1077,6 +1079,18 @@ pub fn cold_poll_ms(seed: u64) -> u32 {
 pub(crate) enum FillStore {
     Cache,
     Safety,
+}
+
+/// How far the R2 write of a cold fill got.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FillWrite {
+    /// No write was sent: the store holds what it held before.
+    #[default]
+    NotSent,
+    /// A write was sent and its result is not known: it may land.
+    Sent(FillStore),
+    /// The store confirmed the write.
+    Stored(FillStore),
 }
 
 /// Result of a cold read of one extent from Usenet.
@@ -2800,13 +2814,16 @@ where
     ///
     /// A released extent that no longer qualifies is filled directly in
     /// SAFETY. The caller reads from the store that accepted the fill.
+    ///
+    /// `wrote` follows the write, also for a caller that stops waiting.
     pub(crate) async fn cache_fill(
         &self,
         extent: &ExtentRow,
         cipher: Vec<u8>,
+        wrote: &Cell<FillWrite>,
     ) -> Result<FillStore> {
         if let FillStore::Safety = self.fill_store(extent) {
-            self.fill_safety_copy(extent, cipher).await?;
+            self.fill_safety_copy(extent, cipher, wrote).await?;
             return Ok(FillStore::Safety);
         }
         let meta = BlobMeta {
@@ -2816,9 +2833,11 @@ where
         };
         let count = || self.catalog.record_cache_fill(&extent.id, self.clock.now());
         count().await?;
+        wrote.set(FillWrite::Sent(FillStore::Cache));
         self.cache
             .put(&extent.id.cache_key(), cipher, &meta)
             .await?;
+        wrote.set(FillWrite::Stored(FillStore::Cache));
         count().await?;
         Ok(FillStore::Cache)
     }
@@ -2850,7 +2869,12 @@ where
     /// write-ahead intent, with the collection guard after it, and
     /// counted. The verified body is the same immutable extent even if
     /// two fills race, so its PUT does not need a separate identity probe.
-    async fn fill_safety_copy(&self, extent: &ExtentRow, cipher: Vec<u8>) -> Result<()> {
+    async fn fill_safety_copy(
+        &self,
+        extent: &ExtentRow,
+        cipher: Vec<u8>,
+        wrote: &Cell<FillWrite>,
+    ) -> Result<()> {
         let key = extent.id.safety_key();
         let written = async {
             let until = self.clock.now().plus_ms(crate::jobtable::JOB_MAX_AGE_MS);
@@ -2860,7 +2884,9 @@ where
                 extent: &extent.id,
                 cipher_sha256: &extent.cipher_sha256,
             };
+            wrote.set(FillWrite::Sent(FillStore::Safety));
             self.safety.put(&key, cipher, &meta).await?;
+            wrote.set(FillWrite::Stored(FillStore::Safety));
             self.catalog
                 .gc_enqueue_scrub_safety(&extent.id, self.clock.now())
                 .await?;
@@ -2921,7 +2947,8 @@ where
             ColdFetch::Filled(cipher) => {
                 // Verified already: a cache that does not take the copy
                 // does not fail the read.
-                let _ = self.cache_fill(extent, cipher.clone()).await;
+                let wrote = Cell::default();
+                let _ = self.cache_fill(extent, cipher.clone(), &wrote).await;
                 Ok(ColdFetch::Filled(cipher))
             }
             other => Ok(other),

@@ -2126,6 +2126,11 @@ pub trait Catalog {
     async fn safety_copy_written(&self, _extent: &ExtentId) -> Result<()> {
         Ok(())
     }
+    /// A released extent's safety copy was found intact: it is counted if
+    /// it was not, without moving the eviction sequence.
+    async fn safety_copy_seen(&self, _extent: &ExtentId) -> Result<()> {
+        Ok(())
+    }
     /// The fingerprint of the eviction rule the last full promote-only
     /// sweep covered, if any.
     async fn evict_rule_seen(&self) -> Result<Option<String>> {
