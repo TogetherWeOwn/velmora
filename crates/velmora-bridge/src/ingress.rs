@@ -29,6 +29,7 @@
 //! trusted transport and the handler passes `https = true` to SigV4.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
 
@@ -42,9 +43,11 @@ use velmora_s3_proto::{is_aws_chunked, DecodedUpload, ErrorCode, UploadValidator
 
 use crate::config::BridgeConfig;
 use crate::crypto::{ExtentSealer, SealedStream};
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{
+    BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, READ_PERMIT_SECS,
+};
 use crate::service::{classify, preflight_bucket, ActualRequest, Route};
-use crate::types::{Body, BridgeError, ByteStream, Method, S3Request, S3Response};
+use crate::types::{Body, BridgeError, ByteStream, Method, S3Request, S3Response, UnixMs};
 
 /// How long a request may wait for budget before `503 SlowDown`.
 pub const CHARGE_WAIT_MS: u32 = 20_000;
@@ -751,14 +754,81 @@ struct BudgetState {
     /// first.
     waiting: RefCell<Vec<Listed>>,
     /// Admission for cold reads when one read can take the provider pool.
-    cold_reader: Cell<bool>,
+    cold_reader: RefCell<ColdReadAdmission>,
 }
 
-pub(crate) struct ColdReadTurn<'a>(&'a Cell<bool>);
+const COLD_TURN_MS: i64 = READ_PERMIT_SECS as i64 * 1000;
+
+#[derive(Debug, Default)]
+struct ColdReadAdmission {
+    holder: Option<(u64, UnixMs)>,
+    waiting: VecDeque<(u64, UnixMs)>,
+}
+
+impl ColdReadAdmission {
+    fn expire(&mut self, now: UnixMs) {
+        // A terminated Worker request may never run Drop.
+        self.waiting.retain(|&(_, deadline)| now < deadline);
+        if self.holder.is_some_and(|(_, expires)| now >= expires) {
+            self.holder = None;
+        }
+    }
+}
+
+pub(crate) struct ColdReadWait<'a> {
+    admission: &'a RefCell<ColdReadAdmission>,
+    id: u64,
+}
+
+impl<'a> ColdReadWait<'a> {
+    pub(crate) fn try_enter(&self, now: UnixMs) -> Option<ColdReadTurn<'a>> {
+        let mut state = self.admission.borrow_mut();
+        state.expire(now);
+        if state.holder.is_some() || !state.waiting.front().is_some_and(|&(id, _)| id == self.id) {
+            return None;
+        }
+        state.waiting.pop_front();
+        state.holder = Some((self.id, now.plus_ms(COLD_TURN_MS)));
+        Some(ColdReadTurn {
+            admission: self.admission,
+            id: self.id,
+        })
+    }
+}
+
+impl Drop for ColdReadWait<'_> {
+    fn drop(&mut self) {
+        self.admission
+            .borrow_mut()
+            .waiting
+            .retain(|&(id, _)| id != self.id);
+    }
+}
+
+pub(crate) struct ColdReadTurn<'a> {
+    admission: &'a RefCell<ColdReadAdmission>,
+    id: u64,
+}
+
+impl ColdReadTurn<'_> {
+    /// Renew at an extent boundary only if another request is not queued.
+    pub(crate) fn renew_if_uncontended(&self, now: UnixMs) -> bool {
+        let mut state = self.admission.borrow_mut();
+        state.expire(now);
+        if state.waiting.is_empty() && state.holder.is_some_and(|(id, _)| id == self.id) {
+            state.holder = Some((self.id, now.plus_ms(COLD_TURN_MS)));
+            return true;
+        }
+        false
+    }
+}
 
 impl Drop for ColdReadTurn<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        let mut state = self.admission.borrow_mut();
+        if state.holder.is_some_and(|(id, _)| id == self.id) {
+            state.holder = None;
+        }
     }
 }
 
@@ -912,7 +982,7 @@ impl ByteBudget {
                 pressure: Cell::new(Pressure::default()),
                 next_wait: Cell::new(0),
                 waiting: RefCell::new(Vec::new()),
-                cold_reader: Cell::new(false),
+                cold_reader: RefCell::default(),
             }),
             sleeper: None,
             spawner: None,
@@ -936,7 +1006,7 @@ impl ByteBudget {
                 pressure: Cell::new(Pressure::default()),
                 next_wait: Cell::new(0),
                 waiting: RefCell::new(Vec::new()),
-                cold_reader: Cell::new(false),
+                cold_reader: RefCell::default(),
             }),
             sleeper: self.sleeper,
             spawner: self.spawner,
@@ -975,12 +1045,10 @@ impl ByteBudget {
         self.state.capacity
     }
 
-    pub(crate) fn try_cold_read_turn(&self) -> Option<ColdReadTurn<'_>> {
-        let held = &self.state.cold_reader;
-        if held.replace(true) {
-            return None;
-        }
-        Some(ColdReadTurn(held))
+    pub(crate) fn wait_for_cold_read_turn(&self, id: u64, deadline: UnixMs) -> ColdReadWait<'_> {
+        let admission = &self.state.cold_reader;
+        admission.borrow_mut().waiting.push_back((id, deadline));
+        ColdReadWait { admission, id }
     }
 
     /// The limit of what background jobs charge
@@ -1319,6 +1387,51 @@ impl Drop for Charge {
 #[cfg(test)]
 mod charge_tests {
     use super::*;
+
+    #[test]
+    fn a_cold_read_turn_expires_when_its_holder_is_never_dropped() {
+        let budget = ByteBudget::new(100);
+        let start = UnixMs::ZERO;
+        let deadline = start.plus_ms(3 * COLD_TURN_MS);
+        let first = budget.wait_for_cold_read_turn(1, deadline);
+        core::mem::forget(first.try_enter(start).unwrap());
+
+        let second = budget.wait_for_cold_read_turn(2, deadline);
+        assert!(second.try_enter(start.plus_ms(COLD_TURN_MS - 1)).is_none());
+        let expired = second.try_enter(start.plus_ms(COLD_TURN_MS)).unwrap();
+        let third = budget.wait_for_cold_read_turn(3, deadline);
+        let next = third.try_enter(start.plus_ms(2 * COLD_TURN_MS)).unwrap();
+        drop(expired);
+
+        let observer = budget.wait_for_cold_read_turn(4, deadline);
+        assert!(observer
+            .try_enter(start.plus_ms(2 * COLD_TURN_MS))
+            .is_none());
+        drop(next);
+        assert!(observer
+            .try_enter(start.plus_ms(2 * COLD_TURN_MS))
+            .is_some());
+    }
+
+    #[test]
+    fn a_waiting_cold_read_goes_first_after_the_previous_holder_yields() {
+        let budget = ByteBudget::new(100);
+        let start = UnixMs::ZERO;
+        let deadline = start.plus_ms(3 * COLD_TURN_MS);
+        let first = budget.wait_for_cold_read_turn(1, deadline);
+        let holder = first.try_enter(start).unwrap();
+        let abandoned = budget.wait_for_cold_read_turn(2, start.plus_ms(1));
+        core::mem::forget(abandoned);
+        let peer = budget.wait_for_cold_read_turn(3, deadline);
+        let now = start.plus_ms(1);
+        assert!(!holder.renew_if_uncontended(now));
+        drop(holder);
+
+        let returning = budget.wait_for_cold_read_turn(4, deadline);
+        assert!(returning.try_enter(now).is_none());
+        drop(peer.try_enter(now).unwrap());
+        assert!(returning.try_enter(now).is_some());
+    }
 
     #[test]
     fn splitting_a_charge_keeps_the_same_request_and_budget_totals() {

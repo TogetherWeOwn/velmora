@@ -1599,17 +1599,26 @@ where
         // If one read can take the entire configured pool, queue
         // alongside local peers before reserving memory or trying
         // the global provider permits.
+        if narrow_pool
+            && self
+                .read_turn
+                .as_ref()
+                .is_some_and(|turn| !turn.renew_if_uncontended(bridge.clock.now()))
+        {
+            self.hang_up().await;
+        }
         if narrow_pool && self.read_turn.is_none() {
             let busy = || ReadFail::ColdBusy(Stage::SlotWait);
             let deadline = first_eligible_at.plus_ms(i64::from(COLD_WAIT_MS));
+            let waiting = bridge.budget.wait_for_cold_read_turn(waiter, deadline);
             let mut left = COLD_WAIT_MS;
             loop {
-                if let Some(turn) = bridge.budget.try_cold_read_turn() {
+                let now = bridge.clock.now();
+                if let Some(turn) = waiting.try_enter(now) {
                     self.read_turn = Some(turn);
                     break;
                 }
                 let sleep = room.sleeper().ok_or_else(busy)?;
-                let now = bridge.clock.now();
                 let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
                     return Err(busy());
                 };

@@ -3041,6 +3041,73 @@ async fn cold_ranges_queue_when_one_read_can_take_all_provider_slots() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_cold_body_yields_at_the_next_extent_to_a_waiting_range() {
+    let started = Rc::new(tokio::sync::Notify::new());
+    let peer_queued = Rc::new(tokio::sync::Notify::new());
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let peer_queued = Rc::clone(&peer_queued);
+        Rc::new(move |ms| {
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            if (first..=first + velmora_bridge::fetch::COLD_JITTER_MS).contains(&ms) {
+                peer_queued.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = cold_rig_with(2, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let parts = [pattern(53, 300_000), pattern(54, 300_000)];
+    cold_parts(&cold, "multi", &parts, &[], &[]).await;
+    let peer = pattern(55, 300_000);
+    let peer_extent = cold.put_and_post("peer.bin", &peer).await;
+    evict(rig, &peer_extent).await;
+
+    nntp_support::before_body({
+        let started = Rc::clone(&started);
+        let peer_queued = Rc::clone(&peer_queued);
+        let began = Cell::new(false);
+        move |_, _| {
+            if began.replace(true) {
+                return None;
+            }
+            started.notify_one();
+            let peer_queued = Rc::clone(&peer_queued);
+            Some(Box::pin(async move { peer_queued.notified().await }))
+        }
+    });
+
+    let body_done = Cell::new(false);
+    let body_get = async {
+        let response = get(rig, &cold.signer, "multi", &[]).await;
+        body_done.set(true);
+        response
+    };
+    let peer_get = async {
+        started.notified().await;
+        let response = get_range(rig, &cold.signer, "peer.bin", "bytes=0-9").await;
+        (response, body_done.get())
+    };
+    let (a, (b, body_completed_first)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join(body_get, peer_get),
+    )
+    .await
+    .expect("both downloads should finish");
+
+    a.expect(200);
+    b.expect(206);
+    assert_eq!(a.body, parts.concat());
+    assert_eq!(b.body, peer[..10]);
+    assert!(
+        !body_completed_first,
+        "the body kept the turn across extents"
+    );
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert_eq!(rig.bridge.nntp.live(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
