@@ -3901,6 +3901,34 @@ async fn anything_saved_of_the_sweep_is_safe() {
     assert!(w.e2.log.borrow().iter().all(|l| !l.contains("rc/")));
 }
 
+/// A wait that something else saved is believed only when it names an
+/// article plan: no other name is ever asked for over there, and the
+/// record is read and sent after its plans as if nothing were saved.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_wait_that_names_no_plan_is_not_asked_for() {
+    let key = generation(600_000, "_a");
+    let long = format!("m/art/{}", "y".repeat(2 * 1024));
+    for plan in ["m/tk/k_secret", "m/g_001a318532840_b", long.as_str()] {
+        let w = World::new();
+        w.generation(&key, &["x_1"]).await;
+        w.record("m/art/x_1", b"plan").await;
+        let marker = BTreeMap::from([(format!("w:{key}\n{plan}"), 0u32)]);
+        w.raw(SWEEP_KEY, serde_json::to_vec(&marker).unwrap()).await;
+        let counts = w.pass().await;
+        let shown = &plan[..plan.len().min(20)];
+        assert_eq!((counts.copied, counts.pending), (2, 0), "{shown}");
+        assert!(put_at(w.e2, "m/art/x_1") < put_at(w.e2, &key), "{shown}");
+        let asked = w.e2.log.borrow().clone();
+        assert!(
+            asked
+                .iter()
+                .all(|l| !l.contains("tk/") && !l.contains("yyyy")),
+            "{shown}"
+        );
+        assert_eq!(known(&w).await, "{}", "{shown}");
+    }
+}
+
 /// What is saved of the sweep is bounded, and a record that is not
 /// fresh any more is dropped from it.
 #[tokio::test(flavor = "current_thread")]

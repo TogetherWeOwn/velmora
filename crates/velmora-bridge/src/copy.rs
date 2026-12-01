@@ -760,7 +760,7 @@ impl Known {
     fn waiting(&self, key: &str) -> Option<&str> {
         let prefix = wait_prefix(key);
         let (entry, _) = self.plans.range(prefix.clone()..).next()?;
-        entry.strip_prefix(&prefix)
+        entry.strip_prefix(&prefix).filter(|plan| plan_name(plan))
     }
 
     /// Keeps that the record at `key` is held back for the article plan
@@ -809,6 +809,25 @@ fn wait_prefix(key: &str) -> String {
 /// record waits for.
 fn waiting_record(entry: &str) -> Option<&str> {
     Some(entry.strip_prefix(WAIT_PREFIX)?.split_once('\n')?.0)
+}
+
+/// Whether `key` can be the name of an article plan of one of the two
+/// layouts a plan is looked for under: only such a name is ever asked
+/// for over there. What is saved of the sweep may have been written by
+/// something else.
+fn plan_name(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES
+        && record_name(key).is_some_and(|n| n.kind == RecordKind::ArticlePlan)
+        && other_plan_key(key).is_some()
+}
+
+/// Whether an entry of [`SWEEP_KEY`] is a wait that can be believed: of
+/// a generation record, for a plan name.
+fn valid_wait(entry: &str) -> bool {
+    entry
+        .strip_prefix(WAIT_PREFIX)
+        .and_then(|rest| rest.split_once('\n'))
+        .is_some_and(|(record, plan)| generation(record) && plan_name(plan))
 }
 
 /// How a phase stopped.
@@ -1654,6 +1673,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .destination_tag()
             .is_none_or(|tag| saved.remove(&tag) == Some(0));
         let before = saved.len();
+        // A wait that names no plan is dropped: the record is read again.
+        saved.retain(|entry, _| !entry.starts_with(WAIT_PREFIX) || valid_wait(entry));
         known.plans = held::retain(saved, span.since, parallel, matches);
         known.changed = !matches || known.plans.len() < before;
     }
@@ -1672,7 +1693,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             known.plans.insert(tag, 0);
         }
         // Serializing strings and integers cannot fail.
-        let body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        let mut body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        if body.len() > SWEEP_BYTES {
+            // Too long to be read back: the waits go first, which only
+            // makes those records read again. Holds and counts stay.
+            known
+                .plans
+                .retain(|entry, _| !entry.starts_with(WAIT_PREFIX));
+            body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        }
         put_mark(self.safety, SWEEP_KEY, body).await.is_ok()
     }
 
@@ -1917,8 +1946,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
 
         let parallel = plans && self.remote.parallel_fresh();
-        for i in waiting {
-            counts.plan_blocked += 1;
+        for &i in &waiting {
             budget.timing.plan_waits += 1;
             if parallel {
                 self.remember_hold(known, &chunk[i].entry.key).await;
@@ -2093,6 +2121,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         outage |= all_down(asked, down);
 
+        // Only what this job finishes is counted: the next job counts the rest.
+        counts.plan_blocked += waiting.iter().filter(|&&i| i < finished).count() as u64;
         for (item, copied) in chunk.iter().zip(result).take(finished) {
             let copied = match item.what {
                 What::Young => {
