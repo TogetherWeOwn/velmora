@@ -800,16 +800,13 @@ pub struct KeyOwnership {
 }
 
 /// The catalogue rows that authorize one signed request
-/// ([`Catalog::authority`]).
-/// No `Debug`: the key row holds a wrapped secret.
+/// ([`Catalog::authority`]). No `Debug`: the key row holds a wrapped
+/// secret.
 #[derive(Default)]
 pub struct Authority {
     pub key: Option<AccessKeyRow>,
     pub bucket: Option<Bucket>,
     pub perm: Option<Perm>,
-    /// `Some` when the object's live generation was read with the rest:
-    /// `Some(None)` when the key has none.
-    pub generation: Option<Option<GenerationRow>>,
 }
 
 /// The catalogue, implemented once: `sql::SqlCatalog<S: Sql>`.
@@ -981,14 +978,11 @@ pub trait Catalog {
     /// What [`Self::access_key`], [`Self::bucket_by_name`] and
     /// [`Self::grant`] answer for one request: the active key; only with
     /// it, the bucket named `bucket` (none for an empty name); only with
-    /// both, the key's permission on it. With `object`, also the live
-    /// generation of that key in the bucket ([`Self::live_generation`]),
-    /// or `None` when it was not read.
+    /// both, the key's permission on it.
     ///
-    /// By default these are read in turn and no generation is read. A
-    /// catalogue may read them all with one statement.
-    async fn authority(&self, akid: &str, bucket: &str, object: Option<&str>) -> Result<Authority> {
-        let _ = object;
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn authority(&self, akid: &str, bucket: &str) -> Result<Authority> {
         let key = self.access_key(akid).await?;
         let bucket = match &key {
             Some(_) if !bucket.is_empty() => self.bucket_by_name(bucket).await?,
@@ -998,12 +992,7 @@ pub trait Catalog {
             Some(b) => self.grant(akid, &b.id).await?,
             None => None,
         };
-        Ok(Authority {
-            key,
-            bucket,
-            perm,
-            generation: None,
-        })
+        Ok(Authority { key, bucket, perm })
     }
     /// `true` while the key has a row, whatever its status.
     async fn access_key_exists(&self, akid: &str) -> Result<bool>;

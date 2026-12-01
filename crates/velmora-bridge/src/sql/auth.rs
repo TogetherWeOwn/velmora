@@ -7,7 +7,7 @@ use super::objects::{ms, text, Cols};
 use super::replay::guard_no_replay;
 use super::uploads::guarded;
 use super::SqlCatalog;
-use crate::ports::{GrantPut, Guard, Row, Sql, SqlValue};
+use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, BridgeError, Bucket, BucketId, KeyStatus, Perm, Result, UnixMs,
 };
@@ -271,6 +271,46 @@ impl<S: Sql> SqlCatalog<S> {
     }
 }
 
+/// See [`crate::ports::Catalog::authority`]: one statement, so one round
+/// trip and one snapshot for what a signed request is authorized by.
+pub(super) async fn authority<S: Sql>(
+    c: &SqlCatalog<S>,
+    akid: &str,
+    bucket: &str,
+) -> Result<Authority> {
+    let rows = c.sql.query(AUTHORITY, &[text(akid), text(bucket)]).await?;
+    let mut rows = rows.into_iter();
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+        return Err(BridgeError::Sql("authority: row count".into()));
+    };
+    if row.len() != AUTHORITY_WIDTH {
+        return Err(BridgeError::Sql("authority: width".into()));
+    }
+    let perm = match row.pop() {
+        Some(SqlValue::Null) | None => None,
+        Some(value) => Some(Cols::new(vec![value]).parsed(Perm::parse)?),
+    };
+    let bucket = row.split_off(KEY_WIDTH);
+    // A joined row is there when its NOT NULL column is: the key's id (the
+    // join's own condition) and the bucket's name. Its columns are then
+    // decoded as the single lookups decode them.
+    let key = joined(row, 0).map(access_key_row).transpose()?;
+    let bucket = joined(bucket, 1).map(bucket_row).transpose()?;
+    // The statement reads a bucket only with the key and a permission only
+    // with both; anything else is a statement that does not do what it
+    // says, so nothing of it is used.
+    if (bucket.is_some() && key.is_none()) || (perm.is_some() && bucket.is_none()) {
+        return Err(BridgeError::Sql("authority: rows".into()));
+    }
+    Ok(Authority { key, bucket, perm })
+}
+
+/// The columns of a LEFT JOINed row, or `None` when the join found none:
+/// its NOT NULL column `at` is NULL.
+fn joined(cols: Row, at: usize) -> Option<Row> {
+    (!matches!(cols.get(at), None | Some(SqlValue::Null))).then_some(cols)
+}
+
 /// The key's permission on exactly this bucket. `None` without a grant,
 /// and for a disabled key.
 pub(super) async fn grant<S: Sql>(
@@ -452,6 +492,25 @@ const GUARD_NO_ACTIVE_INTERNAL_KEY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WH
     (SELECT 1 FROM access_keys WHERE principal = ?1 AND substr(access_key_id, 1, 4) = ?2 \
        AND status = 'active')";
 
+/// [`ACTIVE_KEY`], then [`BUCKET_BY_NAME`] only with that key and a
+/// nonempty name, then [`ACTIVE_GRANT`] only with both, joined. Each
+/// later lookup key is NULL unless the earlier row was found, so no index
+/// is searched for a row that the lookups in turn would not have read.
+const AUTHORITY: &str = "SELECT k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
+               k.status, k.created_at, \
+               b.id, b.name, b.owner, b.bdk_wrapped, b.kek_version, b.disposable, b.created_at, \
+               (SELECT gr.perm FROM grants gr \
+                 WHERE gr.access_key_id = CASE WHEN b.name IS NOT NULL THEN k.access_key_id END \
+                   AND gr.bucket_id = b.id) \
+             FROM (SELECT 1 AS one) q \
+             LEFT JOIN access_keys k ON k.access_key_id = ?1 AND k.status = 'active' \
+             LEFT JOIN buckets b \
+               ON b.name = CASE WHEN k.access_key_id IS NOT NULL AND ?2 <> '' THEN ?2 END";
+
+/// Columns of the key row, then of the key, bucket and permission.
+const KEY_WIDTH: usize = 6;
+const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
+
 const ACTIVE_GRANT: &str = "SELECT g.perm FROM grants g \
              JOIN access_keys k ON k.access_key_id = g.access_key_id \
              WHERE g.access_key_id = ?1 AND g.bucket_id = ?2 AND k.status = 'active'";
@@ -536,6 +595,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         #[cfg(feature = "tenancy-catalogue")]
         (GUARD_NO_ACTIVE_INTERNAL_KEY, "TT"),
         (ACTIVE_GRANT, "TT"),
+        (AUTHORITY, "TT"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
         (MARK_REVOKED_PG, "TI"),

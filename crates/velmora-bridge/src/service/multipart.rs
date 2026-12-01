@@ -454,7 +454,7 @@ where
         // the bucket and the grant are one catalogue read.
         let found = bridge
             .catalog
-            .authority(&akid, &target.bucket, None)
+            .authority(&akid, &target.bucket)
             .await
             .inspect_err(observed.on_error(Stage::Auth))?;
         if let Some(row) = found

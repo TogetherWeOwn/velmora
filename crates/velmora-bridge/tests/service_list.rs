@@ -635,9 +635,7 @@ async fn a_folder_of_150_subfolders_is_one_catalogue_query() {
          (of which a HEAD of a missing key, auth included: {} queries, {} rows, {} vm steps)",
         cost.queries, cost.rows, cost.vm_steps, auth.queries, auth.rows, auth.vm_steps
     );
-    // A HEAD reads the object's live generation with the key: its one
-    // query is what authentication costs a LIST.
-    let listing = cost.queries - auth.queries;
+    let listing = cost.queries - (auth.queries - 1);
     assert_eq!(listing, 1, "catalogue queries for the page itself");
     assert!(cost.rows < 200, "rows returned: {}", cost.rows);
     // The work does not grow with the 30 000 keys under the sub-folders:
@@ -816,7 +814,7 @@ async fn a_page_reads_in_step_with_max_keys() {
 
     sql.reset_read_stats();
     rig.head(&signer, BUCKET, "photos/none").await.expect(404);
-    let auth = sql.read_stats().queries;
+    let auth = sql.read_stats().queries - 1;
 
     let mut seen = Vec::new();
     let mut token: Option<String> = None;

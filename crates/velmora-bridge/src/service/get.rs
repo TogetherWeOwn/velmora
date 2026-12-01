@@ -20,7 +20,7 @@ use futures_util::stream::{self, Stream, StreamExt};
 use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 
 use super::common::{
-    authenticate_reading, internal, s3_error, stored_checksum, stored_headers, unavailable,
+    authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
 };
 use crate::config::{Maintenance, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
@@ -450,18 +450,15 @@ async fn plan<
     observed: &mut GetObservation,
 ) -> core::result::Result<Planned, S3Response> {
     observed.mark_stage(Stage::Auth);
-    let authed = authenticate_reading(bridge, &req, observed, true).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
     observed.mark_stage(Stage::Lookup);
-    let generation = match &authed.generation {
-        Some(generation) => generation.clone(),
-        None => bridge
-            .catalog
-            .live_generation(&bucket.id, key)
-            .await
-            .map_err(|e| lookup_failed(observed, &e))?,
-    }
-    .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
+    let generation = bridge
+        .catalog
+        .live_generation(&bucket.id, key)
+        .await
+        .map_err(|e| lookup_failed(observed, &e))?
+        .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
     // A live pointer is served only for the object it was asked for.
     if generation.bucket_id != bucket.id || generation.key != key {
         return Err(internal());

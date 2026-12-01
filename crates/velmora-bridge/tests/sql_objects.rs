@@ -1550,8 +1550,8 @@ async fn create_bucket_loses_when_the_name_is_taken() {
 }
 
 /// The one read of a signed request answers what `access_key`,
-/// `bucket_by_name`, `grant` and `live_generation` answer one by one,
-/// and nothing past a key that is not active or a bucket that is absent.
+/// `bucket_by_name` and `grant` answer one by one, and nothing past a key
+/// that is not active or a bucket that is absent.
 #[tokio::test(flavor = "current_thread")]
 async fn authority_reads_what_the_lookups_read_in_turn() {
     let fx = Fx::new();
@@ -1568,63 +1568,27 @@ async fn authority_reads_what_the_lookups_read_in_turn() {
         .unwrap();
     fx.cat.put_grant(key, &alpha.id, Perm::Rw).await.unwrap();
     fx.cat.put_grant(off, &alpha.id, Perm::Rw).await.unwrap();
-    fx.put(&alpha.id, "doc", T0).await;
-    let live = fx.cat.live_generation(&alpha.id, "doc").await.unwrap();
-    assert!(live.is_some());
 
-    let found = fx.cat.authority(key, "alpha", Some("doc")).await.unwrap();
+    let found = fx.cat.authority(key, "alpha").await.unwrap();
     assert!(found.key == fx.cat.access_key(key).await.unwrap());
     assert_eq!(found.bucket, Some(alpha.clone()));
     assert_eq!(found.perm, Some(Perm::Rw));
-    assert_eq!(found.generation, Some(live));
 
-    // A bucket without a grant; no generation asked for.
-    let found = fx.cat.authority(key, "beta", None).await.unwrap();
+    // A bucket without a grant; a bucket that is not there; no bucket.
+    let found = fx.cat.authority(key, "beta").await.unwrap();
     assert!(found.key.is_some());
-    assert_eq!((found.bucket, found.perm), (Some(beta.clone()), None));
-    assert_eq!(found.generation, None);
-
-    // An object that is not there; a bucket that is not there; no bucket.
-    let found = fx
-        .cat
-        .authority(key, "alpha", Some("absent"))
-        .await
-        .unwrap();
-    assert_eq!(found.generation, Some(None));
-    let found = fx.cat.authority(key, "nosuch", Some("doc")).await.unwrap();
+    assert_eq!((found.bucket, found.perm), (Some(beta), None));
+    let found = fx.cat.authority(key, "nosuch").await.unwrap();
     assert!(found.key.is_some());
     assert_eq!((found.bucket, found.perm), (None, None));
-    assert_eq!(found.generation, None);
-    let found = fx.cat.authority(key, "", None).await.unwrap();
+    let found = fx.cat.authority(key, "").await.unwrap();
     assert!(found.key.is_some() && found.bucket.is_none() && found.perm.is_none());
-
-    // The object is not looked at without a grant on the bucket ...
-    fx.put(&beta.id, "doc", T0).await;
-    let found = fx.cat.authority(key, "beta", Some("doc")).await.unwrap();
-    assert_eq!(found.generation, None);
-    // ... nor for a key of another principal, grant or not.
-    let stranger = AccessKeyRow {
-        principal: "stranger".into(),
-        ..access_key("AKVL00000000000000ST", KeyStatus::Active)
-    };
-    fx.cat.create_access_key(&stranger).await.unwrap();
-    fx.cat
-        .put_grant(&stranger.access_key_id, &alpha.id, Perm::Rw)
-        .await
-        .unwrap();
-    let found = fx
-        .cat
-        .authority(&stranger.access_key_id, "alpha", Some("doc"))
-        .await
-        .unwrap();
-    assert_eq!((found.perm, found.generation), (Some(Perm::Rw), None));
 
     // A disabled key and an unknown one read nothing at all.
     for akid in [off, "AKVL00000000000000NO"] {
-        let found = fx.cat.authority(akid, "alpha", Some("doc")).await.unwrap();
+        let found = fx.cat.authority(akid, "alpha").await.unwrap();
         assert!(found.key.is_none(), "{akid}");
         assert_eq!((found.bucket, found.perm), (None, None), "{akid}");
-        assert_eq!(found.generation, None, "{akid}");
     }
 }
 

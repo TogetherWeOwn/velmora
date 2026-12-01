@@ -181,7 +181,7 @@ async fn a_get_that_fails_logs_its_stage_variant_and_code() {
     let get = || signer.sign(rig.now(), Method::Get, &path(BUCKET, KEY), &[], &[], vec![]);
     let sql = &rig.bridge.catalog.sql;
 
-    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
+    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations", 0));
     let (resp, line) = logged(&rig, get()).await;
     resp.expect_error(500, "InternalError");
     assert_eq!(fields(&line), "stage=lookup err=Sql code=sql_other");

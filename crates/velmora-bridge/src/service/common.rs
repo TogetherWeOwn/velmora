@@ -347,9 +347,6 @@ pub(super) struct Authed {
     pub verified: VerifiedRequest,
     /// The addressed bucket; `None` only for the service root.
     pub bucket: Option<Bucket>,
-    /// The addressed object's live generation (`Some(None)`: none), when
-    /// it was read with the key ([`authenticate_reading`]).
-    pub generation: Option<Option<GenerationRow>>,
 }
 
 impl Authed {
@@ -501,28 +498,8 @@ where
     K: Kek,
     T: Clock,
 {
-    authenticate_reading(bridge, req, observed, false).await
-}
-
-/// [`authenticate_observed`] for a request that reads the addressed
-/// object: with `read_object`, [`Authed::generation`] is the object's live
-/// generation when the catalogue read it with the key.
-pub(super) async fn authenticate_reading<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-    observed: &mut RequestObservation,
-    read_object: bool,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault, read_object).await;
+    let authed = authenticate_inner(bridge, req, &fault).await;
     match &authed {
         Ok(auth) => observed.record_principal(&auth.verified.principal),
         Err(_) => match fault.get() {
@@ -551,7 +528,6 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
-    read_object: bool,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -610,7 +586,6 @@ where
         no_bucket: Cell::new(false),
     };
     let mut bucket = None;
-    let mut generation = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
@@ -634,20 +609,14 @@ where
         } else {
             false
         };
-        // The key, the bucket and the grant in one catalogue read, with the
-        // object's live generation when the caller reads one and the key
-        // may read it. Each part is used exactly as the lookup in turn
-        // would have answered it.
-        let object = target
-            .key
-            .as_deref()
-            .filter(|key| read_object && !key.is_empty());
+        // The key, the bucket and the grant in one catalogue read. Each part
+        // is used exactly as the lookup in turn would have answered it.
         let found = if revoked {
             crate::ports::Authority::default()
         } else {
             bridge
                 .catalog
-                .authority(&authority.akid, &target.bucket, object)
+                .authority(&authority.akid, &target.bucket)
                 .await
                 .map_err(|e| noted(fault, e))?
         };
@@ -670,8 +639,6 @@ where
             if let Some(b) = &bucket {
                 authority.foreign = !owned_by(b, &authority.principal);
                 authority.perm = found.perm;
-                // Checked against the bucket and key by the reader.
-                generation = found.generation;
             }
         }
     }
@@ -705,7 +672,6 @@ where
         headers,
         verified,
         bucket,
-        generation,
     })
 }
 
