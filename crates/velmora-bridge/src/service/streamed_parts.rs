@@ -27,6 +27,12 @@ pub(super) struct StoredPartSlice {
     pub(super) sealed: SealedStream,
 }
 
+pub(super) struct StoredPartSlices {
+    pub(super) slices: Vec<StoredPartSlice>,
+    pub(super) md5: [u8; 16],
+    pub(super) checksum_sha256: Option<String>,
+}
+
 /// Input, including any bytes beyond this slice's boundary. Move it
 /// from one R2 write to the next so decoding never restarts mid-part.
 struct PartBody {
@@ -155,7 +161,7 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
     lengths: UploadLengths,
     charge: Charge,
     validator: PartUploadValidator,
-) -> Result<(Vec<StoredPartSlice>, [u8; 16]), SliceError> {
+) -> Result<StoredPartSlices, SliceError> {
     if sink.slice_bytes == 0
         || lengths.decoded.div_ceil(sink.slice_bytes) != sink.ids.len() as u64
         || validator.decoded_length() != lengths.decoded
@@ -253,7 +259,12 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
     if !input.plain.is_empty() {
         return Err(SliceError::Internal);
     }
-    Ok((stored, input.validator.finish()?))
+    let (md5, checksum_sha256) = input.validator.finish_with_sha256()?;
+    Ok(StoredPartSlices {
+        slices: stored,
+        md5,
+        checksum_sha256,
+    })
 }
 
 fn stream_refused() -> BridgeError {

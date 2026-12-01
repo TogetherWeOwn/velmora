@@ -255,6 +255,8 @@ impl Row {
             completed_generation_id: None,
             complete_digest: None,
             result_etag: None,
+            result_checksum_json: None,
+            sha256_composite: false,
             initiated_at: self.now,
         }
     }
@@ -265,6 +267,7 @@ impl Row {
             extent_id: extent_id(self.i),
             size: 1,
             etag: ETAG.into(),
+            checksum_sha256: None,
             uploaded_at: self.now,
         }
     }

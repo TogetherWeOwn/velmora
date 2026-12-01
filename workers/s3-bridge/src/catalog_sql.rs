@@ -250,6 +250,10 @@ impl Sql for CatalogSql {
         matches!(self, Self::Pg(_) | Self::PgFrozen(_))
     }
 
+    fn supports_multipart_sha256(&self) -> bool {
+        matches!(self, Self::Pg(_) | Self::PgFrozen(_))
+    }
+
     fn is_frozen(&self) -> bool {
         matches!(self, Self::D1Frozen(_) | Self::PgFrozen(_))
     }

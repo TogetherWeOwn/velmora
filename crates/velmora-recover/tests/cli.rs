@@ -570,8 +570,20 @@ fn unrelated_composite_checksum_does_not_block_targeted_restore() {
 }
 
 #[test]
-fn selected_composite_or_malformed_checksum_restores_with_warning() {
-    for checksum in [COMPOSITE_CHECKSUM, "not valid JSON"] {
+fn selected_composite_checksum_restores_using_authenticated_extent_hashes() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let part = Sha256::digest(b"recoverable sealed-kit fixture");
+    let composite = serde_json::json!({
+        "algorithm": "SHA256",
+        "type": "COMPOSITE",
+        "value": format!("{}-1", STANDARD.encode(Sha256::digest(part))),
+    })
+    .to_string();
+    for (checksum, warns) in [
+        (COMPOSITE_CHECKSUM, true),
+        ("not valid JSON", true),
+        (composite.as_str(), false),
+    ] {
         let fixture = with_fixture_index(|entries| {
             let object = fixture_object(entries);
             object.checksum = Some(checksum.into());
@@ -591,7 +603,7 @@ fn selected_composite_or_malformed_checksum_restores_with_warning() {
             String::from_utf8_lossy(&result.stderr)
         );
         let stdout = String::from_utf8(result.stdout).unwrap();
-        assert!(stdout.contains(CHECKSUM_WARNING));
+        assert_eq!(stdout.contains(CHECKSUM_WARNING), warns);
         assert!(stdout.contains("\"md5_status\":\"computed\""));
         assert_eq!(
             fs::read(fixture.0.join("output/example/nested/example.bin")).unwrap(),

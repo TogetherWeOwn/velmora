@@ -297,6 +297,7 @@ pub struct PartEntry {
     pub size: u64,
     pub etag: String,
     pub last_modified_ms: i64,
+    pub checksum_sha256: Option<String>,
 }
 
 /// The paging of one ListParts request.
@@ -359,12 +360,19 @@ impl ListParts {
         ));
         for p in page {
             out.push_str(&format!(
-                "<Part><PartNumber>{}</PartNumber><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Part>",
+                "<Part><PartNumber>{}</PartNumber><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size>",
                 p.part_number,
                 iso_date_ms(p.last_modified_ms)?,
                 xml(&p.etag),
                 p.size
             ));
+            if let Some(checksum) = &p.checksum_sha256 {
+                out.push_str(&format!(
+                    "<ChecksumSHA256>{}</ChecksumSHA256>",
+                    xml(checksum)
+                ));
+            }
+            out.push_str("</Part>");
         }
         out.push_str("<StorageClass>STANDARD</StorageClass></ListPartsResult>");
         Ok(xml_response(out))

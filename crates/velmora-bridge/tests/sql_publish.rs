@@ -392,6 +392,8 @@ impl Fx {
                 completed_generation_id: None,
                 complete_digest: None,
                 result_etag: None,
+                result_checksum_json: None,
+                sha256_composite: false,
                 initiated_at: T0,
             })
             .await
@@ -409,6 +411,7 @@ impl Fx {
             size,
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
+            checksum_sha256: None,
         };
         let stored = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         assert_eq!(stored, Guard::Applied(()));
@@ -429,6 +432,7 @@ impl Fx {
             size: sizes.iter().sum(),
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
+            checksum_sha256: None,
         };
         let stored = self
             .cat

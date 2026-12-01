@@ -49,9 +49,9 @@ impl StoredChecksum {
 
     /// SHA256 COMPOSITE is SHA256 of binary part digests, with the part-count
     /// suffix, NOT SHA256(C). CRC32 COMPOSITE is deliberately not qualified.
-    /// Part evidence must be stored with the same immutable generation.
+    /// Compute from the part evidence selected for a single publication.
     pub fn composite_sha256(parts: Vec<String>) -> Result<Self> {
-        if parts.is_empty() {
+        if parts.is_empty() || parts.len() > 10_000 {
             return Err(ErrorCode::InvalidDigest);
         }
         let mut digest = Sha256::new();
@@ -63,6 +63,22 @@ impl StoredChecksum {
             algorithm: ChecksumAlgorithm::Sha256,
             value,
             parts,
+            composite: true,
+        })
+    }
+
+    /// Load the aggregate from a committed generation or completion receipt.
+    pub fn composite_sha256_from_value(value: String) -> Result<Self> {
+        let (digest, part_count) = value.split_once('-').ok_or(ErrorCode::InvalidDigest)?;
+        digest_value(digest, ChecksumAlgorithm::Sha256.size())?;
+        let count = decimal(part_count).map_err(|_| ErrorCode::InvalidDigest)?;
+        if part_count.starts_with('0') || !(1..=10_000).contains(&count) {
+            return Err(ErrorCode::InvalidDigest);
+        }
+        Ok(Self {
+            algorithm: ChecksumAlgorithm::Sha256,
+            value,
+            parts: Vec::new(),
             composite: true,
         })
     }

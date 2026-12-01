@@ -1166,7 +1166,14 @@ fn opaque_etag_and_checksum_type_are_preserved_not_reinterpreted() {
     assert_eq!(composite.parts().len(), 2);
     assert!(StoredChecksum::full(ChecksumAlgorithm::Sha256, composite.value().into()).is_err());
     assert!(StoredChecksum::composite_sha256(vec![]).is_err());
-    for checksum in [full, composite] {
+    let stored = StoredChecksum::composite_sha256_from_value(composite.value().into()).unwrap();
+    assert_eq!(stored.value(), composite.value());
+    for bad in ["0", "02", "10001", "2-1", ""] {
+        assert!(
+            StoredChecksum::composite_sha256_from_value(format!("{ABC_SHA_B64}-{bad}")).is_err()
+        );
+    }
+    for checksum in [full, composite, stored] {
         let kind = checksum.checksum_type();
         let value = checksum.value().to_owned();
         let m = metadata(Some(checksum));

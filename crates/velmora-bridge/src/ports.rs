@@ -119,6 +119,10 @@ pub trait Sql {
     fn supports_mgmt_keys(&self) -> bool {
         true
     }
+    /// False when the catalogue has only the frozen D1 schema.
+    fn supports_multipart_sha256(&self) -> bool {
+        true
+    }
     /// This backend refuses mutations for the duration of a cutover freeze.
     fn is_frozen(&self) -> bool {
         false
@@ -817,6 +821,11 @@ pub trait Catalog {
         work.await
     }
 
+    /// Whether this catalogue can store part SHA-256 and completion checksums.
+    fn multipart_sha256_enabled(&self) -> bool {
+        false
+    }
+
     /// This catalogue is frozen. Check before starting operations whose
     /// side effects must not outlive a refused catalogue mutation.
     fn is_frozen(&self) -> bool {
@@ -1328,8 +1337,11 @@ pub trait Catalog {
     /// The row carries state, revision and the completion receipt.
     async fn upload(&self, t: &UploadTarget<'_>)
         -> Result<Option<(UploadRow, Vec<UploadPartRow>)>>;
-    /// The upload's state alone, without its parts: one key lookup.
-    async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>>;
+    /// State and SHA-256 negotiation, without reading any parts.
+    async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>>;
+    async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
+        Ok(self.upload_status(t).await?.map(|(state, _)| state))
+    }
     /// The open uploads of the bucket in `(key, upload id)` order, at
     /// most `q.limit`.
     async fn list_uploads(&self, bucket: &BucketId, q: &UploadListQuery)

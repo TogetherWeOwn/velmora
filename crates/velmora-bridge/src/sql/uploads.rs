@@ -204,20 +204,21 @@ pub(super) async fn create_upload<S: Sql>(c: &SqlCatalog<S>, u: &UploadRow) -> R
     }
     // Nothing for a bucket the catalogue does not have (it was deleted
     // after the request was authorized): the upload is not opened.
-    let opened = c
-        .sql
-        .exec(
-            CREATE_UPLOAD,
-            &[
-                text(u.id.as_str()),
-                text(u.bucket_id.as_str()),
-                text(&u.key),
-                text(&u.content_json),
-                text(&u.user_meta_json),
-                ms(u.initiated_at),
-            ],
-        )
-        .await?;
+    let mut args = vec![
+        text(u.id.as_str()),
+        text(u.bucket_id.as_str()),
+        text(&u.key),
+        text(&u.content_json),
+        text(&u.user_meta_json),
+        ms(u.initiated_at),
+    ];
+    let stmt = if c.sql.supports_multipart_sha256() {
+        args.push(SqlValue::Int(i64::from(u.sha256_composite)));
+        CREATE_UPLOAD
+    } else {
+        CREATE_UPLOAD_D1
+    };
+    let opened = c.sql.exec(stmt, &args).await?;
     if opened != 1 {
         return Err(BridgeError::Invalid(
             "the bucket of the upload does not exist",
@@ -282,15 +283,22 @@ pub(super) async fn list_uploads<S: Sql>(
         .collect()
 }
 
-/// The state of the upload, from its row alone (one primary-key seek):
-/// the parts are not read.
-pub(super) async fn upload_state<S: Sql>(
+/// The upload status from its row alone (one primary-key seek).
+pub(super) async fn upload_status<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
-) -> Result<Option<UploadState>> {
-    let rows = c.sql.query(UPLOAD_STATE, &target(t)).await?;
+) -> Result<Option<(UploadState, bool)>> {
+    let stmt = if c.sql.supports_multipart_sha256() {
+        UPLOAD_STATE
+    } else {
+        UPLOAD_STATE_D1
+    };
+    let rows = c.sql.query(stmt, &target(t)).await?;
     match rows.into_iter().next() {
-        Some(row) => Ok(Some(Cols::new(row).parsed(UploadState::parse)?)),
+        Some(row) => {
+            let mut r = Cols::new(row);
+            Ok(Some((r.parsed(UploadState::parse)?, r.num::<i64>()? != 0)))
+        }
         None => Ok(None),
     }
 }
@@ -302,7 +310,12 @@ pub(super) async fn upload<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
 ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
-    let rows = c.sql.query(READ_UPLOAD, &target(t)).await?;
+    let (upload_stmt, parts_stmt) = if c.sql.supports_multipart_sha256() {
+        (READ_UPLOAD, READ_PARTS)
+    } else {
+        (READ_UPLOAD_D1, READ_PARTS_D1)
+    };
+    let rows = c.sql.query(upload_stmt, &target(t)).await?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
@@ -322,19 +335,29 @@ pub(super) async fn upload<S: Sql>(
         },
         result_etag: r.opt_text()?,
         initiated_at: UnixMs(r.num()?),
+        result_checksum_json: r.opt_text()?,
+        sha256_composite: r.num::<i64>()? != 0,
     };
-    let rows = c.sql.query(READ_PARTS, &[text(t.id.as_str())]).await?;
+    let rows = c.sql.query(parts_stmt, &[text(t.id.as_str())]).await?;
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
         let mut r = Cols::new(row);
-        parts.push(UploadPartRow {
+        let mut part = UploadPartRow {
             upload_id: UploadId::new(r.text()?),
             part_number: r.num()?,
             extent_id: ExtentId::new(r.text()?),
             size: r.num()?,
             etag: r.text()?,
             uploaded_at: UnixMs(r.num()?),
+            checksum_sha256: None,
+        };
+        // A Worker running before the migration can replace the part
+        // without updating this column. Accept evidence of this extent only.
+        part.checksum_sha256 = r.opt_text()?.and_then(|value| {
+            let (extent, checksum) = value.split_once(':')?;
+            (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
         });
+        parts.push(part);
     }
     Ok(Some((upload, parts)))
 }
@@ -370,7 +393,7 @@ fn staged_extent(e: &ExtentRow) -> Result<Stmt> {
 /// number, whose extents go to GC) and the rows of the extents after the
 /// first. They follow the guards of the batch.
 fn part_statements(
-    dialect: Dialect,
+    sql: &impl Sql,
     t: &UploadTarget<'_>,
     part: &UploadPartRow,
     extents: &[ExtentRow],
@@ -395,21 +418,34 @@ fn part_statements(
     let number = || SqlValue::Int(i64::from(part.part_number));
     let mut stmts = Vec::with_capacity(2 * extents.len() + 2);
     // Before the upsert: this still names the part being replaced.
-    stmts.push(gc_staged_parts(dialect, t.id, Some(part.part_number), now));
+    stmts.push(gc_staged_parts(
+        sql.dialect(),
+        t.id,
+        Some(part.part_number),
+        now,
+    ));
     for e in extents {
         stmts.push(staged_extent(e)?);
     }
-    stmts.push((
-        UPSERT_PART,
-        vec![
-            text(t.id.as_str()),
-            number(),
-            text(part.extent_id.as_str()),
-            int(part.size)?,
-            text(&part.etag),
-            ms(part.uploaded_at),
-        ],
-    ));
+    let mut args = vec![
+        text(t.id.as_str()),
+        number(),
+        text(part.extent_id.as_str()),
+        int(part.size)?,
+        text(&part.etag),
+        ms(part.uploaded_at),
+    ];
+    let stmt = if sql.supports_multipart_sha256() {
+        let evidence = part
+            .checksum_sha256
+            .as_ref()
+            .map(|sum| format!("{}:{sum}", part.extent_id));
+        args.push(opt(evidence.as_deref(), text));
+        UPSERT_PART
+    } else {
+        UPSERT_PART_D1
+    };
+    stmts.push((stmt, args));
     // The extents after the first of the part that was replaced.
     stmts.push((CLEAR_PART_PIECES, vec![text(t.id.as_str()), number()]));
     for (piece, e) in extents.iter().enumerate().skip(1) {
@@ -442,7 +478,7 @@ pub(super) async fn put_upload_part<S: Sql>(
 ) -> Result<Guard<()>> {
     let mut stmts = vec![guard_open(t)];
     stmts.extend(part_statements(
-        c.sql.dialect(),
+        &c.sql,
         t,
         part,
         std::slice::from_ref(e),
@@ -466,7 +502,7 @@ pub(super) async fn put_upload_part_sliced<S: Sql>(
     now: UnixMs,
 ) -> Result<Guard<()>> {
     let mut stmts = vec![guard_open(t), guard_no_replay()];
-    let part_stmts = part_statements(c.sql.dialect(), t, part, extents, now)?;
+    let part_stmts = part_statements(&c.sql, t, part, extents, now)?;
     stmts.extend(part_intents_open(c.sql.dialect(), write, extents.len())?);
     stmts.extend(part_stmts);
     stmts.extend(part_intents_close(write, extents.len())?);
@@ -716,7 +752,13 @@ pub(super) async fn complete_upload<S: Sql>(
         SqlValue::Blob(digest.to_vec()),
         text(&g.etag),
     ]);
-    stmts.push((COMPLETE_RECEIPT, receipt));
+    let receipt_stmt = if c.sql.supports_multipart_sha256() {
+        receipt.push(opt(g.checksum_json.as_deref(), text));
+        COMPLETE_RECEIPT
+    } else {
+        COMPLETE_RECEIPT_D1
+    };
+    stmts.push((receipt_stmt, receipt));
     if record.generation() != &g.id {
         return Err(BridgeError::Invalid(
             "the recovery record is of another generation",
@@ -762,18 +804,37 @@ const DROP_PIECES: &str = "DELETE FROM upload_part_extents WHERE upload_id = ?1"
 
 const CREATE_UPLOAD: &str =
     "INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, \
+               revision, initiated_at, sha256_composite) SELECT ?1, ?2, ?3, ?4, ?5, 'open', 0, ?6, ?7 \
+             WHERE EXISTS (SELECT 1 FROM buckets WHERE id = ?2)";
+
+const CREATE_UPLOAD_D1: &str =
+    "INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, \
                revision, initiated_at) SELECT ?1, ?2, ?3, ?4, ?5, 'open', 0, ?6 \
              WHERE EXISTS (SELECT 1 FROM buckets WHERE id = ?2)";
 
 const UPLOAD_STATE: &str =
-    "SELECT state FROM uploads WHERE id = ?1 AND bucket_id = ?2 AND key = ?3";
+    "SELECT state, sha256_composite FROM uploads WHERE id = ?1 AND bucket_id = ?2 AND key = ?3";
+
+const UPLOAD_STATE_D1: &str =
+    "SELECT state, 0 FROM uploads WHERE id = ?1 AND bucket_id = ?2 AND key = ?3";
 
 const READ_UPLOAD: &str =
     "SELECT id, bucket_id, key, content_json, user_meta_json, state, revision, \
-               completed_generation_id, complete_digest, result_etag, initiated_at \
+               completed_generation_id, complete_digest, result_etag, initiated_at, \
+               result_checksum_json, sha256_composite \
              FROM uploads WHERE id = ?1 AND bucket_id = ?2 AND key = ?3";
 
-const READ_PARTS: &str = "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at \
+const READ_UPLOAD_D1: &str =
+    "SELECT id, bucket_id, key, content_json, user_meta_json, state, revision, \
+               completed_generation_id, complete_digest, result_etag, initiated_at, NULL, 0 \
+             FROM uploads WHERE id = ?1 AND bucket_id = ?2 AND key = ?3";
+
+const READ_PARTS: &str =
+    "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at, sha256_evidence \
+       FROM upload_parts WHERE upload_id = ?1 ORDER BY part_number";
+
+const READ_PARTS_D1: &str =
+    "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at, NULL \
              FROM upload_parts WHERE upload_id = ?1 ORDER BY part_number";
 
 const INSERT_STAGED: &str =
@@ -783,6 +844,13 @@ const INSERT_STAGED: &str =
          VALUES (?1,?2,NULL,'staged',NULL,NULL,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12,?13)";
 
 const UPSERT_PART: &str =
+    "INSERT INTO upload_parts(upload_id, part_number, extent_id, size, etag, uploaded_at, sha256_evidence) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(upload_id, part_number) DO UPDATE SET extent_id = excluded.extent_id, \
+           size = excluded.size, etag = excluded.etag, uploaded_at = excluded.uploaded_at, \
+           sha256_evidence = excluded.sha256_evidence";
+
+const UPSERT_PART_D1: &str =
     "INSERT INTO upload_parts(upload_id, part_number, extent_id, size, etag, uploaded_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
          ON CONFLICT(upload_id, part_number) DO UPDATE SET extent_id = excluded.extent_id, \
@@ -857,6 +925,11 @@ const UPSERT_POINTER: &str =
          ON CONFLICT(bucket_id, key) DO UPDATE SET generation_id = excluded.generation_id";
 
 const COMPLETE_RECEIPT: &str = "UPDATE uploads SET state = 'completed', revision = revision + 1, \
+           completed_generation_id = ?5, complete_digest = ?6, result_etag = ?7, result_checksum_json = ?8 \
+         WHERE id = ?1 AND bucket_id = ?2 AND key = ?3 AND state = 'open' AND revision = ?4";
+
+const COMPLETE_RECEIPT_D1: &str =
+    "UPDATE uploads SET state = 'completed', revision = revision + 1, \
            completed_generation_id = ?5, complete_digest = ?6, result_etag = ?7 \
          WHERE id = ?1 AND bucket_id = ?2 AND key = ?3 AND state = 'open' AND revision = ?4";
 
@@ -951,13 +1024,14 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
     super::pg_manifest(&[
         (GUARD_OPEN, "TTT"),
         (DROP_PIECES, "T"),
-        (CREATE_UPLOAD, "TTTTTI"),
+        (CREATE_UPLOAD, "TTTTTII"),
         (UPLOAD_STATE, "TTT"),
         (READ_UPLOAD, "TTT"),
         (READ_PARTS, "T"),
         (INSERT_STAGED, "TTIIBIBBBBTII"),
         (INSERT_STAGED, "TTIIBINBBBTII"),
-        (UPSERT_PART, "TITITI"),
+        (UPSERT_PART, "TITITIT"),
+        (UPSERT_PART, "TITITIN"),
         (CLEAR_PART_PIECES, "TI"),
         (INSERT_PART_PIECE, "TIIT"),
         (BUMP_REVISION, "TTT"),
@@ -969,7 +1043,8 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (ADOPTED_REFERENCES_PG, "TT"),
         (GUARD_COMPLETE_PIECES_PG, "TT"),
         (UPSERT_POINTER, "TTT"),
-        (COMPLETE_RECEIPT, "TTTITBT"),
+        (COMPLETE_RECEIPT, "TTTITBTT"),
+        (COMPLETE_RECEIPT, "TTTITBTN"),
         (FENCE_REVISION, "TTTI"),
         (GC_STAGED_ALL_PG, "TII"),
         (GC_STAGED_PART_PG, "TIII"),
@@ -1052,6 +1127,8 @@ mod complete_fence_tests {
             completed_generation_id: None,
             complete_digest: None,
             result_etag: None,
+            result_checksum_json: None,
+            sha256_composite: false,
             initiated_at: now,
         })
         .await
@@ -1089,6 +1166,7 @@ mod complete_fence_tests {
                 size: 1,
                 etag: format!("part-{part_number}"),
                 uploaded_at: now,
+                checksum_sha256: None,
             };
             assert!(matches!(
                 cat.put_upload_part(&target, &part, &extent, now)

@@ -192,6 +192,8 @@ impl Fx {
                 completed_generation_id: None,
                 complete_digest: None,
                 result_etag: None,
+                result_checksum_json: None,
+                sha256_composite: false,
                 initiated_at: T0,
             })
             .await
@@ -231,6 +233,7 @@ impl Fx {
             size: 1000,
             etag: "\"p\"".into(),
             uploaded_at: T0,
+            checksum_sha256: None,
         };
         assert_eq!(
             self.cat
@@ -5170,6 +5173,7 @@ async fn the_parity_migration_applies_to_a_catalogue_with_plans() {
         MIGRATION_0019,
         MIGRATION_0020,
         MIGRATION_0021,
+        MIGRATION_MULTIPART_SHA256,
     ] {
         db.apply(script).unwrap();
     }

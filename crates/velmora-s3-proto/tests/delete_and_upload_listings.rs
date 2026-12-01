@@ -552,6 +552,7 @@ fn parts(numbers: &[u16]) -> Vec<PartEntry> {
             size: 100 + u64::from(n),
             etag: format!("\"etag{n}\""),
             last_modified_ms: T0 + 1500,
+            checksum_sha256: None,
         })
         .collect()
 }

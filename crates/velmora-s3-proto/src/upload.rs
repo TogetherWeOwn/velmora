@@ -167,6 +167,15 @@ impl PartUploadValidator {
     pub fn finish(self) -> Result<[u8; 16]> {
         Ok(self.0.validate()?.md5)
     }
+
+    /// Validate the complete part and return its MD5 and any explicit SHA-256.
+    pub fn finish_with_sha256(self) -> Result<([u8; 16], Option<String>)> {
+        let validated = self.0.validate()?;
+        let sha256 = validated.checksum.and_then(|(algorithm, value)| {
+            (algorithm == ChecksumAlgorithm::Sha256).then_some(value)
+        });
+        Ok((validated.md5, sha256))
+    }
 }
 
 impl DecodedUpload {

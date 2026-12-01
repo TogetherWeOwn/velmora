@@ -249,9 +249,10 @@ struct SelectedChecksums {
 
 impl SelectedChecksums {
     fn read(object: &Object) -> Result<Self, &'static str> {
-        let full = object.checksum.as_deref().and_then(full_object_checksum);
-        let warning = (object.checksum.is_some() && full.is_none())
+        let checksum = object.checksum.as_deref().and_then(stored_checksum);
+        let warning = (object.checksum.is_some() && checksum.is_none())
             .then_some("stored checksum is not a valid FULL_OBJECT checksum; using authenticated extent hashes");
+        let full = checksum.filter(|checksum| checksum.checksum_type() == "FULL_OBJECT");
         Ok(Self {
             md5: expected_md5(&object.etag)?,
             full,
@@ -266,9 +267,9 @@ impl SelectedChecksums {
     }
 }
 
-// Match the bridge's stored-checksum interpretation: composite, unknown, or
-// malformed records do not describe a usable full-object checksum.
-fn full_object_checksum(input: &str) -> Option<StoredChecksum> {
+// Composite checksums describe ordered parts. Recovery verifies the bytes
+// with the authenticated extent hashes instead of comparing a full digest.
+fn stored_checksum(input: &str) -> Option<StoredChecksum> {
     #[derive(serde::Deserialize)]
     struct Checksum {
         #[serde(rename = "type")]
@@ -277,11 +278,14 @@ fn full_object_checksum(input: &str) -> Option<StoredChecksum> {
         value: String,
     }
     let parsed: Checksum = serde_json::from_str(input).ok()?;
-    if parsed.kind != "FULL_OBJECT" {
-        return None;
-    }
     let algorithm = ChecksumAlgorithm::from_name(&parsed.algorithm)?;
-    StoredChecksum::full(algorithm, parsed.value).ok()
+    match (parsed.kind.as_str(), algorithm) {
+        ("FULL_OBJECT", _) => StoredChecksum::full(algorithm, parsed.value).ok(),
+        ("COMPOSITE", ChecksumAlgorithm::Sha256) => {
+            StoredChecksum::composite_sha256_from_value(parsed.value).ok()
+        }
+        _ => None,
+    }
 }
 
 fn result(
