@@ -3961,7 +3961,7 @@ async fn a_saved_wait_that_names_no_plan_is_not_asked_for() {
         assert!(
             asked
                 .iter()
-                .all(|l| !["tk/", "yyyy", "placeholder"].iter().any(|s| l.contains(s))),
+                .all(|l| !l.contains(plan) && !l.contains("tk/")),
             "{shown}"
         );
         assert_eq!(known(&w).await, "{}", "{shown}");
