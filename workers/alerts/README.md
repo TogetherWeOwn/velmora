@@ -130,6 +130,17 @@ test role can create schemas. The tests run this Worker's state SQL on
 SQLite and the S3 Worker's catalogue SQL on PostgreSQL, using the schema
 and indexes in `workers/s3-bridge/pg`.
 
+Use an isolated hosted Alerts deployment to test Cloudflare's query
+redaction. With the Cloudflare account ID and an observability read
+token in the environment, run:
+
+```sh
+python3 -I test/observability-redaction.py STAGING_WORKER STAGING_URL
+```
+
+The test uses synthetic token and SigV4 query parameters and checks
+the retained invocation logs and root spans for both requests.
+
 ## Queue lag in staging
 
 Queue lag uses queue producer metrics. It is off until the alerts deployment has both
