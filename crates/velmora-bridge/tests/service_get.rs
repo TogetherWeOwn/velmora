@@ -640,6 +640,49 @@ async fn a_live_pointer_to_another_key_is_refused() {
     get(&rig, &signer, "second", &[]).await.expect(200);
 }
 
+/// A live generation that does not decode answers only an authorized
+/// request with an error: a bad signature and a key without a grant are
+/// refused as they are for any object.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_generation_does_not_change_a_refusal() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "odd", b"odd body")
+        .await
+        .expect(200);
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE generations SET size = -1 WHERE key = ?1",
+            &[SqlValue::Text("odd".into())],
+        )
+        .await
+        .unwrap();
+    let forged = Signer {
+        akid: signer.akid.clone(),
+        secret: "not-the-secret-not-the-secret-000".into(),
+        region: signer.region.clone(),
+    };
+    get(&rig, &forged, "odd", &[])
+        .await
+        .expect_error(403, "SignatureDoesNotMatch");
+    let ungranted = rig
+        .key(
+            "AKVLUNGRANTED0000001",
+            "secret-ungranted-secret-ungrant01",
+            KeyStatus::Active,
+        )
+        .await;
+    get(&rig, &ungranted, "odd", &[])
+        .await
+        .expect_error(404, "NoSuchBucket");
+    get(&rig, &signer, "odd", &[])
+        .await
+        .expect_error(500, "InternalError");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn tampered_copy_is_never_served() {
     let rig = rig_selected();
