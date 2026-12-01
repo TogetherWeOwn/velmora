@@ -305,9 +305,10 @@ export default {
       if (event.cron === (env.DIGEST_CRON ?? "30 7 * * *")) {
         try {
           await digest(env, now);
-        } catch (e) {
+        } catch {
           await store.setMeta(env.STATE, "digest_failed", true);
-          throw e;
+          // The scheduled failure is recorded as an exception. Use a fixed message.
+          throw new Error("Alert digest failed");
         }
         ok = true;
         return;

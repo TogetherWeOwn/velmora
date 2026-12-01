@@ -110,8 +110,9 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    wrangler secret put HEARTBEAT_URL -c <copy>   # optional
    ```
 
-   Use heartbeat URLs that are safe to retain in traces. Workers Traces
-   records outbound URL paths, which can include a monitor credential.
+   Use URLs that are safe to retain in traces for `HEARTBEAT_URL` and
+   `QUEUE_LAG_HEARTBEAT_URL`. Workers Traces records outbound URL paths,
+   which can include a monitor credential.
 5. **CI reports.** In the `production` environment, set the secret
    `ALERTS_INGEST_TOKEN` (the same token).
 
