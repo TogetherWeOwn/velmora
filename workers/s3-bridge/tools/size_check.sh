@@ -18,3 +18,11 @@ WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler deploy --dry-run --env=
   exit 1
 }
 python3 -I tools/bundle_size.py measure "$work/out" "$work/log" "$out_json"
+
+# The release build keeps the measured upload modules so Wrangler does
+# not bundle them again on either side of the staging gate.
+if [ "$#" -eq 2 ]; then
+  rm -- "$work/out/README.md"
+  find "$work/out" -maxdepth 1 -type f -name '*.map' -delete
+  mv -T -- "$work/out" "$2"
+fi

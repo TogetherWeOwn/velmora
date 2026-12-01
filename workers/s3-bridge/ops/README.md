@@ -758,9 +758,9 @@ fails the job before the deploy). Step 2 in production:
    <commit>`, and the commit is the tip. If the tip was not deployed
    (its deploy failed or was rolled back), stop: the switch would then
    deploy other code together with the variable.
-3. Check that this push run is younger than 1 day: the job `deploy
-   (production)` takes the bundle the run built, and it is kept for 1
-   day. If it is older, wait for the day of the next deploy.
+3. Check that this push run is younger than 7 days: the job `deploy
+   (production)` takes the release artifact the run built, and it is
+   kept for 7 days. If it is older, wait for the next deploy.
 4. Check the other variables of the `production` environment that the
    deploy job writes into the config (every variable the step
    "Generate the production wrangler config" reads, including
@@ -775,7 +775,8 @@ fails the job before the deploy). Step 2 in production:
 5. Run the job `deploy (production)` of that push run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
    same commit with the toolchain of that day, which is not the bundle
-   that serves. (`workflow_dispatch` does not deploy.)
+   that serves. The rerun smokes the archived release on staging before
+   touching production. (`workflow_dispatch` does not deploy.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,
    and the deploy message carries the same commit as the version that
@@ -2673,3 +2674,21 @@ A `tenant_usage_flush_failed` log means the Worker exhausted its retries
 and some usage could be missing. If metering is interrupted or the Worker is
 rolled back across this change, hold billing for the affected interval
 until it has been reconciled.
+
+## S3 release staging
+
+The main push workflow packages the Worker entry module and Wasm once.
+The production job checks their SHA-256 manifest, deploys those modules
+to a per-attempt workers.dev staging Worker, and expects an unsigned
+root GET to return 403 with the S3 `AccessDenied` code. After the smoke
+passes, the job deletes the staging Worker and checks the same module
+digest and main tip before starting production. Both deployments
+disable Wrangler bundling. The run summary records both digests.
+
+The staging script uses the empty D1 database `velmora-release-stage`,
+the R2 buckets `velmora-release-stage-safety` and
+`velmora-release-stage-cache`, and the producer queues
+`velmora-release-stage-post` and `velmora-release-stage-verify`. Keep
+these dedicated to staging. The database is bound read-only in the Worker.
+The queues have no consumers. The Worker has no cron, production service
+bindings or Usenet credentials.
