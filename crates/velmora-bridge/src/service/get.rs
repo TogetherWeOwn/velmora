@@ -34,8 +34,8 @@ use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{
-    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, RespBody, Result, S3Request,
-    S3Response, SafetyState, UnixMs,
+    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, R2Copies, RespBody, Result,
+    S3Request, S3Response, SafetyState, UnixMs,
 };
 
 /// Least time between two `last_read_at` writes for one extent. The
@@ -169,6 +169,8 @@ async fn stamp_read<C, B, N, J, K, T>(
 /// plaintext offset `off` within the extent.
 struct Piece {
     extent: ExtentRow,
+    /// The R2 copies the catalogue counts. `None`: not known.
+    copies: Option<R2Copies>,
     off: u64,
     len: u64,
 }
@@ -290,13 +292,13 @@ pub(super) async fn head_object<
 /// unless they tile the range exactly, the first beginning at or before
 /// `start` and each next one where the last ended: a gap would otherwise
 /// be served as a short or shifted body.
-fn pieces(extents: Vec<ExtentRow>, start: u64, len: u64) -> Option<Vec<Piece>> {
+fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> Option<Vec<Piece>> {
     let end = start.checked_add(len)?;
     let mut out = Vec::new();
     // Where the next extent must begin.
-    let mut expect = extents.first()?.plain_offset.filter(|&at| at <= start)?;
+    let mut expect = extents.first()?.0.plain_offset.filter(|&at| at <= start)?;
     let mut covered = 0u64;
-    for extent in extents {
+    for (extent, copies) in extents {
         if extent.plain_offset != Some(expect) {
             return None;
         }
@@ -309,6 +311,7 @@ fn pieces(extents: Vec<ExtentRow>, start: u64, len: u64) -> Option<Vec<Piece>> {
                 off: from - expect,
                 len: to - from,
                 extent,
+                copies,
             });
         }
         expect = ext_end;
@@ -569,7 +572,7 @@ async fn plan_pieces(
 ) -> core::result::Result<Vec<Piece>, S3Response> {
     observed.mark_stage(Stage::Lookup);
     let extents = catalog
-        .extents_in(generation, start, end)
+        .extents_to_serve(generation, start, end)
         .await
         .map_err(|e| lookup_failed(observed, &e))?;
     observed.mark_stage(Stage::Plan);
@@ -1235,6 +1238,7 @@ where
     K: Kek,
     T: Clock,
 {
+    let extents = extents.into_iter().map(|extent| (extent, None)).collect();
     let todo = pieces(extents, start, len).ok_or_else(internal)?;
     // A cold extent comes back whole and needs twice its size while it
     // does, and more if articles of it are lost and rebuilt from its
@@ -1365,6 +1369,27 @@ where
     };
     cold.hang_up().await;
     item
+}
+
+/// The R2 stores to read an extent from (`true`: the cache, `false`: the
+/// safety copy), in order: before the cold path, and after it failed.
+///
+/// A pinned extent (`held`, `releasing`) has its safety copy until it is
+/// released, so that is read first. Otherwise, with the catalogue's
+/// counts known, only the counted copies are read before the cold path:
+/// an extent with neither goes to Usenet without two R2 misses. Without
+/// the counts both stores are read, the cache first.
+fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
+    let pinned = matches!(state, SafetyState::Held | SafetyState::Releasing);
+    match copies {
+        _ if pinned => (vec![false, true], Vec::new()),
+        None => (vec![true, false], Vec::new()),
+        Some(copies) => {
+            [true, false]
+                .into_iter()
+                .partition(|&cache| if cache { copies.cache } else { copies.safety })
+        }
+    }
 }
 
 /// Keeps provider connections for the next cold extent. Each piece is
@@ -1523,9 +1548,19 @@ where
         room.map_err(|_| ReadFail::Busy(Stage::Budget))
     }
 
-    /// The piece from the cache or else the safety copy, stamped as
-    /// read. Missing, short and unauthenticated copies are skipped.
-    async fn warm(&mut self, bucket: &Bucket, piece: &Piece, span: ByteSpan) -> Item {
+    /// The piece from the first of `stores` (`true`: the cache, `false`:
+    /// the safety copy) that has it intact, stamped as read. Missing,
+    /// short and unauthenticated copies are skipped.
+    async fn warm(
+        &mut self,
+        bucket: &Bucket,
+        piece: &Piece,
+        span: ByteSpan,
+        stores: &[bool],
+    ) -> Item {
+        if stores.is_empty() {
+            return Err(ReadFail::Unavailable(Stage::R2));
+        }
         let bridge = self.bridge;
         let extent = &piece.extent;
         let spent = Rc::clone(&self.spent);
@@ -1535,11 +1570,7 @@ where
             Some(work) => work,
             None => self.charge(all).await?,
         };
-        // A held extent ordinarily has its upload/repair copy in SAFETY.
-        // Both stores still get a chance if that hint is stale or a copy
-        // fails authentication.
-        let cache_first = extent.safety_state != SafetyState::Held;
-        for from_cache in [cache_first, !cache_first] {
+        for &from_cache in stores {
             let asked = async {
                 match from_cache {
                     true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
@@ -1583,7 +1614,12 @@ where
         let extent = &piece.extent;
         let span = cipher_span(extent.plain_size, piece.off, piece.len)
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
-        match self.warm(bucket, piece, span).await {
+        let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
+        let copies = piece
+            .copies
+            .filter(|_| can_fill && bridge.cfg.maintenance == Maintenance::Off);
+        let (first, after_cold) = stores(extent.safety_state, copies);
+        match self.warm(bucket, piece, span, &first).await {
             Err(ReadFail::Unavailable(_)) => {}
             found => {
                 self.hang_up().await;
@@ -1591,10 +1627,24 @@ where
             }
         }
 
-        if self.no_cold_fill || bridge.catalog.is_frozen() {
+        if !can_fill {
             return Err(ReadFail::ColdUnavailable(Stage::R2));
         }
-        Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+        let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
+        let cold_fail = match cold {
+            Err(fail @ (ReadFail::Unavailable(_) | ReadFail::ColdUnavailable(_))) => fail,
+            other => return other,
+        };
+        // Usenet cannot give the extent: a copy the catalogue does not
+        // count is still worth a read before the request fails.
+        match self.warm(bucket, piece, span, &after_cold).await {
+            Ok(held) => {
+                self.hang_up().await;
+                Ok(Prepared::Warm(held))
+            }
+            Err(ReadFail::Unavailable(_)) => Err(cold_fail),
+            Err(fail) => Err(fail),
+        }
     }
 
     async fn prepare_cold<'p>(

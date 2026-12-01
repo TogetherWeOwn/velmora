@@ -2105,21 +2105,25 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     hot.run(&EVICT).await;
     assert!(hot.has_cache(&alone));
 
-    // A read served from it counts it, with the hourly stamp.
+    // With nothing counted, a read goes to Usenet without probing R2.
+    // Its verified fill rewrites the blob and counts it, before and after
+    // the write, with the read stamp.
     let seq = hot.num(&alone, "evict_seq").unwrap();
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
-    assert_eq!(hot.bridge().nntp.connects(), connects);
+    assert!(hot.bridge().nntp.connects() > connects);
     assert_eq!(hot.num(&alone, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&alone, "last_read_at"), Some(hot.rig.now().0));
     // A listing from before does not survive the new count.
-    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 1));
+    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
     assert_eq!(hot.evictable().await, cipher);
     // A read from an already counted fill is a stamp and nothing more.
     clock.advance_ms(READ_STAMP_MS);
+    let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
-    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 1));
+    assert_eq!(hot.bridge().nntp.connects(), connects);
+    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
 
     hot.run(&EVICT).await;
     assert!(!hot.has_cache(&alone));

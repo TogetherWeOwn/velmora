@@ -16,6 +16,7 @@ use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, Backlog, Bucket, BucketId,
@@ -1076,6 +1077,19 @@ pub trait Catalog {
         start: u64,
         end: u64,
     ) -> Result<Vec<ExtentRow>>;
+    /// [`Catalog::extents_in`] for a GET, with the R2 copies the
+    /// catalogue counts of each extent so that the read goes to the
+    /// store that has it instead of probing both. `None`: not known,
+    /// look in both.
+    async fn extents_to_serve(
+        &self,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+        let placed = self.extents_in(generation, start, end).await?;
+        Ok(placed.into_iter().map(|extent| (extent, None)).collect())
+    }
     /// Single PUT; one batch (DESIGN §A.3 step 6). `Lost` = the key's
     /// live generation carries a newer id or its floor a higher one; nothing
     /// was written. The caller takes a newer id and tries again.

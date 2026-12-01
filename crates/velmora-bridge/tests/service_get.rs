@@ -1485,6 +1485,115 @@ async fn cold_get_is_slowed_down_when_the_budget_cannot_cover_the_fill_copy() {
     assert_eq!(rig.bridge.budget.in_use(), competing);
 }
 
+/// Sets the hot-tier counts of `extent` as release, fill and eviction
+/// leave them.
+async fn count_copies(rig: &Rig<TcpConnector>, extent: &ExtentRow, cache: bool, safety: bool) {
+    let bytes = |counted: bool| {
+        SqlValue::Int(if counted {
+            extent.cipher_size as i64
+        } else {
+            0
+        })
+    };
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'released', hot_cache_bytes = ?2, \
+             hot_safety_bytes = ?3, release_evidence = \
+             '[{\"backbone\":\"alpha\",\"kind\":\"body\",\"plan_rev\":' || plan_rev || '}]' \
+             WHERE id = ?1",
+            &[
+                SqlValue::Text(extent.id.as_str().into()),
+                bytes(cache),
+                bytes(safety),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// R2 GETs of `extent` in (CACHE, SAFETY), and CACHE PUTs.
+fn r2_ops(rig: &Rig<TcpConnector>, extent: &ExtentRow) -> (u64, u64, usize) {
+    (
+        rig.bridge.cache.gets_under(&extent.id.cache_key()),
+        rig.bridge.safety.gets_under(&extent.id.safety_key()),
+        rig.bridge.cache.puts.borrow().len(),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn released_extent_reads_only_the_copies_the_catalogue_counts() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(29, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    let range = "bytes=70000-140000";
+
+    // Only the safety copy is counted: one SAFETY GET, no cache probe.
+    count_copies(rig, &extent, false, true).await;
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get_range(rig, &cold.signer, "cold.bin", range).await;
+    assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+    assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts));
+
+    // Evicted from R2: no misses before the fill, then one PUT and the
+    // readback of the requested span.
+    evict(rig, &extent).await;
+    count_copies(rig, &extent, false, false).await;
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get_range(rig, &cold.signer, "cold.bin", range).await;
+    assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+    assert_eq!(r2_ops(rig, &extent), (cache + 1, safety, puts + 1));
+    assert!(cached(rig, &extent));
+
+    // The fill counted itself: the next read is one CACHE GET, no PUT.
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    assert_eq!(resp.expect(200).body, body);
+    assert_eq!(r2_ops(rig, &extent), (cache + 2, safety, puts + 1));
+
+    // A count that outlived its copy costs one miss, then the cold path.
+    rig.bridge
+        .cache
+        .delete(&extent.id.cache_key())
+        .await
+        .unwrap();
+    let resp = get_range(rig, &cold.signer, "cold.bin", range).await;
+    assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+    assert_eq!(r2_ops(rig, &extent), (cache + 4, safety, puts + 2));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_uncounted_copy_is_read_when_usenet_cannot_serve() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let body = pattern(30, 200_000);
+    rig.put(&signer, BUCKET, "k", &body).await.expect(200);
+    let (_, extents) = rig.live(&bucket, "k").await.unwrap();
+    let extent = &extents[0];
+    // Released with nothing counted and never posted: the cold path has
+    // no articles, so the uncounted safety copy answers.
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'released', hot_cache_bytes = 0, \
+             hot_safety_bytes = 0 WHERE id = ?1",
+            &[SqlValue::Text(extent.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let safety_gets = rig.bridge.safety.gets_under(&extent.id.safety_key());
+    let resp = get_range(&rig, &signer, "k", "bytes=70000-140000").await;
+    assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+    assert_eq!(
+        rig.bridge.safety.gets_under(&extent.id.safety_key()),
+        safety_gets + 1
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cold_range_depends_on_the_cache_readback_after_a_successful_put() {
     let cold = cold_rig().await;

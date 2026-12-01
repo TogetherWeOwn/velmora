@@ -137,7 +137,7 @@ use crate::types::{
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
 };
-use crate::types::{Resend, UploadState};
+use crate::types::{R2Copies, Resend, UploadState};
 
 /// `meta` key the guard self-test writes inside its failing batch.
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
@@ -451,7 +451,20 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         start: u64,
         end: u64,
     ) -> Result<Vec<ExtentRow>> {
-        objects::extents_in(self, generation, start, end).await
+        let placed = objects::extents_in(self, generation, start, end).await?;
+        Ok(placed.into_iter().map(|(extent, _)| extent).collect())
+    }
+    async fn extents_to_serve(
+        &self,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+        let placed = objects::extents_in(self, generation, start, end).await?;
+        Ok(placed
+            .into_iter()
+            .map(|(extent, copies)| (extent, Some(copies)))
+            .collect())
     }
     async fn commit_generation(
         &self,

@@ -979,6 +979,17 @@ pub struct GenerationRow {
     pub retired_at: Option<UnixMs>,
 }
 
+/// The R2 copies of an extent that the catalogue counts
+/// (`hot_cache_bytes`, `hot_safety_bytes`). A cache fill is counted
+/// before its write and a released safety copy from its release, so a
+/// counted copy can be gone (an eviction raced the read) but a copy
+/// that is not counted is rare (see `sql/hot.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R2Copies {
+    pub cache: bool,
+    pub safety: bool,
+}
+
 /// `extents` row. `Debug` hides the wrapped file key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExtentRow {
