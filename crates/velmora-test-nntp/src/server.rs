@@ -55,6 +55,10 @@ pub struct ServerConfig {
     pub slow_bytes_per_sec: Option<u64>,
     /// Extra latency before each article response.
     pub latency_ms: u64,
+    /// Pace each article body evenly at this many bytes/sec per connection
+    /// (None = unpaced). Unlike `slow_bytes_per_sec`, which writes a
+    /// second's worth at once, this models a link's steady rate.
+    pub paced_bytes_per_sec: Option<u64>,
     /// Per-message-ID mid-body disconnect: write only N bytes then close.
     pub drop_after_bytes: HashMap<String, usize>,
 }
@@ -87,6 +91,7 @@ impl ServerConfig {
             posting_allowed: true,
             slow_bytes_per_sec: None,
             latency_ms: 0,
+            paced_bytes_per_sec: None,
             drop_after_bytes: HashMap::new(),
         }
     }
@@ -874,6 +879,10 @@ async fn handle_connection(
                     if !write_throttled(&mut writer, payload, bps, &mut shutdown).await {
                         break;
                     }
+                } else if let Some(bps) = shared.config.paced_bytes_per_sec {
+                    if !write_paced(&mut writer, payload, bps, &mut shutdown).await {
+                        break;
+                    }
                 } else {
                     let stuffed = dot_stuff(payload);
                     let _ = writer.write_all(&stuffed).await;
@@ -1284,6 +1293,44 @@ fn dot_stuff(data: &[u8]) -> Vec<u8> {
 
 fn find_crlf(data: &[u8]) -> Option<usize> {
     data.windows(2).position(|w| w == b"\r\n")
+}
+
+/// Body write paced at `bytes_per_sec` in small chunks. Returns false
+/// when shutdown was signalled or the write failed.
+async fn write_paced(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    data: &[u8],
+    bytes_per_sec: u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    const CHUNK: usize = 16 * 1024;
+    let bps = bytes_per_sec.max(1) as f64;
+    let stuffed = dot_stuff(data);
+    let began = tokio::time::Instant::now();
+    let mut offset = 0;
+    while offset < stuffed.len() {
+        if *shutdown.borrow() {
+            return false;
+        }
+        let end = (offset + CHUNK).min(stuffed.len());
+        let wrote = tokio::select! {
+            _ = shutdown.changed() => return false,
+            res = writer.write_all(&stuffed[offset..end]) => res,
+        };
+        if wrote.is_err() {
+            return false;
+        }
+        offset = end;
+        let due = began + Duration::from_secs_f64(offset as f64 / bps);
+        let aborted = tokio::select! {
+            _ = shutdown.changed() => true,
+            _ = tokio::time::sleep_until(due) => false,
+        };
+        if aborted {
+            return false;
+        }
+    }
+    true
 }
 
 /// Throttled body write that aborts promptly on server shutdown.

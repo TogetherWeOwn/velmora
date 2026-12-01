@@ -4011,3 +4011,118 @@ async fn an_unrecoverable_extent_is_named_in_the_log() {
         .iter()
         .any(|line| line.contains(" extent-unrecoverable=1 ")));
 }
+
+/// A setting of [`cold_read_speed`] from the environment, or `default`.
+fn speed_var(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Measures cold GETs of one 80 MiB object whose extents are on Usenet
+/// only, each run after evicting every copy, and prints one line per run
+/// with the time to the first body byte and the throughput. It fails if
+/// any run returns other bytes.
+///
+/// By default the provider and the cache answer as fast as loopback and
+/// memory allow, which measures CPU. A model of production is set by:
+/// - `COLD_SPEED_BPS`: bytes per second of each provider connection;
+/// - `COLD_SPEED_PUT_MS` and `COLD_SPEED_PUT_US_PER_MIB`: what every
+///   cache write waits, fixed and per MiB written;
+/// - `COLD_SPEED_GET_MS`: what every cache read waits;
+///
+/// and the read itself by `COLD_SPEED_SOCKETS` (8, as `COLD_SOCKETS` in
+/// production), `COLD_SPEED_PART_MIB` (16: extents of 16 MiB),
+/// `COLD_SPEED_BUDGET_MIB` (48) and `COLD_SPEED_RUNS` (3).
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+async fn cold_read_speed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let sockets = u32::try_from(speed_var("COLD_SPEED_SOCKETS", 8)).unwrap();
+            let part_mib = speed_var("COLD_SPEED_PART_MIB", 16).clamp(1, 16);
+            let mut server_cfg = ServerConfig::for_test();
+            server_cfg.articles = Vec::new();
+            server_cfg.missing_ids.clear();
+            server_cfg.paced_bytes_per_sec =
+                Some(speed_var("COLD_SPEED_BPS", 0)).filter(|&b| b > 0);
+            server_cfg.users.insert(
+                USER.to_string(),
+                UserConfig {
+                    password: PASS.to_string(),
+                    max_connections: 64,
+                },
+            );
+            let server = TestNntpServer::spawn(server_cfg).await;
+            let mut p = provider(&server);
+            p.max_conns = 32;
+            let mut cfg = config(vec![p]);
+            cfg.cold_sockets = sockets;
+            cfg.inflight_budget_bytes = speed_var("COLD_SPEED_BUDGET_MIB", 48) << 20;
+            let budget = ByteBudget::new(cfg.inflight_budget_bytes)
+                .with_sleeper(real_sleeper())
+                .with_spawner(local_spawner());
+            let rig = rig_with_budget_selected(TcpConnector::default(), cfg, budget);
+            rig.bridge
+                .catalog
+                .seed_permits(&rig.bridge.cfg.providers)
+                .await
+                .unwrap();
+            let (bucket, signer) = rig.standard(BUCKET).await;
+            let cold = Cold {
+                rig,
+                server,
+                bucket,
+                signer,
+            };
+            let rig = &cold.rig;
+            let parts: Vec<Vec<u8>> = (0..80 / part_mib)
+                .map(|i| pattern(40 + i as u8, (part_mib << 20) as usize))
+                .collect();
+            let extents = cold_parts(&cold, "speed", &parts, &[], &[]).await;
+            let whole = parts.concat();
+            let cache = &rig.bridge.cache;
+            cache.put_delay_ms.set(speed_var("COLD_SPEED_PUT_MS", 0));
+            cache
+                .put_us_per_mib
+                .set(speed_var("COLD_SPEED_PUT_US_PER_MIB", 0));
+            cache.get_delay_ms.set(speed_var("COLD_SPEED_GET_MS", 0));
+            for run in 0..speed_var("COLD_SPEED_RUNS", 3) {
+                for extent in &extents {
+                    evict(rig, extent).await;
+                }
+                let req = cold.signer.sign(
+                    rig.now(),
+                    Method::Get,
+                    &path(BUCKET, "speed"),
+                    &[],
+                    &[],
+                    Vec::new(),
+                );
+                let began = std::time::Instant::now();
+                let response = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+                assert_eq!(response.status, 200);
+                let RespBody::Stream(mut body) = response.body else {
+                    panic!("expected an extent stream");
+                };
+                let mut got = Vec::with_capacity(whole.len());
+                let mut first_byte = None;
+                while let Some(chunk) = body.next().await {
+                    first_byte.get_or_insert_with(|| began.elapsed());
+                    got.extend_from_slice(&chunk.unwrap());
+                }
+                let total = began.elapsed();
+                assert!(got == whole, "a cold read returned other bytes");
+                println!(
+                    "cold_read_speed run={run} part_mib={part_mib} sockets={sockets} bytes={} \
+                     ttfb_ms={:.1} total_ms={:.1} mib_s={:.2}",
+                    got.len(),
+                    first_byte.unwrap().as_secs_f64() * 1e3,
+                    total.as_secs_f64() * 1e3,
+                    got.len() as f64 / f64::from(1 << 20) / total.as_secs_f64(),
+                );
+            }
+        })
+        .await;
+}
