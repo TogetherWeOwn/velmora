@@ -3775,6 +3775,89 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
     assert_eq!(cold.rig.bridge.nntp.live(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_range_keeps_its_admission_turn_while_waiting_to_rebuild() {
+    let retrying = Rc::new(tokio::sync::Notify::new());
+    let peer_responded_or_queued = Rc::new(tokio::sync::Notify::new());
+    let pressure: Rc<RefCell<Option<Charge>>> = Rc::default();
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let retrying = Rc::clone(&retrying);
+        let peer = Rc::clone(&peer_responded_or_queued);
+        let pressure = Rc::clone(&pressure);
+        Rc::new(move |ms| {
+            if ms == CHARGE_POLL_MS {
+                let retrying = Rc::clone(&retrying);
+                let peer = Rc::clone(&peer);
+                let pressure = Rc::clone(&pressure);
+                return Box::pin(async move {
+                    retrying.notify_one();
+                    peer.notified().await;
+                    pressure.borrow_mut().take();
+                });
+            }
+            if cold_get_backoff(ms) {
+                return Box::pin(std::future::pending());
+            }
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            if (first..=first + velmora_bridge::fetch::COLD_JITTER_MS).contains(&ms) {
+                peer.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = parity_cold_with(Some(sleeper)).await;
+    let rig = &cold.rig;
+    let first = pattern(81, 1_500_000);
+    let second = pattern(82, 300_000);
+    let extent = cold.put_and_post("rebuild.bin", &first).await;
+    let peer_extent = cold.put_and_post("peer.bin", &second).await;
+    let (data, parity) = stripe(&cold, &extent).await;
+    cold.lose([&data[1]]).await;
+    evict(rig, &extent).await;
+    evict(rig, &peer_extent).await;
+
+    let budget = &rig.bridge.budget;
+    let step =
+        velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+    let rebuild = velmora_bridge::fetch::cold_rebuild_bytes(parity[0].cipher_len, 1);
+    *pressure.borrow_mut() = Some(
+        budget
+            .try_charge(budget.capacity() - step - rebuild + 1)
+            .unwrap(),
+    );
+
+    let rebuilt_first = Cell::new(false);
+    let rebuild_get = async {
+        let response = get_range(rig, &cold.signer, "rebuild.bin", "bytes=0-9").await;
+        rebuilt_first.set(true);
+        response
+    };
+    let peer_get = async {
+        retrying.notified().await;
+        let response = get_range(rig, &cold.signer, "peer.bin", "bytes=0-9").await;
+        peer_responded_or_queued.notify_one();
+        (response, rebuilt_first.get())
+    };
+    let (a, (b, first_completed)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join(rebuild_get, peer_get),
+    )
+    .await
+    .expect("both ranges should finish");
+
+    a.expect(206);
+    b.expect(206);
+    assert_eq!(a.body, first[..10]);
+    assert_eq!(b.body, second[..10]);
+    assert!(
+        first_completed,
+        "the queued range jumped ahead of the rebuild"
+    );
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(rig.bridge.nntp.live(), 0);
+}
+
 thread_local! {
     static COLD_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }

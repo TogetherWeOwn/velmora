@@ -1596,13 +1596,45 @@ where
             .sum();
         let narrow_pool = read_slots > 0 && read_slots < bridge.cfg.cold_sockets;
         let waiter = WAITERS.fetch_add(1, Ordering::Relaxed);
+        // If one read can take the entire configured pool, queue
+        // alongside local peers before reserving memory or trying
+        // the global provider permits.
+        if narrow_pool && self.read_turn.is_none() {
+            let busy = || ReadFail::ColdBusy(Stage::SlotWait);
+            let deadline = first_eligible_at.plus_ms(i64::from(COLD_WAIT_MS));
+            let mut left = COLD_WAIT_MS;
+            loop {
+                if let Some(turn) = bridge.budget.try_cold_read_turn() {
+                    self.read_turn = Some(turn);
+                    break;
+                }
+                let sleep = room.sleeper().ok_or_else(busy)?;
+                let now = bridge.clock.now();
+                let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
+                    return Err(busy());
+                };
+                let delay = cold_poll_ms((now.0 as u64) ^ waiter ^ u64::from(left))
+                    .min(remaining)
+                    .min(left);
+                // The timer belongs to the waiting request. Waking a
+                // future directly from another Worker request can
+                // resume it in the wrong I/O context.
+                Spent::time(&bridge.clock, &self.spent.wait, sleep(delay)).await;
+                left -= delay;
+                if left == 0 || bridge.clock.now() >= deadline {
+                    return Err(busy());
+                }
+            }
+        }
         let mut rebuild = 0u64;
         let mut wait_stage = Stage::Budget;
         let mut retry_deadline = None;
         for attempt in 0..=INTERRUPTED_RETRIES {
             let mut reserved = None;
             if attempt > 0 {
-                self.hang_up().await;
+                // Keep the admission turn and close the provider sessions
+                // while the read waits to retry.
+                self.close_reader().await;
                 let busy = || ReadFail::ColdBusy(wait_stage);
                 let sleep = bridge.budget.sleeper().ok_or_else(busy)?;
                 let now = bridge.clock.now();
@@ -1627,37 +1659,6 @@ where
                 }
                 if bridge.clock.now() >= deadline {
                     return Err(busy());
-                }
-            }
-            // If one read can take the entire configured pool, queue
-            // alongside local peers before reserving memory or trying
-            // the global provider permits.
-            if narrow_pool && self.read_turn.is_none() {
-                drop(reserved.take());
-                let busy = || ReadFail::ColdBusy(Stage::SlotWait);
-                let deadline = first_eligible_at.plus_ms(i64::from(COLD_WAIT_MS));
-                let mut left = COLD_WAIT_MS;
-                loop {
-                    if let Some(turn) = bridge.budget.try_cold_read_turn() {
-                        self.read_turn = Some(turn);
-                        break;
-                    }
-                    let sleep = room.sleeper().ok_or_else(busy)?;
-                    let now = bridge.clock.now();
-                    let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
-                        return Err(busy());
-                    };
-                    let delay = cold_poll_ms((now.0 as u64) ^ waiter ^ u64::from(left))
-                        .min(remaining)
-                        .min(left);
-                    // The timer belongs to the waiting request. Waking a
-                    // future directly from another Worker request can
-                    // resume it in the wrong I/O context.
-                    Spent::time(&bridge.clock, &self.spent.wait, sleep(delay)).await;
-                    left -= delay;
-                    if left == 0 || bridge.clock.now() >= deadline {
-                        return Err(busy());
-                    }
                 }
             }
             let mut work =
