@@ -78,6 +78,11 @@ impl Dialect {
 /// rows are discarded; a `SELECT` changes 0 rows).
 pub trait Sql {
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>>;
+    /// Run a bounded series of autocommit reads. An adapter may reuse a
+    /// connection for the duration of this future without sharing snapshots.
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        work.await
+    }
     /// Returns the number of rows changed.
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64>;
     /// Atomic. Returns rows changed per statement.
@@ -795,6 +800,12 @@ pub struct KeyOwnership {
 
 /// The catalogue, implemented once: `sql::SqlCatalog<S: Sql>`.
 pub trait Catalog {
+    /// Allow the catalogue to reuse a connection for this sequence of reads.
+    /// Keep blob I/O and response streaming outside the supplied future.
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        work.await
+    }
+
     /// This catalogue is frozen. Check before starting operations whose
     /// side effects must not outlive a refused catalogue mutation.
     fn is_frozen(&self) -> bool {

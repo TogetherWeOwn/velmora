@@ -22,7 +22,7 @@ use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 use super::common::{
     authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
 };
-use crate::config::MAX_EXTENT_BYTES_LIMIT;
+use crate::config::{Maintenance, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
@@ -391,17 +391,25 @@ async fn read<
     hit_flush: Option<Spawner>,
 ) -> core::result::Result<S3Response, S3Response> {
     observed.mark_stage(Stage::Auth);
-    let authed = authenticate_observed(bridge, &req, observed).await?;
-    let (bucket, key) = authed.object()?;
-    observed.mark_stage(Stage::Lookup);
-    let Some(generation) = bridge
-        .catalog
-        .live_generation(&bucket.id, key)
-        .await
-        .map_err(|e| lookup_failed(observed, &e))?
-    else {
-        return Err(s3_error(ErrorCode::NoSuchKey));
+    let lookup = async {
+        let authed = authenticate_observed(bridge, &req, observed).await?;
+        let (bucket, key) = authed.object()?;
+        observed.mark_stage(Stage::Lookup);
+        let generation = bridge
+            .catalog
+            .live_generation(&bucket.id, key)
+            .await
+            .map_err(|e| lookup_failed(observed, &e))?
+            .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
+        Ok((authed, generation))
     };
+    // Restore authentication checks a revocation marker in R2.
+    let (authed, generation) = if bridge.cfg.maintenance == Maintenance::Off {
+        bridge.catalog.with_read_connection(lookup).await
+    } else {
+        lookup.await
+    }?;
+    let (bucket, _) = authed.object()?;
 
     observed.record_size(generation.size);
     observed.mark_stage(if head { Stage::Other } else { Stage::Plan });

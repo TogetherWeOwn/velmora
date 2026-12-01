@@ -13,6 +13,7 @@ use velmora_s3_proto::ErrorCode;
 use zeroize::Zeroizing;
 
 use super::common::{authenticate_observed, from_proto, internal, s3_error};
+use crate::config::Maintenance;
 use crate::crypto::list_token_key;
 use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
@@ -36,7 +37,12 @@ pub(super) async fn list_buckets<
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> S3Response {
-    match buckets(bridge, req, observed).await {
+    let listing = buckets(bridge, req, observed);
+    match if bridge.cfg.maintenance == Maintenance::Off {
+        bridge.catalog.with_read_connection(listing).await
+    } else {
+        listing.await
+    } {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -78,7 +84,12 @@ pub(super) async fn list_objects<
     observed: &mut RequestObservation,
     _bucket: &str,
 ) -> S3Response {
-    match objects(bridge, req, observed).await {
+    let listing = objects(bridge, req, observed);
+    match if bridge.cfg.maintenance == Maintenance::Off {
+        bridge.catalog.with_read_connection(listing).await
+    } else {
+        listing.await
+    } {
         Ok(resp) | Err(resp) => resp,
     }
 }
