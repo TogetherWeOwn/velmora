@@ -78,6 +78,7 @@ async function answered(request, fetch) {
       status: 500,
       headers: {
         "content-type": "application/xml",
+        "cache-control": "no-store",
         "x-amz-request-id": id,
         "x-amz-id-2": id,
       },

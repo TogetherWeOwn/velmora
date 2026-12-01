@@ -2477,7 +2477,7 @@ The fetch handler writes one JSON record per answered request
 | `op`                    | the S3 operation (`PutObject`, `GetObject`, `PreflightRequest`, `unrouted`, ...)       |
 | `method`                | the HTTP method                                                                        |
 | `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
-| `bucket`                | only for a reserved internal bucket (`_fanout`), whose name starts with `_`            |
+| `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
 | `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |

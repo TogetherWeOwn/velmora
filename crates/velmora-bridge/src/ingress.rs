@@ -2035,6 +2035,10 @@ pub fn settled_record(
     )
 }
 
+/// Internal routes logged by name: fixed labels, never request text. Every
+/// other first path segment, `_`-prefixed or not, is hashed.
+const RESERVED_BUCKETS: [&str; 2] = ["_fanout", "_admin"];
+
 /// The record [`settled_record`] writes, for an already settled status.
 pub fn record(
     method: &str,
@@ -2066,8 +2070,8 @@ pub fn record(
         .unwrap_or("");
     let (bucket_hash, reserved) = if bucket.is_empty() || raw_target == "-" {
         (None, None)
-    } else if bucket.starts_with('_') && token(bucket, 63) {
-        (None, Some(bucket))
+    } else if let Some(&name) = RESERVED_BUCKETS.iter().find(|&&name| name == bucket) {
+        (None, Some(name))
     } else {
         let digest = Sha256::digest(bucket.as_bytes());
         (

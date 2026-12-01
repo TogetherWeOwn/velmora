@@ -121,6 +121,7 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
       assert.equal(out.status, 500);
       assert.equal(out.headers.get("x-amz-request-id"), "a634c543b84792ce");
       assert.equal(out.headers.get("x-amz-id-2"), "a634c543b84792ce");
+      assert.equal(out.headers.get("cache-control"), "no-store");
       const body = await out.text();
       if (method === "HEAD") assert.equal(body, "");
       else {

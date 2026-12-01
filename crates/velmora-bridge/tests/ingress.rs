@@ -1571,6 +1571,11 @@ fn record_keeps_request_data_out() {
     let r = record_json("GET", "/_fanout/x", "-", 200, &answer);
     assert_eq!(r["bucket"], "_fanout");
     assert_eq!(r["bucketHash"], serde_json::Value::Null);
+    // Any other `_` segment is request text: hashed, never named.
+    let r = record_json("GET", "/_secret-text/x", "-", 403, &answer);
+    assert_eq!(r.get("bucket"), None, "{r}");
+    assert!(!r.to_string().contains("secret"), "{r}");
+    assert_eq!(r["bucketHash"].as_str().map(str::len), Some(16));
 }
 
 #[test]
