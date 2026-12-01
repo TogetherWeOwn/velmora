@@ -5972,6 +5972,38 @@ async fn a_lost_extents_only_fill_under_the_cap_is_written_at_the_sighting() {
         .any(|a| a.starts_with("scrub-protect ") && a.contains(o.extent.as_str())));
 }
 
+/// The same sighting when an earlier protection wrote the safety copy
+/// but lost its count: the intact copy is counted, not written again, so
+/// a GET reads it without going to Usenet first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_extents_uncounted_safety_copy_is_counted_at_the_sighting() {
+    let w = world().await;
+    let o = w.released("a", 152).await;
+    let key = o.extent.safety_key();
+    let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
+    w.advance_secs(95_040);
+    cache_only(&w, &o, "a").await;
+    let extent = w.rig.live(&w.bucket, "a").await.unwrap().1.remove(0);
+    let meta = BlobMeta {
+        bucket: &extent.bucket_id,
+        extent: &extent.id,
+        cipher_sha256: &extent.cipher_sha256,
+    };
+    w.bridge().safety.put(&key, cipher, &meta).await.unwrap();
+    let count = "SELECT hot_safety_bytes FROM extents WHERE id = ?1";
+    assert_eq!(w.scalar(count, &o.extent).await, "0");
+    let puts = w.bridge().safety.puts.borrow().len();
+    w.advance_secs(29 * DAY_SECS + 77_760);
+    w.hide(0, &o, 0).await;
+    w.hide(1, &o, 0).await;
+    assert_eq!(w.scrub().await.suspect, 1);
+    assert_eq!(w.bridge().safety.puts.borrow().len(), puts);
+    assert_eq!(
+        w.scalar(count, &o.extent).await,
+        extent.cipher_size.to_string()
+    );
+}
+
 /// A rule change that retires a counting backbone, with the tier under
 /// its cap and the fill 29.9 days old: the dispatcher's check sweeps the
 /// whole eviction order and writes the fill to the safety store. With the
@@ -6273,7 +6305,8 @@ async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
     read_cold(&w, &o, "a").await;
     assert_eq!(w.bridge().cache.puts.borrow().len(), cache_puts);
     assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts + 1);
-    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 2);
+    // No miss probe before the fill: its one read is the readback.
+    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 1);
     assert_eq!(
         w.bridge().safety.stored(&key).map(|b| b.bytes),
         Some(cipher)

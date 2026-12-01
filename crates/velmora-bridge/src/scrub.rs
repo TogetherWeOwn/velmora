@@ -2135,7 +2135,12 @@ where
         // extent's own copy, or a store that does not answer, leaves it to
         // the next sighting.
         match self.safety.head_identity(&extent.id.safety_key()).await {
-            Ok(Some(blob)) if blob.is(extent.cipher_size, &extent.cipher_sha256) => return,
+            Ok(Some(blob)) if blob.is(extent.cipher_size, &extent.cipher_sha256) => {
+                // Counted, in case the count after an earlier write
+                // failed: a GET reads only the copies that are counted.
+                let _ = self.catalog.safety_copy_written(&extent.id).await;
+                return;
+            }
             Ok(_) => {}
             Err(_) => return,
         }

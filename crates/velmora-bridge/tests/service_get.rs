@@ -1565,6 +1565,91 @@ async fn released_extent_reads_only_the_copies_the_catalogue_counts() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_uncounted_copy_serves_a_read_that_finds_no_provider_slot() {
+    let cold = cold_rig_with(4, None).await;
+    let rig = &cold.rig;
+    let body = pattern(31, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    // The safety copy stays in R2 but is not counted.
+    count_copies(rig, &extent, false, false).await;
+    let _held = hold_all_slots(rig).await;
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get_range(rig, &cold.signer, "cold.bin", "bytes=70000-140000").await;
+    assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+    assert_eq!(r2_ops(rig, &extent), (cache + 1, safety + 1, puts));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_uncounted_copy_serves_a_read_whose_cache_fill_failed() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(32, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    count_copies(rig, &extent, false, false).await;
+    rig.bridge.cache.fail_put.set(true);
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    assert_eq!(resp.expect(200).body, body);
+    // The refused write is never read back: the safety copy answers.
+    assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts + 1));
+    assert!(!cached(rig, &extent));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_released_piece_taken_back_is_not_filled_twice() {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let sleeper = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
+            true => 20,
+            false => ms.into(),
+        });
+        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [
+            pattern(121, 300_000),
+            pattern(122, 300_000),
+            pattern(123, 300_000),
+        ];
+        let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+        for extent in &extents {
+            count_copies(rig, extent, false, false).await;
+        }
+        let puts = rig.bridge.cache.puts.borrow().len();
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "multi"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        assert_eq!(resp.status, 200);
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        // The second piece is filled ahead, then taken back while the
+        // reader is away. Made again, it is read from its fill.
+        eventually("the piece is taken back", || {
+            cached(rig, &extents[1]) && rig.bridge.nntp.live() == 0
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        assert!(body.next().await.unwrap().unwrap() == parts[1]);
+        for part in &parts[2..] {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
+        assert!(body.next().await.is_none());
+        assert_eq!(rig.bridge.cache.puts.borrow().len(), puts + parts.len());
+        assert_eq!(rig.bridge.budget.in_use(), 0);
+    };
+    local.run_until(test).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_uncounted_copy_is_read_when_usenet_cannot_serve() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;

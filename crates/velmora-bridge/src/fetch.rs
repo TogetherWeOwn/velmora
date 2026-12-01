@@ -1073,6 +1073,7 @@ pub fn cold_poll_ms(seed: u64) -> u32 {
 }
 
 /// The R2 bucket that accepted a verified cold fill.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FillStore {
     Cache,
     Safety,
@@ -2804,7 +2805,7 @@ where
         extent: &ExtentRow,
         cipher: Vec<u8>,
     ) -> Result<FillStore> {
-        if self.unreleasable_now(extent) {
+        if let FillStore::Safety = self.fill_store(extent) {
             self.fill_safety_copy(extent, cipher).await?;
             return Ok(FillStore::Safety);
         }
@@ -2820,6 +2821,15 @@ where
             .await?;
         count().await?;
         Ok(FillStore::Cache)
+    }
+
+    /// The store a verified cold fill of `extent` is written to.
+    pub(crate) fn fill_store(&self, extent: &ExtentRow) -> FillStore {
+        if self.unreleasable_now(extent) {
+            FillStore::Safety
+        } else {
+            FillStore::Cache
+        }
     }
 
     /// Released, and not releasable by its evidence under the rule that

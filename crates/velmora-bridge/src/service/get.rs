@@ -176,6 +176,7 @@ struct Piece {
 }
 
 /// Why a piece could not be produced.
+#[derive(Clone, Copy)]
 enum ReadFail {
     /// Out of byte budget or provider slots, or interrupted: `503 SlowDown`.
     Busy(Stage),
@@ -1325,6 +1326,44 @@ async fn warm<B: BlobStore>(store: &B, key: &str, span: ByteSpan) -> Option<Vec<
         .filter(|bytes| bytes.len() as u64 == span.len)
 }
 
+/// The plaintext of `piece` from the first of `stores` (`true`: the
+/// cache, `false`: the safety copy) whose copy of `span` authenticates,
+/// and whether that was the cache. Missing, short and unauthenticated
+/// copies are skipped.
+async fn from_r2<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    piece: &Piece,
+    span: ByteSpan,
+    stores: &[bool],
+    spent: &Spent,
+) -> Option<(Vec<u8>, bool)>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let extent = &piece.extent;
+    for &from_cache in stores {
+        let asked = async {
+            match from_cache {
+                true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
+                false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
+            }
+        };
+        let Some(src) = Spent::time(&bridge.clock, &spent.warm, asked).await else {
+            continue;
+        };
+        if let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) {
+            return Some((plain, from_cache));
+        }
+    }
+    None
+}
+
 /// Swaps the working charge of a finished piece for one that covers
 /// just its plaintext. Nothing can run between the release and the new
 /// charge, and the plaintext is never larger than what was released.
@@ -1374,16 +1413,17 @@ where
 /// The R2 stores to read an extent from (`true`: the cache, `false`: the
 /// safety copy), in order: before the cold path, and after it failed.
 ///
-/// A pinned extent (`held`, `releasing`) has its safety copy until it is
-/// released, so that is read first. Otherwise, with the catalogue's
-/// counts known, only the counted copies are read before the cold path:
-/// an extent with neither goes to Usenet without two R2 misses. Without
-/// the counts both stores are read, the cache first.
+/// With the catalogue's counts known, a pinned extent (`held`,
+/// `releasing`) reads its safety copy first, and a released one only the
+/// counted copies before the cold path: an extent with neither goes to
+/// Usenet without two R2 misses. Without the counts both stores are
+/// read, the safety copy first only for a held extent.
 fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
     let pinned = matches!(state, SafetyState::Held | SafetyState::Releasing);
     match copies {
-        _ if pinned => (vec![false, true], Vec::new()),
+        None if state == SafetyState::Held => (vec![false, true], Vec::new()),
         None => (vec![true, false], Vec::new()),
+        Some(_) if pinned => (vec![false, true], Vec::new()),
         Some(copies) => {
             [true, false]
                 .into_iter()
@@ -1417,6 +1457,8 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
+    /// The store each confirmed fill of this body went to, by extent.
+    filled: Rc<RefCell<HashMap<String, FillStore>>>,
 }
 
 /// How many times a body that has begun waits
@@ -1472,6 +1514,7 @@ where
             mid: false,
             measure: false,
             no_cold_fill: false,
+            filled: Rc::default(),
         }
     }
 
@@ -1570,28 +1613,15 @@ where
             Some(work) => work,
             None => self.charge(all).await?,
         };
-        for &from_cache in stores {
-            let asked = async {
-                match from_cache {
-                    true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
-                    false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
-                }
-            };
-            let asked = Spent::time(&bridge.clock, &spent.warm, asked);
-            let Some(src) = self.wait(asked).await else {
-                continue;
-            };
-            let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) else {
-                continue;
-            };
-            drop(src);
-            let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
-            if !self.no_cold_fill {
-                self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
-            }
-            return Ok(held);
+        let found = from_r2(bridge, bucket, piece, span, stores, &spent);
+        let Some((plain, from_cache)) = self.wait(found).await else {
+            return Err(ReadFail::Unavailable(Stage::R2));
+        };
+        let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
+        if !self.no_cold_fill {
+            self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
         }
-        Err(ReadFail::Unavailable(Stage::R2))
+        Ok(held)
     }
 
     /// Two complete working sets may run together only if the same
@@ -1617,8 +1647,18 @@ where
         let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
         let copies = piece
             .copies
-            .filter(|_| can_fill && bridge.cfg.maintenance == Maintenance::Off);
-        let (first, after_cold) = stores(extent.safety_state, copies);
+            .filter(|_| can_fill && bridge.cfg.maintenance == Maintenance::Off)
+            .map(|counted| {
+                // A fill this body made is there even if the piece is
+                // made again (taken back from a stalled reader, or a
+                // prefetch that was dropped).
+                let filled = self.filled.borrow().get(extent.id.as_str()).copied();
+                R2Copies {
+                    cache: counted.cache || filled == Some(FillStore::Cache),
+                    safety: counted.safety || filled == Some(FillStore::Safety),
+                }
+            });
+        let (first, skipped) = stores(extent.safety_state, copies);
         match self.warm(bucket, piece, span, &first).await {
             Err(ReadFail::Unavailable(_)) => {}
             found => {
@@ -1632,19 +1672,69 @@ where
         }
         let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
         let cold_fail = match cold {
-            Err(fail @ (ReadFail::Unavailable(_) | ReadFail::ColdUnavailable(_))) => fail,
-            other => return other,
+            Err(fail) => fail,
+            Ok(Prepared::Fill(fill)) => {
+                return Ok(Prepared::Fill(
+                    self.or_uncounted(bucket, piece, span, skipped, fill),
+                ));
+            }
+            warm => return warm,
         };
-        // Usenet cannot give the extent: a copy the catalogue does not
-        // count is still worth a read before the request fails.
-        match self.warm(bucket, piece, span, &after_cold).await {
+        // A copy the catalogue does not count still serves a read that
+        // the cold path could not.
+        match self.warm(bucket, piece, span, &skipped).await {
             Ok(held) => {
                 self.hang_up().await;
                 Ok(Prepared::Warm(held))
             }
-            Err(ReadFail::Unavailable(_)) => Err(cold_fail),
-            Err(fail) => Err(fail),
+            Err(_) => Err(cold_fail),
         }
+    }
+
+    /// `fill`, or when it fails, the piece from a store in `skipped`
+    /// other than the one the fill wrote to: a write whose result was
+    /// not confirmed is never read back.
+    fn or_uncounted<'p>(
+        &self,
+        bucket: &'p Bucket,
+        piece: &'p Piece,
+        span: ByteSpan,
+        skipped: Vec<bool>,
+        fill: LocalBoxFuture<'p, Item>,
+    ) -> LocalBoxFuture<'p, Item>
+    where
+        'b: 'p,
+    {
+        let bridge = self.bridge;
+        let written = bridge.fill_store(&piece.extent) == FillStore::Cache;
+        let skipped: Vec<bool> = skipped.into_iter().filter(|&s| s != written).collect();
+        if skipped.is_empty() {
+            return fill;
+        }
+        let (room, spent, stamp) = (
+            Rc::clone(&self.room),
+            Rc::clone(&self.spent),
+            !self.no_cold_fill,
+        );
+        async move {
+            let fail = match fill.await {
+                Ok(held) => return Ok(held),
+                Err(fail) => fail,
+            };
+            let Ok(work) = room.charge_in_turn(span.len + piece.len).await else {
+                return Err(fail);
+            };
+            let found = from_r2(bridge, bucket, piece, span, &skipped, &spent).await;
+            let Some((plain, from_cache)) = found else {
+                return Err(fail);
+            };
+            let held = retain(&room, work, plain).ok_or(fail)?;
+            if stamp {
+                stamp_read(bridge, &piece.extent.id, from_cache).await;
+            }
+            Ok(held)
+        }
+        .boxed_local()
     }
 
     async fn prepare_cold<'p>(
@@ -1820,6 +1910,7 @@ where
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
                     let measure = self.measure;
+                    let filled = Rc::clone(&self.filled);
                     let fill = async move {
                         if measure {
                             let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
@@ -1836,6 +1927,9 @@ where
                         )
                         .await
                         .map_err(|_| ReadFail::ColdUnavailable(Stage::R2))?;
+                        filled
+                            .borrow_mut()
+                            .insert(extent.id.as_str().to_owned(), store);
                         let mut charge = charge;
                         drop(charge.split_off(charge.bytes().saturating_sub(span.len + piece.len)));
                         let (store, key) = match store {
@@ -1891,6 +1985,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_choose_the_stores_and_their_absence_keeps_the_old_order() {
+        use SafetyState::{Held, Released, Releasing};
+        let (both, none) = (vec![true, false], Vec::new());
+        assert_eq!(stores(Held, None), (vec![false, true], none.clone()));
+        assert_eq!(stores(Releasing, None), (both.clone(), none.clone()));
+        assert_eq!(stores(Released, None), (both.clone(), none.clone()));
+        let uncounted = Some(R2Copies::default());
+        assert_eq!(
+            stores(Releasing, uncounted),
+            (vec![false, true], none.clone())
+        );
+        assert_eq!(stores(Released, uncounted), (none.clone(), both.clone()));
+        let safety = Some(R2Copies {
+            cache: false,
+            safety: true,
+        });
+        assert_eq!(stores(Released, safety), (vec![false], vec![true]));
+        let cache = Some(R2Copies {
+            cache: true,
+            safety: true,
+        });
+        assert_eq!(stores(Released, cache), (both, none));
+    }
 
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
