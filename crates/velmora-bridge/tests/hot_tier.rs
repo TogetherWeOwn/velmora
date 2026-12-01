@@ -2019,11 +2019,10 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
     // The write happens and the count after it never runs (the request
-    // was cancelled, or the catalogue failed): the copy is counted.
+    // was cancelled, or the catalogue failed): the copy is counted. The
+    // store confirmed the write, so the read is served from R2 anyway.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
-    hot.get("filled")
-        .await
-        .expect_error(503, "ServiceUnavailable");
+    hot.get_ok("filled").await;
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));

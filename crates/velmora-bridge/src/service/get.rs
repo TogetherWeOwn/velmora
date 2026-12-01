@@ -1684,6 +1684,8 @@ where
     /// The stores to read `piece` from before the cold path, and those
     /// skipped ([`stores`]). A store holding a write of this body that
     /// was sent and not confirmed is in neither: it is never read back.
+    /// Nor is one whose read back after a confirmed write failed: as
+    /// before, that read is not tried again by the same body.
     fn plan(&self, piece: &Piece) -> (Vec<bool>, Vec<bool>) {
         let bridge = self.bridge;
         let extent = &piece.extent;
@@ -1702,7 +1704,7 @@ where
                 }
             });
         let (mut first, mut skipped) = stores(extent.safety_state, copies);
-        if let FillWrite::Sent(store) = wrote {
+        if let FillWrite::Sent(store) | FillWrite::Unread(store) = wrote {
             let unconfirmed = store == FillStore::Cache;
             first.retain(|&cache| cache != unconfirmed);
             skipped.retain(|&cache| cache != unconfirmed);
@@ -1732,18 +1734,21 @@ where
         }
     }
 
-    /// After a failed fill: the piece from a skipped store ([`Cold::plan`]
-    /// leaves out one the fill may have written unconfirmed). Else `fail`.
+    /// After a failed fill: the piece from any store [`Cold::plan`] allows,
+    /// so one the fill confirmed before its counts failed as well as the
+    /// skipped ones, but never one it may have written unconfirmed. Else
+    /// `fail`.
     async fn after_fill(&mut self, bucket: &Bucket, piece: &Piece, fail: ReadFail) -> Item {
         let Some(span) = cipher_span(piece.extent.plain_size, piece.off, piece.len) else {
             return Err(fail);
         };
-        let (_, skipped) = self.plan(piece);
-        if skipped.is_empty() {
+        let (first, skipped) = self.plan(piece);
+        let stores: Vec<bool> = first.into_iter().chain(skipped).collect();
+        if stores.is_empty() {
             return Err(fail);
         }
         self.hang_up().await;
-        match self.warm(bucket, piece, span, &skipped).await {
+        match self.warm(bucket, piece, span, &stores).await {
             Ok(held) => Ok(held),
             Err(_) => Err(fail),
         }
@@ -1861,7 +1866,10 @@ where
                         // Another range can fill this extent while we wait. Reuse
                         // that copy under the charge we already hold, unless
                         // this body sent it a write it never confirmed.
-                        let cached = if self.wrote(extent) == FillWrite::Sent(FillStore::Cache) {
+                        let cached = if matches!(
+                            self.wrote(extent),
+                            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
+                        ) {
                             None
                         } else {
                             Spent::time(
@@ -1953,15 +1961,19 @@ where
                         .map_err(|_| ReadFail::ColdUnavailable(Stage::R2))?;
                         let mut charge = charge;
                         drop(charge.split_off(charge.bytes().saturating_sub(span.len + piece.len)));
+                        let filled = store;
                         let (store, key) = match store {
                             FillStore::Cache => (&bridge.cache, extent.id.cache_key()),
                             FillStore::Safety => (&bridge.safety, extent.id.safety_key()),
                         };
+                        let unread = || wrote.set(FillWrite::Unread(filled));
                         let src = Spent::time(&bridge.clock, &spent.warm, warm(store, &key, span))
                             .await
-                            .ok_or(ReadFail::ColdUnavailable(Stage::R2))?;
+                            .ok_or(ReadFail::ColdUnavailable(Stage::R2))
+                            .inspect_err(|_| unread())?;
                         let plain = open(&bridge.kek, bucket, piece, span.start, &src)
-                            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+                            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))
+                            .inspect_err(|_| unread())?;
                         drop(src);
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };

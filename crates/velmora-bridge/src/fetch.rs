@@ -1091,6 +1091,9 @@ pub(crate) enum FillWrite {
     Sent(FillStore),
     /// The store confirmed the write.
     Stored(FillStore),
+    /// The store confirmed the write, and the read of it back failed:
+    /// the body that wrote it does not read it again.
+    Unread(FillStore),
 }
 
 /// Result of a cold read of one extent from Usenet.
