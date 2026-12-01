@@ -2019,11 +2019,10 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
     // The write happens and the count after it never runs (the request
-    // was cancelled, or the catalogue failed): the copy is counted.
+    // was cancelled, or the catalogue failed): the copy is counted. The
+    // store confirmed the write, so the read is served from R2 anyway.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
-    hot.get("filled")
-        .await
-        .expect_error(503, "ServiceUnavailable");
+    hot.get_ok("filled").await;
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
@@ -2105,21 +2104,25 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     hot.run(&EVICT).await;
     assert!(hot.has_cache(&alone));
 
-    // A read served from it counts it, with the hourly stamp.
+    // With nothing counted, a read goes to Usenet without probing R2.
+    // Its verified fill rewrites the blob and counts it, before and after
+    // the write, with the read stamp.
     let seq = hot.num(&alone, "evict_seq").unwrap();
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
-    assert_eq!(hot.bridge().nntp.connects(), connects);
+    assert!(hot.bridge().nntp.connects() > connects);
     assert_eq!(hot.num(&alone, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&alone, "last_read_at"), Some(hot.rig.now().0));
     // A listing from before does not survive the new count.
-    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 1));
+    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
     assert_eq!(hot.evictable().await, cipher);
     // A read from an already counted fill is a stamp and nothing more.
     clock.advance_ms(READ_STAMP_MS);
+    let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
-    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 1));
+    assert_eq!(hot.bridge().nntp.connects(), connects);
+    assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
 
     hot.run(&EVICT).await;
     assert!(!hot.has_cache(&alone));

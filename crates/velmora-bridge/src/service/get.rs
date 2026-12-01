@@ -27,15 +27,15 @@ use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
-    FillStore, COLD_WAIT_MS,
+    FillStore, FillWrite, COLD_WAIT_MS,
 };
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{
-    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, RespBody, Result, S3Request,
-    S3Response, SafetyState, UnixMs,
+    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, R2Copies, RespBody, Result,
+    S3Request, S3Response, SafetyState, UnixMs,
 };
 
 /// Least time between two `last_read_at` writes for one extent. The
@@ -169,6 +169,8 @@ async fn stamp_read<C, B, N, J, K, T>(
 /// plaintext offset `off` within the extent.
 struct Piece {
     extent: ExtentRow,
+    /// The R2 copies the catalogue counts. `None`: not known.
+    copies: Option<R2Copies>,
     off: u64,
     len: u64,
 }
@@ -290,13 +292,13 @@ pub(super) async fn head_object<
 /// unless they tile the range exactly, the first beginning at or before
 /// `start` and each next one where the last ended: a gap would otherwise
 /// be served as a short or shifted body.
-fn pieces(extents: Vec<ExtentRow>, start: u64, len: u64) -> Option<Vec<Piece>> {
+fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> Option<Vec<Piece>> {
     let end = start.checked_add(len)?;
     let mut out = Vec::new();
     // Where the next extent must begin.
-    let mut expect = extents.first()?.plain_offset.filter(|&at| at <= start)?;
+    let mut expect = extents.first()?.0.plain_offset.filter(|&at| at <= start)?;
     let mut covered = 0u64;
-    for extent in extents {
+    for (extent, copies) in extents {
         if extent.plain_offset != Some(expect) {
             return None;
         }
@@ -309,6 +311,7 @@ fn pieces(extents: Vec<ExtentRow>, start: u64, len: u64) -> Option<Vec<Piece>> {
                 off: from - expect,
                 len: to - from,
                 extent,
+                copies,
             });
         }
         expect = ext_end;
@@ -569,7 +572,7 @@ async fn plan_pieces(
 ) -> core::result::Result<Vec<Piece>, S3Response> {
     observed.mark_stage(Stage::Lookup);
     let extents = catalog
-        .extents_in(generation, start, end)
+        .extents_to_serve(generation, start, end)
         .await
         .map_err(|e| lookup_failed(observed, &e))?;
     observed.mark_stage(Stage::Plan);
@@ -1065,10 +1068,12 @@ async fn relay<C, B, N, J, K, T>(
                                         eager = false;
                                         continue;
                                     }
-                                    PairResult::Failed(error) => (Err(error), true),
+                                    PairResult::Failed(error) => {
+                                        (cold.after_fill(&bucket, piece, error).await, true)
+                                    }
                                 }
                             }
-                            _ => (cold.wait(fill).await, true),
+                            _ => (cold.settle(&bucket, piece, fill).await, true),
                         }
                     }
                     Err(error) => (Err(error), false),
@@ -1178,7 +1183,7 @@ where
         cold.mid = true;
         let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
-            Ok(Prepared::Fill(fill)) => (cold.wait(fill).await, true),
+            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
             Err(error) => (Err(error), false),
         };
         Prefetched {
@@ -1235,6 +1240,7 @@ where
     K: Kek,
     T: Clock,
 {
+    let extents = extents.into_iter().map(|extent| (extent, None)).collect();
     let todo = pieces(extents, start, len).ok_or_else(internal)?;
     // A cold extent comes back whole and needs twice its size while it
     // does, and more if articles of it are lost and rebuilt from its
@@ -1321,6 +1327,44 @@ async fn warm<B: BlobStore>(store: &B, key: &str, span: ByteSpan) -> Option<Vec<
         .filter(|bytes| bytes.len() as u64 == span.len)
 }
 
+/// The plaintext of `piece` from the first of `stores` (`true`: the
+/// cache, `false`: the safety copy) whose copy of `span` authenticates,
+/// and whether that was the cache. Missing, short and unauthenticated
+/// copies are skipped.
+async fn from_r2<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    piece: &Piece,
+    span: ByteSpan,
+    stores: &[bool],
+    spent: &Spent,
+) -> Option<(Vec<u8>, bool)>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let extent = &piece.extent;
+    for &from_cache in stores {
+        let asked = async {
+            match from_cache {
+                true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
+                false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
+            }
+        };
+        let Some(src) = Spent::time(&bridge.clock, &spent.warm, asked).await else {
+            continue;
+        };
+        if let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) {
+            return Some((plain, from_cache));
+        }
+    }
+    None
+}
+
 /// Swaps the working charge of a finished piece for one that covers
 /// just its plaintext. Nothing can run between the release and the new
 /// charge, and the plaintext is never larger than what was released.
@@ -1360,12 +1404,37 @@ where
     let mut cold = Cold::new(bridge);
     let item = match cold.prepare(bucket, piece, first_eligible_at).await {
         Ok(Prepared::Warm(held)) => Ok(held),
-        Ok(Prepared::Fill(fill)) => cold.wait(fill).await,
+        Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
         Err(error) => Err(error),
     };
     cold.hang_up().await;
     item
 }
+
+/// The R2 stores to read an extent from (`true`: the cache, `false`: the
+/// safety copy), in order: before the cold path, and after it failed.
+///
+/// With the catalogue's counts known, a pinned extent (`held`,
+/// `releasing`) reads its safety copy first, and a released one only the
+/// counted copies before the cold path: an extent with neither goes to
+/// Usenet without two R2 misses. Without the counts both stores are
+/// read, the safety copy first only for a held extent.
+fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
+    let pinned = matches!(state, SafetyState::Held | SafetyState::Releasing);
+    match copies {
+        None if state == SafetyState::Held => (vec![false, true], Vec::new()),
+        None => (vec![true, false], Vec::new()),
+        Some(_) if pinned => (vec![false, true], Vec::new()),
+        Some(copies) => {
+            [true, false]
+                .into_iter()
+                .partition(|&cache| if cache { copies.cache } else { copies.safety })
+        }
+    }
+}
+
+/// How far the R2 write of the cold fills of one extent got.
+type StoredFill = Rc<Cell<FillWrite>>;
 
 /// Keeps provider connections for the next cold extent. Each piece is
 /// read from R2, after a verified fill when both R2 tiers missed.
@@ -1392,6 +1461,10 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
+    /// How far the fills of this body wrote, by extent. Kept by the fill
+    /// as it goes, so a fill that was dropped still tells: a write sent
+    /// and never confirmed is never read back.
+    writes: Rc<RefCell<HashMap<String, StoredFill>>>,
 }
 
 /// How many times a body that has begun waits
@@ -1447,6 +1520,7 @@ where
             mid: false,
             measure: false,
             no_cold_fill: false,
+            writes: Rc::default(),
         }
     }
 
@@ -1523,9 +1597,19 @@ where
         room.map_err(|_| ReadFail::Busy(Stage::Budget))
     }
 
-    /// The piece from the cache or else the safety copy, stamped as
-    /// read. Missing, short and unauthenticated copies are skipped.
-    async fn warm(&mut self, bucket: &Bucket, piece: &Piece, span: ByteSpan) -> Item {
+    /// The piece from the first of `stores` (`true`: the cache, `false`:
+    /// the safety copy) that has it intact, stamped as read. Missing,
+    /// short and unauthenticated copies are skipped.
+    async fn warm(
+        &mut self,
+        bucket: &Bucket,
+        piece: &Piece,
+        span: ByteSpan,
+        stores: &[bool],
+    ) -> Item {
+        if stores.is_empty() {
+            return Err(ReadFail::Unavailable(Stage::R2));
+        }
         let bridge = self.bridge;
         let extent = &piece.extent;
         let spent = Rc::clone(&self.spent);
@@ -1535,32 +1619,15 @@ where
             Some(work) => work,
             None => self.charge(all).await?,
         };
-        // A held extent ordinarily has its upload/repair copy in SAFETY.
-        // Both stores still get a chance if that hint is stale or a copy
-        // fails authentication.
-        let cache_first = extent.safety_state != SafetyState::Held;
-        for from_cache in [cache_first, !cache_first] {
-            let asked = async {
-                match from_cache {
-                    true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
-                    false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
-                }
-            };
-            let asked = Spent::time(&bridge.clock, &spent.warm, asked);
-            let Some(src) = self.wait(asked).await else {
-                continue;
-            };
-            let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) else {
-                continue;
-            };
-            drop(src);
-            let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
-            if !self.no_cold_fill {
-                self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
-            }
-            return Ok(held);
+        let found = from_r2(bridge, bucket, piece, span, stores, &spent);
+        let Some((plain, from_cache)) = self.wait(found).await else {
+            return Err(ReadFail::Unavailable(Stage::R2));
+        };
+        let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
+        if !self.no_cold_fill {
+            self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
         }
-        Err(ReadFail::Unavailable(Stage::R2))
+        Ok(held)
     }
 
     /// Two complete working sets may run together only if the same
@@ -1583,7 +1650,9 @@ where
         let extent = &piece.extent;
         let span = cipher_span(extent.plain_size, piece.off, piece.len)
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
-        match self.warm(bucket, piece, span).await {
+        let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
+        let (first, skipped) = self.plan(piece);
+        match self.warm(bucket, piece, span, &first).await {
             Err(ReadFail::Unavailable(_)) => {}
             found => {
                 self.hang_up().await;
@@ -1591,10 +1660,105 @@ where
             }
         }
 
-        if self.no_cold_fill || bridge.catalog.is_frozen() {
+        if !can_fill {
             return Err(ReadFail::ColdUnavailable(Stage::R2));
         }
-        Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+        let cold = if matches!(self.wrote(extent), FillWrite::Unread(_)) {
+            // A fill of this body was confirmed and could not be read
+            // back: as on a first failure, it is not fetched or filled
+            // again by the same body.
+            Err(ReadFail::ColdUnavailable(Stage::R2))
+        } else {
+            Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+        };
+        let Err(cold_fail) = cold else {
+            return cold;
+        };
+        // A copy the catalogue does not count still serves a read the
+        // cold path could not.
+        if skipped.is_empty() {
+            return Err(cold_fail);
+        }
+        // Nothing more is read from Usenet for this piece: its admission
+        // turn and sessions are not held over the R2 read.
+        self.hang_up().await;
+        match self.warm(bucket, piece, span, &skipped).await {
+            Ok(held) => Ok(Prepared::Warm(held)),
+            Err(_) => Err(cold_fail),
+        }
+    }
+
+    /// The stores to read `piece` from before the cold path, and those
+    /// skipped ([`stores`]). A store holding a write of this body that
+    /// was sent and not confirmed is in neither: it is never read back.
+    /// Nor is one whose read back after a confirmed write has not
+    /// succeeded: as before, that read is not tried again by the body.
+    fn plan(&self, piece: &Piece) -> (Vec<bool>, Vec<bool>) {
+        let bridge = self.bridge;
+        let extent = &piece.extent;
+        let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
+        let wrote = self.wrote(extent);
+        let copies = piece
+            .copies
+            .filter(|_| can_fill && bridge.cfg.maintenance == Maintenance::Off)
+            .map(|counted| {
+                // A fill this body made is there even if the piece is
+                // made again (taken back from a stalled reader, or a
+                // prefetch that was dropped).
+                R2Copies {
+                    cache: counted.cache || wrote == FillWrite::Stored(FillStore::Cache),
+                    safety: counted.safety || wrote == FillWrite::Stored(FillStore::Safety),
+                }
+            });
+        let (mut first, mut skipped) = stores(extent.safety_state, copies);
+        if let FillWrite::Sent(store) | FillWrite::Unread(store) = wrote {
+            let unconfirmed = store == FillStore::Cache;
+            first.retain(|&cache| cache != unconfirmed);
+            skipped.retain(|&cache| cache != unconfirmed);
+        }
+        (first, skipped)
+    }
+
+    /// How far this body's last fill of `extent` wrote.
+    fn wrote(&self, extent: &ExtentRow) -> FillWrite {
+        self.writes
+            .borrow()
+            .get(extent.id.as_str())
+            .map_or(FillWrite::NotSent, |w| w.get())
+    }
+
+    /// Waits for a cold fill of `piece`, with [`Cold::after_fill`] when it
+    /// fails.
+    async fn settle(
+        &mut self,
+        bucket: &Bucket,
+        piece: &Piece,
+        fill: LocalBoxFuture<'_, Item>,
+    ) -> Item {
+        match self.wait(fill).await {
+            Err(fail) => self.after_fill(bucket, piece, fail).await,
+            done => done,
+        }
+    }
+
+    /// After a failed fill: the piece from any store [`Cold::plan`] allows,
+    /// so one the fill confirmed before its counts failed as well as the
+    /// skipped ones, but never one it may have written unconfirmed. Else
+    /// `fail`.
+    async fn after_fill(&mut self, bucket: &Bucket, piece: &Piece, fail: ReadFail) -> Item {
+        let Some(span) = cipher_span(piece.extent.plain_size, piece.off, piece.len) else {
+            return Err(fail);
+        };
+        let (first, skipped) = self.plan(piece);
+        let stores: Vec<bool> = first.into_iter().chain(skipped).collect();
+        if stores.is_empty() {
+            return Err(fail);
+        }
+        self.hang_up().await;
+        match self.warm(bucket, piece, span, &stores).await {
+            Ok(held) => Ok(held),
+            Err(_) => Err(fail),
+        }
     }
 
     async fn prepare_cold<'p>(
@@ -1707,13 +1871,21 @@ where
                                 .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?;
 
                         // Another range can fill this extent while we wait. Reuse
-                        // that copy under the charge we already hold.
-                        let cached = Spent::time(
-                            &bridge.clock,
-                            &self.spent.warm,
-                            warm(&bridge.cache, &extent.id.cache_key(), span),
-                        )
-                        .await;
+                        // that copy under the charge we already hold, unless
+                        // this body sent it a write it never confirmed.
+                        let cached = if matches!(
+                            self.wrote(extent),
+                            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
+                        ) {
+                            None
+                        } else {
+                            Spent::time(
+                                &bridge.clock,
+                                &self.spent.warm,
+                                warm(&bridge.cache, &extent.id.cache_key(), span),
+                            )
+                            .await
+                        };
                         if let Some(plain) = cached
                             .and_then(|src| open(&bridge.kek, bucket, piece, span.start, &src))
                         {
@@ -1770,6 +1942,14 @@ where
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
                     let measure = self.measure;
+                    // One record per extent: a later attempt never forgets
+                    // what an earlier one sent or stored.
+                    let wrote = Rc::clone(
+                        self.writes
+                            .borrow_mut()
+                            .entry(extent.id.as_str().to_owned())
+                            .or_default(),
+                    );
                     let fill = async move {
                         if measure {
                             let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
@@ -1782,21 +1962,26 @@ where
                         let store = Spent::time(
                             &bridge.clock,
                             &spent.put,
-                            bridge.cache_fill(extent, cipher),
+                            bridge.cache_fill(extent, cipher, &wrote),
                         )
                         .await
                         .map_err(|_| ReadFail::ColdUnavailable(Stage::R2))?;
                         let mut charge = charge;
                         drop(charge.split_off(charge.bytes().saturating_sub(span.len + piece.len)));
+                        let filled = store;
                         let (store, key) = match store {
                             FillStore::Cache => (&bridge.cache, extent.id.cache_key()),
                             FillStore::Safety => (&bridge.safety, extent.id.safety_key()),
                         };
+                        // Until the read back succeeds, also if the deadline
+                        // drops it midway.
+                        wrote.set(FillWrite::Unread(filled));
                         let src = Spent::time(&bridge.clock, &spent.warm, warm(store, &key, span))
                             .await
                             .ok_or(ReadFail::ColdUnavailable(Stage::R2))?;
                         let plain = open(&bridge.kek, bucket, piece, span.start, &src)
                             .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+                        wrote.set(FillWrite::Stored(filled));
                         drop(src);
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };
@@ -1841,6 +2026,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_choose_the_stores_and_their_absence_keeps_the_old_order() {
+        use SafetyState::{Held, Released, Releasing};
+        let (both, none) = (vec![true, false], Vec::new());
+        assert_eq!(stores(Held, None), (vec![false, true], none.clone()));
+        assert_eq!(stores(Releasing, None), (both.clone(), none.clone()));
+        assert_eq!(stores(Released, None), (both.clone(), none.clone()));
+        let uncounted = Some(R2Copies::default());
+        assert_eq!(
+            stores(Releasing, uncounted),
+            (vec![false, true], none.clone())
+        );
+        assert_eq!(stores(Released, uncounted), (none.clone(), both.clone()));
+        let safety = Some(R2Copies {
+            cache: false,
+            safety: true,
+        });
+        assert_eq!(stores(Released, safety), (vec![false], vec![true]));
+        let cache = Some(R2Copies {
+            cache: true,
+            safety: true,
+        });
+        assert_eq!(stores(Released, cache), (both, none));
+    }
 
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;

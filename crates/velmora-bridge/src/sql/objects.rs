@@ -16,8 +16,8 @@ use crate::recovery::Recorded;
 use crate::types::{
     BackboneStatus, BridgeError, BucketId, CommitGeneration, CopyGeneration, ExtentId, ExtentRow,
     ExtentState, ExtentStatus, GenerationId, GenerationRow, GenerationState, ListCursor, ListEntry,
-    ListPage, ListQuery, ObjectStatus, OutboxStage, Precondition, Result, SafetyState, UnixMs,
-    VerifyKind, VerifyResult, WriteId,
+    ListPage, ListQuery, ObjectStatus, OutboxStage, Precondition, R2Copies, Result, SafetyState,
+    UnixMs, VerifyKind, VerifyResult, WriteId,
 };
 
 /// A retired generation's key is shredded this long after retirement;
@@ -324,7 +324,7 @@ pub(super) async fn extents_in<S: Sql>(
     generation: &GenerationId,
     start: u64,
     end: u64,
-) -> Result<Vec<ExtentRow>> {
+) -> Result<Vec<(ExtentRow, R2Copies)>> {
     let (Ok(start), Ok(end)) = (i64::try_from(start), i64::try_from(end)) else {
         return Err(bad("range offset"));
     };
@@ -340,7 +340,19 @@ pub(super) async fn extents_in<S: Sql>(
             ],
         )
         .await?;
-    rows.into_iter().map(extent_row).collect()
+    rows.into_iter().map(placed_extent).collect()
+}
+
+/// A row of [`EXTENTS_IN`]: the placed extent, then its two hot-tier
+/// counts.
+fn placed_extent(mut row: Row) -> Result<(ExtentRow, R2Copies)> {
+    let mut counted = || match row.pop() {
+        Some(SqlValue::Int(bytes)) => Ok(bytes > 0),
+        _ => Err(bad("hot-tier count")),
+    };
+    let safety = counted()?;
+    let cache = counted()?;
+    Ok((extent_row(row)?, R2Copies { cache, safety }))
 }
 
 pub(super) async fn live_object<S: Sql>(
@@ -1344,7 +1356,7 @@ const EXTENTS_IN: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    " \
+    ", e.hot_cache_bytes, e.hot_safety_bytes \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT MAX(lo, 0) FROM first_ref WHERE hi - lo <= 1) \
@@ -1360,7 +1372,7 @@ const EXTENTS_IN_PG: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    " \
+    ", e.hot_cache_bytes, e.hot_safety_bytes \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT GREATEST(lo, 0) FROM first_ref WHERE hi - lo <= 1) \

@@ -6273,7 +6273,8 @@ async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
     read_cold(&w, &o, "a").await;
     assert_eq!(w.bridge().cache.puts.borrow().len(), cache_puts);
     assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts + 1);
-    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 2);
+    // No miss probe before the fill: its one read is the readback.
+    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 1);
     assert_eq!(
         w.bridge().safety.stored(&key).map(|b| b.bytes),
         Some(cipher)
@@ -6286,6 +6287,29 @@ async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
         .await,
         "0"
     );
+}
+
+/// A safety copy written by a cold fill serves nothing until it is
+/// counted: a failed count fails the GET, as a failed write does.
+#[tokio::test(flavor = "current_thread")]
+async fn an_uncounted_fill_time_safety_copy_is_not_served() {
+    let mut w = world().await;
+    let o = w.released("a", 164).await;
+    usenet_only(&w, &o).await;
+    cfg_mut(&mut w).providers[1].release = false;
+    let key = o.extent.safety_key();
+    let safety_gets = w.bridge().safety.gets_under(&key);
+    w.bridge().catalog.sql.fail_matching.replace(Some((
+        "WHERE id = ?1 AND safety_state = 'released' AND hot_safety_bytes IN",
+        0,
+    )));
+    w.rig
+        .call(&w.signer, Method::Get, &path(BUCKET, "a"), &[], &[], b"")
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    w.bridge().catalog.sql.fail_matching.replace(None);
+    assert!(w.has_safety(&o), "the write landed");
+    assert_eq!(w.bridge().safety.gets_under(&key), safety_gets);
 }
 
 /// A failed safety write prevents both the cache fill and the GET. The

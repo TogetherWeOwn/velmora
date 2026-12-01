@@ -45,9 +45,12 @@
 //! - a cache blob that exists but is not counted (written before these
 //!   columns existed, or by a request that was cancelled between its
 //!   write and its second count while an eviction or a garbage
-//!   collection of the same extent ran): a read served from it
-//!   counts it again (`touch_read`; an isolate asks at most once an hour
-//!   per extent), and an eviction of the extent deletes
+//!   collection of the same extent ran): a GET reads the counted copies
+//!   only, so a read of a released extent with neither counted fills it
+//!   from Usenet again, which rewrites the blob and counts it. A read
+//!   served from it otherwise (beside a counted copy, or when Usenet
+//!   cannot serve) counts it again (`touch_read`; an isolate asks at most
+//!   once an hour per extent), and an eviction of the extent deletes
 //!   both keys whatever the counts say. One that is never read again and
 //!   never evicted is left to the cache bucket's lifecycle rule.
 
