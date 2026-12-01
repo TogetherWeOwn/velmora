@@ -1675,6 +1675,31 @@ async fn a_confirmed_fill_whose_count_failed_is_read_back() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(36, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    // An intact SAFETY copy that is not counted.
+    count_copies(rig, &extent, false, false).await;
+    let bridge = Rc::downgrade(&rig.bridge);
+    rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+        bridge.upgrade().unwrap().cache.fail_next_get.set(true);
+    })));
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    assert_eq!(resp.expect(200).body, body);
+    // The failed CACHE readback (not counted) is not tried again: a
+    // second one would succeed and count. SAFETY answers.
+    assert!(
+        !rig.bridge.cache.fail_next_get.get(),
+        "readback was attempted"
+    );
+    assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts + 1));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_released_piece_taken_back_is_not_filled_twice() {
     let local = tokio::task::LocalSet::new();
     let test = async {

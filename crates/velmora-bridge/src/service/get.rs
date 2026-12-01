@@ -1663,7 +1663,14 @@ where
         if !can_fill {
             return Err(ReadFail::ColdUnavailable(Stage::R2));
         }
-        let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
+        let cold = if matches!(self.wrote(extent), FillWrite::Unread(_)) {
+            // A fill of this body was confirmed and could not be read
+            // back: as on a first failure, it is not fetched or filled
+            // again by the same body.
+            Err(ReadFail::ColdUnavailable(Stage::R2))
+        } else {
+            Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+        };
         let Err(cold_fail) = cold else {
             return cold;
         };
@@ -1684,8 +1691,8 @@ where
     /// The stores to read `piece` from before the cold path, and those
     /// skipped ([`stores`]). A store holding a write of this body that
     /// was sent and not confirmed is in neither: it is never read back.
-    /// Nor is one whose read back after a confirmed write failed: as
-    /// before, that read is not tried again by the same body.
+    /// Nor is one whose read back after a confirmed write has not
+    /// succeeded: as before, that read is not tried again by the body.
     fn plan(&self, piece: &Piece) -> (Vec<bool>, Vec<bool>) {
         let bridge = self.bridge;
         let extent = &piece.extent;
@@ -1966,14 +1973,15 @@ where
                             FillStore::Cache => (&bridge.cache, extent.id.cache_key()),
                             FillStore::Safety => (&bridge.safety, extent.id.safety_key()),
                         };
-                        let unread = || wrote.set(FillWrite::Unread(filled));
+                        // Until the read back succeeds, also if the deadline
+                        // drops it midway.
+                        wrote.set(FillWrite::Unread(filled));
                         let src = Spent::time(&bridge.clock, &spent.warm, warm(store, &key, span))
                             .await
-                            .ok_or(ReadFail::ColdUnavailable(Stage::R2))
-                            .inspect_err(|_| unread())?;
+                            .ok_or(ReadFail::ColdUnavailable(Stage::R2))?;
                         let plain = open(&bridge.kek, bucket, piece, span.start, &src)
-                            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))
-                            .inspect_err(|_| unread())?;
+                            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+                        wrote.set(FillWrite::Stored(filled));
                         drop(src);
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };

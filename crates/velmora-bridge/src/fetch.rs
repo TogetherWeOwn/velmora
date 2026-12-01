@@ -1091,8 +1091,9 @@ pub(crate) enum FillWrite {
     Sent(FillStore),
     /// The store confirmed the write.
     Stored(FillStore),
-    /// The store confirmed the write, and the read of it back failed:
-    /// the body that wrote it does not read it again.
+    /// The store confirmed the write, and its read back began and has not
+    /// succeeded (it failed, or was dropped at the fill's deadline): the
+    /// body that wrote it neither reads it again nor fills it again.
     Unread(FillStore),
 }
 
