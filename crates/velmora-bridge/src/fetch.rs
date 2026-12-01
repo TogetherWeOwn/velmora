@@ -21,7 +21,7 @@ use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
     NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_SLACK_SECS,
+    READ_SLACK_SECS, VERIFY_BODY_BATCH,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -551,6 +551,12 @@ enum Ask {
     Size(SizeCommand),
 }
 
+#[derive(Clone, Copy)]
+enum BatchAsk {
+    Presence(Option<SizeCommand>),
+    VerifyBody,
+}
+
 /// What one command found, before it is checked.
 enum Got {
     Body(BodyOutcome),
@@ -760,6 +766,15 @@ pub(crate) async fn read_articles<C: Catalog, N: NntpConnector, T: Clock>(
     ask_articles(session, lease, rows, Ask::Body, false, sink).await
 }
 
+/// Full verification with pipelined BODY commands and one reply buffer.
+pub(crate) async fn verify_articles<C: Catalog, N: NntpConnector, T: Clock>(
+    session: &mut ProviderSession<'_, C, N, T>,
+    lease: &Lease,
+    rows: &[&ArticleRow],
+) -> core::result::Result<ReadTally, Stop> {
+    ask_articles(session, Some(lease), rows, Ask::Body, true, |_, _| {}).await
+}
+
 /// Asks the provider with `STAT` whether it has each of `rows`: no article
 /// is read, so `ReadTally::ok` counts what the provider claims to hold and
 /// `corrupt` stays empty. The retry of a `430` and the lease are as in
@@ -819,19 +834,20 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     let mut retry: Vec<&ArticleRow> = Vec::new();
     // The articles the calls for several did not answer for.
     let mut first = rows;
-    let how = match ask {
-        Ask::Stat => Some(None),
-        Ask::Size(how) => Some(Some(how)),
-        Ask::Body | Ask::Wire => None,
+    let batch = match ask {
+        Ask::Stat => Some((BatchAsk::Presence(None), ASK_MANY)),
+        Ask::Size(how) => Some((BatchAsk::Presence(Some(how)), ASK_MANY)),
+        Ask::Body => Some((BatchAsk::VerifyBody, VERIFY_BODY_BATCH)),
+        Ask::Wire => None,
     };
-    if let (true, Some(how)) = (together, how) {
+    if let (true, Some((batch, width))) = (together, batch) {
         while !first.is_empty() {
-            let (now, later) = first.split_at(first.len().min(ASK_MANY));
-            let Some(answers) = ask_together(session, lease, now, how).await? else {
+            let (now, later) = first.split_at(first.len().min(width));
+            let Some(answers) = ask_together(session, lease, now, batch).await? else {
                 break;
             };
             for (row, answer) in now.iter().zip(answers) {
-                match check_size(row, answer) {
+                match answer {
                     Checked::Sized => {
                         tally.ok += 1;
                         tally.sized += 1;
@@ -871,7 +887,7 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     Ok(tally)
 }
 
-/// One [`NntpSession::ask_many`] for `rows` (at most [`ASK_MANY`]):
+/// One pipeline for `rows`:
 /// their answers in order, or `None` when the call counts for nothing
 /// and the rows are to be asked one by one. The session connects first
 /// if it has to, renewed before and after as in [`read_one`]; a session
@@ -880,8 +896,8 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
-    how: Option<SizeCommand>,
-) -> core::result::Result<Option<Vec<SizeOutcome>>, Stop> {
+    ask: BatchAsk,
+) -> core::result::Result<Option<Vec<Checked>>, Stop> {
     session.keep(lease).await?;
     let fresh = !session.connected();
     match session.session().await {
@@ -900,7 +916,43 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     let ids: Vec<&str> = rows.iter().map(|r| r.message_id.as_str()).collect();
     let clock = session.clock;
     let answers = match session.session().await {
-        Ok(s) => crate::trace::observe_wire(clock, s.ask_many(&ids, how)).await,
+        Ok(s) => {
+            crate::trace::observe_wire(clock, async {
+                match ask {
+                    BatchAsk::Presence(how) => {
+                        let answers = s.ask_many(&ids, how).await?;
+                        if answers.len() != rows.len() {
+                            return Ok(None);
+                        }
+                        Ok(Some(
+                            rows.iter()
+                                .zip(answers)
+                                .map(|(row, answer)| check_size(row, answer))
+                                .collect(),
+                        ))
+                    }
+                    BatchAsk::VerifyBody => {
+                        let mut answers: Vec<Checked> = Vec::with_capacity(rows.len());
+                        let supported = s
+                            .body_many(&ids, |index, body| {
+                                if index == answers.len() && index < rows.len() {
+                                    let checked = match body {
+                                        Some(body) => match check_payload(rows[index], body) {
+                                            Checked::Good(_) => Checked::Present,
+                                            wrong => wrong,
+                                        },
+                                        None => Checked::Missing,
+                                    };
+                                    answers.push(checked);
+                                }
+                            })
+                            .await?;
+                        Ok(supported.then_some(answers))
+                    }
+                }
+            })
+            .await
+        }
         Err(Stop::Session(_)) => {
             session.discard();
             return Ok(None);
@@ -908,10 +960,11 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
         Err(stop) => return Err(stop),
     };
     match answers {
-        Ok(answers) if answers.len() == rows.len() => {
+        Ok(Some(answers)) if answers.len() == rows.len() => {
             session.note_ok();
             Ok(Some(answers))
         }
+        Ok(None) if matches!(ask, BatchAsk::VerifyBody) => Ok(None),
         Ok(_) => {
             session.discard();
             Ok(None)
@@ -955,11 +1008,12 @@ pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
 ) -> core::result::Result<Option<bool>, Stop> {
     while !rows.is_empty() {
         let (batch, rest) = rows.split_at(rows.len().min(ASK_MANY));
-        let Some(answers) = ask_together(session, None, batch, None).await? else {
+        let Some(answers) = ask_together(session, None, batch, BatchAsk::Presence(None)).await?
+        else {
             break;
         };
         for (row, answer) in batch.iter().zip(answers) {
-            if answer == SizeOutcome::Missing {
+            if matches!(answer, Checked::Missing) {
                 let found = confirm_stat_miss(session, row, confirms, budget).await?;
                 if found != Some(true) {
                     return Ok(found);

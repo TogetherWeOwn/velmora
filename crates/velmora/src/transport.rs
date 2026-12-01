@@ -382,16 +382,28 @@ impl<T: Transport> BufferedTransport<T> {
     /// `InvalidateOnDrop` guard): the server may already hold part or all of the
     /// command, so the stream is no longer at a known boundary.
     pub async fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        self.write_lines(std::iter::once(line)).await
+    }
+
+    /// Frame a command pipeline and write it in one transport operation.
+    pub(crate) async fn write_lines(
+        &mut self,
+        lines: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> io::Result<()> {
         self.ensure_usable()?;
-        if line.contains(&b'\r') || line.contains(&b'\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "NNTP command contains a line break",
-            ));
+        let mut framed = Vec::new();
+        for line in lines {
+            let line = line.as_ref();
+            if line.contains(&b'\r') || line.contains(&b'\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NNTP command contains a line break",
+                ));
+            }
+            framed.reserve(line.len() + 2);
+            framed.extend_from_slice(line);
+            framed.extend_from_slice(b"\r\n");
         }
-        let mut framed = Vec::with_capacity(line.len() + 2);
-        framed.extend_from_slice(line);
-        framed.extend_from_slice(b"\r\n");
         let mut guard = InvalidateOnDrop {
             transport: self,
             armed: true,

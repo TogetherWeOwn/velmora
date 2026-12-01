@@ -468,6 +468,15 @@ impl<T: Transport> NntpClient<T> {
     async fn receive_body(&mut self, message_id: &str, out: Option<&mut Vec<u8>>) -> Result<()> {
         validate_argument(message_id)?;
         let reply = self.command(&format!("BODY <{message_id}>")).await?;
+        self.receive_body_reply(message_id, reply, out).await
+    }
+
+    async fn receive_body_reply(
+        &mut self,
+        message_id: &str,
+        reply: Reply,
+        out: Option<&mut Vec<u8>>,
+    ) -> Result<()> {
         match reply.code {
             222 => {
                 if let Err(err) = parse_envelope(&reply.text, message_id) {
@@ -714,6 +723,50 @@ impl<T: Transport> NntpClient<T> {
             }
         }
         Ok(out)
+    }
+
+    /// Pipeline `BODY` commands and consume their replies in order with one
+    /// reusable buffer. The callback gets `None` for a `430`. A later reply
+    /// can still fail the batch, so only use the callbacks' results if this
+    /// returns `Ok`. A failed batch invalidates the connection.
+    pub async fn body_many(
+        &mut self,
+        message_ids: &[&str],
+        mut accept: impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<()> {
+        for id in message_ids {
+            validate_argument(id)?;
+        }
+        let result = self.body_many_inner(message_ids, &mut accept).await;
+        if result.is_err() {
+            self.transport.invalidate();
+        }
+        result
+    }
+
+    async fn body_many_inner(
+        &mut self,
+        message_ids: &[&str],
+        accept: &mut impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<()> {
+        let width = self.max_pipelined();
+        let mut wire = Vec::new();
+        for (start, chunk) in message_ids.chunks(width).enumerate() {
+            self.transport
+                .write_lines(chunk.iter().map(|id| format!("BODY <{id}>")))
+                .await?;
+            for (offset, id) in chunk.iter().enumerate() {
+                let reply = self.read_reply().await?;
+                wire.clear();
+                let body = match self.receive_body_reply(id, reply, Some(&mut wire)).await {
+                    Ok(()) => Some(wire.as_slice()),
+                    Err(Error::ArticleNotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                accept(start * width + offset, body);
+            }
+        }
+        Ok(())
     }
 
     /// Pipelined `STAT`: whether the server has each article, in the

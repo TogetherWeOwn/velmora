@@ -436,7 +436,6 @@ pub enum SizeOutcome {
 /// `velmora::nntp::NntpClient<T: Transport>` lands with the poster lane.
 ///
 /// Any `Err` from a session: drop it (no reuse, no quit) and reconnect.
-/// No batch or pipelined read exists.
 pub trait NntpSession {
     /// `post_article`.
     async fn post(
@@ -504,8 +503,22 @@ pub trait NntpSession {
     }
     /// One `body_to`; appends to `out`.
     async fn body(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<BodyOutcome>;
+    /// Pipeline up to [`VERIFY_BODY_BATCH`] replies, yielding each body or
+    /// `430` in order. Use results only after the call succeeds. `false`
+    /// means the adapter cannot pipeline, and no command was sent.
+    async fn body_many(
+        &mut self,
+        _message_ids: &[&str],
+        _accept: impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<bool> {
+        Ok(false)
+    }
     async fn quit(self);
 }
+
+/// Bound a full verify read to eight commands between lease checks.
+/// Reply bodies are consumed one at a time under the normal call timeout.
+pub const VERIFY_BODY_BATCH: usize = 8;
 
 /// Most articles in one [`NntpSession::ask_many`]: the articles of a
 /// whole extent of the largest size, so its check is one call per
