@@ -1068,10 +1068,12 @@ async fn relay<C, B, N, J, K, T>(
                                         eager = false;
                                         continue;
                                     }
-                                    PairResult::Failed(error) => (Err(error), true),
+                                    PairResult::Failed(error) => {
+                                        (cold.after_fill(&bucket, piece, error).await, true)
+                                    }
                                 }
                             }
-                            _ => (cold.wait(fill).await, true),
+                            _ => (cold.settle(&bucket, piece, fill).await, true),
                         }
                     }
                     Err(error) => (Err(error), false),
@@ -1181,7 +1183,7 @@ where
         cold.mid = true;
         let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
-            Ok(Prepared::Fill(fill)) => (cold.wait(fill).await, true),
+            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
             Err(error) => (Err(error), false),
         };
         Prefetched {
@@ -1402,7 +1404,7 @@ where
     let mut cold = Cold::new(bridge);
     let item = match cold.prepare(bucket, piece, first_eligible_at).await {
         Ok(Prepared::Warm(held)) => Ok(held),
-        Ok(Prepared::Fill(fill)) => cold.wait(fill).await,
+        Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
         Err(error) => Err(error),
     };
     cold.hang_up().await;
@@ -1650,6 +1652,44 @@ where
         let span = cipher_span(extent.plain_size, piece.off, piece.len)
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
         let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
+        let (first, mut skipped) = self.plan(piece);
+        match self.warm(bucket, piece, span, &first).await {
+            Err(ReadFail::Unavailable(_)) => {}
+            found => {
+                self.hang_up().await;
+                return found.map(Prepared::Warm);
+            }
+        }
+
+        if !can_fill {
+            return Err(ReadFail::ColdUnavailable(Stage::R2));
+        }
+        let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
+        let Err(cold_fail) = cold else {
+            return cold;
+        };
+        // This attempt sent no write. A copy the catalogue does not count
+        // still serves a read the cold path could not, unless an earlier
+        // fill of this body may have written it unconfirmed.
+        if self.stored.borrow().contains_key(extent.id.as_str()) {
+            let written = bridge.fill_store(extent) == FillStore::Cache;
+            skipped.retain(|&cache| cache != written);
+        }
+        match self.warm(bucket, piece, span, &skipped).await {
+            Ok(held) => {
+                self.hang_up().await;
+                Ok(Prepared::Warm(held))
+            }
+            Err(_) => Err(cold_fail),
+        }
+    }
+
+    /// The stores to read `piece` from before the cold path, and those
+    /// skipped ([`stores`]).
+    fn plan(&self, piece: &Piece) -> (Vec<bool>, Vec<bool>) {
+        let bridge = self.bridge;
+        let extent = &piece.extent;
+        let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
         let copies = piece
             .copies
             .filter(|_| can_fill && bridge.cfg.maintenance == Maintenance::Off)
@@ -1667,30 +1707,36 @@ where
                     safety: counted.safety || stored == Some(FillStore::Safety),
                 }
             });
-        let (first, skipped) = stores(extent.safety_state, copies);
-        match self.warm(bucket, piece, span, &first).await {
-            Err(ReadFail::Unavailable(_)) => {}
-            found => {
-                self.hang_up().await;
-                return found.map(Prepared::Warm);
-            }
-        }
+        stores(extent.safety_state, copies)
+    }
 
-        if !can_fill {
-            return Err(ReadFail::ColdUnavailable(Stage::R2));
+    /// Waits for a cold fill of `piece`, with [`Cold::after_fill`] when it
+    /// fails.
+    async fn settle(
+        &mut self,
+        bucket: &Bucket,
+        piece: &Piece,
+        fill: LocalBoxFuture<'_, Item>,
+    ) -> Item {
+        match self.wait(fill).await {
+            Err(fail) => self.after_fill(bucket, piece, fail).await,
+            done => done,
         }
-        let cold = Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await;
-        let Err(cold_fail) = cold else {
-            return cold;
+    }
+
+    /// After a failed fill: the piece from a skipped store other than the
+    /// one the fill writes to, whose write may have landed unconfirmed and
+    /// is never read back. Else `fail`.
+    async fn after_fill(&mut self, bucket: &Bucket, piece: &Piece, fail: ReadFail) -> Item {
+        let Some(span) = cipher_span(piece.extent.plain_size, piece.off, piece.len) else {
+            return Err(fail);
         };
-        // This attempt sent no write. A copy the catalogue does not count
-        // still serves a read the cold path could not.
+        let (_, mut skipped) = self.plan(piece);
+        let written = self.bridge.fill_store(&piece.extent) == FillStore::Cache;
+        skipped.retain(|&cache| cache != written);
         match self.warm(bucket, piece, span, &skipped).await {
-            Ok(held) => {
-                self.hang_up().await;
-                Ok(Prepared::Warm(held))
-            }
-            Err(_) => Err(cold_fail),
+            Ok(held) => Ok(held),
+            Err(_) => Err(fail),
         }
     }
 

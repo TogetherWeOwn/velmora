@@ -2811,7 +2811,7 @@ where
         cipher: Vec<u8>,
         stored: &Cell<Option<FillStore>>,
     ) -> Result<FillStore> {
-        if self.unreleasable_now(extent) {
+        if self.fill_store(extent) == FillStore::Safety {
             self.fill_safety_copy(extent, cipher, stored).await?;
             return Ok(FillStore::Safety);
         }
@@ -2828,6 +2828,15 @@ where
         stored.set(Some(FillStore::Cache));
         count().await?;
         Ok(FillStore::Cache)
+    }
+
+    /// The store a verified cold fill of `extent` is written to.
+    pub(crate) fn fill_store(&self, extent: &ExtentRow) -> FillStore {
+        if self.unreleasable_now(extent) {
+            FillStore::Safety
+        } else {
+            FillStore::Cache
+        }
     }
 
     /// Released, and not releasable by its evidence under the rule that

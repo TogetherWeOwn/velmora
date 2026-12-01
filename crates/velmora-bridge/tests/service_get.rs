@@ -1581,6 +1581,46 @@ async fn an_uncounted_copy_serves_a_read_that_finds_no_provider_slot() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_uncounted_copy_serves_a_read_whose_cache_fill_failed() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(32, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    count_copies(rig, &extent, false, false).await;
+    rig.bridge.cache.fail_put.set(true);
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    assert_eq!(resp.expect(200).body, body);
+    // The other store answers. The refused write is never read back.
+    assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts + 1));
+    assert!(!cached(rig, &extent));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_fill_never_reads_back_the_store_it_wrote_to() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(33, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    // The only R2 copy is an uncounted blob under the key the fill writes.
+    warm_cache(rig, &cold.bucket, &extent).await;
+    rig.bridge
+        .safety
+        .delete(&extent.id.safety_key())
+        .await
+        .unwrap();
+    count_copies(rig, &extent, false, false).await;
+    rig.bridge.cache.fail_put.set(true);
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    get(rig, &cold.signer, "cold.bin", &[])
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts + 1));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_released_piece_taken_back_is_not_filled_twice() {
     let local = tokio::task::LocalSet::new();
     let test = async {
