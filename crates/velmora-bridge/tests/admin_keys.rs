@@ -428,8 +428,20 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     let r = rig.call(&doomed, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     kek(i64::from(bucket.kek_version)).await;
+    // Under maintenance the key is read alone and only that row
+    // authenticates: the joined read of key, bucket and grant never runs,
+    // for a key that is there or one that is not.
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
+    let unknown = Signer {
+        akid: "AKVLUNKNOWN000000001".into(),
+        secret: "secret-unknown-secret-unknown-001".into(),
+        region: kept.region.clone(),
+    };
+    let r = rig.call(&unknown, Method::Get, &probe, &[], &[], b"").await;
+    assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     let r = rig.call(&kept, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!(r.status, 200, "a key without a record still reads");
+    rig.bridge.catalog.sql.fail_matching.borrow_mut().take();
 
     // The first replay step deletes it before it replays anything.
     let r = admin(
