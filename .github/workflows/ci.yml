@@ -339,6 +339,8 @@ jobs:
           # The PR merge commit and its first parent (the base tip).
           fetch-depth: 2
           persist-credentials: false
+      - name: Check protected deploy dependency conditions
+        run: python3 -I .github/scripts/check-deploy-dependencies.py
       - id: filter
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
@@ -1583,10 +1585,11 @@ jobs:
 
   # Apply the alerts rollout only after the S3 Worker smoke check has passed.
   # A separate job keeps alerts failures from rolling back the S3 Worker.
+  # Override implicit success() for the skipped PR-only ancestor of deploy.
   deploy-alerts:
     name: deploy alerts (production)
     needs: [deploy]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.deploy.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
