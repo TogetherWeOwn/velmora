@@ -149,7 +149,7 @@ use zeroize::Zeroizing;
 
 use crate::config::VerifyMode;
 use crate::fetch::{
-    ask_articles_together, job_holder, stat_articles, verify_articles, ProviderSession, ReadTally,
+    ask_articles_together, job_holder, read_articles, stat_articles, ProviderSession, ReadTally,
 };
 use crate::parity::ParityPlan;
 use crate::pool::Pool;
@@ -641,7 +641,7 @@ where
                 });
                 let tally = match kind {
                     VerifyKind::Body | VerifyKind::Sampled => {
-                        verify_articles(&mut session, lease, &rows).await
+                        read_articles(&mut session, Some(lease), &rows, |_, _| {}).await
                     }
                     // Under the light check the articles of an extent are
                     // asked for together; under `body` one by one, as before.
@@ -1579,9 +1579,8 @@ where
             let released = self
                 .catalog
                 .release_at_verify(lease, required, &labels, &evidence, at, light)
-                .await;
-            crate::trace::job_note(|t| t.advance_ms += crate::trace::elapsed(at, self.clock.now()));
-            return match released? {
+                .await?;
+            return match released {
                 Guard::Applied(()) => Ok(()),
                 // As below: the job comes back and reads again.
                 Guard::Lost => Err(Stop::fail(FailClass::Internal)),

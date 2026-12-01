@@ -186,18 +186,6 @@ impl NntpSession for WorkerSession {
         .await
     }
 
-    async fn body_many(
-        &mut self,
-        message_ids: &[&str],
-        accept: impl FnMut(usize, Option<&[u8]>),
-    ) -> Result<bool> {
-        within_call(self.1.call_secs(), async {
-            self.0.body_many(message_ids, accept).await?;
-            Ok(true)
-        })
-        .await
-    }
-
     async fn quit(self) {
         // A goodbye nobody answers must not hold the job either.
         let _ = within_call(QUIT_SECS, async {

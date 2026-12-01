@@ -68,28 +68,6 @@ async fn light_verify_and_release_job_metrics_time_pipelined_commands() {
     }
 }
 
-#[tokio::test]
-async fn sampled_verify_releases_only_after_the_pipelined_bodies_pass() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    rig.bridge.nntp.pipeline_bodies.set(true);
-    let (seeded, _) = rig.on_two(30).await;
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(
-        events()
-            .iter()
-            .filter(|event| **event == "body_many")
-            .count(),
-        1
-    );
-    assert!(rig
-        .checks(&seeded)
-        .iter()
-        .any(|(_, kind, result)| { *kind == VerifyKind::Sampled && *result == VerifyResult::Ok }));
-}
-
 impl Rig {
     /// Posts an extent of three articles and copies it to the second
     /// backbone.
@@ -781,7 +759,6 @@ async fn a_corrupt_sample_raises_the_backbone_to_full_reads() {
 #[tokio::test]
 async fn a_sample_that_cannot_be_read_where_stat_passes_escalates() {
     let rig = light_rig(ALL, &[]).await;
-    rig.bridge.nntp.pipeline_bodies.set(true);
     let (s, _) = rig.on_two(13).await;
     let drawn = rig.sample_index(&s);
     let name = ["bb0", "bb1"][drawn];

@@ -87,50 +87,6 @@ async fn handshake_with_auth() {
 }
 
 #[tokio::test]
-async fn body_pipeline_writes_one_batch_and_correlates_each_reply() {
-    let mut cfg = config();
-    cfg.max_pipelined = 2;
-    let writes = [
-        HANDSHAKE_WRITES,
-        &[
-            "BODY <a@x>\r\nBODY <b@x>\r\n",
-            "BODY <c@x>\r\nBODY <d@x>\r\n",
-        ],
-    ]
-    .concat();
-    let replies = format!(
-        "{HANDSHAKE}222 0 <a@x>\r\nA\r\n.\r\n430 missing\r\n\
-         222 0 <c@x>\r\n..C\r\n.\r\n222 0 <wrong@x>\r\nD\r\n.\r\n"
-    );
-    let mut client = NntpClient::connect(Script::new(&replies, &writes), &cfg)
-        .await
-        .unwrap();
-
-    let mut seen = Vec::new();
-    let refused = client
-        .body_many(&["a@x", "injected\r\n"], |_, _| unreachable!())
-        .await;
-    assert!(matches!(refused, Err(Error::Malformed(_))));
-
-    let failed = client
-        .body_many(&["a@x", "b@x", "c@x", "d@x"], |index, body| {
-            seen.push((index, body.map(<[u8]>::to_vec)));
-        })
-        .await;
-    assert!(matches!(failed, Err(Error::Malformed(_))));
-    assert_eq!(
-        seen,
-        [
-            (0, Some(b"A\r\n".to_vec())),
-            (1, None),
-            (2, Some(b".C\r\n".to_vec()))
-        ]
-    );
-    assert!(client.stat("d@x").await.is_err());
-    assert!(client.into_inner().expect_writes.is_empty());
-}
-
-#[tokio::test]
 async fn auth_failure_surfaces_481() {
     let script = Script::new(
         "200 ready\r\n500 no\r\n381 more\r\n481 bad login\r\n",

@@ -106,7 +106,6 @@ pub struct TcpConnector {
     dialed: RefCell<Vec<String>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
-    pub pipeline_bodies: Cell<bool>,
 }
 
 /// Calls that take time on the test clock, and when each one started.
@@ -214,7 +213,6 @@ pub struct CountedSession {
     live: Rc<Cell<u32>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
-    pipeline_bodies: bool,
 }
 
 impl Drop for CountedSession {
@@ -292,18 +290,6 @@ impl NntpSession for CountedSession {
         end(&self.slow);
         found
     }
-    async fn body_many(
-        &mut self,
-        message_ids: &[&str],
-        accept: impl FnMut(usize, Option<&[u8]>),
-    ) -> Result<bool> {
-        if !self.pipeline_bodies {
-            return Ok(false);
-        }
-        note_event("body_many");
-        self.client().body_many(message_ids, accept).await?;
-        Ok(true)
-    }
     async fn head_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
         begin(&self.slow, "head");
         let found = NntpSession::head_exists(self.client(), message_id).await;
@@ -374,7 +360,6 @@ impl NntpConnector for TcpConnector {
             live: Rc::clone(&self.live),
             slow: Rc::clone(&self.slow),
             park: Rc::clone(&self.park),
-            pipeline_bodies: self.pipeline_bodies.get(),
         })
     }
 }
