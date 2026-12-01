@@ -19,16 +19,13 @@ use crate::types::{KekBytes, ProviderConfig, Secret, SizeCommand, MAX_POSTS_PER_
 /// `workers/s3-bridge/ops/README.md`).
 pub const REAL_DATA_READY: bool = true;
 
-/// Largest extent, and largest UploadPart body. Raised when streaming
-/// bodies land.
+/// Largest plaintext extent, independent of the upload request limit.
 pub const MAX_EXTENT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Largest PutObject body `MAX_PUT_BYTES` may allow. The edge refuses a
-/// request of 100 MiB before the Worker runs; the last MiB is left for
-/// the framing of a chunked body. It is enough for signed chunks of
-/// 16 KiB or more; with signed chunks of 8 KiB, the smallest S3 allows,
-/// the edge refuses a body above about 98.9 MiB.
-pub const MAX_PUT_BYTES_LIMIT: u64 = 99 * 1024 * 1024;
+/// Largest decoded S3 PutObject or UploadPart body. Set `MAX_PUT_BYTES`
+/// below the ingress limit to leave room for transfer framing.
+pub const MAX_PUT_BYTES_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+const STANDARD_EDGE_PUT_BYTES: u64 = 99 * 1024 * 1024;
 
 /// `SLICE_BYTES` when the variable is absent: 8 MiB, or one extent when
 /// that is smaller.
@@ -36,21 +33,16 @@ pub const DEFAULT_SLICE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Most slices one PutObject is cut into. Their ids travel in single
 /// catalogue batches, and one generation holds them.
-pub const MAX_WRITE_SLICES: u64 = 16;
+pub(crate) const MAX_WRITE_SLICES: u64 = 640;
 
 /// Most extents one recovery record names in a single document. A
 /// CopyObject writes such a record for all the extents of its source, so
 /// a source of more is refused (`service/copy.rs`); it is copied in parts.
-/// While [`MAX_OBJECT_EXTENTS_LIMIT`] is the same number no object is
-/// larger, and the refusal is there for when that limit is raised.
 pub const SINGLE_RECORD_EXTENTS: u32 = 10_000;
 
-/// Most extents one object may be made of, and `MAX_OBJECT_EXTENTS`
-/// when the variable is absent. One recovery record names them all and
-/// one catalogue batch publishes them, so CompleteMultipartUpload
-/// refuses an upload that holds more, in listed parts or not, and
-/// UploadPart refuses a part of several extents that would take it there.
-pub const MAX_OBJECT_EXTENTS_LIMIT: u32 = 10_000;
+/// Capacity of a segmented recovery record written by this build.
+pub const MAX_OBJECT_EXTENTS_LIMIT: u32 =
+    (crate::recovery::MAX_SEGMENTS * crate::recovery::SEGMENT_EXTENTS) as u32;
 
 /// Upper bound for `max_conns` of one provider.
 pub const MAX_CONNS_LIMIT: u32 = 64;
@@ -1073,7 +1065,12 @@ impl BridgeConfig {
         if slice_bytes == 0 || slice_bytes > max_extent_bytes {
             return Err(ConfigError::Invalid("SLICE_BYTES".into()));
         }
-        if max_put_bytes.div_ceil(slice_bytes) > MAX_WRITE_SLICES {
+        let write_slices = if max_put_bytes <= STANDARD_EDGE_PUT_BYTES {
+            16
+        } else {
+            MAX_WRITE_SLICES
+        };
+        if max_put_bytes.div_ceil(slice_bytes) > write_slices {
             // With `SLICE_BYTES` unset the slice follows from
             // `MAX_EXTENT_BYTES`, and the limit that asks too much of it
             // is the one that was set.
@@ -1084,7 +1081,7 @@ impl BridgeConfig {
             return Err(ConfigError::Invalid(cause.into()));
         }
         let max_object_extents = match optional_u64(&get, "MAX_OBJECT_EXTENTS")? {
-            None => MAX_OBJECT_EXTENTS_LIMIT,
+            None => SINGLE_RECORD_EXTENTS,
             Some(n) => u32::try_from(n)
                 .ok()
                 .filter(|n| (1..=MAX_OBJECT_EXTENTS_LIMIT).contains(n))
@@ -1120,6 +1117,11 @@ impl BridgeConfig {
             Some("tenant") => crate::recovery::Layout::default_tenant(),
             Some(_) => return Err(ConfigError::Invalid("RECORD_LAYOUT".into())),
         };
+        if max_object_extents > SINGLE_RECORD_EXTENTS && records.is_flat() {
+            return Err(ConfigError::Refused(
+                "MAX_OBJECT_EXTENTS above 10000 requires tenant RECORD_LAYOUT",
+            ));
+        }
 
         let replay_read_ahead = match get("REPLAY_READ_AHEAD").as_deref().map(str::trim) {
             None | Some("") | Some("off") => false,

@@ -1232,36 +1232,35 @@ generation with one recovery record, like any other. The ETag of a
 PutObject, and of a part, is the MD5 of its body. A part made by
 UploadPartCopy stays at `MAX_EXTENT_BYTES`.
 
-**How large an object can be.** One object is made of at most
-`MAX_OBJECT_EXTENTS` extents (10 000, the most this build takes): one
-recovery record names them all, and one request publishes them.
-CompleteMultipartUpload counts the extents of every part the upload
-holds, listed or not, and answers 400 `EntityTooLarge` above the limit.
-The upload stays open.
+### Large multipart uploads
 
-| Part size | Extents per part | Largest object |
-|---|---|---|
-| 16 MiB (one extent) | 1 | 156 GiB |
-| above 16 MiB, up to 99 MiB | one per 8 MiB | 78 GiB |
-| 5 MiB | 1 | 48 GiB |
+The shipped configuration still limits an upload to 10,000 extents. Above
+that setting, use the tenant record layout and publish a segmented generation
+record. Each segment holds up to 4,096 extents. Complete writes the head only
+after the segments are durable, and publishes the selected parts, the live
+object pointer and the completion receipt in one catalogue transaction. The
+upload revision guards that transaction. Existing records keep their names and
+formats. The rollback version must read tenant and segmented records once a
+writer has stored them.
 
-A part above 16 MiB saves requests, not extents: 95 MiB is one request
-for twelve extents. For the largest objects use parts of 16 MiB. An
-object above 156 GiB does not fit this build.
+For a large-upload deployment, size `MAX_OBJECT_EXTENTS` to the configured
+part and slice sizes. With 16 MiB slices, 5 TiB takes at most 337,680 extents
+across 10,000 parts, including space for a short extent in each part. A
+1 GiB GET fan-out setting can cover a 5 TiB response. `MAX_PUT_BYTES`
+accepts up to 5 GiB of decoded payload. Leave headroom under the ingress
+plan's request body limit for transfer framing. The S3 limit of 10,000 parts
+per upload still applies.
 
-- A request body above 100 MiB is refused before the Worker runs, so
-  99 MiB is the most `MAX_PUT_BYTES` takes. That limit counts the bytes
-  on the wire: a body sent in signed chunks carries 89 bytes of framing
-  per chunk. With chunks of 8 KiB, the smallest S3 allows, a body above
-  about 98.9 MiB is over it and is refused there; chunks of 16 KiB or
-  more fit up to 99 MiB. A client has to send larger
-  files as multipart uploads. aws-cli does so from 8 MiB in 8 MiB parts,
-  rclone from 200 MiB in 5 MiB parts. Use the settings in
-  [Client settings](#client-settings) instead: multipart from 16 MiB, in
-  parts of 16 MiB. Parts up to 95 MiB work too (`--s3-chunk-size 95M`;
-  aws-cli: `multipart_chunksize = 95MB`), within the object size above,
-  but they cost more extents: a part above 16 MiB is cut into slices of
-  8 MiB, about twice as many extents as parts of 16 MiB.
+On an endpoint with a 100 MiB request cap, 99 MiB of decoded data per part
+can carry up to 1,038,090,240,000 bytes in 10,000 parts if the framing fits.
+For a known-size 1,000,000,000,000-byte file, rclone v1.75.1 calculates
+96 MiB parts by default. AWS CLI v2.31.23 and boto3 1.34.46 with
+s3transfer 0.10.1 choose 128 MiB parts by default. AWS CLI and boto3 need
+an endpoint that accepts that request size or a chunk-size configuration
+such as 96 MiB. Size alone does not establish client compatibility or a
+successful transfer. A 5 TiB upload needs at least 549,755,814 bytes of
+payload per part on average, plus any framing.
+
 - Before its first slice is stored, the request writes one row per
   slice into `write_intents`. The commit removes the rows. A request
   that died leaves its rows, and its slices in `SAFETY`.

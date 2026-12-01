@@ -16,9 +16,9 @@ use super::SqlCatalog;
 use crate::ports::{Dialect, Guard, PublishOutcome, Row, Sql, SqlValue, UploadTarget};
 use crate::recovery::Recorded;
 use crate::types::{
-    BridgeError, BucketId, CompleteUpload, ExtentId, ExtentRow, ExtentState, GenerationId,
-    GenerationState, OpenUpload, Precondition, Result, UnixMs, UploadId, UploadListQuery,
-    UploadPartRow, UploadRow, UploadState, WriteId,
+    BridgeError, BucketId, CompleteUpload, CompleteUploadParts, ExtentId, ExtentRow, ExtentState,
+    GenerationId, GenerationState, OpenUpload, Precondition, Result, UnixMs, UploadId,
+    UploadListQuery, UploadPartRow, UploadRow, UploadState, WriteId,
 };
 
 /// A retired extent's key is shredded this long after retirement; its
@@ -551,29 +551,62 @@ macro_rules! adopted_pg {
 ///   several extents that is not adopted whole and in body order.
 /// - Parts the request did not list go to GC; the key's previous
 ///   generation is retired; the receipt is stored with `revision + 1`.
+#[derive(Clone, Copy)]
+pub(super) enum Completion<'a> {
+    Extents(&'a CompleteUpload),
+    Parts(&'a CompleteUploadParts),
+}
+
+impl<'a> From<&'a CompleteUpload> for Completion<'a> {
+    fn from(commit: &'a CompleteUpload) -> Self {
+        Self::Extents(commit)
+    }
+}
+
+impl<'a> From<&'a CompleteUploadParts> for Completion<'a> {
+    fn from(commit: &'a CompleteUploadParts) -> Self {
+        Self::Parts(commit)
+    }
+}
+
 pub(super) async fn complete_upload<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
     revision: u64,
     digest: &[u8; 32],
-    commit: &CompleteUpload,
+    commit: Completion<'_>,
     condition: Option<&Precondition>,
     record: Recorded,
 ) -> Result<PublishOutcome> {
-    let g = &commit.generation;
-    let now = commit.now;
-    let in_order = commit
-        .placements
-        .iter()
-        .enumerate()
-        .all(|(i, p)| u32::try_from(i).ok() == Some(p.seq));
+    let (g, now, valid) = match &commit {
+        Completion::Extents(commit) => {
+            let valid = usize::try_from(commit.generation.extent_count).ok()
+                == Some(commit.placements.len())
+                && commit
+                    .placements
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| u32::try_from(i).ok() == Some(p.seq));
+            (&commit.generation, commit.now, valid)
+        }
+        Completion::Parts(commit) => {
+            let valid = commit
+                .parts
+                .first()
+                .is_some_and(|p| p.seq == 0 && p.plain_offset == 0)
+                && commit
+                    .parts
+                    .windows(2)
+                    .all(|p| p[0].number < p[1].number && p[0].seq < p[1].seq);
+            (&commit.generation, commit.now, valid)
+        }
+    };
     if &g.bucket_id != t.bucket
         || g.key != t.key
         || g.state != GenerationState::Live
         || g.retired_at.is_some()
-        || commit.placements.is_empty()
-        || usize::try_from(g.extent_count).ok() != Some(commit.placements.len())
-        || !in_order
+        || g.extent_count == 0
+        || !valid
     {
         return Err(BridgeError::Invalid(
             "completion does not describe one live generation of this target",
@@ -584,9 +617,24 @@ pub(super) async fn complete_upload<S: Sql>(
 
     // Built before any statement runs: placements that do not fit the
     // database's statements are refused here, with nothing written.
-    let values = super::publish::placement_values(&commit.placements, c.sql.limits())?;
+    let dialect = c.sql.dialect();
+    let adopt = match commit {
+        Completion::Extents(commit) => {
+            let values = super::publish::placement_values(&commit.placements, c.sql.limits())?;
+            super::publish::adopt_in(
+                dialect,
+                &g.id,
+                t.bucket,
+                super::publish::Source::Upload(t.id),
+                &values,
+            )
+        }
+        Completion::Parts(commit) => {
+            super::publish::adopt_parts_in(dialect, &g.id, t.bucket, t.id, &commit.parts)?
+        }
+    };
 
-    let mut stmts: Vec<Stmt> = Vec::with_capacity(17 + values.len());
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(17 + adopt.len());
     let mut guard = target(t);
     guard.push(int(revision)?);
     stmts.push((GUARD_REVISION, guard));
@@ -609,15 +657,7 @@ pub(super) async fn complete_upload<S: Sql>(
             ms(g.created_at),
         ],
     ));
-    // One statement per value of placements, not one per extent. Only a
-    // staged extent of a part of this upload is taken.
-    stmts.extend(super::publish::adopt_in(
-        c.sql.dialect(),
-        &g.id,
-        t.bucket,
-        super::publish::Source::Upload(t.id),
-        &values,
-    ));
+    stmts.extend(adopt);
     // The references reads go through. `OR IGNORE`: the migration's
     // trigger records the same rows for the adoptions above.
     //
@@ -649,9 +689,10 @@ pub(super) async fn complete_upload<S: Sql>(
             .pick(GUARD_COMPLETE_PIECES, GUARD_COMPLETE_PIECES_PG),
         vec![text(t.id.as_str()), gen_id()],
     ));
+    let sent = matches!(commit, Completion::Extents(_)).then_some(now);
     stmts.push((
         c.sql.dialect().pick(POST_ADOPTED, POST_ADOPTED_PG),
-        vec![gen_id(), ms(now)],
+        vec![gen_id(), ms(now), sent.map_or(SqlValue::Null, ms)],
     ));
     // After adoption: whatever is still staged was not listed.
     stmts.push(gc_staged_parts(c.sql.dialect(), t.id, None, now));
@@ -862,6 +903,7 @@ const LIST_UPLOADS_BELOW: &str = "SELECT key, id, initiated_at FROM uploads \
 const GUARD_ADOPTED_LAYOUT: &str = concat!(
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                (SELECT COUNT(*) FROM generation_extents WHERE generation_id = ?1) <> ?2 \
+               OR (SELECT MAX(seq) FROM generation_extents WHERE generation_id = ?1) <> ?2 - 1 \
                OR (SELECT COUNT(*) FROM ",
     adopted!(),
     ") <> ?2 \
@@ -878,6 +920,7 @@ const GUARD_ADOPTED_LAYOUT: &str = concat!(
 const GUARD_ADOPTED_LAYOUT_PG: &str = concat!(
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                (SELECT COUNT(*) FROM generation_extents WHERE generation_id = ?1) <> ?2 \
+               OR (SELECT MAX(seq) FROM generation_extents WHERE generation_id = ?1) <> ?2 - 1 \
                OR (SELECT COUNT(*) FROM ",
     adopted_pg!(),
     ") <> ?2 \
@@ -892,18 +935,14 @@ const GUARD_ADOPTED_LAYOUT_PG: &str = concat!(
 );
 
 const POST_ADOPTED: &str = concat!(
-    // Marked as sent from the start (`sent_at`): the caller
-    // sends the post jobs itself (`Catalog::complete_upload`).
     "INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at, sent_at) \
-             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?2 FROM ",
+             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?3 FROM ",
     adopted!()
 );
 
 const POST_ADOPTED_PG: &str = concat!(
-    // Marked as sent from the start (`sent_at`): the caller
-    // sends the post jobs itself (`Catalog::complete_upload`).
     "INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at, sent_at) \
-             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?2 FROM ",
+             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?3 FROM ",
     adopted_pg!()
 );
 
@@ -937,7 +976,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (LIST_UPLOADS, "TTTTI"),
         (LIST_UPLOADS_BELOW, "TTTTIT"),
         (GUARD_ADOPTED_LAYOUT_PG, "TII"),
-        (POST_ADOPTED_PG, "TI"),
+        (POST_ADOPTED_PG, "TII"),
     ])
 }
 

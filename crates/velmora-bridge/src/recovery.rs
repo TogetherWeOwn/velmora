@@ -23,7 +23,7 @@
 //!
 //! A generation record has one of two formats. **Format 1**
 //! ([`GenerationManifest`]) is one document with every extent, and it
-//! is what every write stores. **Format 2** is for an object of more
+//! is used for writes that fit in a single record. **Format 2** is for an object of more
 //! extents than one document should hold: the extents are cut into
 //! [`Segment`]s in `seq` order, each sealed under its own name, and a
 //! [`GenerationHead`] stands where the format-1 record stands. The head
@@ -33,7 +33,7 @@
 //! the head and believes a segment only if it is the one the head
 //! names ([`GenerationHead::open_segment`]); a record with a segment
 //! that is missing, does not open or does not match is unreadable as a
-//! whole. This version reads format 2 and does not write it.
+//! whole. Only the tenant layout can write format 2.
 //!
 //! Generation and tombstone ids start with their mint time, so the blob
 //! keys of one layout list in time order and a replay can start at a restore point.
@@ -71,7 +71,7 @@
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use velmora::rng::SystemRng;
+use velmora::rng::{FillRandom, SystemRng};
 
 use crate::crypto::{open_manifest, seal_manifest};
 use crate::plan::StoredPlan;
@@ -124,6 +124,8 @@ pub const SEGMENTED_VERSION: u32 = 2;
 /// extent of the record), and nothing here bounds the extents of one
 /// segment (the writer does).
 pub const MAX_SEGMENTS: usize = 192;
+/// Extents per segment written by the current writer.
+pub(crate) const SEGMENT_EXTENTS: usize = 4_096;
 
 const ERR_RECORD: BridgeError = BridgeError::Invalid("recovery record is malformed");
 const ERR_VERSION: BridgeError = BridgeError::Invalid("recovery record version is unknown");
@@ -780,23 +782,7 @@ impl GenerationManifest {
     pub fn new(bucket: &Bucket, generation: &GenerationRow, extents: &[ExtentRow]) -> Result<Self> {
         let extents = extents
             .iter()
-            .map(|e| {
-                Ok(ExtentRecord {
-                    id: e.id.as_str().to_owned(),
-                    seq: e.seq.ok_or(ERR_RECORD)?,
-                    plain_offset: e.plain_offset.ok_or(ERR_RECORD)?,
-                    plain_size: e.plain_size,
-                    cipher_size: e.cipher_size,
-                    media_header: e.media_header.clone(),
-                    key_mode: e.key_mode,
-                    // An extent without its key cannot be read back.
-                    wrapped_file_key: e.wrapped_file_key.clone().ok_or(ERR_RECORD)?,
-                    plain_md5: e.plain_md5.to_vec(),
-                    plain_sha256: e.plain_sha256.to_vec(),
-                    cipher_sha256: e.cipher_sha256.to_vec(),
-                    created_at: e.created_at.0,
-                })
-            })
+            .map(ExtentRecord::from_row)
             .collect::<Result<Vec<_>>>()?;
         if generation.bucket_id != bucket.id
             || usize::try_from(generation.extent_count).ok() != Some(extents.len())
@@ -805,25 +791,8 @@ impl GenerationManifest {
         }
         Ok(GenerationManifest {
             v: RECORD_VERSION,
-            bucket: BucketRecord {
-                id: bucket.id.as_str().to_owned(),
-                name: bucket.name.clone(),
-                owner: bucket.owner.clone(),
-                bdk_wrapped: bucket.bdk_wrapped.clone(),
-                kek_version: bucket.kek_version,
-                disposable: bucket.disposable,
-                created_at: bucket.created_at.0,
-            },
-            generation: GenerationRecord {
-                id: generation.id.as_str().to_owned(),
-                key: generation.key.clone(),
-                size: generation.size,
-                etag: generation.etag.clone(),
-                checksum_json: generation.checksum_json.clone(),
-                content_json: generation.content_json.clone(),
-                user_meta_json: generation.user_meta_json.clone(),
-                created_at: generation.created_at.0,
-            },
+            bucket: BucketRecord::from_row(bucket),
+            generation: GenerationRecord::from_row(generation),
             extents,
         })
     }
@@ -849,6 +818,18 @@ impl GenerationManifest {
 }
 
 impl BucketRecord {
+    fn from_row(bucket: &Bucket) -> Self {
+        Self {
+            id: bucket.id.as_str().to_owned(),
+            name: bucket.name.clone(),
+            owner: bucket.owner.clone(),
+            bdk_wrapped: bucket.bdk_wrapped.clone(),
+            kek_version: bucket.kek_version,
+            disposable: bucket.disposable,
+            created_at: bucket.created_at.0,
+        }
+    }
+
     fn row(&self) -> Bucket {
         Bucket {
             id: BucketId::new(self.id.clone()),
@@ -863,6 +844,19 @@ impl BucketRecord {
 }
 
 impl GenerationRecord {
+    fn from_row(generation: &GenerationRow) -> Self {
+        Self {
+            id: generation.id.as_str().to_owned(),
+            key: generation.key.clone(),
+            size: generation.size,
+            etag: generation.etag.clone(),
+            checksum_json: generation.checksum_json.clone(),
+            content_json: generation.content_json.clone(),
+            user_meta_json: generation.user_meta_json.clone(),
+            created_at: generation.created_at.0,
+        }
+    }
+
     /// The generation of `count` extents as it was published: live.
     fn row(&self, bucket: &BucketRecord, count: u32) -> GenerationRow {
         GenerationRow {
@@ -883,6 +877,23 @@ impl GenerationRecord {
 }
 
 impl ExtentRecord {
+    fn from_row(e: &ExtentRow) -> Result<Self> {
+        Ok(Self {
+            id: e.id.as_str().to_owned(),
+            seq: e.seq.ok_or(ERR_RECORD)?,
+            plain_offset: e.plain_offset.ok_or(ERR_RECORD)?,
+            plain_size: e.plain_size,
+            cipher_size: e.cipher_size,
+            media_header: e.media_header.clone(),
+            key_mode: e.key_mode,
+            wrapped_file_key: e.wrapped_file_key.clone().ok_or(ERR_RECORD)?,
+            plain_md5: e.plain_md5.to_vec(),
+            plain_sha256: e.plain_sha256.to_vec(),
+            cipher_sha256: e.cipher_sha256.to_vec(),
+            created_at: e.created_at.0,
+        })
+    }
+
     /// Whether its digests have the lengths [`Self::row`] takes.
     fn has_digests(&self) -> bool {
         digest::<16>(&self.plain_md5).is_ok()
@@ -1156,15 +1167,29 @@ pub(crate) async fn write_new<B: BlobStore, K: Kek, R: Serialize>(
     subject: &str,
     record: &R,
 ) -> Result<bool> {
+    Ok(store_new_record(safety, kek, name, bucket, subject, record)
+        .await?
+        .is_some())
+}
+
+async fn store_new_record<B: BlobStore, K: Kek, R: Serialize>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    record: &R,
+) -> Result<Option<[u8; 32]>> {
     let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
     let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
+    drop(plain);
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
         extent: &ExtentId::new(subject),
         cipher_sha256: &sha,
     };
-    safety.put_new(name, sealed, &meta).await
+    Ok(safety.put_new(name, sealed, &meta).await?.then_some(sha))
 }
 
 /// `None` = no record at `name`. A record that does not open or parse is
@@ -1217,6 +1242,149 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
         generation: generation.id.clone(),
         key: name,
     })
+}
+
+/// Builds a format-2 record from ordered windows of extent rows. Only the
+/// current segment and the head entries are kept. A failed writer leaves
+/// its segments unreachable since a fresh attempt uses a new set name.
+pub(crate) struct SegmentWriter<'a, B, K> {
+    safety: &'a B,
+    kek: &'a K,
+    layout: &'a Layout,
+    bucket: &'a Bucket,
+    set: String,
+    open: Vec<ExtentRecord>,
+    segments: Vec<SegmentEntry>,
+    count: u32,
+    offset: u64,
+}
+
+impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
+    pub(crate) fn new(
+        safety: &'a B,
+        kek: &'a K,
+        layout: &'a Layout,
+        bucket: &'a Bucket,
+        now: UnixMs,
+    ) -> Result<Self> {
+        if layout.is_flat() {
+            return Err(BridgeError::Invalid(
+                "segmented recovery records require tenant layout",
+            ));
+        }
+        let mut random = [0; 8];
+        SystemRng.fill_bytes(&mut random)?;
+        let id = GenerationId::mint(now, random);
+        let set = format!("s_{}", &id.as_str()[2..]);
+        Ok(Self {
+            safety,
+            kek,
+            layout,
+            bucket,
+            set,
+            open: Vec::new(),
+            segments: Vec::new(),
+            count: 0,
+            offset: 0,
+        })
+    }
+
+    pub(crate) async fn push(&mut self, extent: &ExtentRow) -> Result<()> {
+        let record = ExtentRecord::from_row(extent)?;
+        if self.segments.len() == MAX_SEGMENTS
+            || record.seq != self.count
+            || record.plain_offset != self.offset
+            || extent.bucket_id != self.bucket.id
+        {
+            return Err(ERR_RECORD);
+        }
+        self.count += 1;
+        self.offset = self
+            .offset
+            .checked_add(record.plain_size)
+            .ok_or(ERR_RECORD)?;
+        self.open.push(record);
+        if self.open.len() == SEGMENT_EXTENTS {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        let Some(first) = self.open.first() else {
+            return Ok(());
+        };
+        let mut entry = SegmentEntry {
+            seq: first.seq,
+            count: self.open.len() as u32,
+            plain_offset: first.plain_offset,
+            plain_size: self.offset - first.plain_offset,
+            sha256: Vec::new(),
+        };
+        let index = self.segments.len() as u32;
+        let key = self.layout.segment_key(&self.set, index);
+        let segment = Segment {
+            v: SEGMENTED_VERSION,
+            set: self.set.clone(),
+            index,
+            extents: std::mem::take(&mut self.open),
+        };
+        let sha = store_new_record(
+            self.safety,
+            self.kek,
+            &key,
+            &self.bucket.id,
+            &self.set,
+            &segment,
+        )
+        .await?
+        .ok_or_else(|| BridgeError::Blob("recovery segment name already exists".into()))?;
+        entry.sha256 = sha.to_vec();
+        self.segments.push(entry);
+        Ok(())
+    }
+
+    /// Publishes the recovery head only after every segment exists. The
+    /// caller still needs to commit the generation with the upload fence.
+    pub(crate) async fn finish<C: Catalog>(
+        mut self,
+        catalog: &C,
+        generation: &GenerationRow,
+    ) -> Result<Recorded> {
+        if self.bucket.id != generation.bucket_id
+            || self.count != generation.extent_count
+            || self.offset != generation.size
+            || self.count == 0
+        {
+            return Err(ERR_RECORD);
+        }
+        self.flush().await?;
+        let head = GenerationHead {
+            v: SEGMENTED_VERSION,
+            bucket: BucketRecord::from_row(self.bucket),
+            generation: GenerationRecord::from_row(generation),
+            set: self.set,
+            segments: self.segments,
+        };
+        catalog
+            .raise_floor(&self.bucket.id, &generation.key, &generation.id, true)
+            .await?;
+        let key = self.layout.generation_key(&generation.id);
+        store_new_record(
+            self.safety,
+            self.kek,
+            &key,
+            &self.bucket.id,
+            generation.id.as_str(),
+            &head,
+        )
+        .await?
+        .ok_or_else(|| BridgeError::Blob("recovery head name already exists".into()))?;
+        Ok(Recorded {
+            generation: generation.id.clone(),
+            key,
+        })
+    }
 }
 
 /// Writes the tombstone (`m/del/<id>` in the flat layout), after it
