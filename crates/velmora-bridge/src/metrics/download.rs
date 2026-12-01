@@ -229,22 +229,18 @@ mod tests {
                 record(Tier::Cache, Operation::Missing);
                 record(Tier::Safety, Operation::Head);
                 record(Tier::Cache, Operation::Put);
-                let activity = current();
-                async move {
-                    scoped(activity, async {
-                        record(Tier::Cache, Operation::Get { range_bytes: 2048 });
-                        record(Tier::Cache, Operation::ReadBytes(2048));
-                    })
-                    .await;
-                }
+                current()
             }));
             assert!(front.as_mut().poll(&mut cx).is_pending());
             record(Tier::Cache, Operation::List);
-            let Poll::Ready(body) = child.as_mut().poll(&mut cx) else {
+            let Poll::Ready(activity) = child.as_mut().poll(&mut cx) else {
                 panic!("child headers should be ready");
             };
             assert!(POINTS.with_borrow(Vec::is_empty));
-            let mut body = std::pin::pin!(body);
+            let mut body = std::pin::pin!(scoped(activity, async {
+                record(Tier::Cache, Operation::Get { range_bytes: 2048 });
+                record(Tier::Cache, Operation::ReadBytes(2048));
+            }));
             assert!(body.as_mut().poll(&mut cx).is_ready());
         }
         let points = POINTS.with_borrow_mut(std::mem::take);

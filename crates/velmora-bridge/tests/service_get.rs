@@ -648,6 +648,53 @@ async fn tampered_copy_is_never_served() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn released_extent_prefers_cache_and_falls_back_to_safety() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let body = pattern(14, 200_000);
+    rig.put(&signer, BUCKET, "k", &body).await.expect(200);
+    let (_, extents) = rig.live(&bucket, "k").await.unwrap();
+    let extent = &extents[0];
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'released' WHERE id = ?1",
+            &[SqlValue::Text(extent.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    warm_cache(&rig, &bucket, extent).await;
+
+    let safety_gets = rig.bridge.safety.gets_under(&extent.id.safety_key());
+    let cache_gets = rig.bridge.cache.gets_under(&extent.id.cache_key());
+    assert_eq!(get(&rig, &signer, "k", &[]).await.expect(200).body, body);
+    assert_eq!(
+        rig.bridge.safety.gets_under(&extent.id.safety_key()),
+        safety_gets
+    );
+    assert_eq!(
+        rig.bridge.cache.gets_under(&extent.id.cache_key()),
+        cache_gets + 1
+    );
+
+    assert!(rig
+        .bridge
+        .cache
+        .corrupt(&extent.id.cache_key(), |bytes| bytes[1000] ^= 1));
+    assert_eq!(get(&rig, &signer, "k", &[]).await.expect(200).body, body);
+    assert_eq!(
+        rig.bridge.safety.gets_under(&extent.id.safety_key()),
+        safety_gets + 1
+    );
+    assert_eq!(
+        rig.bridge.cache.gets_under(&extent.id.cache_key()),
+        cache_gets + 2
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_later_extent_that_cannot_be_read_ends_the_stream_with_an_error() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;

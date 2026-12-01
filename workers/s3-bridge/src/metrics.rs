@@ -122,6 +122,10 @@ impl Download {
         }
     }
 
+    pub fn meters_tenant(&self) -> bool {
+        self.tenant.is_some()
+    }
+
     pub fn retry_part(&self) {
         self.part_retries.set(self.part_retries.get() + 1);
     }

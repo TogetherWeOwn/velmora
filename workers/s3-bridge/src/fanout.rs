@@ -89,9 +89,10 @@ impl SelfPipe {
 
 #[worker::wasm_bindgen::prelude::wasm_bindgen(
     wasm_bindgen = worker::wasm_bindgen,
-    inline_js = "export async function pipeMetered(body, writable, record) {
+    inline_js = "export async function pipeMetered(body, writable, record, perChunk) {
   const reader = body.getReader({mode: 'byob'});
   let writer;
+  let total = 0;
   try {
     writer = writable.getWriter();
     const cap = 64 * 1024;
@@ -101,7 +102,8 @@ impl SelfPipe {
       if (value?.byteLength) {
         const bytes = value.byteLength;
         await writer.write(value);
-        record(bytes);
+        if (perChunk) record(bytes);
+        else total += bytes;
       }
       if (done) return;
       view = new Uint8Array(value.buffer);
@@ -112,17 +114,20 @@ impl SelfPipe {
   } finally {
     reader.releaseLock();
     writer?.releaseLock();
+    if (!perChunk && total) record(total);
   }
 }"
 )]
 extern "C" {
     /// Forward bounded runtime-owned buffers and count only accepted writes.
-    /// BYOB avoids a JS and Wasm round trip for every short service-binding read.
+    /// Tenant usage retains its per-chunk accounting clock. Analytics-only
+    /// bytes are reported once per child, including accepted partial bytes.
     #[wasm_bindgen(catch, js_name = pipeMetered)]
     fn pipe_metered(
         body: &JsValue,
         writable: &JsValue,
         record: &Function,
+        per_chunk: bool,
     ) -> Result<Promise, JsValue>;
 }
 
@@ -184,8 +189,13 @@ impl SubPipe for SelfPipe {
         if let Some(download) = &self.download {
             let count = |bytes: u32| download.bytes(u64::from(bytes));
             let record = worker::wasm_bindgen::closure::ScopedClosure::borrow(&count);
-            let done = pipe_metered(&body, &self.writable, record.as_ref().unchecked_ref())
-                .map_err(|_| FanoutError::Pipe)?;
+            let done = pipe_metered(
+                &body,
+                &self.writable,
+                record.as_ref().unchecked_ref(),
+                download.meters_tenant(),
+            )
+            .map_err(|_| FanoutError::Pipe)?;
             return JsFuture::from(done)
                 .await
                 .map(|_| ())
