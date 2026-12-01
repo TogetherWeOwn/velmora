@@ -148,9 +148,9 @@ use crate::config::Maintenance;
 use crate::crypto::open_manifest;
 use crate::ports::{BlobEntry, BlobMeta, BlobStore, Clock, JobSink, Kek, ReadAheadBlob};
 use crate::recovery::{
-    article_key, other_plan_key, plan_keys, read_segment, record_name, record_version,
-    segment_plan_keys, start_after, GenerationHead, Layout, RecordKind, MAX_SEGMENTS,
-    RECORD_PREFIX, SEGMENTED_VERSION, TENANT_DIR, TENANT_KEY_PREFIX,
+    article_key, extent_plan_id, other_plan_key, plan_keys, read_segment, record_name,
+    record_version, segment_plan_keys, start_after, GenerationHead, Layout, RecordKind,
+    MAX_SEGMENTS, RECORD_PREFIX, SEGMENTED_VERSION, TENANT_DIR, TENANT_KEY_PREFIX,
 };
 use crate::remote::{md5_hex, HttpSend, RemoteError, S3Remote, MAX_KEY_BYTES};
 use crate::types::{
@@ -834,7 +834,8 @@ fn waiting_record(entry: &str) -> Option<&str> {
 /// something else.
 fn plan_name(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
-        && record_name(key).is_some_and(|n| n.kind == RecordKind::ArticlePlan)
+        && record_name(key)
+            .is_some_and(|n| n.kind == RecordKind::ArticlePlan && extent_plan_id(n.id))
         && other_plan_key(key).is_some()
 }
 

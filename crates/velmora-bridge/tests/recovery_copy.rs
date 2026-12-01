@@ -3908,7 +3908,12 @@ async fn anything_saved_of_the_sweep_is_safe() {
 async fn a_saved_wait_that_names_no_plan_is_not_asked_for() {
     let key = generation(600_000, "_a");
     let long = format!("m/art/{}", "y".repeat(2 * 1024));
-    for plan in ["m/tk/k_secret", "m/g_001a318532840_b", long.as_str()] {
+    for plan in [
+        "m/tk/k_secret",
+        "m/g_001a318532840_b",
+        "m/art/placeholder",
+        long.as_str(),
+    ] {
         let w = World::new();
         w.generation(&key, &["x_1"]).await;
         w.record("m/art/x_1", b"plan").await;
@@ -3922,7 +3927,7 @@ async fn a_saved_wait_that_names_no_plan_is_not_asked_for() {
         assert!(
             asked
                 .iter()
-                .all(|l| !l.contains("tk/") && !l.contains("yyyy")),
+                .all(|l| !["tk/", "yyyy", "placeholder"].iter().any(|s| l.contains(s))),
             "{shown}"
         );
         assert_eq!(known(&w).await, "{}", "{shown}");
