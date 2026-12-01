@@ -2973,6 +2973,74 @@ async fn a_waiting_read_refuses_before_an_abandoned_slot_expires() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cold_ranges_queue_when_one_read_can_take_all_provider_slots() {
+    let advance = Rc::new(tokio::sync::Notify::new());
+    let started = Rc::new(tokio::sync::Notify::new());
+    let release = Rc::new(tokio::sync::Notify::new());
+    let real = real_sleeper();
+    let sleeper: Sleeper = {
+        let advance = Rc::clone(&advance);
+        Rc::new(move |ms| {
+            let first = velmora_bridge::fetch::COLD_POLL_MS;
+            let last = first + velmora_bridge::fetch::COLD_JITTER_MS;
+            if (first..=last).contains(&ms) {
+                advance.notify_one();
+            }
+            real(ms)
+        })
+    };
+    let cold = cold_rig_with(2, Some(sleeper)).await;
+    let rig = &cold.rig;
+    let first = pattern(51, 1_500_000);
+    let second = pattern(52, 1_500_000);
+    let first_extent = cold.put_and_post("first.bin", &first).await;
+    let second_extent = cold.put_and_post("second.bin", &second).await;
+    evict(rig, &first_extent).await;
+    evict(rig, &second_extent).await;
+
+    nntp_support::before_body({
+        let started = Rc::clone(&started);
+        let release = Rc::clone(&release);
+        let began = Cell::new(false);
+        move |_, _| {
+            if began.replace(true) {
+                return None;
+            }
+            started.notify_one();
+            let release = Rc::clone(&release);
+            Some(Box::pin(async move { release.notified().await }))
+        }
+    });
+
+    let first_get = get_range(rig, &cold.signer, "first.bin", "bytes=0-9");
+    let second_get = async {
+        started.notified().await;
+        let result = get_range(rig, &cold.signer, "second.bin", "bytes=0-9").await;
+        advance.notify_one();
+        result
+    };
+    let unblock = async {
+        advance.notified().await;
+        release.notify_one();
+    };
+    let (a, b, ()) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::future::join3(first_get, second_get, unblock),
+    )
+    .await
+    .expect("both ranges should finish");
+
+    a.expect(206);
+    b.expect(206);
+    assert_eq!(a.body, first[..10]);
+    assert_eq!(b.body, second[..10]);
+    assert!(cached(rig, &first_extent));
+    assert!(cached(rig, &second_extent));
+    assert_eq!(rig.bridge.nntp.live(), 0);
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));

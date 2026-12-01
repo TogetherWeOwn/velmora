@@ -750,6 +750,16 @@ struct BudgetState {
     /// The charges that wait for room now: the lowest number came
     /// first.
     waiting: RefCell<Vec<Listed>>,
+    /// Admission for cold reads when one read can take the provider pool.
+    cold_reader: Cell<bool>,
+}
+
+pub(crate) struct ColdReadTurn<'a>(&'a Cell<bool>);
+
+impl Drop for ColdReadTurn<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 /// What the shared budget has cost the work of one isolate since it
@@ -902,6 +912,7 @@ impl ByteBudget {
                 pressure: Cell::new(Pressure::default()),
                 next_wait: Cell::new(0),
                 waiting: RefCell::new(Vec::new()),
+                cold_reader: Cell::new(false),
             }),
             sleeper: None,
             spawner: None,
@@ -925,6 +936,7 @@ impl ByteBudget {
                 pressure: Cell::new(Pressure::default()),
                 next_wait: Cell::new(0),
                 waiting: RefCell::new(Vec::new()),
+                cold_reader: Cell::new(false),
             }),
             sleeper: self.sleeper,
             spawner: self.spawner,
@@ -961,6 +973,14 @@ impl ByteBudget {
 
     pub fn capacity(&self) -> u64 {
         self.state.capacity
+    }
+
+    pub(crate) fn try_cold_read_turn(&self) -> Option<ColdReadTurn<'_>> {
+        let held = &self.state.cold_reader;
+        if held.replace(true) {
+            return None;
+        }
+        Some(ColdReadTurn(held))
     }
 
     /// The limit of what background jobs charge

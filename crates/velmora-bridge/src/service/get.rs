@@ -27,9 +27,9 @@ use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
-    FillStore,
+    FillStore, COLD_WAIT_MS,
 };
-use crate::ingress::{ByteBudget, Charge, Sleeper, Spawner};
+use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{
@@ -1360,6 +1360,7 @@ where
 {
     bridge: &'b Bridge<C, B, N, J, K, T>,
     reader: Option<ColdReader<'b, C, N, T>>,
+    read_turn: Option<ColdReadTurn<'b>>,
     spent: Rc<Spent>,
     /// The byte budget, counting what this body holds: its charges are
     /// taken through it.
@@ -1420,6 +1421,7 @@ where
         Self {
             bridge,
             reader: None,
+            read_turn: None,
             spent: Rc::default(),
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
@@ -1430,6 +1432,11 @@ where
 
     /// Ends the connections and frees their slots.
     async fn hang_up(&mut self) {
+        self.close_reader().await;
+        self.read_turn = None;
+    }
+
+    async fn close_reader(&mut self) {
         if let Some(reader) = self.reader.take() {
             let stats = reader.stats();
             reader.close().await;
@@ -1580,6 +1587,14 @@ where
         let extent = &piece.extent;
         let room = Rc::clone(&self.room);
         let need = cold_step_bytes(extent.cipher_size, bridge.cfg.cold_sockets);
+        let read_slots: u32 = bridge
+            .cfg
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled && provider.read)
+            .map(|provider| provider.max_conns)
+            .sum();
+        let narrow_pool = read_slots > 0 && read_slots < bridge.cfg.cold_sockets;
         let waiter = WAITERS.fetch_add(1, Ordering::Relaxed);
         let mut rebuild = 0u64;
         let mut wait_stage = Stage::Budget;
@@ -1614,13 +1629,44 @@ where
                     return Err(busy());
                 }
             }
+            // If one read can take the entire configured pool, queue
+            // alongside local peers before reserving memory or trying
+            // the global provider permits.
+            if narrow_pool && self.read_turn.is_none() {
+                drop(reserved.take());
+                let busy = || ReadFail::ColdBusy(Stage::SlotWait);
+                let deadline = first_eligible_at.plus_ms(i64::from(COLD_WAIT_MS));
+                let mut left = COLD_WAIT_MS;
+                loop {
+                    if let Some(turn) = bridge.budget.try_cold_read_turn() {
+                        self.read_turn = Some(turn);
+                        break;
+                    }
+                    let sleep = room.sleeper().ok_or_else(busy)?;
+                    let now = bridge.clock.now();
+                    let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
+                        return Err(busy());
+                    };
+                    let delay = cold_poll_ms((now.0 as u64) ^ waiter ^ u64::from(left))
+                        .min(remaining)
+                        .min(left);
+                    // The timer belongs to the waiting request. Waking a
+                    // future directly from another Worker request can
+                    // resume it in the wrong I/O context.
+                    Spent::time(&bridge.clock, &self.spent.wait, sleep(delay)).await;
+                    left -= delay;
+                    if left == 0 || bridge.clock.now() >= deadline {
+                        return Err(busy());
+                    }
+                }
+            }
             let mut work =
                 match reserved.or_else(|| room.try_charge_in_turn(need.saturating_add(rebuild))) {
                     Some(work) => work,
                     None if attempt == 0 => {
                         // Wait in the normal admission queue before spending any of
                         // the retries for a read that actually reached a provider.
-                        self.hang_up().await;
+                        self.close_reader().await;
                         let work =
                             Spent::time(&bridge.clock, &self.spent.wait, room.charge_in_turn(need))
                                 .await
@@ -1639,6 +1685,7 @@ where
                         {
                             let item = retain(&room, work, plain)
                                 .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+                            self.read_turn = None;
                             stamp_read(bridge, &extent.id, true).await;
                             return Ok(Prepared::Warm(item));
                         }
