@@ -11,9 +11,19 @@ trap 'rm -r -- "$scratch"' EXIT
 
 wr() { "$wrangler" "$@" --config "$config" --env ""; }
 active_version() {
-  wr deployments status --json 2>"$scratch/wrangler.log" \
+  wr deployments status "$@" --json 2>"$scratch/wrangler.log" \
     | jq -er 'select((.versions | length) == 1 and .versions[0].percentage == 100) | .versions[0].version_id'
 }
+
+# Check production itself before moving alerts to the new catalogue path.
+expected_s3="ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}"
+if ! s3_version=$(active_version --name velmora-s3) ||
+  ! s3_message=$(wr versions view "$s3_version" --name velmora-s3 --json 2>"$scratch/wrangler.log" \
+    | jq -er '.annotations["workers/message"]') ||
+  [[ "$s3_message" != "$expected_s3" ]]; then
+  echo "S3 production is not on this deployment"
+  exit 1
+fi
 
 if ! previous=$(active_version); then
   echo "Could not read the active alerts version"
@@ -59,7 +69,7 @@ if [[ "$(active_version)" != "$previous" ]]; then
   exit 1
 fi
 
-message="ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA} alerts=$revision"
+message="$expected_s3 alerts=$revision"
 echo "Previous alerts version: $previous"
 
 rollback() {
