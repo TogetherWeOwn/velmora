@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use tokio::sync::RwLock;
 use tokio_postgres::{Client, SimpleQueryMessage};
 use velmora_bridge::pg::normalize_statement;
 use velmora_bridge::sql::{pg_background_statements, pg_datapath_statements};
@@ -27,6 +28,11 @@ const LATEST: &str = "0003";
 const ROW_TRIGGERS: &str = "0002";
 const HOUR: i64 = 3_600_000;
 const T0: i64 = 1_762_992_000_000;
+
+// PostgreSQL namespace changes invalidate cached plans across sessions.
+// Let the timing test hold the schema group exclusively from setup through
+// teardown, while correctness tests can still share it with each other.
+static FIXTURE_SCHEMAS: RwLock<()> = RwLock::const_new(());
 
 fn stage_under_test() -> String {
     std::env::var("VELMORA_TEST_PG_USAGE_STAGE").unwrap_or_else(|_| LATEST.into())
@@ -416,6 +422,7 @@ async fn bulk_statements_write_each_usage_row_once() {
     if !TestSql::postgres_selected() {
         return;
     }
+    let _schemas = FIXTURE_SCHEMAS.read().await;
     // Small first: the per-row triggers fail this on counts alone.
     bulk_workload(2_000).await;
     let elapsed = bulk_workload(100_000).await;
@@ -564,6 +571,7 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
     if !TestSql::postgres_selected() {
         return;
     }
+    let _schemas = FIXTURE_SCHEMAS.write().await;
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
     let last = 20_005;
@@ -702,6 +710,7 @@ async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     if !TestSql::postgres_selected() {
         return;
     }
+    let _schemas = FIXTURE_SCHEMAS.read().await;
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
     exec(
@@ -739,6 +748,7 @@ async fn failure_trigger_is_statement_level_and_exact() {
     if !TestSql::postgres_selected() {
         return;
     }
+    let _schemas = FIXTURE_SCHEMAS.read().await;
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
 
@@ -1213,6 +1223,7 @@ async fn statement_counters_equal_row_counters_after_every_statement() {
     if !TestSql::postgres_selected() {
         return;
     }
+    let _schemas = FIXTURE_SCHEMAS.read().await;
     // Byte order differs from linguistic order across these keys.
     let extents: Vec<String> = [
         "eA", "eB", "eM", "eN", "ea", "eb", "em", "en", "ez", "eZ", "e_", "e0",
