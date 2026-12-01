@@ -347,6 +347,9 @@ pub(super) struct Authed {
     pub verified: VerifiedRequest,
     /// The addressed bucket; `None` only for the service root.
     pub bucket: Option<Bucket>,
+    /// The addressed object's live generation (`Some(None)`: none), when
+    /// it was read with the key ([`authenticate_reading`]).
+    pub generation: Option<Option<GenerationRow>>,
 }
 
 impl Authed {
@@ -498,8 +501,28 @@ where
     K: Kek,
     T: Clock,
 {
+    authenticate_reading(bridge, req, observed, false).await
+}
+
+/// [`authenticate_observed`] for a request that reads the addressed
+/// object: with `read_object`, [`Authed::generation`] is the object's live
+/// generation when the catalogue read it with the key.
+pub(super) async fn authenticate_reading<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    observed: &mut RequestObservation,
+    read_object: bool,
+) -> Result<Authed, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault).await;
+    let authed = authenticate_inner(bridge, req, &fault, read_object).await;
     match &authed {
         Ok(auth) => observed.record_principal(&auth.verified.principal),
         Err(_) => match fault.get() {
@@ -528,6 +551,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
+    read_object: bool,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -586,13 +610,23 @@ where
         no_bucket: Cell::new(false),
     };
     let mut bucket = None;
+    let mut generation = None;
     if !authority.akid.is_empty() {
-        let row = bridge
+        // The key, the bucket and the grant in one catalogue read, with the
+        // object's live generation when the caller reads one. Each part is
+        // used exactly as the lookup in turn would have answered it.
+        let object = target
+            .key
+            .as_deref()
+            .filter(|key| read_object && !key.is_empty());
+        let found = bridge
             .catalog
-            .access_key(&authority.akid)
+            .authority(&authority.akid, &target.bucket, object)
             .await
-            .map_err(|e| noted(fault, e))?
-            .filter(|row| row.status == KeyStatus::Active);
+            .map_err(|e| noted(fault, e))?;
+        let row = found
+            .key
+            .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
@@ -618,19 +652,15 @@ where
             authority.principal = row.principal;
             authority.secret = Some(secret);
             if !target.bucket.is_empty() {
-                bucket = bridge
-                    .catalog
-                    .bucket_by_name(&target.bucket)
-                    .await
-                    .map_err(|e| noted(fault, e))?;
+                bucket = found.bucket.filter(|b| b.name == target.bucket);
             }
             if let Some(b) = &bucket {
                 authority.foreign = !owned_by(b, &authority.principal);
-                authority.perm = bridge
-                    .catalog
-                    .grant(&authority.akid, &b.id)
-                    .await
-                    .map_err(|e| noted(fault, e))?;
+                authority.perm = found.perm;
+                generation = found.generation.filter(|g| {
+                    g.as_ref()
+                        .is_none_or(|g| g.bucket_id == b.id && Some(g.key.as_str()) == object)
+                });
             }
         }
     }
@@ -664,6 +694,7 @@ where
         headers,
         verified,
         bucket,
+        generation,
     })
 }
 

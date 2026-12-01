@@ -93,12 +93,15 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    // The key, the bucket, the grant and the live generation are one
+    // read, so its failure is one of authentication.
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed_get(&rig, req().into_request(), "auth", "unknown")
         .await
         .expect_error(500, "InternalError");
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
-    observed_get(&rig, req().into_request(), "lookup", "unknown")
+    // The extent plan of the body is the lookup that follows.
+    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
+    observed_get(&rig, req().into_request(), "lookup", "le_1gib")
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();

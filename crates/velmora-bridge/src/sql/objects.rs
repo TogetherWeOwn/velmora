@@ -11,12 +11,13 @@ use super::intents::publish_intents;
 use super::replay::guard_no_replay;
 use super::uploads::published;
 use super::SqlCatalog;
-use crate::ports::{Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
+use crate::ports::{Authority, Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
 use crate::recovery::Recorded;
 use crate::types::{
     BackboneStatus, BridgeError, BucketId, CommitGeneration, CopyGeneration, ExtentId, ExtentRow,
     ExtentState, ExtentStatus, GenerationId, GenerationRow, GenerationState, ListCursor, ListEntry,
-    ListPage, ListQuery, ObjectStatus, OutboxStage, Precondition, R2Copies, Result, SafetyState,
+    ListPage, ListQuery, ObjectStatus, OutboxStage, Perm, Precondition, R2Copies, Result,
+    SafetyState,
     UnixMs, VerifyKind, VerifyResult, WriteId,
 };
 
@@ -221,6 +222,68 @@ pub(super) async fn live_generation_asked<S: Sql>(
         c.sql.query(sql, &params).await?
     };
     rows.into_iter().next().map(generation_row).transpose()
+}
+
+/// See [`crate::ports::Catalog::authority`]: one statement, so one round
+/// trip and one snapshot for what a signed request is authorized by.
+pub(super) async fn authority<S: Sql>(
+    c: &SqlCatalog<S>,
+    akid: &str,
+    bucket: &str,
+    object: Option<&str>,
+) -> Result<Authority> {
+    let rows = match object {
+        Some(key) => {
+            c.sql
+                .query(AUTHORITY_OBJECT, &[text(akid), text(bucket), text(key)])
+                .await?
+        }
+        None => c.sql.query(AUTHORITY, &[text(akid), text(bucket)]).await?,
+    };
+    let mut rows = rows.into_iter();
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+        return Err(bad("authority row count"));
+    };
+    let width = AUTHORITY_WIDTH
+        + if object.is_some() {
+            GENERATION_WIDTH
+        } else {
+            0
+        };
+    if row.len() != width {
+        return Err(bad("authority width"));
+    }
+    let generation = object.map(|_| row.split_off(AUTHORITY_WIDTH));
+    let perm = match row.pop() {
+        Some(SqlValue::Null) => None,
+        Some(value) => Some(Cols::new(vec![value]).parsed(Perm::parse)?),
+        None => return Err(bad("authority width")),
+    };
+    let bucket = row.split_off(KEY_WIDTH);
+    let key = present(row).map(super::auth::access_key_row).transpose()?;
+    let bucket = present(bucket).map(super::auth::bucket_row).transpose()?;
+    // The statement reads a bucket only with the key and a permission only
+    // with both; anything else is a statement that does not do what it
+    // says, so nothing of it is used.
+    if (bucket.is_some() && key.is_none()) || (perm.is_some() && bucket.is_none()) {
+        return Err(bad("authority rows"));
+    }
+    let generation = match generation {
+        Some(cols) => Some(present(cols).map(generation_row).transpose()?),
+        None => None,
+    };
+    Ok(Authority {
+        key,
+        bucket,
+        perm,
+        generation,
+    })
+}
+
+/// The columns of a LEFT JOINed row, or `None` when the join found none
+/// (its first column, a primary key, is NULL).
+fn present(cols: Row) -> Option<Row> {
+    (!matches!(cols.first(), None | Some(SqlValue::Null))).then_some(cols)
 }
 
 pub(super) async fn generation_by_id<S: Sql>(
@@ -1339,6 +1402,44 @@ const LIVE_GENERATION: &str = concat!(
          WHERE o.bucket_id = ?1 AND o.key = ?2"
 );
 
+/// The key row (only while active), then the bucket (only with the key and
+/// a nonempty name), then the key's permission on it: the statements of
+/// `access_key`, `bucket_by_name` and `grant` in `sql/auth.rs`, joined.
+macro_rules! authority_select {
+    () => {
+        "SELECT k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, k.status, \
+           k.created_at, \
+           b.id, b.name, b.owner, b.bdk_wrapped, b.kek_version, b.disposable, b.created_at, \
+           (SELECT gr.perm FROM grants gr \
+             WHERE gr.access_key_id = k.access_key_id AND gr.bucket_id = b.id)"
+    };
+}
+
+macro_rules! authority_from {
+    () => {
+        " FROM (SELECT 1 AS one) q \
+         LEFT JOIN access_keys k ON k.access_key_id = ?1 AND k.status = 'active' \
+         LEFT JOIN buckets b ON k.access_key_id IS NOT NULL AND ?2 <> '' AND b.name = ?2"
+    };
+}
+
+/// Columns of the key row, then of the key, bucket and permission.
+const KEY_WIDTH: usize = 6;
+const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
+
+const AUTHORITY: &str = concat!(authority_select!(), authority_from!());
+
+/// [`AUTHORITY`] and the live generation of `?3` in that bucket, as
+/// [`LIVE_GENERATION`] reads it.
+const AUTHORITY_OBJECT: &str = concat!(
+    authority_select!(),
+    ", ",
+    generation_cols!(),
+    authority_from!(),
+    " LEFT JOIN objects o ON o.bucket_id = b.id AND o.key = ?3 \
+     LEFT JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id"
+);
+
 const GENERATION_BY_ID: &str = concat!(
     "SELECT ",
     generation_cols!(),
@@ -1550,6 +1651,8 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (STATUS_VERIFICATIONS, "T"),
         (SAFETY_CAS, "TTT"),
         (LIVE_GENERATION, "TT"),
+        (AUTHORITY, "TT"),
+        (AUTHORITY_OBJECT, "TTT"),
         (GENERATION_BY_ID, "TT"),
         (EXTENTS_IN_PG, "TII"),
         (RETIRE_OUTBOX, "TTI"),

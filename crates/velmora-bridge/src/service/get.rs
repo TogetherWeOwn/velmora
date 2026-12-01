@@ -20,7 +20,7 @@ use futures_util::stream::{self, Stream, StreamExt};
 use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 
 use super::common::{
-    authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
+    authenticate_reading, internal, s3_error, stored_checksum, stored_headers, unavailable,
 };
 use crate::config::{Maintenance, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
@@ -385,6 +385,17 @@ fn directives(value: &str) -> Vec<&str> {
     out
 }
 
+/// What [`read`] does after the catalogue reads of [`plan`].
+enum Planned {
+    /// The answer is complete: no body, or a fan-out without a probe.
+    Done(S3Response),
+    /// A fan-out answer of the frozen catalogue, once its pieces pass the
+    /// blob probes of [`preflight`].
+    Preflight(S3Response, Vec<Piece>),
+    /// The answer and the pieces of its body.
+    Body(S3Response, Bucket, Vec<Piece>),
+}
+
 async fn read<
     C: Catalog + 'static,
     B: BlobStore + 'static,
@@ -399,26 +410,58 @@ async fn read<
     observed: &mut GetObservation,
     hit_flush: Option<Spawner>,
 ) -> core::result::Result<S3Response, S3Response> {
+    // Every catalogue read of the request on one connection; blob I/O
+    // after it. Restore authentication checks a revocation marker in R2,
+    // so under maintenance the reads are not scoped.
+    let planned = if bridge.cfg.maintenance == Maintenance::Off {
+        bridge
+            .catalog
+            .with_read_connection(plan(bridge, req, head, observed))
+            .await
+    } else {
+        plan(bridge, req, head, observed).await
+    }?;
+    match planned {
+        Planned::Done(resp) => Ok(resp),
+        Planned::Preflight(resp, todo) => {
+            preflight(bridge, &todo, observed).await?;
+            Ok(resp)
+        }
+        Planned::Body(mut resp, bucket, todo) => {
+            resp.body = body(bridge, bucket, todo, observed, hit_flush, false, false).await?;
+            Ok(resp)
+        }
+    }
+}
+
+/// The catalogue part of [`read`]: authentication with the live
+/// generation, the response head and, for a body, its extent plan.
+async fn plan<
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+>(
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
+    req: S3Request,
+    head: bool,
+    observed: &mut GetObservation,
+) -> core::result::Result<Planned, S3Response> {
     observed.mark_stage(Stage::Auth);
-    let lookup = async {
-        let authed = authenticate_observed(bridge, &req, observed).await?;
-        let (bucket, key) = authed.object()?;
-        observed.mark_stage(Stage::Lookup);
-        let generation = bridge
+    let authed = authenticate_reading(bridge, &req, observed, true).await?;
+    let (bucket, key) = authed.object()?;
+    observed.mark_stage(Stage::Lookup);
+    let generation = match &authed.generation {
+        Some(generation) => generation.clone(),
+        None => bridge
             .catalog
             .live_generation(&bucket.id, key)
             .await
-            .map_err(|e| lookup_failed(observed, &e))?
-            .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
-        Ok((authed, generation))
-    };
-    // Restore authentication checks a revocation marker in R2.
-    let (authed, generation) = if bridge.cfg.maintenance == Maintenance::Off {
-        bridge.catalog.with_read_connection(lookup).await
-    } else {
-        lookup.await
-    }?;
-    let (bucket, _) = authed.object()?;
+            .map_err(|e| lookup_failed(observed, &e))?,
+    }
+    .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
 
     observed.record_size(generation.size);
     observed.mark_stage(if head { Stage::Other } else { Stage::Plan });
@@ -457,7 +500,7 @@ async fn read<
         body: RespBody::Empty,
     };
     let Some(range) = plan.body else {
-        return Ok(resp);
+        return Ok(Planned::Done(resp));
     };
 
     let end = range
@@ -509,23 +552,14 @@ async fn read<
             {
                 return Err(unavailable());
             }
-            preflight(bridge, &todo, observed).await?;
+            resp.body = RespBody::Fanout(fanout);
+            return Ok(Planned::Preflight(resp, todo));
         }
         resp.body = RespBody::Fanout(fanout);
-        return Ok(resp);
+        return Ok(Planned::Done(resp));
     }
     let todo = plan_pieces(&bridge.catalog, &generation.id, range.start, end, observed).await?;
-    resp.body = body(
-        bridge,
-        bucket.clone(),
-        todo,
-        observed,
-        hit_flush,
-        false,
-        false,
-    )
-    .await?;
-    Ok(resp)
+    Ok(Planned::Body(resp, bucket.clone(), todo))
 }
 
 // A frozen extent may need a probe of both the cache and the safety copy.

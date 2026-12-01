@@ -32,8 +32,8 @@ const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
 /// Catalogue round trips of a CopyObject refused for a source in another
 /// bucket, and of such an UploadPartCopy: what the request costs before
 /// the source is looked at (measured on the source before the rule).
-const COPY_REFUSAL_TRIPS: u32 = 4;
-const PART_COPY_REFUSAL_TRIPS: u32 = 5;
+const COPY_REFUSAL_TRIPS: u32 = 2;
+const PART_COPY_REFUSAL_TRIPS: u32 = 3;
 
 struct World {
     rig: Rig,
@@ -824,12 +824,13 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
 /// same tests, measured with the same counter).
 ///
 /// HeadBucket is authentication alone: the key row, the bucket row and
-/// the grant row, one read each. A request refused at authentication
-/// costs exactly that too.
-const AUTH_TRIPS: u32 = 3;
-const HEAD_BUCKET_TRIPS: u32 = 3;
-const GET_TRIPS: u32 = 6;
-const CREATE_UPLOAD_TRIPS: u32 = 5;
+/// the grant row, in one read (three before the reads were joined). A
+/// request refused at authentication costs exactly that too. A GET reads
+/// the live generation in that read as well.
+const AUTH_TRIPS: u32 = 1;
+const HEAD_BUCKET_TRIPS: u32 = 1;
+const GET_TRIPS: u32 = 3;
+const CREATE_UPLOAD_TRIPS: u32 = 3;
 const LIST_BUCKETS_TRIPS: u32 = 2;
 
 /// The rule reads only what every request already reads: each measured
@@ -918,7 +919,7 @@ async fn the_rule_adds_no_catalogue_round_trip() {
     for (label, op, got, pinned) in &measured {
         assert_eq!(*got, (200, *pinned), "{label} {op}");
     }
-    // Refused at authentication: nothing past its three reads.
+    // Refused at authentication: nothing past its one read.
     assert_eq!(trips(head(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
     assert_eq!(trips(get(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
     assert_eq!(trips(create(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));

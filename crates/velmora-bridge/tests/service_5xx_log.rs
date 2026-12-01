@@ -57,7 +57,7 @@ async fn a_put_that_fails_logs_its_stage_variant_and_code() {
 
     // The key lookup. (The D1 adapter's classes, `d1_overloaded` and
     // the like, are named in `metrics`; this catalogue has none.)
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     let (resp, line) = logged(&rig, put()).await;
     resp.expect_error(500, "InternalError");
     assert_eq!(fields(&line), "stage=auth err=Sql code=sql_other");
@@ -154,7 +154,7 @@ async fn an_upload_part_that_fails_logs_its_stage_variant_and_code() {
     };
     let sql = &rig.bridge.catalog.sql;
 
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     let (resp, line) = logged(&rig, part()).await;
     resp.expect_error(500, "InternalError");
     assert_eq!(fields(&line), "stage=auth err=Sql code=sql_other");
@@ -181,7 +181,7 @@ async fn a_get_that_fails_logs_its_stage_variant_and_code() {
     let get = || signer.sign(rig.now(), Method::Get, &path(BUCKET, KEY), &[], &[], vec![]);
     let sql = &rig.bridge.catalog.sql;
 
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations", 0));
+    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
     let (resp, line) = logged(&rig, get()).await;
     resp.expect_error(500, "InternalError");
     assert_eq!(fields(&line), "stage=lookup err=Sql code=sql_other");
@@ -240,7 +240,7 @@ async fn a_copy_whose_source_lookup_fails_logs_the_catalogue_error() {
 async fn a_head_bucket_and_an_unsupported_route_log_their_reason() {
     let rig = rig();
     let (_, signer) = rig.standard(BUCKET).await;
-    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM access_keys", 0));
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     let head = signer.sign(
         rig.now(),
         Method::Head,

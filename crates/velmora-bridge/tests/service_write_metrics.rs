@@ -60,7 +60,7 @@ async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
@@ -141,18 +141,13 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     assert!(observed(&rig, request(), "HEAD", 500, &["auth", "unknown"])
         .await
         .body
         .is_empty());
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
-    assert!(
-        observed(&rig, request(), "HEAD", 500, &["lookup", "unknown"])
-            .await
-            .body
-            .is_empty()
-    );
+    // The live generation is read with the key: a HEAD has no catalogue
+    // read of its own after authentication.
     sql.fail_matching.borrow_mut().take();
     sql.inner
         .fixture_exec(

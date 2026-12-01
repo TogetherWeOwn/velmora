@@ -366,6 +366,14 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn grant(&self, akid: &str, bucket: &BucketId) -> Result<Option<Perm>> {
         auth::grant(self, akid, bucket).await
     }
+    async fn authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+        object: Option<&str>,
+    ) -> Result<crate::ports::Authority> {
+        objects::authority(self, akid, bucket, object).await
+    }
     async fn access_key_exists(&self, akid: &str) -> Result<bool> {
         auth::access_key_exists(self, akid).await
     }

@@ -226,7 +226,7 @@ pub(super) async fn access_key<S: Sql>(
     rows.into_iter().next().map(access_key_row).transpose()
 }
 
-fn access_key_row(row: Row) -> Result<AccessKeyRow> {
+pub(super) fn access_key_row(row: Row) -> Result<AccessKeyRow> {
     let mut r = Cols::new(row);
     Ok(AccessKeyRow {
         access_key_id: r.text()?,
