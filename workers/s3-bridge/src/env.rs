@@ -186,9 +186,15 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
     }
     Ok(Bridge {
         catalog,
-        safety: R2Blobs::new(env.bucket("SAFETY").map_err(binding("SAFETY"))?)
-            .with_tombstone_delay(tombstone_delay),
-        cache: R2Blobs::new(env.bucket("CACHE").map_err(binding("CACHE"))?),
+        safety: R2Blobs::new(
+            env.bucket("SAFETY").map_err(binding("SAFETY"))?,
+            velmora_bridge::metrics::download::Tier::Safety,
+        )
+        .with_tombstone_delay(tombstone_delay),
+        cache: R2Blobs::new(
+            env.bucket("CACHE").map_err(binding("CACHE"))?,
+            velmora_bridge::metrics::download::Tier::Cache,
+        ),
         nntp: WorkerConnector::new(),
         jobs: QueueSink::new(
             queues(env, "POST_Q")?,

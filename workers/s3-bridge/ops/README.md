@@ -2322,6 +2322,30 @@ too, so these points show how much is read from Usenet over time; they
 are not a hit rate and are not to be subtracted from the GET count. No
 bucket, key, query, header, ID, IP address or token is written.
 
+### R2 operations per downloaded TB
+
+Use the `get.r2.v1` and `get.body.v1` points on `METRICS` over the same
+closed UTC window. The Worker emits these independently of
+`METRICS_SAMPLE`. Multiply every total by Analytics Engine's
+`_sample_interval` to account for provider sampling.
+
+| Point | `blob2` | Numeric fields |
+|---|---|---|
+| `get.r2.v1` | `front` or `part` | Doubles 1–8 are GET, HEAD, PUT, LIST attempts, each as a CACHE/SAFETY pair. Doubles 9–16 pair fully read ciphertext bytes, requested range bytes, missing GET results and GET errors by tier. Doubles 17–18 count pieces discarded while waiting for the client and repeat provider fetches. |
+| `get.body.v1` | `full` or `range` | Doubles 1–3 are streamed plaintext bytes, declared plaintext bytes and fan-out child retries at the external response. Partial and canceled transfers contribute the bytes handed to the stream. |
+
+Add attempts from both R2 sources, including failed child invocations.
+For Standard R2, multiply PUTs and LISTs per GB by $0.0045, and GETs
+and HEADs per GB by $0.00036 to get dollars per decimal TB. Use streamed
+plaintext as the denominator. This estimates marginal cost at list rates
+from binding attempts. Compare to provider counts by action and status
+to account for provider-side retries or billing differences. R2 bucket
+totals also include recovery, ingest and maintenance. Keep those
+operations in the overall cost report. The download points carry only
+fixed labels and counts. A hard isolate termination can drop a point,
+and completion timestamps can place a large transfer's R2 work and
+body totals in different days.
+
 ### Sampled queue attempts
 
 `JOB_METRICS_SAMPLE` controls `job` points on `METRICS`: `8` when unset.

@@ -54,7 +54,8 @@ async fn call(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue
 pub struct SelfPipe {
     binding: JsValue,
     writable: JsValue,
-    download: Option<crate::usage::Recorder>,
+    download: Option<crate::metrics::Download>,
+    last_part: std::cell::Cell<Option<u64>>,
 }
 
 impl SelfPipe {
@@ -64,7 +65,7 @@ impl SelfPipe {
     fn new(
         env: &Env,
         len: u64,
-        download: Option<crate::usage::Recorder>,
+        download: Option<crate::metrics::Download>,
     ) -> Result<(SelfPipe, worker::web_sys::ReadableStream), &'static str> {
         let binding = Reflect::get(env.as_ref(), &key(BINDING)).map_err(|_| "NoBinding")?;
         let fetch = Reflect::get(&binding, &key("fetch")).map_err(|_| "NoBinding")?;
@@ -79,6 +80,7 @@ impl SelfPipe {
                 binding,
                 writable,
                 download,
+                last_part: std::cell::Cell::new(None),
             },
             fixed.readable(),
         ))
@@ -87,9 +89,10 @@ impl SelfPipe {
 
 #[worker::wasm_bindgen::prelude::wasm_bindgen(
     wasm_bindgen = worker::wasm_bindgen,
-    inline_js = "export async function pipeMetered(body, writable, record) {
+    inline_js = "export async function pipeMetered(body, writable, record, perChunk) {
   const reader = body.getReader({mode: 'byob'});
   let writer;
+  let total = 0;
   try {
     writer = writable.getWriter();
     const cap = 64 * 1024;
@@ -99,7 +102,8 @@ impl SelfPipe {
       if (value?.byteLength) {
         const bytes = value.byteLength;
         await writer.write(value);
-        record(bytes);
+        if (perChunk) record(bytes);
+        else total += bytes;
       }
       if (done) return;
       view = new Uint8Array(value.buffer);
@@ -110,17 +114,20 @@ impl SelfPipe {
   } finally {
     reader.releaseLock();
     writer?.releaseLock();
+    if (!perChunk && total) record(total);
   }
 }"
 )]
 extern "C" {
     /// Forward bounded runtime-owned buffers and count only accepted writes.
-    /// BYOB avoids a JS and Wasm round trip for every short service-binding read.
+    /// Tenant usage retains its per-chunk accounting clock. Analytics-only
+    /// bytes are reported once per child, including accepted partial bytes.
     #[wasm_bindgen(catch, js_name = pipeMetered)]
     fn pipe_metered(
         body: &JsValue,
         writable: &JsValue,
         record: &Function,
+        per_chunk: bool,
     ) -> Result<Promise, JsValue>;
 }
 
@@ -136,6 +143,11 @@ impl SubPipe for SelfPipe {
         Reflect::set(&init, &key("method"), &key("GET")).map_err(transport)?;
         Reflect::set(&init, &key("headers"), &headers).map_err(transport)?;
         let url = key(&format!("{ORIGIN}{INTERNAL_TARGET}"));
+        if let Some(download) = &self.download {
+            if self.last_part.replace(Some(sub.index)) == Some(sub.index) {
+                download.retry_part();
+            }
+        }
         let resp = call(&self.binding, "fetch", &[&url, &init])
             .await
             .map_err(transport)?;
@@ -177,8 +189,13 @@ impl SubPipe for SelfPipe {
         if let Some(download) = &self.download {
             let count = |bytes: u32| download.bytes(u64::from(bytes));
             let record = worker::wasm_bindgen::closure::ScopedClosure::borrow(&count);
-            let done = pipe_metered(&body, &self.writable, record.as_ref().unchecked_ref())
-                .map_err(|_| FanoutError::Pipe)?;
+            let done = pipe_metered(
+                &body,
+                &self.writable,
+                record.as_ref().unchecked_ref(),
+                download.meters_tenant(),
+            )
+            .map_err(|_| FanoutError::Pipe)?;
             return JsFuture::from(done)
                 .await
                 .map(|_| ())
@@ -294,7 +311,7 @@ pub async fn respond(
     request_id: &str,
     observed: &mut GetObservation,
     bucket_cors_enabled: bool,
-    download: Option<crate::usage::Recorder>,
+    download: Option<crate::metrics::Download>,
 ) -> (u16, Response) {
     let (status, headers) = (resp.status, resp.headers);
     let fan = match resp.body {

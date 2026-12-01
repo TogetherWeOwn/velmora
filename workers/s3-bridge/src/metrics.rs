@@ -5,8 +5,9 @@
 //! The binding is optional: without it, and on any failed write, the
 //! request is answered as before and nothing is logged per request.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use velmora_bridge::metrics::download::body_point;
 use velmora_bridge::metrics::{job_sample, Point};
 use worker::js_sys::Reflect;
 use worker::wasm_bindgen::JsValue;
@@ -84,6 +85,63 @@ pub fn write(point: &Point) {
             .doubles(point.doubles.iter().copied())
             .write_to(dataset);
     });
+}
+
+/// One external object body. Child invocations produce operation points,
+/// while only the response to the client contributes plaintext bytes.
+pub struct Download {
+    tenant: Option<crate::usage::Recorder>,
+    analytics: bool,
+    ranged: bool,
+    expected: u64,
+    bytes: Cell<u64>,
+    part_retries: Cell<u64>,
+}
+
+impl Download {
+    pub fn new(
+        tenant: Option<crate::usage::Recorder>,
+        analytics: bool,
+        ranged: bool,
+        expected: u64,
+    ) -> Option<Self> {
+        (analytics || tenant.is_some()).then_some(Self {
+            tenant,
+            analytics,
+            ranged,
+            expected,
+            bytes: Cell::new(0),
+            part_retries: Cell::new(0),
+        })
+    }
+
+    pub fn bytes(&self, bytes: u64) {
+        self.bytes.set(self.bytes.get() + bytes);
+        if let Some(tenant) = &self.tenant {
+            tenant.bytes(bytes);
+        }
+    }
+
+    pub fn meters_tenant(&self) -> bool {
+        self.tenant.is_some()
+    }
+
+    pub fn retry_part(&self) {
+        self.part_retries.set(self.part_retries.get() + 1);
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if self.analytics {
+            write(&body_point(
+                self.ranged,
+                self.bytes.get(),
+                self.expected,
+                self.part_retries.get(),
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

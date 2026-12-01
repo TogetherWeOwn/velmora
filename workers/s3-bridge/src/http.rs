@@ -330,7 +330,7 @@ fn client_accept_encoding(req: &Request) -> Option<String> {
         .as_string()
 }
 
-fn content_length(headers: &[(String, String)]) -> Option<u64> {
+pub(crate) fn content_length(headers: &[(String, String)]) -> Option<u64> {
     headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
@@ -345,13 +345,16 @@ pub fn to_response(resp: S3Response) -> Response {
     to_metered_response(resp, None)
 }
 
-pub fn to_metered_response(resp: S3Response, download: Option<crate::usage::Recorder>) -> Response {
+pub fn to_metered_response(
+    resp: S3Response,
+    download: Option<crate::metrics::Download>,
+) -> Response {
     try_response(resp, download).unwrap_or_else(|_| internal_error())
 }
 
 fn try_response(
     resp: S3Response,
-    download: Option<crate::usage::Recorder>,
+    download: Option<crate::metrics::Download>,
 ) -> worker::Result<Response> {
     let headers = Headers::new();
     for (name, value) in &resp.headers {

@@ -42,7 +42,7 @@ pub async fn run(env: Env, pass: UnixMs, remote: S3Remote<FetchHttp>) {
         Ok(bucket) => {
             let slot = (Math::random() * 8.0) as usize;
             audit(
-                &R2Blobs::new(bucket),
+                &R2Blobs::new(bucket, velmora_bridge::metrics::download::Tier::Safety),
                 &remote,
                 &WorkerClock,
                 now,
