@@ -1468,10 +1468,13 @@ fn record_names_the_operation_and_hashes_the_bucket() {
         copy: false,
     };
     let line = ingress::record("GET", presigned, "8f1c2a3b4c5d6e7f", 200, &answer, None);
-    for secret in [
+    for fragment in [
         "photos", "2026", "a.jpg", "AKVL", "deadbeef", "tok", "X-Amz",
     ] {
-        assert!(!line.contains(secret), "{secret} in {line}");
+        assert!(
+            !line.contains(fragment),
+            "a target fragment is in the record"
+        );
     }
     let r: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(r["msg"], "req");

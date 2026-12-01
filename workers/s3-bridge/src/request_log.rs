@@ -130,8 +130,11 @@ mod tests {
         let lines = written();
         assert_eq!(lines.len(), 4, "{lines:?}");
         for line in &lines {
-            for secret in ["secret-key", "member-photos", "X-Amz", "abc"] {
-                assert!(!line.contains(secret), "{line}");
+            for fragment in ["secret-key", "member-photos", "X-Amz", "abc"] {
+                assert!(
+                    !line.contains(fragment),
+                    "a target fragment is in the record"
+                );
             }
         }
         let first = json(&lines[0]);

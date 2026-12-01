@@ -159,8 +159,8 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     code: "-",
   });
   for (const line of lines)
-    for (const secret of ["secret", "Signature", "AWS4", "trap"])
-      assert.ok(!JSON.stringify(line).includes(secret), JSON.stringify(line));
+    for (const fragment of ["secret", "Signature", "AWS4", "trap"])
+      assert.ok(!JSON.stringify(line).includes(fragment), "a request fragment is in the record");
   assert.equal(lines[2].cfRay, null);
   // The PUT's XML document; the HEAD answer has no body.
   assert.ok(record.bytesOut > 200, String(record.bytesOut));
