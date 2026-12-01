@@ -3855,6 +3855,40 @@ async fn a_record_held_back_goes_on_after_the_plans_that_are_over_there() {
     assert_eq!(known(&w).await, "{}");
 }
 
+/// When the wait is over but the record cannot be sent, what was counted
+/// is kept: the next pass does not check those plans again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_that_ends_in_a_failed_send_keeps_its_count() {
+    let w = World::new();
+    let key = generation(600_000, "_a");
+    let ids: Vec<String> = (0..300).map(|i| format!("x_{i:04}")).collect();
+    for id in ids.iter().filter(|id| *id != "x_0260") {
+        w.record(&format!("m/art/{id}"), b"plan").await;
+    }
+    let names: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let sealed = w.generation(&key, &names).await;
+    w.pass().await;
+    assert_eq!(
+        known(&w).await,
+        format!("{{\"w:{key}\\nm/art/x_0260\":260}}")
+    );
+
+    w.posted("x_0260").await;
+    w.e2.put_500_keys.borrow_mut().push(key.clone());
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    w.pass().await;
+    assert_eq!(w.e2.get(&key), None);
+    assert_eq!(known(&w).await, format!("{{\"{key}\":260}}"));
+
+    w.e2.put_500_keys.borrow_mut().clear();
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    w.e2.log.borrow_mut().clear();
+    w.pass().await;
+    assert_eq!(w.e2.get(&key), Some(sealed));
+    assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0259"), 0);
+    assert_eq!(known(&w).await, "{}");
+}
+
 /// What is saved of the sweep is a hint. Whatever it holds, every
 /// record and every plan is over there after the pass; and a count
 /// that is not one for this record is not believed, so the plans still

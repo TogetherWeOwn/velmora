@@ -713,7 +713,16 @@ impl Known {
     /// Keeps that `n` of the `of` plans of the record at `key` are over
     /// there. Only a part is kept: a record with all of them is sent.
     fn keep(&mut self, key: &str, n: usize, of: usize) {
+        // A wait that is over leaves what it counted, as a count of its
+        // own, until the record is sent: a send that fails loses nothing.
+        let prefix = wait_prefix(key);
+        let waited = (self.plans.range(prefix.clone()..).next())
+            .filter(|(entry, _)| entry.starts_with(&prefix))
+            .map(|(_, n)| *n);
         self.unwait(key);
+        if let Some(waited) = waited.filter(|n| *n > 0) {
+            self.plans.entry(key.to_string()).or_insert(waited);
+        }
         let room = self.slots() < SWEEP_RECORDS || self.plans.contains_key(key);
         if n == 0 || n >= of || !room || self.plans.get(key) == Some(&(n as u32)) {
             return;
@@ -1691,8 +1700,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .destination_tag()
             .is_none_or(|tag| saved.remove(&tag) == Some(0));
         let before = saved.len();
-        // A wait that names no plan is dropped: the record is read again.
-        saved.retain(|entry, _| !entry.starts_with(WAIT_PREFIX) || valid_wait(entry));
+        // A wait that names no plan is dropped, and so is every wait of a
+        // record after its first: the record is read again.
+        let mut waits = BTreeSet::new();
+        saved.retain(|entry, _| {
+            !entry.starts_with(WAIT_PREFIX)
+                || (valid_wait(entry)
+                    && waiting_record(entry).is_some_and(|r| waits.insert(r.to_string())))
+        });
         known.plans = held::retain(saved, span.since, parallel, matches);
         known.changed = !matches || known.plans.len() < before;
     }

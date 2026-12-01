@@ -504,3 +504,24 @@ async fn every_held_record_keeps_its_wait_beside_its_hold() {
     let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
     assert_eq!((count("h:"), count("w:")), (many, many));
 }
+
+/// A marker with many waits for one record keeps only its first: they do
+/// not ride on its hold's slot past the bound.
+#[tokio::test(flavor = "current_thread")]
+async fn only_one_wait_of_a_record_is_believed() {
+    let w = World::with_parallel_fresh(true);
+    let key = generation(FRESH_MS + PASS_INTERVAL_MS, "_dup");
+    w.generation(&key, &["x_dup"]).await;
+    let mut marker: BTreeMap<String, u32> = (0..2_001)
+        .map(|i| (format!("w:{key}\nm/art/x_{i:05}"), 0))
+        .collect();
+    marker.insert(held(&key).0, held(&key).1);
+    marker.insert(format!("d:{}", w.remote.place()), 0);
+    save_held(&w, marker).await;
+    let now = UnixMs(NOW);
+    rest(&w, now).await;
+    pass(&w, now).await;
+    let map = held_map(&w).await;
+    let waits: Vec<_> = map.keys().filter(|k| k.starts_with("w:")).collect();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+}
