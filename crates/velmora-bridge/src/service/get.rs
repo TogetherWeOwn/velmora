@@ -251,7 +251,12 @@ pub(super) async fn get_object<
     observed: &mut GetObservation,
     hit_flush: Option<Spawner>,
 ) -> S3Response {
-    match download::observe(false, read(bridge, req, false, observed, hit_flush)).await {
+    match download::observe(
+        false,
+        Box::pin(read(bridge, req, false, observed, hit_flush)),
+    )
+    .await
+    {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -601,7 +606,7 @@ pub(super) async fn fanout_piece<
             return s3_error(ErrorCode::AccessDenied);
         }
     };
-    match download::observe(true, granted(bridge, &grant, observed, hit_flush)).await {
+    match download::observe(true, Box::pin(granted(bridge, &grant, observed, hit_flush))).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -742,7 +747,7 @@ async fn body<
     let mut items = driven(spawner.as_ref(), move |out| {
         download::scoped(
             activity,
-            relay(bridge, bucket, todo, out, measure, no_cold_fill),
+            Box::pin(relay(bridge, bucket, todo, out, measure, no_cold_fill)),
         )
     });
     // The first piece is produced before the status line goes out, so an

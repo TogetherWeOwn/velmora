@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::rc::Rc;
 
 use super::Point;
@@ -62,7 +63,10 @@ pub(crate) fn current() -> Option<Rc<ReadActivity>> {
     CURRENT.with_borrow(Clone::clone)
 }
 
-pub(crate) async fn observe<T>(child: bool, read: impl Future<Output = T>) -> T {
+pub(crate) fn observe<T>(
+    child: bool,
+    read: Pin<Box<impl Future<Output = T>>>,
+) -> impl Future<Output = T> {
     let activity = SINK.get().map(|write| {
         Rc::new(ReadActivity {
             write,
@@ -70,18 +74,16 @@ pub(crate) async fn observe<T>(child: bool, read: impl Future<Output = T>) -> T 
             counts: RefCell::default(),
         })
     });
-    scoped(activity, read).await
+    scoped(activity, read)
 }
 
 /// Put the observation on the stack only while polling this future.
-/// Other work in the isolate must never inherit an awaiting GET's scope.
-pub(crate) async fn scoped<T>(
+/// The request future is already boxed so this wrapper does not put
+/// another large async frame on the request dispatcher's stack.
+pub(crate) fn scoped<T>(
     mut activity: Option<Rc<ReadActivity>>,
-    read: impl Future<Output = T>,
-) -> T {
-    if activity.is_none() {
-        return read.await;
-    }
+    mut read: Pin<Box<impl Future<Output = T>>>,
+) -> impl Future<Output = T> {
     struct Scope<'a> {
         saved: Option<Rc<ReadActivity>>,
         activity: &'a mut Option<Rc<ReadActivity>>,
@@ -91,8 +93,10 @@ pub(crate) async fn scoped<T>(
             *self.activity = CURRENT.replace(self.saved.take());
         }
     }
-    let mut read = std::pin::pin!(read);
-    poll_fn(|cx| {
+    poll_fn(move |cx| {
+        if activity.is_none() {
+            return read.as_mut().poll(cx);
+        }
         let saved = CURRENT.replace(activity.take());
         let _scope = Scope {
             saved,
@@ -100,7 +104,6 @@ pub(crate) async fn scoped<T>(
         };
         read.as_mut().poll(cx)
     })
-    .await
 }
 
 /// Called at the R2 binding, so a failed attempt and each LIST page
@@ -219,28 +222,37 @@ mod tests {
             POINTS.with_borrow_mut(|points| points.push(point.clone()))
         }));
         let mut cx = Context::from_waker(Waker::noop());
-        let mut front = Box::pin(observe(false, async {
-            record(Tier::Cache, Operation::Get { range_bytes: 4096 });
-            std::future::pending::<()>().await;
-        }));
+        let mut front = Box::pin(observe(
+            false,
+            Box::pin(async {
+                record(Tier::Cache, Operation::Get { range_bytes: 4096 });
+                std::future::pending::<()>().await;
+            }),
+        ));
         {
-            let mut child = std::pin::pin!(observe(true, async {
-                record(Tier::Cache, Operation::Get { range_bytes: 2048 });
-                record(Tier::Cache, Operation::Missing);
-                record(Tier::Safety, Operation::Head);
-                record(Tier::Cache, Operation::Put);
-                current()
-            }));
+            let mut child = std::pin::pin!(observe(
+                true,
+                Box::pin(async {
+                    record(Tier::Cache, Operation::Get { range_bytes: 2048 });
+                    record(Tier::Cache, Operation::Missing);
+                    record(Tier::Safety, Operation::Head);
+                    record(Tier::Cache, Operation::Put);
+                    current()
+                })
+            ));
             assert!(front.as_mut().poll(&mut cx).is_pending());
             record(Tier::Cache, Operation::List);
             let Poll::Ready(activity) = child.as_mut().poll(&mut cx) else {
                 panic!("child headers should be ready");
             };
             assert!(POINTS.with_borrow(Vec::is_empty));
-            let mut body = std::pin::pin!(scoped(activity, async {
-                record(Tier::Cache, Operation::Get { range_bytes: 2048 });
-                record(Tier::Cache, Operation::ReadBytes(2048));
-            }));
+            let mut body = std::pin::pin!(scoped(
+                activity,
+                Box::pin(async {
+                    record(Tier::Cache, Operation::Get { range_bytes: 2048 });
+                    record(Tier::Cache, Operation::ReadBytes(2048));
+                })
+            ));
             assert!(body.as_mut().poll(&mut cx).is_ready());
         }
         let points = POINTS.with_borrow_mut(std::mem::take);
