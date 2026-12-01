@@ -342,17 +342,31 @@ fn content_length(headers: &[(String, String)]) -> Option<u64> {
 /// the length and a short stream fails the response instead of truncating
 /// it silently. Stream errors never carry their text to the client.
 pub fn to_response(resp: S3Response) -> Response {
-    try_response(resp).unwrap_or_else(|_| internal_error())
+    to_metered_response(resp, None)
 }
 
-fn try_response(resp: S3Response) -> worker::Result<Response> {
+pub fn to_metered_response(resp: S3Response, download: Option<crate::usage::Recorder>) -> Response {
+    try_response(resp, download).unwrap_or_else(|_| internal_error())
+}
+
+fn try_response(
+    resp: S3Response,
+    download: Option<crate::usage::Recorder>,
+) -> worker::Result<Response> {
     let headers = Headers::new();
     for (name, value) in &resp.headers {
         headers.append(name, value)?;
     }
     let out = match resp.body {
         RespBody::Empty => Response::empty()?,
-        RespBody::Bytes(bytes) => Response::from_bytes(bytes)?,
+        RespBody::Bytes(bytes) => {
+            let len = bytes.len() as u64;
+            let response = Response::from_bytes(bytes)?;
+            if let Some(download) = download {
+                download.bytes(len);
+            }
+            response
+        }
         // `fetch` settles a deferred body first; one that is left is
         // streamed with its keepalive.
         RespBody::Deferred(d) => Response::from_stream(
@@ -366,8 +380,15 @@ fn try_response(resp: S3Response) -> worker::Result<Response> {
         // one that reaches this point has no stream to go to.
         RespBody::Fanout(_) => return Err(worker::Error::RustError("fanout body".into())),
         RespBody::Stream(stream) => {
-            let stream = stream
-                .map(|chunk| chunk.map_err(|_| worker::Error::RustError("body stream".into())));
+            let stream = stream.map(move |chunk| {
+                chunk
+                    .inspect(|bytes| {
+                        if let Some(download) = &download {
+                            download.bytes(bytes.len() as u64);
+                        }
+                    })
+                    .map_err(|_| worker::Error::RustError("body stream".into()))
+            });
             match content_length(&resp.headers) {
                 Some(len) => {
                     let fixed: worker::worker_sys::FixedLengthStream =
@@ -390,7 +411,7 @@ fn try_response(resp: S3Response) -> worker::Result<Response> {
 
 /// A class-only `500` (fail closed). Never names a variable or value.
 pub fn internal_error() -> Response {
-    try_response(IngressError::Internal.response())
+    try_response(IngressError::Internal.response(), None)
         .or_else(|_| Response::error("Internal Error", 500))
         .unwrap_or_else(|_| Response::empty().expect("empty response").with_status(500))
 }

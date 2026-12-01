@@ -708,7 +708,7 @@ pub enum DayStatus {
     UnderReview,
 }
 
-/// One day of usage. The list is empty until the plane builds the days.
+/// One UTC day of usage. The open day can be provisional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     pub day: Day,

@@ -97,6 +97,7 @@ pub struct Plane<'a, C, B> {
     pub maintenance: Maintenance,
     /// S3 endpoint configuration, provided only when issuance is enabled.
     pub presign: Option<&'a crate::config::BridgeConfig>,
+    pub meter: Option<&'a dyn super::usage::Meter>,
 }
 
 /// The configuration of the entry point, read per request (vars and

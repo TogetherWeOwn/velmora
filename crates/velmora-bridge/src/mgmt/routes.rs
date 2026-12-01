@@ -11,7 +11,7 @@ use velmora_mgmt_types::{
     idem::key_hash,
     ids::MAX_SAFE_INTEGER,
     position::{NamePosition, ObjectPosition},
-    query::{BucketQuery, List},
+    query::{BucketQuery, List, UsageDaysQuery},
     wire::{self, parse_request},
     Code,
 };
@@ -20,6 +20,7 @@ use super::{
     gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, NOT_NOW_RETRY_AFTER_SECS},
     keys, presign,
     route::Call,
+    usage,
 };
 use crate::{
     config::REAL_DATA_READY,
@@ -120,8 +121,8 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
         )
         .await
         {
-            Ok(TenantCreate::Created(tenant)) => json(201, &tenant_answer(&tenant)?),
-            Ok(TenantCreate::Existing(tenant)) => json(200, &tenant_answer(&tenant)?),
+            Ok(TenantCreate::Created(tenant)) => json(201, &tenant_answer(&tenant, plane.meter)?),
+            Ok(TenantCreate::Existing(tenant)) => json(200, &tenant_answer(&tenant, plane.meter)?),
             Ok(TenantCreate::Retired(_)) => Err(Code::ExternalRefRetired),
             Err(BridgeError::Invalid("tenant id is taken")) => {
                 log_event("mgmt_tenant_id_conflict");
@@ -133,7 +134,7 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     let tenant = admitted.tenant.as_ref().ok_or(Code::ServiceUnavailable)?;
     let owner = tenant.id.as_str();
     match admitted.call {
-        Call::TenantRead { .. } => json(200, &tenant_answer(tenant)?),
+        Call::TenantRead { .. } => json(200, &tenant_answer(tenant, plane.meter)?),
         Call::BucketCreate { .. } => {
             create_bucket(catalog, owner, &admitted, now, kek, schedule_idem_sweep).await
         }
@@ -185,7 +186,12 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
                 }
             }
         }
-        Call::Usage { .. } => json(200, &tenant_usage(catalog, owner, now).await?),
+        Call::Usage { .. } => json(200, &tenant_usage(catalog, owner, now, plane.meter).await?),
+        Call::UsageDays { .. } => {
+            let query = UsageDaysQuery::parse(&admitted.query)?;
+            let meter = plane.meter.ok_or(Code::ServiceUnavailable)?;
+            json(200, &usage::days(meter, tenant, query, now).await?)
+        }
         Call::UsageBuckets { .. } => {
             let as_of_ms = timestamp(now)?;
             let (rows, next) = bucket_page(catalog, owner, &List::parse(&admitted.query)?).await?;
@@ -321,7 +327,7 @@ pub(super) fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> 
     })
 }
 
-fn tenant_answer(t: &Tenant) -> Result<wire::Tenant, Code> {
+fn tenant_answer(t: &Tenant, meter: Option<&dyn usage::Meter>) -> Result<wire::Tenant, Code> {
     // Current management routes only serve active tenants. Adoption can
     // return an existing row, so don't turn a non-active row into active.
     match (t.state, t.suspension_mode) {
@@ -336,7 +342,7 @@ fn tenant_answer(t: &Tenant) -> Result<wire::Tenant, Code> {
         state: wire::TenantState::Active,
         access: wire::TenantAccess::Full,
         limits: wire::Limits {
-            storage_bytes: None,
+            storage_bytes: meter.and_then(|m| m.storage_limit_bytes()),
             upload_24h_bytes: None,
             download_allowance_bytes: None,
             active_keys: MAX_ACTIVE_KEYS,
@@ -398,15 +404,20 @@ async fn tenant_usage<S: Sql>(
     catalog: &SqlCatalog<S>,
     owner: &str,
     now: UnixMs,
+    meter: Option<&dyn usage::Meter>,
 ) -> Result<wire::Usage, Code> {
     let (stored_bytes, object_count) = from_store(catalog.mgmt_usage_total(owner).await)?;
+    let downloads = match meter {
+        Some(meter) => Some(usage::downloads(meter, owner, now).await?),
+        None => None,
+    };
     Ok(wire::Usage {
         as_of_ms: timestamp(now)?,
         stored_bytes: safe_integer(stored_bytes)?,
         object_count: safe_integer(object_count)?,
-        storage_limit_bytes: None,
+        storage_limit_bytes: meter.and_then(|m| m.storage_limit_bytes()),
         upload_24h: None,
-        downloads: None,
+        downloads,
         open_uploads: None,
     })
 }

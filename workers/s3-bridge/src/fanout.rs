@@ -5,7 +5,7 @@
 //! `FixedLengthStream` of the whole body's length. Each sub-range is a
 //! request through `SELF`, handled by another invocation of this Worker
 //! with its own CPU limit, and its body is moved into the client's stream
-//! by the runtime (`pipeTo`), never through this module's memory. The
+//! as runtime-owned chunks, with backpressure and without copying into Wasm. The
 //! declared length makes a download that stops early fail at the client:
 //! a stream that is aborted, or closed short, is not a complete response.
 //!
@@ -54,6 +54,7 @@ async fn call(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue
 pub struct SelfPipe {
     binding: JsValue,
     writable: JsValue,
+    download: Option<crate::usage::Recorder>,
 }
 
 impl SelfPipe {
@@ -63,6 +64,7 @@ impl SelfPipe {
     fn new(
         env: &Env,
         len: u64,
+        download: Option<crate::usage::Recorder>,
     ) -> Result<(SelfPipe, worker::web_sys::ReadableStream), &'static str> {
         let binding = Reflect::get(env.as_ref(), &key(BINDING)).map_err(|_| "NoBinding")?;
         let fetch = Reflect::get(&binding, &key("fetch")).map_err(|_| "NoBinding")?;
@@ -72,8 +74,54 @@ impl SelfPipe {
         let fixed = worker::worker_sys::FixedLengthStream::new_big_int(BigInt::from(len))
             .map_err(|_| "PipeSetup")?;
         let writable = fixed.writable().into();
-        Ok((SelfPipe { binding, writable }, fixed.readable()))
+        Ok((
+            SelfPipe {
+                binding,
+                writable,
+                download,
+            },
+            fixed.readable(),
+        ))
     }
+}
+
+#[worker::wasm_bindgen::prelude::wasm_bindgen(
+    wasm_bindgen = worker::wasm_bindgen,
+    inline_js = "export async function pipeMetered(body, writable, record) {
+  const reader = body.getReader({mode: 'byob'});
+  let writer;
+  try {
+    writer = writable.getWriter();
+    const cap = 64 * 1024;
+    let view = new Uint8Array(cap);
+    for (;;) {
+      const {value, done} = await reader.readAtLeast(cap, view);
+      if (value?.byteLength) {
+        const bytes = value.byteLength;
+        await writer.write(value);
+        record(bytes);
+      }
+      if (done) return;
+      view = new Uint8Array(value.buffer);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+    writer?.releaseLock();
+  }
+}"
+)]
+extern "C" {
+    /// Forward bounded runtime-owned buffers and count only accepted writes.
+    /// BYOB avoids a JS and Wasm round trip for every short service-binding read.
+    #[wasm_bindgen(catch, js_name = pipeMetered)]
+    fn pipe_metered(
+        body: &JsValue,
+        writable: &JsValue,
+        record: &Function,
+    ) -> Result<Promise, JsValue>;
 }
 
 impl SubPipe for SelfPipe {
@@ -126,6 +174,16 @@ impl SubPipe for SelfPipe {
     /// length, so a body that ends early is an error here, and an error
     /// aborts the client's stream.
     async fn pipe(&self, body: JsValue) -> Result<(), FanoutError> {
+        if let Some(download) = &self.download {
+            let count = |bytes: u32| download.bytes(u64::from(bytes));
+            let record = worker::wasm_bindgen::closure::ScopedClosure::borrow(&count);
+            let done = pipe_metered(&body, &self.writable, record.as_ref().unchecked_ref())
+                .map_err(|_| FanoutError::Pipe)?;
+            return JsFuture::from(done)
+                .await
+                .map(|_| ())
+                .map_err(|_| FanoutError::Pipe);
+        }
         let options = Object::new();
         Reflect::set(&options, &key("preventClose"), &JsValue::TRUE)
             .map_err(|_| FanoutError::Pipe)?;
@@ -236,6 +294,7 @@ pub async fn respond(
     request_id: &str,
     observed: &mut GetObservation,
     bucket_cors_enabled: bool,
+    download: Option<crate::usage::Recorder>,
 ) -> (u16, Response) {
     let (status, headers) = (resp.status, resp.headers);
     let fan = match resp.body {
@@ -246,7 +305,7 @@ pub async fn respond(
                 headers,
                 body,
             };
-            return (status, crate::http::to_response(resp));
+            return (status, crate::http::to_metered_response(resp, download));
         }
     };
     // `resp` came with its request ID; a refusal made here gets it too.
@@ -257,7 +316,7 @@ pub async fn respond(
             crate::http::to_response(resp.with_request_id(request_id)),
         )
     };
-    let (pipe, readable) = match SelfPipe::new(env, fan.len()) {
+    let (pipe, readable) = match SelfPipe::new(env, fan.len(), download) {
         Ok(made) => made,
         Err(cause) => {
             observed.mark_fault(Stage::SubrangeTransport, Fault::named(cause));

@@ -267,7 +267,7 @@ GC_ORPHANS = "off"                  # Activate separately after the drill in ops
 #   D1_ROLLBACK_RETIRED (unset): 1 once the frozen D1 is no longer a rollback target of a PostgreSQL catalogue. With
 #     CATALOG_BACKEND pg or pg-frozen, SCRUB on without it makes the Worker refuse its configuration: a scrub repair on
 #     PostgreSQL is not replayed into D1 by a rollback. See ops/README.md, Scrub. Not set here.
-
+TENANT_STORAGE_LIMIT_BYTES = "1099511627776" # Default storage allocation per managed tenant (1 TiB).
 # off | on (CopyObject only; UploadPartCopy does not read it). On only in a
 # release after the one that added extent references (migration 0005): a
 # rollback must never land on a Worker that cannot read a copy or would
@@ -639,7 +639,7 @@ crons = ["*/5 * * * *"]
 # this Worker refuses a list with such an id, with or without the field.
 
 [env.dev]
-vars = { ENVIRONMENT = "dev", S3_HOST = "127.0.0.1:8787", REQUIRED_BACKBONES = "1", SAFETY_MIN_AGE_SECS = "0", RELEASE_AT_VERIFY = "on", VERIFY_DELAY_SECS = "1", DEV_TRUST_HTTP = "1", NEWSGROUPS = "alt.binaries.test", MAX_EXTENT_BYTES = "16777216", S3_REGION = "auto", VELMORA_KEK_ACTIVE = "1", INFLIGHT_BUDGET_BYTES = "50331648", GC_MODE = "disposable", MAINTENANCE = "off", SERVER_SIDE_COPY = "on", PACKED_PLANS = "on", MAX_PUT_BYTES = "103809024", INTENT_SWEEP = "on", GET_FANOUT_BYTES = "8388608", PERMITS = "d1" }
+vars = { ENVIRONMENT = "dev", S3_HOST = "127.0.0.1:8787", REQUIRED_BACKBONES = "1", SAFETY_MIN_AGE_SECS = "0", RELEASE_AT_VERIFY = "on", VERIFY_DELAY_SECS = "1", DEV_TRUST_HTTP = "1", NEWSGROUPS = "alt.binaries.test", MAX_EXTENT_BYTES = "16777216", S3_REGION = "auto", VELMORA_KEK_ACTIVE = "1", INFLIGHT_BUDGET_BYTES = "50331648", GC_MODE = "disposable", MAINTENANCE = "off", SERVER_SIDE_COPY = "on", PACKED_PLANS = "on", MAX_PUT_BYTES = "103809024", INTENT_SWEEP = "on", GET_FANOUT_BYTES = "8388608", PERMITS = "d1", TENANT_STORAGE_LIMIT_BYTES = "1099511627776" }
 # dev secrets come from workers/s3-bridge/.dev.vars (gitignored; see .dev.vars.example).
 
 # An environment inherits [placement]; dev runs where it is called.

@@ -482,21 +482,6 @@ fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
 ///
 /// This form is for a request whose failure is not observed; see
 /// [`authenticate_observed`].
-pub(super) async fn authenticate<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
-    authenticate_inner(bridge, req, &Cell::new(None)).await
-}
-
 /// Authenticates `req`. A refusal marks the auth stage on `observed`,
 /// with the port error behind it when there was one (a catalogue read,
 /// a revocation head, a key unwrap).
@@ -514,12 +499,15 @@ where
     T: Clock,
 {
     let fault = Cell::new(None);
-    authenticate_inner(bridge, req, &fault)
-        .await
-        .inspect_err(|_| match fault.get() {
+    let authed = authenticate_inner(bridge, req, &fault).await;
+    match &authed {
+        Ok(auth) => observed.record_principal(&auth.verified.principal),
+        Err(_) => match fault.get() {
             Some(fault) => observed.mark_fault(Stage::Auth, fault),
             None => observed.mark_stage(Stage::Auth),
-        })
+        },
+    }
+    authed
 }
 
 /// `500 InternalError` for a port error, which is kept in `fault` for

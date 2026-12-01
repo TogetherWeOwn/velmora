@@ -350,6 +350,22 @@ impl Faulty for crate::types::S3Response {
     }
 }
 
+/// An authenticated, billable management tenant. Redact it in diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeterTenant([u8; 18]);
+
+impl MeterTenant {
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("validated tenant id")
+    }
+}
+
+impl std::fmt::Debug for MeterTenant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeterTenant")
+    }
+}
+
 /// Redacted per-request observations; not part of the S3 response.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestObservation {
@@ -358,6 +374,8 @@ pub struct RequestObservation {
     fault: Option<Fault>,
     size: SizeClass,
     complete_multipart: bool,
+    tenant: Option<MeterTenant>,
+    metered_download: bool,
 }
 
 // The GET and fan-out paths use this same observation and stage vocabulary.
@@ -365,6 +383,27 @@ pub use FailureStage as GetFailureStage;
 pub use RequestObservation as GetObservation;
 
 impl RequestObservation {
+    pub(crate) fn record_principal(&mut self, principal: &str) {
+        #[cfg(feature = "tenancy-catalogue")]
+        if velmora_mgmt_types::ids::valid_tenant_id(principal) {
+            self.tenant = principal.as_bytes().try_into().ok().map(MeterTenant);
+        }
+        #[cfg(not(feature = "tenancy-catalogue"))]
+        let _ = principal;
+    }
+
+    pub fn meter_tenant(&self) -> Option<MeterTenant> {
+        self.tenant
+    }
+
+    pub(crate) fn mark_metered_download(&mut self) {
+        self.metered_download = self.tenant.is_some();
+    }
+
+    pub fn meters_download(&self) -> bool {
+        self.metered_download
+    }
+
     /// Classify the full object size, even for a range GET. Do not retain
     /// the exact size or try to guess it before the generation is known.
     pub fn record_size(&mut self, bytes: u64) {

@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use velmora_s3_proto::ErrorCode;
 
-use super::common::{authenticate, authenticate_observed, internal, s3_error};
-use crate::metrics::{FailureStage, RequestObservation};
+use super::common::{authenticate_observed, internal, s3_error};
+use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{RespBody, S3Request, S3Response};
 
@@ -57,8 +57,9 @@ pub(super) async fn get_bucket_location<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> S3Response {
-    if let Err(resp) = authenticate(bridge, &req).await {
+    if let Err(resp) = authenticate_observed(bridge, &req, observed).await {
         return resp;
     }
     // The region is validated at config load (ASCII letters, digits, `-`),
@@ -96,10 +97,7 @@ pub(super) async fn create_bucket_signed<
 ) -> S3Response {
     // `authenticate` verifies the signature and, for PUT, requires a
     // read-write grant on an existing bucket.
-    match authenticate(bridge, &req)
-        .await
-        .inspect_err(observed.on_error(FailureStage::Auth))
-    {
+    match authenticate_observed(bridge, &req, observed).await {
         Ok(_) => S3Response::error(
             409,
             "BucketAlreadyOwnedByYou",
@@ -130,10 +128,11 @@ pub(super) async fn delete_bucket_signed<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> S3Response {
     // `authenticate` verifies the signature and, for DELETE, requires a
     // read-write grant on an existing bucket.
-    let authed = match authenticate(bridge, &req).await {
+    let authed = match authenticate_observed(bridge, &req, observed).await {
         Ok(authed) => authed,
         Err(resp) => return resp,
     };

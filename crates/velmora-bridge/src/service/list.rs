@@ -12,8 +12,9 @@ use velmora_s3_proto::listing::{list_buckets_response, BucketEntry, ListObjectsV
 use velmora_s3_proto::ErrorCode;
 use zeroize::Zeroizing;
 
-use super::common::{authenticate, from_proto, internal, s3_error};
+use super::common::{authenticate_observed, from_proto, internal, s3_error};
 use crate::crypto::list_token_key;
+use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{ListQuery, S3Request, S3Response};
 
@@ -33,8 +34,9 @@ pub(super) async fn list_buckets<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> S3Response {
-    match buckets(bridge, req).await {
+    match buckets(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -42,8 +44,9 @@ pub(super) async fn list_buckets<
 async fn buckets<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let granted = bridge
         .catalog
         .buckets_for(&authed.verified.access_key)
@@ -72,9 +75,10 @@ pub(super) async fn list_objects<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
 ) -> S3Response {
-    match objects(bridge, req).await {
+    match objects(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -82,8 +86,9 @@ pub(super) async fn list_objects<
 async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };

@@ -27,7 +27,7 @@
 //! | `update_key` | `PATCH /v1/tenants/{t}/keys/{k}` | `keys:write` for a rename or a narrowing; `principals:write`, confirmed, for a widening |
 //! | `revoke_key` | `DELETE /v1/tenants/{t}/keys/{k}` (a repeat answers `204`; a principal id `404 key_not_found`, writing nothing; the internal key `403 internal_key_refused`) | `keys:write` |
 //! | `usage` | `GET /v1/tenants/{t}/usage` | `usage:read` |
-//! | `usage_days` | `GET /v1/tenants/{t}/usage/days?after_day=&after=&limit=` (`not_served`) | `usage:read` |
+//! | `usage_days` | `GET /v1/tenants/{t}/usage/days?after_day=&after=&limit=` | `usage:read` |
 //! | `usage_buckets` | `GET /v1/tenants/{t}/usage/buckets?after=&limit=` | `usage:read` |
 //! | `events` | `GET /v1/tenants/{t}/events?after=&limit=` (`not_served`) | `events:read` |
 //! | `objects` | `POST /v1/tenants/{t}/objects/list` | `objects:list` |
@@ -50,7 +50,6 @@ pub const NOT_SERVED: &[(&str, &str)] = &[
     ("GET", "/v1/tenants/{t}/reach"),
     ("DELETE", "/v1/tenants/{t}"),
     ("POST", "/v1/tenants/{t}/restore"),
-    ("GET", "/v1/tenants/{t}/usage/days"),
     ("GET", "/v1/tenants/{t}/events"),
 ];
 

@@ -839,7 +839,6 @@ fn initial_release_deferred_routes_are_not_found() {
             ("GET", "/v1/tenants/{t}/reach"),
             ("DELETE", "/v1/tenants/{t}"),
             ("POST", "/v1/tenants/{t}/restore"),
-            ("GET", "/v1/tenants/{t}/usage/days"),
             ("GET", "/v1/tenants/{t}/events"),
         ],
     );

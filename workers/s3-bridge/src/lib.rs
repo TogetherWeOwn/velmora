@@ -30,6 +30,7 @@ mod r2;
 mod recovery_audit;
 mod recovery_log;
 mod request_log;
+mod usage;
 
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -307,8 +308,23 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // A body in sub-ranges: the first one is opened before the status is
     // known to the client.
     let mut get = got.into_inner().unwrap_or_else(initial);
-    let (status, out) =
-        fanout::respond(&env, &ctx, resp, &request_id, &mut get, cors_enabled).await;
+    let recorder = get
+        .meter_tenant()
+        .map(|tenant| usage::Recorder::new(tenant, Rc::clone(&ctx), &env));
+    if let Some(recorder) = &recorder {
+        recorder.request();
+    }
+    let download = recorder.filter(|_| get.meters_download());
+    let (status, out) = fanout::respond(
+        &env,
+        &ctx,
+        resp,
+        &request_id,
+        &mut get,
+        cors_enabled,
+        download,
+    )
+    .await;
     // HTTP conversion can itself turn a response into a 500: the line has
     // the status the client got and, for a 5xx, what the handler observed
     // of it (stage, error variant, provider code; names and numbers only).
@@ -683,6 +699,14 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             return;
         }
     };
+    if !bridge.cfg.is_dev() {
+        let env = env.clone();
+        ctx.wait_until(async move {
+            if usage::coverage_start(&env).await.is_err() {
+                console_error!("tenant_usage_coverage_failed");
+            }
+        });
+    }
     // Before the dispatcher and apart from it: the copy reads no
     // catalogue, so a dispatcher that fails or does not return cannot
     // keep a pass from starting.
