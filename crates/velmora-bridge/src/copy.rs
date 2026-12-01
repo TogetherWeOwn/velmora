@@ -714,7 +714,7 @@ impl Known {
     /// there. Only a part is kept: a record with all of them is sent.
     fn keep(&mut self, key: &str, n: usize, of: usize) {
         self.unwait(key);
-        let room = self.plans.len() < SWEEP_RECORDS || self.plans.contains_key(key);
+        let room = self.slots() < SWEEP_RECORDS || self.plans.contains_key(key);
         if n == 0 || n >= of || !room || self.plans.get(key) == Some(&(n as u32)) {
             return;
         }
@@ -766,8 +766,9 @@ impl Known {
     /// Keeps that the record at `key` is held back for the article plan
     /// `plan`, which is not written, and that the `n` plans before it
     /// are over there. It takes the place of what [`Known::keep`] keeps
-    /// of the record: one entry for a record either way. Without room
-    /// nothing is kept, as by [`Known::keep`].
+    /// of the record: one entry for a record either way, beside its hold
+    /// in the opt-in sweep. Without room nothing is kept, as by
+    /// [`Known::keep`]; a held record always has room.
     fn wait(&mut self, key: &str, plan: &str, n: usize) {
         let entry = format!("{}{plan}", wait_prefix(key));
         if self.plans.get(&entry) == Some(&(n as u32)) && !self.plans.contains_key(key) {
@@ -775,10 +776,26 @@ impl Known {
         }
         self.changed |= self.plans.remove(key).is_some();
         self.unwait(key);
-        if self.plans.len() < SWEEP_RECORDS {
+        // A held record has its slot already: its wait takes no other.
+        let held = self.plans.contains_key(&format!("h:{key}"));
+        if held || self.slots() < SWEEP_RECORDS {
             self.plans.insert(entry, n as u32);
             self.changed = true;
         }
+    }
+
+    /// Entries that take a slot of [`SWEEP_RECORDS`]: all but the waits
+    /// of held records, which ride on their hold's.
+    fn slots(&self) -> usize {
+        let riding = self
+            .plans
+            .range(WAIT_PREFIX.to_string()..)
+            .take_while(|(entry, _)| entry.starts_with(WAIT_PREFIX))
+            .filter(|(entry, _)| {
+                waiting_record(entry).is_some_and(|r| self.plans.contains_key(&format!("h:{r}")))
+            })
+            .count();
+        self.plans.len() - riding
     }
 
     fn unwait(&mut self, key: &str) {

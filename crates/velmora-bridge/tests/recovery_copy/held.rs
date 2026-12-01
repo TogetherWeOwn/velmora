@@ -479,3 +479,28 @@ async fn held_slice_rotates_with_an_oversized_head_and_leaves_room_for_fresh_wor
     assert!(w.e2.get(oversized).is_some());
     assert!(keys.iter().all(|key| w.safety.gets_under(key) > 0));
 }
+
+/// In the opt-in sweep a held record keeps its wait beside its hold: more
+/// held records than half the bound all keep both.
+#[tokio::test(flavor = "current_thread")]
+async fn every_held_record_keeps_its_wait_beside_its_hold() {
+    let w = World::with_parallel_fresh(true);
+    let many = SWEEP_RECORDS * 3 / 5;
+    for g in 0..many {
+        let key = generation(2 * MIN_AGE_MS, &format!("_{g:04}"));
+        w.generation(&key, &[&format!("x_{g:04}")]).await;
+    }
+    w.pass().await;
+    let map = held_map(&w).await;
+    let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
+    assert_eq!((count("h:"), count("w:")), (many, many));
+
+    // Read again by the next pass, the marker keeps them all.
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    let reads = Reads(&w.safety, RefCell::default());
+    reads.pass(&w).await;
+    assert_eq!(reads.of("m/g_"), Vec::<String>::new());
+    let map = held_map(&w).await;
+    let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
+    assert_eq!((count("h:"), count("w:")), (many, many));
+}

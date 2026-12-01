@@ -65,12 +65,13 @@ pub(super) fn retain(
     if trust_prefixes {
         let room = SWEEP_RECORDS - result.len();
         let kept = |key: &str| minted_ms(key).is_some_and(|ms| ms >= since) || holds.contains(key);
-        result.extend(
-            saved
-                .into_iter()
-                .filter(|(key, _)| kept(waiting_record(key).unwrap_or(key)))
-                .take(room),
-        );
+        // The wait of a held record rides on its hold's slot.
+        let (waits, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = saved
+            .into_iter()
+            .filter(|(key, _)| kept(waiting_record(key).unwrap_or(key)))
+            .partition(|(key, _)| waiting_record(key).is_some_and(|r| holds.contains(r)));
+        result.extend(waits);
+        result.extend(rest.into_iter().take(room));
     }
     result
 }
@@ -101,7 +102,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if known.plans.contains_key(&entry) {
             return;
         }
-        if known.plans.len() >= SWEEP_RECORDS {
+        if known.slots() >= SWEEP_RECORDS {
             self.ask_for_held_walk(known).await;
             return;
         }
