@@ -1621,6 +1621,33 @@ async fn a_failed_fill_never_reads_back_the_store_it_wrote_to() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_fill_that_never_sent_its_write_leaves_the_copy_readable() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(34, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    // The only R2 copy is an uncounted blob under the key the fill writes.
+    warm_cache(rig, &cold.bucket, &extent).await;
+    rig.bridge
+        .safety
+        .delete(&extent.id.safety_key())
+        .await
+        .unwrap();
+    count_copies(rig, &extent, false, false).await;
+    // The count before the write fails: no write is sent.
+    rig.bridge
+        .catalog
+        .sql
+        .fail_matching
+        .replace(Some(("hot_cache_bytes = cipher_size, last_read_at", 0)));
+    let (cache, safety, puts) = r2_ops(rig, &extent);
+    let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+    assert_eq!(resp.expect(200).body, body);
+    assert_eq!(r2_ops(rig, &extent), (cache + 1, safety, puts));
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_released_piece_taken_back_is_not_filled_twice() {
     let local = tokio::task::LocalSet::new();
     let test = async {
