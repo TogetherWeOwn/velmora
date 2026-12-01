@@ -2458,6 +2458,50 @@ not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
 
+## Looking up a request by its ID
+
+Every S3 answer carries `x-amz-request-id` and `x-amz-id-2`, both set to the
+request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
+error repeats it in `<RequestId>` and `<HostId>`. A request through a service
+binding has no ray ID and gets an ID ending in `-local`. A client that quotes
+the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+
+The fetch handler writes one JSON record per answered request
+(`src/request_log.rs`, built by `ingress::record`):
+
+| Field                   | Value                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `msg`                   | `req`                                                                                  |
+| `requestId`             | the `x-amz-request-id` the client got                                                  |
+| `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
+| `op`                    | the S3 operation (`PutObject`, `GetObject`, `PreflightRequest`, `unrouted`, ...)       |
+| `method`                | the HTTP method                                                                        |
+| `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
+| `bucket`                | only for a reserved internal bucket (`_fanout`), whose name starts with `_`            |
+| `status`                | the HTTP status the client received                                                    |
+| `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
+| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
+| `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
+
+The record never holds an object key, a bucket name, the query (presigned
+credentials), a header or a body. To find the bucket of a record, hash the
+member's bucket name the same way and compare.
+
+`entry.mjs` answers a throw from the Rust Worker with an S3 `InternalError`
+that carries the same ID, and writes a record with `errorClass` `thrown`.
+
+To look up an ID a member quotes:
+
+1. Drop the data center suffix after the hyphen, if any.
+2. In the Cloudflare dashboard, open the `velmora-s3` Worker, then
+   **Observability** and **Events**. Workers Logs must be on for the Worker.
+3. Choose a time range that includes the request. Filter on `requestId` equals
+   the ID.
+4. The `req` record gives the operation, status, duration, bytes and error
+   class. Other lines from the same invocation (`cold read:`, budget lines)
+   share its ray ID.
+
 ## KEK
 
 The escrow file holds one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line

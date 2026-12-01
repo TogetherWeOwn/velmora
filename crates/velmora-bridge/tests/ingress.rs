@@ -1440,3 +1440,145 @@ fn the_settled_line_has_the_wire_status_and_its_reason() {
         ingress::settled_log_line("PUT", "/b/k", "ray-1", false, 404, 404, &mut observed);
     assert!(line.ends_with(" status=404 id=ray-1"), "{line}");
 }
+
+// ---------------------------------------------------------------------------
+// The structured request record (Workers Logs)
+// ---------------------------------------------------------------------------
+
+fn record_json(
+    method: &str,
+    target: &str,
+    id: &str,
+    status: u16,
+    answer: &ingress::Answer<'_>,
+) -> serde_json::Value {
+    let line = ingress::record(method, target, id, status, answer, None);
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+}
+
+#[test]
+fn record_names_the_operation_and_hashes_the_bucket() {
+    let presigned = "/photos/2026/a.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKVLSECRETID0000000%2F20261113%2Fauto%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafe&x-amz-security-token=tok";
+    let answer = ingress::Answer {
+        colo: "AMS",
+        elapsed_ms: 42,
+        bytes_in: 0,
+        bytes_out: 1234,
+        s3_code: None,
+    };
+    let line = ingress::record("GET", presigned, "8f1c2a3b4c5d6e7f", 200, &answer, None);
+    for secret in [
+        "photos", "2026", "a.jpg", "AKVL", "deadbeef", "tok", "X-Amz",
+    ] {
+        assert!(!line.contains(secret), "{secret} in {line}");
+    }
+    let r: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r["msg"], "req");
+    assert_eq!(r["requestId"], "8f1c2a3b4c5d6e7f");
+    assert_eq!(r["cfRay"], "8f1c2a3b4c5d6e7f-AMS");
+    assert_eq!(r["op"], "GetObject");
+    assert_eq!(r["method"], "GET");
+    assert_eq!(r["status"], 200);
+    assert_eq!(r["durationMs"], 42);
+    assert_eq!(r["bytesOut"], 1234);
+    assert_eq!(r["errorClass"], serde_json::Value::Null);
+    // The same bucket hashes the same, whatever the key; another differs.
+    let hash = r["bucketHash"].as_str().unwrap().to_owned();
+    assert_eq!(hash.len(), 16);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        record_json("PUT", "/photos/other", "-", 200, &answer)["bucketHash"],
+        hash.as_str()
+    );
+    assert_ne!(
+        record_json("PUT", "/videos/a.jpg", "-", 200, &answer)["bucketHash"],
+        hash.as_str()
+    );
+
+    for (method, target, op) in [
+        ("GET", "/", "ListBuckets"),
+        ("GET", "/b?list-type=2", "ListObjects"),
+        ("PUT", "/b/k", "PutObject"),
+        ("HEAD", "/b/k", "HeadObject"),
+        ("DELETE", "/b/k", "DeleteObject"),
+        ("POST", "/b/k?uploads", "CreateMultipartUpload"),
+        ("PUT", "/b/k?partNumber=1&uploadId=x", "UploadPart"),
+        ("POST", "/b/k?uploadId=x", "CompleteMultipartUpload"),
+        ("POST", "/b?delete", "DeleteObjects"),
+        ("OPTIONS", "/b/k", "PreflightRequest"),
+        ("GET", "/b/k?acl", "NotImplemented"),
+        ("PUT", "-", "unrouted"),
+    ] {
+        assert_eq!(
+            record_json(method, target, "-", 200, &answer)["op"],
+            op,
+            "{method} {target}"
+        );
+    }
+}
+
+#[test]
+fn record_error_class_is_the_s3_code_or_the_status() {
+    let mut answer = ingress::Answer {
+        s3_code: Some("NoSuchKey"),
+        ..Default::default()
+    };
+    assert_eq!(
+        record_json("GET", "/b/k", "-", 404, &answer)["errorClass"],
+        "NoSuchKey"
+    );
+    // Not an S3 code: request data never becomes the class.
+    answer.s3_code = Some("No Such<Key>");
+    assert_eq!(
+        record_json("GET", "/b/k", "-", 404, &answer)["errorClass"],
+        "http_404"
+    );
+    answer.s3_code = None;
+    assert_eq!(
+        record_json("HEAD", "/b/k", "-", 403, &answer)["errorClass"],
+        "http_403"
+    );
+    // A 5xx carries the observed failure fields.
+    let r = record_json("GET", "/b/k", "-", 503, &answer);
+    assert_eq!(
+        (&r["stage"], &r["err"], &r["code"]),
+        (&"-".into(), &"-".into(), &"-".into())
+    );
+}
+
+#[test]
+fn record_keeps_request_data_out() {
+    let answer = ingress::Answer {
+        colo: "A\"B",
+        ..Default::default()
+    };
+    let r = record_json("G\nET", "/b%0A=evil/k", "id\r\nx", 403, &answer);
+    assert_eq!(r["method"], "-");
+    assert_eq!(r["requestId"], serde_json::Value::Null);
+    assert_eq!(r["cfRay"], serde_json::Value::Null);
+    assert!(!r.to_string().contains("evil"), "{r}");
+    // A service-binding request ID is no ray ID; a ray ID without a valid
+    // colo is logged bare.
+    assert_eq!(
+        record_json("GET", "/b/k", "18f1c2a3b4c5d6e7f0-local", 200, &answer)["cfRay"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        record_json("GET", "/b/k", "8f1c2a3b4c5d6e7f", 200, &answer)["cfRay"],
+        "8f1c2a3b4c5d6e7f"
+    );
+    // Reserved internal buckets (no customer bucket starts with `_`) are named.
+    let r = record_json("GET", "/_fanout/x", "-", 200, &answer);
+    assert_eq!(r["bucket"], "_fanout");
+    assert_eq!(r["bucketHash"], serde_json::Value::Null);
+}
+
+#[test]
+fn error_code_reads_only_error_documents() {
+    let doc = velmora_bridge::S3Response::error(404, "NoSuchKey", "The key <k> does not exist");
+    assert_eq!(doc.error_code(), Some("NoSuchKey"));
+    let with_id = doc.with_request_id("8f1c2a3b4c5d6e7f");
+    assert_eq!(with_id.error_code(), Some("NoSuchKey"));
+    let ok = velmora_bridge::S3Response::error(200, "NoSuchKey", "m");
+    assert_eq!(ok.error_code(), None);
+}

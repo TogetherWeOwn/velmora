@@ -1991,6 +1991,147 @@ pub fn settled_log_line(
     (counted, line)
 }
 
+/// What the request log record has of an answer besides its status:
+/// numbers and names only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Answer<'a> {
+    /// The data center (`request.cf.colo`), for the client's `cf-ray`.
+    pub colo: &'a str,
+    /// Receipt to the answer's headers.
+    pub elapsed_ms: u64,
+    /// The request's `Content-Length`, 0 when unknown.
+    pub bytes_in: u64,
+    /// The answer's `Content-Length`, 0 when unknown (a streamed body).
+    pub bytes_out: u64,
+    /// The S3 error code of an error document (`NoSuchKey`).
+    pub s3_code: Option<&'a str>,
+}
+
+/// [`settled_log_line`] as the one structured (JSON) line Workers Logs
+/// indexes: `requestId` (the `x-amz-request-id` the client got), `cfRay`,
+/// `op` (the S3 operation), `bucketHash`, `status`, `durationMs`,
+/// `bytesIn`, `bytesOut` and `errorClass`, and, for a 5xx or a recorded
+/// child grant refusal, the observed `stage`, `err` and `code`.
+///
+/// Never a key, a bucket name (a hash of it; a reserved `_` name, which no
+/// customer bucket can have, as it is), the query (presigned
+/// credentials), a header or a body: every value is a fixed name, a
+/// checked token or a number.
+#[allow(clippy::too_many_arguments)]
+pub fn settled_record(
+    method: &str,
+    raw_target: &str,
+    request_id: &str,
+    admin: bool,
+    intended: u16,
+    wire: u16,
+    answer: &Answer<'_>,
+    observed: &mut crate::metrics::RequestObservation,
+) -> (u16, String) {
+    let counted = observed.response_status(method, admin, intended, wire);
+    (
+        counted,
+        record(method, raw_target, request_id, wire, answer, Some(observed)),
+    )
+}
+
+/// The record [`settled_record`] writes, for an already settled status.
+pub fn record(
+    method: &str,
+    raw_target: &str,
+    request_id: &str,
+    status: u16,
+    answer: &Answer<'_>,
+    observed: Option<&crate::metrics::RequestObservation>,
+) -> String {
+    let token = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
+    let op = if raw_target == "-" || !raw_target.starts_with('/') {
+        "unrouted"
+    } else if method == "OPTIONS" {
+        "PreflightRequest"
+    } else {
+        classify(&Method::parse(method), raw_target).name()
+    };
+    let bucket = path
+        .strip_prefix('/')
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let (bucket_hash, reserved) = if bucket.is_empty() || raw_target == "-" {
+        (None, None)
+    } else if bucket.starts_with('_') && token(bucket, 63) {
+        (None, Some(bucket))
+    } else {
+        let digest = Sha256::digest(bucket.as_bytes());
+        (
+            Some(
+                digest[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            ),
+            None,
+        )
+    };
+    let request_id = token(request_id, 64).then_some(request_id);
+    // The ray ID as the client's `cf-ray` header shows it.
+    let cf_ray = request_id
+        .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|id| {
+            if answer.colo.len() == 3 && answer.colo.bytes().all(|b| b.is_ascii_uppercase()) {
+                format!("{id}-{}", answer.colo)
+            } else {
+                id.to_owned()
+            }
+        });
+    let s3_code = answer
+        .s3_code
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let fault = observed.and_then(|o| o.fault()).map(|f| f.variant());
+    let error_class = (status >= 400).then(|| {
+        s3_code
+            .or(fault)
+            .map_or_else(|| format!("http_{status}"), str::to_owned)
+    });
+    let mut line = serde_json::json!({
+        "msg": "req",
+        "requestId": request_id,
+        "cfRay": cf_ray,
+        "op": op,
+        "method": if token(method, 16) { method } else { "-" },
+        "bucketHash": bucket_hash,
+        "status": status,
+        "durationMs": answer.elapsed_ms,
+        "bytesIn": answer.bytes_in,
+        "bytesOut": answer.bytes_out,
+        "errorClass": error_class,
+    });
+    if let Some(name) = reserved {
+        line["bucket"] = name.into();
+    }
+    let grant_refused = status == 403 && observed.and_then(|o| o.grant_refusal()).is_some();
+    if status >= 500 || grant_refused {
+        let observed = observed.copied().unwrap_or_default();
+        line["stage"] = observed
+            .stage()
+            .map_or("-", crate::metrics::FailureStage::code)
+            .into();
+        line["err"] = observed.fault().map_or("-", |f| f.variant()).into();
+        line["code"] = observed
+            .fault()
+            .map_or_else(|| "-".to_string(), |f| f.code())
+            .into();
+    }
+    line.to_string()
+}
+
 fn request_line(method: &str, raw_target: &str, status: u16, request_id: &str) -> String {
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
     let path = path.strip_prefix('/').unwrap_or(path);

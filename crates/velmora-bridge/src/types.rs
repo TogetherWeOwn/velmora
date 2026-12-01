@@ -2405,6 +2405,25 @@ impl S3Response {
         self
     }
 
+    /// The `<Code>` of an error document [`S3Response::error`] built, for
+    /// the request log record; `None` for any other answer.
+    pub fn error_code(&self) -> Option<&str> {
+        let RespBody::Bytes(body) = &self.body else {
+            return None;
+        };
+        if self.status < 400 {
+            return None;
+        }
+        // [`ERROR_OPEN`], or the protocol crate's form without the newline.
+        let rest = body.strip_prefix(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>".as_slice())?;
+        let rest = rest.strip_prefix(b"\n".as_slice()).unwrap_or(rest);
+        let rest = rest.strip_prefix(b"<Error><Code>".as_slice())?;
+        let end = rest.iter().position(|&b| b == b'<')?;
+        std::str::from_utf8(&rest[..end])
+            .ok()
+            .filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+
     /// `501 NotImplemented`.
     pub fn not_implemented() -> S3Response {
         S3Response::error(

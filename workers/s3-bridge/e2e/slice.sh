@@ -668,7 +668,7 @@ for hdr in 'x-none: 1' 'x-velmora-fanout-token: v1.1.9999999999999.0.1.b.g.00'; 
 done
 expect_err "signed GET /_fanout" 'AccessDenied|403|Forbidden' "${S3API[@]}" list-objects-v2 --bucket _fanout
 # sub_requests: the sub-requests this Worker has answered with 200 so far.
-sub_requests() { grep -c 'bucket=_fanout key#=- status=200' "$T/wrangler.log" || true; }
+sub_requests() { grep '"msg":"req"' "$T/wrangler.log" | grep '"bucket":"_fanout"' | grep -c '"status":200' || true; }
 if [[ $MODE == local ]]; then
   # One GET of the whole object (aws s3 cp asks for 8 MiB ranges, which
   # are one sub-range each and are served directly).

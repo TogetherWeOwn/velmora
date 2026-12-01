@@ -106,6 +106,34 @@ pub enum Route<'a> {
     NotImplemented,
 }
 
+impl Route<'_> {
+    /// The operation's S3 name, as the request log line gives it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Route::Admin { .. } => "Admin",
+            Route::ListBuckets => "ListBuckets",
+            Route::CreateBucket { .. } => "CreateBucket",
+            Route::DeleteBucket { .. } => "DeleteBucket",
+            Route::HeadBucket { .. } => "HeadBucket",
+            Route::GetBucketLocation { .. } => "GetBucketLocation",
+            Route::BucketCors { .. } => "BucketCors",
+            Route::ListObjects { .. } => "ListObjects",
+            Route::DeleteObjects { .. } => "DeleteObjects",
+            Route::ListMultipartUploads { .. } => "ListMultipartUploads",
+            Route::PutObject { .. } => "PutObject",
+            Route::GetObject { .. } => "GetObject",
+            Route::HeadObject { .. } => "HeadObject",
+            Route::DeleteObject { .. } => "DeleteObject",
+            Route::CreateMultipartUpload { .. } => "CreateMultipartUpload",
+            Route::UploadPart { .. } => "UploadPart",
+            Route::CompleteMultipartUpload { .. } => "CompleteMultipartUpload",
+            Route::AbortMultipartUpload { .. } => "AbortMultipartUpload",
+            Route::ListParts { .. } => "ListParts",
+            Route::NotImplemented => "NotImplemented",
+        }
+    }
+}
+
 /// Query parameter names that select an S3 sub-resource. A request
 /// carrying one the slice does not serve is `NotImplemented`, never
 /// silently treated as the plain operation.

@@ -17,8 +17,10 @@ function last() {
 }
 
 test("the default entrypoint passes an unmarked request on as the same object", async () => {
-  const req = new Request("https://s3.test/b/k", { headers: { "x-amz-date": "1" } });
-  const out = new entry.default(ctx, env).fetch(req);
+  const req = new Request("https://s3.test/b/k", {
+    headers: { "x-amz-date": "1" },
+  });
+  const out = await new entry.default(ctx, env).fetch(req);
   assert.equal(out, "fetched");
   assert.equal(last().request, req);
   assert.equal(last().ctx, ctx);
@@ -89,9 +91,72 @@ test("the default entrypoint deletes a management marker a client sent", () => {
         headers: { "x-velmora-entry": value, authorization: "Bearer x" },
       });
       new entry.default(ctx, env).fetch(req);
-      assert.equal(last().request.headers.has("x-velmora-entry"), false, `${url} ${value}`);
+      assert.equal(
+        last().request.headers.has("x-velmora-entry"),
+        false,
+        `${url} ${value}`,
+      );
     }
   }
+});
+
+test("a throw is answered as S3 does, with the ray ID it is logged under", async () => {
+  const lines = [];
+  const original = console.log;
+  console.log = (line) => lines.push(line);
+  try {
+    for (const method of ["PUT", "HEAD"]) {
+      const req = new Request(
+        "https://s3.test/secret-bucket/secret-key?X-Amz-Signature=abc",
+        {
+          method,
+          headers: {
+            "cf-ray": "a634c543b84792ce",
+            "x-stub-throw": "1",
+            authorization: "AWS4-HMAC-SHA256 x",
+          },
+        },
+      );
+      const out = await new entry.default(ctx, env).fetch(req);
+      assert.equal(out.status, 500);
+      assert.equal(out.headers.get("x-amz-request-id"), "a634c543b84792ce");
+      assert.equal(out.headers.get("x-amz-id-2"), "a634c543b84792ce");
+      const body = await out.text();
+      if (method === "HEAD") assert.equal(body, "");
+      else {
+        assert.match(body, /<Code>InternalError<\/Code>/);
+        assert.match(
+          body,
+          /<RequestId>a634c543b84792ce<\/RequestId><HostId>a634c543b84792ce<\/HostId>/,
+        );
+      }
+    }
+    // Without a ray ID (a service binding) the answer has an ID of its own.
+    const local = await new entry.default(ctx, env).fetch(
+      new Request("https://s3.test/b/k", { headers: { "x-stub-throw": "1" } }),
+    );
+    assert.match(local.headers.get("x-amz-request-id"), /^[0-9a-f]{19}-local$/);
+  } finally {
+    console.log = original;
+  }
+  assert.equal(lines.length, 3);
+  const record = lines[0];
+  assert.deepEqual(record, {
+    msg: "req",
+    requestId: "a634c543b84792ce",
+    cfRay: "a634c543b84792ce",
+    op: "unrouted",
+    method: "PUT",
+    status: 500,
+    errorClass: "thrown",
+    stage: "other",
+    err: "Thrown",
+    code: "-",
+  });
+  for (const line of lines)
+    for (const secret of ["secret", "Signature", "AWS4", "trap"])
+      assert.ok(!JSON.stringify(line).includes(secret), JSON.stringify(line));
+  assert.equal(lines[2].cfRay, null);
 });
 
 test("queue and scheduled reach the Rust Worker unchanged", () => {
