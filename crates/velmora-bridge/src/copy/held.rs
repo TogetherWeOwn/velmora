@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    generation, minted_ms, put_mark, BlobEntry, BlobStore, Budget, Clock, Copied, Copier,
-    CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Read, ReadChunk, Span, UnixMs,
-    Walked, What, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS, WANT_KEY,
+    generation, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget, Clock, Copied,
+    Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Read, ReadChunk, Span,
+    UnixMs, Walked, What, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS, WANT_KEY,
 };
 
 const PREFIX: &str = "h:";
@@ -64,12 +64,11 @@ pub(super) fn retain(
         .collect();
     if trust_prefixes {
         let room = SWEEP_RECORDS - result.len();
+        let kept = |key: &str| minted_ms(key).is_some_and(|ms| ms >= since) || holds.contains(key);
         result.extend(
             saved
                 .into_iter()
-                .filter(|(key, _)| {
-                    minted_ms(key).is_some_and(|ms| ms >= since) || holds.contains(key)
-                })
+                .filter(|(key, _)| kept(waiting_record(key).unwrap_or(key)))
                 .take(room),
         );
     }
@@ -162,6 +161,20 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 known.forget_hold(key);
                 last = Some(key);
                 continue;
+            }
+
+            // Not read again while the plan it waits for is not over
+            // there: that takes no request of the safety bucket.
+            let waiting = known.waiting(key).map(str::to_owned);
+            if let Some(plan) = waiting {
+                if self.arrived(&plan).await == Some(false) {
+                    counts.records += 1;
+                    counts.pending += 1;
+                    counts.plan_blocked += 1;
+                    budget.timing.plan_waits += 1;
+                    last = Some(key);
+                    continue;
+                }
             }
 
             // Point read from the bounded hold list: never list the old

@@ -95,6 +95,7 @@ fn refused_and_error_job_rows_append_without_a_deduplication_key() {
         timing: velmora_bridge::copy::JobTiming {
             job_ms: 100,
             plan_checks: 6,
+            plan_waits: 3,
             plan_ms: 70,
             generation_reads: 6,
             generation_writes: 4,
@@ -134,6 +135,7 @@ fn refused_and_error_job_rows_append_without_a_deduplication_key() {
         serde_json::json!({
             "job_ms": 100,
             "plan_checks": 6,
+            "plan_waits": 3,
             "plan_ms": 70,
             "generation_reads": 6,
             "generation_writes": 4,
