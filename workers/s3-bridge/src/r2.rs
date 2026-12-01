@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use futures_util::StreamExt;
 
+use velmora_bridge::metrics::download::{record, Operation, Tier};
 use velmora_bridge::recovery::{
     is_protected_key, record_name, RecordKind, Unpublished, ERR_RECORD_DELETE,
 };
@@ -43,6 +44,7 @@ const MAX_PRESIZE: u64 = 32 * 1024 * 1024;
 
 pub struct R2Blobs {
     bucket: Bucket,
+    tier: Tier,
     /// Dev only: the wait before a tombstone put, in milliseconds.
     tombstone_delay_ms: u32,
 }
@@ -71,9 +73,10 @@ pub fn tombstone_delay_from_var(dev: bool, raw: Option<&str>) -> std::result::Re
 }
 
 impl R2Blobs {
-    pub fn new(bucket: Bucket) -> Self {
+    pub fn new(bucket: Bucket, tier: Tier) -> Self {
         R2Blobs {
             bucket,
+            tier,
             tombstone_delay_ms: 0,
         }
     }
@@ -82,6 +85,15 @@ impl R2Blobs {
     pub fn with_tombstone_delay(mut self, ms: u32) -> Self {
         self.tombstone_delay_ms = ms;
         self
+    }
+
+    fn record_read(&self, result: &Result<Option<Vec<u8>>>) {
+        let op = match result {
+            Ok(Some(bytes)) => Operation::ReadBytes(bytes.len() as u64),
+            Ok(None) => Operation::Missing,
+            Err(_) => Operation::ReadError,
+        };
+        record(self.tier, op);
     }
 }
 
@@ -416,6 +428,7 @@ impl BlobStore for R2Blobs {
             worker::Delay::from(wait).await;
         }
         let expected = bytes.len() as u64;
+        record(self.tier, Operation::Put);
         let stored = self
             .bucket
             .put(key, bytes)
@@ -438,6 +451,7 @@ impl BlobStore for R2Blobs {
     /// and left the first object as it was, and of ten concurrent puts
     /// exactly one stored, in every round.
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        record(self.tier, Operation::Put);
         let stored = self
             .bucket
             .put(key, bytes)
@@ -463,6 +477,7 @@ impl BlobStore for R2Blobs {
         // The cause of a failed piece stays with the caller; R2 only has
         // to see that the stream failed.
         let pieces = body.map(|piece| piece.map_err(|_| worker::Error::from("stream failed")));
+        record(self.tier, Operation::Put);
         let object = self
             .bucket
             .put(key, FixedLengthStream::wrap(pieces, len))
@@ -493,10 +508,19 @@ impl BlobStore for R2Blobs {
             Some(s) => req = req.range(r2_range(s)?),
             None => {}
         }
-        let Some(object) = req.execute().await.map_err(blob_err("get"))? else {
-            return Ok(None);
+        record(
+            self.tier,
+            Operation::Get {
+                range_bytes: span.map_or(0, |span| span.len),
+            },
+        );
+        let result = match req.execute().await.map_err(blob_err("get")) {
+            Ok(Some(object)) => read_body(object, span).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
         };
-        read_body(object, span).await.map(Some)
+        self.record_read(&result);
+        result
     }
 
     async fn get_for_read_ahead(
@@ -504,14 +528,23 @@ impl BlobStore for R2Blobs {
         key: &str,
         reserve: impl FnOnce(u64) -> bool,
     ) -> Result<ReadAheadBlob> {
-        let Some(object) = self
+        record(self.tier, Operation::Get { range_bytes: 0 });
+        let object = match self
             .bucket
             .get(key)
             .execute()
             .await
-            .map_err(blob_err("get"))?
-        else {
-            return Ok(ReadAheadBlob::Missing);
+            .map_err(blob_err("get"))
+        {
+            Ok(Some(object)) => object,
+            Ok(None) => {
+                record(self.tier, Operation::Missing);
+                return Ok(ReadAheadBlob::Missing);
+            }
+            Err(error) => {
+                record(self.tier, Operation::ReadError);
+                return Err(error);
+            }
         };
         if !reserve(object.size()) {
             // No body bytes have been copied out of the binding. Cancel the
@@ -523,12 +556,16 @@ impl BlobStore for R2Blobs {
             }
             return Ok(ReadAheadBlob::Skipped);
         }
-        read_body_with_capacity(object, None, true)
-            .await
-            .map(ReadAheadBlob::Body)
+        let result = read_body_with_capacity(object, None, true).await;
+        match &result {
+            Ok(bytes) => record(self.tier, Operation::ReadBytes(bytes.len() as u64)),
+            Err(_) => record(self.tier, Operation::ReadError),
+        }
+        result.map(ReadAheadBlob::Body)
     }
 
     async fn head(&self, key: &str) -> Result<Option<u64>> {
+        record(self.tier, Operation::Head);
         let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
         Ok(object.map(|o| o.size()))
     }
@@ -537,6 +574,7 @@ impl BlobStore for R2Blobs {
     /// `put` hands it), from the object's checksums. A blob written by
     /// `put_stream` has none.
     async fn head_identity(&self, key: &str) -> Result<Option<BlobIdentity>> {
+        record(self.tier, Operation::Head);
         let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
         Ok(object.map(|o| BlobIdentity {
             size: o.size(),
@@ -572,6 +610,7 @@ impl BlobStore for R2Blobs {
                 Some(c) => req.cursor(c.clone()),
                 None => req.start_after(start_after),
             };
+            record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             keys.extend(page.objects().iter().map(worker::Object::key));
             cursor = match (page.truncated(), page.cursor()) {
@@ -603,6 +642,7 @@ impl BlobStore for R2Blobs {
                 Some(c) => req.cursor(c.clone()),
                 None => req.start_after(start_after),
             };
+            record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             entries.extend(page.objects().iter().map(|o| BlobEntry {
                 key: o.key(),

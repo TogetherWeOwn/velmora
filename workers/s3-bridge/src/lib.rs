@@ -131,7 +131,8 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         // A cache miss, counted as it happens: see `velmora_bridge::metrics`.
         metrics::write(&velmora_bridge::metrics::cold_read_point());
     });
-    metrics::bind(&env);
+    let download_analytics = metrics::bind(&env);
+    velmora_bridge::metrics::download::set_sink(download_analytics.then_some(metrics::write));
     if let Ok(bridge) = env::bridge(&env) {
         log_budget(&bridge);
     }
@@ -314,7 +315,16 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if let Some(recorder) = &recorder {
         recorder.request();
     }
-    let download = recorder.filter(|_| get.meters_download());
+    let download = if get.is_object_download() {
+        metrics::Download::new(
+            recorder,
+            download_analytics,
+            resp.status == 206,
+            http::content_length(&resp.headers).unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     let (status, out) = fanout::respond(
         &env,
         &ctx,

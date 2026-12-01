@@ -20,6 +20,8 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod download;
+
 /// One data point: the sampling index, the text fields and the numbers,
 /// in the order the dataset's columns have (`blob1..`, `double1..`).
 #[derive(Clone, Debug, PartialEq)]
@@ -375,7 +377,7 @@ pub struct RequestObservation {
     size: SizeClass,
     complete_multipart: bool,
     tenant: Option<MeterTenant>,
-    metered_download: bool,
+    object_download: bool,
 }
 
 // The GET and fan-out paths use this same observation and stage vocabulary.
@@ -396,12 +398,12 @@ impl RequestObservation {
         self.tenant
     }
 
-    pub(crate) fn mark_metered_download(&mut self) {
-        self.metered_download = self.tenant.is_some();
+    pub(crate) fn mark_object_download(&mut self) {
+        self.object_download = true;
     }
 
-    pub fn meters_download(&self) -> bool {
-        self.metered_download
+    pub fn is_object_download(&self) -> bool {
+        self.object_download
     }
 
     /// Classify the full object size, even for a range GET. Do not retain

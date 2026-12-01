@@ -361,7 +361,7 @@ where
             Route::GetObject { .. } => {
                 let response = get::get_object(&self, req, observed, hit_flush).await;
                 if matches!(response.status, 200 | 206) {
-                    observed.mark_metered_download();
+                    observed.mark_object_download();
                 }
                 response
             }

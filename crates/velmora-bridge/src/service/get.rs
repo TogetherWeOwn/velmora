@@ -30,11 +30,12 @@ use crate::fetch::{
     FillStore, COLD_WAIT_MS,
 };
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
+use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{
     BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, RespBody, Result, S3Request,
-    S3Response, UnixMs,
+    S3Response, SafetyState, UnixMs,
 };
 
 /// Least time between two `last_read_at` writes for one extent. The
@@ -250,7 +251,7 @@ pub(super) async fn get_object<
     observed: &mut GetObservation,
     hit_flush: Option<Spawner>,
 ) -> S3Response {
-    match read(bridge, req, false, observed, hit_flush).await {
+    match download::observe(false, read(bridge, req, false, observed, hit_flush)).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -600,7 +601,7 @@ pub(super) async fn fanout_piece<
             return s3_error(ErrorCode::AccessDenied);
         }
     };
-    match granted(bridge, &grant, observed, hit_flush).await {
+    match download::observe(true, granted(bridge, &grant, observed, hit_flush)).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -737,8 +738,12 @@ async fn body<
         .map(|spawner| (Rc::clone(bridge), spawner));
     let bridge = Rc::clone(bridge);
     let spawner = bridge.budget.spawner().cloned();
+    let activity = download::current();
     let mut items = driven(spawner.as_ref(), move |out| {
-        relay(bridge, bucket, todo, out, measure, no_cold_fill)
+        download::scoped(
+            activity,
+            relay(bridge, bucket, todo, out, measure, no_cold_fill),
+        )
     });
     // The first piece is produced before the status line goes out, so an
     // object that cannot be read is an error response, not a cut-off 200.
@@ -1051,6 +1056,7 @@ async fn relay<C, B, N, J, K, T>(
                                         break;
                                     }
                                     PairResult::Stalled => {
+                                        download::stalled_piece();
                                         eager = false;
                                         continue;
                                     }
@@ -1088,6 +1094,7 @@ async fn relay<C, B, N, J, K, T>(
                     let sent = out.send_within(item, sleep(PIECE_WAIT_MS));
                     let sent = Spent::time(&bridge.clock, &spent.send, sent);
                     if !cold.wait(sent).await {
+                        download::stalled_piece();
                         eager = false;
                         continue;
                     }
@@ -1523,7 +1530,11 @@ where
             Some(work) => work,
             None => self.charge(all).await?,
         };
-        for from_cache in [true, false] {
+        // A held extent ordinarily has its upload/repair copy in SAFETY.
+        // Both stores still get a chance if that hint is stale or a copy
+        // fails authentication.
+        let cache_first = extent.safety_state != SafetyState::Held;
+        for from_cache in [cache_first, !cache_first] {
             let asked = async {
                 match from_cache {
                     true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
@@ -1731,6 +1742,9 @@ where
                 &self.spent.read,
                 reader.fetch_at(extent, first_eligible_at),
             );
+            if attempt > 0 {
+                download::provider_retry();
+            }
             let read = match &self.read_turn {
                 Some(turn) => turn
                     .keep_during(&bridge.clock, room.sleeper(), fetching)

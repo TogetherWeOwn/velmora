@@ -54,7 +54,8 @@ async fn call(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue
 pub struct SelfPipe {
     binding: JsValue,
     writable: JsValue,
-    download: Option<crate::usage::Recorder>,
+    download: Option<crate::metrics::Download>,
+    last_part: std::cell::Cell<Option<u64>>,
 }
 
 impl SelfPipe {
@@ -64,7 +65,7 @@ impl SelfPipe {
     fn new(
         env: &Env,
         len: u64,
-        download: Option<crate::usage::Recorder>,
+        download: Option<crate::metrics::Download>,
     ) -> Result<(SelfPipe, worker::web_sys::ReadableStream), &'static str> {
         let binding = Reflect::get(env.as_ref(), &key(BINDING)).map_err(|_| "NoBinding")?;
         let fetch = Reflect::get(&binding, &key("fetch")).map_err(|_| "NoBinding")?;
@@ -79,6 +80,7 @@ impl SelfPipe {
                 binding,
                 writable,
                 download,
+                last_part: std::cell::Cell::new(None),
             },
             fixed.readable(),
         ))
@@ -136,6 +138,11 @@ impl SubPipe for SelfPipe {
         Reflect::set(&init, &key("method"), &key("GET")).map_err(transport)?;
         Reflect::set(&init, &key("headers"), &headers).map_err(transport)?;
         let url = key(&format!("{ORIGIN}{INTERNAL_TARGET}"));
+        if let Some(download) = &self.download {
+            if self.last_part.replace(Some(sub.index)) == Some(sub.index) {
+                download.retry_part();
+            }
+        }
         let resp = call(&self.binding, "fetch", &[&url, &init])
             .await
             .map_err(transport)?;
@@ -294,7 +301,7 @@ pub async fn respond(
     request_id: &str,
     observed: &mut GetObservation,
     bucket_cors_enabled: bool,
-    download: Option<crate::usage::Recorder>,
+    download: Option<crate::metrics::Download>,
 ) -> (u16, Response) {
     let (status, headers) = (resp.status, resp.headers);
     let fan = match resp.body {

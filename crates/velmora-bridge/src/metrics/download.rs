@@ -1,0 +1,267 @@
+//! Aggregate R2 binding activity for one object GET invocation. A large
+//! GET emits separate activity for the parent and each child invocation.
+
+use std::cell::{Cell, RefCell};
+use std::future::{poll_fn, Future};
+use std::rc::Rc;
+
+use super::Point;
+
+#[derive(Clone, Copy)]
+pub enum Tier {
+    Cache,
+    Safety,
+}
+
+pub enum Operation {
+    Get { range_bytes: u64 },
+    ReadBytes(u64),
+    Missing,
+    ReadError,
+    Head,
+    Put,
+    List,
+}
+
+#[derive(Default)]
+struct TierCounts {
+    gets: u64,
+    heads: u64,
+    puts: u64,
+    lists: u64,
+    read_bytes: u64,
+    range_bytes: u64,
+    missing: u64,
+    read_errors: u64,
+}
+
+#[derive(Default)]
+struct Counts {
+    cache: TierCounts,
+    safety: TierCounts,
+    stalls: u64,
+    provider_retries: u64,
+}
+
+pub(crate) struct ReadActivity {
+    write: fn(&Point),
+    source: &'static str,
+    counts: RefCell<Counts>,
+}
+
+thread_local! {
+    static SINK: Cell<Option<fn(&Point)>> = const { Cell::new(None) };
+    static CURRENT: RefCell<Option<Rc<ReadActivity>>> = const { RefCell::new(None) };
+}
+
+pub fn set_sink(write: Option<fn(&Point)>) {
+    SINK.set(write);
+}
+
+pub(crate) fn current() -> Option<Rc<ReadActivity>> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
+pub(crate) async fn observe<T>(child: bool, read: impl Future<Output = T>) -> T {
+    let activity = SINK.get().map(|write| {
+        Rc::new(ReadActivity {
+            write,
+            source: if child { "part" } else { "front" },
+            counts: RefCell::default(),
+        })
+    });
+    scoped(activity, read).await
+}
+
+/// Put the observation on the stack only while polling this future.
+/// Other work in the isolate must never inherit an awaiting GET's scope.
+pub(crate) async fn scoped<T>(
+    mut activity: Option<Rc<ReadActivity>>,
+    read: impl Future<Output = T>,
+) -> T {
+    if activity.is_none() {
+        return read.await;
+    }
+    struct Scope<'a> {
+        saved: Option<Rc<ReadActivity>>,
+        activity: &'a mut Option<Rc<ReadActivity>>,
+    }
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            *self.activity = CURRENT.replace(self.saved.take());
+        }
+    }
+    let mut read = std::pin::pin!(read);
+    poll_fn(|cx| {
+        let saved = CURRENT.replace(activity.take());
+        let _scope = Scope {
+            saved,
+            activity: &mut activity,
+        };
+        read.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Called at the R2 binding, so a failed attempt and each LIST page
+/// count even when the result never reaches the service.
+pub fn record(tier: Tier, op: Operation) {
+    CURRENT.with_borrow(|slot| {
+        let Some(activity) = slot else { return };
+        let mut counts = activity.counts.borrow_mut();
+        let tier = match tier {
+            Tier::Cache => &mut counts.cache,
+            Tier::Safety => &mut counts.safety,
+        };
+        match op {
+            Operation::Get { range_bytes } => {
+                tier.gets += 1;
+                tier.range_bytes += range_bytes;
+            }
+            Operation::ReadBytes(bytes) => tier.read_bytes += bytes,
+            Operation::Missing => tier.missing += 1,
+            Operation::ReadError => tier.read_errors += 1,
+            Operation::Head => tier.heads += 1,
+            Operation::Put => tier.puts += 1,
+            Operation::List => tier.lists += 1,
+        }
+    });
+}
+
+pub(crate) fn stalled_piece() {
+    CURRENT.with_borrow(|slot| {
+        if let Some(activity) = slot {
+            activity.counts.borrow_mut().stalls += 1;
+        }
+    });
+}
+
+pub(crate) fn provider_retry() {
+    CURRENT.with_borrow(|slot| {
+        if let Some(activity) = slot {
+            activity.counts.borrow_mut().provider_retries += 1;
+        }
+    });
+}
+
+impl Drop for ReadActivity {
+    fn drop(&mut self) {
+        let Counts {
+            cache,
+            safety,
+            stalls,
+            provider_retries,
+        } = self.counts.get_mut();
+        if cache.gets
+            + safety.gets
+            + cache.heads
+            + safety.heads
+            + cache.puts
+            + safety.puts
+            + cache.lists
+            + safety.lists
+            == 0
+        {
+            return;
+        }
+        let values = [
+            cache.gets,
+            safety.gets,
+            cache.heads,
+            safety.heads,
+            cache.puts,
+            safety.puts,
+            cache.lists,
+            safety.lists,
+            cache.read_bytes,
+            safety.read_bytes,
+            cache.range_bytes,
+            safety.range_bytes,
+            cache.missing,
+            safety.missing,
+            cache.read_errors,
+            safety.read_errors,
+            *stalls,
+            *provider_retries,
+        ];
+        (self.write)(&Point {
+            index: "get.r2.v1",
+            blobs: vec!["get.r2.v1", self.source],
+            colo: "-".into(),
+            doubles: values.into_iter().map(|n| n as f64).collect(),
+            failure: None,
+        });
+    }
+}
+
+pub fn body_point(ranged: bool, bytes: u64, expected_bytes: u64, part_retries: u64) -> Point {
+    Point {
+        index: "get.body.v1",
+        blobs: vec!["get.body.v1", if ranged { "range" } else { "full" }],
+        colo: "-".into(),
+        doubles: vec![bytes as f64, expected_bytes as f64, part_retries as f64],
+        failure: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    thread_local! {
+        static POINTS: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn interleaved_gets_keep_separate_counts_after_headers_and_on_cancel() {
+        set_sink(Some(|point| {
+            POINTS.with_borrow_mut(|points| points.push(point.clone()))
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut front = Box::pin(observe(false, async {
+            record(Tier::Cache, Operation::Get { range_bytes: 4096 });
+            std::future::pending::<()>().await;
+        }));
+        {
+            let mut child = std::pin::pin!(observe(true, async {
+                record(Tier::Cache, Operation::Get { range_bytes: 2048 });
+                record(Tier::Cache, Operation::Missing);
+                record(Tier::Safety, Operation::Head);
+                record(Tier::Cache, Operation::Put);
+                let activity = current();
+                async move {
+                    scoped(activity, async {
+                        record(Tier::Cache, Operation::Get { range_bytes: 2048 });
+                        record(Tier::Cache, Operation::ReadBytes(2048));
+                    })
+                    .await;
+                }
+            }));
+            assert!(front.as_mut().poll(&mut cx).is_pending());
+            record(Tier::Cache, Operation::List);
+            let Poll::Ready(body) = child.as_mut().poll(&mut cx) else {
+                panic!("child headers should be ready");
+            };
+            assert!(POINTS.with_borrow(Vec::is_empty));
+            let mut body = std::pin::pin!(body);
+            assert!(body.as_mut().poll(&mut cx).is_ready());
+        }
+        let points = POINTS.with_borrow_mut(std::mem::take);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].blobs, ["get.r2.v1", "part"]);
+        assert_eq!(
+            points[0].doubles[0..9],
+            [2., 0., 0., 1., 1., 0., 0., 0., 2048.]
+        );
+        assert_eq!(points[0].doubles[9..15], [0., 4096., 0., 1., 0., 0.]);
+        assert!(current().is_none());
+        drop(front);
+        let points = POINTS.with_borrow_mut(std::mem::take);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].blobs, ["get.r2.v1", "front"]);
+        assert_eq!(points[0].doubles[0], 1.);
+        assert_eq!(points[0].doubles[6], 0.);
+        set_sink(None);
+    }
+}
