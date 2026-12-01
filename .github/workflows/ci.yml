@@ -87,17 +87,22 @@ jobs:
       # the emitted bytes.
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
-      - name: Install pinned cargo-nextest
-        run: |
-          set -euo pipefail
-          asset="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 -o "${RUNNER_TEMP}/${asset}" \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${asset}"
-          echo "${NEXTEST_SHA256}  ${RUNNER_TEMP}/${asset}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/nextest-bin"
-          tar -xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/nextest-bin"
-          echo "${RUNNER_TEMP}/nextest-bin" >> "$GITHUB_PATH"
-          "${RUNNER_TEMP}/nextest-bin/cargo-nextest" nextest --version
+      - &restore-nextest
+        id: nextest-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/velmora-nextest/archive.tar.gz
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}-${{ env.NEXTEST_SHA256 }}
+      - &install-nextest
+        name: Install pinned cargo-nextest
+        run: bash .github/scripts/install-nextest.sh
+      - &save-nextest
+        name: Cache the verified archive on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nextest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/velmora-nextest/archive.tar.gz
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}-${{ env.NEXTEST_SHA256 }}
       # Every test of the workspace (what `cargo test --workspace` ran but
       # its doc-tests), then the doc-tests. --no-tests=fail: a run that
       # finds no test fails.
@@ -383,17 +388,9 @@ jobs:
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install pinned cargo-nextest
-        run: |
-          set -euo pipefail
-          asset="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 -o "${RUNNER_TEMP}/${asset}" \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${asset}"
-          echo "${NEXTEST_SHA256}  ${RUNNER_TEMP}/${asset}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/nextest-bin"
-          tar -xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/nextest-bin"
-          echo "${RUNNER_TEMP}/nextest-bin" >> "$GITHUB_PATH"
-          "${RUNNER_TEMP}/nextest-bin/cargo-nextest" nextest --version
+      - *restore-nextest
+      - *install-nextest
+      - *save-nextest
       - run: cargo nextest run --locked -p velmora-s3-proto -p velmora-bridge --no-fail-fast --no-tests=fail
       - run: cargo nextest run --locked -p velmora-bridge --features pg-test-record --lib --no-tests=fail -E 'test(pg_manifest_tests)'
       - run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
