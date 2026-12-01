@@ -18,6 +18,7 @@ mod wire_tests;
 use crate::{Dialect, Result, Row, Sql, SqlValue};
 use batch::Prepared;
 use params::Kind;
+use std::cell::Cell;
 
 pub use batch::{oversize_fallbacks, ErrorPosition, MAX_SINGLE_SYNC_BYTES};
 
@@ -162,6 +163,59 @@ pub struct PgSql<C: PgConnect> {
 }
 
 impl<C: PgConnect> PgSql<C> {
+    /// Run a statement with an optional connection borrowed from this
+    /// request. Only successful autocommit reads return a socket to the
+    /// caller. Dropping an in-flight query closes its socket.
+    pub async fn query_with_read_connection(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        connection: Option<&Cell<Option<PgConnection>>>,
+    ) -> Result<Vec<Row>> {
+        Box::pin(async {
+            let prepared = Prepared::new(sql, params)?;
+            if prepared.statement.kind != Kind::Read {
+                return self
+                    .write(&[prepared], true)
+                    .await?
+                    .pop()
+                    .ok_or_else(error::shape)?
+                    .rows();
+            }
+
+            if let Some(conn) = connection.and_then(Cell::take) {
+                if !conn.client().is_closed() {
+                    let result = prepared.run(conn.client(), true, self.recording()).await;
+                    if !conn.client().is_closed() || result.is_ok() {
+                        return Self::finish_read(conn, result, connection);
+                    }
+                    // A reused socket may have closed between statements.
+                    // Retry the read once with the ordinary fresh connection.
+                }
+            }
+            let conn = self.reader.connect().await.map_err(error::without_guard)?;
+            let result = prepared.run(conn.client(), true, self.recording()).await;
+            Self::finish_read(conn, result, connection)
+        })
+        .await
+    }
+
+    fn finish_read(
+        conn: PgConnection,
+        result: Result<batch::Reply>,
+        connection: Option<&Cell<Option<PgConnection>>>,
+    ) -> Result<Vec<Row>> {
+        if let Some(slot) = connection {
+            let rows = result.map_err(error::without_guard)?.rows()?;
+            if !conn.client().is_closed() {
+                slot.set(Some(conn));
+            }
+            return Ok(rows);
+        }
+        finish_connection!(read conn, result);
+        result.map_err(error::without_guard)?.rows()
+    }
+
     pub fn new(writer: C, reader: C, config: PgConfig) -> Self {
         Self {
             writer,
@@ -291,22 +345,7 @@ impl<C: PgConnect> Sql for PgSql<C> {
     // Keep the connector handshake and pipeline state out of the enclosing
     // service futures' stack layout. These futures are nested several deep.
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        Box::pin(async {
-            let prepared = Prepared::new(sql, params)?;
-            if prepared.statement.kind == Kind::Read {
-                let conn = self.reader.connect().await.map_err(error::without_guard)?;
-                let result = prepared.run(conn.client(), true, self.recording()).await;
-                finish_connection!(read conn, result);
-                result.map_err(error::without_guard)?.rows()
-            } else {
-                self.write(&[prepared], true)
-                    .await?
-                    .pop()
-                    .ok_or_else(error::shape)?
-                    .rows()
-            }
-        })
-        .await
+        self.query_with_read_connection(sql, params, None).await
     }
 
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {

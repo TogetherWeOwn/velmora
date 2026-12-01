@@ -1,6 +1,13 @@
 //! Selects the SQL adapter for both the Worker and the PermitGate object.
 
-use velmora_bridge::pg::{is_postgres_read_only, is_read_only, PgConfig, PgSql, WriteTx};
+use std::cell::{Cell, RefCell};
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::rc::Rc;
+
+use velmora_bridge::pg::{
+    is_postgres_read_only, is_read_only, PgConfig, PgConnection, PgSql, WriteTx,
+};
 use velmora_bridge::{BridgeError, Dialect, Result, Row, Sql, SqlValue};
 use worker::{js_sys::Reflect, wasm_bindgen::JsValue, Env};
 
@@ -125,6 +132,54 @@ pub enum CatalogSql {
     PgFrozen(PgSql<HyperdriveConnect>),
 }
 
+struct ReadScope {
+    catalog: *const CatalogSql,
+    connection: Cell<Option<PgConnection>>,
+}
+
+thread_local! {
+    static ACTIVE_READ: RefCell<Option<Rc<ReadScope>>> = const { RefCell::new(None) };
+}
+
+struct RestoreReadScope(Option<Rc<ReadScope>>);
+
+impl Drop for RestoreReadScope {
+    fn drop(&mut self) {
+        ACTIVE_READ.with(|active| {
+            active.replace(self.0.take());
+        });
+    }
+}
+
+impl ReadScope {
+    async fn run<T>(catalog: &CatalogSql, work: impl Future<Output = T>) -> T {
+        let scope = Rc::new(Self {
+            catalog: std::ptr::from_ref(catalog),
+            connection: Cell::new(None),
+        });
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            // An isolate can interleave requests at any await. The slot is
+            // visible only during this poll, never while the task is parked.
+            let _restore = RestoreReadScope(
+                ACTIVE_READ.with(|active| active.replace(Some(Rc::clone(&scope)))),
+            );
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    fn current(catalog: &CatalogSql) -> Option<Rc<Self>> {
+        ACTIVE_READ.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .filter(|scope| std::ptr::eq(scope.catalog, catalog))
+                .cloned()
+        })
+    }
+}
+
 impl CatalogSql {
     pub fn from_env(env: &Env) -> core::result::Result<Self, &'static str> {
         let backend = Backend::from_env(env)?;
@@ -180,6 +235,13 @@ impl CatalogSql {
 }
 
 impl Sql for CatalogSql {
+    async fn with_read_connection<T>(&self, work: impl Future<Output = T>) -> T {
+        match self {
+            Self::Pg(_) => ReadScope::run(self, work).await,
+            _ => work.await,
+        }
+    }
+
     fn supports_bucket_cors(&self) -> bool {
         matches!(self, Self::Pg(_) | Self::PgFrozen(_))
     }
@@ -196,7 +258,12 @@ impl Sql for CatalogSql {
         self.reject_mutation(Some(sql))?;
         match self {
             Self::D1(db) | Self::D1Frozen(db) => db.query(sql, params).await,
-            Self::Pg(db) | Self::PgFrozen(db) => db.query(sql, params).await,
+            Self::Pg(db) => {
+                let scope = ReadScope::current(self);
+                db.query_with_read_connection(sql, params, scope.as_ref().map(|s| &s.connection))
+                    .await
+            }
+            Self::PgFrozen(db) => db.query(sql, params).await,
         }
     }
 

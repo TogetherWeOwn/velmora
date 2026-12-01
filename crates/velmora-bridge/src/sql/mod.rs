@@ -219,6 +219,10 @@ impl<S: Sql> SqlCatalog<S> {
 }
 
 impl<S: Sql> Catalog for SqlCatalog<S> {
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        self.sql.with_read_connection(work).await
+    }
+
     fn is_frozen(&self) -> bool {
         self.sql.is_frozen()
     }

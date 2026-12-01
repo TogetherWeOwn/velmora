@@ -234,6 +234,32 @@ const BOTH: [WriteTx; 2] = [WriteTx::SingleSync, WriteTx::Pipeline];
 /// Far beyond the in-memory exchange, even on a loaded runner.
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn scoped_reads_reuse_only_their_own_socket() {
+    let fake = Fake::new(Close::Hang, CommitReply::Confirm);
+    let db = pg(&fake, WriteTx::SingleSync);
+    let first = Cell::new(None);
+    let second = Cell::new(None);
+
+    tokio::time::timeout(DEADLINE, async {
+        for scope in [&first, &second, &first, &second] {
+            assert!(db
+                .query_with_read_connection("SELECT 1", &[], Some(scope))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(fake.connects.get(), 2);
+        assert!(!fake.stopped.load(Ordering::SeqCst));
+        drop(first.take());
+        drop(second.take());
+        assert!(fake.stopped.load(Ordering::SeqCst));
+        assert!(fake.transport_released().await);
+    })
+    .await
+    .expect("scoped reads must not wait for socket shutdown");
+}
+
 async fn insert(fake: &Fake, write_tx: WriteTx) -> Result<Vec<u64>> {
     let stmts = vec![("INSERT INTO t VALUES (?1)", vec![SqlValue::Int(1)])];
     tokio::time::timeout(DEADLINE, pg(fake, write_tx).batch(stmts))
