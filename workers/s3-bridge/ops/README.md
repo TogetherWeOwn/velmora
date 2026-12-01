@@ -2404,8 +2404,8 @@ colo still in `blob5`:
   range fanned out.
 
 With `GRANT_REFUSAL_REASONS=on` (off when unset or set to anything else),
-child grant refusals append `stage=grant err=<Reason> code=<detail>` to
-request logs. `Expired` reports whole seconds past expiry. `EdgeHeader`
+child grant refusals set `stage` `grant`, `err` `<Reason>` and `code`
+`<detail>` on the request record. `Expired` reports whole seconds past expiry. `EdgeHeader`
 reports only allowlisted header labels joined by `+`, with unlisted
 matches collapsed to `other`. For the existing GET 403 points, use
 `blob4 = 's3'`, `double1 = 403`, and the `grant:` prefix in `blob6`:
@@ -2474,7 +2474,7 @@ The fetch handler writes one JSON record per answered request
 | `msg`                   | `req`                                                                                  |
 | `requestId`             | the `x-amz-request-id` the client got                                                  |
 | `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
-| `op`                    | the S3 operation (`PutObject`, `GetObject`, `PreflightRequest`, `unrouted`, ...)       |
+| `op`                    | the S3 operation (`PutObject`, `CopyObject`, `ListObjectsV2`, `PreflightRequest`, `FanoutSubrange` for a sub-range read, `unrouted`, ...) |
 | `method`                | the HTTP method                                                                        |
 | `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
 | `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
@@ -2484,7 +2484,7 @@ The fetch handler writes one JSON record per answered request
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 
-The record never holds an object key, a bucket name, the query (presigned
+The record never holds an object key, a customer bucket name, the query (presigned
 credentials), a header or a body. To find the bucket of a record, hash the
 member's bucket name the same way and compare.
 

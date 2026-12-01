@@ -1499,6 +1499,10 @@ fn record_names_the_operation_and_hashes_the_bucket() {
     for (method, target, op) in [
         ("GET", "/", "ListBuckets"),
         ("GET", "/b?list-type=2", "ListObjectsV2"),
+        ("GET", "/b?list-type=%32", "ListObjectsV2"),
+        ("GET", "/b?%6cist-type=2", "ListObjectsV2"),
+        ("GET", "/b?list-type=2&list-type=2", "ListObjects"),
+        ("GET", "/_fanout/sub?x=1", "FanoutSubrange"),
         ("GET", "/b", "ListObjects"),
         ("PUT", "/b/k", "PutObject"),
         ("HEAD", "/b/k", "HeadObject"),
@@ -1618,4 +1622,22 @@ fn a_passed_on_error_names_this_request_id_only() {
         "{text}"
     );
     assert_eq!(parent.error_code(), Some("SlowDown"));
+
+    // A document whose `<RequestId>` is not the trailing pair this method
+    // writes is left whole: no field after it is lost.
+    let foreign = velmora_bridge::S3Response::error_with(
+        400,
+        "AuthorizationHeaderMalformed",
+        "m",
+        &[("RequestId", "r-1"), ("Region", "auto")],
+    );
+    let velmora_bridge::RespBody::Bytes(before) = &foreign.body else {
+        panic!("an error has a body")
+    };
+    let before = before.clone();
+    let after = foreign.with_request_id("8f1c2a3b4c5d6e7f");
+    let velmora_bridge::RespBody::Bytes(after) = &after.body else {
+        panic!("an error has a body")
+    };
+    assert_eq!(after, &before);
 }

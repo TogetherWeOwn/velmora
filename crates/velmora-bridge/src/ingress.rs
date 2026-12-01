@@ -2065,13 +2065,12 @@ pub fn record(
         match classify(&Method::parse(method), raw_target) {
             Route::PutObject { .. } if answer.copy => "CopyObject",
             Route::UploadPart { .. } if answer.copy => "UploadPartCopy",
-            Route::ListObjects { .. }
-                if raw_target
-                    .split_once('?')
-                    .is_some_and(|(_, q)| q.split('&').any(|p| p == "list-type=2")) =>
-            {
-                "ListObjectsV2"
-            }
+            // A sub-range read of a large GET: the parent is the GET.
+            Route::ListObjects { bucket: "_fanout" }
+            | Route::GetObject {
+                bucket: "_fanout", ..
+            } => "FanoutSubrange",
+            Route::ListObjects { .. } if crate::service::lists_v2(raw_target) => "ListObjectsV2",
             route => route.name(),
         }
     };

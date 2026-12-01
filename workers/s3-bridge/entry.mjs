@@ -53,6 +53,10 @@ async function answered(request, fetch) {
       ? ray
       : `${Date.now().toString(16).padStart(11, "0")}${crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0")}-local`;
     const colo = request.cf?.colo;
+    const body =
+      request.method === "HEAD"
+        ? null
+        : `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><RequestId>${id}</RequestId><HostId>${id}</HostId></Error>`;
     // An object, so Workers Logs indexes its fields.
     console.log({
       msg: "req",
@@ -69,16 +73,12 @@ async function answered(request, fetch) {
       status: 500,
       durationMs: Math.max(0, Date.now() - started),
       bytesIn: Number(/^\d{1,15}$/.exec(request.headers.get("content-length") ?? "")?.[0] ?? 0),
-      bytesOut: 0,
+      bytesOut: body === null ? 0 : new TextEncoder().encode(body).length,
       errorClass: "thrown",
       stage: "other",
       err: "Thrown",
       code: "-",
     });
-    const body =
-      request.method === "HEAD"
-        ? null
-        : `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><RequestId>${id}</RequestId><HostId>${id}</HostId></Error>`;
     return new Response(body, {
       status: 500,
       headers: {

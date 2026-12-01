@@ -346,8 +346,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     } else {
         None
     };
-    let (planned, s3_code) = (resp.status, resp.error_code().map(str::to_owned));
-    let (status, out) = fanout::respond(
+    let (status, out, s3_code) = fanout::respond(
         &env,
         &ctx,
         resp,
@@ -370,9 +369,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
             bytes_in,
             bytes_out: length(out.headers()),
-            // A sub-request's error passed on, or a conversion failure,
-            // changed the answer: the planned code no longer names it.
-            s3_code: s3_code.as_deref().filter(|_| out.status_code() == planned),
+            // A conversion failure changed the answer: the code no longer
+            // names it.
+            s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
             copy,
         },
     }

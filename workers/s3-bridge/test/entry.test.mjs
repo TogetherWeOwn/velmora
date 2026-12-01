@@ -152,7 +152,7 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     status: 500,
     durationMs: record.durationMs,
     bytesIn: 0,
-    bytesOut: 0,
+    bytesOut: record.bytesOut,
     errorClass: "thrown",
     stage: "other",
     err: "Thrown",
@@ -162,6 +162,9 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     for (const secret of ["secret", "Signature", "AWS4", "trap"])
       assert.ok(!JSON.stringify(line).includes(secret), JSON.stringify(line));
   assert.equal(lines[2].cfRay, null);
+  // The PUT's XML document; the HEAD answer has no body.
+  assert.ok(record.bytesOut > 200, String(record.bytesOut));
+  assert.equal(lines[1].bytesOut, 0);
 });
 
 test("queue and scheduled reach the Rust Worker unchanged", () => {
