@@ -78,7 +78,7 @@ export async function maybeSend(env, row, now, forMs) {
   } catch (e) {
     await store.unclaimSend(env.STATE, claim, now);
     // The code only: a provider message may name the recipient.
-    console.error(`alert email failed for ${row.key}: ${e?.code ?? e?.name ?? "error"}`);
+    console.error(`alert email failed: ${e?.code ?? e?.name ?? "error"}`);
     return "failed";
   }
 }
@@ -305,9 +305,10 @@ export default {
       if (event.cron === (env.DIGEST_CRON ?? "30 7 * * *")) {
         try {
           await digest(env, now);
-        } catch (e) {
+        } catch {
           await store.setMeta(env.STATE, "digest_failed", true);
-          throw e;
+          // The scheduled failure is recorded as an exception. Use a fixed message.
+          throw new Error("Alert digest failed");
         }
         ok = true;
         return;

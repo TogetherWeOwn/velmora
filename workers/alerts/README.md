@@ -109,6 +109,10 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    wrangler secret put INGEST_TOKEN -c <copy>
    wrangler secret put HEARTBEAT_URL -c <copy>   # optional
    ```
+
+   Use URLs that are safe to retain in traces for `HEARTBEAT_URL` and
+   `QUEUE_LAG_HEARTBEAT_URL`. Workers Traces records outbound URL paths,
+   which can include a monitor credential.
 5. **CI reports.** In the `production` environment, set the secret
    `ALERTS_INGEST_TOKEN` (the same token).
 
@@ -125,6 +129,17 @@ Use Node 22.13 or later and a disposable PostgreSQL 18 database whose
 test role can create schemas. The tests run this Worker's state SQL on
 SQLite and the S3 Worker's catalogue SQL on PostgreSQL, using the schema
 and indexes in `workers/s3-bridge/pg`.
+
+Use an isolated hosted Alerts deployment to test Cloudflare's query
+redaction. Set `CLOUDFLARE_ACCOUNT_ID` and an observability read token
+in `CLOUDFLARE_API_TOKEN`, then run:
+
+```sh
+python3 -I test/observability-redaction.py STAGING_WORKER STAGING_URL
+```
+
+The test uses synthetic token and SigV4 query parameters and checks
+the retained invocation logs and root spans for both requests.
 
 ## Queue lag in staging
 

@@ -362,7 +362,7 @@ test("heartbeat reports failure when an email cannot be sent", async () => {
     console.error = realErr;
   }
   assert.deepEqual(pinged, ["https://hb.example.invalid/x/fail"]);
-  assert.ok(logged.every((m) => !m.includes("@")), "no address in logs");
+  assert.deepEqual(logged, ["alert email failed: E_RECIPIENT_NOT_ALLOWED"]);
 });
 
 function req(body, token = "test-ingest-token") {
@@ -561,12 +561,18 @@ test("a failed digest is sent again by a later tick, and the heartbeat fails unt
 
 test("a first digest that fails is retried by the next tick", async () => {
   const e = await env();
-  e.ALERT_EMAIL.fail = "E_DELIVERY_FAILED";
+  const send = e.ALERT_EMAIL.send;
+  e.ALERT_EMAIL.send = async () => {
+    throw new Error(`Could not deliver to ${e.ALERT_EMAIL_TO}`);
+  };
   const realErr = console.error;
   console.error = () => {};
   try {
-    await assert.rejects(worker.scheduled({ cron: "30 7 * * *", scheduledTime: T0 }, e, { waitUntil() {} }));
-    e.ALERT_EMAIL.fail = null;
+    await assert.rejects(
+      worker.scheduled({ cron: "30 7 * * *", scheduledTime: T0 }, e, { waitUntil() {} }),
+      { message: "Alert digest failed" },
+    );
+    e.ALERT_EMAIL.send = send;
     await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: T0 + 5 * MIN }, e, { waitUntil() {} });
   } finally {
     console.error = realErr;
