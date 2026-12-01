@@ -2882,11 +2882,13 @@ where
             };
             wrote.set(FillWrite::Sent(FillStore::Safety));
             self.safety.put(&key, cipher, &meta).await?;
-            wrote.set(FillWrite::Stored(FillStore::Safety));
             self.catalog
                 .gc_enqueue_scrub_safety(&extent.id, self.clock.now())
                 .await?;
             self.catalog.safety_copy_written(&extent.id).await?;
+            // Readable only once the copy is guarded and counted: until
+            // then the write stays unconfirmed for the reading body.
+            wrote.set(FillWrite::Stored(FillStore::Safety));
             crate::trace::alert(|| {
                 format!(
                     "fill-protect {} not releasable; its verified cold fill is its safety copy",
