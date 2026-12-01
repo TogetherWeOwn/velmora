@@ -298,6 +298,11 @@ pub struct Blobs {
     /// The most reads that were under way together, with `slow_reads`.
     pub most_reading: Cell<u32>,
     reading: Cell<u32>,
+    /// Milliseconds every put and get waits first (a store latency).
+    pub put_delay_ms: Cell<u64>,
+    pub get_delay_ms: Cell<u64>,
+    /// Microseconds more every put waits per MiB it writes.
+    pub put_us_per_mib: Cell<u64>,
     /// The prefix of every listing that was asked for.
     pub listed: RefCell<Vec<String>>,
     /// The next this many gets of this key fail.
@@ -423,6 +428,11 @@ impl Blobs {
 impl BlobStore for Blobs {
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
         self.allow_write()?;
+        let wait_us = self.put_delay_ms.get() * 1000
+            + self.put_us_per_mib.get() * bytes.len() as u64 / (1 << 20);
+        if wait_us > 0 {
+            tokio::time::sleep(std::time::Duration::from_micros(wait_us)).await;
+        }
         self.puts
             .borrow_mut()
             .push((key.to_string(), Sha256::digest(&bytes).into()));
@@ -549,6 +559,9 @@ impl BlobStore for Blobs {
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         if self.fail_next_get.replace(false) {
             return Err(blob_down());
+        }
+        if self.get_delay_ms.get() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(self.get_delay_ms.get())).await;
         }
         self.read_turn().await;
         if let Some((failing, left)) = self.fail_gets.borrow_mut().as_mut() {
