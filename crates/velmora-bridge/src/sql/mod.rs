@@ -112,6 +112,9 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
     (hotctl::HOT_SHAPE, "extents_evictable"),
 ];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
+/// The one-statement read lookup for SQLite and PostgreSQL: plan tests.
+#[doc(hidden)]
+pub const READ_LOOKUP_STATEMENTS: [&str; 2] = [read::READ_LOOKUP, read::READ_LOOKUP_PG];
 #[doc(hidden)]
 pub use reassign::statements_for_plan_check as reassign_statements;
 

@@ -29,9 +29,9 @@ use crate::ports::{
 use crate::recovery::{discard_generation, revocation_recorded, Unpublished};
 use crate::replay::ReplayProbe;
 use crate::types::{
-    Body, BridgeError, Bucket, BucketId, ExtentId, GenerationId, GenerationRow, Job, KeyStatus,
-    OutboxStage, Perm, Precondition, PreconditionError, RespBody, S3Request, S3Response, UnixMs,
-    JOB_VERSION,
+    AccessKeyRow, Body, BridgeError, Bucket, BucketId, ExtentId, GenerationId, GenerationRow, Job,
+    KeyStatus, OutboxStage, Perm, Precondition, PreconditionError, RespBody, S3Request, S3Response,
+    UnixMs, JOB_VERSION,
 };
 
 /// Longest accepted origin-form target: a 1024-byte key with every byte
@@ -427,6 +427,103 @@ impl Authority for OneKey {
     }
 }
 
+/// How long a key that verified stays remembered by this isolate.
+const VERIFIED_KEY_MS: i64 = 15 * 60 * 1000;
+/// Keys this isolate remembers as verified.
+const VERIFIED_KEYS: usize = 1024;
+
+/// A key whose signature this isolate verified: its wrapped secret, as
+/// the catalogue held it then, and its principal. The secret stays
+/// wrapped; it is unwrapped per request, like the catalogue's.
+struct VerifiedKey {
+    principal: String,
+    secret_wrapped: Vec<u8>,
+    kek_version: u32,
+    until: i64,
+}
+
+thread_local! {
+    /// Keys that verified here recently ([`remember_verified`]). A read
+    /// whose signature holds under one is the only request whose object
+    /// is looked up before the catalogue's key row is: the object part of
+    /// a lookup never runs for a request whose signature was not checked.
+    static VERIFIED: std::cell::RefCell<std::collections::HashMap<String, VerifiedKey>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
+    VERIFIED.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        if keys.len() >= VERIFIED_KEYS && !keys.contains_key(&row.access_key_id) {
+            keys.clear();
+        }
+        keys.insert(
+            row.access_key_id.clone(),
+            VerifiedKey {
+                principal: row.principal.clone(),
+                secret_wrapped: row.secret_wrapped.clone(),
+                kek_version: row.kek_version,
+                until: now.0.saturating_add(VERIFIED_KEY_MS),
+            },
+        );
+    });
+}
+
+/// The signature check alone, under one secret: authorization is judged
+/// later, from the catalogue's rows.
+struct SignedBy<'a> {
+    akid: &'a str,
+    principal: &'a str,
+    secret: &'a [u8],
+}
+
+impl Authority for SignedBy<'_> {
+    fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
+        (access_key == self.akid).then_some(Credential {
+            secret: self.secret,
+            principal: self.principal,
+        })
+    }
+
+    fn authorize(&self, _principal: &str, _method: &str, _target: &Target) -> bool {
+        true
+    }
+}
+
+/// Whether `req` is signed by `akid` under the secret this isolate last
+/// verified for it. False for a key it does not remember, or remembers
+/// past [`VERIFIED_KEY_MS`].
+fn signed_by_verified<K: Kek>(
+    kek: &K,
+    akid: &str,
+    now: UnixMs,
+    check: impl FnOnce(&SignedBy<'_>) -> bool,
+) -> bool {
+    let known = VERIFIED.with(|keys| {
+        keys.borrow()
+            .get(akid)
+            .filter(|key| now.0 < key.until)
+            .map(|key| {
+                (
+                    key.principal.clone(),
+                    key.secret_wrapped.clone(),
+                    key.kek_version,
+                )
+            })
+    });
+    let Some((principal, wrapped, kek_version)) = known else {
+        return false;
+    };
+    let Ok(secret) = unwrap_secret(kek, kek_version, akid, &wrapped) else {
+        return false;
+    };
+    check(&SignedBy {
+        akid,
+        principal: &principal,
+        secret: &secret,
+    })
+}
+
 /// Internal keys can only authorize a presigned GET of one object.
 fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
@@ -634,6 +731,7 @@ where
         no_bucket: Cell::new(false),
     };
     let mut bucket = None;
+    let mut verified_row = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
@@ -679,11 +777,28 @@ where
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
-            // answered it. A read asks for its object in the same
-            // statement; what is wrong with the object is answered only
-            // once the request is judged.
+            // answered it. A read signed under a secret this isolate
+            // verified asks for its object in the same statement; any
+            // other request reads its object only once it is judged, so
+            // nothing of an object is read for a signature not checked.
+            // What is wrong with the object is answered only once the
+            // request is judged.
             let key = target.key.as_deref().filter(|key| !key.is_empty());
-            match (read, key) {
+            let signed = key.is_some()
+                && read.is_some()
+                && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
+                    verify(
+                        req.method.as_str(),
+                        &target,
+                        &headers,
+                        true,
+                        bridge.clock.now().secs().0,
+                        &policy,
+                        by,
+                    )
+                    .is_ok()
+                });
+            match (read.filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -712,6 +827,7 @@ where
             .key
             .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
+            verified_row = Some(row.clone());
             let secret = unwrap_secret(
                 &bridge.kek,
                 row.kek_version,
@@ -751,6 +867,10 @@ where
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    // Only the row the signature verified under is remembered.
+    if let Some(row) = &verified_row {
+        remember_verified(row, bridge.clock.now());
+    }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
     }

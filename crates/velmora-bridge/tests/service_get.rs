@@ -697,6 +697,43 @@ async fn an_undecodable_generation_does_not_change_a_refusal() {
         .expect_error(500, "InternalError");
 }
 
+/// The extents a read looks up with its generation are a guess at what
+/// the body needs: one that does not decode never answers in place of a
+/// condition or a range the request is judged by.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_extent_does_not_change_a_condition() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "odd", b"odd body")
+        .await
+        .expect(200);
+    let head = rig.head(&signer, BUCKET, "odd").await;
+    let etag = head.expect(200).header("etag").unwrap().to_owned();
+    let inner = &rig.bridge.catalog.sql.inner;
+    let corrupt = inner.fixture(
+        "UPDATE extents SET plain_sha256 = X'0102' WHERE generation_id = \
+           (SELECT generation_id FROM objects WHERE key = ?1)",
+        "UPDATE extents SET plain_sha256 = '\\x0102'::bytea WHERE generation_id = \
+           (SELECT generation_id FROM objects WHERE key = ?1)",
+    );
+    inner
+        .fixture_exec(corrupt, &[SqlValue::Text("odd".into())])
+        .await
+        .unwrap();
+    get(&rig, &signer, "odd", &[("if-none-match", etag.as_str())])
+        .await
+        .expect(304);
+    get(&rig, &signer, "odd", &[("if-match", "\"0000\"")])
+        .await
+        .expect_error(412, "PreconditionFailed");
+    get_range(&rig, &signer, "odd", "bytes=100-200")
+        .await
+        .expect_error(416, "InvalidRange");
+    get(&rig, &signer, "odd", &[])
+        .await
+        .expect_error(500, "InternalError");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn tampered_copy_is_never_served() {
     let rig = rig_selected();

@@ -122,14 +122,31 @@ fn stamped_recently(now: UnixMs, at: i64) -> bool {
     now.within(UnixMs(at), READ_STAMP_MS)
 }
 
+/// Whether this isolate remembers a recent stamp of `extent`, so a read
+/// of it need not stamp it again. Never for a read from a cache copy the
+/// catalogue did not count (`copies`): only its stamp counts that copy.
+fn remembered(now: UnixMs, extent: &ExtentId, from_cache: bool, copies: Option<R2Copies>) -> bool {
+    if from_cache && copies.is_some_and(|copies| !copies.cache) {
+        return false;
+    }
+    STAMPED.with(|memo| {
+        memo.borrow()
+            .get(extent.as_str())
+            .is_some_and(|&at| stamped_recently(now, at))
+    })
+}
+
 /// Records that `extent` served a read, for the eviction order. Best
 /// effort: a failed stamp never fails the read. `from_cache`: the bytes
 /// came from the cache fill; the same write counts a fill that the
-/// catalogue did not know about.
+/// catalogue did not know about. `copies`: what the catalogue counted
+/// when this read planned; a cache copy it did not count is stamped
+/// whatever this isolate remembers, since only the stamp counts it.
 async fn stamp_read<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentId,
     from_cache: bool,
+    copies: Option<R2Copies>,
 ) where
     C: Catalog,
     B: BlobStore,
@@ -142,12 +159,7 @@ async fn stamp_read<C, B, N, J, K, T>(
         return;
     }
     let now = bridge.clock.now();
-    let recent = STAMPED.with(|memo| {
-        memo.borrow()
-            .get(extent.as_str())
-            .is_some_and(|&at| stamped_recently(now, at))
-    });
-    if recent {
+    if remembered(now, extent, from_cache, copies) {
         return;
     }
     let stamped = bridge
@@ -1812,7 +1824,8 @@ where
         };
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
         if !self.no_cold_fill {
-            self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
+            self.wait(stamp_read(bridge, &extent.id, from_cache, piece.copies))
+                .await;
         }
         Ok(held)
     }
@@ -2137,7 +2150,7 @@ where
                             let item = retain(&room, work, plain)
                                 .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                             self.read_turn = None;
-                            stamp_read(bridge, &extent.id, true).await;
+                            stamp_read(bridge, &extent.id, true, piece.copies).await;
                             return Ok(Prepared::Warm(item));
                         }
                         work
@@ -2380,6 +2393,31 @@ mod tests {
         assert!(stamped_recently(now, now.0 - (READ_STAMP_MS - 1)));
         assert!(!stamped_recently(now, now.0 - READ_STAMP_MS));
         assert!(!stamped_recently(now, now.0 + READ_STAMP_MS));
+    }
+
+    /// A stamp this isolate remembers, from its own write or from a
+    /// lookup, spares a read its stamp, but not a read from a cache copy
+    /// the catalogue does not count: that stamp is what counts the copy.
+    #[test]
+    fn a_remembered_stamp_never_skips_counting_a_cache_copy() {
+        let now = UnixMs(10_000_000);
+        let extent = ExtentId::new("ext-remembered".to_owned());
+        STAMPED.with(|memo| {
+            memo.borrow_mut()
+                .insert(extent.as_str().to_owned(), now.0 - 1_000)
+        });
+        let counted = |cache| {
+            Some(R2Copies {
+                cache,
+                safety: true,
+            })
+        };
+        assert!(remembered(now, &extent, false, counted(false)));
+        assert!(remembered(now, &extent, true, counted(true)));
+        assert!(remembered(now, &extent, true, None));
+        assert!(!remembered(now, &extent, true, counted(false)));
+        let other = ExtentId::new("ext-other".to_owned());
+        assert!(!remembered(now, &other, false, counted(true)));
     }
 
     /// Polls `stream` once for its next item.

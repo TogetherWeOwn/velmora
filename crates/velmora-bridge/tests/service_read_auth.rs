@@ -600,3 +600,43 @@ async fn a_chunked_upload_is_signed_and_read_back() {
         .await
         .expect_error(403, "SignatureDoesNotMatch");
 }
+
+/// Text only the one-statement read lookup has.
+const READ_LOOKUP: &str = "THEN g.id END AS xid";
+
+/// The object part of the one-statement lookup runs only for a request
+/// signed under a secret that verified before: a request whose signature
+/// does not hold reads its key, bucket and grant and nothing of an
+/// object, even once the key served requests, so its answer and its cost
+/// tell nothing of what the bucket holds.
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_of_an_object_is_read_for_a_signature_not_checked() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    // The upload verified the key here.
+    rig.put(&signer, BUCKET, "k", b"the stored body")
+        .await
+        .expect(200);
+    let forged = Signer {
+        akid: signer.akid.clone(),
+        secret: "not-the-secret-not-the-secret-000".into(),
+        region: signer.region.clone(),
+    };
+    let object = path(BUCKET, "k");
+    let trip = |on: bool| {
+        *rig.bridge.catalog.sql.fail_matching.borrow_mut() = on.then_some((READ_LOOKUP, 0));
+    };
+    trip(true);
+    for method in [Method::Get, Method::Head] {
+        let resp = rig
+            .call(&forged, method.clone(), &object, &[], &[], b"")
+            .await;
+        assert_eq!(resp.status, 403, "{method:?}");
+    }
+    // A request the key signs takes the one statement (and the tripwire).
+    let resp = rig.call(&signer, Method::Get, &object, &[], &[], b"").await;
+    assert_eq!(resp.status, 500);
+    trip(false);
+    let resp = rig.call(&signer, Method::Get, &object, &[], &[], b"").await;
+    assert_eq!(resp.expect(200).body, b"the stored body");
+}

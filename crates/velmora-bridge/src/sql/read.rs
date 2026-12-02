@@ -19,7 +19,7 @@ use super::objects::{
 };
 use super::SqlCatalog;
 use crate::ports::{LiveRead, ReadExtent, ReadLookup, ReadQuery, ReadWindow, Row, Sql, SqlValue};
-use crate::types::{BridgeError, Bucket, BucketId, GenerationId, GenerationRow, Result};
+use crate::types::{BridgeError, Bucket, BucketId, GenerationId, GenerationRow, KeyStatus, Result};
 
 /// Columns of a generation row.
 const GENERATION_WIDTH: usize = 12;
@@ -39,7 +39,8 @@ fn bad(what: &'static str) -> BridgeError {
 }
 
 /// The live generation of `?3` in the bucket named `?2`, for an active
-/// key `?1` with a grant on it, with the window `[ws, we)` the extents
+/// key `?1` with a grant on it and the same owner (the isolation rule,
+/// `service::common::owned_by`), with the window `[ws, we)` the extents
 /// are read for: `?4` its start (the length of a tail when `?6` is 1),
 /// `?5` its end, both cut at the size of the object.
 macro_rules! live {
@@ -51,24 +52,31 @@ macro_rules! live {
             $greatest,
             "(g.size - ?4, 0) ELSE ?4 END AS ws, ",
             $least,
-            "(?5, g.size) AS we \
+            "(?5, g.size) AS we, \
+             CASE WHEN ?8 = 1 AND ",
+            $least,
+            "(?5, g.size) - CASE WHEN ?6 = 1 THEN ",
+            $greatest,
+            "(g.size - ?4, 0) ELSE ?4 END BETWEEN 1 AND ?7 \
+             THEN g.id END AS xid \
              FROM access_keys k \
                JOIN buckets b ON b.name = ?2 \
                JOIN grants gr ON gr.access_key_id = k.access_key_id AND gr.bucket_id = b.id \
                JOIN objects o ON o.bucket_id = b.id AND o.key = ?3 \
                JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
-             WHERE k.access_key_id = ?1 AND k.status = 'active' AND ?2 <> '')"
+             WHERE k.access_key_id = ?1 AND k.status = 'active' AND ?2 <> '' \
+               AND b.owner = k.principal)"
         )
     };
 }
 
-/// The extents of generation `g` between the two bisections, as
-/// `EXTENTS_IN` selects them; `$when` adds to the join condition.
+/// The extents of generation `$gen` between the two bisections, as
+/// `EXTENTS_IN` selects them.
 macro_rules! extents_join {
-    ($greatest:literal, $when:literal) => {
+    ($greatest:literal, $gen:literal) => {
         concat!(
-            " LEFT JOIN generation_extents ge ON ge.generation_id = g.id",
-            $when,
+            " LEFT JOIN generation_extents ge ON ge.generation_id = ",
+            $gen,
             " AND ge.seq >= (SELECT ",
             $greatest,
             "(lo, 0) FROM first_ref WHERE hi - lo <= 1) \
@@ -89,7 +97,9 @@ macro_rules! extent_cols_of_read {
 
 /// `?1` key id, `?2` bucket name, `?3` object key, `?4`..`?6` the window
 /// (see `live!`), `?7` the longest window that brings extents, `?8` 1
-/// to ask for them.
+/// to ask for them. Both bisections and the extent join run on `xid`,
+/// which is NULL unless extents are asked for and the window is within
+/// `?7`: a window past the fan-out size reads no extent reference.
 macro_rules! lookup_sql {
     ($greatest:literal, $least:literal, $seed:literal) => {
         concat!(
@@ -101,7 +111,7 @@ macro_rules! lookup_sql {
                 "<=",
                 "(SELECT ws FROM live)",
                 $seed,
-                "(SELECT id FROM live)"
+                "(SELECT xid FROM live)"
             ),
             ", ",
             bisect!(
@@ -109,7 +119,7 @@ macro_rules! lookup_sql {
                 "<",
                 "(SELECT we FROM live)",
                 $seed,
-                "(SELECT id FROM live)"
+                "(SELECT xid FROM live)"
             ),
             " SELECT ",
             authority_cols!(),
@@ -120,7 +130,7 @@ macro_rules! lookup_sql {
             " FROM ",
             authority_from!(),
             " LEFT JOIN live g ON 1 = 1",
-            extents_join!($greatest, " AND ?8 = 1 AND g.we - g.ws BETWEEN 1 AND ?7"),
+            extents_join!($greatest, "g.xid"),
             " ORDER BY ge.seq"
         )
     };
@@ -140,7 +150,7 @@ macro_rules! pinned_sql {
                b.created_at, ",
             extent_cols_of_read!(),
             " FROM generations g JOIN buckets b ON b.id = g.bucket_id",
-            extents_join!($greatest, ""),
+            extents_join!($greatest, "g.id"),
             " WHERE g.id = ?1 AND g.bucket_id = ?2 ORDER BY ge.seq"
         )
     };
@@ -234,10 +244,19 @@ pub(super) async fn read_lookup<S: Sql>(
     let mut first = rows[0].clone();
     let rest = first.split_off(AUTHORITY_WIDTH);
     let authority = authority_row(first)?;
-    let granted = authority.key.is_some() && authority.bucket.is_some() && authority.perm.is_some();
+    // As the statement joins the object: an active key with a grant on a
+    // bucket of its own principal.
+    let granted = match (&authority.key, &authority.bucket) {
+        (Some(key), Some(bucket)) => {
+            key.status == KeyStatus::Active
+                && authority.perm.is_some()
+                && bucket.owner == key.principal
+        }
+        _ => false,
+    };
     let generation = rest[..GENERATION_WIDTH].to_vec();
     if !granted {
-        // Nothing of the object is joined without the grant; anything
+        // Nothing of the object is joined otherwise; anything
         // else is a statement that does not do what it says.
         if rows.len() != 1 || present(&generation, 0) || present(&rest, GENERATION_WIDTH) {
             return Err(bad("rows"));
@@ -260,9 +279,12 @@ pub(super) async fn read_lookup<S: Sql>(
         for row in &mut rows {
             row.drain(..AUTHORITY_WIDTH + GENERATION_WIDTH);
         }
+        // The extents are a guess at what the body needs: one that does
+        // not decode is read again by the plan, after the conditions and
+        // the range were judged, so it never answers in their place.
         Ok(LiveRead {
             generation: Some(generation),
-            extents: extents(rows, 0)?,
+            extents: extents(rows, 0).unwrap_or_default(),
         })
     })();
     Ok(ReadLookup {
