@@ -1,5 +1,12 @@
 //! Account catalogue; not used by the S3 or operator request paths.
 
+use velmora_mgmt_types::{
+    ids::{
+        valid_smoke_tenant_id, valid_smoke_tenant_ref, SMOKE_TENANT_ID_PREFIX, SMOKE_TENANT_PREFIX,
+    },
+    wire::SmokeTenantCounts,
+};
+
 use super::auth::bucket_row;
 use super::objects::{ms, text, Cols};
 use super::SqlCatalog;
@@ -9,7 +16,7 @@ use crate::tenancy::{
     check_token_class, DisableRecorded, TenantRecorded,
 };
 use crate::types::{
-    BridgeError, Bucket, Result, Tenant, TenantCreate, TenantState, TenantSuspensionMode,
+    BridgeError, Bucket, Result, Tenant, TenantCreate, TenantState, TenantSuspensionMode, UnixMs,
 };
 
 fn tenant_row(row: Row) -> Result<Tenant> {
@@ -76,6 +83,66 @@ pub(super) async fn tenant_create<S: Sql>(
             ))
         }
     })
+}
+
+impl<S: Sql> SqlCatalog<S> {
+    pub(crate) async fn smoke_tenant_create(
+        &self,
+        external_ref: &str,
+        now: UnixMs,
+    ) -> Result<TenantCreate> {
+        let id = smoke_tenant_id(external_ref)?;
+        let rows = self
+            .sql
+            .exec(
+                SMOKE_TENANT_CREATE,
+                &[text(&id), text(external_ref), ms(now)],
+            )
+            .await?;
+        let tenant = smoke_tenant_get(self, &id)
+            .await?
+            .ok_or(BridgeError::Invalid("smoke tenant missing after create"))?;
+        match rows {
+            0 => Ok(TenantCreate::Existing(tenant)),
+            1 => Ok(TenantCreate::Created(tenant)),
+            _ => Err(BridgeError::Invalid("smoke tenant insert count")),
+        }
+    }
+
+    pub(crate) async fn smoke_tenant_erase(&self, external_ref: &str) -> Result<SmokeTenantCounts> {
+        let id = smoke_tenant_id(external_ref)?;
+        let rows = self
+            .sql
+            .exec(SMOKE_TENANT_ERASE, &[text(&id), text(external_ref)])
+            .await?;
+        match rows {
+            0 | 1 => Ok(SmokeTenantCounts {
+                before: rows as u8,
+                after: u8::from(smoke_tenant_get(self, &id).await?.is_some()),
+            }),
+            _ => Err(BridgeError::Invalid("smoke tenant erase count")),
+        }
+    }
+}
+
+fn smoke_tenant_id(external_ref: &str) -> Result<String> {
+    if !valid_smoke_tenant_ref(external_ref) {
+        return Err(BridgeError::Invalid("invalid smoke tenant reference"));
+    }
+    Ok(format!(
+        "{SMOKE_TENANT_ID_PREFIX}{}",
+        &external_ref[SMOKE_TENANT_PREFIX.len()..]
+    ))
+}
+
+pub(super) async fn smoke_tenant_get<S: Sql>(
+    catalogue: &SqlCatalog<S>,
+    id: &str,
+) -> Result<Option<Tenant>> {
+    if !valid_smoke_tenant_id(id) {
+        return Err(BridgeError::Invalid("invalid smoke tenant id"));
+    }
+    tenant_lookup(catalogue, SMOKE_TENANT_GET, id).await
 }
 
 pub(super) async fn tenant_get<S: Sql>(
@@ -213,6 +280,13 @@ pub(super) async fn mgmt_token_disable<S: Sql>(
     Ok(())
 }
 
+const SMOKE_TENANT_CREATE: &str = "INSERT INTO smoke_tenants (id, external_ref, created_at_ms)
+     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING";
+const SMOKE_TENANT_GET: &str =
+    "SELECT id, external_ref, 'active', NULL, NULL, created_at_ms, created_at_ms
+     FROM smoke_tenants WHERE id = ?1";
+const SMOKE_TENANT_ERASE: &str = "DELETE FROM smoke_tenants WHERE id = ?1 AND external_ref = ?2";
+
 const TENANT_CREATE: &str =
     "INSERT INTO tenants (id, external_ref, display_name, created_at_ms, updated_at_ms) \
      VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT DO NOTHING";
@@ -244,6 +318,9 @@ const TOKEN_DISABLE: &str =
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     super::pg_manifest(&[
+        (SMOKE_TENANT_CREATE, "TTI"),
+        (SMOKE_TENANT_GET, "T"),
+        (SMOKE_TENANT_ERASE, "TT"),
         (TENANT_CREATE, "TTTI"),
         (TENANT_GET, "T"),
         (TENANT_BY_EXTERNAL_REF, "T"),

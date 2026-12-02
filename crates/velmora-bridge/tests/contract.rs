@@ -1588,6 +1588,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "scan_cursors",
             "scrub_copies",
             "scrub_state",
+            "smoke_tenants",
             "tenants",
             "tx_closed",
             "tx_guard",
@@ -1646,6 +1647,8 @@ async fn ddl_applies_cleanly_with_fixed_times() {
          vec![text("x_3"), text("w_1"), SqlValue::Null, text("open"), t.clone()]),
         ("INSERT INTO bucket_cors(bucket_id,doc,doc_sha256,rules,updated_at_ms) VALUES (?1,?2,?3,?4,?5)",
          vec![text("b_1"), text("<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"), text(&"0".repeat(64)), i(1), t.clone()]),
+        ("INSERT INTO smoke_tenants(id,external_ref,created_at_ms) VALUES (?1,?2,?3)",
+         vec![text("t_smoke_0123456789abcdefghjkmnpqrs"), text("smoke-ws_0123456789abcdefghjkmnpqrs"), t.clone()]),
         ("INSERT INTO tenants(id,external_ref,created_at_ms,updated_at_ms) VALUES (?1,?2,?3,?4)",
          vec![text("t_1111111111111111"), text("ws_1"), t.clone(), t.clone()]),
         ("INSERT INTO mgmt_tokens_disabled(token_sha256,token_class,disabled_at_ms,reason) VALUES (?1,?2,?3,?4)",
@@ -1702,6 +1705,14 @@ async fn ddl_applies_cleanly_with_fixed_times() {
         .await
         .unwrap();
     assert_eq!(tenant_times, vec![vec![t.clone(), t.clone()]]);
+    let smoke_time = db
+        .query(
+            "SELECT created_at_ms FROM smoke_tenants WHERE id = ?1",
+            &[text("t_smoke_0123456789abcdefghjkmnpqrs")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(smoke_time, vec![vec![t.clone()]]);
     let disable_time = db
         .query(
             "SELECT disabled_at_ms FROM mgmt_tokens_disabled WHERE token_sha256 = ?1",

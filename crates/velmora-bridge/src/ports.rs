@@ -826,6 +826,11 @@ pub trait Catalog {
     ) -> Result<Option<crate::types::TenantCreate>>;
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>>;
+    /// Smoke rows are only visible to the authenticated management gate.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn smoke_tenant_get(&self, _id: &str) -> Result<Option<crate::types::Tenant>> {
+        Ok(None)
+    }
     #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_by_external_ref(
         &self,

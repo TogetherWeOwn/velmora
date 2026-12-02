@@ -38,7 +38,7 @@
 //! class, so the plane's `insufficient_scope` is always a `kofra-api`
 //! fault.
 
-use crate::ids::{valid_bucket_id, valid_key_id, valid_tenant_id};
+use crate::ids::{valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id};
 
 /// The prefix of every path of the plane.
 pub const PREFIX: &str = "/v1";
@@ -53,13 +53,16 @@ pub const NOT_SERVED: &[(&str, &str)] = &[
     ("GET", "/v1/tenants/{t}/events"),
 ];
 
+/// Deletes an isolated release smoke tenant by its external reference.
+pub const SMOKE_TENANT_ERASE: &str = "/v1/smoke-tenants/erase";
+
 pub fn tenants() -> String {
     format!("{PREFIX}/tenants")
 }
 
-/// `/v1/tenants/{t}` and `rest`, for a tenant id of its form.
+/// `/v1/tenants/{t}` and `rest`, for an ordinary or smoke tenant ID.
 fn under(t: &str, rest: &str) -> Option<String> {
-    valid_tenant_id(t).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
+    (valid_tenant_id(t) || valid_smoke_tenant_id(t)).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
 }
 
 pub fn tenant(t: &str) -> Option<String> {
@@ -150,6 +153,10 @@ mod tests {
         assert_eq!(bucket(t, "b_00aa11bb22cc33dd/../x"), None);
         assert_eq!(tenant("t_0000000000000000"), None);
         assert_eq!(tenant("../x"), None);
+        let smoke = "t_smoke_0123456789abcdefghjkmnpqrs";
+        assert_eq!(usage(smoke), Some(format!("/v1/tenants/{smoke}/usage")));
+        assert_eq!(usage("t_smoke_0123456789abcdefghjkmnpqrU"), None);
+        assert_eq!(usage("t_smoke_0123456789abcdefghjkmnpqrs/x"), None);
         assert_eq!(events("t_1A2B3C4D5E6F7A8B"), None);
     }
 }

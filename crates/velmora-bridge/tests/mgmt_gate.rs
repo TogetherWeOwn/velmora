@@ -16,7 +16,7 @@ use velmora_bridge::mgmt::gate::{
     self, admit, Admitted, Answer, MgmtConfig, Plane, Served, CLOSED_RETRY_AFTER_SECS,
     MAX_TARGET_BYTES, NOT_NOW_RETRY_AFTER_SECS, RETRY_AFTER_SECS, SWITCH,
 };
-use velmora_bridge::mgmt::route::{Call, SERVED};
+use velmora_bridge::mgmt::route::SERVED;
 use velmora_bridge::mgmt::token::{Scope, TokenClass, CONFIRMED_HASHES, STANDARD_HASHES};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::tenancy::{create_tenant, disable_management_token, disable_record_key};
@@ -603,7 +603,7 @@ async fn a_valid_acting_ref_on_a_write_to_an_active_tenant_passes() {
     let fx = fx().await;
     for (method, template) in SERVED.iter().filter(|(m, _)| *m != "GET") {
         let got = admitted(call(method, fx.path(template)).admit(&fx).await);
-        if got.call == Call::TenantCreate {
+        if got.call.tenant().is_none() {
             assert!(got.tenant.is_none());
         } else {
             assert_eq!(got.tenant.as_ref().unwrap().id, fx.tenant);
@@ -799,6 +799,7 @@ macro_rules! body_tests {
 
 body_tests! {
     array_body_on_tenant_create: "POST" "/v1/tenants",
+    array_body_on_smoke_erase: "POST" "/v1/smoke-tenants/erase",
     array_body_on_bucket_create: "POST" "/v1/tenants/{t}/buckets",
     array_body_on_key_create: "POST" "/v1/tenants/{t}/keys",
     array_body_on_key_update: "PATCH" "/v1/tenants/{t}/keys/{k}",
@@ -1043,6 +1044,7 @@ async fn a_covered_write_without_an_idempotency_key_is_refused() {
         covered,
         [
             ("POST", "/v1/tenants"),
+            ("POST", "/v1/smoke-tenants/erase"),
             ("POST", "/v1/tenants/{t}/buckets"),
             ("DELETE", "/v1/tenants/{t}/buckets/{b}"),
             ("POST", "/v1/tenants/{t}/keys"),
