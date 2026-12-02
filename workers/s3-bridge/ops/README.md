@@ -2335,12 +2335,12 @@ closed UTC window. The Worker emits these independently of
 | `get.r2.v1` | `front` or `part` | Doubles 1–8 are GET, HEAD, PUT, LIST attempts, each as a CACHE/SAFETY pair. Doubles 9–16 pair fully read ciphertext bytes, requested range bytes, missing GET results and GET errors by tier. Doubles 17–18 count pieces discarded while waiting for the client and repeat provider fetches. |
 | `get.body.v1` | `full` or `range` | Doubles 1–3 are streamed plaintext bytes, declared plaintext bytes and fan-out child retries at the external response. Partial and canceled transfers contribute the bytes handed to the stream. |
 
-For a GET body that ends with a read error after the first piece,
-`get.body_error.v1` records the route (`front` or `part`) in `blob2`,
-the failure stage in `blob3`, and the error class in `blob4`. The point
-contains no request identifiers or provider messages. Failures before
-the first piece are recorded through the HTTP response metrics, and
-canceling a body alone emits no body error point.
+When a direct GET stream or a fan-out child stream ends with a read error
+after the first piece, `get.body_error.v1` records the route (`front` or
+`part`) in `blob2`, the failure stage in `blob3`, and the error class in
+`blob4`. The point contains no request identifiers or provider messages.
+Failures before the first piece are recorded through the HTTP response
+metrics, and canceling a body alone emits no body error point.
 
 Add attempts from both R2 sources, including failed child invocations.
 For Standard R2, multiply PUTs and LISTs per GB by $0.0045, and GETs
