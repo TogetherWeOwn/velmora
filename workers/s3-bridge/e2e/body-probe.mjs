@@ -35,8 +35,11 @@ export default class extends Bridge {
     if (mode === "disconnect") {
       const kind = new URL(request.url).searchParams.has("uploadId") ? "part" : "object";
       tapReader(request.body, {
-        read(view) {
-          if (view.byteOffset > 0) console.log(`BYOB probe: ${kind} fill pending`);
+        read(view, minimum) {
+          // The client sends 4096 bytes and keeps the connection open.
+          if (view.byteOffset > 0 || minimum > 4096) {
+            console.log(`BYOB probe: ${kind} fill pending`);
+          }
         },
         cancel() {
           console.log(`BYOB probe: ${kind} reader cancelled`);
@@ -106,10 +109,15 @@ function tapReader(stream, hooks) {
     const reader = getReader.call(this, options);
     if (options?.mode !== "byob") return reader;
     const read = reader.read;
+    const readAtLeast = reader.readAtLeast;
     const cancel = reader.cancel;
     reader.read = function (view) {
-      hooks.read?.(view);
+      hooks.read?.(view, 1);
       return read.call(this, view);
+    };
+    reader.readAtLeast = function (minimum, view) {
+      hooks.read?.(view, minimum);
+      return readAtLeast.call(this, minimum, view);
     };
     reader.cancel = function () {
       const result = cancel.call(this);
