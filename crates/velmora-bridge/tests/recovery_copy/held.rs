@@ -73,12 +73,64 @@ async fn held_generation_is_retried_next_pass_after_leaving_the_fresh_window() {
     assert_eq!(time_at(&w, WANT_KEY).await, None);
 
     let plan = "m/art/x_held";
-    w.record(plan, b"new plan").await;
+    w.posted("x_held").await;
     let next = UnixMs(NOW + PASS_INTERVAL_MS);
     w.clock.set(next);
     pass(&w, next).await;
     assert!(put_at(w.e2, plan).unwrap() < put_at(w.e2, &key).unwrap());
     assert!(!held_map(&w).await.contains_key(&held_key));
+}
+
+/// A held generation whose plan is not written is not read again, nor
+/// is its plan looked for here, while the plan is not over there. Its
+/// hint sends the plan, and the next pass sends the generation after it.
+#[tokio::test(flavor = "current_thread")]
+async fn held_generation_waits_over_there_without_reading_the_safety_bucket() {
+    let w = World::with_parallel_fresh(true);
+    let key = generation(FRESH_MS - PASS_INTERVAL_MS + 1, "_wait");
+    w.generation(&key, &["x_wait"]).await;
+    let now = UnixMs(NOW);
+    rest(&w, now).await;
+    pass(&w, now).await;
+    let map = held_map(&w).await;
+    assert!(map.contains_key(&held(&key).0));
+    assert_eq!(map.get(&format!("w:{key}\nm/art/x_wait")), Some(&0));
+
+    for k in 1..=8 {
+        let at = UnixMs(NOW + k * PASS_INTERVAL_MS);
+        rest(&w, at).await;
+        let reads = Reads(&w.safety, RefCell::default());
+        let copier = Copier {
+            safety: &reads,
+            kek: &w.kek,
+            clock: &w.clock,
+            remote: &w.remote,
+            maintenance: Maintenance::Off,
+        };
+        let (mut cursor, mut waits) = (String::new(), 0);
+        loop {
+            let (outcome, report) = copier.run_job_report(&w.jobs, at, &cursor).await;
+            assert_eq!((outcome, report.error), (JobOutcome::Ack, None));
+            waits += report.timing.plan_waits;
+            match w.jobs.take().pop().map(|queued| queued.job) {
+                Some(Job::RecoveryCopy { cursor: next, .. }) => cursor = next,
+                Some(other) => panic!("{other:?}"),
+                None => break,
+            }
+        }
+        assert_eq!(waits, 1, "pass {k}");
+        assert_eq!(reads.of("m/"), Vec::<String>::new(), "pass {k}");
+        assert!(w.e2.get(&key).is_none());
+    }
+
+    w.posted("x_wait").await;
+    let at = UnixMs(NOW + 9 * PASS_INTERVAL_MS);
+    rest(&w, at).await;
+    pass(&w, at).await;
+    let plan = put_at(w.e2, "m/art/x_wait").unwrap();
+    assert!(plan < put_at(w.e2, &key).unwrap());
+    let map = held_map(&w).await;
+    assert!(map.keys().all(|entry| !entry.contains(&key)), "{map:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -95,7 +147,8 @@ async fn destination_change_rechecks_held_prefix_before_publishing() {
         pass(&w, now).await;
         assert!(w.e2.get(first).is_some() && w.e2.get(&key).is_none());
         let mut previous = held_map(&w).await;
-        assert_eq!(previous.get(&key), Some(&1));
+        // One plan is over there, and it waits for the second.
+        assert_eq!(previous.get(&format!("w:{key}\n{second}")), Some(&1));
         assert!(previous.contains_key(&held(&key).0));
 
         // Simulate a new empty destination with progress saved at a different
@@ -425,4 +478,50 @@ async fn held_slice_rotates_with_an_oversized_head_and_leaves_room_for_fresh_wor
     }
     assert!(w.e2.get(oversized).is_some());
     assert!(keys.iter().all(|key| w.safety.gets_under(key) > 0));
+}
+
+/// In the opt-in sweep a held record keeps its wait beside its hold: more
+/// held records than half the bound all keep both.
+#[tokio::test(flavor = "current_thread")]
+async fn every_held_record_keeps_its_wait_beside_its_hold() {
+    let w = World::with_parallel_fresh(true);
+    let many = SWEEP_RECORDS * 3 / 5;
+    for g in 0..many {
+        let key = generation(2 * MIN_AGE_MS, &format!("_{g:04}"));
+        w.generation(&key, &[&format!("x_{g:04}")]).await;
+    }
+    w.pass().await;
+    let map = held_map(&w).await;
+    let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
+    assert_eq!((count("h:"), count("w:")), (many, many));
+
+    // Read again by the next pass, the marker keeps them all.
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    let reads = Reads(&w.safety, RefCell::default());
+    reads.pass(&w).await;
+    assert_eq!(reads.of("m/g_"), Vec::<String>::new());
+    let map = held_map(&w).await;
+    let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
+    assert_eq!((count("h:"), count("w:")), (many, many));
+}
+
+/// A marker with many waits for one record keeps only its first: they do
+/// not ride on its hold's slot past the bound.
+#[tokio::test(flavor = "current_thread")]
+async fn only_one_wait_of_a_record_is_believed() {
+    let w = World::with_parallel_fresh(true);
+    let key = generation(FRESH_MS + PASS_INTERVAL_MS, "_dup");
+    w.generation(&key, &["x_dup"]).await;
+    let mut marker: BTreeMap<String, u32> = (0..2_001)
+        .map(|i| (format!("w:{key}\nm/art/x_{i:05}"), 0))
+        .collect();
+    marker.insert(held(&key).0, held(&key).1);
+    marker.insert(format!("d:{}", w.remote.place()), 0);
+    save_held(&w, marker).await;
+    let now = UnixMs(NOW);
+    rest(&w, now).await;
+    pass(&w, now).await;
+    let map = held_map(&w).await;
+    let waits: Vec<_> = map.keys().filter(|k| k.starts_with("w:")).collect();
+    assert_eq!(waits.len(), 1, "{waits:?}");
 }

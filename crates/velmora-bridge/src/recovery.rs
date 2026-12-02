@@ -364,12 +364,16 @@ pub fn plan_keys(plain: &[u8], layout: &Layout) -> Option<Vec<String>> {
 /// The blob key of the article plan of the extent a record names `id`,
 /// as `layout` names it. `None` = `id` is not an extent id.
 fn plan_key(id: &str, layout: &Layout) -> Option<String> {
-    id.strip_prefix("x_")
-        .is_some_and(|rest| {
-            (1..=64).contains(&rest.len())
-                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-        .then(|| format!("{}{ARTICLE_NAME}{id}", layout.root))
+    extent_plan_id(id).then(|| format!("{}{ARTICLE_NAME}{id}", layout.root))
+}
+
+/// Whether `id` is an extent id a generation record can name: only
+/// such an extent has an article plan that a record waits for.
+pub fn extent_plan_id(id: &str) -> bool {
+    id.strip_prefix("x_").is_some_and(|rest| {
+        (1..=64).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 
 /// The blob keys of the article plans of `extents`, the extents of one

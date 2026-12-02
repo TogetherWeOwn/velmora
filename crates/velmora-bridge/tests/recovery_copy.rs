@@ -1124,6 +1124,15 @@ impl World {
     }
 
     /// A whole pass, job after job. Returns the counts summed.
+    /// The extent is posted: its article plan is written, and its hint
+    /// runs, as the queue runs it after the post job.
+    async fn posted(&self, extent: &str) {
+        self.record(&format!("m/art/{extent}"), b"plan").await;
+        let (pass, cursor) = hint_for(self, extent);
+        let (outcome, _, why) = self.copier().run_job(&self.jobs, pass, &cursor).await;
+        assert_eq!((outcome, why), (JobOutcome::Ack, None));
+    }
+
     async fn pass(&self) -> CopyCounts {
         let mut total = CopyCounts::default();
         let pass = self.clock.now();
@@ -2129,9 +2138,11 @@ async fn pass_is_idempotent_second_pass_copies_nothing() {
     assert_eq!(w.e2.count("GET "), lists + 10);
     assert_eq!(w.e2.count("HEAD "), 7);
     // MemBlobStore lists by reading (the port's default). What is
-    // saved of the walk is asked for by its size first, and nothing of
-    // it is there (this pass saves none): no read of it.
-    assert_eq!(w.safety.gets(), gets + 7);
+    // saved of the walk is asked for in one request that gives its size
+    // with its bytes; nothing of it is there (this pass saves none), so
+    // each of the five marks is one request: the walk's place, end,
+    // start and store, and the end of the last sweep.
+    assert_eq!(w.safety.gets(), gets + 7 + 5);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3121,7 +3132,8 @@ async fn a_backfill_longer_than_a_pass_reaches_every_key_and_new_ones_first() {
 
 /// A fresh generation record goes after the article plans it names.
 /// While one of them is not written, the record is held back and
-/// counted; the pass after the plan appears sends both, plan first.
+/// counted; the pass after the plan is posted (and its hint sent it)
+/// sends the record, plan first.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_generation_record_is_sent_after_its_article_plans() {
     let w = World::new();
@@ -3136,10 +3148,10 @@ async fn a_fresh_generation_record_is_sent_after_its_article_plans() {
     assert_eq!((counts.records, counts.same), (2, 1));
     assert!(w.e2.get(&key).is_none() && w.e2.get("m/art/x_1").is_some());
 
-    w.record("m/art/x_2", b"plan").await;
+    w.posted("x_2").await;
     w.clock.advance_ms(PASS_INTERVAL_MS);
     let counts = w.pass().await;
-    assert_eq!((counts.pending, counts.copied), (0, 2));
+    assert_eq!((counts.pending, counts.copied), (0, 1));
     assert_eq!(w.e2.get(&key), Some(sealed));
     assert!(put_at(w.e2, "m/art/x_2") < put_at(w.e2, &key));
     // Each plan was sent once.
@@ -3790,38 +3802,90 @@ async fn a_record_held_back_goes_on_after_the_plans_that_are_over_there() {
     let counts = w.pass().await;
     assert_eq!((counts.pending, counts.failed), (1, 0));
     assert_eq!(put_at(w.e2, &key), None);
-    assert_eq!(known(&w).await, format!("{{\"{key}\":260}}"));
+    let waits = format!("{{\"w:{key}\\nm/art/x_0260\":260}}");
+    assert_eq!(known(&w).await, waits);
     assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0000"), 2);
     assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0259"), 2);
     // Nothing behind the missing plan was asked for by the sweep; the
     // walk sent those (it does not ask first).
     assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0261"), 1);
 
-    // The next pass asks for none of the 260 again: only for the rest
-    // of the six that the missing one is in.
+    // The next pass reads nothing of the record here, nor any of its
+    // plans: it asks the store over there whether the missing plan has
+    // come, under either name.
     w.clock.advance_ms(PASS_INTERVAL_MS);
     w.e2.log.borrow_mut().clear();
-    let counts = w.pass().await;
+    let reads = Reads(&w.safety, RefCell::default());
+    let counts = reads.pass(&w).await;
     assert_eq!((counts.pending, counts.copied), (1, 0));
+    assert_eq!(reads.of("m/"), Vec::<String>::new());
     let asked: Vec<String> = (w.e2.log.borrow().iter())
         .filter(|l| !l.starts_with("GET "))
         .cloned()
         .collect();
-    let rest: Vec<String> = (261..266).map(|i| format!("HEAD m/art/x_{i:04}")).collect();
-    assert_eq!(asked, rest);
-    assert_eq!(known(&w).await, format!("{{\"{key}\":260}}"));
+    let other = "m/x/t_0000000000000000/art/x_0260";
+    assert_eq!(
+        asked,
+        ["HEAD m/art/x_0260".to_string(), format!("HEAD {other}")]
+    );
+    assert_eq!(known(&w).await, waits);
 
-    // The plan is written: it is sent, the rest is found, the record
-    // goes last, and nothing is kept of it.
+    // Written, but its hint is lost: the sweep does not read the record
+    // or look for the plan here. The walk copies the plan (it runs in
+    // every pass of this test).
     w.record("m/art/x_0260", b"plan").await;
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    let reads = Reads(&w.safety, RefCell::default());
+    let counts = reads.pass(&w).await;
+    assert_eq!((counts.pending, counts.copied), (1, 1));
+    // The walk's read of the plan, to send it: nothing else.
+    assert_eq!(reads.of("m/"), ["m/art/x_0260"]);
+    assert!(w.e2.get("m/art/x_0260").is_some());
+
+    // The next pass finds it over there: it reads the record, finds the
+    // rest, the record goes last, and nothing is kept of it.
     w.clock.advance_ms(PASS_INTERVAL_MS);
     w.e2.log.borrow_mut().clear();
     let counts = w.pass().await;
-    assert_eq!((counts.pending, counts.copied), (0, 2));
+    assert_eq!((counts.pending, counts.copied), (0, 1));
     assert_eq!(w.e2.get(&key), Some(sealed));
     assert!(put_at(w.e2, "m/art/x_0260") < put_at(w.e2, &key));
     assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0259"), 0);
     assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0261"), 1);
+    assert_eq!(known(&w).await, "{}");
+}
+
+/// When the wait is over but the record cannot be sent, what was counted
+/// is kept: the next pass does not check those plans again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_that_ends_in_a_failed_send_keeps_its_count() {
+    let w = World::new();
+    let key = generation(600_000, "_a");
+    let ids: Vec<String> = (0..300).map(|i| format!("x_{i:04}")).collect();
+    for id in ids.iter().filter(|id| *id != "x_0260") {
+        w.record(&format!("m/art/{id}"), b"plan").await;
+    }
+    let names: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let sealed = w.generation(&key, &names).await;
+    w.pass().await;
+    assert_eq!(
+        known(&w).await,
+        format!("{{\"w:{key}\\nm/art/x_0260\":260}}")
+    );
+
+    w.posted("x_0260").await;
+    w.e2.put_500_keys.borrow_mut().push(key.clone());
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    w.pass().await;
+    assert_eq!(w.e2.get(&key), None);
+    assert_eq!(known(&w).await, format!("{{\"{key}\":260}}"));
+
+    w.e2.put_500_keys.borrow_mut().clear();
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    w.e2.log.borrow_mut().clear();
+    w.pass().await;
+    assert_eq!(w.e2.get(&key), Some(sealed));
+    assert_eq!(asked_for(w.e2, "HEAD", "m/art/x_0259"), 0);
     assert_eq!(known(&w).await, "{}");
 }
 
@@ -3871,6 +3935,39 @@ async fn anything_saved_of_the_sweep_is_safe() {
     assert!(w.e2.log.borrow().iter().all(|l| !l.contains("rc/")));
 }
 
+/// A wait that something else saved is believed only when it names an
+/// article plan: no other name is ever asked for over there, and the
+/// record is read and sent after its plans as if nothing were saved.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_wait_that_names_no_plan_is_not_asked_for() {
+    let key = generation(600_000, "_a");
+    let long = format!("m/art/{}", "y".repeat(2 * 1024));
+    for plan in [
+        "m/tk/k_secret",
+        "m/g_001a318532840_b",
+        "m/art/placeholder",
+        long.as_str(),
+    ] {
+        let w = World::new();
+        w.generation(&key, &["x_1"]).await;
+        w.record("m/art/x_1", b"plan").await;
+        let marker = BTreeMap::from([(format!("w:{key}\n{plan}"), 0u32)]);
+        w.raw(SWEEP_KEY, serde_json::to_vec(&marker).unwrap()).await;
+        let counts = w.pass().await;
+        let shown = &plan[..plan.len().min(20)];
+        assert_eq!((counts.copied, counts.pending), (2, 0), "{shown}");
+        assert!(put_at(w.e2, "m/art/x_1") < put_at(w.e2, &key), "{shown}");
+        let asked = w.e2.log.borrow().clone();
+        assert!(
+            asked
+                .iter()
+                .all(|l| !l.contains(plan) && !l.contains("tk/")),
+            "{shown}"
+        );
+        assert_eq!(known(&w).await, "{}", "{shown}");
+    }
+}
+
 /// What is saved of the sweep is bounded, and a record that is not
 /// fresh any more is dropped from it.
 #[tokio::test(flavor = "current_thread")]
@@ -3898,7 +3995,10 @@ async fn what_is_saved_of_the_sweep_is_bounded_and_forgets_old_records() {
     w.generation(&new, &["x_new", "x_never"]).await;
     let counts = w.pass().await;
     assert_eq!(counts.pending, 1);
-    assert_eq!(known(&w).await, format!("{{\"{new}\":1}}"));
+    assert_eq!(
+        known(&w).await,
+        format!("{{\"w:{new}\\nm/art/x_never\":1}}")
+    );
 
     // More than the bound, written by something else: the rest is
     // dropped when it is read.
@@ -4479,6 +4579,116 @@ impl BlobStore for Counted<'_> {
         self.1.set(self.1.get() + 1);
         self.0.list_entries(prefix, after, limit).await
     }
+}
+
+/// The safety bucket of a world, keeping the keys the copier reads. A
+/// listing is one request (as in the adapter), not a read of each key.
+struct Reads<'a>(&'a MemBlobStore, RefCell<Vec<String>>);
+
+impl Reads<'_> {
+    fn of(&self, prefix: &str) -> Vec<String> {
+        let read = self.1.borrow();
+        read.iter()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    /// A whole pass of `w` at its clock, over this bucket.
+    async fn pass(&self, w: &World) -> CopyCounts {
+        let copier = Copier {
+            safety: self,
+            kek: &w.kek,
+            clock: &w.clock,
+            remote: &w.remote,
+            maintenance: Maintenance::Off,
+        };
+        let (pass, mut total) = (w.clock.now(), CopyCounts::default());
+        let mut cursor = Some(String::new());
+        while let Some(at) = cursor {
+            let step = copier.step(pass, &at).await.unwrap();
+            total.records += step.counts.records;
+            total.copied += step.counts.copied;
+            total.pending += step.counts.pending;
+            total.plan_blocked += step.counts.plan_blocked;
+            cursor = step.next;
+        }
+        total
+    }
+}
+
+impl BlobStore for Reads<'_> {
+    async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
+        self.0.put(key, bytes, meta).await
+    }
+    async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
+        self.1.borrow_mut().push(key.into());
+        self.0.get(key, span).await
+    }
+    async fn get_for_read_ahead(
+        &self,
+        key: &str,
+        reserve: impl FnOnce(u64) -> bool,
+    ) -> Result<ReadAheadBlob> {
+        self.1.borrow_mut().push(key.into());
+        self.0.get_for_read_ahead(key, reserve).await
+    }
+    async fn head(&self, key: &str) -> Result<Option<u64>> {
+        self.1.borrow_mut().push(format!("HEAD {key}"));
+        self.0.head(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key).await
+    }
+    async fn delete_record(&self, refused: &recovery::Unpublished) -> Result<()> {
+        self.0.delete_record(refused).await
+    }
+    async fn list(&self, prefix: &str, start_after: &str, limit: u32) -> Result<Vec<String>> {
+        self.0.list(prefix, start_after, limit).await
+    }
+    async fn list_entries(&self, prefix: &str, after: &str, limit: u32) -> Result<Vec<BlobEntry>> {
+        self.0.list_entries(prefix, after, limit).await
+    }
+}
+
+/// A record that waits for a plan is still sent as it is by its last
+/// fresh pass, in the sweep that is not opted in.
+#[tokio::test(flavor = "current_thread")]
+async fn the_last_fresh_pass_sends_a_waiting_record_as_it_is() {
+    let w = World::new();
+    let key = generation(600_000, "_last");
+    let sealed = w.generation(&key, &["x_late"]).await;
+    assert_eq!(w.pass().await.pending, 1);
+    assert_eq!(known(&w).await, format!("{{\"w:{key}\\nm/art/x_late\":0}}"));
+    // Twenty-five and forty minutes old: held back, and not read.
+    for _ in 0..2 {
+        w.clock.advance_ms(PASS_INTERVAL_MS);
+        let reads = Reads(&w.safety, RefCell::default());
+        assert_eq!(reads.pass(&w).await.pending, 1);
+        assert_eq!(reads.of("m/"), Vec::<String>::new());
+    }
+    // Fifty-five minutes old: its last fresh pass sends it as it is.
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    let counts = w.pass().await;
+    assert_eq!((counts.pending, counts.copied), (0, 1));
+    assert_eq!(w.e2.get(&key), Some(sealed));
+    assert!(w.e2.get("m/art/x_late").is_none());
+    assert_eq!(known(&w).await, "{}");
+}
+
+/// A mark of the copy is read in one request that gives its size with
+/// its bytes, where the store can: no HEAD first.
+#[tokio::test(flavor = "current_thread")]
+async fn marks_are_read_without_a_head_first() {
+    let w = World::with_parallel_fresh(true);
+    let key = generation(FRESH_MS - PASS_INTERVAL_MS + 1, "_marks");
+    w.generation(&key, &["x_marks"]).await;
+    w.pass().await;
+    w.clock.advance_ms(PASS_INTERVAL_MS);
+    let reads = Reads(&w.safety, RefCell::default());
+    reads.pass(&w).await;
+    assert!(!reads.of("rc/").is_empty());
+    assert_eq!(reads.of("HEAD "), Vec::<String>::new());
 }
 
 /// The time saved at `key`, as it is stored.

@@ -49,6 +49,17 @@
 //!   on after the plans that are over there ([`SWEEP_KEY`]). The last
 //!   pass in which the record is fresh sends it as it is; its other
 //!   plans are copied by the walk when it comes to them.
+//! - **A held record waits for its plan over there, not here.** When
+//!   the plan that holds a record back is not written in the safety
+//!   bucket under either name, [`SWEEP_KEY`] keeps its key. A later
+//!   pass asks the store over there whether that plan has come (its
+//!   hint sends it when its extent is posted). While it has not, the
+//!   record is held back again without reading it or any plan in the
+//!   safety bucket. Once it has come, or when the store does not
+//!   answer, the record is read and its plans are looked at as above.
+//!   A plan that is written but whose hint was lost is so left to the
+//!   walk, which a hint that is given up asks for. The opt-in sweep
+//!   asks for the walk too, when it gives up a hold ([`WANT_KEY`]).
 //! - **A segmented generation record is sent after its segments.** Its
 //!   head stands where a record of one document stands, and names the
 //!   segments that hold its extents ([`GenerationHead`]). The job that
@@ -135,11 +146,11 @@ use velmora_s3_proto::sign::Listed;
 
 use crate::config::Maintenance;
 use crate::crypto::open_manifest;
-use crate::ports::{BlobEntry, BlobMeta, BlobStore, Clock, JobSink, Kek};
+use crate::ports::{BlobEntry, BlobMeta, BlobStore, Clock, JobSink, Kek, ReadAheadBlob};
 use crate::recovery::{
-    article_key, other_plan_key, plan_keys, read_segment, record_name, record_version,
-    segment_plan_keys, start_after, GenerationHead, Layout, RecordKind, MAX_SEGMENTS,
-    RECORD_PREFIX, SEGMENTED_VERSION, TENANT_DIR, TENANT_KEY_PREFIX,
+    article_key, extent_plan_id, other_plan_key, plan_keys, read_segment, record_name,
+    record_version, segment_plan_keys, start_after, GenerationHead, Layout, RecordKind,
+    MAX_SEGMENTS, RECORD_PREFIX, SEGMENTED_VERSION, TENANT_DIR, TENANT_KEY_PREFIX,
 };
 use crate::remote::{md5_hex, HttpSend, RemoteError, S3Remote, MAX_KEY_BYTES};
 use crate::types::{
@@ -207,6 +218,8 @@ const TIME_BYTES: usize = 20;
 /// JSON object, key of the record to the number of its article plans,
 /// from the first, that are over there. The opt-in sweep also stores
 /// `h:`-prefixed generation keys with their mint time in Unix seconds.
+/// A record held back for a plan that is not written is kept instead as
+/// `w:<record key>\n<plan key>`, with the same number.
 pub const SWEEP_KEY: &str = "rc/sweep";
 /// Records at most in [`SWEEP_KEY`], and the bytes read of it.
 pub const SWEEP_RECORDS: usize = 1000;
@@ -343,6 +356,9 @@ pub enum StepError {
 pub struct JobTiming {
     pub job_ms: u64,
     pub plan_checks: u64,
+    /// Held generations not read again: the plan they wait for is not
+    /// over there yet.
+    pub plan_waits: u64,
     pub plan_ms: u64,
     pub generation_reads: u64,
     pub generation_writes: u64,
@@ -697,7 +713,17 @@ impl Known {
     /// Keeps that `n` of the `of` plans of the record at `key` are over
     /// there. Only a part is kept: a record with all of them is sent.
     fn keep(&mut self, key: &str, n: usize, of: usize) {
-        let room = self.plans.len() < SWEEP_RECORDS || self.plans.contains_key(key);
+        // A wait that is over leaves what it counted, as a count of its
+        // own, until the record is sent: a send that fails loses nothing.
+        let prefix = wait_prefix(key);
+        let waited = (self.plans.range(prefix.clone()..).next())
+            .filter(|(entry, _)| entry.starts_with(&prefix))
+            .map(|(_, n)| *n);
+        self.unwait(key);
+        if let Some(waited) = waited.filter(|n| *n > 0) {
+            self.plans.entry(key.to_string()).or_insert(waited);
+        }
+        let room = self.slots() < SWEEP_RECORDS || self.plans.contains_key(key);
         if n == 0 || n >= of || !room || self.plans.get(key) == Some(&(n as u32)) {
             return;
         }
@@ -718,7 +744,12 @@ impl Known {
             .as_ref()
             .is_none_or(|digest| *digest == place.destination);
         let counted = believed(place.plans).filter(|_| belongs && place.generation == key);
-        let saved = self.plans.get(key).copied().and_then(believed);
+        let saved = self.plans.get(key).copied().or_else(|| {
+            let prefix = wait_prefix(key);
+            let (entry, n) = self.plans.range(prefix.clone()..).next()?;
+            entry.starts_with(&prefix).then_some(*n)
+        });
+        let saved = saved.and_then(believed);
         counted.max(saved).unwrap_or(0)
     }
 
@@ -730,7 +761,100 @@ impl Known {
 
     fn forget(&mut self, key: &str) {
         self.changed |= self.plans.remove(key).is_some();
+        self.unwait(key);
     }
+
+    /// The article plan the record at `key` was last held back for, not
+    /// written in the safety bucket then.
+    fn waiting(&self, key: &str) -> Option<&str> {
+        let prefix = wait_prefix(key);
+        let (entry, _) = self.plans.range(prefix.clone()..).next()?;
+        entry.strip_prefix(&prefix).filter(|plan| plan_name(plan))
+    }
+
+    /// Keeps that the record at `key` is held back for the article plan
+    /// `plan`, which is not written, and that the `n` plans before it
+    /// are over there. It takes the place of what [`Known::keep`] keeps
+    /// of the record: one entry for a record either way, beside its hold
+    /// in the opt-in sweep. Without room nothing is kept, as by
+    /// [`Known::keep`]; a held record always has room.
+    fn wait(&mut self, key: &str, plan: &str, n: usize) {
+        let entry = format!("{}{plan}", wait_prefix(key));
+        if self.plans.get(&entry) == Some(&(n as u32)) && !self.plans.contains_key(key) {
+            return;
+        }
+        self.changed |= self.plans.remove(key).is_some();
+        self.unwait(key);
+        // A held record has its slot already: its wait takes no other.
+        let held = self.plans.contains_key(&format!("h:{key}"));
+        if held || self.slots() < SWEEP_RECORDS {
+            self.plans.insert(entry, n as u32);
+            self.changed = true;
+        }
+    }
+
+    /// Entries that take a slot of [`SWEEP_RECORDS`]: all but the waits
+    /// of held records, which ride on their hold's.
+    fn slots(&self) -> usize {
+        let riding = self
+            .plans
+            .range(WAIT_PREFIX.to_string()..)
+            .take_while(|(entry, _)| entry.starts_with(WAIT_PREFIX))
+            .filter(|(entry, _)| {
+                waiting_record(entry).is_some_and(|r| self.plans.contains_key(&format!("h:{r}")))
+            })
+            .count();
+        self.plans.len() - riding
+    }
+
+    fn unwait(&mut self, key: &str) {
+        let prefix = wait_prefix(key);
+        let entries: Vec<String> = self
+            .plans
+            .range(prefix.clone()..)
+            .take_while(|(entry, _)| entry.starts_with(&prefix))
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        for entry in entries {
+            self.plans.remove(&entry);
+            self.changed = true;
+        }
+    }
+}
+
+/// What [`SWEEP_KEY`] keeps of the plan a record waits for starts with
+/// this; its value is what [`Known::keep`] would keep of the record. No
+/// record key holds a line break: a listing refuses one.
+const WAIT_PREFIX: &str = "w:";
+
+fn wait_prefix(key: &str) -> String {
+    format!("{WAIT_PREFIX}{key}\n")
+}
+
+/// The record key of an entry of [`SWEEP_KEY`] that keeps the plan the
+/// record waits for.
+fn waiting_record(entry: &str) -> Option<&str> {
+    Some(entry.strip_prefix(WAIT_PREFIX)?.split_once('\n')?.0)
+}
+
+/// Whether `key` can be the name of an article plan of one of the two
+/// layouts a plan is looked for under: only such a name is ever asked
+/// for over there. What is saved of the sweep may have been written by
+/// something else.
+fn plan_name(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES
+        && record_name(key)
+            .is_some_and(|n| n.kind == RecordKind::ArticlePlan && extent_plan_id(n.id))
+        && other_plan_key(key).is_some()
+}
+
+/// Whether an entry of [`SWEEP_KEY`] is a wait that can be believed: of
+/// a generation record, for a plan name.
+fn valid_wait(entry: &str) -> bool {
+    entry
+        .strip_prefix(WAIT_PREFIX)
+        .and_then(|rest| rest.split_once('\n'))
+        .is_some_and(|(record, plan)| generation(record) && plan_name(plan))
 }
 
 /// How a phase stopped.
@@ -803,6 +927,8 @@ enum Read {
         bytes: Vec<u8>,
         named: Named,
     },
+    /// Not read: the plan it was held back for is not over there yet.
+    Waiting,
 }
 
 /// What a generation record names that is sent before it.
@@ -829,6 +955,8 @@ struct PlanScan<'a> {
     named: &'a Named,
     confirmed: usize,
     stopped: bool,
+    /// The plan the scan stopped at, when it is not written here.
+    absent: Option<String>,
     unread: Option<Copied>,
     /// Keep only the segment containing the next plans.
     segment: Option<(usize, Vec<String>)>,
@@ -954,6 +1082,14 @@ async fn put_mark<B: BlobStore>(safety: &B, key: &str, body: Vec<u8>) -> Result<
         cipher_sha256: &sha,
     };
     safety.put(key, body, &meta).await
+}
+
+/// A mark of the copy, read with a bound on its size.
+enum Bounded {
+    Absent,
+    /// Longer than was asked for: not read.
+    Over,
+    Body(Vec<u8>),
 }
 
 /// A saved time: decimal milliseconds, and nothing else.
@@ -1411,13 +1547,39 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
 
     /// What is saved at `key`, when it is at most `max` bytes.
     async fn read_mark(&self, key: &str, max: usize) -> Result<Option<Vec<u8>>> {
-        // Its size first: something else may have written it.
-        match self.safety.head(key).await? {
-            Some(size) if size <= max as u64 => {}
-            _ => return Ok(None),
+        Ok(match self.read_bounded(key, max).await? {
+            Bounded::Body(bytes) => Some(bytes),
+            Bounded::Absent | Bounded::Over => None,
+        })
+    }
+
+    /// What is saved at `key`, and whether it is longer than `max`
+    /// bytes. Its size is looked at before its bytes are taken:
+    /// something else may have written it. One request where the store
+    /// gives the size with the answer; a HEAD first where it cannot.
+    async fn read_bounded(&self, key: &str, max: usize) -> Result<Bounded> {
+        let asked = std::cell::Cell::new(false);
+        let fits = |size: u64| {
+            asked.set(true);
+            size <= max as u64
+        };
+        match self.safety.get_for_read_ahead(key, fits).await? {
+            ReadAheadBlob::Missing => return Ok(Bounded::Absent),
+            ReadAheadBlob::Body(bytes) if bytes.len() <= max => return Ok(Bounded::Body(bytes)),
+            ReadAheadBlob::Body(_) => return Ok(Bounded::Over),
+            ReadAheadBlob::Skipped if asked.get() => return Ok(Bounded::Over),
+            ReadAheadBlob::Skipped => {}
         }
-        let bytes = self.safety.get(key, None).await?;
-        Ok(bytes.filter(|bytes| bytes.len() <= max))
+        match self.safety.head(key).await? {
+            None => return Ok(Bounded::Absent),
+            Some(size) if size > max as u64 => return Ok(Bounded::Over),
+            Some(_) => {}
+        }
+        Ok(match self.safety.get(key, None).await? {
+            None => Bounded::Absent,
+            Some(bytes) if bytes.len() > max => Bounded::Over,
+            Some(bytes) => Bounded::Body(bytes),
+        })
     }
 
     fn save_time<'s>(&'s self, key: &'s str, at: UnixMs) -> impl Future<Output = Result<()>> + 's {
@@ -1518,17 +1680,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known.loaded = true;
         let parallel = self.remote.parallel_fresh();
         known.destination = parallel.then(|| self.remote.place());
-        // Its size first: something else may have written it.
-        let bytes = match self.safety.head(SWEEP_KEY).await {
-            Ok(None) => Ok(None),
-            Ok(Some(size)) if size > SWEEP_BYTES as u64 => return,
-            Ok(Some(_)) => self.safety.get(SWEEP_KEY, None).await,
-            Err(e) => Err(e),
-        };
-        let mut saved: BTreeMap<String, u32> = match bytes {
-            Ok(Some(bytes)) if bytes.len() > SWEEP_BYTES => return,
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Ok(None) => BTreeMap::new(),
+        let mut saved: BTreeMap<String, u32> = match self.read_bounded(SWEEP_KEY, SWEEP_BYTES).await
+        {
+            Ok(Bounded::Over) => return,
+            Ok(Bounded::Body(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(Bounded::Absent) => BTreeMap::new(),
             Err(_) => {
                 known.unread = true;
                 return;
@@ -1544,6 +1700,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .destination_tag()
             .is_none_or(|tag| saved.remove(&tag) == Some(0));
         let before = saved.len();
+        // A wait that names no plan is dropped, and so is every wait of a
+        // record after its first: the record is read again.
+        let mut waits = BTreeSet::new();
+        saved.retain(|entry, _| {
+            !entry.starts_with(WAIT_PREFIX)
+                || (valid_wait(entry)
+                    && waiting_record(entry).is_some_and(|r| waits.insert(r.to_string())))
+        });
         known.plans = held::retain(saved, span.since, parallel, matches);
         known.changed = !matches || known.plans.len() < before;
     }
@@ -1562,7 +1726,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             known.plans.insert(tag, 0);
         }
         // Serializing strings and integers cannot fail.
-        let body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        let mut body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        if body.len() > SWEEP_BYTES {
+            // Too long to be read back: the waits go first, which only
+            // makes those records read again. Holds and counts stay.
+            known
+                .plans
+                .retain(|entry, _| !entry.starts_with(WAIT_PREFIX));
+            body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        }
         put_mark(self.safety, SWEEP_KEY, body).await.is_ok()
     }
 
@@ -1704,6 +1876,20 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known: &mut Known,
     ) -> Chunk {
         let plans = span.plans;
+        // A held record is only read again once the plan it waits for is
+        // over there. Not in the last fresh pass of the legacy sweep,
+        // which sends the record as it is.
+        let parallel = plans && self.remote.parallel_fresh();
+        let gated = |key: &str| plans && (parallel || key > span.last.as_str());
+        let to_read =
+            |item: &Item<'_>| matches!(item.what, What::Copy(_)) && generation(&item.entry.key);
+        if chunk
+            .iter()
+            .any(|item| to_read(item) && gated(&item.entry.key))
+        {
+            self.load_known(known, span).await;
+        }
+        let waits: &Known = known;
         let work = chunk
             .iter()
             .enumerate()
@@ -1714,6 +1900,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let read: Vec<_> = stream::iter(work)
             .map(|(i, entry, copy)| async move {
                 if generation(&entry.key) {
+                    let waiting = waits.waiting(&entry.key).filter(|_| gated(&entry.key));
+                    if let Some(plan) = waiting {
+                        if self.arrived(plan).await == Some(false) {
+                            return (i, Read::Waiting, None);
+                        }
+                    }
                     let start = self.clock.now().0;
                     let record = self.read_generation(&entry.key, copy, plans).await;
                     (i, record, Some((start, self.clock.now().0)))
@@ -1763,6 +1955,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let mut result: Vec<Option<Copied>> = vec![None; chunk.len()];
         let mut generations: BTreeMap<usize, (Vec<u8>, Named)> = BTreeMap::new();
         let (mut asked, mut down) = (0, 0);
+        let mut waiting = Vec::new();
         for (i, read) in records {
             budget.timing.generation_writes += u64::from(matches!(read, Read::GenerationWrite(_)));
             match read {
@@ -1774,6 +1967,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 Read::Generation { bytes, named } => {
                     generations.insert(i, (bytes, named));
                 }
+                Read::Waiting => {
+                    result[i] = Some(Copied::Held);
+                    waiting.push(i);
+                }
             }
         }
         let mut outage = all_down(asked, down);
@@ -1782,6 +1979,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
 
         let parallel = plans && self.remote.parallel_fresh();
+        for &i in &waiting {
+            budget.timing.plan_waits += 1;
+            if parallel {
+                self.remember_hold(known, &chunk[i].entry.key).await;
+            }
+        }
         let mut scans: BTreeMap<usize, PlanScan<'_>> = generations
             .iter()
             .map(|(&i, (_, named))| {
@@ -1798,6 +2001,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                         named,
                         confirmed,
                         stopped: false,
+                        absent: None,
                         unread: None,
                         segment: None,
                     },
@@ -1846,7 +2050,13 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if parallel && stopped {
                 self.remember_hold(known, key).await;
             }
-            known.keep(key, n, of);
+            // Only a plan that is not written is waited for over there.
+            // One that is but could not be made equal is looked at here
+            // again by the next pass.
+            match scans[&i].absent.as_deref().filter(|_| plans && stopped) {
+                Some(plan) => known.wait(key, plan, n),
+                None => known.keep(key, n, of),
+            }
             let more = if n == of || (!parallel && stopped && !outage && *key <= span.last) {
                 // The legacy sweep bypasses the gate on the last fresh
                 // pass. The parallel sweep never borrows that exemption.
@@ -1944,6 +2154,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         outage |= all_down(asked, down);
 
+        // Only what this job finishes is counted: the next job counts the rest.
+        counts.plan_blocked += waiting.iter().filter(|&&i| i < finished).count() as u64;
         for (item, copied) in chunk.iter().zip(result).take(finished) {
             let copied = match item.what {
                 What::Young => {
@@ -2065,7 +2277,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             budget.copies += keys.len();
             budget.timing.plan_checks += keys.len() as u64;
             let started = self.clock.now();
-            let looked: Vec<_> = stream::iter(keys)
+            let keys: Vec<String> = keys.into_iter().cloned().collect();
+            let looked: Vec<_> = stream::iter(&keys)
                 .map(|key| self.plan(key))
                 .buffered(CONCURRENCY)
                 .collect()
@@ -2092,6 +2305,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                     .expect("the batch only takes plans from scans");
                 // Only a contiguous successful prefix can be used to
                 // resume this generation; later successes cannot fill a hole.
+                if !scan.stopped && looked[at] == Plan::Absent {
+                    scan.absent = Some(keys[at].clone());
+                }
                 scan.stopped |= !matches!(looked[at], Plan::There | Plan::Sent);
                 scan.confirmed += usize::from(!scan.stopped);
             }
@@ -2278,6 +2494,21 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             },
             None => plan,
         }
+    }
+
+    /// Whether a copy of the article plan at `key`, or of the plan of
+    /// the same extent under the name of the other layout, is over
+    /// there. Asks the store only, nothing of the safety bucket. `None`
+    /// when the store did not say.
+    async fn arrived(&self, key: &str) -> Option<bool> {
+        for name in std::iter::once(key.to_owned()).chain(other_plan_key(key)) {
+            match self.remote.head(self.clock, &name).await {
+                Ok(Some(_)) => return Some(true),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(false)
     }
 
     /// Makes the article plan at `key` equal over there.
