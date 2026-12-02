@@ -142,6 +142,7 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.deleted += step.deleted;
     total.duplicate += step.duplicate;
     total.other_bucket_total += step.other_bucket_total;
+    total.held_dropped_total += step.held_dropped_total;
     total.other_bucket.extend(step.other_bucket);
     total.held_checked += step.held_checked;
     total.held_missing_total += step.held_missing_total;

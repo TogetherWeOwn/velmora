@@ -371,9 +371,11 @@ pub struct ReplayReport {
     pub held_missing_total: u32,
     pub held_missing: Vec<String>,
     /// Of those whose copy is gone, the parts that left their upload and
-    /// that nothing can need again ([`Catalog::dropped_parts`]): their
-    /// copies were taken by `GC_ORPHANS` after the restore point. Not
-    /// counted in `held_missing_total`. Left out of the report while 0.
+    /// that nothing can need again ([`Catalog::dropped_parts`]), most
+    /// often because `GC_ORPHANS` took their copies after the restore
+    /// point. However the copy went, no object, copy, open upload or
+    /// unresolved write can read it. Not counted in
+    /// `held_missing_total`. Left out of the report while 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub held_dropped_total: u32,
     /// Set by the last call: live generations with an extent that has no
