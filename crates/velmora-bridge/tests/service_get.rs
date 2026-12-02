@@ -15,7 +15,7 @@ use velmora_bridge::crypto::{seal_extent, unwrap_bdk};
 use velmora_bridge::ingress::{
     ByteBudget, Charge, Sleeper, Spawner, CHARGE_POLL_MS, CHARGE_WAIT_MS,
 };
-use velmora_bridge::metrics::{request_point, GetObservation, Request};
+use velmora_bridge::metrics::{download, request_point, GetObservation, Point, Request};
 use velmora_bridge::service::PIECE_WAIT_MS;
 use velmora_bridge::testkit::PublishUnrecorded;
 use velmora_bridge::*;
@@ -2067,6 +2067,16 @@ async fn a_cold_body_without_room_beside_the_cache_write_reads_one_extent_at_a_t
 /// connections are ended before the error is handed over.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_that_fails_leaves_the_cache_what_it_read_and_no_connection() {
+    thread_local! {
+        static BODY_ERRORS: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record(point: &Point) {
+        if point.index == "get.body_error.v1" {
+            BODY_ERRORS.with_borrow_mut(|points| points.push(point.clone()));
+        }
+    }
+
     let cold = cold_rig().await;
     let rig = &cold.rig;
     let parts = [
@@ -2076,8 +2086,11 @@ async fn a_cold_body_that_fails_leaves_the_cache_what_it_read_and_no_connection(
     ];
     let extents = cold_parts(&cold, "multi", &parts, &[], &[1]).await;
 
-    let resp = get(rig, &cold.signer, "multi", &[]).await;
-    assert_eq!(resp.status, 200);
+    download::set_sink(Some(record));
+    let resp = get_range(rig, &cold.signer, "multi", "bytes=0-699999").await;
+    let before_body = get_range(rig, &cold.signer, "multi", "bytes=300000-599999").await;
+    download::set_sink(None);
+    assert_eq!(resp.status, 206);
     assert!(
         resp.stream_error.is_some(),
         "the stream must end in an error"
@@ -2087,6 +2100,13 @@ async fn a_cold_body_that_fails_leaves_the_cache_what_it_read_and_no_connection(
     assert!(!cached(rig, &extents[1]) && !cached(rig, &extents[2]));
     assert_eq!(rig.bridge.nntp.live(), 0);
     assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert_eq!(before_body.status, 503);
+    let points = BODY_ERRORS.take();
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].analytics_blobs().collect::<Vec<_>>(),
+        ["get.body_error.v1", "front", "r2", "Unavailable", "-"]
+    );
 }
 
 /// Spawns on the `LocalSet` the test runs in.
