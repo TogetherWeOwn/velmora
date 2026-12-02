@@ -4,10 +4,11 @@
 
 On Kofra endpoints with the 1 TB profile enabled, one S3 object can hold
 1,000,000,000,000 bytes. Upload a local file with 96 MiB parts. A
-1 TB file takes 9,935 parts at that size. The endpoint accepts at most
-10,000 parts and 99 MiB of decoded data per part. Every part except the
-last must be at least 5 MiB. Check your available storage quota
-before starting a large upload.
+1 TB file takes 9,935 parts at that size. A multipart upload accepts at
+most 10,000 parts. `UploadPart` accepts up to 99 MiB of decoded data
+per part. `UploadPartCopy` accepts up to 16 MiB per copied part. Every
+part except the last must be at least 5 MiB. Check your available
+storage quota before starting a large upload.
 
 With an existing AWS CLI profile named `kofra`, set the classic S3
 transfer client and start with two concurrent requests for large parts.
