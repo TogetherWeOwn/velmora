@@ -477,6 +477,37 @@ fn identity_put_with_crc64nvme_header() {
 }
 
 #[test]
+fn identity_put_checks_both_sha256_headers() {
+    let data = b"abc";
+    let sha256 = Sha256::digest(data);
+    for (payload, checksum, accepted) in [
+        (hex(&sha256), STANDARD.encode(sha256), true),
+        (hex(&[0; 32]), STANDARD.encode(sha256), false),
+        (hex(&sha256), STANDARD.encode([0; 32]), false),
+    ] {
+        let (all, _) = request(
+            &[
+                ("content-length", "3"),
+                ("x-amz-checksum-sha256", &checksum),
+            ],
+            &payload,
+        );
+        let got = upload(&all, data, 1);
+        if accepted {
+            let (body, decoded) = got.unwrap();
+            assert_eq!(body, data);
+            assert_eq!(decoded.sha256(), sha256.as_slice());
+            assert_eq!(
+                decoded.checksum(),
+                Some(&(ChecksumAlgorithm::Sha256, checksum))
+            );
+        } else {
+            assert_eq!(got.unwrap_err(), ErrorCode::BadDigest);
+        }
+    }
+}
+
+#[test]
 fn aws_chunked_is_not_stored_as_content_encoding() {
     let meta = |value: &str| {
         let h = Headers::new(&[("host", HOST), ("content-encoding", value)], &policy()).unwrap();

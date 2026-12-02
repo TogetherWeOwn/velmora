@@ -145,25 +145,22 @@ extern "C" {
         this: &ByteBody,
         options: &worker::js_sys::Object,
     ) -> Result<ByobReader, worker::wasm_bindgen::JsValue>;
+    #[wasm_bindgen(method, catch, js_name = readAtLeast)]
+    fn read_at_least(
+        this: &ByobReader,
+        min_bytes: u32,
+        view: &worker::js_sys::Uint8Array,
+    ) -> Result<worker::js_sys::Promise, worker::wasm_bindgen::JsValue>;
+    type ReadResult;
+    #[wasm_bindgen(method, getter)]
+    fn done(this: &ReadResult) -> bool;
+    #[wasm_bindgen(method, getter)]
+    fn value(this: &ReadResult) -> Option<worker::js_sys::Uint8Array>;
 }
 
 #[worker::wasm_bindgen::prelude::wasm_bindgen(
     wasm_bindgen = worker::wasm_bindgen,
-    inline_js = "export async function fillBody(reader, buf, singleRead) {
-  const cap = buf.byteLength;
-  const target = singleRead ? 1 : cap;
-  let off = 0;
-  for (;;) {
-    const r = await reader.read(new Uint8Array(buf, off, cap - off));
-    if (r.value === undefined) throw new Error('body canceled');
-    buf = r.value.buffer;
-    off += r.value.byteLength;
-    if (r.done) return { buf, n: off, done: true };
-    if (r.value.byteLength === 0) throw new Error('empty read');
-    if (off >= target) return { buf, n: off, done: false };
-  }
-}
-export function cancelBody(reader) {
+    inline_js = "export function cancelBody(reader) {
   reader.cancel().catch(() => {});
 }"
 )]
@@ -171,25 +168,6 @@ extern "C" {
     /// Cancels the body; a stream that already failed is not an error.
     #[wasm_bindgen(js_name = cancelBody)]
     fn cancel_body(reader: &ByobReader);
-    /// Reads the body in JS until `buf` is full or the body ends; an
-    /// undeclared body probe returns as soon as any bytes arrive. A
-    /// deployed body gives at most 8 KiB per read (measured), and every
-    /// read that came back into wasm cost a task and a wake. Rejects if
-    /// the body failed or was canceled (a done read without a view).
-    #[wasm_bindgen(catch, js_name = fillBody)]
-    fn fill_body(
-        reader: &ByobReader,
-        buf: worker::js_sys::ArrayBuffer,
-        single_read: bool,
-    ) -> Result<worker::js_sys::Promise, worker::wasm_bindgen::JsValue>;
-    /// What `fill_body` resolves to.
-    type Filled;
-    #[wasm_bindgen(method, getter)]
-    fn buf(this: &Filled) -> worker::js_sys::ArrayBuffer;
-    #[wasm_bindgen(method, getter)]
-    fn n(this: &Filled) -> u32;
-    #[wasm_bindgen(method, getter)]
-    fn done(this: &Filled) -> bool;
 }
 
 /// What one fill gave, from the bytes it filled and whether the body
@@ -283,16 +261,22 @@ impl PieceReads for ByobReads {
         // Do not retry a rejected or interrupted fill. Drop still cancels
         // it; an already errored reader rejects cancel and JS handles that.
         self.failed = true;
-        let promise = fill_body(&self.reader, buffer, self.single_read).map_err(|_| failed())?;
-        let filled: Filled = worker::wasm_bindgen_futures::JsFuture::from(promise)
+        // Fill in the runtime so a short network frame does not wake
+        // the Rust pump. A body-presence probe may resolve on any byte.
+        let view = worker::js_sys::Uint8Array::new(&buffer);
+        let minimum = if self.single_read { 1 } else { view.length() };
+        let promise = self
+            .reader
+            .read_at_least(minimum, &view)
+            .map_err(|_| failed())?;
+        let result: ReadResult = worker::wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map_err(|_| failed())?
             .unchecked_into();
-        let n = filled.n();
-        let back = filled.buf();
-        let done = filled.done();
-        let gave = fill_gave(n, done);
-        if matches!(gave, FillGave::Failed) || n > back.byte_length() {
+        let filled = result.value().ok_or_else(failed)?;
+        let done = result.done();
+        let gave = fill_gave(filled.length(), done);
+        if matches!(gave, FillGave::Failed) {
             return Err(failed());
         }
         self.failed = false;
@@ -300,9 +284,9 @@ impl PieceReads for ByobReads {
         if matches!(gave, FillGave::End) {
             return Ok(None);
         }
-        let piece =
-            worker::js_sys::Uint8Array::new_with_byte_offset_and_length(&back, 0, n).to_vec();
+        let piece = filled.to_vec();
         if matches!(gave, FillGave::Piece) {
+            let back = filled.buffer();
             // The runtime hands the whole buffer back; one that came back
             // smaller would cap every later fill, so it is replaced.
             self.buffer = Some(if back.byte_length() < self.cap {
