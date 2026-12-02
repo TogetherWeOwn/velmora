@@ -246,6 +246,11 @@ async fn a_grant_across_owners_joins_nothing_of_the_object() {
         .unwrap();
     assert!(found.authority.perm.is_some());
     assert!(found.live.is_none());
+    let parts = read_lookup_by_parts(catalog, "AKIDTESTOTHER0000001", "bkt-theirs", &q)
+        .await
+        .unwrap();
+    assert!(parts.authority.perm.is_some());
+    assert!(parts.live.is_none());
     let found = catalog
         .read_lookup("AKIDTESTOWNER0000001", "bkt-theirs", &q)
         .await

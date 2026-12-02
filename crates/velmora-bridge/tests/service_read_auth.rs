@@ -602,7 +602,7 @@ async fn a_chunked_upload_is_signed_and_read_back() {
 }
 
 /// Text only the one-statement read lookup has.
-const READ_LOOKUP: &str = "THEN g.id END AS xid";
+const READ_LOOKUP: &str = "LEFT JOIN live g ON 1 = 1";
 
 /// The object part of the one-statement lookup runs only for a request
 /// signed under a secret that verified before: a request whose signature

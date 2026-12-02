@@ -887,13 +887,16 @@ pub async fn read_lookup_by_parts<C: Catalog + ?Sized>(
     q: &ReadQuery<'_>,
 ) -> Result<ReadLookup> {
     let authority = c.authority(akid, bucket).await?;
-    let granted = authority
-        .key
-        .as_ref()
-        .is_some_and(|key| key.status == crate::types::KeyStatus::Active)
-        && authority.perm.is_some();
-    let live = match (&authority.bucket, granted) {
-        (Some(b), true) => Some(live_read_by_parts(c, &b.id, q).await),
+    // An active key with a grant on a bucket of its own principal (the
+    // isolation rule): nothing of another owner's object is read.
+    let live = match (&authority.key, &authority.bucket) {
+        (Some(key), Some(b))
+            if key.status == crate::types::KeyStatus::Active
+                && authority.perm.is_some()
+                && b.owner == key.principal =>
+        {
+            Some(live_read_by_parts(c, &b.id, q).await)
+        }
         _ => None,
     };
     Ok(ReadLookup { authority, live })
@@ -923,8 +926,15 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
     let Some(generation) = c.live_generation(bucket, q.key).await? else {
         return Ok(LiveRead::default());
     };
+    // The extents are a guess at what the body needs: an error reading
+    // them is met again by the plan, after the conditions and the range
+    // were judged, never in their place.
     let extents = match read_window(q.window, generation.size, q.max_len) {
-        Some((start, end)) => unstamped(c.extents_to_serve(&generation.id, start, end).await?),
+        Some((start, end)) => c
+            .extents_to_serve(&generation.id, start, end)
+            .await
+            .map(unstamped)
+            .unwrap_or_default(),
         None => Vec::new(),
     };
     Ok(LiveRead {

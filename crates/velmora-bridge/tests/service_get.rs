@@ -726,7 +726,8 @@ async fn an_undecodable_extent_does_not_change_a_condition() {
     get(&rig, &signer, "odd", &[("if-match", "\"0000\"")])
         .await
         .expect_error(412, "PreconditionFailed");
-    get_range(&rig, &signer, "odd", "bytes=100-200")
+    // A malformed range: the lookup reads the extents of the whole object.
+    get_range(&rig, &signer, "odd", "bytes=abc")
         .await
         .expect_error(416, "InvalidRange");
     get(&rig, &signer, "odd", &[])
