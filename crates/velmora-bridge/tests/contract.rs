@@ -322,8 +322,9 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
     assert_eq!(cfg.multipart_slice_bytes, cfg.max_extent_bytes);
     assert!(!cfg.intent_sweep);
-    // Production activation has its own hosted drill and release.
-    assert!(!cfg.gc_orphans);
+    // Production collects dropped upload parts after their grace (the
+    // older collector stays off, above).
+    assert!(cfg.gc_orphans);
     // One object holds at most 10 000 extents unless the variable says
     // fewer.
     assert_eq!(cfg.max_object_extents, 10_000);
