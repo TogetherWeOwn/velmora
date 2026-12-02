@@ -156,9 +156,9 @@ POST_BATCH_SIZE = "5"               # post extents per message from one publicat
 COLD_SOCKETS = "8"
 # The largest decoded body of a PutObject or an UploadPart on this
 # endpoint. Set below the zone upload limit to leave room for framing.
-# A body above
-# MAX_EXTENT_BYTES is stored as slices of SLICE_BYTES, one in memory at a
-# time. Without the variable the limit is MAX_EXTENT_BYTES. A part made
+# A body above MAX_EXTENT_BYTES is stored as several extent slices. See
+# SLICE_BYTES below for sizing. Without MAX_PUT_BYTES the limit is
+# MAX_EXTENT_BYTES. A part made
 # by UploadPartCopy stays at MAX_EXTENT_BYTES.
 MAX_PUT_BYTES = "103809024"
 # off | on. On: the cron tick removes the slices of a sliced PutObject

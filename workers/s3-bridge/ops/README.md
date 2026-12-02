@@ -1227,11 +1227,11 @@ restart aborts the copies it runs.
 
 With `MAX_PUT_BYTES` above `MAX_EXTENT_BYTES` (shipped: 99 MiB over
 16 MiB), the body of one PutObject or one UploadPart may be larger than
-one extent. It is stored as slices of `SLICE_BYTES` (8 MiB), each an
-extent of its own, one in memory at a time. The object is one
-generation with one recovery record, like any other. The ETag of a
-PutObject, and of a part, is the MD5 of its body. A part made by
-UploadPartCopy stays at `MAX_EXTENT_BYTES`.
+one extent. PutObject defaults to 8 MiB slices. Streamed UploadPart uses
+`MAX_EXTENT_BYTES`. An explicit `SLICE_BYTES` sets both sizes, capped at
+`MAX_EXTENT_BYTES`. Each slice is one extent. The object has one generation
+and one recovery record. The ETag of a PutObject or part is the MD5 of its
+body. A part made by UploadPartCopy stays at `MAX_EXTENT_BYTES`.
 
 ### Large multipart uploads
 
