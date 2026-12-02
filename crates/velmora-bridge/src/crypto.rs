@@ -96,13 +96,14 @@ use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use velmora::media::{
     self, FileKey, Header, KeyMode, Profile, ReadAt, Sealer, VerifiedHeader, CIPHER_CHUNK_SIZE,
     HEADER_SIZE, PLAIN_CHUNK_SIZE,
 };
 use velmora::rng::FillRandom;
+use velmora_s3_proto::UploadSha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ports::Kek;
@@ -603,8 +604,8 @@ pub fn seal_extent<R: FillRandom>(
     Ok(SealedExtent {
         media_header,
         plain_md5: md5::compute(plaintext).0,
-        plain_sha256: Sha256::digest(plaintext).into(),
-        cipher_sha256: Sha256::digest(&ciphertext).into(),
+        plain_sha256: UploadSha256::digest(plaintext).map_err(|_| ERR_SEAL)?,
+        cipher_sha256: UploadSha256::digest(&ciphertext).map_err(|_| ERR_SEAL)?,
         ciphertext,
         wrapped_file_key,
     })
@@ -662,7 +663,7 @@ pub struct ExtentSealer {
     cipher_size: u64,
     /// Bytes of the stream given out so far.
     given: u64,
-    cipher_sha256: Sha256,
+    cipher_sha256: UploadSha256,
     cipher_md5: md5::Context,
 }
 
@@ -701,7 +702,7 @@ impl ExtentSealer {
             sealed: 0,
             cipher_size,
             given: 0,
-            cipher_sha256: Sha256::new(),
+            cipher_sha256: UploadSha256::new().map_err(|_| ERR_SEAL)?,
             cipher_md5: md5::Context::new(),
         })
     }
@@ -759,7 +760,12 @@ impl ExtentSealer {
         } else {
             chunk
         };
-        self.cipher_sha256.update(&piece);
+        if self.cipher_sha256.update(&piece).is_err() {
+            // The media counter has already advanced. A failed digest
+            // makes this extent terminal, even if the caller retries.
+            let _ = self.sealer.seal_chunk(&[], false);
+            return Err(ERR_SEAL);
+        }
         self.cipher_md5.consume(&piece);
         self.sealed = self.sealed.saturating_add(len);
         self.given = self.given.saturating_add(piece.len() as u64);
@@ -775,7 +781,7 @@ impl ExtentSealer {
         Ok(SealedStream {
             media_header: self.media_header,
             cipher_size: self.cipher_size,
-            cipher_sha256: self.cipher_sha256.finalize().into(),
+            cipher_sha256: self.cipher_sha256.finish().map_err(|_| ERR_SEAL)?,
             cipher_md5: self.cipher_md5.finalize().0,
             wrapped_file_key: self.wrapped_file_key,
         })

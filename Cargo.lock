@@ -2588,12 +2588,14 @@ dependencies = [
  "crc32fast",
  "hmac",
  "httpdate",
+ "js-sys",
  "md5",
  "quick-xml",
  "serde_json",
  "sha1",
  "sha2",
  "subtle",
+ "wasm-bindgen",
  "zeroize",
 ]
 

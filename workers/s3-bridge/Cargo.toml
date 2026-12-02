@@ -19,7 +19,7 @@ path = "src/lib.rs"
 pg-test-unlocked = ["velmora-bridge/pg-test-unlocked"]
 
 [dependencies]
-velmora-bridge = { version = "0.1.0", path = "../../crates/velmora-bridge", features = ["pg", "tenancy-catalogue"] }
+velmora-bridge = { version = "0.1.0", path = "../../crates/velmora-bridge", features = ["pg", "tenancy-catalogue", "worker-upload-sha256"] }
 tokio-postgres = { version = "=0.7.18", default-features = false }
 # No `log` record is compiled in: the PostgreSQL driver would log SQL text
 # that carries catalogue values (see velmora-bridge).

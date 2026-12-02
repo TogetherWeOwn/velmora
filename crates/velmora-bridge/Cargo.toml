@@ -20,6 +20,7 @@ testkit = ["dep:rusqlite", "tenancy-catalogue"]
 # S3 Worker enables it; the entry point stays off until `MGMT_ENTRY=on`.
 tenancy-catalogue = ["dep:velmora-mgmt-types"]
 pg = ["dep:tokio-postgres", "dep:bytes"]
+worker-upload-sha256 = ["velmora-s3-proto/worker-upload-sha256"]
 # Native/drill-only negative control. Never enable in the S3 Worker.
 pg-test-unlocked = ["pg"]
 pg-test-record = ["pg"]
