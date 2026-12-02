@@ -1549,6 +1549,49 @@ async fn create_bucket_loses_when_the_name_is_taken() {
     assert_eq!(fx.cat.bucket_by_name("beta").await.unwrap(), Some(second));
 }
 
+/// The one read of a signed request answers what `access_key`,
+/// `bucket_by_name` and `grant` answer one by one, and nothing past a key
+/// that is not active or a bucket that is absent.
+#[tokio::test(flavor = "current_thread")]
+async fn authority_reads_what_the_lookups_read_in_turn() {
+    let fx = Fx::new();
+    let alpha = fx.bucket("alpha").await;
+    let beta = fx.bucket("beta").await;
+    let (key, off) = ("AKVL00000000000000AU", "AKVL00000000000000OF");
+    fx.cat
+        .create_access_key(&access_key(key, KeyStatus::Active))
+        .await
+        .unwrap();
+    fx.cat
+        .create_access_key(&access_key(off, KeyStatus::Disabled))
+        .await
+        .unwrap();
+    fx.cat.put_grant(key, &alpha.id, Perm::Rw).await.unwrap();
+    fx.cat.put_grant(off, &alpha.id, Perm::Rw).await.unwrap();
+
+    let found = fx.cat.authority(key, "alpha").await.unwrap();
+    assert!(found.key == fx.cat.access_key(key).await.unwrap());
+    assert_eq!(found.bucket, Some(alpha.clone()));
+    assert_eq!(found.perm, Some(Perm::Rw));
+
+    // A bucket without a grant; a bucket that is not there; no bucket.
+    let found = fx.cat.authority(key, "beta").await.unwrap();
+    assert!(found.key.is_some());
+    assert_eq!((found.bucket, found.perm), (Some(beta), None));
+    let found = fx.cat.authority(key, "nosuch").await.unwrap();
+    assert!(found.key.is_some());
+    assert_eq!((found.bucket, found.perm), (None, None));
+    let found = fx.cat.authority(key, "").await.unwrap();
+    assert!(found.key.is_some() && found.bucket.is_none() && found.perm.is_none());
+
+    // A disabled key and an unknown one read nothing at all.
+    for akid in [off, "AKVL00000000000000NO"] {
+        let found = fx.cat.authority(akid, "alpha").await.unwrap();
+        assert!(found.key.is_none(), "{akid}");
+        assert_eq!((found.bucket, found.perm), (None, None), "{akid}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn grant_for_one_bucket_does_not_reach_another() {
     let fx = Fx::new();

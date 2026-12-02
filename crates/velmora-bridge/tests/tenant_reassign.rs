@@ -444,12 +444,12 @@ async fn the_s3_path_costs_the_same_round_trips_after_a_move() {
     // second is the steady cost.
     trips(get(&w.k1, FILES)).await;
     let get_before = trips(get(&w.k1, FILES)).await;
-    assert_eq!(head_before, (200, 3));
+    assert_eq!(head_before, (200, 1));
     assert_eq!(assign(rig, &w.tenant, move_files()).await.status, 200);
     assert_eq!(trips(head(&w.k1, FILES)).await, head_before);
     assert_eq!(trips(get(&w.k1, FILES)).await, get_before);
     // The key that stayed is refused at authentication, as before.
-    assert_eq!(trips(head(&w.k2, FILES)).await.1, 3);
+    assert_eq!(trips(head(&w.k2, FILES)).await.1, 1);
 }
 
 #[tokio::test(flavor = "current_thread")]

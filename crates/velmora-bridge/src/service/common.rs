@@ -587,26 +587,60 @@ where
     };
     let mut bucket = None;
     if !authority.akid.is_empty() {
-        let row = bridge
-            .catalog
-            .access_key(&authority.akid)
-            .await
-            .map_err(|e| noted(fault, e))?
-            .filter(|row| row.status == KeyStatus::Active);
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
         // revocation record is the authority then (one head per request,
-        // in this mode only). Multipart refuses every request earlier.
-        let row = match row {
-            Some(row) if bridge.cfg.maintenance == Maintenance::Restore => {
-                let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
+        // in this mode only). In this mode the key is read once and alone,
+        // its record checked, and only that row authenticates: the bucket
+        // and grant follow it in turn. Multipart refuses every request
+        // earlier.
+        let found = if bridge.cfg.maintenance == Maintenance::Restore {
+            let key = bridge
+                .catalog
+                .access_key(&authority.akid)
+                .await
+                .map_err(|e| noted(fault, e))?
+                .filter(|row| row.status == KeyStatus::Active);
+            let key = match key {
+                Some(row) => {
+                    let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
+                        .await
+                        .map_err(|e| noted_internal(fault, &e))?;
+                    (!revoked).then_some(row)
+                }
+                None => None,
+            };
+            let bucket = match &key {
+                Some(_) if !target.bucket.is_empty() => bridge
+                    .catalog
+                    .bucket_by_name(&target.bucket)
                     .await
-                    .map_err(|e| noted_internal(fault, &e))?;
-                (!revoked).then_some(row)
-            }
-            other => other,
+                    .map_err(|e| noted(fault, e))?,
+                _ => None,
+            };
+            let perm = match &bucket {
+                Some(b) => bridge
+                    .catalog
+                    .grant(&authority.akid, &b.id)
+                    .await
+                    .map_err(|e| noted(fault, e))?,
+                None => None,
+            };
+            crate::ports::Authority { key, bucket, perm }
+        } else {
+            // The key, the bucket and the grant in one catalogue read. Each
+            // part is used exactly as the lookup in turn would have
+            // answered it.
+            bridge
+                .catalog
+                .authority(&authority.akid, &target.bucket)
+                .await
+                .map_err(|e| noted(fault, e))?
         };
+        let row = found
+            .key
+            .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
             let secret = unwrap_secret(
                 &bridge.kek,
@@ -618,19 +652,11 @@ where
             authority.principal = row.principal;
             authority.secret = Some(secret);
             if !target.bucket.is_empty() {
-                bucket = bridge
-                    .catalog
-                    .bucket_by_name(&target.bucket)
-                    .await
-                    .map_err(|e| noted(fault, e))?;
+                bucket = found.bucket.filter(|b| b.name == target.bucket);
             }
             if let Some(b) = &bucket {
                 authority.foreign = !owned_by(b, &authority.principal);
-                authority.perm = bridge
-                    .catalog
-                    .grant(&authority.akid, &b.id)
-                    .await
-                    .map_err(|e| noted(fault, e))?;
+                authority.perm = found.perm;
             }
         }
     }

@@ -450,13 +450,17 @@ where
     // the other kind is looked up as if it did not exist.
     let entry = crate::entry::Entry::of(&req.headers);
     if let Some(akid) = presented_access_key(&target, &headers).filter(|akid| entry.admits(akid)) {
-        // Unknown and disabled keys look the same: no credential.
-        let row = bridge
+        // Unknown and disabled keys look the same: no credential. The key,
+        // the bucket and the grant are one catalogue read.
+        let found = bridge
             .catalog
-            .access_key(&akid)
+            .authority(&akid, &target.bucket)
             .await
             .inspect_err(observed.on_error(Stage::Auth))?;
-        if let Some(row) = row.filter(|r| r.status == KeyStatus::Active) {
+        if let Some(row) = found
+            .key
+            .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
+        {
             let secret = unwrap_secret(
                 &bridge.kek,
                 row.kek_version,
@@ -464,17 +468,9 @@ where
                 &row.secret_wrapped,
             )
             .inspect_err(observed.on_error(Stage::Auth))?;
-            bucket = bridge
-                .catalog
-                .bucket_by_name(&target.bucket)
-                .await
-                .inspect_err(observed.on_error(Stage::Auth))?;
+            bucket = found.bucket.filter(|b| b.name == target.bucket);
             let perm = match &bucket {
-                Some(b) => bridge
-                    .catalog
-                    .grant(&akid, &b.id)
-                    .await
-                    .inspect_err(observed.on_error(Stage::Auth))?,
+                Some(_) => found.perm,
                 None => None,
             };
             // The isolation rule (`common::owned_by`): a grant on a bucket

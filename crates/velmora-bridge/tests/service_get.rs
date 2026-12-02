@@ -93,12 +93,18 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    // The key, the bucket and the grant are one read.
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed_get(&rig, req().into_request(), "auth", "unknown")
         .await
         .expect_error(500, "InternalError");
     *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
     observed_get(&rig, req().into_request(), "lookup", "unknown")
+        .await
+        .expect_error(500, "InternalError");
+    // The extent plan of the body is a lookup too.
+    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
+    observed_get(&rig, req().into_request(), "lookup", "le_1gib")
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
@@ -599,6 +605,85 @@ async fn held_extent_uses_one_safety_get_and_falls_back_to_cache() {
     assert_eq!(resp.body, body);
     let resp = get_range(&rig, &signer, "k", "bytes=70000-140000").await;
     assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
+}
+
+/// A live pointer that names another key's generation is never served as
+/// the object it was asked for, on a GET or a HEAD.
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_pointer_to_another_key_is_refused() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "first", b"first body")
+        .await
+        .expect(200);
+    rig.put(&signer, BUCKET, "second", b"second body")
+        .await
+        .expect(200);
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE objects SET generation_id = \
+               (SELECT generation_id FROM objects WHERE key = ?2) WHERE key = ?1",
+            &[
+                SqlValue::Text("first".into()),
+                SqlValue::Text("second".into()),
+            ],
+        )
+        .await
+        .unwrap();
+    get(&rig, &signer, "first", &[])
+        .await
+        .expect_error(500, "InternalError");
+    let head = rig
+        .call(&signer, Method::Head, &path(BUCKET, "first"), &[], &[], b"")
+        .await;
+    assert_eq!(head.status, 500);
+    get(&rig, &signer, "second", &[]).await.expect(200);
+}
+
+/// A live generation that does not decode answers only an authorized
+/// request with an error: a bad signature and a key without a grant are
+/// refused as they are for any object.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_generation_does_not_change_a_refusal() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "odd", b"odd body")
+        .await
+        .expect(200);
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE generations SET size = -1 WHERE key = ?1",
+            &[SqlValue::Text("odd".into())],
+        )
+        .await
+        .unwrap();
+    let forged = Signer {
+        akid: signer.akid.clone(),
+        secret: "not-the-secret-not-the-secret-000".into(),
+        region: signer.region.clone(),
+    };
+    get(&rig, &forged, "odd", &[])
+        .await
+        .expect_error(403, "SignatureDoesNotMatch");
+    let ungranted = rig
+        .key(
+            "AKVLUNGRANTED0000001",
+            "secret-ungranted-secret-ungrant01",
+            KeyStatus::Active,
+        )
+        .await;
+    get(&rig, &ungranted, "odd", &[])
+        .await
+        .expect_error(404, "NoSuchBucket");
+    get(&rig, &signer, "odd", &[])
+        .await
+        .expect_error(500, "InternalError");
 }
 
 #[tokio::test(flavor = "current_thread")]

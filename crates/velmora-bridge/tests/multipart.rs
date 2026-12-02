@@ -1916,10 +1916,16 @@ async fn upload_part_reads_no_other_part_of_the_upload() {
                 // Whatever the alias: only the part tables have an
                 // `upload_id` column, so `(upload_id=?)` alone is a walk of
                 // the upload's parts; and nothing is scanned but constant
-                // rows and the one-row `restore_state`.
+                // rows (`q` is the one row the authentication read joins
+                // the key to) and the one-row `restore_state`.
                 by_part += usize::from(step.contains("(upload_id=? AND part_number=?)"));
-                let scan_ok =
-                    ["SCAN CONSTANT ROW", "SCAN a", "SCAN restore_state"].contains(&step.as_str());
+                let scan_ok = [
+                    "SCAN CONSTANT ROW",
+                    "SCAN a",
+                    "SCAN q",
+                    "SCAN restore_state",
+                ]
+                .contains(&step.as_str());
                 assert!(
                     !step.contains("(upload_id=?)") && (!step.starts_with("SCAN ") || scan_ok),
                     "part {n}: {q}\n{step}"
@@ -2246,12 +2252,8 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     assert_eq!(rig.send(plain_put("source")).await.outcome(), "200");
     let sql = &rig.bridge.catalog.sql;
     let preflight = [
-        (
-            "FROM access_keys WHERE access_key_id",
-            plain_put("preflight"),
-        ),
-        ("FROM buckets WHERE name", plain_put("preflight")),
-        ("SELECT g.perm FROM grants", plain_put("preflight")),
+        // The key, its bucket and its grant: one read.
+        ("LEFT JOIN access_keys k", plain_put("preflight")),
         (
             "SELECT max(id) FROM",
             sign(

@@ -60,7 +60,7 @@ async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
@@ -141,7 +141,7 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     assert!(observed(&rig, request(), "HEAD", 500, &["auth", "unknown"])
         .await
         .body
