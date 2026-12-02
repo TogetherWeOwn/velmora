@@ -584,7 +584,13 @@ older Worker cannot enforce it on a direct replay call.
         records do not open without it), then step 4 from `T`. Here
         step 4 must end with exit status 0: a `409` with
         `tenant_conflicts`, or any damage, stops the procedure with
-        maintenance on.
+        maintenance on. One exception: when the only lists that are
+        not empty are `damaged_unpublished`, go on after resolving
+        every entry as that list's notes say (above): the write was
+        not acknowledged, and the key's current state (its live
+        object, or 404 after a later delete) is the one its newer
+        writes left. Record each entry and its resolution. An entry
+        whose write was acknowledged is data loss: stop.
      7. After step 4 and before step 6: for each tenant created after
         `T`, its reference has its row
         (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
