@@ -2319,6 +2319,21 @@ pub fn local_request_id(now_ms: u64, random: u32) -> String {
     format!("{now_ms:011x}{random:08x}-local")
 }
 
+/// Whether `tail` is exactly the IDs [`S3Response::with_request_id`]
+/// writes and the closing tag: `<RequestId>X</RequestId><HostId>X</HostId></Error>`.
+fn written_ids(tail: &[u8]) -> bool {
+    let Ok(tail) = std::str::from_utf8(tail) else {
+        return false;
+    };
+    let Some(rest) = tail.strip_prefix("<RequestId>") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once("</RequestId><HostId>") else {
+        return false;
+    };
+    safe_request_id(id).is_some() && rest == format!("{id}</HostId>{ERROR_CLOSE}")
+}
+
 impl S3Response {
     /// Add the Origin cache selector without changing an existing Vary value.
     pub fn vary_on_origin(&mut self) {
@@ -2386,23 +2401,50 @@ impl S3Response {
             n.eq_ignore_ascii_case("content-type") && v.eq_ignore_ascii_case("application/xml")
         });
         if let (true, true, RespBody::Bytes(body)) = (self.status >= 400, xml, &mut self.body) {
-            if body.starts_with(ERROR_OPEN.as_bytes())
-                && body.ends_with(ERROR_CLOSE.as_bytes())
-                && !body
+            if body.starts_with(ERROR_OPEN.as_bytes()) && body.ends_with(ERROR_CLOSE.as_bytes()) {
+                // A document that already ends in the IDs this method
+                // wrote (a sub-request's, passed on) names this request's
+                // instead. One with any other `<RequestId>` is left as it is.
+                let end = match body
                     .windows(b"<RequestId>".len())
-                    .any(|w| w == b"<RequestId>")
-            {
-                body.truncate(body.len() - ERROR_CLOSE.len());
-                body.extend_from_slice(
-                    format!("<RequestId>{id}</RequestId><HostId>{id}</HostId>{ERROR_CLOSE}")
-                        .as_bytes(),
-                );
-                // A length set for the shorter document no longer holds.
-                self.headers
-                    .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                    .rposition(|w| w == b"<RequestId>")
+                {
+                    None => Some(body.len() - ERROR_CLOSE.len()),
+                    Some(at) if written_ids(&body[at..]) => Some(at),
+                    Some(_) => None,
+                };
+                if let Some(end) = end {
+                    body.truncate(end);
+                    body.extend_from_slice(
+                        format!("<RequestId>{id}</RequestId><HostId>{id}</HostId>{ERROR_CLOSE}")
+                            .as_bytes(),
+                    );
+                    // A length set for the shorter document no longer holds.
+                    self.headers
+                        .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                }
             }
         }
         self
+    }
+
+    /// The `<Code>` of an error document [`S3Response::error`] built, for
+    /// the request log record; `None` for any other answer.
+    pub fn error_code(&self) -> Option<&str> {
+        let RespBody::Bytes(body) = &self.body else {
+            return None;
+        };
+        if self.status < 400 {
+            return None;
+        }
+        // [`ERROR_OPEN`], or the protocol crate's form without the newline.
+        let rest = body.strip_prefix(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>".as_slice())?;
+        let rest = rest.strip_prefix(b"\n".as_slice()).unwrap_or(rest);
+        let rest = rest.strip_prefix(b"<Error><Code>".as_slice())?;
+        let end = rest.iter().position(|&b| b == b'<')?;
+        std::str::from_utf8(&rest[..end])
+            .ok()
+            .filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()))
     }
 
     /// `501 NotImplemented`.

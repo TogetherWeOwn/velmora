@@ -37,9 +37,65 @@ import { marked, MGMT, WEBDAV } from "./entry-marker.mjs";
 // Durable Object classes and the other named exports of the Rust Worker.
 export * from "./build/index.js";
 
+// A throw from the Rust Worker (a trap, or an error its fetch handler
+// returned) would reach the client as the runtime's error page, with no
+// request ID to quote. It is answered as S3 answers, with the ray ID as
+// `x-amz-request-id` and `<RequestId>`, and logged under that ID as the
+// Rust request record is (src/request_log.rs). Nothing is read from the
+// thrown value, the target or a header other than `cf-ray`.
+async function answered(request, fetch) {
+  const started = Date.now();
+  try {
+    return await fetch();
+  } catch {
+    const ray = request.headers.get("cf-ray") ?? "";
+    const id = /^[0-9a-f]{16}$/.test(ray)
+      ? ray
+      : `${Date.now().toString(16).padStart(11, "0")}${crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0")}-local`;
+    const colo = request.cf?.colo;
+    const body =
+      request.method === "HEAD"
+        ? null
+        : `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><RequestId>${id}</RequestId><HostId>${id}</HostId></Error>`;
+    // An object, so Workers Logs indexes its fields.
+    console.log({
+      msg: "req",
+      requestId: id,
+      cfRay:
+        id === ray
+          ? /^[A-Z]{3}$/.test(colo ?? "")
+            ? `${id}-${colo}`
+            : id
+          : null,
+      op: "unrouted",
+      method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : "-",
+      bucketHash: null,
+      status: 500,
+      durationMs: Math.max(0, Date.now() - started),
+      bytesIn: Number(/^\d{1,15}$/.exec(request.headers.get("content-length") ?? "")?.[0] ?? 0),
+      bytesOut: body === null ? 0 : new TextEncoder().encode(body).length,
+      errorClass: "thrown",
+      stage: "other",
+      err: "Thrown",
+      code: "-",
+    });
+    return new Response(body, {
+      status: 500,
+      headers: {
+        "content-type": "application/xml",
+        "cache-control": "no-store",
+        "x-amz-request-id": id,
+        "x-amz-id-2": id,
+      },
+    });
+  }
+}
+
 export default class extends WorkerEntrypoint {
   fetch(request) {
-    return new Bridge(this.ctx, this.env).fetch(marked(request, null));
+    return answered(request, () =>
+      new Bridge(this.ctx, this.env).fetch(marked(request, null)),
+    );
   }
 
   queue(batch) {

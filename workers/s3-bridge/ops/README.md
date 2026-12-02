@@ -2404,8 +2404,8 @@ colo still in `blob5`:
   range fanned out.
 
 With `GRANT_REFUSAL_REASONS=on` (off when unset or set to anything else),
-child grant refusals append `stage=grant err=<Reason> code=<detail>` to
-request logs. `Expired` reports whole seconds past expiry. `EdgeHeader`
+child grant refusals set `stage` `grant`, `err` `<Reason>` and `code`
+`<detail>` on the request record. `Expired` reports whole seconds past expiry. `EdgeHeader`
 reports only allowlisted header labels joined by `+`, with unlisted
 matches collapsed to `other`. For the existing GET 403 points, use
 `blob4 = 's3'`, `double1 = 403`, and the `grant:` prefix in `blob6`:
@@ -2457,6 +2457,52 @@ point, including later sub-range failures on the front request, do
 not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
+
+## Looking up a request by its ID
+
+Every S3 answer carries `x-amz-request-id` and `x-amz-id-2`, both set to the
+request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
+error repeats it in `<RequestId>` and `<HostId>`. A request through a service
+binding has no ray ID and gets an ID ending in `-local`. A client that quotes
+the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+
+The fetch handler writes one JSON record per answered request
+(`src/request_log.rs`, built by `ingress::record`):
+
+| Field                   | Value                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `msg`                   | `req`                                                                                  |
+| `requestId`             | the `x-amz-request-id` the client got                                                  |
+| `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
+| `op`                    | the S3 operation (`PutObject`, `CopyObject`, `ListObjectsV2`, `PreflightRequest`, `FanoutSubrange` for a sub-range read, `unrouted`, ...) |
+| `method`                | the HTTP method                                                                        |
+| `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
+| `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
+| `status`                | the HTTP status the client received                                                    |
+| `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
+| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
+| `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
+
+The record never holds an object key, a customer bucket name, the query (presigned
+credentials), a header or a body. To find the bucket of a record, hash the
+member's bucket name the same way and compare.
+
+`entry.mjs` answers a throw from the Rust Worker with an S3 `InternalError`
+that carries the same ID, and writes a record with `errorClass` `thrown`,
+`op` `unrouted` and `bucketHash` `null`.
+
+To look up an ID a member quotes:
+
+1. If the member quoted a `cf-ray` value, drop its three-letter data center
+   suffix (`-CDG`). Keep an ID ending in `-local` as it is.
+2. In the Cloudflare dashboard, open the `velmora-s3` Worker, then
+   **Observability** and **Events**. Workers Logs must be on for the Worker.
+3. Choose a time range that includes the request. Filter on `requestId` equals
+   the ID.
+4. The `req` record gives the operation, status, duration, bytes and error
+   class. Other lines from the same invocation (`cold read:`, budget lines)
+   share its ray ID.
 
 ## KEK
 

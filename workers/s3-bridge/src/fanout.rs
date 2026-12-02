@@ -298,7 +298,8 @@ fn carry_cors_on_error(
     error
 }
 
-/// The client's response and its status. Any body but one in sub-ranges
+/// The client's response, its status and, for an error document, its S3
+/// error code (the request record's `errorClass`). Any body but one in sub-ranges
 /// is converted as it is. For a body in sub-ranges the
 /// first sub-range is opened before the status line is sent: an object
 /// that cannot be read is an error response, not a `200` that breaks.
@@ -312,7 +313,7 @@ pub async fn respond(
     observed: &mut GetObservation,
     bucket_cors_enabled: bool,
     download: Option<crate::metrics::Download>,
-) -> (u16, Response) {
+) -> (u16, Response, Option<String>) {
     let (status, headers) = (resp.status, resp.headers);
     let fan = match resp.body {
         RespBody::Fanout(fan) => fan,
@@ -322,15 +323,22 @@ pub async fn respond(
                 headers,
                 body,
             };
-            return (status, crate::http::to_metered_response(resp, download));
+            let code = resp.error_code().map(str::to_owned);
+            return (
+                status,
+                crate::http::to_metered_response(resp, download),
+                code,
+            );
         }
     };
     // `resp` came with its request ID; a refusal made here gets it too.
     let refuse = |resp: S3Response| {
         let resp = carry_cors_on_error(resp, &headers, bucket_cors_enabled);
+        let code = resp.error_code().map(str::to_owned);
         (
             resp.status,
             crate::http::to_response(resp.with_request_id(request_id)),
+            code,
         )
     };
     let (pipe, readable) = match SelfPipe::new(env, fan.len(), download) {
@@ -380,7 +388,7 @@ pub async fn respond(
             }
         }
     });
-    (status, resp)
+    (status, resp, None)
 }
 
 #[cfg(test)]

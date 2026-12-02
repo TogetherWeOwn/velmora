@@ -148,6 +148,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .unwrap_or(0)
     };
     let bytes_in = length(req.headers());
+    // A PUT with this header is a copy (`CopyObject`, `UploadPartCopy`),
+    // for the request record.
+    let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
     // A sub-request of a large GET is this Worker calling itself: the
     // GET it belongs to is the request that is counted. Set below, and
     // only for a request whose token verifies: the header alone, which
@@ -238,6 +241,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             console_error!("config refused: {class}");
             let resp = ingress::IngressError::Internal.response();
             let intended = resp.status;
+            let s3_code = resp.error_code().map(str::to_owned);
             let out = early(resp);
             let mut observed = initial();
             observed.mark_fault(Stage::Other, Fault::named("Config"));
@@ -246,6 +250,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 target: "-",
                 request_id: &request_id,
                 admin,
+                answer: ingress::Answer {
+                    colo: &colo,
+                    elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
+                    bytes_in,
+                    bytes_out: length(out.headers()),
+                    s3_code: s3_code.as_deref(),
+                    copy,
+                },
             }
             .finish(intended, out.status_code(), &mut observed);
             count(status, 1, 0, observed);
@@ -267,6 +279,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             if cors_enabled && matches!(method.as_str(), "GET" | "HEAD") {
                 response.vary_on_origin();
             }
+            let s3_code = response.error_code().map(str::to_owned);
             let out = early(response);
             let mut observed = initial();
             let fault = match e {
@@ -279,6 +292,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 target: "-",
                 request_id: &request_id,
                 admin,
+                answer: ingress::Answer {
+                    colo: &colo,
+                    elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
+                    bytes_in,
+                    bytes_out: length(out.headers()),
+                    s3_code: s3_code.as_deref(),
+                    copy,
+                },
             }
             .finish(e.status(), out.status_code(), &mut observed);
             count(status, bridge.cfg.metrics_sample, 0, observed);
@@ -325,7 +346,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     } else {
         None
     };
-    let (status, out) = fanout::respond(
+    let (status, out, s3_code) = fanout::respond(
         &env,
         &ctx,
         resp,
@@ -343,6 +364,16 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         target: &target,
         request_id: &request_id,
         admin,
+        answer: ingress::Answer {
+            colo: &colo,
+            elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
+            bytes_in,
+            bytes_out: length(out.headers()),
+            // A conversion failure changed the answer: the code no longer
+            // names it.
+            s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
+            copy,
+        },
     }
     .finish(status, out.status_code(), &mut get);
     if let Some(line) = env::memory_line(&bridge) {
@@ -840,7 +871,12 @@ mod request_log_wiring {
             .split("#[cfg(test)]\nmod request_log_wiring")
             .next()
             .unwrap();
-        for direct in ["ingress::log_line", "settled_log_line("] {
+        for direct in [
+            "ingress::log_line",
+            "settled_log_line(",
+            "ingress::record(",
+            "settled_record(",
+        ] {
             assert!(!code.contains(direct), "{direct} bypasses request_log");
         }
         let calls: Vec<&str> = code

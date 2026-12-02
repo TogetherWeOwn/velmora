@@ -7,6 +7,9 @@ const calls = (globalThis.__entryCalls ??= []);
 export default class extends WorkerEntrypoint {
   fetch(request) {
     calls.push({ event: "fetch", request, ctx: this.ctx, env: this.env });
+    // A trap, as a wasm `unreachable` or a returned error reaches JS.
+    if (request.headers.has("x-stub-throw"))
+      throw new TypeError("trap in /secret-bucket/secret-key");
     return "fetched";
   }
   queue(batch) {

@@ -106,6 +106,34 @@ pub enum Route<'a> {
     NotImplemented,
 }
 
+impl Route<'_> {
+    /// The operation's S3 name, as the request log line gives it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Route::Admin { .. } => "Admin",
+            Route::ListBuckets => "ListBuckets",
+            Route::CreateBucket { .. } => "CreateBucket",
+            Route::DeleteBucket { .. } => "DeleteBucket",
+            Route::HeadBucket { .. } => "HeadBucket",
+            Route::GetBucketLocation { .. } => "GetBucketLocation",
+            Route::BucketCors { .. } => "BucketCors",
+            Route::ListObjects { .. } => "ListObjects",
+            Route::DeleteObjects { .. } => "DeleteObjects",
+            Route::ListMultipartUploads { .. } => "ListMultipartUploads",
+            Route::PutObject { .. } => "PutObject",
+            Route::GetObject { .. } => "GetObject",
+            Route::HeadObject { .. } => "HeadObject",
+            Route::DeleteObject { .. } => "DeleteObject",
+            Route::CreateMultipartUpload { .. } => "CreateMultipartUpload",
+            Route::UploadPart { .. } => "UploadPart",
+            Route::CompleteMultipartUpload { .. } => "CompleteMultipartUpload",
+            Route::AbortMultipartUpload { .. } => "AbortMultipartUpload",
+            Route::ListParts { .. } => "ListParts",
+            Route::NotImplemented => "NotImplemented",
+        }
+    }
+}
+
 /// Query parameter names that select an S3 sub-resource. A request
 /// carrying one the slice does not serve is `NotImplemented`, never
 /// silently treated as the plain operation.
@@ -171,6 +199,17 @@ pub(crate) fn query_names(query: &str) -> Option<Vec<Vec<u8>>> {
         .filter(|p| !p.is_empty())
         .map(|p| decode_name(p.split_once('=').map_or(p, |(n, _)| n)))
         .collect()
+}
+
+/// Whether a listing target asks for V2 as the listing handler reads it:
+/// exactly one `list-type`, equal to `2`, both percent-decoded.
+pub fn lists_v2(raw_target: &str) -> bool {
+    let query = raw_target.split_once('?').map_or("", |(_, q)| q);
+    let mut values = query.split('&').filter(|p| !p.is_empty()).filter_map(|p| {
+        let (name, value) = p.split_once('=').unwrap_or((p, ""));
+        (decode_name(name)?.as_slice() == b"list-type").then(|| decode_name(value))
+    });
+    matches!((values.next(), values.next()), (Some(Some(v)), None) if v.as_slice() == b"2")
 }
 
 /// Classifies an origin-form target (`/path?query`).

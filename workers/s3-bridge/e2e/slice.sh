@@ -668,7 +668,9 @@ for hdr in 'x-none: 1' 'x-velmora-fanout-token: v1.1.9999999999999.0.1.b.g.00'; 
 done
 expect_err "signed GET /_fanout" 'AccessDenied|403|Forbidden' "${S3API[@]}" list-objects-v2 --bucket _fanout
 # sub_requests: the sub-requests this Worker has answered with 200 so far.
-sub_requests() { grep -c 'bucket=_fanout key#=- status=200' "$T/wrangler.log" || true; }
+# Each request record is one object, which wrangler prints over several
+# lines ending in a `}` line.
+sub_requests() { awk "/bucket: '_fanout'/ { b = 1 } /status: 200,?\$/ { s = 1 } /^}/ { if (b && s) n++; b = s = 0 } END { print n + 0 }" "$T/wrangler.log"; }
 if [[ $MODE == local ]]; then
   # One GET of the whole object (aws s3 cp asks for 8 MiB ranges, which
   # are one sub-range each and are served directly).
