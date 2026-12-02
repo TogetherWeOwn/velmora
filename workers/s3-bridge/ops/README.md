@@ -194,8 +194,10 @@ Limits to know:
   in `held_missing_total`; a replay from `0` sets them right.
 - A part that left its upload and whose copy `GC_ORPHANS` took after
   the restore point also still says `held`. Nothing can read it again
-  (no object or copy adopted it, no open upload lists it, and no key of
-  its bucket has a write whose outcome is not known), so the replay
+  (no object or copy adopted it, no open upload lists it, and no write
+  whose outcome is not known can name it: the key of its upload is not
+  marked, or, when its upload is no longer known, no key of its bucket
+  that an upload was begun on is), so the replay
   counts it in `held_dropped_total` instead, and it does not stop the
   restore. The collector closes its row once it runs again, 31 days
   after the replay ended ("After a restore" below).
@@ -1560,8 +1562,33 @@ A restore from an older export, backup, or retained branch can list
 parts that have already been collected. The replay counts the ones
 nothing can need in `held_dropped_total`. A collected part that an
 open upload of the restored catalogue still lists is counted in
-`held_missing_total`: keep writes and collection off, and abort every
-such upload before reopening writes.
+`held_missing_total`. Keep writes and collection off, and abort every
+such upload in the restored catalogue before reopening writes: the
+public AbortMultipartUpload answers `SlowDown` in restore maintenance,
+and a client that completes the upload once writes are open would get
+an object whose bytes are gone. As the migration role, in one
+transaction per upload (`<id>` the upload id, `<now>` the time in Unix
+milliseconds), run the batch the abort runs:
+
+```
+BEGIN;
+INSERT INTO gc(extent_id, action, due_at)
+  SELECT p.extent_id, a.action, a.due_at FROM
+    (SELECT extent_id FROM upload_parts WHERE upload_id = '<id>'
+     UNION ALL SELECT extent_id FROM upload_part_extents WHERE upload_id = '<id>') p
+  JOIN extents e ON e.id = p.extent_id
+  CROSS JOIN (SELECT 'delete_safety' AS action, <now> AS due_at
+              UNION ALL SELECT 'shred_key', <now> + 86400000) a
+  WHERE e.state = 'staged';
+DELETE FROM upload_part_extents WHERE upload_id = '<id>';
+UPDATE uploads SET state = 'aborted', revision = revision + 1
+  WHERE id = '<id>' AND state = 'open';
+COMMIT;
+```
+
+Then run the replay again: those parts count in `held_dropped_total`,
+and `held_missing_total` must be 0. A client that completes the upload
+later gets `NoSuchUpload`.
 A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 

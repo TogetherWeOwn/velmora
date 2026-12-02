@@ -1044,11 +1044,55 @@ async fn a_delete_of_the_key_covers_the_lingering_record() {
     assert_eq!(t.status("k").await, 404);
 }
 
+/// The operator's abort of an upload in a restored catalogue
+/// (ops/README.md, "After a restore"): the batch of AbortMultipartUpload,
+/// as the migration role runs it while the service stays in restore.
+fn operator_abort(upload: &str, now: UnixMs) -> String {
+    format!(
+        "INSERT INTO gc(extent_id, action, due_at) \
+           SELECT p.extent_id, a.action, a.due_at FROM \
+             (SELECT extent_id FROM upload_parts WHERE upload_id = '{upload}' \
+              UNION ALL SELECT extent_id FROM upload_part_extents WHERE upload_id = '{upload}') p \
+           JOIN extents e ON e.id = p.extent_id \
+           CROSS JOIN (SELECT 'delete_safety' AS action, {now} AS due_at \
+                       UNION ALL SELECT 'shred_key', {shred}) a \
+           WHERE e.state = 'staged'; \
+         DELETE FROM upload_part_extents WHERE upload_id = '{upload}'; \
+         UPDATE uploads SET state = 'aborted', revision = revision + 1 \
+           WHERE id = '{upload}' AND state = 'open';",
+        now = now.0,
+        shred = now.0 + DAY,
+    )
+}
+
+/// One replay from the first record, in restore maintenance: the totals
+/// of the copies found dropped and missing, and the missing ones listed.
+async fn replay_held_counts(t: &T) -> (u64, u64, Vec<String>) {
+    let mut body = json!({ "since_ms": 0 });
+    let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());
+    loop {
+        let (status, report) = t.restore_call(&body).await;
+        assert_eq!(status, 200, "{report}");
+        dropped += report["held_dropped_total"].as_u64().unwrap_or(0);
+        missing += report["held_missing_total"].as_u64().unwrap();
+        for id in report["held_missing"].as_array().unwrap() {
+            listed.push(blob_of(id.as_str().unwrap()));
+        }
+        if report["next"].is_null() {
+            return (dropped, missing, listed);
+        }
+        body = json!({ "cursor": report["next"] });
+    }
+}
+
 /// A catalogue restored to a moment before a collection still says
 /// `held` for the parts collected since. The replay counts their missing
 /// copies apart (`held_dropped_total`): nothing can need them, and the
-/// restore must not stop for them. A part that an open upload lists, and
-/// an extent of an object, whose copies are gone, still count as missing.
+/// restore must not stop for them, also when an unrelated key of the
+/// bucket carries a mark. A part that an open upload lists still counts
+/// as missing, until the operator aborts that upload in the restored
+/// catalogue; a client cannot complete it then. A mark on the key of the
+/// aborted upload makes its parts count as missing again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     let mut t = setup().await;
@@ -1061,9 +1105,14 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     t.abort("b", &b).await;
     let before = t.blobs();
     let o = t.create("o").await;
-    t.part("o", &o, 1, &pattern(6, 700)).await;
+    let etag = t.part("o", &o, 1, &pattern(6, 700)).await;
     let open: Vec<String> = t.blobs().difference(&before).cloned().collect();
     assert_eq!((aborted.len(), open.len()), (6, 1));
+    // A write on another key whose outcome is not known.
+    t.sql(
+        "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) \
+         SELECT bucket_id, 'z', 'g_0', 1 FROM uploads LIMIT 1",
+    );
 
     // The state a restore returns to, then the collection after it.
     t.advance(ORPHAN_GRACE_MS);
@@ -1080,23 +1129,26 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     t.time_travel("before");
     t.rig.bridge.safety.delete(&open[0]).await.unwrap();
     t.maintenance(Maintenance::Restore);
-    let mut body = json!({ "since_ms": 0 });
-    let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());
-    loop {
-        let (status, report) = t.restore_call(&body).await;
-        assert_eq!(status, 200, "{report}");
-        dropped += report["held_dropped_total"].as_u64().unwrap_or(0);
-        missing += report["held_missing_total"].as_u64().unwrap();
-        listed.extend(report["held_missing"].as_array().unwrap().iter().cloned());
-        if report["next"].is_null() {
-            break;
-        }
-        body = json!({ "cursor": report["next"] });
-    }
+    assert_eq!(replay_held_counts(&t).await, (6, 1, open.clone()));
+
+    // The operator aborts the open upload; its part is dropped now.
+    t.sql(&operator_abort(&o, t.now()));
+    assert_eq!(replay_held_counts(&t).await, (7, 0, Vec::new()));
+
+    // A mark on the key of the aborted upload: its parts could be named
+    // by a record a replay may publish, so they count as missing.
+    t.sql(
+        "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) \
+         SELECT bucket_id, 'b', 'g_0', 1 FROM uploads WHERE key = 'b'",
+    );
+    let (dropped, missing, _) = replay_held_counts(&t).await;
+    assert_eq!((dropped, missing), (1, 6));
+
+    // Writes open again: the aborted upload cannot be completed.
     t.maintenance(Maintenance::Off);
-    assert_eq!((dropped, missing), (6, 1));
-    assert_eq!(listed.len(), 1);
-    assert_eq!(blob_of(listed[0].as_str().unwrap()), open[0]);
+    let r = t.rig.send(t.complete_req("o", &o, &[(1, &etag)])).await;
+    assert_eq!(r.status, 404, "{}", r.text());
+    assert_eq!(r.values("Code"), ["NoSuchUpload"]);
 }
 
 /// A cursor of a replay that has ended publishes nothing. The catalogue
