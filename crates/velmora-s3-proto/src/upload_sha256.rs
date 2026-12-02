@@ -3,7 +3,9 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::{ErrorCode, Result};
+#[cfg(all(target_arch = "wasm32", feature = "worker-upload-sha256"))]
+use crate::ErrorCode;
+use crate::Result;
 
 #[cfg(all(target_arch = "wasm32", feature = "worker-upload-sha256"))]
 mod worker {
