@@ -286,7 +286,7 @@ pub(super) async fn authority<S: Sql>(
     authority_row(row)
 }
 
-/// The columns of [`AUTHORITY_COLS`], decoded as the single lookups
+/// The columns of `authority_cols!`, decoded as the single lookups
 /// decode them.
 pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if row.len() != AUTHORITY_WIDTH {

@@ -97,17 +97,23 @@ async fn one_statement_answers_what_the_single_reads_answer() {
         "",
     ] {
         for name in ["bkt-one", "bkt-two", "bkt-none", ""] {
+            let granted = (akid == AKID && name == "bkt-one")
+                || (akid == "AKIDTESTKEY000000003" && name == "bkt-two");
+            // Every window only where the object is read; a refused
+            // lookup joins nothing whatever the window, so a few do.
+            let (windows, max_lens): (&[ReadWindow], &[u64]) = match granted {
+                true => (&windows, &[0, 1, 2 * CHUNK, size - 1, size, u64::MAX]),
+                false => (&windows[..3], &[u64::MAX]),
+            };
             for key in ["big", "small", "empty", "absent"] {
-                for window in &windows {
-                    for max_len in [0, 1, 2 * CHUNK, size - 1, size, u64::MAX] {
+                for window in windows {
+                    for &max_len in max_lens {
                         let q = ReadQuery {
                             key,
                             window: *window,
                             max_len,
                         };
                         let found = same(&rig, akid, name, &q).await;
-                        let granted = (akid == AKID && name == "bkt-one")
-                            || (akid == "AKIDTESTKEY000000003" && name == "bkt-two");
                         assert_eq!(found.is_some(), granted, "{akid} {name} {q:?}");
                         with_extents +=
                             usize::from(found.is_some_and(|found| !found.extents.is_empty()));

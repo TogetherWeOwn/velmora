@@ -331,22 +331,17 @@ async fn judged_alike(maintenance: Maintenance) {
             let head = rig
                 .send(request(&rig, c, presigned, Method::Head, &object, &[], &[]))
                 .await;
-            // A range is signed; a presigned URL signs `host` alone.
+            // A range is signed; a presigned URL signs `host` alone and
+            // takes the range unsigned (#352).
             let range: &[(&str, &str)] = match presigned {
                 true => &[],
                 false => &[("range", "bytes=4-9")],
             };
-            let ranged = rig
-                .send(request(
-                    &rig,
-                    c,
-                    presigned,
-                    Method::Get,
-                    &object,
-                    &[],
-                    range,
-                ))
-                .await;
+            let mut ranged = request(&rig, c, presigned, Method::Get, &object, &[], range);
+            if presigned {
+                ranged.headers.push(("range".into(), "bytes=4-9".into()));
+            }
+            let ranged = rig.send(ranged).await;
             // The same caller on the single reads.
             let reference = rig
                 .send(request(
@@ -364,13 +359,8 @@ async fn judged_alike(maintenance: Maintenance) {
                     assert_eq!(get.status, 200, "{how}");
                     assert_eq!(get.body, body, "{how}");
                     assert_eq!(head.status, 200, "{how}");
-                    match presigned {
-                        true => assert_eq!(ranged.body, body, "{how}"),
-                        false => {
-                            assert_eq!(ranged.status, 206, "{how}");
-                            assert_eq!(ranged.body, &body[4..10], "{how}");
-                        }
-                    }
+                    assert_eq!(ranged.status, 206, "{how}");
+                    assert_eq!(ranged.body, &body[4..10], "{how}");
                     assert_eq!(reference.status, 200, "{how}");
                 }
                 Some((status, code)) => {

@@ -667,15 +667,14 @@ fn covers(extents: &[ReadExtent], start: u64, end: u64) -> bool {
 
 /// The rows of `extents` with their hot-tier counts. The read stamp each
 /// came with is remembered: an extent stamped within [`READ_STAMP_MS`]
-/// is not stamped by this read, as if this isolate had stamped it. An
-/// extent whose cache copy the catalogue does not count is not
-/// remembered: the stamp of a read from the cache is what counts it.
+/// is not stamped by this read, as if this isolate had stamped it, unless
+/// the read is from a cache copy the catalogue does not count, which only
+/// its stamp counts ([`remembered`]).
 fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copies>)> {
     STAMPED.with(|memo| {
         let mut memo = memo.borrow_mut();
         for extent in &extents {
-            let counted = extent.copies.is_some_and(|copies| copies.cache);
-            let Some(at) = extent.last_read_at.filter(|_| counted) else {
+            let Some(at) = extent.last_read_at else {
                 continue;
             };
             if !stamped_recently(now, at.0) {
