@@ -80,8 +80,8 @@ export default class extends Bridge {
     const allocations = [];
     let firstRead;
     tapReader(probe.body, {
-      read(view) {
-        firstRead ??= { allocations: allocations.slice(), cap: view.byteLength };
+      read(view, minimum) {
+        firstRead ??= { allocations: allocations.slice(), cap: view.byteLength, minimum };
       },
     });
     globalThis.ArrayBuffer = new Proxy(NativeBuffer, {

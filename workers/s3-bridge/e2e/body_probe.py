@@ -101,7 +101,7 @@ def main():
             f"declared {declared}: wanted 403 with no allocations before polling, got {status} {report}"
         )
         status, _, report = probe(f"w/byob-cap-{declared}", declared, size, signed=True)
-        expected = {"allocations": [cap], "cap": cap}
+        expected = {"allocations": [cap], "cap": cap, "minimum": cap if declared is not None else 1}
         assert status == 200 and report and report["firstRead"] == expected, (
             f"declared {declared}: wanted 200 and first read {expected}, got {status} {report}"
         )
@@ -123,7 +123,8 @@ def main():
         }
         declared = len(f"1\r\nx\r\n0\r\nx-amz-checksum-crc32:{crc32}\r\n\r\n") if wire == "exact" else wire
         status, body, report = probe(key, declared, decoded, signed=True, extra_headers=framing)
-        assert report == {"firstRead": {"allocations": [cap], "cap": cap}, "allocations": [cap]}, (
+        expected_read = {"allocations": [cap], "cap": cap, "minimum": cap}
+        assert report == {"firstRead": expected_read, "allocations": [cap]}, (
             f"aws-chunked encoded={wire}, decoded={decoded}: wanted one {cap}-byte buffer; got {status} {report}"
         )
         if wire == 65536:
