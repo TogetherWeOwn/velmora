@@ -13,8 +13,7 @@ const SLICE_8M: usize = 8 * MIB;
 const KEY: &str = "big";
 const DAY_MS: i64 = 25 * HOUR_MS;
 
-/// Production limits: one extent up to 16 MiB, slices of 8 MiB, bodies
-/// up to 99 MiB.
+/// Production body limit with an explicit 8 MiB slice size.
 fn big_rig() -> Rig {
     let mut cfg = config(Vec::new());
     cfg.max_put_bytes = 99 * MIB as u64;
@@ -177,7 +176,7 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
 
     let mut cfg = config(Vec::new());
     cfg.max_put_bytes = 99 * MIB as u64;
-    cfg.slice_bytes = 16 * MIB as u64;
+    cfg.multipart_slice_bytes = cfg.max_extent_bytes;
     let rig = rig_with_selected(NoNntp, cfg);
     let (_, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
@@ -237,7 +236,11 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
-    let rig = big_rig();
+    const SLICE: usize = 16 * MIB;
+    let mut cfg = config(Vec::new());
+    cfg.max_put_bytes = 99 * MIB as u64;
+    cfg.multipart_slice_bytes = SLICE as u64;
+    let rig = rig_with_selected(NoNntp, cfg);
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
 
@@ -316,18 +319,18 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     assert_eq!(generation.etag, etag);
     let mut expected = Vec::new();
     for len in lens {
-        if len <= 16 * MIB {
+        if len <= SLICE {
             expected.push(len as u64);
         } else {
-            expected.extend(vec![SLICE_8M as u64; len / SLICE_8M]);
-            if len % SLICE_8M != 0 {
-                expected.push((len % SLICE_8M) as u64);
+            expected.extend(vec![SLICE as u64; len / SLICE]);
+            if len % SLICE != 0 {
+                expected.push((len % SLICE) as u64);
             }
         }
     }
     let got: Vec<u64> = extents.iter().map(|e| e.plain_size).collect();
     assert_eq!(got, expected);
-    assert_eq!(extents.len(), 12 + 1 + 8 + 1 + 3 + 1 + 1);
+    assert_eq!(extents.len(), 6 + 1 + 4 + 1 + 2 + 1 + 1);
     assert_eq!(records(&rig), [generation.id.as_str().to_string()]);
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
     assert!(in_gc(&rig).is_empty());
@@ -356,13 +359,13 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     let p3 = lens[0] + lens[1];
     let p5 = p3 + lens[2] + lens[3];
     let spans = [
-        (SLICE_8M - 10, SLICE_8M + 10),
-        (11 * SLICE_8M - 1, p1 + 1),
+        (SLICE - 10, SLICE + 10),
+        (5 * SLICE - 1, p1 + 1),
         (p1 - 1, p1),
-        (p3 - 3, p3 + 2 * SLICE_8M + 3),
-        (p5 + SLICE_8M - 2, p5 + 2 * SLICE_8M + 2),
+        (p3 - 3, p3 + SLICE + 3),
+        (p5 + SLICE - 2, p5 + SLICE + 2),
         (whole.len() - 1001, whole.len() - 1),
-        (p1 - SLICE_8M - 7, p5 + 5),
+        (p1 - SLICE - 7, p5 + 5),
     ];
     for (first, last) in spans {
         let got = range(&rig, &signer, KEY, first, last).await;
@@ -1295,7 +1298,7 @@ async fn completes_five_tib_with_the_same_order_in_recovery_and_catalogue() {
     let mut cfg = config(Vec::new());
     cfg.records = Layout::default_tenant();
     cfg.max_put_bytes = 700 * MIB as u64;
-    cfg.slice_bytes = 16 * MIB as u64;
+    cfg.multipart_slice_bytes = cfg.max_extent_bytes;
     cfg.max_object_extents = config::MAX_OBJECT_EXTENTS_LIMIT;
     let rig = rig_with_selected(NoNntp, cfg);
     let (bucket, signer) = rig.standard(BUCKET).await;

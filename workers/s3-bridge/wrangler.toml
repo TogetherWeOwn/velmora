@@ -208,7 +208,7 @@ PERMITS = "do"
 #     S3_HOST is always legacy. Production takes its extra hosts from VELMORA_S3_HOSTS.
 #     Attach each host to the Worker as a Custom Domain before naming it in the variable,
 #     or the smoke test fails and the deploy rolls back.
-#   SLICE_BYTES (8388608, 8 MiB): the slice of a PutObject or UploadPart body above MAX_EXTENT_BYTES; at most MAX_EXTENT_BYTES.
+#   SLICE_BYTES: slice size capped at MAX_EXTENT_BYTES. Defaults to 8 MiB for PutObject and MAX_EXTENT_BYTES for streamed UploadPart.
 #   MAX_OBJECT_EXTENTS (10000): most extents one upload may hold, up to 786432. A value above 10000 requires tenant RECORD_LAYOUT
 #     and allows CompleteMultipartUpload to write segmented recovery records.
 #     Check the capacity and rollback steps in ops/README.md.

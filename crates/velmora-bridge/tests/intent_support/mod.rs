@@ -36,6 +36,7 @@ pub fn small_config() -> BridgeConfig {
     let mut cfg = config(Vec::new());
     cfg.max_extent_bytes = EXTENT as u64;
     cfg.slice_bytes = SLICE as u64;
+    cfg.multipart_slice_bytes = SLICE as u64;
     cfg.max_put_bytes = MAX_PUT as u64;
     cfg.intent_sweep = true;
     cfg

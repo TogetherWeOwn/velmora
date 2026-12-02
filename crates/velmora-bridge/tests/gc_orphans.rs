@@ -80,6 +80,7 @@ async fn setup_with(tune: impl FnOnce(&mut BridgeConfig)) -> T {
     cfg.gc_orphans = true;
     cfg.max_extent_bytes = EXTENT as u64;
     cfg.slice_bytes = EXTENT as u64 / 2;
+    cfg.multipart_slice_bytes = cfg.slice_bytes;
     cfg.max_put_bytes = 64 * 1024;
     tune(&mut cfg);
     let rig = rig_with(NoNntp, cfg);

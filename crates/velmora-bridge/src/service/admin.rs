@@ -2466,6 +2466,7 @@ mod tests {
                 max_extent_bytes: 16 << 20,
                 max_put_bytes: 16 << 20,
                 slice_bytes: 8 << 20,
+                multipart_slice_bytes: 8 << 20,
                 max_object_extents: 10_000,
                 intent_sweep: false,
                 gc_orphans: false,

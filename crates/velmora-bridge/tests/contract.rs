@@ -320,6 +320,7 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_put_bytes, 99 * 1024 * 1024);
     assert_eq!(cfg.max_put_bytes, (99 * 1024 * 1024));
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
+    assert_eq!(cfg.multipart_slice_bytes, cfg.max_extent_bytes);
     assert!(!cfg.intent_sweep);
     // Production activation has its own hosted drill and release.
     assert!(!cfg.gc_orphans);
@@ -1031,6 +1032,7 @@ fn config_rejects_invalid_and_unsafe_values() {
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.max_put_bytes.to_string(), put);
         assert_eq!(cfg.slice_bytes.to_string(), slice);
+        assert_eq!(cfg.multipart_slice_bytes, cfg.slice_bytes);
         assert_eq!(cfg.intent_sweep, sweep.trim() == "on");
     }
     // The collector of orphaned upload parts: its own switch, whatever
