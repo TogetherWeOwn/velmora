@@ -1300,6 +1300,8 @@ impl Catalog for MemCatalog {
     async fn touch_read(&self, _: &ExtentId, now: UnixMs, _: i64, _: bool) -> Result<UnixMs> {
         Ok(now)
     }
+    // No stamps: under `ColdFill::Reread` no cold read would fill. The
+    // rigs on this catalogue pin `ColdFill::Always`.
     async fn last_read_at(&self, _: &ExtentId) -> Result<Option<UnixMs>> {
         Ok(None)
     }

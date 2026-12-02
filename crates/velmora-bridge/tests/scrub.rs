@@ -6261,12 +6261,35 @@ async fn read_cold(w: &World, o: &Obj, name: &str) {
 /// serving read go to SAFETY.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
+    unreleasable_cold_fill(false).await;
+}
+
+/// The same under `COLD_FILL=reread` with no read stamp: a first read
+/// that would not fill the cache still writes the safety copy.
+#[tokio::test(flavor = "current_thread")]
+async fn under_reread_a_first_cold_read_of_an_unreleasable_extent_still_fills_safety() {
+    unreleasable_cold_fill(true).await;
+}
+
+async fn unreleasable_cold_fill(reread: bool) {
     let mut w = world().await;
     let o = w.released("a", 162).await;
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
     usenet_only(&w, &o).await;
     cfg_mut(&mut w).providers[1].release = false;
+    if reread {
+        cfg_mut(&mut w).cold_fill = velmora_bridge::config::ColdFill::Reread;
+        w.bridge()
+            .catalog
+            .sql
+            .inner
+            .fixture_query_now(
+                "UPDATE extents SET last_read_at = NULL WHERE id = ?1 RETURNING 1",
+                &[SqlValue::Text(o.extent.as_str().into())],
+            )
+            .unwrap();
+    }
     let cache_puts = w.bridge().cache.puts.borrow().len();
     let safety_puts = w.bridge().safety.puts.borrow().len();
     let safety_gets = w.bridge().safety.gets_under(&key);

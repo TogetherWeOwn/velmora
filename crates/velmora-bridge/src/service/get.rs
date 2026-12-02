@@ -186,10 +186,30 @@ where
     {
         return true;
     }
-    match bridge.catalog.last_read_at(&extent.id).await {
-        Ok(Some(at)) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
-        Ok(None) => false,
-        Err(_) => true,
+    let stamp = bounded(
+        bridge.budget.sleeper(),
+        ADMIT_WAIT_MS,
+        bridge.catalog.last_read_at(&extent.id),
+    );
+    match stamp.await {
+        Some(Ok(Some(at))) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
+        Some(Ok(None)) => false,
+        Some(Err(_)) | None => true,
+    }
+}
+
+/// How long a cold read waits for its fill decision or its read stamp,
+/// well inside [`COLD_FILL_MS`].
+const ADMIT_WAIT_MS: u32 = 2_000;
+
+/// `f`'s output, or `None` if it takes over `ms` where there is a timer.
+async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<F::Output> {
+    match sleeper {
+        Some(sleep) => match select(core::pin::pin!(f), sleep(ms)).await {
+            Either::Left((out, _)) => Some(out),
+            Either::Right(_) => None,
+        },
+        None => Some(f.await),
     }
 }
 
@@ -1332,6 +1352,7 @@ where
                     bucket,
                     piece,
                     *first_eligible_at.insert(bridge.clock.now()),
+                    true,
                 )
                 .await
                 .map_err(|fail| {
@@ -1346,7 +1367,7 @@ where
     for (piece, prewarmed) in todo.iter().zip(prewarmed_at) {
         let first_eligible_at = prewarmed.unwrap_or_else(|| bridge.clock.now());
         parts.push(
-            read_piece(bridge, bucket, piece, first_eligible_at)
+            read_piece(bridge, bucket, piece, first_eligible_at, false)
                 .await
                 .map_err(|fail| {
                     fail.mark(observed);
@@ -1461,6 +1482,7 @@ async fn read_piece<C, B, N, J, K, T>(
     bucket: &Bucket,
     piece: &Piece,
     first_eligible_at: UnixMs,
+    fill_always: bool,
 ) -> Item
 where
     C: Catalog,
@@ -1471,6 +1493,7 @@ where
     T: Clock,
 {
     let mut cold = Cold::new(bridge);
+    cold.fill_always = fill_always;
     let item = match cold.prepare(bucket, piece, first_eligible_at).await {
         Ok(Prepared::Warm(held)) => Ok(held),
         Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
@@ -1530,6 +1553,10 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
+    /// Every cold read of this body fills the cache, whatever
+    /// [`ColdFill`] says: a prewarm leaves the extent there for the read
+    /// that follows it.
+    fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
     /// as it goes, so a fill that was dropped still tells: a write sent
     /// and never confirmed is never read back.
@@ -1589,6 +1616,7 @@ where
             mid: false,
             measure: false,
             no_cold_fill: false,
+            fill_always: false,
             writes: Rc::default(),
         }
     }
@@ -2011,6 +2039,7 @@ where
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
                     let measure = self.measure;
+                    let fill_always = self.fill_always;
                     // One record per extent: a later attempt never forgets
                     // what an earlier one sent or stored.
                     let wrote = Rc::clone(
@@ -2028,7 +2057,7 @@ where
                             }
                             .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
                         }
-                        if !admit_fill(bridge, extent).await {
+                        if !(fill_always || admit_fill(bridge, extent).await) {
                             // The reader verified `cipher` against the
                             // extent's SHA-256 and `open` authenticates
                             // every chunk served, as on a readback.
@@ -2040,15 +2069,17 @@ where
                             let plain = open(&bridge.kek, bucket, piece, span.start, src)
                                 .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
                             drop(cipher);
-                            let mut charge = charge;
-                            drop(
-                                charge
-                                    .split_off(charge.bytes().saturating_sub(span.len + piece.len)),
-                            );
-                            // The next read within the window fills.
-                            stamp_read(bridge, &extent.id, false).await;
-                            return retain(&room, charge, plain)
-                                .ok_or(ReadFail::ColdBusy(Stage::Budget));
+                            let held = retain(&room, charge, plain)
+                                .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+                            // The next read within the window fills. Best
+                            // effort: a stalled stamp never costs the read.
+                            bounded(
+                                bridge.budget.sleeper(),
+                                ADMIT_WAIT_MS,
+                                stamp_read(bridge, &extent.id, false),
+                            )
+                            .await;
+                            return Ok(held);
                         }
                         let store = Spent::time(
                             &bridge.clock,
