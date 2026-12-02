@@ -246,7 +246,8 @@ impl Call {
     }
 
     /// Whether the call needs `Kofra-Acting-Owner-Ref`: every write but
-    /// tenant create, and `objects/list` and `objects/presign`.
+    /// tenant create and smoke tenant erase. Object list and presign also
+    /// take the ref.
     pub fn needs_acting(&self) -> bool {
         match self {
             Call::TenantCreate | Call::SmokeTenantErase => false,

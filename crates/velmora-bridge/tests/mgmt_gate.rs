@@ -799,6 +799,7 @@ macro_rules! body_tests {
 
 body_tests! {
     array_body_on_tenant_create: "POST" "/v1/tenants",
+    array_body_on_smoke_erase: "POST" "/v1/smoke-tenants/erase",
     array_body_on_bucket_create: "POST" "/v1/tenants/{t}/buckets",
     array_body_on_key_create: "POST" "/v1/tenants/{t}/keys",
     array_body_on_key_update: "PATCH" "/v1/tenants/{t}/keys/{k}",
@@ -1043,6 +1044,7 @@ async fn a_covered_write_without_an_idempotency_key_is_refused() {
         covered,
         [
             ("POST", "/v1/tenants"),
+            ("POST", "/v1/smoke-tenants/erase"),
             ("POST", "/v1/tenants/{t}/buckets"),
             ("DELETE", "/v1/tenants/{t}/buckets/{b}"),
             ("POST", "/v1/tenants/{t}/keys"),

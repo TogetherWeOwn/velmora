@@ -347,11 +347,11 @@ const MIGRATION_MGMT_IDEMPOTENCY: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0011_mgmt_idempotency.sql");
 /// The management plane's key names, revisions and revocations: the
 /// twin of PostgreSQL stage 0012.
-const MIGRATION_SMOKE_TENANTS: &str =
-    include_str!("../../../workers/s3-bridge/migrations-local/0013_smoke_tenants.sql");
-
 const MIGRATION_MGMT_KEYS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0012_mgmt_keys.sql");
+/// The isolated smoke tenant catalogue: the twin of PostgreSQL stage 0013.
+const MIGRATION_SMOKE_TENANTS: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0013_smoke_tenants.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.
 pub const MIGRATION_BUCKET_CORS: &str =

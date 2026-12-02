@@ -147,9 +147,10 @@ pub const JURISDICTION_NONE: &str = "none";
 
 /// `POST /v1/tenants`. `Idempotency-Key` = the workspace id.
 ///
-/// Ordinary tenants cannot specify limits or a rate class. An isolated
-/// smoke tenant must use a reserved external reference and
-/// [`SMOKE_TENANT_LIMITS`].
+/// Ordinary tenants get the default limits. Specifying custom limits returns
+/// `400 limits_not_served`. An isolated smoke tenant must use a reserved
+/// external reference and [`SMOKE_TENANT_LIMITS`]. A rate class on either
+/// create path returns `400 rate_class_not_served`.
 /// A create with an `external_ref` that has a tenant answers `200` with
 /// it (adopted); one whose tenant was shredded answers
 /// `409 external_ref_retired`.
@@ -236,7 +237,6 @@ impl Validate for SmokeTenantErase {
 
 /// Counts for the exact external reference. A repeated erase is 0 to 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SmokeTenantCounts {
     pub before: u8,
     pub after: u8,

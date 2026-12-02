@@ -118,7 +118,7 @@ impl<S: Sql> SqlCatalog<S> {
         match rows {
             0 | 1 => Ok(SmokeTenantCounts {
                 before: rows as u8,
-                after: 0,
+                after: u8::from(smoke_tenant_get(self, &id).await?.is_some()),
             }),
             _ => Err(BridgeError::Invalid("smoke tenant erase count")),
         }

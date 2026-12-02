@@ -43,7 +43,8 @@
 //! 11. **The tenant** the path names exists (`404 tenant_not_found`) and
 //!     is `active` (`409 tenant_read_only` for a write while suspended
 //!     `read_only`, `409 tenant_unavailable` otherwise): a point lookup by
-//!     id (`Catalog::tenant_get`). A lookup that fails: `503`.
+//!     id (`Catalog::tenant_get`). Smoke IDs use the isolated catalogue
+//!     and reject every write on a tenant path. A lookup failure returns `503`.
 //!
 //! An answer is a status, the contract's `{"code": "<code>"}` and, for a
 //! code that has one, `Retry-After`. Nothing of the request, the token or
