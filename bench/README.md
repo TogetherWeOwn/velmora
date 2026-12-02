@@ -19,12 +19,15 @@ bench/large-object.py --endpoint "$STAGING_S3" --bucket "$FIXTURE_BUCKET" \
   --key speed-16 --size-mib 8192 read --concurrency 1 16
 ```
 
-Upload reports part acknowledgments and retries separately from completion
-and HEAD. Read compares a full GET with bounded parallel ranged GETs,
+Upload reports the fixture generator's throughput at the chosen
+concurrency, then times part acknowledgments, retries, completion, and
+HEAD. Compare upload rates with the generator rate before attributing a
+ceiling to the service. Read compares a full GET with bounded parallel ranged GETs,
 using the HEAD ETag as a precondition and assembling bytes in order. Each
 arm checks exact length and SHA-256 against the regenerated fixture. JSON
 measurements use decimal MB/s. The fixture exists only in memory. Tear
-down the isolated bucket contents after collecting the measurements.
+down the isolated bucket contents and list open multipart uploads after
+collecting the measurements.
 
 ## Layer 1: local and deterministic
 

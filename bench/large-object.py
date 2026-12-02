@@ -86,6 +86,22 @@ def report(stage, size, started, **details):
     )
 
 
+def measure_generator(seed, size, part_size, concurrency):
+    """Measure fixture production through the same stream used by the SDK."""
+    shifts = range(min(concurrency, math.ceil(size / part_size)))
+
+    def consume(part):
+        offset = part * part_size
+        length = min(part_size, size - offset, 64 * MIB)
+        with io.BufferedReader(FixtureStream(seed, offset, length), MIB) as fixture:
+            return sum(map(len, blocks(fixture)))
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        generated = sum(executor.map(consume, shifts))
+    report("fixture-source", generated, started, concurrency=concurrency)
+
+
 def upload(client, target, seed, size, part_size, concurrency):
     part_count = math.ceil(size / part_size)
     if part_count > 10_000:
@@ -127,7 +143,7 @@ def upload(client, target, seed, size, part_size, concurrency):
             UploadId=upload_id,
             MultipartUpload={"Parts": list(parts)},
         )
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         try:
             client.abort_multipart_upload(**target, UploadId=upload_id)
         except ClientError as error:
@@ -286,7 +302,9 @@ def main():
     size = args.size_mib * MIB
     try:
         if args.command == "upload":
-            upload(client, target, seed, size, args.part_mib * MIB, concurrency)
+            part_size = args.part_mib * MIB
+            measure_generator(seed, size, part_size, concurrency)
+            upload(client, target, seed, size, part_size, concurrency)
         else:
             read(client, target, seed, size, args.range_mib * MIB, args.concurrency)
     except ClientError as error:
