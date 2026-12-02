@@ -61,7 +61,8 @@ pub(super) fn object_too_large(max_bytes: u64) -> S3Response {
         400,
         "EntityTooLarge",
         &format!(
-            "This endpoint accepts objects up to {max_bytes} bytes. +             Split larger files into multiple objects."
+            "This endpoint accepts objects up to {max_bytes} bytes. \
+             Split larger files into multiple objects."
         ),
     )
 }

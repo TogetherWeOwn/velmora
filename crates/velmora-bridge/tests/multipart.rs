@@ -1427,7 +1427,10 @@ async fn multipart_object_cap_preserves_the_open_upload_and_completion_receipt()
     ];
     let response = rig.complete("alpha", KEY, &id, &all).await;
     assert_eq!(response.outcome(), "400 EntityTooLarge");
-    assert!(response.body.contains(&format!("up to {cap} bytes")));
+    assert!(response.body.contains(&format!(
+        "<Message>This endpoint accepts objects up to {cap} bytes. \
+         Split larger files into multiple objects.</Message>"
+    )));
     assert_eq!(
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Open)
