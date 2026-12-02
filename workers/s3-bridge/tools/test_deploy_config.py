@@ -569,8 +569,8 @@ class LargeObjectProfileTest(GeneratorCase):
         _, baseline = self.ok({SWITCH: "tenant"})
         expected = tomllib.loads(baseline.decode("utf-8"))
         for profile, put_bytes, extents in (
-            ("256-gib", "103809024", "32768"),
-            ("1-tib", "134217728", "140000"),
+            ("256-gib", "103809024", "42768"),
+            ("1-tib", "134217728", "141072"),
         ):
             with self.subTest(profile=profile):
                 self.refused({LARGE_OBJECT_PROFILE: profile}, REFUSED_WRITER)
@@ -583,6 +583,14 @@ class LargeObjectProfileTest(GeneratorCase):
         self.refused(
             {LARGE_OBJECT_PROFILE: "1-tb"},
             "VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib or 1-tib",
+        )
+
+    def test_profile_refuses_a_conflicting_shipped_extent_limit(self):
+        source = add_after(self.shipped, 'MAX_PUT_BYTES = "103809024"', 'MAX_OBJECT_EXTENTS = "20000"')
+        self.refused(
+            {SWITCH: "tenant", LARGE_OBJECT_PROFILE: "256-gib"},
+            "the shipped prod [vars] do not have the large object profile baseline",
+            source,
         )
 
 

@@ -1060,6 +1060,12 @@ jobs:
       # the Worker has no secret named RECORD_LAYOUT: the Worker reads
       # a secret where the variable is absent, and a deploy keeps
       # secrets. This job cannot see secrets; no such secret may exist.
+      # VELMORA_LARGE_OBJECT_PROFILE is unset until hosted proof. With
+      # tenant layout it selects 256-gib (99 MiB/42,768 extents) or 1-tib
+      # (128 MiB/141,072 extents). Each extent limit includes allowance
+      # for rounding at every multipart boundary. The 1-tib setting
+      # needs ingress headroom above 128 MiB. Keep MAX_PUT_BYTES and
+      # MAX_OBJECT_EXTENTS out of the Worker secrets.
       # The layout is also held against the segment writer: a prod
       # [vars] table whose MAX_OBJECT_EXTENTS is above 10000 (an object
       # of more extents has its recovery record written in segments)
@@ -1184,8 +1190,8 @@ jobs:
           # An unset choice keeps the shipped file and Worker defaults.
           profile = os.environ.get("VELMORA_LARGE_OBJECT_PROFILE", "")
           large_objects = {
-              "256-gib": ("103809024", "32768"),
-              "1-tib": ("134217728", "140000"),
+              "256-gib": ("103809024", "42768"),
+              "1-tib": ("134217728", "141072"),
           }
           if profile and profile not in large_objects:
               sys.exit("VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib or 1-tib")
