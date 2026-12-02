@@ -2504,6 +2504,7 @@ mod tests {
                 metrics_sample: 0,
                 scrub: Default::default(),
                 eviction_paused: false,
+                cold_fill: crate::config::ColdFill::Always,
             },
         };
         let providers = &bridge.cfg.providers;

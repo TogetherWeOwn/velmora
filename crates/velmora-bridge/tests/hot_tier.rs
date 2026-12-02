@@ -2687,3 +2687,49 @@ async fn a_pinned_extent_is_never_granted_as_unpinned() {
     assert!(right.pinned);
     assert!(catalog.begin_evict(&right).await.unwrap());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_reread_fills() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let x = hot.released("once").await;
+    let cipher = x.cipher_size;
+    assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
+    assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
+
+    // Last read outside the window: Usenet serves the verified bytes and
+    // nothing is written to R2, but the read is stamped.
+    hot.bridge().clock.advance_secs(
+        u32::try_from(velmora_bridge::config::COLD_FILL_REREAD_MS / 1000).unwrap() + 60,
+    );
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&x) && !hot.has_safety(&x));
+    assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
+    assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
+    assert_eq!(hot.evictable().await, 0);
+
+    // A read within the window fills the cache as before.
+    hot.bridge().clock.advance_secs(120);
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+    assert!(hot.has_cache(&x));
+    assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
+    assert_eq!(hot.evictable().await, cipher);
+    // And the cached copy serves the next one.
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_never_read_cold_extent_is_not_cached_on_its_first_read() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let x = hot.released("fresh").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.sql("UPDATE extents SET last_read_at = NULL WHERE id = ?1", &x);
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("fresh").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&x));
+    assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
+}

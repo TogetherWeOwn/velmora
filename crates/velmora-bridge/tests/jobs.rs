@@ -308,6 +308,7 @@ impl Fx {
             verify: Default::default(),
             scrub: Default::default(),
             eviction_paused: false,
+            cold_fill: velmora_bridge::config::ColdFill::Always,
             providers,
             admin_token: Secret::new("admin-token-fixture-admin-token-fixture".to_string()),
         };

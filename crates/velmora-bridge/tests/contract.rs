@@ -428,6 +428,26 @@ fn config_loads_from_documented_vars() {
         assert_eq!(load(&sized).unwrap().grant_refusal_reasons, value == "on");
     }
     sized.remove("GRANT_REFUSAL_REASONS");
+    // A cold read fills the cache only on a re-read unless told otherwise.
+    use velmora_bridge::config::ColdFill;
+    assert_eq!(cfg.cold_fill, ColdFill::Reread);
+    for (value, want) in [
+        ("", Some(ColdFill::Reread)),
+        (" reread ", Some(ColdFill::Reread)),
+        ("always", Some(ColdFill::Always)),
+        ("never", None),
+    ] {
+        sized.insert("COLD_FILL".into(), value.into());
+        match want {
+            Some(want) => assert_eq!(load(&sized).unwrap().cold_fill, want, "{value:?}"),
+            None => assert_eq!(
+                load(&sized).unwrap_err(),
+                ConfigError::Invalid("COLD_FILL".into()),
+                "{value:?}"
+            ),
+        }
+    }
+    sized.remove("COLD_FILL");
     // A cold read uses four connections unless told otherwise, from one
     // to eight, and never more than fit the byte budget beside one extent
     // and its copy: 48 MiB less 32 MiB leaves room for ten more.

@@ -2849,7 +2849,7 @@ where
 
     /// Released, and not releasable by its evidence under the rule that
     /// holds now.
-    fn unreleasable_now(&self, extent: &ExtentRow) -> bool {
+    pub(crate) fn unreleasable_now(&self, extent: &ExtentRow) -> bool {
         extent.safety_state == crate::types::SafetyState::Released
             && !crate::verify::evidence_releasable(
                 extent.release_evidence.as_deref(),

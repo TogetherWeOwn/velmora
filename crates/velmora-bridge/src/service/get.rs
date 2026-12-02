@@ -22,7 +22,7 @@ use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 use super::common::{
     authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
 };
-use crate::config::{Maintenance, MAX_EXTENT_BYTES_LIMIT};
+use crate::config::{ColdFill, Maintenance, COLD_FILL_REREAD_MS, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
@@ -162,6 +162,34 @@ async fn stamp_read<C, B, N, J, K, T>(
             }
             memo.insert(extent.as_str().to_owned(), at.0);
         });
+    }
+}
+
+/// Whether a verified cold read of `extent` is written to R2. Under
+/// [`ColdFill::Reread`] a released extent is cached only if it was read
+/// within [`COLD_FILL_REREAD_MS`] (release seeds the stamp from creation),
+/// so a one-time read costs no R2 write and readback. An extent that is
+/// not released, or is no longer releasable (the fill is its safety
+/// copy), always fills, as does one whose stamp cannot be read.
+async fn admit_fill<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if bridge.cfg.cold_fill == ColdFill::Always
+        || extent.safety_state != SafetyState::Released
+        || bridge.unreleasable_now(extent)
+    {
+        return true;
+    }
+    match bridge.catalog.last_read_at(&extent.id).await {
+        Ok(Some(at)) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -1999,6 +2027,28 @@ where
                                 None => ghost.now_or_never().and_then(Result::ok),
                             }
                             .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
+                        }
+                        if !admit_fill(bridge, extent).await {
+                            // The reader verified `cipher` against the
+                            // extent's SHA-256 and `open` authenticates
+                            // every chunk served, as on a readback.
+                            let src = usize::try_from(span.start)
+                                .ok()
+                                .zip(usize::try_from(span.start + span.len).ok())
+                                .and_then(|(from, to)| cipher.get(from..to))
+                                .ok_or(ReadFail::Internal(Stage::Plan, None))?;
+                            let plain = open(&bridge.kek, bucket, piece, span.start, src)
+                                .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+                            drop(cipher);
+                            let mut charge = charge;
+                            drop(
+                                charge
+                                    .split_off(charge.bytes().saturating_sub(span.len + piece.len)),
+                            );
+                            // The next read within the window fills.
+                            stamp_read(bridge, &extent.id, false).await;
+                            return retain(&room, charge, plain)
+                                .ok_or(ReadFail::ColdBusy(Stage::Budget));
                         }
                         let store = Spent::time(
                             &bridge.clock,
