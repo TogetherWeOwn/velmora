@@ -2920,3 +2920,51 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
         vec![Some(x.cipher_size as i64)]
     );
 }
+
+/// Two unfilled cold extents in one GET with a timer, so the first is
+/// handed on as a finished fill and the second is read beside it: the
+/// whole body arrives and nothing is written to R2.
+#[tokio::test(flavor = "current_thread")]
+async fn unfilled_cold_extents_of_one_get_are_read_ahead_like_fills() {
+    use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
+    use velmora_bridge::ingress::ByteBudget;
+    let mut hot = hot_with(|cfg| {
+        cfg.cold_fill = ColdFill::Reread;
+        cfg.max_extent_bytes = LEN as u64 / 2;
+        cfg.slice_bytes = cfg.max_extent_bytes;
+    })
+    .await;
+    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+    let clock = bridge.clock.clone();
+    bridge.budget =
+        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
+            let clock = clock.clone();
+            let due = clock.now().0 + i64::from(ms);
+            Box::pin(std::future::poll_fn(move |_| {
+                if clock.now().0 >= due {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        }));
+    hot.rig
+        .put(&hot.signer, BUCKET, "pair", &Hot::body("pair"))
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "pair").await.unwrap();
+    assert_eq!(xs.len(), 2);
+    hot.pump().await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("pair").await;
+    assert!(hot.bridge().nntp.connects() > connects);
+    for x in &xs {
+        assert!(!hot.has_cache(x) && !hot.has_safety(x));
+        assert_eq!(hot.num(x, "hot_cache_bytes"), Some(0));
+    }
+    assert_eq!(hot.bridge().budget.in_use(), 0);
+}
