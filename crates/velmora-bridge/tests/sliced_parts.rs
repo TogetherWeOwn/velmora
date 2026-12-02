@@ -168,11 +168,12 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
-    use futures_util::{future::join_all, stream, StreamExt};
+    use futures_util::{stream, stream::FuturesUnordered, StreamExt};
     use std::cell::Cell;
-    use std::future::Future;
     use std::rc::Rc;
-    use std::task::{Context, Poll, Waker};
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
     let mut cfg = config(Vec::new());
     cfg.max_put_bytes = 99 * MIB as u64;
@@ -182,12 +183,14 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
     let id = create(&rig, &signer, KEY).await;
     let len = 96 * MIB as u64;
     let started = Rc::new(Cell::new(0));
+    let all_reading = Rc::new(Notify::new());
     // Let each request reach its first body read, then keep it there so
     // all eight must hold their admission charges at the same time.
     let uploads = (1..=8).map(|number| {
         let mut req = part_req(&rig, &signer, &id, number, b"", Mode::Unsigned);
         req.set_header("content-length", &len.to_string());
         let started = Rc::clone(&started);
+        let all_reading = Rc::clone(&all_reading);
         let mut reading = false;
         let body = Body::Stream {
             declared_len: Some(len),
@@ -195,6 +198,9 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
                 if !reading {
                     reading = true;
                     started.set(started.get() + 1);
+                    if started.get() == 8 {
+                        all_reading.notify_one();
+                    }
                 }
                 Poll::Pending
             })
@@ -207,10 +213,17 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
             body,
         })
     });
-    let mut uploads = Box::pin(join_all(uploads));
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(uploads.as_mut().poll(&mut context).is_pending());
-    assert_eq!(started.get(), 8);
+    let mut uploads: FuturesUnordered<_> = uploads.collect();
+    // PostgreSQL lookups and intent writes can yield before body polling.
+    tokio::select! {
+        response = uploads.next() => {
+            let response = response.expect("one of the uploads responded");
+            panic!("UploadPart returned HTTP {} before all eight reached their bodies", response.status);
+        }
+        ready = tokio::time::timeout(Duration::from_secs(30), all_reading.notified()) => {
+            assert!(ready.is_ok(), "only {} uploads reached their bodies", started.get());
+        }
+    }
     assert_eq!(
         rig.bridge.budget.in_use(),
         8 * ingress::PART_STREAM_CHARGE_BYTES
