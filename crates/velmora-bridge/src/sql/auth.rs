@@ -280,9 +280,15 @@ pub(super) async fn authority<S: Sql>(
 ) -> Result<Authority> {
     let rows = c.sql.query(AUTHORITY, &[text(akid), text(bucket)]).await?;
     let mut rows = rows.into_iter();
-    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+    let (Some(row), None) = (rows.next(), rows.next()) else {
         return Err(BridgeError::Sql("authority: row count".into()));
     };
+    authority_row(row)
+}
+
+/// The columns of [`AUTHORITY_COLS`], decoded as the single lookups
+/// decode them.
+pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if row.len() != AUTHORITY_WIDTH {
         return Err(BridgeError::Sql("authority: width".into()));
     }
@@ -496,20 +502,33 @@ const GUARD_NO_ACTIVE_INTERNAL_KEY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WH
 /// nonempty name, then [`ACTIVE_GRANT`] only with both, joined. Each
 /// later lookup key is NULL unless the earlier row was found, so no index
 /// is searched for a row that the lookups in turn would not have read.
-const AUTHORITY: &str = "SELECT k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
+/// The columns of [`AUTHORITY`]: the key, the bucket and the permission.
+macro_rules! authority_cols {
+    () => {
+        "k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
                k.status, k.created_at, \
                b.id, b.name, b.owner, b.bdk_wrapped, b.kek_version, b.disposable, b.created_at, \
                (SELECT gr.perm FROM grants gr \
                  WHERE gr.access_key_id = CASE WHEN b.name IS NOT NULL THEN k.access_key_id END \
-                   AND gr.bucket_id = b.id) \
-             FROM (SELECT 1 AS one) q \
+                   AND gr.bucket_id = b.id)"
+    };
+}
+/// The one row [`AUTHORITY`] reads: `?1` key id, `?2` bucket name.
+macro_rules! authority_from {
+    () => {
+        "(SELECT 1 AS one) q \
              LEFT JOIN access_keys k ON k.access_key_id = ?1 AND k.status = 'active' \
              LEFT JOIN buckets b \
-               ON b.name = CASE WHEN k.access_key_id IS NOT NULL AND ?2 <> '' THEN ?2 END";
+               ON b.name = CASE WHEN k.access_key_id IS NOT NULL AND ?2 <> '' THEN ?2 END"
+    };
+}
+pub(super) use authority_cols;
+pub(super) use authority_from;
+const AUTHORITY: &str = concat!("SELECT ", authority_cols!(), " FROM ", authority_from!());
 
 /// Columns of the key row, then of the key, bucket and permission.
 const KEY_WIDTH: usize = 6;
-const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
+pub(super) const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
 
 const ACTIVE_GRANT: &str = "SELECT g.perm FROM grants g \
              JOIN access_keys k ON k.access_key_id = g.access_key_id \

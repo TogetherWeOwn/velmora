@@ -93,21 +93,32 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    // The key, the bucket and the grant are one read.
+    // The key, the bucket, the grant, the generation and the extents of
+    // the range are one read: it fails at authentication.
     *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed_get(&rig, req().into_request(), "auth", "unknown")
         .await
         .expect_error(500, "InternalError");
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
-    observed_get(&rig, req().into_request(), "lookup", "unknown")
-        .await
-        .expect_error(500, "InternalError");
-    // The extent plan of the body is a lookup too.
-    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
-    observed_get(&rig, req().into_request(), "lookup", "le_1gib")
-        .await
-        .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
+    // A generation that cannot be read fails the lookup, once the
+    // request is authenticated.
+    for size in [-1, 7] {
+        sql.inner
+            .fixture_exec(
+                "UPDATE generations SET size = ?1 WHERE id = ?2",
+                &[
+                    SqlValue::Int(size),
+                    SqlValue::Text(generation.id.as_str().into()),
+                ],
+            )
+            .await
+            .unwrap();
+        if size < 0 {
+            observed_get(&rig, req().into_request(), "lookup", "unknown")
+                .await
+                .expect_error(500, "InternalError");
+        }
+    }
 
     // A two-byte range of a large object is classed by the object, not
     // by the Range header or the XML response's length.

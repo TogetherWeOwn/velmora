@@ -826,9 +826,13 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
 /// HeadBucket is authentication alone: the key row, the bucket row and
 /// the grant row, in one read (three before the reads were joined). A
 /// request refused at authentication costs exactly that too.
+///
+/// GetObject reads its authority, the live generation and the extents of
+/// the body in one statement too (three before), then stamps the extent
+/// it served.
 const AUTH_TRIPS: u32 = 1;
 const HEAD_BUCKET_TRIPS: u32 = 1;
-const GET_TRIPS: u32 = 4;
+const GET_TRIPS: u32 = 2;
 const CREATE_UPLOAD_TRIPS: u32 = 3;
 const LIST_BUCKETS_TRIPS: u32 = 2;
 

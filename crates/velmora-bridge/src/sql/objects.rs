@@ -135,7 +135,7 @@ macro_rules! generation_cols {
     };
 }
 
-fn generation_row(row: Row) -> Result<GenerationRow> {
+pub(super) fn generation_row(row: Row) -> Result<GenerationRow> {
     let mut c = Cols::new(row);
     Ok(GenerationRow {
         id: GenerationId::new(c.text()?),
@@ -278,22 +278,32 @@ macro_rules! placed_extent_cols {
 /// no reference stands for the next one that has.
 macro_rules! bisect {
     ($name:literal, $cmp:literal, $at:literal, $seed:literal) => {
+        bisect!($name, $cmp, $at, $seed, "?1")
+    };
+    // `$gen`: the generation, where it is not parameter `?1`.
+    ($name:literal, $cmp:literal, $at:literal, $seed:literal, $gen:literal) => {
         concat!(
             $name,
             "(lo, hi) AS (SELECT ",
             $seed,
             ", COALESCE((SELECT MAX(seq) + 1 FROM generation_extents \
-                WHERE generation_id = ?1), 0) \
+                WHERE generation_id = ",
+            $gen,
+            "), 0) \
               UNION ALL \
               SELECT CASE WHEN (SELECT plain_offset FROM generation_extents \
-                                 WHERE generation_id = ?1 AND seq >= (b.lo + b.hi) / 2 \
+                                 WHERE generation_id = ",
+            $gen,
+            " AND seq >= (b.lo + b.hi) / 2 \
                                  ORDER BY seq LIMIT 1) ",
             $cmp,
             " ",
             $at,
             " THEN (b.lo + b.hi) / 2 ELSE b.lo END, \
                      CASE WHEN (SELECT plain_offset FROM generation_extents \
-                                 WHERE generation_id = ?1 AND seq >= (b.lo + b.hi) / 2 \
+                                 WHERE generation_id = ",
+            $gen,
+            " AND seq >= (b.lo + b.hi) / 2 \
                                  ORDER BY seq LIMIT 1) ",
             $cmp,
             " ",
@@ -305,6 +315,9 @@ macro_rules! bisect {
         )
     };
 }
+pub(super) use bisect;
+pub(super) use generation_cols;
+pub(super) use placed_extent_cols;
 
 /// The extents of `generation` that hold plaintext `[start, end)`.
 ///
@@ -345,7 +358,7 @@ pub(super) async fn extents_in<S: Sql>(
 
 /// A row of [`EXTENTS_IN`]: the placed extent, then its two hot-tier
 /// counts.
-fn placed_extent(mut row: Row) -> Result<(ExtentRow, R2Copies)> {
+pub(super) fn placed_extent(mut row: Row) -> Result<(ExtentRow, R2Copies)> {
     let mut counted = || match row.pop() {
         Some(SqlValue::Int(bytes)) => Ok(bytes > 0),
         _ => Err(bad("hot-tier count")),

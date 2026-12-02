@@ -22,7 +22,10 @@ use crate::ingress::{
     seal_upload, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, StreamMeta};
+use crate::ports::{
+    BlobStore, Bridge, Catalog, Clock, JobSink, Kek, LiveRead, NntpConnector, ReadQuery,
+    ReadWindow, StreamMeta,
+};
 use crate::recovery::{discard_generation, revocation_recorded, Unpublished};
 use crate::replay::ReplayProbe;
 use crate::types::{
@@ -509,8 +512,41 @@ where
     K: Kek,
     T: Clock,
 {
+    authenticate_read_observed(bridge, req, None, observed).await
+}
+
+/// What a GET or HEAD reads beside its authority ([`authenticate_read_observed`]).
+pub(super) struct ReadAsk {
+    /// HEAD: no extents.
+    pub head: bool,
+    /// The longest window whose extents come along.
+    pub max_len: u64,
+    /// The live part of the lookup, when it was read with the
+    /// authority: not under Restore, and not for a request without a
+    /// key, a bucket, an object key or a grant.
+    pub found: Option<crate::types::Result<LiveRead>>,
+}
+
+/// [`authenticate_observed`] of a GET or HEAD: with `read`, the live
+/// generation of the object and the extents its `Range` header is
+/// expected to select are read in the same catalogue statement as the
+/// authority ([`Catalog::read_lookup`]) and kept in `read.found`.
+pub(super) async fn authenticate_read_observed<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    read: Option<&mut ReadAsk>,
+    observed: &mut RequestObservation,
+) -> Result<Authed, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault).await;
+    let authed = authenticate_inner(bridge, req, &fault, read).await;
     match &authed {
         Ok(auth) => observed.record_principal(&auth.verified.principal),
         Err(_) => match fault.get() {
@@ -539,6 +575,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
+    read: Option<&mut ReadAsk>,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -642,12 +679,34 @@ where
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
-            // answered it.
-            bridge
-                .catalog
-                .authority(&authority.akid, &target.bucket)
-                .await
-                .map_err(|e| noted(fault, e))?
+            // answered it. A read asks for its object in the same
+            // statement; what is wrong with the object is answered only
+            // once the request is judged.
+            let key = target.key.as_deref().filter(|key| !key.is_empty());
+            match (read, key) {
+                (Some(read), Some(key)) => {
+                    let q = ReadQuery {
+                        key,
+                        window: match read.head {
+                            true => ReadWindow::Nothing,
+                            false => window_hint(headers.get("range")),
+                        },
+                        max_len: read.max_len,
+                    };
+                    let found = bridge
+                        .catalog
+                        .read_lookup(&authority.akid, &target.bucket, &q)
+                        .await
+                        .map_err(|e| noted(fault, e))?;
+                    read.found = found.live;
+                    found.authority
+                }
+                _ => bridge
+                    .catalog
+                    .authority(&authority.akid, &target.bucket)
+                    .await
+                    .map_err(|e| noted(fault, e))?,
+            }
         };
         let row = found
             .key
@@ -702,6 +761,38 @@ where
         verified,
         bucket,
     })
+}
+
+/// The plaintext a `Range` header is expected to select, for the lookup
+/// that reads the extents together with the object. Only a guess: the
+/// header is judged by `plan_read` against the object, and extents that
+/// turn out not to cover the range served are read again. Without a
+/// header, or with one that is not a single plain range, the whole
+/// object.
+pub(super) fn window_hint(range: Option<&str>) -> ReadWindow {
+    let all = ReadWindow::Span {
+        start: 0,
+        end: u64::MAX,
+    };
+    let Some(spec) = range.and_then(|r| r.trim().strip_prefix("bytes=")) else {
+        return all;
+    };
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return all;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    match (first.parse::<u64>(), last.parse::<u64>()) {
+        (Ok(start), Ok(last)) => ReadWindow::Span {
+            start,
+            end: last.saturating_add(1),
+        },
+        (Ok(start), Err(_)) if last.is_empty() => ReadWindow::Span {
+            start,
+            end: u64::MAX,
+        },
+        (Err(_), Ok(len)) if first.is_empty() => ReadWindow::Tail { len },
+        _ => all,
+    }
 }
 
 /// The condition a write request names, if any. Understood are

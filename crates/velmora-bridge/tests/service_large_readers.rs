@@ -13,8 +13,8 @@ const BUCKET: &str = "bkt-large-readers";
 const MIB: usize = 1024 * 1024;
 
 /// Text of every statement that joins extent rows to a generation: the
-/// whole-object read and the read of a range.
-const EXTENT_ROWS: &str = "generation_extents ge JOIN extents e";
+/// whole-object read, the read of a range and the read lookup of a GET.
+const EXTENT_ROWS: &str = "JOIN extents e ON e.id = ge.extent_id";
 /// Text only the whole-object read has.
 const EVERY_EXTENT: &str = "WHERE ge.generation_id = ?1 ORDER BY ge.seq";
 
