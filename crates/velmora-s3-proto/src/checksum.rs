@@ -42,10 +42,46 @@ const fn table64(poly: u64) -> [u64; 256] {
     table
 }
 
+const fn tables64(poly: u64) -> [[u64; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
+    tables[0] = table64(poly);
+    let mut lane = 1;
+    while lane < tables.len() {
+        let mut byte = 0;
+        while byte < tables[lane].len() {
+            let previous = tables[lane - 1][byte];
+            tables[lane][byte] = tables[0][previous as u8 as usize] ^ (previous >> 8);
+            byte += 1;
+        }
+        lane += 1;
+    }
+    tables
+}
+
 /// CRC-32C (Castagnoli), reflected polynomial.
 static CRC32C: [u32; 256] = table32(0x82F6_3B78);
-/// CRC-64/NVME, reflected polynomial.
-static CRC64NVME: [u64; 256] = table64(0x9A6C_9329_AC4B_C9B5);
+/// CRC-64/NVME, reflected polynomial. Table n advances the contribution
+/// of one byte through n more bytes, so an eight-byte block takes eight
+/// independent lookups instead of eight dependent CRC updates.
+static CRC64NVME: [[u64; 256]; 8] = tables64(0x9A6C_9329_AC4B_C9B5);
+
+fn crc64nvme_update(crc: &mut u64, bytes: &[u8]) {
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for block in blocks {
+        let word = (*crc ^ u64::from_le_bytes(*block)).to_le_bytes();
+        *crc = CRC64NVME[7][usize::from(word[0])]
+            ^ CRC64NVME[6][usize::from(word[1])]
+            ^ CRC64NVME[5][usize::from(word[2])]
+            ^ CRC64NVME[4][usize::from(word[3])]
+            ^ CRC64NVME[3][usize::from(word[4])]
+            ^ CRC64NVME[2][usize::from(word[5])]
+            ^ CRC64NVME[1][usize::from(word[6])]
+            ^ CRC64NVME[0][usize::from(word[7])];
+    }
+    for byte in tail {
+        *crc = CRC64NVME[0][usize::from((*crc as u8) ^ byte)] ^ (*crc >> 8);
+    }
+}
 
 /// The running state of one checksum.
 pub(crate) enum Running {
@@ -75,11 +111,7 @@ impl Running {
                     *c = CRC32C[((*c ^ u32::from(*b)) & 0xff) as usize] ^ (*c >> 8);
                 }
             }
-            Self::Crc64Nvme(c) => {
-                for b in bytes {
-                    *c = CRC64NVME[((*c ^ u64::from(*b)) & 0xff) as usize] ^ (*c >> 8);
-                }
-            }
+            Self::Crc64Nvme(c) => crc64nvme_update(c, bytes),
             Self::Sha1(h) => h.update(bytes),
             Self::Sha256(h) => h.update(bytes),
         }
@@ -149,5 +181,20 @@ mod tests {
             STANDARD.encode(digest(ChecksumAlgorithm::Sha1, &[b"abc"])),
             "qZk+NkcGgWq6PiVxeFDCbJzQ2J0="
         );
+    }
+
+    #[test]
+    fn crc64_blocks_and_tails_match_the_bytewise_checksum() {
+        let bytes: Vec<u8> = (0..256_u16).map(|i| (i * 73 + 3) as u8).collect();
+        let expected = !bytes.iter().fold(!0, |crc, byte| {
+            CRC64NVME[0][usize::from(crc as u8 ^ byte)] ^ (crc >> 8)
+        });
+        for size in 1..=31 {
+            let pieces = bytes.chunks(size).collect::<Vec<_>>();
+            assert_eq!(
+                digest(ChecksumAlgorithm::Crc64Nvme, &pieces),
+                expected.to_be_bytes()
+            );
+        }
     }
 }
