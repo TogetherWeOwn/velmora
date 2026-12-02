@@ -640,3 +640,39 @@ async fn nothing_of_an_object_is_read_for_a_signature_not_checked() {
     let resp = rig.call(&signer, Method::Get, &object, &[], &[], b"").await;
     assert_eq!(resp.expect(200).body, b"the stored body");
 }
+
+/// A key disabled after it verified here is refused at once, though its
+/// signature still holds under the secret this isolate remembers: the
+/// statement joins an object only for an active key, and the key's row
+/// is judged as on every request.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_disabled_after_it_verified_is_refused_at_once() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"the stored body")
+        .await
+        .expect(200);
+    let object = path(BUCKET, "k");
+    let resp = rig.call(&signer, Method::Get, &object, &[], &[], b"").await;
+    assert_eq!(resp.expect(200).body, b"the stored body");
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE access_keys SET status = 'disabled' WHERE access_key_id = ?1",
+            &[SqlValue::Text(signer.akid.clone())],
+        )
+        .await
+        .unwrap();
+    for method in [Method::Get, Method::Head] {
+        let resp = rig
+            .call(&signer, method.clone(), &object, &[], &[], b"")
+            .await;
+        assert_eq!(resp.status, 403, "{method:?}");
+        assert!(resp.header("etag").is_none(), "{method:?}");
+        if method == Method::Get {
+            assert_eq!(resp.code(), "InvalidAccessKeyId");
+        }
+    }
+}

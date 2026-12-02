@@ -485,13 +485,18 @@ impl Authority for SignedBy<'_> {
         })
     }
 
-    fn authorize(&self, _principal: &str, _method: &str, _target: &Target) -> bool {
-        true
+    /// The grant, the owner and the key's state are the statement's to
+    /// judge; the rule of an internal key, which it does not know, is
+    /// judged here as [`OneKey`] judges it.
+    fn authorize(&self, _principal: &str, method: &str, target: &Target) -> bool {
+        !crate::entry::is_internal_key(self.akid) || internal_key_request(method, target)
     }
 }
 
 /// Whether `req` is signed by `akid` under the secret this isolate last
-/// verified for it. False for a key it does not remember, or remembers
+/// verified for it. (That a key is remembered shows only in the
+/// microseconds of an unwrap and a signature check, as on `main` a key
+/// that exists does.) False for a key it does not remember, or remembers
 /// past [`VERIFIED_KEY_MS`].
 fn signed_by_verified<K: Kek>(
     kek: &K,
