@@ -1292,12 +1292,12 @@ payload per part on average, plus any framing.
 - The request raises the rollback stamp before it writes its recovery
   record, and once more after the commit. If the first raise fails, it
   answers 503 `SlowDown` and publishes nothing.
-- Such a request counts two slices (16 MiB) against
-  `INFLIGHT_BUDGET_BYTES`, so with the shipped 48 MiB one isolate reads
-  three at once. A fourth waits a bounded time for room and then
-  answers 503 `SlowDown`. Measured on a test deployment: with three
-  95 MiB bodies at once in one isolate, its wasm memory stayed at
-  41.9 MiB or less (1.4 MiB before any large body).
+- An UploadPart streams each sliced extent to `SAFETY` in media chunks.
+  Its admission charge is about 512 KiB, as for a one-extent upload.
+  The R2 size and MD5 must agree with the sealed stream before the
+  extent can be committed, and the catalogue stores its ciphertext
+  SHA-256 for recovery and verification. A sliced PutObject charges for
+  one plaintext and one ciphertext slice against `INFLIGHT_BUDGET_BYTES`.
 
 **The sweep** (`INTENT_SWEEP = "on"`, independent of `GC_MODE`) removes
 what such a request left. Each cron run sends a job for up to 20

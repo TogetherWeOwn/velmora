@@ -167,13 +167,65 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
+async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
+    use futures_util::{future::join_all, stream, StreamExt};
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    let mut cfg = config(Vec::new());
+    cfg.max_put_bytes = 99 * MIB as u64;
+    cfg.slice_bytes = 16 * MIB as u64;
+    let rig = rig_with_selected(NoNntp, cfg);
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = create(&rig, &signer, KEY).await;
+    let len = 96 * MIB as u64;
+    let started = Rc::new(Cell::new(0));
+    // Let each request reach its first body read, then keep it there so
+    // all eight must hold their admission charges at the same time.
+    let uploads = (1..=8).map(|number| {
+        let mut req = part_req(&rig, &signer, &id, number, b"", Mode::Unsigned);
+        req.set_header("content-length", &len.to_string());
+        let started = Rc::clone(&started);
+        let mut reading = false;
+        let body = Body::Stream {
+            declared_len: Some(len),
+            stream: stream::poll_fn(move |_| {
+                if !reading {
+                    reading = true;
+                    started.set(started.get() + 1);
+                }
+                Poll::Pending
+            })
+            .boxed_local(),
+        };
+        Rc::clone(&rig.bridge).handle(S3Request {
+            method: req.method,
+            raw_target: req.target,
+            headers: req.headers,
+            body,
+        })
+    });
+    let mut uploads = Box::pin(join_all(uploads));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(uploads.as_mut().poll(&mut context).is_pending());
+    assert_eq!(started.get(), 8);
+    assert_eq!(rig.bridge.budget.in_use(), 8 * ingress::STREAM_CHARGE_BYTES);
+    assert_eq!(intents(&rig).len(), 48);
+
+    drop(uploads);
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert!(staged(&rig).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     let rig = big_rig();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
 
-    // 95 MiB first, and what the request was charged: two slices,
-    // whatever the length of the part.
+    // 95 MiB first, and what the request was charged for its window.
     let lens = [
         95 * MIB,
         5 * MIB,
@@ -203,7 +255,7 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
         assert_eq!(sent.status, 200, "part {n} {mode:?}: {}", sent.text());
         assert_eq!(sent.header("etag"), Some(md5_etag(&bytes).as_str()));
         if i == 0 {
-            assert_eq!(rig.bridge.budget.peak(), 2 * SLICE_8M as u64);
+            assert_eq!(rig.bridge.budget.peak(), ingress::STREAM_CHARGE_BYTES);
         }
         assert_eq!(rig.bridge.budget.in_use(), 0);
         etags.push(md5_etag(&bytes));
@@ -598,7 +650,10 @@ async fn every_mode_and_every_cut_of_a_part_reads_back() {
             assert_eq!(sent.status, 200, "{mode:?} {len}: {}", sent.text());
             let etag = md5_etag(&bytes);
             assert_eq!(sent.header("etag"), Some(etag.as_str()));
-            assert_eq!(s.rig.bridge.budget.peak(), 2 * SLICE as u64);
+            assert_eq!(
+                s.rig.bridge.budget.peak(),
+                ingress::stream_charge(len as u64)
+            );
             assert_eq!(staged(&s.rig).len(), len.div_ceil(SLICE), "{mode:?} {len}");
             assert!(intents(&s.rig).is_empty());
 
@@ -964,6 +1019,23 @@ async fn a_part_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
     assert_eq!(states(&s.rig), [("abandoned".to_string(), SLICES)]);
     assert!(staged(&s.rig).is_empty());
     assert!(stamps(&s.rig).is_empty(), "no part, no stamp");
+    assert_eq!(sweep_tick(&s.rig).await, 1);
+    assert!(blobs(&s.rig).is_empty() && intents(&s.rig).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_bad_r2_receipt_cannot_publish_or_acknowledge_a_part() {
+    let s = setup().await;
+    s.rig.bridge.safety.false_receipt.set(Some(|mut receipt| {
+        receipt.md5[0] ^= 1;
+        receipt
+    }));
+    send_part(&s.rig, &s.signer, &s.id, 1, &four())
+        .await
+        .expect_error(500, "InternalError");
+    assert_eq!(blobs(&s.rig).len(), 1);
+    assert_eq!(states(&s.rig), [("abandoned".to_string(), SLICES)]);
+    assert!(staged(&s.rig).is_empty() && stamps(&s.rig).is_empty());
     assert_eq!(sweep_tick(&s.rig).await, 1);
     assert!(blobs(&s.rig).is_empty() && intents(&s.rig).is_empty());
 }
