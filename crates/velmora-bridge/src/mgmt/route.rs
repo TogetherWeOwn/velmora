@@ -8,6 +8,7 @@
 //! | GET | `/v1/readiness` | operator readiness | `tenants:read` |
 //! | POST | `/v1/tenants` | tenant create | `tenants:create` (confirmed) |
 //! | GET | `/v1/tenants/{t}` | tenant read | `tenants:read` |
+//! | POST | `/v1/smoke-tenants/erase` | erase a release fixture | `tenants:delete` (confirmed) |
 //! | GET, POST | `/v1/tenants/{t}/buckets` | list, create | `tenants:read`, `buckets:write` |
 //! | GET, DELETE | `/v1/tenants/{t}/buckets/{b}` | read, delete an empty bucket | `tenants:read`, `buckets:delete` (confirmed) |
 //! | GET, POST | `/v1/tenants/{t}/keys` | list, create | `tenants:read`, `keys:write` |
@@ -34,8 +35,10 @@
 //! as received, without decoding: no id holds a character that needs
 //! encoding, so an encoded one is no path. A trailing `/` is another path.
 
-use velmora_mgmt_types::ids::{valid_bucket_id, valid_key_id, valid_tenant_id};
-use velmora_mgmt_types::paths::NOT_SERVED;
+use velmora_mgmt_types::ids::{
+    valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id,
+};
+use velmora_mgmt_types::paths::{NOT_SERVED, SMOKE_TENANT_ERASE};
 use velmora_mgmt_types::Code;
 
 use crate::mgmt::token::Scope;
@@ -45,6 +48,7 @@ use crate::mgmt::token::Scope;
 pub enum Call {
     Readiness,
     TenantCreate,
+    SmokeTenantErase,
     TenantRead { tenant: String },
     BucketList { tenant: String },
     BucketCreate { tenant: String },
@@ -81,6 +85,7 @@ const OBJECTS_PRESIGN: &str = "/v1/tenants/{t}/objects/presign";
 pub const SERVED: &[(&str, &str)] = &[
     ("GET", READINESS),
     ("POST", TENANTS),
+    ("POST", SMOKE_TENANT_ERASE),
     ("GET", TENANT),
     ("GET", BUCKETS),
     ("POST", BUCKETS),
@@ -98,6 +103,10 @@ pub const SERVED: &[(&str, &str)] = &[
     ("POST", OBJECTS_PRESIGN),
 ];
 
+fn management_tenant_id(id: &str) -> bool {
+    valid_tenant_id(id) || valid_smoke_tenant_id(id)
+}
+
 /// The ids a path names, by placeholder.
 #[derive(Default)]
 struct Ids {
@@ -112,6 +121,7 @@ impl Call {
         let call = match (method, template) {
             ("GET", READINESS) => Call::Readiness,
             ("POST", TENANTS) => Call::TenantCreate,
+            ("POST", SMOKE_TENANT_ERASE) => Call::SmokeTenantErase,
             ("GET", TENANT) => Call::TenantRead { tenant: t() },
             ("GET", BUCKETS) => Call::BucketList { tenant: t() },
             ("POST", BUCKETS) => Call::BucketCreate { tenant: t() },
@@ -153,6 +163,7 @@ impl Call {
         match self {
             Call::Readiness => ("GET", READINESS),
             Call::TenantCreate => ("POST", TENANTS),
+            Call::SmokeTenantErase => ("POST", SMOKE_TENANT_ERASE),
             Call::TenantRead { .. } => ("GET", TENANT),
             Call::BucketList { .. } => ("GET", BUCKETS),
             Call::BucketCreate { .. } => ("POST", BUCKETS),
@@ -175,6 +186,7 @@ impl Call {
     pub fn scope(&self) -> Scope {
         match self {
             Call::TenantCreate => Scope::TenantsCreate,
+            Call::SmokeTenantErase => Scope::TenantsDelete,
             Call::Readiness
             | Call::TenantRead { .. }
             | Call::BucketList { .. }
@@ -197,7 +209,7 @@ impl Call {
     /// The tenant the path names, when the call targets a tenant.
     pub fn tenant(&self) -> Option<&str> {
         match self {
-            Call::Readiness | Call::TenantCreate => None,
+            Call::Readiness | Call::TenantCreate | Call::SmokeTenantErase => None,
             Call::TenantRead { tenant }
             | Call::BucketList { tenant }
             | Call::BucketCreate { tenant }
@@ -237,7 +249,7 @@ impl Call {
     /// tenant create, and `objects/list` and `objects/presign`.
     pub fn needs_acting(&self) -> bool {
         match self {
-            Call::TenantCreate => false,
+            Call::TenantCreate | Call::SmokeTenantErase => false,
             Call::ObjectList { .. } | Call::Presign { .. } => true,
             call => call.writes(),
         }
@@ -289,7 +301,7 @@ fn matches(template: &str, path: &str) -> Option<Ids> {
     for want in template.split('/') {
         let got = parts.next()?;
         match want {
-            "{t}" if valid_tenant_id(got) => ids.t = Some(got.to_string()),
+            "{t}" if management_tenant_id(got) => ids.t = Some(got.to_string()),
             "{b}" if valid_bucket_id(got) => ids.b = Some(got.to_string()),
             "{k}" if valid_key_id(got) => ids.k = Some(got.to_string()),
             _ if want == got && !want.starts_with('{') => {}
@@ -344,7 +356,7 @@ mod tests {
             assert_eq!(call.route(), (*method, *template));
             assert_eq!(
                 call.tenant().is_none(),
-                matches!(*template, TENANTS | READINESS)
+                matches!(*template, TENANTS | READINESS | SMOKE_TENANT_ERASE)
             );
             assert_eq!(call.takes_body(), matches!(*method, "POST" | "PATCH"));
         }

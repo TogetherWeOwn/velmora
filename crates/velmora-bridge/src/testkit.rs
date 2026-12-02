@@ -347,6 +347,9 @@ const MIGRATION_MGMT_IDEMPOTENCY: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0011_mgmt_idempotency.sql");
 /// The management plane's key names, revisions and revocations: the
 /// twin of PostgreSQL stage 0012.
+const MIGRATION_SMOKE_TENANTS: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0013_smoke_tenants.sql");
+
 const MIGRATION_MGMT_KEYS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0012_mgmt_keys.sql");
 
@@ -598,7 +601,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_BUCKET_REF_INDEXES)?;
         self.apply(MIGRATION_SCRUB_AGE_INDEX)?;
         self.apply(MIGRATION_MGMT_IDEMPOTENCY)?;
-        self.apply(MIGRATION_MGMT_KEYS)
+        self.apply(MIGRATION_MGMT_KEYS)?;
+        self.apply(MIGRATION_SMOKE_TENANTS)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the

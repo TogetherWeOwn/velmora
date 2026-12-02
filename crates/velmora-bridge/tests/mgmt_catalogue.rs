@@ -1426,3 +1426,106 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     assert_eq!(december["downloads"]["period_start_ms"], midnight);
     assert_eq!(december["downloads"]["used_bytes"], 0);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn smoke_tenant_reads_are_live_and_erase_cannot_reach_customer_rows() {
+    use velmora_bridge::mgmt::contract::{paths, wire};
+
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "smoke-ws_0123456789abcdefghjkmnpqrs";
+    let create = json!({"external_ref": reference, "limits": wire::SMOKE_TENANT_LIMITS});
+    let create_without_limits = json!({"external_ref": reference});
+    let request = |method, path, token, acting, key, body: Option<&Value>| {
+        let body = body.map(Value::to_string);
+        request(method, path, token, acting, key, body.as_deref())
+    };
+    let create_smoke = |token, body| {
+        request(
+            "POST",
+            "/v1/tenants",
+            token,
+            None,
+            Some(reference),
+            Some(body),
+        )
+    };
+    let answer = send_with_safety(&cat, &safety, create_smoke(STD, &create)).await;
+    assert_eq!((answer.status, answer.code), (403, "insufficient_scope"));
+    let answer = send_with_safety(&cat, &safety, create_smoke(CONF, &create_without_limits)).await;
+    assert_eq!((answer.status, answer.code), (400, "limits_not_served"));
+
+    let answer = send_with_safety(&cat, &safety, create_smoke(CONF, &create)).await;
+    assert_eq!(answer.status, 201);
+    let tenant: wire::Tenant = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(tenant.limits, wire::SMOKE_TENANT_LIMITS.into());
+    assert_eq!(tenant.access, wire::TenantAccess::ReadOnly);
+    let answer = send_with_safety(&cat, &safety, create_smoke(CONF, &create)).await;
+    assert_eq!(answer.status, 200);
+    let adopted: wire::Tenant = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(adopted.id, tenant.id);
+
+    let usage_path = paths::usage(&tenant.id).unwrap();
+    let answer = send_with_safety(
+        &cat,
+        &safety,
+        request("GET", &usage_path, STD, None, None, None),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let usage: wire::Usage = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(
+        (
+            usage.storage_limit_bytes,
+            usage.stored_bytes,
+            usage.object_count
+        ),
+        (Some(1), 0, 0)
+    );
+    let bucket_path = paths::buckets(&tenant.id).unwrap();
+    let bucket = json!({"name": "test-bucket"});
+    let answer = send_with_safety(
+        &cat,
+        &safety,
+        request(
+            "POST",
+            &bucket_path,
+            CONF,
+            Some("owner"),
+            Some("bucket"),
+            Some(&bucket),
+        ),
+    )
+    .await;
+    assert_eq!((answer.status, answer.code), (409, "tenant_read_only"));
+
+    let erase = |token, external_ref| {
+        let body = json!({"external_ref": external_ref});
+        request(
+            "POST",
+            paths::SMOKE_TENANT_ERASE,
+            token,
+            None,
+            Some(external_ref),
+            Some(&body),
+        )
+    };
+    let answer = send_with_safety(&cat, &safety, erase(CONF, "workspace-a")).await;
+    assert_eq!((answer.status, answer.code), (400, "bad_request"));
+    let answer = send_with_safety(&cat, &safety, erase(STD, reference)).await;
+    assert_eq!((answer.status, answer.code), (403, "insufficient_scope"));
+    for before in [1, 0] {
+        let answer = send_with_safety(&cat, &safety, erase(CONF, reference)).await;
+        assert_eq!(answer.status, 200);
+        let counts: wire::SmokeTenantCounts = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(counts, wire::SmokeTenantCounts { before, after: 0 });
+    }
+    let answer = send_with_safety(
+        &cat,
+        &safety,
+        request("GET", &usage_path, STD, None, None, None),
+    )
+    .await;
+    assert_eq!((answer.status, answer.code), (404, "tenant_not_found"));
+    assert!(cat.tenant_get(TENANT).await.unwrap().is_some());
+}

@@ -239,6 +239,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         tenancy::tenant_get(self, id).await
     }
     #[cfg(feature = "tenancy-catalogue")]
+    async fn smoke_tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>> {
+        tenancy::smoke_tenant_get(self, id).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
     async fn tenant_by_external_ref(
         &self,
         external_ref: &str,

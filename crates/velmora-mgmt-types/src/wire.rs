@@ -147,10 +147,9 @@ pub const JURISDICTION_NONE: &str = "none";
 
 /// `POST /v1/tenants`. `Idempotency-Key` = the workspace id.
 ///
-/// `limits` and `rate_class`: the initial release serves neither. Absent,
-/// the tenant gets no stored limit and no class; present (and well
-/// formed), the create answers `400 limits_not_served` or
-/// `400 rate_class_not_served`. `kofra-api` sends neither.
+/// Ordinary tenants cannot specify limits or a rate class. An isolated
+/// smoke tenant must use a reserved external reference and
+/// [`SMOKE_TENANT_LIMITS`].
 /// A create with an `external_ref` that has a tenant answers `200` with
 /// it (adopted); one whose tenant was shredded answers
 /// `409 external_ref_retired`.
@@ -210,6 +209,37 @@ impl From<LimitsIn> for Limits {
             active_keys: l.active_keys,
         }
     }
+}
+
+/// Smoke tenants have the smallest nonzero storage quota and cannot
+/// upload, download, or hold storage credentials.
+pub const SMOKE_TENANT_LIMITS: LimitsIn = LimitsIn {
+    storage_bytes: Some(1),
+    upload_24h_bytes: Some(0),
+    download_allowance_bytes: Some(0),
+    active_keys: 0,
+};
+
+/// Request to erase a fixture by its external reference, including when
+/// the caller lost the response to the create request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmokeTenantErase {
+    pub external_ref: String,
+}
+
+impl Validate for SmokeTenantErase {
+    fn validate(&self) -> Result<(), Code> {
+        check(crate::ids::valid_smoke_tenant_ref(&self.external_ref))
+    }
+}
+
+/// Counts for the exact external reference. A repeated erase is 0 to 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmokeTenantCounts {
+    pub before: u8,
+    pub after: u8,
 }
 
 impl Validate for LimitsIn {

@@ -38,7 +38,7 @@
 //! class, so the plane's `insufficient_scope` is always a `kofra-api`
 //! fault.
 
-use crate::ids::{valid_bucket_id, valid_key_id, valid_tenant_id};
+use crate::ids::{valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id};
 
 /// The prefix of every path of the plane.
 pub const PREFIX: &str = "/v1";
@@ -53,13 +53,16 @@ pub const NOT_SERVED: &[(&str, &str)] = &[
     ("GET", "/v1/tenants/{t}/events"),
 ];
 
+/// Deletes an isolated release smoke tenant by its external reference.
+pub const SMOKE_TENANT_ERASE: &str = "/v1/smoke-tenants/erase";
+
 pub fn tenants() -> String {
     format!("{PREFIX}/tenants")
 }
 
 /// `/v1/tenants/{t}` and `rest`, for a tenant id of its form.
 fn under(t: &str, rest: &str) -> Option<String> {
-    valid_tenant_id(t).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
+    (valid_tenant_id(t) || valid_smoke_tenant_id(t)).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
 }
 
 pub fn tenant(t: &str) -> Option<String> {

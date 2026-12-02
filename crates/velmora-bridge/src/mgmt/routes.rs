@@ -9,7 +9,7 @@ use serde::Serialize;
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_mgmt_types::{
     idem::key_hash,
-    ids::MAX_SAFE_INTEGER,
+    ids::{valid_smoke_tenant_ref, MAX_SAFE_INTEGER, SMOKE_TENANT_PREFIX},
     position::{NamePosition, ObjectPosition},
     query::{BucketQuery, List, UsageDaysQuery},
     wire::{self, parse_request},
@@ -82,6 +82,7 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             admitted.call,
             Call::Readiness
                 | Call::TenantCreate
+                | Call::SmokeTenantErase
                 | Call::TenantRead { .. }
                 | Call::BucketCreate { .. }
                 | Call::BucketRead { .. }
@@ -95,6 +96,14 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     if admitted.call == Call::Readiness {
         return json(200, &serde_json::json!({ "status": "ready" }));
     }
+    if admitted.call == Call::SmokeTenantErase {
+        let input: wire::SmokeTenantErase = parse_request(&admitted.body)?;
+        if admitted.idempotency_key.as_deref() != Some(input.external_ref.as_str()) {
+            return Err(Code::BadRequest);
+        }
+        let counts = from_store(catalog.smoke_tenant_erase(&input.external_ref).await)?;
+        return json(200, &counts);
+    }
     if admitted.call == Call::TenantCreate {
         let input: wire::TenantCreate = parse_request(&admitted.body)?;
         if input
@@ -104,11 +113,26 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
         {
             return Err(Code::JurisdictionNotServed);
         }
-        if input.limits.is_some() {
+        let smoke = input.external_ref.starts_with(SMOKE_TENANT_PREFIX);
+        if (!smoke && input.limits.is_some())
+            || (smoke && input.limits.as_ref() != Some(&wire::SMOKE_TENANT_LIMITS))
+        {
             return Err(Code::LimitsNotServed);
         }
         if input.rate_class.is_some() {
             return Err(Code::RateClassNotServed);
+        }
+        if smoke {
+            if !valid_smoke_tenant_ref(&input.external_ref)
+                || admitted.idempotency_key.as_deref() != Some(input.external_ref.as_str())
+            {
+                return Err(Code::BadRequest);
+            }
+            let tenant = from_store(catalog.smoke_tenant_create(&input.external_ref, now).await)?;
+            return json(
+                if tenant.created() { 201 } else { 200 },
+                &tenant_answer(tenant.tenant(), plane.meter, true)?,
+            );
         }
         // A pre-read cannot decide which concurrent request created the tenant.
         return match tenancy::create_tenant(
@@ -121,8 +145,12 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
         )
         .await
         {
-            Ok(TenantCreate::Created(tenant)) => json(201, &tenant_answer(&tenant, plane.meter)?),
-            Ok(TenantCreate::Existing(tenant)) => json(200, &tenant_answer(&tenant, plane.meter)?),
+            Ok(TenantCreate::Created(tenant)) => {
+                json(201, &tenant_answer(&tenant, plane.meter, false)?)
+            }
+            Ok(TenantCreate::Existing(tenant)) => {
+                json(200, &tenant_answer(&tenant, plane.meter, false)?)
+            }
             Ok(TenantCreate::Retired(_)) => Err(Code::ExternalRefRetired),
             Err(BridgeError::Invalid("tenant id is taken")) => {
                 log_event("mgmt_tenant_id_conflict");
@@ -134,7 +162,10 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     let tenant = admitted.tenant.as_ref().ok_or(Code::ServiceUnavailable)?;
     let owner = tenant.id.as_str();
     match admitted.call {
-        Call::TenantRead { .. } => json(200, &tenant_answer(tenant, plane.meter)?),
+        Call::TenantRead { .. } => json(
+            200,
+            &tenant_answer(tenant, plane.meter, admitted.smoke_tenant)?,
+        ),
         Call::BucketCreate { .. } => {
             create_bucket(catalog, owner, &admitted, now, kek, schedule_idem_sweep).await
         }
@@ -186,7 +217,10 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
                 }
             }
         }
-        Call::Usage { .. } => json(200, &tenant_usage(catalog, owner, now, plane.meter).await?),
+        Call::Usage { .. } => json(
+            200,
+            &tenant_usage(catalog, owner, now, plane.meter, admitted.smoke_tenant).await?,
+        ),
         Call::UsageDays { .. } => {
             let query = UsageDaysQuery::parse(&admitted.query)?;
             let meter = plane.meter.ok_or(Code::ServiceUnavailable)?;
@@ -327,7 +361,11 @@ pub(super) fn json(status: u16, value: &impl Serialize) -> Result<Answer, Code> 
     })
 }
 
-fn tenant_answer(t: &Tenant, meter: Option<&dyn usage::Meter>) -> Result<wire::Tenant, Code> {
+fn tenant_answer(
+    t: &Tenant,
+    meter: Option<&dyn usage::Meter>,
+    smoke: bool,
+) -> Result<wire::Tenant, Code> {
     // Current management routes only serve active tenants. Adoption can
     // return an existing row, so don't turn a non-active row into active.
     match (t.state, t.suspension_mode) {
@@ -340,12 +378,20 @@ fn tenant_answer(t: &Tenant, meter: Option<&dyn usage::Meter>) -> Result<wire::T
     Ok(wire::Tenant {
         id: t.id.clone(),
         state: wire::TenantState::Active,
-        access: wire::TenantAccess::Full,
-        limits: wire::Limits {
-            storage_bytes: meter.and_then(|m| m.storage_limit_bytes()),
-            upload_24h_bytes: None,
-            download_allowance_bytes: None,
-            active_keys: MAX_ACTIVE_KEYS,
+        access: if smoke {
+            wire::TenantAccess::ReadOnly
+        } else {
+            wire::TenantAccess::Full
+        },
+        limits: if smoke {
+            wire::SMOKE_TENANT_LIMITS.into()
+        } else {
+            wire::Limits {
+                storage_bytes: meter.and_then(|m| m.storage_limit_bytes()),
+                upload_24h_bytes: None,
+                download_allowance_bytes: None,
+                active_keys: MAX_ACTIVE_KEYS,
+            }
         },
         suspension: None,
         deletion: None,
@@ -405,17 +451,28 @@ async fn tenant_usage<S: Sql>(
     owner: &str,
     now: UnixMs,
     meter: Option<&dyn usage::Meter>,
+    smoke: bool,
 ) -> Result<wire::Usage, Code> {
     let (stored_bytes, object_count) = from_store(catalog.mgmt_usage_total(owner).await)?;
     let downloads = match meter {
-        Some(meter) => Some(usage::downloads(meter, owner, now).await?),
+        Some(meter) => {
+            let mut downloads = usage::downloads(meter, owner, now).await?;
+            if smoke {
+                downloads.allowance_bytes = wire::SMOKE_TENANT_LIMITS.download_allowance_bytes;
+            }
+            Some(downloads)
+        }
         None => None,
     };
     Ok(wire::Usage {
         as_of_ms: timestamp(now)?,
         stored_bytes: safe_integer(stored_bytes)?,
         object_count: safe_integer(object_count)?,
-        storage_limit_bytes: meter.and_then(|m| m.storage_limit_bytes()),
+        storage_limit_bytes: if smoke {
+            wire::SMOKE_TENANT_LIMITS.storage_bytes
+        } else {
+            meter.and_then(|m| m.storage_limit_bytes())
+        },
         upload_24h: None,
         downloads,
         open_uploads: None,

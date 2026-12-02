@@ -92,6 +92,30 @@ pub fn valid_external_ref(s: &str) -> bool {
     s.len() <= MAX_EXTERNAL_REF_BYTES && valid_owner_ref(s)
 }
 
+/// The namespace of release smoke workspaces, which use the isolated
+/// smoke catalogue. The suffix is a Kofra workspace id.
+pub const SMOKE_TENANT_PREFIX: &str = "smoke-ws_";
+
+/// Smoke ids are outside the ordinary tenant id namespace.
+pub const SMOKE_TENANT_ID_PREFIX: &str = "t_smoke_";
+
+fn valid_smoke_suffix(id: &str) -> bool {
+    id.len() == 26
+        && id
+            .bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+}
+
+pub fn valid_smoke_tenant_ref(s: &str) -> bool {
+    s.strip_prefix(SMOKE_TENANT_PREFIX)
+        .is_some_and(valid_smoke_suffix)
+}
+
+pub fn valid_smoke_tenant_id(s: &str) -> bool {
+    s.strip_prefix(SMOKE_TENANT_ID_PREFIX)
+        .is_some_and(valid_smoke_suffix)
+}
+
 /// A jurisdiction or a rate class: 1 to 32 of `a-z`, `0-9` and `_`. Which
 /// values are served is the registry's (an unknown one answers
 /// `400 bad_request`).

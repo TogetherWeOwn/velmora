@@ -203,6 +203,7 @@ pub struct Admitted {
     pub class: TokenClass,
     /// The tenant the path names, when the call targets a tenant.
     pub tenant: Option<Tenant>,
+    pub(crate) smoke_tenant: bool,
     /// Validated `Kofra-Acting-Owner-Ref`; `None` when absent. Not a
     /// principal. Only recovery records whose schema carries it keep it;
     /// tenant-create v1 does not. `kofra-api` owns the customer-facing audit.
@@ -370,12 +371,22 @@ pub async fn admit<C: Catalog, B: BlobStore>(
         Vec::new()
     };
 
-    let tenant = match call.tenant() {
-        None => None,
-        Some(id) => match catalog.tenant_get(id).await {
-            Ok(Some(tenant)) => {
-                Some(active(tenant, &call).map_err(|c| refuse(Answer::refused(c)))?)
+    use velmora_mgmt_types::ids::valid_smoke_tenant_id;
+    let (tenant, smoke_tenant) = match call.tenant() {
+        None => (None, false),
+        Some(id) if valid_smoke_tenant_id(id) => match catalog.smoke_tenant_get(id).await {
+            Ok(Some(_)) if call.writes() => {
+                return Err(refuse(Answer::refused(Code::TenantReadOnly)));
             }
+            Ok(Some(tenant)) => (Some(tenant), true),
+            Ok(None) => return Err(refuse(Answer::refused(Code::TenantNotFound))),
+            Err(_) => return Err(refuse(Answer::unavailable(RETRY_AFTER_SECS))),
+        },
+        Some(id) => match catalog.tenant_get(id).await {
+            Ok(Some(tenant)) => (
+                Some(active(tenant, &call).map_err(|c| refuse(Answer::refused(c)))?),
+                false,
+            ),
             Ok(None) => return Err(refuse(Answer::refused(Code::TenantNotFound))),
             Err(_) => return Err(refuse(Answer::unavailable(RETRY_AFTER_SECS))),
         },
@@ -398,6 +409,7 @@ pub async fn admit<C: Catalog, B: BlobStore>(
         call,
         class,
         tenant,
+        smoke_tenant,
         acting,
         idempotency_key,
         bucket_create_fingerprint,
