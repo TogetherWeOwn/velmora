@@ -1415,8 +1415,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             .filter(|(_, present)| !**present)
             .map(|(id, _)| id.clone())
             .collect();
-        let dropped: HashSet<ExtentId> =
-            self.catalog.dropped_parts(&gone).await?.into_iter().collect();
+        let dropped: HashSet<ExtentId> = self
+            .catalog
+            .dropped_parts(&gone)
+            .await?
+            .into_iter()
+            .collect();
         for (id, present) in ids.iter().zip(present) {
             report.held_checked += 1;
             if !present && dropped.contains(id) {
