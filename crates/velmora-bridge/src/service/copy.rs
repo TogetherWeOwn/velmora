@@ -28,8 +28,8 @@ use velmora_s3_proto::{
 
 use super::common::{
     catalog_error, check_precondition_observed, discard_before_retry, hold_precondition, internal,
-    mark_noted, metadata_json, noted, restore_gate_observed, s3_error, stored_checksum,
-    stored_headers, unavailable, Authed,
+    mark_noted, metadata_json, noted, object_too_large, restore_gate_observed, s3_error,
+    stored_checksum, stored_headers, unavailable, Authed,
 };
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
@@ -175,6 +175,10 @@ where
     T: Clock,
 {
     let seen = source_generation(bridge, headers, bucket, key, fault).await?;
+    let max = bridge.cfg.max_object_bytes;
+    if seen.size > max {
+        return Err(object_too_large(max));
+    }
     if seen.extent_count > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
@@ -188,6 +192,9 @@ where
     };
     if generation.id != seen.id {
         check_source(headers, &generation)?;
+        if generation.size > max {
+            return Err(object_too_large(max));
+        }
     }
     let count = u32::try_from(extents.len()).unwrap_or(u32::MAX);
     if generation.extent_count.max(count) > SINGLE_RECORD_EXTENTS {

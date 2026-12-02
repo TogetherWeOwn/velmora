@@ -25,6 +25,8 @@ pub const MAX_EXTENT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 /// Largest decoded S3 PutObject or UploadPart body. Set `MAX_PUT_BYTES`
 /// below the ingress limit to leave room for transfer framing.
 pub const MAX_PUT_BYTES_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+/// Largest logical object the service can publish.
+pub const MAX_OBJECT_BYTES_LIMIT: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 const STANDARD_EDGE_PUT_BYTES: u64 = 99 * 1024 * 1024;
 
 /// `SLICE_BYTES` when the variable is absent: 8 MiB, or one extent when
@@ -353,6 +355,8 @@ pub struct BridgeConfig {
     /// `s3_host` alone, as before the variable existed.
     pub s3_hosts: Vec<S3Host>,
     pub region: String,
+    /// Largest logical object a write can publish, including multipart uploads.
+    pub max_object_bytes: u64,
     pub max_extent_bytes: u64,
     /// Largest PutObject body. A body above `max_extent_bytes` is cut
     /// into slices of `slice_bytes`, each its own extent. Equal to
@@ -1080,6 +1084,11 @@ impl BridgeConfig {
             };
             return Err(ConfigError::Invalid(cause.into()));
         }
+        let max_object_bytes =
+            optional_u64(&get, "MAX_OBJECT_BYTES")?.unwrap_or(MAX_OBJECT_BYTES_LIMIT);
+        if !(max_put_bytes..=MAX_OBJECT_BYTES_LIMIT).contains(&max_object_bytes) {
+            return Err(ConfigError::Invalid("MAX_OBJECT_BYTES".into()));
+        }
         let max_object_extents = match optional_u64(&get, "MAX_OBJECT_EXTENTS")? {
             None => SINGLE_RECORD_EXTENTS,
             Some(n) => u32::try_from(n)
@@ -1355,6 +1364,7 @@ impl BridgeConfig {
             s3_host,
             s3_hosts,
             region,
+            max_object_bytes,
             max_extent_bytes,
             max_put_bytes,
             slice_bytes,

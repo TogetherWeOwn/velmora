@@ -299,8 +299,11 @@ pub fn parse_complete(
     root.container()?;
     let mut parts = Vec::new();
     for node in root.children {
-        if node.name != "Part" || parts.len() >= usize::from(maximum.min(10_000)) {
+        if node.name != "Part" {
             return Err(ErrorCode::InvalidPart);
+        }
+        if parts.len() >= usize::from(maximum.min(10_000)) {
+            return Err(ErrorCode::InvalidArgument);
         }
         node.container()?;
         let mut number = None;
@@ -311,7 +314,10 @@ pub fn parse_complete(
             match field.name.as_str() {
                 "PartNumber" if number.is_none() => {
                     let n = decimal(text)?;
-                    if n == 0 || n > u64::from(maximum) {
+                    if n > u64::from(maximum) {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    if n == 0 {
                         return Err(ErrorCode::InvalidPart);
                     }
                     number = Some(n as u16);

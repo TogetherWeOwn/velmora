@@ -567,22 +567,25 @@ class LargeObjectProfileTest(GeneratorCase):
     def test_profile_requires_tenant_layout_and_changes_only_size_limits(self):
         self.assertEqual(self.step.env[LARGE_OBJECT_PROFILE], f"vars.{LARGE_OBJECT_PROFILE}")
         _, baseline = self.ok({SWITCH: "tenant"})
-        expected = tomllib.loads(baseline.decode("utf-8"))
         for profile, put_bytes, extents in (
             ("256-gib", "103809024", "42768"),
             ("1-tib", "134217728", "141072"),
+            ("1-tb", "103809024", "70000"),
         ):
             with self.subTest(profile=profile):
                 self.refused({LARGE_OBJECT_PROFILE: profile}, REFUSED_WRITER)
                 out, written = self.ok({SWITCH: "tenant", LARGE_OBJECT_PROFILE: profile})
+                expected = tomllib.loads(baseline.decode("utf-8"))
                 expected["vars"].update(MAX_PUT_BYTES=put_bytes, MAX_OBJECT_EXTENTS=extents)
+                if profile == "1-tb":
+                    expected["vars"].update(SLICE_BYTES="16777216", MAX_OBJECT_BYTES="1000000000000")
                 self.assertEqual(tomllib.loads(written.decode("utf-8")), expected)
                 self.assertIn(f"large object profile in the generated config: {profile},", out)
 
     def test_unknown_profile_is_refused(self):
         self.refused(
-            {LARGE_OBJECT_PROFILE: "1-tb"},
-            "VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib or 1-tib",
+            {LARGE_OBJECT_PROFILE: "5-tb"},
+            "VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib, 1-tb or 1-tib",
         )
 
     def test_profile_refuses_a_conflicting_shipped_extent_limit(self):

@@ -1244,6 +1244,15 @@ upload revision guards that transaction. Existing records keep their names and
 formats. The rollback version must read tenant and segmented records once a
 writer has stored them.
 
+The protected deploy generator's `1-tb` profile keeps `MAX_PUT_BYTES`
+at 99 MiB, uses 16 MiB slices and admits up to 70,000 extents. Each
+of 10,000 parts can hold up to seven extents. The profile sets
+`MAX_OBJECT_BYTES` to 1,000,000,000,000 bytes. This setting defaults to
+5 TiB and must be at least `MAX_PUT_BYTES`. It applies to new object
+writes. A retry of a successful Complete still returns its receipt,
+and GET can read objects published with a higher limit. See
+[large-upload client settings](../../../docs/s3-compatibility.md#large-uploads).
+
 For a large-upload deployment, size `MAX_OBJECT_EXTENTS` to the configured
 part and slice sizes. With 16 MiB slices, 5 TiB takes at most 337,680 extents
 across 10,000 parts, including space for a short extent in each part. A

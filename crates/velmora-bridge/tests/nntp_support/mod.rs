@@ -2253,6 +2253,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         region: "auto".to_string(),
         max_extent_bytes: 16 * 1024 * 1024,
         max_put_bytes: 16 * 1024 * 1024,
+        max_object_bytes: velmora_bridge::config::MAX_OBJECT_BYTES_LIMIT,
         slice_bytes: 8 * 1024 * 1024,
         max_object_extents: 10_000,
         intent_sweep: false,

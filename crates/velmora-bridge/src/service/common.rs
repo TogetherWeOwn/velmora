@@ -56,6 +56,16 @@ const CONDITIONAL_HEADERS: [&str; 4] = [
     "if-unmodified-since",
 ];
 
+pub(super) fn object_too_large(max_bytes: u64) -> S3Response {
+    S3Response::error(
+        400,
+        "EntityTooLarge",
+        &format!(
+            "This endpoint accepts objects up to {max_bytes} bytes. +             Split larger files into multiple objects."
+        ),
+    )
+}
+
 /// The S3 XML error for a protocol error code.
 pub(super) fn s3_error(code: ErrorCode) -> S3Response {
     let message = match code {
