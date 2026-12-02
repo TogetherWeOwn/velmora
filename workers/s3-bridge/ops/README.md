@@ -584,8 +584,11 @@ older Worker cannot enforce it on a direct replay call.
         records do not open without it), then step 4 from `T`. Here
         step 4 must end with exit status 0: a `409` with
         `tenant_conflicts`, or any damage, stops the procedure with
-        maintenance on. One exception: when the only lists that are
-        not empty are `damaged_unpublished`, go on after resolving
+        maintenance on. One exception: when the replay exits with
+        status 2 (never 3: a retried call may have lost diagnostics),
+        `held_missing_total`, `damaged_total` and `other_bucket_total`
+        are 0 and the only list that is not empty is
+        `damaged_unpublished`, go on after resolving
         every entry as that list's notes say (above): the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
@@ -1564,12 +1567,17 @@ the rollback check did not report:
    its record stays; the replay publishes such a record and takes its
    parts into the object, so they are not collected.
 
-A restore from an older export, backup, or retained branch can list
-parts that have already been collected. The replay counts the ones
-nothing can need in `held_dropped_total`. A collected part that an
-open upload of the restored catalogue still lists is counted in
-`held_missing_total`. Keep writes and collection off, and abort every
-such upload in the restored catalogue before reopening writes: the
+A restore from an older export, backup, or retained branch (one more
+than 30 days old, outside the normal procedure while collection is
+on) can list parts that have already been collected. The replay counts
+the ones nothing can need in `held_dropped_total`, and a collected part
+that an open upload lists in `held_missing_total`, but not every such
+part: one that the replay itself marked `deleted` (a lingering record
+of a failed completion named it) is in neither. So after such a
+restore keep writes and collection off, and abort every upload that is
+open in the restored catalogue (`SELECT id FROM uploads WHERE state =
+'open'`, served by `uploads_open`) before reopening writes; clients
+start those uploads again. The
 public AbortMultipartUpload answers `SlowDown` in restore maintenance,
 and a client that completes the upload once writes are open would get
 an object whose bytes are gone. As the migration role, in one
