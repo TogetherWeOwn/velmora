@@ -2685,6 +2685,13 @@ passes, the job deletes the staging Worker and checks the same module
 digest and main tip before starting production. Both deployments
 disable Wrangler bundling. The run summary records both digests.
 
+When a production health check reports a Worker exception with HTTP 200
+or 206, check Workers Analytics for `scriptThrewException` by Worker
+version and UTC minute. A GET can send its status before the response
+body fails. Compare the failure signature before and after deployment,
+and compare the shipped-file digests and version settings with the
+rollback target before attributing the exception to the release.
+
 The staging script uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
