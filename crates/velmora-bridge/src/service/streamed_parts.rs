@@ -7,13 +7,16 @@ use std::rc::Rc;
 
 use futures_util::{stream, StreamExt};
 use sha2::{Digest, Sha256};
-use velmora::media::PLAIN_CHUNK_SIZE;
+use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use velmora::rng::FillRandom;
-use velmora_s3_proto::{DecodedUpload, UploadValidator};
+use velmora_s3_proto::PartUploadValidator;
 
 use super::slices::{SliceError, SliceSink};
 use crate::crypto::{ExtentSealer, SealedStream};
-use crate::ingress::{stream_charge, stream_item_charge, Charge, IngressError, UploadLengths};
+use crate::ingress::{
+    part_stream_charge, stream_item_charge, Charge, IngressError, UploadLengths,
+    PART_R2_STREAM_CHUNKS,
+};
 use crate::metrics::Fault;
 use crate::ports::{BlobStore, StreamMeta};
 use crate::types::{Body, BridgeError, ByteStream};
@@ -29,7 +32,7 @@ pub(super) struct StoredPartSlice {
 /// from one R2 write to the next so decoding never restarts mid-part.
 struct PartBody {
     body: Option<ByteStream>,
-    validator: UploadValidator,
+    validator: PartUploadValidator,
     lengths: UploadLengths,
     received: u64,
     incoming: Vec<u8>,
@@ -96,6 +99,24 @@ struct SliceStream {
 }
 
 impl SliceStream {
+    /// Join a few sealed chunks per R2 write so each media chunk does
+    /// not require a separate transfer through the Worker stream adapter.
+    async fn next_batch(&mut self) -> Result<Vec<u8>, SliceError> {
+        let chunks = self
+            .sealer
+            .remaining()
+            .div_ceil(PLAIN_CHUNK_SIZE)
+            .min(PART_R2_STREAM_CHUNKS);
+        if chunks == 1 {
+            return self.next_piece().await;
+        }
+        let mut batch = Vec::with_capacity((chunks * CIPHER_CHUNK_SIZE + HEADER_SIZE) as usize);
+        for _ in 0..chunks {
+            batch.extend_from_slice(&self.next_piece().await?);
+        }
+        Ok(batch)
+    }
+
     async fn next_piece(&mut self) -> Result<Vec<u8>, SliceError> {
         let wanted = self.sealer.remaining().min(PLAIN_CHUNK_SIZE) as usize;
         self.input.read(wanted).await?;
@@ -129,12 +150,12 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
     body: Body,
     lengths: UploadLengths,
     charge: Charge,
-    validator: UploadValidator,
-) -> Result<(Vec<StoredPartSlice>, DecodedUpload), SliceError> {
+    validator: PartUploadValidator,
+) -> Result<(Vec<StoredPartSlice>, [u8; 16]), SliceError> {
     if sink.slice_bytes == 0
         || lengths.decoded.div_ceil(sink.slice_bytes) != sink.ids.len() as u64
         || validator.decoded_length() != lengths.decoded
-        || charge.bytes() < stream_charge(lengths.decoded)
+        || charge.bytes() < part_stream_charge(lengths.decoded)
     {
         return Err(SliceError::Internal);
     }
@@ -176,7 +197,7 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
             let finished = Rc::clone(&finished);
             async move {
                 let mut slice = slice?;
-                match slice.next_piece().await {
+                match slice.next_batch().await {
                     Ok(piece) if !slice.sealer.is_complete() => Some((Ok(piece), Some(slice))),
                     Ok(piece) => {
                         let done = slice.finish();

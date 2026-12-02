@@ -211,7 +211,10 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
     let mut context = Context::from_waker(Waker::noop());
     assert!(uploads.as_mut().poll(&mut context).is_pending());
     assert_eq!(started.get(), 8);
-    assert_eq!(rig.bridge.budget.in_use(), 8 * ingress::STREAM_CHARGE_BYTES);
+    assert_eq!(
+        rig.bridge.budget.in_use(),
+        8 * ingress::PART_STREAM_CHARGE_BYTES
+    );
     assert_eq!(intents(&rig).len(), 48);
 
     drop(uploads);
@@ -255,7 +258,7 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
         assert_eq!(sent.status, 200, "part {n} {mode:?}: {}", sent.text());
         assert_eq!(sent.header("etag"), Some(md5_etag(&bytes).as_str()));
         if i == 0 {
-            assert_eq!(rig.bridge.budget.peak(), ingress::STREAM_CHARGE_BYTES);
+            assert_eq!(rig.bridge.budget.peak(), ingress::PART_STREAM_CHARGE_BYTES);
         }
         assert_eq!(rig.bridge.budget.in_use(), 0);
         etags.push(md5_etag(&bytes));
@@ -652,7 +655,7 @@ async fn every_mode_and_every_cut_of_a_part_reads_back() {
             assert_eq!(sent.header("etag"), Some(etag.as_str()));
             assert_eq!(
                 s.rig.bridge.budget.peak(),
-                ingress::stream_charge(len as u64)
+                ingress::part_stream_charge(len as u64)
             );
             assert_eq!(staged(&s.rig).len(), len.div_ceil(SLICE), "{mode:?} {len}");
             assert!(intents(&s.rig).is_empty());

@@ -80,7 +80,7 @@ pub(crate) fn digest_value(value: &str, size: usize) -> Result<Vec<u8>> {
 struct Digests {
     expected_length: u64,
     length: u64,
-    sha256: Sha256,
+    sha256: Option<Sha256>,
     md5: md5::Context,
     checksum: Option<Running>,
 }
@@ -92,7 +92,9 @@ impl Digests {
             return Err(ErrorCode::InvalidRequest);
         }
         self.length = length.ok_or(ErrorCode::InvalidRequest)?;
-        self.sha256.update(bytes);
+        if let Some(sha256) = &mut self.sha256 {
+            sha256.update(bytes);
+        }
         self.md5.consume(bytes);
         if let Some(c) = &mut self.checksum {
             c.update(bytes);
@@ -128,6 +130,41 @@ pub struct UploadValidator {
 pub struct DecodedUpload {
     length: u64,
     sha256: [u8; 32],
+    md5: [u8; 16],
+    checksum: Option<(ChecksumAlgorithm, String)>,
+}
+
+/// A sliced part records SHA-256 per extent and uses only the whole
+/// part's MD5 for its ETag. Compute a whole-body SHA-256 when SigV4
+/// requires one. Chunk signatures and explicit checksums are still
+/// verified, including a SHA-256 checksum in a header or trailer.
+pub struct PartUploadValidator(UploadValidator);
+
+impl PartUploadValidator {
+    pub fn new(headers: &Headers, verified: &VerifiedRequest, policy: &Policy) -> Result<Self> {
+        let mut validator = UploadValidator::new(headers, verified, policy)?;
+        if validator.payload.is_none() {
+            validator.digests.sha256 = None;
+        }
+        Ok(Self(validator))
+    }
+
+    pub fn decoded_length(&self) -> u64 {
+        self.0.decoded_length()
+    }
+
+    pub fn push_body(&mut self, bytes: &[u8], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
+        self.0.push_body(bytes, sink)
+    }
+
+    pub fn finish(self) -> Result<[u8; 16]> {
+        Ok(self.0.validate()?.md5)
+    }
+}
+
+struct ValidatedUpload {
+    length: u64,
+    sha256: Option<[u8; 32]>,
     md5: [u8; 16],
     checksum: Option<(ChecksumAlgorithm, String)>,
 }
@@ -256,7 +293,7 @@ impl UploadValidator {
             digests: Digests {
                 expected_length,
                 length: 0,
-                sha256: Sha256::new(),
+                sha256: Some(Sha256::new()),
                 md5: md5::Context::new(),
                 checksum: algorithm.map(Running::new),
             },
@@ -310,6 +347,16 @@ impl UploadValidator {
     }
 
     pub fn finish(self) -> Result<DecodedUpload> {
+        let validated = self.validate()?;
+        Ok(DecodedUpload {
+            length: validated.length,
+            sha256: validated.sha256.ok_or(ErrorCode::InternalError)?,
+            md5: validated.md5,
+            checksum: validated.checksum,
+        })
+    }
+
+    fn validate(self) -> Result<ValidatedUpload> {
         if self.failed {
             return Err(ErrorCode::InvalidRequest);
         }
@@ -322,16 +369,16 @@ impl UploadValidator {
         if digests.length != digests.expected_length {
             return Err(ErrorCode::IncompleteBody);
         }
-        let sha256: [u8; 32] = digests.sha256.finalize().into();
+        let sha256: Option<[u8; 32]> = digests.sha256.map(|hash| hash.finalize().into());
         let md5 = digests.md5.finalize().0;
-        if self
-            .payload
-            .as_ref()
-            .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&sha256)))
-            || self
-                .content_md5
+        if self.payload.as_ref().is_some_and(|p| {
+            sha256
                 .as_ref()
-                .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&md5)))
+                .is_none_or(|hash| !bool::from(p.as_slice().ct_eq(hash)))
+        }) || self
+            .content_md5
+            .as_ref()
+            .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&md5)))
         {
             return Err(ErrorCode::BadDigest);
         }
@@ -351,7 +398,7 @@ impl UploadValidator {
             (None, _) => None,
             (Some(_), None) => return Err(ErrorCode::InternalError),
         };
-        Ok(DecodedUpload {
+        Ok(ValidatedUpload {
             length: digests.length,
             sha256,
             md5,

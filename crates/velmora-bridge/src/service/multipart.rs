@@ -45,8 +45,8 @@ use velmora_s3_proto::mutation::{
     UploadMetadata,
 };
 use velmora_s3_proto::{
-    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits, Policy, Target,
-    UploadValidator, VerifiedRequest,
+    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits,
+    PartUploadValidator, Policy, Target, UploadValidator, VerifiedRequest,
 };
 use zeroize::Zeroizing;
 
@@ -56,8 +56,8 @@ use velmora::media::HEADER_SIZE;
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
 use crate::ingress::{
-    body_is_empty, declared_length, read_upload, upload_lengths, Charge, IngressError,
-    SealedUpload, UploadLengths, UploadReadError,
+    body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths, Charge,
+    IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::keepalive::{Deferred, XML_DECLARATION};
@@ -953,12 +953,12 @@ where
     if held.saturating_add(count as u64) > u64::from(limit) {
         return Err(too_many_extents(limit).into());
     }
-    let validator = UploadValidator::new(&a.headers, &a.verified, &a.policy)?;
+    let validator = PartUploadValidator::new(&a.headers, &a.verified, &a.policy)?;
     // Seal and store one slice at a time in bounded chunks. Nothing of
     // the body is read before the window is charged and the intents exist.
     let charge = bridge
         .budget
-        .charge_stream(lengths.decoded)
+        .charge(part_stream_charge(lengths.decoded))
         .await
         .inspect_err(observed.on_error(Stage::Budget))?;
 
@@ -1006,7 +1006,7 @@ where
         slice_bytes,
         rng: &mut rng,
     };
-    let (stored, decoded) = match store_part_slices(sink, body, lengths, charge, validator).await {
+    let (stored, part_md5) = match store_part_slices(sink, body, lengths, charge, validator).await {
         Ok(stored) => stored,
         Err(e) => {
             give_up().await;
@@ -1029,7 +1029,7 @@ where
     let now = bridge.clock.now();
     // The ETag of a part is the MD5 of its whole body, whatever the
     // number of extents it is stored in.
-    let etag = format!("\"{}\"", hex(decoded.md5()));
+    let etag = format!("\"{}\"", hex(&part_md5));
     let extents: Vec<ExtentRow> = ids
         .iter()
         .zip(stored)

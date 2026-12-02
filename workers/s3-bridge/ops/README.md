@@ -1292,8 +1292,8 @@ payload per part on average, plus any framing.
 - The request raises the rollback stamp before it writes its recovery
   record, and once more after the commit. If the first raise fails, it
   answers 503 `SlowDown` and publishes nothing.
-- An UploadPart streams each sliced extent to `SAFETY` in media chunks.
-  Its admission charge is about 512 KiB, as for a one-extent upload.
+- An UploadPart streams each sliced extent to `SAFETY` in batches of
+  media chunks. Its admission charge is about 1 MiB regardless of slice size.
   The R2 size and MD5 must agree with the sealed stream before the
   extent can be committed, and the catalogue stores its ciphertext
   SHA-256 for recovery and verification. A sliced PutObject charges for
