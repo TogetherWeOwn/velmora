@@ -2866,3 +2866,57 @@ async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     assert!(resp.body == body[from..=to]);
     assert!(!hot.has_cache(x) && !hot.has_safety(x));
 }
+
+/// A Usenet read served without a fill is a miss to the controller, not
+/// an R2 hit: it records its ghost and queues no hit flush.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
+    use std::cell::RefCell;
+    use velmora_bridge::config::{ColdFill, HotCtlMode, COLD_FILL_REREAD_MS};
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = HotCtlMode::Shadow;
+        cfg.cold_fill = ColdFill::Reread;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let x = hot.released("miss").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    let req = hot
+        .signer
+        .sign(
+            hot.rig.now(),
+            Method::Get,
+            &path(BUCKET, "miss"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+        .into_request();
+    let resp = Resp::collect(
+        Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_hit_flush(req, &mut Default::default(), Some(spawner))
+            .await,
+    )
+    .await;
+    resp.expect(200);
+    assert!(resp.body == Hot::body("miss"));
+    assert!(!hot.has_cache(&x));
+    assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
+    // The miss is recorded by reuse age, as before a fill.
+    assert_eq!(
+        hot.bridge()
+            .catalog
+            .hot_ctl_load(&["hotg_48h"])
+            .await
+            .unwrap(),
+        vec![Some(x.cipher_size as i64)]
+    );
+}

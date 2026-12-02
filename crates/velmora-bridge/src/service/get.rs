@@ -885,6 +885,8 @@ type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
+    /// Read from Usenet and served without an R2 fill.
+    Cold((Vec<u8>, Charge)),
     Fill(LocalBoxFuture<'a, Item>),
 }
 
@@ -1139,6 +1141,10 @@ async fn relay<C, B, N, J, K, T>(
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
                 match cold.prepare(&bucket, piece, first).await {
                     Ok(Prepared::Warm(held)) => (Ok(held), false),
+                    Ok(Prepared::Cold(held)) => {
+                        read_from_usenet = true;
+                        (Ok(held), true)
+                    }
                     Ok(Prepared::Fill(fill)) => {
                         read_from_usenet = true;
                         match (timer, todo.get(at + 1)) {
@@ -1272,6 +1278,7 @@ where
         cold.mid = true;
         let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
+            Ok(Prepared::Cold(held)) => (Ok(held), true),
             Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
             Err(error) => (Err(error), false),
         };
@@ -1495,7 +1502,7 @@ where
     let mut cold = Cold::new(bridge);
     cold.fill_always = fill_always;
     let item = match cold.prepare(bucket, piece, first_eligible_at).await {
-        Ok(Prepared::Warm(held)) => Ok(held),
+        Ok(Prepared::Warm(held) | Prepared::Cold(held)) => Ok(held),
         Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
         Err(error) => Err(error),
     };
@@ -1885,11 +1892,21 @@ where
         let plain = open(&bridge.kek, bucket, piece, span.start, src)
             .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
         drop(cipher);
-        let held = retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+        // Keep the part of the working charge that covers the plaintext:
+        // no new admission, which live input may have overcommitted.
+        let keep = plain.len() as u64;
+        let held = if work.bytes() >= keep {
+            let mut work = work;
+            drop(work.split_off(work.bytes() - keep));
+            (plain, work)
+        } else {
+            retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
+        };
         if self.measure {
             let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
             match bridge.budget.sleeper() {
-                Some(sleep) => bounded(Some(sleep), COLD_FILL_MS, ghost)
+                Some(sleep) => self
+                    .wait(bounded(Some(sleep), COLD_FILL_MS, ghost))
                     .await
                     .and_then(Result::ok),
                 None => ghost.now_or_never().and_then(Result::ok),
@@ -1897,13 +1914,13 @@ where
             .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
         }
         // Best effort: a stalled stamp never costs the read.
-        bounded(
+        let stamp = bounded(
             bridge.budget.sleeper(),
             ADMIT_WAIT_MS,
             stamp_read(bridge, &extent.id, false),
-        )
-        .await;
-        Ok(Prepared::Warm(held))
+        );
+        self.wait(stamp).await;
+        Ok(Prepared::Cold(held))
     }
 
     async fn prepare_cold<'p>(
@@ -2080,7 +2097,9 @@ where
                 Ok(ColdFetch::Filled(cipher)) => {
                     // Decided while the working charge still covers the
                     // ciphertext, and outside the fill's deadline.
-                    if !(self.fill_always || admit_fill(bridge, extent).await) {
+                    // Through `wait`: the open connections never outlive
+                    // their permits while the catalogue answers.
+                    if !(self.fill_always || self.wait(admit_fill(bridge, extent)).await) {
                         return self.serve_unfilled(bucket, piece, span, cipher, work).await;
                     }
                     // Another operation can overcommit with live input.
