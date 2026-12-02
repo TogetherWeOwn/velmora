@@ -198,8 +198,8 @@ where
     }
 }
 
-/// How long a cold read waits for its fill decision or its read stamp,
-/// well inside [`COLD_FILL_MS`].
+/// How long a cold read waits for its fill decision or its read stamp.
+/// Neither runs under the fill's own deadline ([`COLD_FILL_MS`]).
 const ADMIT_WAIT_MS: u32 = 2_000;
 
 /// `f`'s output, or `None` if it takes over `ms` where there is a timer.
@@ -1858,6 +1858,54 @@ where
         }
     }
 
+    /// Serves `piece` from a verified cold read without writing it to R2:
+    /// the reader checked `cipher` against the extent's SHA-256, and
+    /// `open` authenticates every chunk served, as on a readback. The
+    /// working charge `work` covers the ciphertext until it is swapped for
+    /// the plaintext. Then the miss is recorded, as before a fill, and the
+    /// read is stamped so that the next one within the window fills.
+    async fn serve_unfilled<'p>(
+        &mut self,
+        bucket: &'p Bucket,
+        piece: &'p Piece,
+        span: ByteSpan,
+        cipher: Vec<u8>,
+        work: Charge,
+    ) -> core::result::Result<Prepared<'p>, ReadFail>
+    where
+        'b: 'p,
+    {
+        let bridge = self.bridge;
+        let extent = &piece.extent;
+        let src = usize::try_from(span.start)
+            .ok()
+            .zip(usize::try_from(span.start + span.len).ok())
+            .and_then(|(from, to)| cipher.get(from..to))
+            .ok_or(ReadFail::Internal(Stage::Plan, None))?;
+        let plain = open(&bridge.kek, bucket, piece, span.start, src)
+            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+        drop(cipher);
+        let held = retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?;
+        if self.measure {
+            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
+            match bridge.budget.sleeper() {
+                Some(sleep) => bounded(Some(sleep), COLD_FILL_MS, ghost)
+                    .await
+                    .and_then(Result::ok),
+                None => ghost.now_or_never().and_then(Result::ok),
+            }
+            .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
+        }
+        // Best effort: a stalled stamp never costs the read.
+        bounded(
+            bridge.budget.sleeper(),
+            ADMIT_WAIT_MS,
+            stamp_read(bridge, &extent.id, false),
+        )
+        .await;
+        Ok(Prepared::Warm(held))
+    }
+
     async fn prepare_cold<'p>(
         &mut self,
         bucket: &'p Bucket,
@@ -2030,6 +2078,11 @@ where
             rebuild = rebuild.max(shortfall);
             wait_stage = match read {
                 Ok(ColdFetch::Filled(cipher)) => {
+                    // Decided while the working charge still covers the
+                    // ciphertext, and outside the fill's deadline.
+                    if !(self.fill_always || admit_fill(bridge, extent).await) {
+                        return self.serve_unfilled(bucket, piece, span, cipher, work).await;
+                    }
                     // Another operation can overcommit with live input.
                     // Revalidate admission for the store's copy before
                     // starting an R2 write.
@@ -2039,7 +2092,6 @@ where
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
                     let measure = self.measure;
-                    let fill_always = self.fill_always;
                     // One record per extent: a later attempt never forgets
                     // what an earlier one sent or stored.
                     let wrote = Rc::clone(
@@ -2056,30 +2108,6 @@ where
                                 None => ghost.now_or_never().and_then(Result::ok),
                             }
                             .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
-                        }
-                        if !(fill_always || admit_fill(bridge, extent).await) {
-                            // The reader verified `cipher` against the
-                            // extent's SHA-256 and `open` authenticates
-                            // every chunk served, as on a readback.
-                            let src = usize::try_from(span.start)
-                                .ok()
-                                .zip(usize::try_from(span.start + span.len).ok())
-                                .and_then(|(from, to)| cipher.get(from..to))
-                                .ok_or(ReadFail::Internal(Stage::Plan, None))?;
-                            let plain = open(&bridge.kek, bucket, piece, span.start, src)
-                                .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
-                            drop(cipher);
-                            let held = retain(&room, charge, plain)
-                                .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
-                            // The next read within the window fills. Best
-                            // effort: a stalled stamp never costs the read.
-                            bounded(
-                                bridge.budget.sleeper(),
-                                ADMIT_WAIT_MS,
-                                stamp_read(bridge, &extent.id, false),
-                            )
-                            .await;
-                            return Ok(held);
                         }
                         let store = Spent::time(
                             &bridge.clock,
