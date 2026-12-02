@@ -25,6 +25,7 @@ pub mod mutation;
 mod read;
 pub mod sign;
 mod upload;
+mod upload_sha256;
 mod wire;
 
 pub use auth::{verify, AuthMode, Authority, Credential, VerifiedRequest, SINGLE_VALUE_HEADERS};
@@ -33,6 +34,7 @@ pub use read::{plan_read, ByteRange, Conditions, ObjectMetadata, ReadPlan, Store
 pub use upload::{
     is_aws_chunked, ChecksumAlgorithm, DecodedUpload, PartUploadValidator, UploadValidator,
 };
+pub use upload_sha256::UploadSha256;
 pub use wire::{
     canonical_request, storable_key, HeaderRefusal, Headers, Target, IGNORED_HEADERS, MAX_KEY_BYTES,
 };

@@ -5,12 +5,11 @@
 // `decoded_length`/`chunked` accessors.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::checksum::Running;
 use super::chunked::{ChunkedDecoder, Streaming};
-use super::{decimal, unhex, ErrorCode, Headers, Policy, Result, VerifiedRequest};
+use super::{decimal, unhex, ErrorCode, Headers, Policy, Result, UploadSha256, VerifiedRequest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChecksumAlgorithm {
@@ -80,7 +79,7 @@ pub(crate) fn digest_value(value: &str, size: usize) -> Result<Vec<u8>> {
 struct Digests {
     expected_length: u64,
     length: u64,
-    sha256: Option<Sha256>,
+    sha256: Option<UploadSha256>,
     md5: md5::Context,
     checksum: Option<Running>,
     checksum_algorithm: Option<ChecksumAlgorithm>,
@@ -94,7 +93,7 @@ impl Digests {
         }
         self.length = length.ok_or(ErrorCode::InvalidRequest)?;
         if let Some(sha256) = &mut self.sha256 {
-            sha256.update(bytes);
+            sha256.update(bytes)?;
         }
         self.md5.consume(bytes);
         if let Some(c) = &mut self.checksum {
@@ -294,7 +293,7 @@ impl UploadValidator {
             digests: Digests {
                 expected_length,
                 length: 0,
-                sha256: Some(Sha256::new()),
+                sha256: Some(UploadSha256::new()?),
                 md5: md5::Context::new(),
                 // The SHA-256 checksum and the payload digest cover the
                 // same decoded bytes. One state serves both comparisons.
@@ -393,7 +392,7 @@ impl UploadValidator {
         if digests.length != digests.expected_length {
             return Err(ErrorCode::IncompleteBody);
         }
-        let sha256: Option<[u8; 32]> = digests.sha256.map(|hash| hash.finalize().into());
+        let sha256 = digests.sha256.map(UploadSha256::finish).transpose()?;
         let md5 = digests.md5.finalize().0;
         if self.payload.as_ref().is_some_and(|p| {
             sha256

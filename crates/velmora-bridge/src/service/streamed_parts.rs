@@ -6,10 +6,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures_util::{stream, StreamExt};
-use sha2::{Digest, Sha256};
 use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use velmora::rng::FillRandom;
-use velmora_s3_proto::PartUploadValidator;
+use velmora_s3_proto::{PartUploadValidator, UploadSha256};
 
 use super::slices::{SliceError, SliceSink};
 use crate::crypto::{ExtentSealer, SealedStream};
@@ -95,7 +94,7 @@ struct SliceStream {
     sealer: ExtentSealer,
     plain_size: u64,
     plain_md5: md5::Context,
-    plain_sha256: Sha256,
+    plain_sha256: UploadSha256,
 }
 
 impl SliceStream {
@@ -125,7 +124,9 @@ impl SliceStream {
             return Err(IngressError::IncompleteBody.into());
         }
         self.plain_md5.consume(plain);
-        self.plain_sha256.update(plain);
+        self.plain_sha256
+            .update(plain)
+            .map_err(|_| SliceError::Internal)?;
         self.sealer
             .seal_next(plain)
             .map_err(|_| SliceError::Internal)
@@ -138,7 +139,10 @@ impl SliceStream {
             StoredPartSlice {
                 plain_size: self.plain_size,
                 plain_md5: self.plain_md5.finalize().0,
-                plain_sha256: self.plain_sha256.finalize().into(),
+                plain_sha256: self
+                    .plain_sha256
+                    .finish()
+                    .map_err(|_| SliceError::Internal)?,
                 sealed,
             },
         ))
@@ -185,7 +189,7 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
             sealer,
             plain_size,
             plain_md5: md5::Context::new(),
-            plain_sha256: Sha256::new(),
+            plain_sha256: UploadSha256::new().map_err(|_| SliceError::Internal)?,
         };
 
         // Move the input back to the handler once the final piece is
