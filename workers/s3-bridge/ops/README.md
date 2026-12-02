@@ -1582,7 +1582,8 @@ public AbortMultipartUpload answers `SlowDown` in restore maintenance,
 and a client that completes the upload once writes are open would get
 an object whose bytes are gone. As the migration role, in one
 transaction per upload (`<id>` the upload id, `<now>` the time in Unix
-milliseconds), run the batch the abort runs:
+milliseconds), run the batch the abort runs. Each statement acts only
+while the upload is still open, so running it again changes nothing:
 
 ```
 BEGIN;
@@ -1593,8 +1594,10 @@ INSERT INTO gc(extent_id, action, due_at)
   JOIN extents e ON e.id = p.extent_id
   CROSS JOIN (SELECT 'delete_safety' AS action, <now> AS due_at
               UNION ALL SELECT 'shred_key', <now> + 86400000) a
-  WHERE e.state = 'staged';
-DELETE FROM upload_part_extents WHERE upload_id = '<id>';
+  WHERE e.state = 'staged'
+    AND EXISTS (SELECT 1 FROM uploads WHERE id = '<id>' AND state = 'open');
+DELETE FROM upload_part_extents WHERE upload_id = '<id>'
+  AND EXISTS (SELECT 1 FROM uploads WHERE id = '<id>' AND state = 'open');
 UPDATE uploads SET state = 'aborted', revision = revision + 1
   WHERE id = '<id>' AND state = 'open';
 COMMIT;

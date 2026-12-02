@@ -1056,8 +1056,10 @@ fn operator_abort(upload: &str, now: UnixMs) -> String {
            JOIN extents e ON e.id = p.extent_id \
            CROSS JOIN (SELECT 'delete_safety' AS action, {now} AS due_at \
                        UNION ALL SELECT 'shred_key', {shred}) a \
-           WHERE e.state = 'staged'; \
-         DELETE FROM upload_part_extents WHERE upload_id = '{upload}'; \
+           WHERE e.state = 'staged' \
+             AND EXISTS (SELECT 1 FROM uploads WHERE id = '{upload}' AND state = 'open'); \
+         DELETE FROM upload_part_extents WHERE upload_id = '{upload}' \
+           AND EXISTS (SELECT 1 FROM uploads WHERE id = '{upload}' AND state = 'open'); \
          UPDATE uploads SET state = 'aborted', revision = revision + 1 \
            WHERE id = '{upload}' AND state = 'open';",
         now = now.0,
@@ -1134,6 +1136,11 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     // The operator aborts the open upload; its part is dropped now.
     t.sql(&operator_abort(&o, t.now()));
     assert_eq!(replay_held_counts(&t).await, (7, 0, Vec::new()));
+    // Run again, it changes nothing.
+    let rows = "SELECT COUNT(*) FROM gc";
+    let queued = t.count(rows);
+    t.sql(&operator_abort(&o, t.now()));
+    assert_eq!(t.count(rows), queued);
 
     // A mark on the key of the aborted upload: its parts could be named
     // by a record a replay may publish, so they count as missing.
