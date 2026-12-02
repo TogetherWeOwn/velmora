@@ -83,6 +83,7 @@ struct Digests {
     sha256: Option<Sha256>,
     md5: md5::Context,
     checksum: Option<Running>,
+    checksum_algorithm: Option<ChecksumAlgorithm>,
 }
 
 impl Digests {
@@ -125,13 +126,22 @@ pub struct UploadValidator {
     failed: bool,
 }
 
+type UploadChecksum = (ChecksumAlgorithm, String);
+
 /// A validation receipt, not proof of encryption, durability or archival success.
 #[derive(Clone, Debug)]
 pub struct DecodedUpload {
     length: u64,
     sha256: [u8; 32],
     md5: [u8; 16],
-    checksum: Option<(ChecksumAlgorithm, String)>,
+    checksum: Option<UploadChecksum>,
+}
+
+struct ValidatedUpload {
+    length: u64,
+    sha256: Option<[u8; 32]>,
+    md5: [u8; 16],
+    checksum: Option<UploadChecksum>,
 }
 
 /// A sliced part records SHA-256 per extent and uses only the whole
@@ -143,9 +153,7 @@ pub struct PartUploadValidator(UploadValidator);
 impl PartUploadValidator {
     pub fn new(headers: &Headers, verified: &VerifiedRequest, policy: &Policy) -> Result<Self> {
         let mut validator = UploadValidator::new(headers, verified, policy)?;
-        if validator.payload.is_none() {
-            validator.digests.sha256 = None;
-        }
+        validator.skip_unrequested_sha256();
         Ok(Self(validator))
     }
 
@@ -160,13 +168,6 @@ impl PartUploadValidator {
     pub fn finish(self) -> Result<[u8; 16]> {
         Ok(self.0.validate()?.md5)
     }
-}
-
-struct ValidatedUpload {
-    length: u64,
-    sha256: Option<[u8; 32]>,
-    md5: [u8; 16],
-    checksum: Option<(ChecksumAlgorithm, String)>,
 }
 
 impl DecodedUpload {
@@ -295,7 +296,12 @@ impl UploadValidator {
                 length: 0,
                 sha256: Some(Sha256::new()),
                 md5: md5::Context::new(),
-                checksum: algorithm.map(Running::new),
+                // The SHA-256 checksum and the payload digest cover the
+                // same decoded bytes. One state serves both comparisons.
+                checksum: algorithm
+                    .filter(|a| *a != ChecksumAlgorithm::Sha256)
+                    .map(Running::new),
+                checksum_algorithm: algorithm,
             },
             payload,
             content_md5,
@@ -313,6 +319,17 @@ impl UploadValidator {
     /// `true` when the body is aws-chunked encoded.
     pub fn chunked(&self) -> bool {
         self.decoder.is_some()
+    }
+
+    /// Skip the whole-object SHA-256 when the caller stores independent
+    /// extent hashes and the request has no whole-object SHA-256 to check.
+    /// The caller must take the result through `finish_metadata`.
+    pub fn skip_unrequested_sha256(&mut self) {
+        if self.payload.is_none()
+            && self.digests.checksum_algorithm != Some(ChecksumAlgorithm::Sha256)
+        {
+            self.digests.sha256 = None;
+        }
     }
 
     /// Feeds decoded bytes of an identity-framed body.
@@ -356,6 +373,13 @@ impl UploadValidator {
         })
     }
 
+    /// Verify the request and return the metadata needed to publish a
+    /// sliced object, whose SHA-256 digests are recorded on its extents.
+    pub fn finish_metadata(self) -> Result<([u8; 16], Option<UploadChecksum>)> {
+        let output = self.validate()?;
+        Ok((output.md5, output.checksum))
+    }
+
     fn validate(self) -> Result<ValidatedUpload> {
         if self.failed {
             return Err(ErrorCode::InvalidRequest);
@@ -388,6 +412,13 @@ impl UploadValidator {
             (None, None) => None,
         };
         let checksum = match (expected, digests.checksum) {
+            (Some((ChecksumAlgorithm::Sha256, expected)), None) => {
+                let actual = sha256.as_ref().ok_or(ErrorCode::InternalError)?;
+                if !bool::from(expected.as_slice().ct_eq(actual)) {
+                    return Err(ErrorCode::BadDigest);
+                }
+                Some((ChecksumAlgorithm::Sha256, STANDARD.encode(actual)))
+            }
             (Some((algorithm, expected)), Some(running)) => {
                 let actual = running.finish();
                 if !bool::from(expected.ct_eq(&actual)) {

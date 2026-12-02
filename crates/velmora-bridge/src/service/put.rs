@@ -108,9 +108,10 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         upload_lengths(&req.headers, bridge.cfg.max_put_bytes).map_err(|e| e.response())?;
     let len = lengths.decoded;
     observed.record_size(len);
-    let validator = UploadValidator::new(&authed.headers, &authed.verified, &authed.policy)
+    let mut validator = UploadValidator::new(&authed.headers, &authed.verified, &authed.policy)
         .map_err(s3_error)?;
     if len > bridge.cfg.max_extent_bytes {
+        validator.skip_unrequested_sha256();
         let upload = SlicedUpload {
             bucket,
             key,
@@ -435,8 +436,8 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     // The signature of the last chunk, the trailer, the digests and the
     // length are only known here: until this passes the slices are those
     // of a body nobody vouched for.
-    let decoded = match validator.finish() {
-        Ok(decoded) => decoded,
+    let (md5, checksum) = match validator.finish_metadata() {
+        Ok(metadata) => metadata,
         Err(e) => {
             give_up(bridge, &write).await;
             return Err(s3_error(e));
@@ -456,8 +457,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     let generation_id = GenerationId::mint(now, generation_rand);
     // The ETag of a PutObject is the MD5 of its whole body, whatever the
     // number of extents it is stored in.
-    let etag = format!("\"{}\"", hex(decoded.md5()));
-    let checksum = decoded.checksum().cloned();
+    let etag = format!("\"{}\"", hex(&md5));
     let (content_json, user_meta_json) = metadata_json(&metadata);
 
     let mut extents = Vec::with_capacity(count);

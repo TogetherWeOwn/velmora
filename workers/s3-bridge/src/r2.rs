@@ -257,14 +257,14 @@ async fn fill_body_with_capacity<R: BodyReads>(
 }
 
 /// Largest single read asked of R2, and so the most the runtime buffer
-/// holds. R2 fills about 64 KiB per read whatever the size (up to about
-/// 400 KiB measured), so 256 KiB loses nothing.
+/// holds. The reader fills at most this much before handing the
+/// buffer back to Wasm.
 const MAX_READ: u64 = 256 * 1024;
 
 /// A body read with a BYOB reader into one runtime buffer that every read
 /// reuses. The default reader hands R2 bodies out in 4 KiB chunks, each a
-/// new array that is copied twice on its way into the body; a BYOB read is
-/// about 64 KiB, copied once, into its place in the body.
+/// new array that is copied twice on its way into the body. Batched BYOB
+/// reads copy once, directly into their place in the body.
 struct ByobReads {
     reader: ByobReader,
     /// The runtime buffer; a read transfers it and hands it back.
@@ -279,8 +279,12 @@ extern "C" {
     type ByobReader;
     #[wasm_bindgen(method, catch, js_name = getReader)]
     fn byob_reader(this: &ByteBody, options: &Object) -> std::result::Result<ByobReader, JsValue>;
-    #[wasm_bindgen(method, catch)]
-    fn read(this: &ByobReader, view: &Uint8Array) -> std::result::Result<Promise, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = readAtLeast)]
+    fn read_at_least(
+        this: &ByobReader,
+        min_bytes: u32,
+        view: &Uint8Array,
+    ) -> std::result::Result<Promise, JsValue>;
     /// What a read resolves to.
     type ReadResult;
     #[wasm_bindgen(method, getter)]
@@ -315,7 +319,10 @@ impl BodyReads for ByobReads {
         let buffer = self.buffer.take().ok_or(BodyError::Read)?;
         let want = buffer.byte_length().min(dst.len() as u32);
         let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, want);
-        let promise = self.reader.read(&view).map_err(|_| BodyError::Read)?;
+        let promise = self
+            .reader
+            .read_at_least(want, &view)
+            .map_err(|_| BodyError::Read)?;
         let result: ReadResult = JsFuture::from(promise)
             .await
             .map_err(|_| BodyError::Read)?
@@ -329,7 +336,7 @@ impl BodyReads for ByobReads {
             return Ok(0);
         }
         let n = filled.length() as usize;
-        if n > dst.len() {
+        if n == 0 || n > dst.len() {
             return Err(BodyError::Read);
         }
         filled.copy_to(&mut dst[..n]);
