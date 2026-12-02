@@ -39,7 +39,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use velmora::media::{CIPHER_CHUNK_SIZE, PLAIN_CHUNK_SIZE};
+use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use velmora_s3_proto::{is_aws_chunked, DecodedUpload, ErrorCode, UploadValidator};
 
 use crate::config::BridgeConfig;
@@ -90,6 +90,23 @@ pub const STREAM_ITEM_ALLOWANCE: u64 = 2 * PLAIN_CHUNK_SIZE;
 // may hold (1.5 bytes per byte charged).
 const _: () =
     assert!(6 * CIPHER_CHUNK_SIZE + 2 * STREAM_ITEM_ALLOWANCE <= STREAM_CHARGE_BYTES / 2 * 3);
+
+/// A sliced UploadPart batches four media chunks per R2 stream item. Its
+/// window covers the current item, its copy and up to two queued items,
+/// plus input and working storage for one media chunk.
+pub const PART_STREAM_CHARGE_BYTES: u64 = 2 * STREAM_CHARGE_BYTES;
+pub(crate) const PART_R2_STREAM_CHUNKS: u64 = 4;
+const _: () = assert!(
+    4 * (PART_R2_STREAM_CHUNKS * CIPHER_CHUNK_SIZE + HEADER_SIZE)
+        + 2 * STREAM_ITEM_ALLOWANCE
+        + 2 * CIPHER_CHUNK_SIZE
+        <= PART_STREAM_CHARGE_BYTES / 2 * 3
+);
+
+/// Bytes charged for a sliced part of `declared_len` bytes.
+pub fn part_stream_charge(declared_len: u64) -> u64 {
+    declared_len.saturating_mul(2).min(PART_STREAM_CHARGE_BYTES)
+}
 
 /// Longest accepted `Content-Length` value (digits). `u64::MAX` has 20.
 const MAX_LENGTH_DIGITS: usize = 20;

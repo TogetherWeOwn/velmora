@@ -45,8 +45,8 @@ use velmora_s3_proto::mutation::{
     UploadMetadata,
 };
 use velmora_s3_proto::{
-    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits, Policy, Target,
-    UploadValidator, VerifiedRequest,
+    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits,
+    PartUploadValidator, Policy, Target, UploadValidator, VerifiedRequest,
 };
 use zeroize::Zeroizing;
 
@@ -56,8 +56,8 @@ use velmora::media::HEADER_SIZE;
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
 use crate::ingress::{
-    body_is_empty, declared_length, read_upload, upload_lengths, Charge, IngressError,
-    SealedUpload, UploadLengths, UploadReadError,
+    body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths, Charge,
+    IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::keepalive::{Deferred, XML_DECLARATION};
@@ -73,7 +73,8 @@ use crate::service::common::{
     restore_gate_observed, send_post_jobs, signed_host, store_streamed, writes_refused,
     REGION_ALIASES,
 };
-use crate::service::slices::{store_slices, SliceError, SliceSink};
+use crate::service::slices::{SliceError, SliceSink};
+use crate::service::streamed_parts::store_part_slices;
 use crate::types::{
     Body, BridgeError, Bucket, CompleteUpload, CompleteUploadParts, ExtentId, ExtentPlacement,
     ExtentRow, ExtentState, GenerationRow, GenerationState, KeyStatus, PartExtent, PartPlacement,
@@ -952,12 +953,12 @@ where
     if held.saturating_add(count as u64) > u64::from(limit) {
         return Err(too_many_extents(limit).into());
     }
-    let mut validator = UploadValidator::new(&a.headers, &a.verified, &a.policy)?;
-    // One slice of plaintext and one of ciphertext are held at a time,
-    // whatever the length of the part. Nothing is read before this.
+    let validator = PartUploadValidator::new(&a.headers, &a.verified, &a.policy)?;
+    // Seal and store one slice at a time in bounded chunks. Nothing of
+    // the body is read before the window is charged and the intents exist.
     let charge = bridge
         .budget
-        .charge_body(slice_bytes)
+        .charge(part_stream_charge(lengths.decoded))
         .await
         .inspect_err(observed.on_error(Stage::Budget))?;
 
@@ -1005,7 +1006,7 @@ where
         slice_bytes,
         rng: &mut rng,
     };
-    let stored = match store_slices(sink, body, lengths, &charge, &mut validator).await {
+    let (stored, part_md5) = match store_part_slices(sink, body, lengths, charge, validator).await {
         Ok(stored) => stored,
         Err(e) => {
             give_up().await;
@@ -1020,17 +1021,6 @@ where
             });
         }
     };
-    // The signature of the last chunk, the trailer, the digests and the
-    // length are only known here: until this passes the slices are those
-    // of a body nobody vouched for.
-    let decoded = match validator.finish() {
-        Ok(decoded) => decoded,
-        Err(e) => {
-            give_up().await;
-            return Err(e.into());
-        }
-    };
-    drop(charge);
     if stored.len() != count {
         give_up().await;
         return Err(Fail::Internal);
@@ -1039,7 +1029,7 @@ where
     let now = bridge.clock.now();
     // The ETag of a part is the MD5 of its whole body, whatever the
     // number of extents it is stored in.
-    let etag = format!("\"{}\"", hex(decoded.md5()));
+    let etag = format!("\"{}\"", hex(&part_md5));
     let extents: Vec<ExtentRow> = ids
         .iter()
         .zip(stored)
@@ -1051,12 +1041,12 @@ where
             seq: None,
             plain_offset: None,
             plain_size: slice.plain_size,
-            cipher_size: slice.cipher_size,
+            cipher_size: slice.sealed.cipher_size,
             media_header: slice.sealed.media_header.to_vec(),
             key_mode: KEY_MODE_RANDOM,
             wrapped_file_key: Some(slice.sealed.wrapped_file_key.to_vec()),
-            plain_md5: slice.sealed.plain_md5,
-            plain_sha256: slice.sealed.plain_sha256,
+            plain_md5: slice.plain_md5,
+            plain_sha256: slice.plain_sha256,
             cipher_sha256: slice.sealed.cipher_sha256,
             safety_state: SafetyState::Held,
             article_count: None,
