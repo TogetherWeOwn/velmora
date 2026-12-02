@@ -227,16 +227,21 @@ impl ReadFail {
     }
 
     /// The error that ends a body stream already in flight.
-    fn stream_error(&self) -> BridgeError {
-        match self {
-            ReadFail::Busy(_) | ReadFail::ColdBusy(_) => {
-                BridgeError::Invalid("read interrupted: busy")
-            }
-            ReadFail::Unavailable(_) | ReadFail::ColdUnavailable(_) => {
-                BridgeError::Invalid("read interrupted: extent unavailable")
-            }
-            ReadFail::Internal(..) => BridgeError::Invalid("read interrupted"),
+    fn stream_error(&self, activity: Option<&download::ReadActivity>) -> BridgeError {
+        let (kind, message) = match *self {
+            Self::Busy(_) => ("Busy", "read interrupted: busy"),
+            Self::ColdBusy(_) => ("ColdBusy", "read interrupted: busy"),
+            Self::Unavailable(_) => ("Unavailable", "read interrupted: extent unavailable"),
+            Self::ColdUnavailable(_) => ("ColdUnavailable", "read interrupted: extent unavailable"),
+            Self::Internal(_, fault) => (
+                fault.map_or("Internal", |fault| fault.variant()),
+                "read interrupted",
+            ),
+        };
+        if let Some(activity) = activity {
+            activity.body_error(self.stage(), kind);
         }
+        BridgeError::Invalid(message)
     }
 }
 
@@ -747,6 +752,7 @@ async fn body<
     let bridge = Rc::clone(bridge);
     let spawner = bridge.budget.spawner().cloned();
     let activity = download::current();
+    let body_activity = activity.clone();
     let mut items = driven(spawner.as_ref(), move |out| {
         download::scoped(
             activity,
@@ -785,7 +791,7 @@ async fn body<
                     }
                 }
                 item.map(|(bytes, _charge)| bytes)
-                    .map_err(|fail| fail.stream_error())
+                    .map_err(|fail| fail.stream_error(body_activity.as_deref()))
             })
             .boxed_local(),
     ))

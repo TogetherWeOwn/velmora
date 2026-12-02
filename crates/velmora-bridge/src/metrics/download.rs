@@ -6,7 +6,7 @@ use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::Rc;
 
-use super::Point;
+use super::{FailureStage, Point};
 
 #[derive(Clone, Copy)]
 pub enum Tier {
@@ -192,6 +192,18 @@ impl Drop for ReadActivity {
             blobs: vec!["get.r2.v1", self.source],
             colo: "-".into(),
             doubles: values.into_iter().map(|n| n as f64).collect(),
+            failure: None,
+        });
+    }
+}
+
+impl ReadActivity {
+    pub(crate) fn body_error(&self, stage: FailureStage, kind: &'static str) {
+        (self.write)(&Point {
+            index: "get.body_error.v1",
+            blobs: vec!["get.body_error.v1", self.source, stage.code(), kind],
+            colo: "-".into(),
+            doubles: vec![],
             failure: None,
         });
     }
