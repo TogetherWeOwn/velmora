@@ -1128,6 +1128,7 @@ jobs:
           RECOVERY_COPY_PARALLEL_FRESH: ${{ vars.RECOVERY_COPY_PARALLEL_FRESH }}
           VELMORA_VERIFY_MODE: ${{ vars.VELMORA_VERIFY_MODE }}
           VELMORA_RECORD_LAYOUT: ${{ vars.VELMORA_RECORD_LAYOUT }}
+          VELMORA_LARGE_OBJECT_PROFILE: ${{ vars.VELMORA_LARGE_OBJECT_PROFILE }}
           VELMORA_RELEASE_AT_VERIFY: ${{ vars.VELMORA_RELEASE_AT_VERIFY }}
           VELMORA_SCRUB: ${{ vars.VELMORA_SCRUB }}
           VELMORA_EVICTION: ${{ vars.VELMORA_EVICTION }}
@@ -1180,6 +1181,14 @@ jobs:
           layout = os.environ.get("VELMORA_RECORD_LAYOUT", "") or "flat"
           if layout not in ("flat", "tenant"):
               sys.exit("VELMORA_RECORD_LAYOUT must be unset, flat or tenant")
+          # An unset choice keeps the shipped file and Worker defaults.
+          profile = os.environ.get("VELMORA_LARGE_OBJECT_PROFILE", "")
+          large_objects = {
+              "256-gib": ("103809024", "32768"),
+              "1-tib": ("134217728", "140000"),
+          }
+          if profile and profile not in large_objects:
+              sys.exit("VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib or 1-tib")
           release = os.environ.get("VELMORA_RELEASE_AT_VERIFY", "") or "off"
           if release not in ("off", "on"):
               sys.exit("VELMORA_RELEASE_AT_VERIFY must be unset, off or on")
@@ -1303,6 +1312,15 @@ jobs:
               sys.exit("the prod section sets VERIFY_MODE a second time")
           if any(re.match(r"\s*RECORD_LAYOUT\b", lines[i]) for i in range(end)):
               sys.exit("the prod section of the shipped file sets RECORD_LAYOUT")
+          if profile:
+              shipped_put = "103809024"
+              if (not isinstance(shipped_vars, dict)
+                  or shipped_vars.get("MAX_PUT_BYTES") != shipped_put
+                  or "MAX_OBJECT_EXTENTS" in shipped_vars):
+                  sys.exit("the shipped prod [vars] do not have the large object profile baseline")
+              put_bytes, object_extents = large_objects[profile]
+              subs.append((f'MAX_PUT_BYTES = "{shipped_put}"',
+                           f'MAX_PUT_BYTES = "{put_bytes}"\nMAX_OBJECT_EXTENTS = "{object_extents}"'))
           scrub_names = ("SCRUB", "EVICTION", "SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
                          "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "D1_ROLLBACK_RETIRED")
           scrub_key = re.compile(r"""\s*["']?(%s)["']?\s*[.=]""" % "|".join(scrub_names))
@@ -1397,6 +1415,8 @@ jobs:
               and int(word) <= single)
           if layout != "tenant" and not writer_off:
               sys.exit(f"the generated config sets MAX_OBJECT_EXTENTS above {single} (segmented records) while the record layout is flat")
+          if profile and (prod_vars.get("MAX_PUT_BYTES"), extents) != large_objects[profile]:
+              sys.exit("the generated config does not carry the large object profile that was asked for")
           if prod_vars.get("S3_HOSTS") != (hosts or None):
               sys.exit("the generated config does not carry the S3 hosts that were asked for")
           with open(dst, "w", encoding="utf-8") as f:
@@ -1407,6 +1427,8 @@ jobs:
           print(f"management entry in the generated config: {mgmt or 'off (unset)'}")
           print(f"console downloads in the generated config: {'on' if presign == 'true' else 'off'}")
           print(f"record layout in the generated config: {layout}")
+          if profile:
+              print(f"large object profile in the generated config: {profile}, MAX_PUT_BYTES={put_bytes}, MAX_OBJECT_EXTENTS={object_extents}")
           class_list = f" ({','.join(classes)})" if classes else ""
           print(f"extra S3 hosts in the generated config: {len(classes)}{class_list}")
           PY
