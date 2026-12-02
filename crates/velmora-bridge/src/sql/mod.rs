@@ -966,6 +966,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool> {
         gc::gc_orphans_due(self, now).await
     }
+    async fn dropped_parts(&self, ids: &[ExtentId]) -> Result<Vec<ExtentId>> {
+        gc::dropped_parts(self, ids).await
+    }
     async fn gc_orphans(
         &self,
         now: UnixMs,
@@ -1574,7 +1577,7 @@ mod pg_manifest_tests {
         let statements = pg_background_statements();
         // Count every generated replay and hot-controller lookup arity,
         // plus both wire signatures for the nullable hot-controller guard.
-        assert_eq!(statements.len(), 397, "background inventory entry count");
+        assert_eq!(statements.len(), 398, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }

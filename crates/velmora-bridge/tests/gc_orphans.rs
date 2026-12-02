@@ -1044,6 +1044,61 @@ async fn a_delete_of_the_key_covers_the_lingering_record() {
     assert_eq!(t.status("k").await, 404);
 }
 
+/// A catalogue restored to a moment before a collection still says
+/// `held` for the parts collected since. The replay counts their missing
+/// copies apart (`held_dropped_total`): nothing can need them, and the
+/// restore must not stop for them. A part that an open upload lists, and
+/// an extent of an object, whose copies are gone, still count as missing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
+    let mut t = setup().await;
+    t.put("a", b"a").await;
+    let before = t.blobs();
+    let b = t.create("b").await;
+    t.part("b", &b, 1, &pattern(4, 20_000)).await;
+    t.part("b", &b, 2, &pattern(5, 10)).await;
+    let aborted: BTreeSet<String> = t.blobs().difference(&before).cloned().collect();
+    t.abort("b", &b).await;
+    let before = t.blobs();
+    let o = t.create("o").await;
+    t.part("o", &o, 1, &pattern(6, 700)).await;
+    let open: Vec<String> = t.blobs().difference(&before).cloned().collect();
+    assert_eq!((aborted.len(), open.len()), (6, 1));
+
+    // The state a restore returns to, then the collection after it.
+    t.advance(ORPHAN_GRACE_MS);
+    t.bookmark("before");
+    t.advance(HOUR);
+    t.wake();
+    t.pass().await;
+    let all = t.blobs();
+    assert!(aborted.iter().all(|k| !all.contains(k)));
+    assert!(open.iter().all(|k| all.contains(k)));
+
+    // Taken back: the catalogue says `held` for the collected parts.
+    // The copy of the open upload's part is lost as well.
+    t.time_travel("before");
+    t.rig.bridge.safety.delete(&open[0]).await.unwrap();
+    t.maintenance(Maintenance::Restore);
+    let mut body = json!({ "since_ms": 0 });
+    let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());
+    loop {
+        let (status, report) = t.restore_call(&body).await;
+        assert_eq!(status, 200, "{report}");
+        dropped += report["held_dropped_total"].as_u64().unwrap_or(0);
+        missing += report["held_missing_total"].as_u64().unwrap();
+        listed.extend(report["held_missing"].as_array().unwrap().iter().cloned());
+        if report["next"].is_null() {
+            break;
+        }
+        body = json!({ "cursor": report["next"] });
+    }
+    t.maintenance(Maintenance::Off);
+    assert_eq!((dropped, missing), (6, 1));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(blob_of(listed[0].as_str().unwrap()), open[0]);
+}
+
 /// A cursor of a replay that has ended publishes nothing. The catalogue
 /// no longer refuses claims for that replay, so a step taken now would
 /// publish beside a claim that deletes the parts it adopts. The check of

@@ -1838,6 +1838,9 @@ impl Catalog for MemCatalog {
     async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
         unused()
     }
+    async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
+        unused()
+    }
     async fn restore_begin(
         &self,
         _: UnixMs,

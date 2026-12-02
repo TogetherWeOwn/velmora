@@ -135,6 +135,30 @@ macro_rules! orphan {
     };
 }
 
+// Of the extent ids in the JSON array `?1`, the parts that left their
+// upload and that nothing can need again: points 1 and 3 to 5 of the
+// rule, and point 7 for every key of the extent's bucket, which is
+// stricter than a claim (that reads the key of a known upload only).
+// The age of point 2 is left out: it decides when the copy may go, not
+// whether anything can still read it. A replay that finds the pinned
+// copy of such an extent gone counts it apart from the missing copies.
+macro_rules! dropped_parts {
+    ($ids:literal) => {
+        concat!(
+            "SELECT x.value FROM ",
+            $ids,
+            " WHERE EXISTS (SELECT 1 FROM gc dg WHERE dg.extent_id = x.value \
+               AND dg.action = 'delete_safety' AND dg.done_at IS NULL) AND ",
+            orphan!("x.value"),
+            " AND NOT EXISTS (SELECT 1 FROM extents de JOIN key_floors df \
+               ON df.bucket_id = de.bucket_id WHERE de.id = x.value AND df.unpublished <> 0)"
+        )
+    };
+}
+const DROPPED_PARTS: &str = dropped_parts!("json_each(?1) x");
+const DROPPED_PARTS_PG: &str =
+    dropped_parts!("jsonb_array_elements_text(CAST(?1 AS jsonb)) AS x(value)");
+
 // Point 7 of the rule for an extent whose upload is known, for the
 // extent id expression `$x`. The first extent of a part that an abort
 // or a completion dropped is still named by its `upload_parts` row,
@@ -471,6 +495,34 @@ async fn orphan_cursor<S: Sql>(c: &SqlCatalog<S>) -> Result<OrphanCursor> {
         Some(row) => OrphanCursor::parse(&Cols::new(row).text()?),
         None => OrphanCursor::START,
     })
+}
+
+/// See [`crate::ports::Catalog::dropped_parts`].
+pub(super) async fn dropped_parts<S: Sql>(
+    c: &SqlCatalog<S>,
+    ids: &[ExtentId],
+) -> Result<Vec<ExtentId>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: Vec<&str> = ids.iter().map(ExtentId::as_str).collect();
+    let json = serde_json::to_string(&list)
+        .map_err(|e| BridgeError::Sql(format!("dropped parts: {e}")))?;
+    let rows = c
+        .sql
+        .query(
+            c.sql.dialect().pick(DROPPED_PARTS, DROPPED_PARTS_PG),
+            &[SqlValue::Text(json)],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row.as_slice() {
+            [SqlValue::Text(id)] => out.push(ExtentId::new(id.clone())),
+            _ => return Err(BridgeError::Sql("row decode: dropped part".into())),
+        }
+    }
+    Ok(out)
 }
 
 pub(super) async fn gc_orphans_due<S: Sql>(c: &SqlCatalog<S>, now: UnixMs) -> Result<bool> {
@@ -888,6 +940,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (SET_GC_ORPHAN_CURSOR.to_owned(), vec![T]),
         (MARK_ORPHAN_DONE.to_owned(), vec![I, I]),
         (ORPHAN_CLAIM_INPUTS_PG.to_owned(), vec![T]),
+        (DROPPED_PARTS_PG.to_owned(), vec![T]),
     ]
 }
 

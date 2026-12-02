@@ -1669,6 +1669,12 @@ pub trait Catalog {
     /// False while the scan for orphaned parts rests after a full pass:
     /// the dispatcher sends no job for it.
     async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool>;
+    /// Of `ids`, the extents that are parts which left their upload and
+    /// that nothing can need again: an open `delete_safety` row names
+    /// each, it was never adopted by an object or a copy, no open upload
+    /// lists it, and no key of its bucket has a write whose outcome is
+    /// not known. Their pinned copies are the ones `GC_ORPHANS` takes.
+    async fn dropped_parts(&self, ids: &[ExtentId]) -> Result<Vec<ExtentId>>;
     /// Reads the next `scan` open `gc` rows due at or before `cutoff`
     /// and moves the scan past them. Returns the `delete_safety` rows
     /// among them whose extent is an orphaned upload part, at most

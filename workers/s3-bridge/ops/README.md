@@ -192,6 +192,13 @@ Limits to know:
   point does not read records that old. The replay checks every `held`
   row against the store at its end and counts the ones without a copy
   in `held_missing_total`; a replay from `0` sets them right.
+- A part that left its upload and whose copy `GC_ORPHANS` took after
+  the restore point also still says `held`. Nothing can read it again
+  (no object or copy adopted it, no open upload lists it, and no key of
+  its bucket has a write whose outcome is not known), so the replay
+  counts it in `held_dropped_total` instead, and it does not stop the
+  restore. The collector closes its row once it runs again, 31 days
+  after the replay ended ("After a restore" below).
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
@@ -1550,9 +1557,11 @@ the rollback check did not report:
    parts into the object, so they are not collected.
 
 A restore from an older export, backup, or retained branch can list
-parts that have already been collected. Keep writes and collection
-off while replay checks for missing parts in `held_missing_total`.
-Identify and abort every affected upload before reopening writes.
+parts that have already been collected. The replay counts the ones
+nothing can need in `held_dropped_total`. A collected part that an
+open upload of the restored catalogue still lists is counted in
+`held_missing_total`: keep writes and collection off, and abort every
+such upload before reopening writes.
 A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 

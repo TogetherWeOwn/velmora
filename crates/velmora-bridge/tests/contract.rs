@@ -322,9 +322,15 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
     assert_eq!(cfg.multipart_slice_bytes, cfg.max_extent_bytes);
     assert!(!cfg.intent_sweep);
-    // Production collects dropped upload parts after their grace (the
-    // older collector stays off, above).
-    assert!(cfg.gc_orphans);
+    // The orphan collector follows the checked-in switch, so shipping
+    // "off" (before a restore, ops/README.md) needs no test change. The
+    // older collector stays off (above).
+    let expected_orphans = match prod["GC_ORPHANS"].as_str() {
+        "on" => true,
+        "off" => false,
+        value => panic!("undocumented GC_ORPHANS value: {value:?}"),
+    };
+    assert_eq!(cfg.gc_orphans, expected_orphans);
     // One object holds at most 10 000 extents unless the variable says
     // fewer.
     assert_eq!(cfg.max_object_extents, 10_000);

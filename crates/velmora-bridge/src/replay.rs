@@ -370,6 +370,12 @@ pub struct ReplayReport {
     /// first extent ids of each call.
     pub held_missing_total: u32,
     pub held_missing: Vec<String>,
+    /// Of those whose copy is gone, the parts that left their upload and
+    /// that nothing can need again ([`Catalog::dropped_parts`]): their
+    /// copies were taken by `GC_ORPHANS` after the restore point. Not
+    /// counted in `held_missing_total`. Left out of the report while 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub held_dropped_total: u32,
     /// Set by the last call: live generations with an extent that has no
     /// copy anywhere. `damaged` holds the first ids of `damaged_total`.
     pub damaged_total: u64,
@@ -1403,9 +1409,19 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         .buffered(reads_at_once)
         .try_collect()
         .await?;
+        let gone: Vec<ExtentId> = ids
+            .iter()
+            .zip(&present)
+            .filter(|(_, present)| !**present)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let dropped: HashSet<ExtentId> =
+            self.catalog.dropped_parts(&gone).await?.into_iter().collect();
         for (id, present) in ids.iter().zip(present) {
             report.held_checked += 1;
-            if !present {
+            if !present && dropped.contains(id) {
+                report.held_dropped_total += 1;
+            } else if !present {
                 report.held_missing_total += 1;
                 if report.held_missing.len() < HELD_MISSING_LISTED {
                     report.held_missing.push(id.as_str().to_owned());
