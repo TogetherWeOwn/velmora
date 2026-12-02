@@ -3,6 +3,29 @@
 One command per layer, repeatable, so a change can be measured before and
 after.
 
+## Large-object staging transfers
+
+Use Python 3.11+ with boto3 and an isolated S3 staging bucket. Set
+`AWS_PROFILE` to a staging-only key with access to that bucket. Run the
+same fixture size, seed and part size for each arm. Give each upload a
+fresh key.
+
+```sh
+bench/large-object.py --endpoint "$STAGING_S3" --bucket "$FIXTURE_BUCKET" \
+  --key speed-2 --size-mib 8192 upload --concurrency 2
+bench/large-object.py --endpoint "$STAGING_S3" --bucket "$FIXTURE_BUCKET" \
+  --key speed-16 --size-mib 8192 upload --concurrency 16
+bench/large-object.py --endpoint "$STAGING_S3" --bucket "$FIXTURE_BUCKET" \
+  --key speed-16 --size-mib 8192 read --concurrency 1 16
+```
+
+Upload reports part acknowledgments and retries separately from completion
+and HEAD. Read compares a full GET with bounded parallel ranged GETs,
+using the HEAD ETag as a precondition and assembling bytes in order. Each
+arm checks exact length and SHA-256 against the regenerated fixture. JSON
+measurements use decimal MB/s. The fixture exists only in memory. Tear
+down the isolated bucket contents after collecting the measurements.
+
 ## Layer 1: local and deterministic
 
 ```sh
