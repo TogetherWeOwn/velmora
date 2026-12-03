@@ -1276,17 +1276,22 @@ where
     let first_eligible_at = bridge.clock.now();
     let mut ahead = core::pin::pin!(maybe_done(async {
         cold.mid = true;
-        let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
+        let prepared = cold.prepare(bucket, next_piece, first_eligible_at).await;
+        // Only a fill keeps its connections watched (`settle`), and leaves
+        // them for the next extent. A read served without one, or one that
+        // failed, has nothing watching them while the piece before is
+        // filled and sent: they end now, before they outlive their permits.
+        let (item, from_usenet) = match prepared {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
+            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
             Ok(Prepared::Cold(held)) => {
-                // Done without a fill: nothing watches the connections
-                // while the piece before is filled and sent, so they end
-                // now, before they can outlive their permits.
                 cold.hang_up().await;
                 (Ok(held), true)
             }
-            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
-            Err(error) => (Err(error), false),
+            Err(error) => {
+                cold.hang_up().await;
+                (Err(error), false)
+            }
         };
         Prefetched {
             item,

@@ -1801,6 +1801,19 @@ async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
 /// piece before it is still being filled: nothing would watch it then.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_piece_read_ahead_ends_its_connections() {
+    read_ahead_ends_its_connections(false).await;
+}
+
+/// The same when the piece read ahead fails after its Usenet read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_piece_read_ahead_ends_its_connections() {
+    read_ahead_ends_its_connections(true).await;
+}
+
+/// Two cold extents: the first fills, and its CACHE put is held while
+/// the second is read ahead without a fill, or with a key that does not
+/// open it when `broken_key`.
+async fn read_ahead_ends_its_connections(broken_key: bool) {
     let local = tokio::task::LocalSet::new();
     let test = async {
         let mut cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
@@ -1811,8 +1824,11 @@ async fn an_unfilled_piece_read_ahead_ends_its_connections() {
         let extents = cold_parts(&cold, "ahead", &parts, &[], &[]).await;
         // The first was read just now and fills; the second was never
         // read again and is served without a fill.
-        for (extent, read_at) in extents.iter().zip([rig.now().0, 0]) {
-            count_copies(rig, extent, false, false).await;
+        for (n, (extent, read_at)) in extents.iter().zip([rig.now().0, 0]).enumerate() {
+            // A broken key is found once the copies the catalogue counts
+            // (both missing) have been tried and Usenet has been read.
+            let counted = broken_key && n == 1;
+            count_copies(rig, extent, counted, counted).await;
             rig.bridge
                 .catalog
                 .sql
@@ -1824,6 +1840,16 @@ async fn an_unfilled_piece_read_ahead_ends_its_connections() {
                         SqlValue::Int(read_at),
                     ],
                 )
+                .await
+                .unwrap();
+        }
+        if broken_key {
+            let db = &rig.bridge.catalog.sql.inner;
+            let update = db.fixture(
+                "UPDATE extents SET wrapped_file_key = zeroblob(length(wrapped_file_key)) WHERE id = ?1",
+                "UPDATE extents SET wrapped_file_key = decode(repeat('00', octet_length(wrapped_file_key)), 'hex') WHERE id = ?1",
+            );
+            db.fixture_exec(update, &[SqlValue::Text(extents[1].id.as_str().into())])
                 .await
                 .unwrap();
         }
@@ -1848,10 +1874,13 @@ async fn an_unfilled_piece_read_ahead_ends_its_connections() {
         let RespBody::Stream(mut body) = resp.body else {
             panic!("a GET body is a stream");
         };
-        for part in &parts {
-            assert!(body.next().await.unwrap().unwrap() == *part);
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        if broken_key {
+            assert!(body.next().await.unwrap().is_err());
+        } else {
+            assert!(body.next().await.unwrap().unwrap() == parts[1]);
+            assert!(body.next().await.is_none());
         }
-        assert!(body.next().await.is_none());
         assert_eq!(rig.bridge.cache.puts.borrow().len(), 1);
     };
     local.run_until(test).await;
