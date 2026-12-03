@@ -1660,6 +1660,26 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         ProviderSession::close_all(core::mem::take(&mut self.sessions)).await;
     }
 
+    /// Waits for work between reads, such as the catalogue lookups before
+    /// the next extent is read. Sessions still open from the extent
+    /// before are ended before they outlive their slots
+    /// ([`Self::idle_ms`]), including when both finish on the same poll.
+    async fn between_reads<F: core::future::Future>(&mut self, f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        if let (Some(timer), Some(ms)) = (self.timer.clone(), self.idle_ms()) {
+            match select(f.as_mut(), timer(ms)).await {
+                Either::Left((out, _)) => {
+                    if self.idle_ms() == Some(0) {
+                        self.hang_up().await;
+                    }
+                    return out;
+                }
+                Either::Right(_) => self.hang_up().await,
+            }
+        }
+        f.await
+    }
+
     /// The most connections the reader holds at once.
     pub(crate) fn sockets(&self) -> u32 {
         u32::try_from(self.sockets).unwrap_or(u32::MAX)
@@ -2452,7 +2472,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     ) -> Result<ColdFetch> {
         // The addendum comes with the plan and is looked at only when
         // an article is lost.
-        let stored = self.catalog.stored_plan(&extent.id).await?;
+        let catalog = self.catalog;
+        let stored = self.between_reads(catalog.stored_plan(&extent.id)).await?;
         self.fetch_planned(extent, stored, first_eligible_at).await
     }
 
@@ -2476,7 +2497,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         }
 
         let now = self.clock.now();
-        let pool = Pool::load(self.catalog, self.providers, now).await?;
+        let pool = self
+            .between_reads(Pool::load(self.catalog, self.providers, now))
+            .await?;
         let readers: Vec<&'a ProviderConfig> = self.providers.iter().filter(|p| p.read).collect();
         // A provider that refused this drill's login is not asked again
         // by it, and is not the one a fallback below is spent on.
@@ -2500,7 +2523,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        ProviderSession::close_all(gone).await;
+        self.between_reads(ProviderSession::close_all(gone)).await;
 
         let mut desk = Desk {
             drill,
