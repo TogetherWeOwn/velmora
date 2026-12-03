@@ -1432,6 +1432,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<UnixMs> {
         hot::touch_read(self, extent, now, min_gap_ms, from_cache).await
     }
+    async fn last_read_at(&self, extent: &ExtentId) -> Result<Option<UnixMs>> {
+        hot::last_read_at(self, extent).await
+    }
     async fn hot_check_due(&self, now: UnixMs, every_ms: i64) -> Result<bool> {
         hot::hot_check_due(self, now, every_ms).await
     }

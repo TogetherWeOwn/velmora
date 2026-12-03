@@ -22,7 +22,7 @@ use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 use super::common::{
     authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
 };
-use crate::config::{Maintenance, MAX_EXTENT_BYTES_LIMIT};
+use crate::config::{ColdFill, Maintenance, COLD_FILL_REREAD_MS, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
@@ -162,6 +162,54 @@ async fn stamp_read<C, B, N, J, K, T>(
             }
             memo.insert(extent.as_str().to_owned(), at.0);
         });
+    }
+}
+
+/// Whether a verified cold read of `extent` is written to R2. Under
+/// [`ColdFill::Reread`] a released extent is cached only if it was read
+/// within [`COLD_FILL_REREAD_MS`] (release seeds the stamp from creation),
+/// so a one-time read costs no R2 write and readback. An extent that is
+/// not released, or is no longer releasable (the fill is its safety
+/// copy), always fills, as does one whose stamp cannot be read.
+async fn admit_fill<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if bridge.cfg.cold_fill == ColdFill::Always
+        || extent.safety_state != SafetyState::Released
+        || bridge.unreleasable_now(extent)
+    {
+        return true;
+    }
+    let stamp = bounded(
+        bridge.budget.sleeper(),
+        ADMIT_WAIT_MS,
+        bridge.catalog.last_read_at(&extent.id),
+    );
+    match stamp.await {
+        Some(Ok(Some(at))) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
+        Some(Ok(None)) => false,
+        Some(Err(_)) | None => true,
+    }
+}
+
+/// How long a cold read waits for its fill decision or its read stamp.
+/// Neither runs under the fill's own deadline ([`COLD_FILL_MS`]).
+const ADMIT_WAIT_MS: u32 = 2_000;
+
+/// `f`'s output, or `None` if it takes over `ms` where there is a timer.
+async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<F::Output> {
+    match sleeper {
+        Some(sleep) => match select(core::pin::pin!(f), sleep(ms)).await {
+            Either::Left((out, _)) => Some(out),
+            Either::Right(_) => None,
+        },
+        None => Some(f.await),
     }
 }
 
@@ -837,6 +885,8 @@ type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
+    /// Read from Usenet and served without an R2 fill.
+    Cold((Vec<u8>, Charge)),
     Fill(LocalBoxFuture<'a, Item>),
 }
 
@@ -1091,6 +1141,10 @@ async fn relay<C, B, N, J, K, T>(
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
                 match cold.prepare(&bucket, piece, first).await {
                     Ok(Prepared::Warm(held)) => (Ok(held), false),
+                    Ok(Prepared::Cold(held)) => {
+                        read_from_usenet = true;
+                        (Ok(held), true)
+                    }
                     Ok(Prepared::Fill(fill)) => {
                         read_from_usenet = true;
                         match (timer, todo.get(at + 1)) {
@@ -1222,10 +1276,22 @@ where
     let first_eligible_at = bridge.clock.now();
     let mut ahead = core::pin::pin!(maybe_done(async {
         cold.mid = true;
-        let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
+        let prepared = cold.prepare(bucket, next_piece, first_eligible_at).await;
+        // Only a fill keeps its connections watched (`settle`), and leaves
+        // them for the next extent. A read served without one, or one that
+        // failed, has nothing watching them while the piece before is
+        // filled and sent: they end now, before they outlive their permits.
+        let (item, from_usenet) = match prepared {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
             Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
-            Err(error) => (Err(error), false),
+            Ok(Prepared::Cold(held)) => {
+                cold.hang_up().await;
+                (Ok(held), true)
+            }
+            Err(error) => {
+                cold.hang_up().await;
+                (Err(error), false)
+            }
         };
         Prefetched {
             item,
@@ -1304,6 +1370,7 @@ where
                     bucket,
                     piece,
                     *first_eligible_at.insert(bridge.clock.now()),
+                    true,
                 )
                 .await
                 .map_err(|fail| {
@@ -1318,7 +1385,7 @@ where
     for (piece, prewarmed) in todo.iter().zip(prewarmed_at) {
         let first_eligible_at = prewarmed.unwrap_or_else(|| bridge.clock.now());
         parts.push(
-            read_piece(bridge, bucket, piece, first_eligible_at)
+            read_piece(bridge, bucket, piece, first_eligible_at, false)
                 .await
                 .map_err(|fail| {
                     fail.mark(observed);
@@ -1433,6 +1500,7 @@ async fn read_piece<C, B, N, J, K, T>(
     bucket: &Bucket,
     piece: &Piece,
     first_eligible_at: UnixMs,
+    fill_always: bool,
 ) -> Item
 where
     C: Catalog,
@@ -1443,8 +1511,9 @@ where
     T: Clock,
 {
     let mut cold = Cold::new(bridge);
+    cold.fill_always = fill_always;
     let item = match cold.prepare(bucket, piece, first_eligible_at).await {
-        Ok(Prepared::Warm(held)) => Ok(held),
+        Ok(Prepared::Warm(held) | Prepared::Cold(held)) => Ok(held),
         Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
         Err(error) => Err(error),
     };
@@ -1502,6 +1571,10 @@ where
     measure: bool,
     /// Frozen fan-out children never refill the cache or stamp reads.
     no_cold_fill: bool,
+    /// Every cold read of this body fills the cache, whatever
+    /// [`ColdFill`] says: a prewarm leaves the extent there for the read
+    /// that follows it.
+    fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
     /// as it goes, so a fill that was dropped still tells: a write sent
     /// and never confirmed is never read back.
@@ -1561,6 +1634,7 @@ where
             mid: false,
             measure: false,
             no_cold_fill: false,
+            fill_always: false,
             writes: Rc::default(),
         }
     }
@@ -1802,6 +1876,64 @@ where
         }
     }
 
+    /// Serves `piece` from a verified cold read without writing it to R2:
+    /// the reader checked `cipher` against the extent's SHA-256, and
+    /// `open` authenticates every chunk served, as on a readback. The
+    /// working charge `work` covers the ciphertext until it is swapped for
+    /// the plaintext. Then the miss is recorded, as before a fill, and the
+    /// read is stamped so that the next one within the window fills.
+    async fn serve_unfilled<'p>(
+        &mut self,
+        bucket: &'p Bucket,
+        piece: &'p Piece,
+        span: ByteSpan,
+        cipher: Vec<u8>,
+        work: Charge,
+    ) -> core::result::Result<Prepared<'p>, ReadFail>
+    where
+        'b: 'p,
+    {
+        let bridge = self.bridge;
+        let extent = &piece.extent;
+        let src = usize::try_from(span.start)
+            .ok()
+            .zip(usize::try_from(span.start + span.len).ok())
+            .and_then(|(from, to)| cipher.get(from..to))
+            .ok_or(ReadFail::Internal(Stage::Plan, None))?;
+        let plain = open(&bridge.kek, bucket, piece, span.start, src)
+            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+        drop(cipher);
+        // Keep the part of the working charge that covers the plaintext:
+        // no new admission, which live input may have overcommitted.
+        let keep = plain.len() as u64;
+        let held = if work.bytes() >= keep {
+            let mut work = work;
+            drop(work.split_off(work.bytes() - keep));
+            (plain, work)
+        } else {
+            retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
+        };
+        if self.measure {
+            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
+            match bridge.budget.sleeper() {
+                Some(sleep) => self
+                    .wait(bounded(Some(sleep), COLD_FILL_MS, ghost))
+                    .await
+                    .and_then(Result::ok),
+                None => ghost.now_or_never().and_then(Result::ok),
+            }
+            .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
+        }
+        // Best effort: a stalled stamp never costs the read.
+        let stamp = bounded(
+            bridge.budget.sleeper(),
+            ADMIT_WAIT_MS,
+            stamp_read(bridge, &extent.id, false),
+        );
+        self.wait(stamp).await;
+        Ok(Prepared::Cold(held))
+    }
+
     async fn prepare_cold<'p>(
         &mut self,
         bucket: &'p Bucket,
@@ -1974,6 +2106,13 @@ where
             rebuild = rebuild.max(shortfall);
             wait_stage = match read {
                 Ok(ColdFetch::Filled(cipher)) => {
+                    // Decided while the working charge still covers the
+                    // ciphertext, and outside the fill's deadline.
+                    // Through `wait`: the open connections never outlive
+                    // their permits while the catalogue answers.
+                    if !(self.fill_always || self.wait(admit_fill(bridge, extent)).await) {
+                        return self.serve_unfilled(bucket, piece, span, cipher, work).await;
+                    }
                     // Another operation can overcommit with live input.
                     // Revalidate admission for the store's copy before
                     // starting an R2 write.

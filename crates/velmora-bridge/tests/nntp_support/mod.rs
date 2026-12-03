@@ -1300,6 +1300,11 @@ impl Catalog for MemCatalog {
     async fn touch_read(&self, _: &ExtentId, now: UnixMs, _: i64, _: bool) -> Result<UnixMs> {
         Ok(now)
     }
+    // No stamps: under `ColdFill::Reread` no cold read would fill. The
+    // rigs on this catalogue pin `ColdFill::Always`.
+    async fn last_read_at(&self, _: &ExtentId) -> Result<Option<UnixMs>> {
+        Ok(None)
+    }
     async fn hot_check_due(&self, _: UnixMs, _: i64) -> Result<bool> {
         Ok(false)
     }
@@ -2289,6 +2294,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         verify: Default::default(),
         scrub: Default::default(),
         eviction_paused: false,
+        cold_fill: velmora_bridge::config::ColdFill::Always,
         providers,
         admin_token: Secret::new("admin-token-fixture-admin-token-fixture".to_string()),
         admin_read_token: None,

@@ -2687,3 +2687,236 @@ async fn a_pinned_extent_is_never_granted_as_unpinned() {
     assert!(right.pinned);
     assert!(catalog.begin_evict(&right).await.unwrap());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_reread_fills() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let x = hot.released("once").await;
+    let cipher = x.cipher_size;
+    assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
+    assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
+
+    // Last read outside the window: Usenet serves the verified bytes and
+    // nothing is written to R2, but the read is stamped.
+    hot.bridge().clock.advance_secs(
+        u32::try_from(velmora_bridge::config::COLD_FILL_REREAD_MS / 1000).unwrap() + 60,
+    );
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&x) && !hot.has_safety(&x));
+    assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
+    assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
+    assert_eq!(hot.evictable().await, 0);
+
+    // A read within the window fills the cache as before.
+    hot.bridge().clock.advance_secs(120);
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+    assert!(hot.has_cache(&x));
+    assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
+    assert_eq!(hot.evictable().await, cipher);
+    // And the cached copy serves the next one.
+    hot.get_ok("once").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_never_read_cold_extent_is_not_cached_on_its_first_read() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let x = hot.released("fresh").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.sql("UPDATE extents SET last_read_at = NULL WHERE id = ?1", &x);
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("fresh").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&x));
+    assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
+}
+
+/// Under `COLD_FILL=reread`, a released extent last read long ago is read
+/// cold while the catalogue statement matching `stalled` hangs. The GET
+/// must not wait on it past the admission wait.
+async fn stalled_admission(stalled: &'static str, exec: bool) -> (Hot, ExtentRow) {
+    use std::time::Duration;
+    use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
+    use velmora_bridge::ingress::ByteBudget;
+    let mut hot = hot_with(|cfg| cfg.cold_fill = ColdFill::Reread).await;
+    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+    let clock = bridge.clock.clone();
+    bridge.budget =
+        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
+            let clock = clock.clone();
+            let due = clock.now().0 + i64::from(ms);
+            Box::pin(std::future::poll_fn(move |_| {
+                if clock.now().0 >= due {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        }));
+    let x = hot.released("stall").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+    let cat = &hot.bridge().catalog;
+    let armed = || {
+        if exec {
+            cat.sql.stall_exec_matching.get().is_some()
+        } else {
+            cat.sql.stall_query_matching.get().is_some()
+        }
+    };
+    if exec {
+        cat.sql.stall_exec_matching.set(Some(stalled));
+    } else {
+        cat.sql.stall_query_matching.set(Some((stalled, 0)));
+    }
+    let req = hot
+        .signer
+        .sign(
+            hot.rig.now(),
+            Method::Get,
+            &path(BUCKET, "stall"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+        .into_request();
+    let mut handle = pin!(Rc::clone(&hot.rig.bridge).handle(req));
+    let early = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            let response = handle.as_mut().poll(cx);
+            if response.is_ready() || !armed() {
+                Poll::Ready(response)
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("the GET reached the stalled statement");
+    let resp = match early {
+        Poll::Ready(resp) => Resp::collect(resp).await,
+        Poll::Pending => {
+            hot.bridge().clock.advance_ms(2_000);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                Resp::collect(handle.await).await
+            })
+            .await
+            .expect("the GET does not wait on the stalled statement")
+        }
+    };
+    resp.expect(200);
+    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+    assert!(resp.body == Hot::body("stall"));
+    (hot, x)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_read_stamp_does_not_cost_a_verified_cold_read() {
+    let (hot, x) = stalled_admission("UPDATE extents SET last_read_at = ?2", true).await;
+    assert!(!hot.has_cache(&x));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_admission_lookup_fills_as_before() {
+    let (hot, x) = stalled_admission("SELECT last_read_at FROM extents WHERE id", false).await;
+    assert!(hot.has_cache(&x));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
+    use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
+    let hot = hot_with(|cfg| cfg.cold_fill = ColdFill::Reread).await;
+    // Several 64 KiB chunks in one extent.
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    hot.rig
+        .put(&hot.signer, BUCKET, "slice", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "slice").await.unwrap();
+    assert_eq!(xs.len(), 1);
+    let x = &xs[0];
+    hot.pump().await;
+    assert_eq!(hot.text(x, "safety_state"), "released");
+    hot.bridge().evict_batch(0).await.unwrap();
+    assert!(!hot.has_cache(x) && !hot.has_safety(x));
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+    // Starts in the second chunk and ends in the third.
+    let (from, to) = (70_001usize, 150_000usize);
+    let resp = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "slice"),
+            &[],
+            &[("range", &format!("bytes={from}-{to}"))],
+            b"",
+        )
+        .await;
+    resp.expect(206);
+    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+    assert!(resp.body == body[from..=to]);
+    assert!(!hot.has_cache(x) && !hot.has_safety(x));
+}
+
+/// A Usenet read served without a fill is a miss to the controller, not
+/// an R2 hit: it records its ghost and queues no hit flush.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
+    use std::cell::RefCell;
+    use velmora_bridge::config::{ColdFill, HotCtlMode, COLD_FILL_REREAD_MS};
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = HotCtlMode::Shadow;
+        cfg.cold_fill = ColdFill::Reread;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let x = hot.released("miss").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    let req = hot
+        .signer
+        .sign(
+            hot.rig.now(),
+            Method::Get,
+            &path(BUCKET, "miss"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+        .into_request();
+    let resp = Resp::collect(
+        Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_hit_flush(req, &mut Default::default(), Some(spawner))
+            .await,
+    )
+    .await;
+    resp.expect(200);
+    assert!(resp.body == Hot::body("miss"));
+    assert!(!hot.has_cache(&x));
+    assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
+    // The miss is recorded by reuse age, as before a fill.
+    assert_eq!(
+        hot.bridge()
+            .catalog
+            .hot_ctl_load(&["hotg_48h"])
+            .await
+            .unwrap(),
+        vec![Some(x.cipher_size as i64)]
+    );
+}

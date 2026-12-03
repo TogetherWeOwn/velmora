@@ -199,6 +199,17 @@ pub const DEFAULT_HOT_CAP_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const MISS_USD_PER_GIB: f64 = 0.0016;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColdFill {
+    #[default]
+    Reread,
+    Always,
+}
+
+/// A cold read fills the cache under [`ColdFill::Reread`] only if the
+/// extent's previous read stamp is at most this old.
+pub const COLD_FILL_REREAD_MS: i64 = 24 * 3_600_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HotCtlMode {
     #[default]
     Fixed,
@@ -427,6 +438,11 @@ pub struct BridgeConfig {
     /// procedure in ops/README.md): no eviction decided under one
     /// configuration deletes under another.
     pub eviction_paused: bool,
+    /// When a cold Usenet read of a released extent is written to the
+    /// cache (`COLD_FILL`). Unset or `reread`: only when the extent was
+    /// read within [`COLD_FILL_REREAD_MS`], so a one-time read costs no
+    /// R2 write and readback. `always`: every cold read fills.
+    pub cold_fill: ColdFill,
     /// NNTP sockets one post job opens at most, over all its providers.
     pub post_sockets: u32,
     /// Extents from one publication carried by each post notification.
@@ -1171,6 +1187,11 @@ impl BridgeConfig {
             Some("paused") => true,
             Some(_) => return Err(ConfigError::Invalid("EVICTION".into())),
         };
+        let cold_fill = match get("COLD_FILL").as_deref().map(str::trim) {
+            None | Some("" | "reread") => ColdFill::Reread,
+            Some("always") => ColdFill::Always,
+            Some(_) => return Err(ConfigError::Invalid("COLD_FILL".into())),
+        };
         let cold_sockets = number_or(
             &get,
             "COLD_SOCKETS",
@@ -1387,6 +1408,7 @@ impl BridgeConfig {
             verify,
             scrub,
             eviction_paused,
+            cold_fill,
             post_sockets,
             post_batch_size,
             cold_sockets,

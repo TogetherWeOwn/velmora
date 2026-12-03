@@ -758,12 +758,19 @@ pub(super) async fn touch_read<S: Sql>(
     if changed == 1 {
         return Ok(now);
     }
+    Ok(last_read_at(c, extent).await?.unwrap_or(now))
+}
+
+/// The extent's read stamp, `None` if it has none or no row.
+pub(super) async fn last_read_at<S: Sql>(
+    c: &SqlCatalog<S>,
+    extent: &ExtentId,
+) -> Result<Option<UnixMs>> {
     let rows = c.sql.query(LAST_READ_AT, &[text(extent.as_str())]).await?;
-    let stored = match rows.into_iter().next() {
-        Some(row) => Cols::new(row).opt_num()?.map(UnixMs),
-        None => None,
-    };
-    Ok(stored.unwrap_or(now))
+    match rows.into_iter().next() {
+        Some(row) => Ok(Cols::new(row).opt_num()?.map(UnixMs)),
+        None => Ok(None),
+    }
 }
 
 /// Whether the dispatcher's periodic total is due: none was taken in the

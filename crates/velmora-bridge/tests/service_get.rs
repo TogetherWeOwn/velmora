@@ -1784,6 +1784,154 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
+/// The next extent's catalogue lookups run while the previous extent's
+/// connections are still open: a lookup that stalls must not keep them
+/// past their permits. They are closed when the idle timer fires.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
+    stalled_lookup_closes_connections("SELECT 0 AS packed").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
+    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
+}
+
+/// A piece read ahead without a fill holds no connection while the
+/// piece before it is still being filled: nothing would watch it then.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_piece_read_ahead_ends_its_connections() {
+    read_ahead_ends_its_connections(false).await;
+}
+
+/// The same when the piece read ahead fails after its Usenet read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_piece_read_ahead_ends_its_connections() {
+    read_ahead_ends_its_connections(true).await;
+}
+
+/// Two cold extents: the first fills, and its CACHE put is held while
+/// the second is read ahead without a fill, or with a key that does not
+/// open it when `broken_key`.
+async fn read_ahead_ends_its_connections(broken_key: bool) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let mut cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+        Rc::get_mut(&mut cold.rig.bridge).unwrap().cfg.cold_fill =
+            velmora_bridge::config::ColdFill::Reread;
+        let rig = &cold.rig;
+        let parts = [pattern(141, 300_000), pattern(142, 300_000)];
+        let extents = cold_parts(&cold, "ahead", &parts, &[], &[]).await;
+        // The first was read just now and fills; the second was never
+        // read again and is served without a fill.
+        for (n, (extent, read_at)) in extents.iter().zip([rig.now().0, 0]).enumerate() {
+            // A broken key is found once the copies the catalogue counts
+            // (both missing) have been tried and Usenet has been read.
+            let counted = broken_key && n == 1;
+            count_copies(rig, extent, counted, counted).await;
+            rig.bridge
+                .catalog
+                .sql
+                .inner
+                .fixture_exec(
+                    "UPDATE extents SET last_read_at = ?2 WHERE id = ?1",
+                    &[
+                        SqlValue::Text(extent.id.as_str().into()),
+                        SqlValue::Int(read_at),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        if broken_key {
+            let db = &rig.bridge.catalog.sql.inner;
+            let update = db.fixture(
+                "UPDATE extents SET wrapped_file_key = zeroblob(length(wrapped_file_key)) WHERE id = ?1",
+                "UPDATE extents SET wrapped_file_key = decode(repeat('00', octet_length(wrapped_file_key)), 'hex') WHERE id = ?1",
+            );
+            db.fixture_exec(update, &[SqlValue::Text(extents[1].id.as_str().into())])
+                .await
+                .unwrap();
+        }
+        *rig.bridge.cache.hold_put_prefix.borrow_mut() = Some(String::new());
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "ahead"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let handle = tokio::task::spawn_local(Rc::clone(&rig.bridge).handle(req.into_request()));
+        eventually("the first fill is held", || rig.bridge.cache.held.get()).await;
+        eventually("the read-ahead connections are ended", || {
+            rig.bridge.nntp.connects() > 0 && rig.bridge.nntp.live() == 0
+        })
+        .await;
+        *rig.bridge.cache.hold_put_prefix.borrow_mut() = None;
+        let resp = handle.await.unwrap();
+        assert_eq!(resp.status, 200);
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        if broken_key {
+            assert!(body.next().await.unwrap().is_err());
+        } else {
+            assert!(body.next().await.unwrap().unwrap() == parts[1]);
+            assert!(body.next().await.is_none());
+        }
+        assert_eq!(rig.bridge.cache.puts.borrow().len(), 1);
+    };
+    local.run_until(test).await;
+}
+
+/// A two-extent cold GET whose second `stalled` query never answers.
+async fn stalled_lookup_closes_connections(stalled: &'static str) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        // Only the connections' idle timer fires, after 200 ms.
+        let sleeper = timed_sleeper(|ms| match ms {
+            PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
+            _ => 200,
+        });
+        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+        let extents = cold_parts(&cold, "plan", &parts, &[], &[]).await;
+        for extent in &extents {
+            count_copies(rig, extent, false, false).await;
+        }
+        // The first extent's lookup answers; the second one's stalls.
+        let sql = &rig.bridge.catalog.sql;
+        sql.stall_query_matching.set(Some((stalled, 1)));
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "plan"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        assert_eq!(resp.status, 200);
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        eventually("the second lookup stalls", || {
+            sql.stall_query_matching.get().is_none()
+        })
+        .await;
+        eventually("the idle connections are closed", || {
+            rig.bridge.nntp.live() == 0
+        })
+        .await;
+        drop(body);
+    };
+    local.run_until(test).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_released_piece_taken_back_is_not_filled_twice() {
     let local = tokio::task::LocalSet::new();

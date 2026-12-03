@@ -2230,6 +2230,8 @@ pub trait Catalog {
         min_gap_ms: i64,
         from_cache: bool,
     ) -> Result<UnixMs>;
+    /// The extent's read stamp, `None` if it has none or no row.
+    async fn last_read_at(&self, extent: &ExtentId) -> Result<Option<UnixMs>>;
     /// Whether no evictable total was recorded in the last `every_ms`.
     async fn hot_check_due(&self, now: UnixMs, every_ms: i64) -> Result<bool>;
     /// Records that the dispatcher took the evictable total at `now`.
