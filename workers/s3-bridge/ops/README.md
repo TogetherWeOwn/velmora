@@ -2972,3 +2972,30 @@ the R2 buckets `velmora-release-stage-safety` and
 these dedicated to staging. The database is bound read-only in the Worker.
 The queues have no consumers. The Worker has no cron, production service
 bindings or Usenet credentials.
+
+## Deferred part stamps
+
+`DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
+when an UploadPart above one extent raises the rollback stamp.
+
+- **Off (shipped):** each such part raises the stamp before its `200`.
+  A raise is one list and one put in `SAFETY`, so two Class A
+  operations per part. That is about $0.09/TB with 96 MiB parts and
+  $0.27/TB with 32 MiB parts.
+- **On:** the part answers without a raise. CompleteMultipartUpload
+  still raises before it writes the recovery record, so a published
+  object is covered as before. A part of one extent has never raised
+  one.
+
+What changes is only how a catalogue restored to a point inside an open
+upload is seen. No recovery record names a part, and a restore does not
+bring open uploads back (clients restart them), so the restored
+catalogue has no row of the part. The completion that names it fails
+with `InvalidPart` and publishes nothing. The stamp still finds any
+rollback to a point before a later raise, and the cron tick raises it
+every five minutes, as does every completion. Dropped part copies stay
+for 31 days (`GC_ORPHANS`), far past that raise.
+
+To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
+and deploy. To turn it off, remove it and deploy; no data needs
+attention either way.

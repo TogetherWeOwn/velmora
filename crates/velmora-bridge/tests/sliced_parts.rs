@@ -1638,3 +1638,73 @@ async fn segmented_completion_handles_page_crossings_and_part_changes() {
         }
     }
 }
+
+fn deferred() -> config::BridgeConfig {
+    let mut cfg = small_config();
+    cfg.defer_part_stamps = true;
+    cfg
+}
+
+/// `DEFER_PART_STAMPS`: the parts raise no stamp, the completion raises
+/// one, and the object reads back.
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_parts_share_the_stamp_of_their_completion() {
+    let s = setup_with(deferred()).await;
+    let first = four();
+    let etag = s.part(1, &first).await;
+    // A second part, left out of the completion: the minimum part size
+    // keeps a small test to one listed part.
+    s.part(2, &body(2, 3 * SLICE + 1)).await;
+    assert!(intents(&s.rig).is_empty(), "every part took its intents");
+    assert!(stamps(&s.rig).is_empty(), "no part raised a stamp");
+    s.complete(&[etag]).await.expect(200);
+    assert_eq!(stamps(&s.rig).len(), 1);
+    assert!(s.read().await == first);
+    assert!(broken(&s.rig).is_empty());
+}
+
+/// Deferred, a part is acknowledged while the stamp cannot be raised;
+/// its completion still waits for one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deferred_part_is_acknowledged_and_its_completion_waits_for_the_stamp() {
+    let s = setup_with(deferred()).await;
+    *s.rig.bridge.safety.fail_put_prefix.borrow_mut() = Some("rs/".into());
+    let bytes = four();
+    let etag = s.part(1, &bytes).await;
+    s.complete(std::slice::from_ref(&etag))
+        .await
+        .expect_error(503, "SlowDown");
+    assert!(records(&s.rig).is_empty() && stamps(&s.rig).is_empty());
+    assert_eq!(s.rig.count("generations"), 0);
+
+    *s.rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
+    s.complete(&[etag]).await.expect(200);
+    assert_eq!(stamps(&s.rig).len(), 1);
+    assert!(s.read().await == bytes);
+    assert!(broken(&s.rig).is_empty());
+}
+
+/// Deferred, a catalogue restored to before an acknowledged part has no
+/// row of it: the completion that names it fails, nothing is published,
+/// and the client's new upload of the same bytes reads back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_before_a_deferred_part_fails_its_completion() {
+    let s = setup_with(deferred()).await;
+    snapshot(&s.rig);
+    let bytes = four();
+    let etag = s.part(1, &bytes).await;
+    assert!(stamps(&s.rig).is_empty());
+    rollback(&s.rig);
+
+    s.complete(std::slice::from_ref(&etag))
+        .await
+        .expect_error(400, "InvalidPart");
+    assert_eq!(s.rig.count("generations"), 0);
+    assert!(records(&s.rig).is_empty());
+
+    let id = create(&s.rig, &s.signer, KEY).await;
+    let again = part(&s.rig, &s.signer, &id, 1, &bytes).await;
+    complete(&s.rig, &s.signer, &id, &[again]).await.expect(200);
+    assert!(s.read().await == bytes);
+    assert!(broken(&s.rig).is_empty());
+}

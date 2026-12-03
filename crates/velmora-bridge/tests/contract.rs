@@ -331,6 +331,8 @@ fn config_loads_from_documented_vars() {
         value => panic!("undocumented GC_ORPHANS value: {value:?}"),
     };
     assert_eq!(cfg.gc_orphans, expected_orphans);
+    // Production ships with every sliced part raising its own stamp.
+    assert!(!cfg.defer_part_stamps);
     // One object holds at most 10 000 extents unless the variable says
     // fewer.
     assert_eq!(cfg.max_object_extents, 10_000);
@@ -976,6 +978,9 @@ fn config_rejects_invalid_and_unsafe_values() {
         ("GC_ORPHANS", "ON"),
         ("GC_ORPHANS", "true"),
         ("GC_ORPHANS", "disposable"),
+        ("DEFER_PART_STAMPS", "1"),
+        ("DEFER_PART_STAMPS", "ON"),
+        ("DEFER_PART_STAMPS", "true"),
         ("PARITY", "1"),
         ("PARITY", "ON"),
         ("PARITY", "true"),
@@ -999,6 +1004,13 @@ fn config_rejects_invalid_and_unsafe_values() {
         tuned.insert("RELEASE_AT_VERIFY".into(), value.into());
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.release_at_verify, on, "RELEASE_AT_VERIFY={value:?}");
+    }
+    // Deferred part stamps: absent, blank and `off` are off.
+    for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
+        let mut tuned = prod.clone();
+        tuned.insert("DEFER_PART_STAMPS".into(), value.into());
+        let cfg = load(&tuned).unwrap();
+        assert_eq!(cfg.defer_part_stamps, on, "DEFER_PART_STAMPS={value:?}");
     }
     // The parity switch: absent, blank and `off` are off.
     for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
