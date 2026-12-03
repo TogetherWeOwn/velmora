@@ -1303,8 +1303,8 @@ payload per part on average, plus any framing.
   that died leaves its rows, and its slices in `SAFETY`.
 - A sliced UploadPart has no recovery record: an open upload is in none
   (see the table at the top). Its commit stores the part and removes
-  the rows in one batch, and the request raises the rollback stamp
-  after it, before it answers. If that raise fails it answers 503
+  the rows in one batch, and the request raises the rollback stamp after
+  it, before it answers (not with `DEFER_PART_STAMPS` on). If that fails it answers 503
   `SlowDown`; the part is stored all the same, and the client's retry
   replaces it. A client may instead take the part from ListParts, so
   CompleteMultipartUpload raises the stamp again, before the recovery
@@ -2997,7 +2997,8 @@ them). So a catalogue restored to a point inside an open upload has no
 row of the part, and the completion that names it fails with
 `InvalidPart`. The stamp finds a rollback only to a point before a
 later raise. The cron tick raises it every five minutes, as does every
-completion and sliced PutObject. With fewer raises, a restore can also
+sliced PutObject and every completion of an upload that holds a sliced
+part. With fewer raises, a restore can also
 land after the last raise and hide other writes made since, such as a
 single-extent PutObject. The restore procedure therefore always ends
 with the replay from the recovery records, whatever the stamp says.
