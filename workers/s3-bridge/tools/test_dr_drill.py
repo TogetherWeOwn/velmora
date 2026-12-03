@@ -200,6 +200,64 @@ class TeardownTest(unittest.TestCase):
                 dr_drill.isolate_catalogue({}, bad)
 
 
+class ReplayTest(unittest.TestCase):
+    def run_replay(self, answers):
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            (Path(work) / "admin.token").write_text("t\n")
+            before = set(os.listdir(work))
+            calls = iter(answers)
+            result = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
+                                     step=lambda token, host, body: next(calls))
+            # Nothing but the state (counts only) is written.
+            self.assertEqual(set(os.listdir(work)) - before, {"state.json"} - before)
+            self.assertNotIn("secret-key", (Path(work) / "state.json").read_text())
+            return result
+
+    def test_sums_and_exit_status_follow_the_script(self):
+        item = {"bucket": "b", "key": "secret-key"}
+        page = {"extents": 2, "held_checked": 1, "unreadable": [item], "next": {"phase": "x"}}
+        last = {"extents": 3, "unreadable": [item], "held_missing_total": 0, "next": None}
+        code, counts, lists = self.run_replay([(200, page, 0), (200, last, 0)])
+        self.assertEqual((counts["extents"], counts["held_checked"]), (5, 1))
+        self.assertEqual(lists["unreadable"], 1)  # unique, as in the script
+        self.assertEqual(code, 2)
+        clean = {"extents": 1, "next": None}
+        self.assertEqual(self.run_replay([(200, clean, 0)])[0], 0)
+        self.assertEqual(self.run_replay([(200, clean, 1)])[0], 3)  # a call was sent again
+        self.assertEqual(self.run_replay([(409, {"unfinished_since_ms": 1}, 0)])[0], 1)
+        held = {"held_missing_total": 2, "held_missing": [item, item], "next": None}
+        code, counts, lists = self.run_replay([(200, held, 0)])
+        self.assertEqual((code, lists["held_missing"]), (2, 2))
+
+    def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
+        answers = iter([(503, b"{}", {}), (200, b'{"next":null}', {})])
+        real = dr_drill.worker_https
+        dr_drill.worker_https = lambda *a, **k: next(answers)
+        try:
+            status, answer, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
+        finally:
+            dr_drill.worker_https = real
+        self.assertEqual((status, answer, resent), (200, {"next": None}, 1))
+
+
+class BackupTest(unittest.TestCase):
+    def test_only_automatic_backups_are_restore_points(self):
+        ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+        ps.call = lambda method, path: {"data": [
+            {"id": "manual", "state": "success", "completed_at": "2026-12-03T15:30:00Z",
+             "backup_policy": None},
+            {"id": "auto", "state": "success", "completed_at": "2026-12-03T13:00:00Z",
+             "backup_policy": {"name": "Production daily"}},
+            {"id": "older", "state": "success", "completed_at": "2026-12-03T01:00:00Z",
+             "backup_policy": {"name": "Production daily"}}]}
+        self.assertEqual(ps.latest_backup("main")["id"], "auto")
+        ps.call = lambda method, path: {"data": [{"id": "manual", "state": "success",
+                                                  "backup_policy": None}]}
+        with self.assertRaises(SystemExit):
+            ps.latest_backup("main")
+
+
 class ArgsTest(unittest.TestCase):
     def test_rehearsal_object_count_is_bounded(self):
         base = ["rehearse", "--work", "/nonexistent", "--planetscale-env", "x", "--release", "r",

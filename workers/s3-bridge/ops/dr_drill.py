@@ -208,9 +208,13 @@ class PlanetScale:
 
     def latest_backup(self, branch):
         data = self.call("GET", f"branches/{branch}/backups?per_page=25")
-        done = [b for b in data.get("data", []) if b.get("state") == "success"]
+        # Automatic backups only (they carry the backup policy that made
+        # them): a manual one, taken for a release, say, is not what a real
+        # recovery would start from and would shorten the window measured.
+        done = [b for b in data.get("data", []) if b.get("state") == "success"
+                and b.get("backup_policy") and not b.get("deleted_at")]
         if not done:
-            raise DrillError(f"no successful backup of {branch}")
+            raise DrillError(f"no successful automatic backup of {branch}")
         return max(done, key=lambda b: b.get("completed_at") or "")
 
     def backup_create(self, branch):
@@ -713,46 +717,87 @@ def wait_http(host, deadline_s=300):
     raise DrillError("the drill Worker does not answer")
 
 
-def replay(state, host, token_file, since_ms, margin_ms=None):
-    # The script's scratch (the bearer header, raw answers) stays in the
-    # private run directory and goes at teardown, also when it is killed.
-    scratch = state.work / "tmp"
-    scratch.mkdir(mode=0o700, exist_ok=True)
-    # Only what the script needs: HOME in the scratch directory, so no
-    # operator curl config (a trace file, say) sees the bearer header.
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(scratch),
-           "CURL_HOME": str(scratch), "LC_ALL": "C.UTF-8", "TMPDIR": str(scratch),
-           "VELMORA_ADMIN_TOKEN_FILE": str(token_file)}
-    out = state.work / "replay.json"
-    # Its stderr can carry raw answers that name objects: scratch, too.
-    with os.fdopen(private_file(out), "w") as stdout, \
-            os.fdopen(private_file(scratch / "replay.err"), "w") as stderr:
-        child = subprocess.Popen([str(OPS / "catalog-replay.sh"), f"https://{host}", str(since_ms),
-                                  *([] if margin_ms is None else [str(margin_ms)])],
-                                 env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+REPLAY_SUMS = ("disables", "tenants", "manifests", "published", "present", "superseded", "extents",
+               "article_plans", "safety_missing", "tombstones", "deleted", "duplicate",
+               "other_bucket_total", "held_checked", "held_missing_total", "held_dropped_total")
+REPLAY_LISTS = ("unpublishable", "damaged_unpublished", "unreadable", "other_bucket", "twins",
+                "held_missing")
+
+
+def replay_step(token, host, body, retries=5, pause=time.sleep):
+    """One POST /_admin/restore, sent again on no answer or a 5xx as
+    ops/catalog-replay.sh does. Returns (status, answer, times sent again)."""
+    resent = 0
+    while True:
         try:
-            child.wait(timeout=6 * 3600)
-        finally:
-            if child.poll() is None:
-                os.killpg(child.pid, 9)
-                child.wait()
-    proc = child
-    # A status line, then the summed counts as one JSON document. The lists
-    # can name objects, so only their lengths leave this function, and the
-    # file goes at teardown.
-    text = out.read_text()
+            status, data, _ = worker_https(host, "POST", "/_admin/restore", {
+                "authorization": f"Bearer {token}", "content-type": "application/json"},
+                json.dumps(body).encode(), timeout=300)
+        except (OSError, http.client.HTTPException):
+            status, data = 0, b""
+        if not (status == 0 or 500 <= status < 600) or resent >= retries:
+            break
+        resent += 1
+        pause(30 + resent * 5)
     try:
-        summary = json.loads(text[text.index("\n{") + 1:] if "\n{" in text else text or "{}")
+        answer = json.loads(data) if data.startswith(b"{") else {}
     except json.JSONDecodeError:
-        summary = {}
-    counts = {k: v for k, v in summary.items() if not isinstance(v, (list, dict))}
-    lists = {k: len(v) for k, v in summary.items() if isinstance(v, list)}
+        answer = {}
+    return status, answer, resent
+
+
+def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step):
+    """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
+    same sums and exit status) driven from here. Its answers can name
+    buckets and objects, so they are reduced to counts in memory and no
+    answer is ever written: only counts and list lengths leave."""
+    token = Path(token_file).read_text().strip()
+    body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms})}
+    counts = {k: 0 for k in REPLAY_SUMS}
+    seen = {k: set() for k in ("unreadable", "twins")}  # the script keeps these unique
+    lengths = {k: 0 for k in REPLAY_LISTS}
+    calls = resent = 0
+    code = None
+    while code is None:
+        calls += 1
+        status, answer, again = step(token, host, body)
+        resent += again
+        if status != 200:
+            log("replay_refused", call=calls, status=status,
+                unfinished=isinstance(answer.get("unfinished_since_ms"), int),
+                tenant_conflicts=len(answer.get("tenant_conflicts") or []))
+            code = 1
+            break
+        for k in REPLAY_SUMS:
+            counts[k] += int(answer.get(k) or 0)
+        for k in REPLAY_LISTS:
+            items = answer.get(k) or []
+            if k in seen:
+                seen[k].update(json.dumps(i, sort_keys=True) for i in items)
+                lengths[k] = len(seen[k])
+            else:
+                lengths[k] += len(items)
+        counts["damaged_total"] = int(answer.get("damaged_total") or 0)
+        lengths["damaged"] = len(answer.get("damaged") or [])
+        log("replay_call", call=calls, extents=counts["extents"], phase=(answer.get("next") or {}).get("phase")
+            if isinstance(answer.get("next"), dict) else None)
+        if answer.get("next") is None:
+            code = 0
+        else:
+            body = {"cursor": answer["next"]}
+        del answer
+    if code == 0:
+        damage = sum(lengths[k] for k in ("unpublishable", "damaged_unpublished", "unreadable", "twins"))
+        if counts["held_missing_total"] or damage or counts["damaged_total"] or counts["other_bucket_total"]:
+            code = 2
+        if resent:
+            code = 3
     runs = state.data["facts"].get("replays", []) + [
-        {"since_ms": since_ms, "exit": proc.returncode, "counts": counts, "lists": lists}]
-    state.fact(replays=runs, replay_exit=proc.returncode, replay_counts=counts,
-               replay_list_lengths=lists)
-    log("replay", exit=proc.returncode, counts=counts, lists=lists)
-    return proc.returncode, counts, lists
+        {"since_ms": since_ms, "exit": code, "calls": calls, "resent": resent, "counts": counts,
+         "lists": lengths}]
+    state.fact(replays=runs, replay_exit=code, replay_counts=counts, replay_list_lengths=lengths)
+    log("replay", exit=code, counts=counts, lists=lengths)
+    return code, counts, lengths
 
 
 def replay_to_end(state, host, since_ms, margin_ms=None):
