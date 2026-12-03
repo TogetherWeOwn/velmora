@@ -128,9 +128,19 @@ async fn a_sliced_put_reports_a_failed_rollback_stamp_separately_from_commit() {
 #[tokio::test(flavor = "current_thread")]
 async fn head_failures_stay_bodyless_and_report_stage_and_size() {
     let rig = rig_selected();
-    let (_, signer) = rig.standard(BUCKET).await;
+    let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, KEY, b"payload").await.expect(200);
-    let request = || {
+    // A key this isolate has not verified reads its object on its own,
+    // after authentication; the uploader's reads it with its authority.
+    let cold = rig
+        .key(
+            "AKIDTESTCOLDKEY00001",
+            "secret-cold-key-secret-cold-key01",
+            KeyStatus::Active,
+        )
+        .await;
+    rig.grant(&cold.akid, &bucket, Perm::Rw).await;
+    let head = |signer: &Signer| {
         signer.sign(
             rig.now(),
             Method::Head,
@@ -142,18 +152,32 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
     };
     let sql = &rig.bridge.catalog.sql;
     *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
-    assert!(observed(&rig, request(), "HEAD", 500, &["auth", "unknown"])
-        .await
-        .body
-        .is_empty());
+    assert!(
+        observed(&rig, head(&signer), "HEAD", 500, &["auth", "unknown"])
+            .await
+            .body
+            .is_empty()
+    );
     *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
     assert!(
-        observed(&rig, request(), "HEAD", 500, &["lookup", "unknown"])
+        observed(&rig, head(&cold), "HEAD", 500, &["lookup", "unknown"])
             .await
             .body
             .is_empty()
     );
     sql.fail_matching.borrow_mut().take();
+    // A generation that does not decode, read with the authority.
+    sql.inner
+        .fixture_exec("UPDATE generations SET size = -1", &[])
+        .await
+        .unwrap();
+    assert!(
+        observed(&rig, head(&signer), "HEAD", 500, &["lookup", "unknown"])
+            .await
+            .body
+            .is_empty()
+    );
+    let request = || head(&signer);
     sql.inner
         .fixture_exec(
             "UPDATE generations SET size = ?1, content_json = 'null'",
