@@ -30,6 +30,7 @@ in the environment.
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -565,6 +566,18 @@ def main(argv=None):
         and not (a.idle_pg_before and a.idle_pg_after)
     ):
         ap.error("an idle window needs --idle-pg-before and --idle-pg-after")
+    if a.action == "report":
+        if not (math.isfinite(a.planning_tb_per_day) and a.planning_tb_per_day > 0):
+            ap.error("--planning-tb-per-day must be a positive number")
+        if not (a.min_hours > 0):
+            ap.error("--min-hours must be positive")
+        if ts(a.end) <= ts(a.start):
+            ap.error("the window must end after it starts")
+        if a.idle_start:
+            if ts(a.idle_end) <= ts(a.idle_start):
+                ap.error("the idle window must end after it starts")
+            if ts(a.idle_start) < ts(a.end) and ts(a.idle_end) > ts(a.start):
+                ap.error("the idle window must not overlap the measured window")
     if a.action == "pg-snapshot":
         return pg_snapshot()
     out = report(a)

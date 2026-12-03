@@ -7,7 +7,8 @@
     replay.py summary --state DIR
     replay.py cleanup --endpoint URL --bucket B --state DIR
 
-`run` draws a seeded Poisson schedule from the mix's hourly rates times
+`--max-upload-gb` bounds the bytes of successful uploads (a failed attempt's
+bytes are not counted). `run` draws a seeded Poisson schedule from the mix's hourly rates times
 `--scale`, then issues each request when it is due: uploads (single and
 multipart) of seeded pseudo-random bytes, object GETs checked byte for byte by
 length and SHA-256, HEADs, listings, deletes and requests for missing keys. A
@@ -26,6 +27,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sqlite3
@@ -611,9 +613,11 @@ class Replay:
             **self.ledger.stats(),
             **(extra or {}),
         }
-        (self.state / "summary.json").write_text(
-            json.dumps(s, indent=1, sort_keys=True) + "\n"
-        )
+        tmp = self.state / "summary.json.tmp"
+        tmp.write_text(json.dumps(s, indent=1, sort_keys=True) + "\n")
+        os.replace(
+            tmp, self.state / "summary.json"
+        )  # a crash never leaves half a summary
         return s
 
     def pin(self, mix):
@@ -689,6 +693,10 @@ class Replay:
         return self.summary(meta | {"finished": True})
 
     def verify(self):
+        if not (self.state / "finished").exists():
+            sys.exit(
+                "verify: the replay has not finished; never verify beside a running replay"
+            )
         live = self.ledger.live()
         before = self.c["verify:ok"]
         started = datetime.now(UTC).isoformat(timespec="seconds")
@@ -706,10 +714,11 @@ class Replay:
 
     def cleanup(self):
         r, err = self.call(self.s3.get_bucket_versioning, Bucket=self.a.bucket)
-        if err is not None:
+        if err is not None and err != 501:
             # Plain deletes in a versioned bucket only add delete markers: never guess.
             sys.exit(f"cleanup: bucket versioning status unknown ({err})")
-        if r.get("Status") in ("Enabled", "Suspended"):
+        self.abort_uploads()
+        if err is None and r.get("Status") in ("Enabled", "Suspended"):
             return self.cleanup_versions()
         token, n = None, 0
         while True:
@@ -720,6 +729,10 @@ class Replay:
             if err is not None:
                 sys.exit(f"cleanup listing failed: {err}")
             for o in r.get("Contents", []):
+                if not o["Key"].startswith(self.prefix):
+                    sys.exit(
+                        "cleanup: the listing returned a key outside the run prefix"
+                    )
                 _, err = self.call(
                     self.s3.delete_object, Bucket=self.a.bucket, Key=o["Key"]
                 )
@@ -736,6 +749,25 @@ class Replay:
         print(json.dumps({"deleted": n, "left_under_prefix": left}))
         return left
 
+    def abort_uploads(self):
+        """Abort the run's unfinished multipart uploads, so no orphaned parts stay billed."""
+        r, err = self.call(
+            self.s3.list_multipart_uploads, Bucket=self.a.bucket, Prefix=self.prefix
+        )
+        if err is not None:
+            sys.exit(f"cleanup: listing unfinished uploads failed ({err})")
+        for u in r.get("Uploads", []):
+            if not u["Key"].startswith(self.prefix):
+                sys.exit(
+                    "cleanup: the upload listing returned a key outside the run prefix"
+                )
+            self.call(
+                self.s3.abort_multipart_upload,
+                Bucket=self.a.bucket,
+                Key=u["Key"],
+                UploadId=u["UploadId"],
+            )
+
     def cleanup_versions(self):
         """A versioned bucket: delete every version and delete marker under the prefix."""
         n = 0
@@ -750,7 +782,9 @@ class Replay:
                 break
             for o in items:
                 if not o["Key"].startswith(self.prefix):
-                    continue
+                    sys.exit(
+                        "cleanup: the version listing returned a key outside the run prefix"
+                    )
                 _, err = self.call(
                     self.s3.delete_object,
                     Bucket=self.a.bucket,

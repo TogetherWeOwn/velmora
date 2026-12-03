@@ -48,6 +48,7 @@ class FakeS3:
 
     def __init__(self):
         self.objects, self.uploads, self.calls = {}, {}, Counter()
+        self.open_uploads = {}
         self.corrupt = set()
         self.slowdowns = 0
         self.meta = types.SimpleNamespace(
@@ -81,6 +82,12 @@ class FakeS3:
     def delete_object(self, Bucket, Key, VersionId=None):
         self._count("delete")
         self.objects.pop(Key, None)
+
+    def list_multipart_uploads(self, Bucket, Prefix):
+        uploads = [
+            {"Key": v["key"], "UploadId": u} for u, v in self.open_uploads.items()
+        ]
+        return {"Uploads": [x for x in uploads if x["Key"].startswith(Prefix)]}
 
     def get_bucket_versioning(self, Bucket):
         return {"Status": self.versioning} if self.versioning else {}
@@ -382,6 +389,29 @@ class ReplayRunTest(unittest.TestCase):
         )
         third = self.make(s3, hours=0.0005)
         self.assertEqual(third.run(MIX)["skipped_on_resume"], s["skipped_on_resume"])
+
+    def test_verify_refuses_an_unfinished_run(self):
+        r = self.make(FakeS3())
+        with self.assertRaises(SystemExit):
+            r.verify()
+
+    def test_cleanup_aborts_uploads_and_refuses_foreign_keys(self):
+        s3 = FakeS3()
+        r = self.make(s3)
+        s3.open_uploads["u9"] = {"key": f"{r.prefix}o/x"}
+        s3.abort_multipart_upload = mock.Mock(
+            side_effect=lambda **kw: s3.open_uploads.pop(kw["UploadId"])
+        )
+        r.put(f"{r.prefix}o/a", 10)
+        self.assertEqual(r.cleanup(), 0)
+        self.assertEqual(s3.open_uploads, {})
+        r.put(f"{r.prefix}o/b", 10)
+        s3.list_objects_v2 = lambda **kw: {
+            "Contents": [{"Key": "someone-else/k"}],
+            "KeyCount": 1,
+        }
+        with self.assertRaises(SystemExit):
+            r.cleanup()
 
     def test_cleanup_stops_when_versioning_is_unknown(self):
         s3 = FakeS3()
