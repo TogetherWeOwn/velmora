@@ -1682,3 +1682,24 @@ async fn overlap_does_not_wait_for_a_busy_later_backbone() {
     assert!(rig.bridge.clock.now().0 - started.0 < 2_000);
     assert!(rig.checks(&s).is_empty());
 }
+
+/// A later backbone read ahead of a round that stops at the first leaves
+/// no strike: its health is reported only when the round in order takes
+/// the read.
+#[tokio::test]
+async fn overlap_reports_no_health_for_a_read_the_round_does_not_take() {
+    let rig = overlap_rig(0, true).await;
+    let (s, plan) = rig.on_two(37).await;
+    rig.servers[0].hide(&plan[1].message_id).await;
+    rig.servers[1].drop_next_logins(8).await;
+    let dialed = rig.bridge.nntp.dials_to("p1");
+    let reported = rig.bridge.catalog.failures_reported.get();
+    assert_eq!(
+        retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+        MISSING_BACKOFF_SECS[0]
+    );
+    // The second backbone was asked ahead of the round, and failed.
+    assert!(rig.bridge.nntp.dials_to("p1") > dialed);
+    assert_eq!(rig.bridge.catalog.failures_reported.get(), reported);
+    assert!(rig.checks(&s).is_empty());
+}

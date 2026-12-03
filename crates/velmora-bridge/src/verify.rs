@@ -141,6 +141,8 @@
 //! backbones. An addendum that cannot be read fails the job, and nothing
 //! is released.
 
+use core::cell::RefCell;
+
 use futures_util::future::join_all;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -150,7 +152,8 @@ use zeroize::Zeroizing;
 
 use crate::config::VerifyMode;
 use crate::fetch::{
-    ask_articles_together, job_holder, read_articles, stat_articles, ProviderSession, ReadTally,
+    ask_articles_together, job_holder, read_articles, report_health, stat_articles, Health,
+    ProviderSession, ReadTally,
 };
 use crate::parity::ParityPlan;
 use crate::pool::Pool;
@@ -268,6 +271,18 @@ pub fn sample_backbone(kek: &KekBytes, extent: &ExtentId, backbones: usize) -> u
     let count = u64::try_from(backbones.max(1)).unwrap_or(u64::MAX);
     // Below `backbones`, so it fits a `usize`.
     (draw_word(&sample_draw(kek, extent), 8) % count) as usize
+}
+
+/// A read of a backbone made ahead of the round ([`VERIFY_OVERLAP`]):
+/// the kind it asked for, the time before its first question, its result,
+/// and the health of its sessions, not reported yet.
+///
+/// [`VERIFY_OVERLAP`]: crate::config::VerifyConfig::overlap
+struct Overlapped<'p> {
+    kind: VerifyKind,
+    began: UnixMs,
+    read: Staged<(&'p ProviderConfig, ReadTally)>,
+    health: Vec<(&'p str, Health)>,
 }
 
 /// What the light check asks for one extent.
@@ -604,13 +619,15 @@ where
         providers: &[&'p ProviderConfig],
         kind: VerifyKind,
     ) -> Staged<(&'p ProviderConfig, ReadTally)> {
-        self.read_backbone_or_wait(lease, plan, providers, kind, true)
+        self.read_backbone_or_wait(lease, plan, providers, kind, true, None)
             .await
     }
 
     /// [`Self::read_backbone`]; without `wait` a backbone with no free
     /// slot ends at once with [`Stop::NoPermit`] instead of waiting for
-    /// one.
+    /// one. With `deferred` the health of each session is put there
+    /// instead of being reported: the caller reports it only if it takes
+    /// the read ([`report_deferred`]).
     async fn read_backbone_or_wait<'p>(
         &self,
         lease: &Lease,
@@ -618,6 +635,7 @@ where
         providers: &[&'p ProviderConfig],
         kind: VerifyKind,
         wait: bool,
+        deferred: Option<&RefCell<Vec<(&'p str, Health)>>>,
     ) -> Staged<(&'p ProviderConfig, ReadTally)> {
         let holder = job_holder(lease);
         let rows: Vec<&ArticleRow> = plan.iter().collect();
@@ -688,7 +706,13 @@ where
                         ask_articles_together(&mut session, Some(lease), &rows, how).await
                     }
                 };
-                session.close().await;
+                match deferred {
+                    Some(deferred) => {
+                        let health = session.finish().await;
+                        deferred.borrow_mut().push((provider.id.as_str(), health));
+                    }
+                    None => session.close().await,
+                }
                 match tally {
                     // The provider refused the account: the next one of the
                     // backbone is asked.
@@ -1152,7 +1176,7 @@ where
         groups: &'p [(String, Vec<&'p ProviderConfig>)],
         first: usize,
         light: Option<&Light>,
-    ) -> Vec<(VerifyKind, UnixMs, Staged<(&'p ProviderConfig, ReadTally)>)> {
+    ) -> Vec<Overlapped<'p>> {
         let overlap =
             self.cfg.verify.overlap && first == 0 && groups.len() > 1 && !shares_a_pool(groups);
         let Some(light) = light.filter(|l| overlap && !l.need_full()) else {
@@ -1190,6 +1214,11 @@ where
         let began = self.clock.now();
         let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);
         crate::trace::job_note(|t| t.wanted = t.wanted.max(wanted));
+        // The health of a later backbone's sessions is reported only when
+        // the round in order takes its read: a read the round does not
+        // reach leaves no strike, as if it had not been made.
+        let deferred: Vec<RefCell<Vec<(&'p str, Health)>>> =
+            groups.iter().map(|_| RefCell::new(Vec::new())).collect();
         let reads = groups
             .iter()
             .zip(&kinds)
@@ -1197,7 +1226,8 @@ where
             .map(|(index, ((_, providers), kind))| {
                 // Only the first backbone waits for a slot: the round in
                 // order reads one that had none when it gets there.
-                self.read_backbone_or_wait(lease, &plan.rows, providers, *kind, index == 0)
+                let later = (index > 0).then(|| &deferred[index]);
+                self.read_backbone_or_wait(lease, &plan.rows, providers, *kind, index == 0, later)
             });
         // Every read runs to its end: one dropped halfway would leave its
         // slot to expire instead of giving it back.
@@ -1205,8 +1235,21 @@ where
         kinds
             .into_iter()
             .zip(reads)
-            .map(|(kind, read)| (kind, began, read))
+            .zip(deferred)
+            .map(|((kind, read), health)| Overlapped {
+                kind,
+                began,
+                read,
+                health: health.into_inner(),
+            })
             .collect()
+    }
+
+    /// Reports the health a read of [`Self::overlapped_reads`] put off.
+    async fn report_deferred(&self, health: Vec<(&str, Health)>) {
+        for (id, health) in health {
+            report_health(&self.catalog, &self.clock, id, health).await;
+        }
     }
 
     /// `reached` is the resume point the job has got to and the row does
@@ -1246,11 +1289,17 @@ where
                 true => lease.cursor,
                 false => index as u32 * CURSOR_STEPS,
             };
+            // A later read that found no slot is read again here, in
+            // order; its own health stays unreported, as the read was
+            // not taken.
             let ahead = overlapped
                 .next()
-                .filter(|(_, _, read)| index == first || !matches!(read, Err(Stop::NoPermit)));
+                .filter(|o| index == first || !matches!(o.read, Err(Stop::NoPermit)));
             let (kind, began, read) = match ahead {
-                Some((kind, began, read)) => (kind, began, read),
+                Some(o) => {
+                    self.report_deferred(o.health).await;
+                    (o.kind, o.began, o.read)
+                }
                 None => {
                     let kind = self
                         .backbone_kind(
