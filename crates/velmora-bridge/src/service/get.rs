@@ -20,7 +20,8 @@ use futures_util::stream::{self, Stream, StreamExt};
 use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 
 use super::common::{
-    authenticate_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
+    authenticate_read_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
+    ReadAsk,
 };
 use crate::config::{ColdFill, Maintenance, COLD_FILL_REREAD_MS, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
@@ -32,7 +33,7 @@ use crate::fetch::{
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, ReadExtent};
 use crate::types::{
     BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, R2Copies, RespBody, Result,
     S3Request, S3Response, SafetyState, UnixMs,
@@ -121,14 +122,31 @@ fn stamped_recently(now: UnixMs, at: i64) -> bool {
     now.within(UnixMs(at), READ_STAMP_MS)
 }
 
+/// Whether this isolate remembers a recent stamp of `extent`, so a read
+/// of it need not stamp it again. Never for a read from a cache copy the
+/// catalogue did not count (`copies`): only its stamp counts that copy.
+fn remembered(now: UnixMs, extent: &ExtentId, from_cache: bool, copies: Option<R2Copies>) -> bool {
+    if from_cache && copies.is_some_and(|copies| !copies.cache) {
+        return false;
+    }
+    STAMPED.with(|memo| {
+        memo.borrow()
+            .get(extent.as_str())
+            .is_some_and(|&at| stamped_recently(now, at))
+    })
+}
+
 /// Records that `extent` served a read, for the eviction order. Best
 /// effort: a failed stamp never fails the read. `from_cache`: the bytes
 /// came from the cache fill; the same write counts a fill that the
-/// catalogue did not know about.
+/// catalogue did not know about. `copies`: what the catalogue counted
+/// when this read planned; a cache copy it did not count is stamped
+/// whatever this isolate remembers, since only the stamp counts it.
 async fn stamp_read<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentId,
     from_cache: bool,
+    copies: Option<R2Copies>,
 ) where
     C: Catalog,
     B: BlobStore,
@@ -141,12 +159,7 @@ async fn stamp_read<C, B, N, J, K, T>(
         return;
     }
     let now = bridge.clock.now();
-    let recent = STAMPED.with(|memo| {
-        memo.borrow()
-            .get(extent.as_str())
-            .is_some_and(|&at| stamped_recently(now, at))
-    });
-    if recent {
+    if remembered(now, extent, from_cache, copies) {
         return;
     }
     let stamped = bridge
@@ -503,15 +516,29 @@ async fn plan<
     observed: &mut GetObservation,
 ) -> core::result::Result<Planned, S3Response> {
     observed.mark_stage(Stage::Auth);
-    let authed = authenticate_observed(bridge, &req, observed).await?;
+    // One catalogue statement for the request: who asks, what the key
+    // holds now, and the extents of the range the headers name. The
+    // range is only a guess there (it is judged below, against the
+    // object); extents that do not cover what is served are read again.
+    let mut ask = ReadAsk {
+        head,
+        max_len: bridge.cfg.get_fanout_bytes.unwrap_or(u64::MAX),
+        found: None,
+    };
+    let authed = authenticate_read_observed(bridge, &req, Some(&mut ask), observed).await?;
     let (bucket, key) = authed.object()?;
     observed.mark_stage(Stage::Lookup);
-    let generation = bridge
-        .catalog
-        .live_generation(&bucket.id, key)
-        .await
-        .map_err(|e| lookup_failed(observed, &e))?
-        .ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
+    let (generation, near) = match ask.found {
+        Some(found) => {
+            let found = found.map_err(|e| lookup_failed(observed, &e))?;
+            (found.generation, found.extents)
+        }
+        None => {
+            let live = bridge.catalog.live_generation(&bucket.id, key).await;
+            (live.map_err(|e| lookup_failed(observed, &e))?, Vec::new())
+        }
+    };
+    let generation = generation.ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
     // A live pointer is served only for the object it was asked for.
     if generation.bucket_id != bucket.id || generation.key != key {
         return Err(internal());
@@ -612,8 +639,60 @@ async fn plan<
         resp.body = RespBody::Fanout(fanout);
         return Ok(Planned::Done(resp));
     }
-    let todo = plan_pieces(&bridge.catalog, &generation.id, range.start, end, observed).await?;
+    let todo = match covers(&near, range.start, end) {
+        true => {
+            observed.mark_stage(Stage::Plan);
+            pieces(known(near, bridge.clock.now()), range.start, range.length())
+                .filter(|todo| !todo.is_empty())
+                .ok_or_else(internal)?
+        }
+        false => plan_pieces(&bridge.catalog, &generation.id, range.start, end, observed).await?,
+    };
     Ok(Planned::Body(resp, bucket.clone(), todo))
+}
+
+/// Whether `extents`, in order, begin at or before `start` and reach
+/// `end`. Whether they tile the range between is judged by [`pieces`].
+fn covers(extents: &[ReadExtent], start: u64, end: u64) -> bool {
+    let begins = extents
+        .first()
+        .and_then(|e| e.row.plain_offset)
+        .is_some_and(|at| at <= start);
+    let reaches = extents
+        .last()
+        .and_then(|e| e.row.plain_offset?.checked_add(e.row.plain_size))
+        .is_some_and(|at| at >= end);
+    begins && reaches
+}
+
+/// The rows of `extents` with their hot-tier counts. The read stamp each
+/// came with is remembered: an extent stamped within [`READ_STAMP_MS`]
+/// is not stamped by this read, as if this isolate had stamped it, unless
+/// the read is from a cache copy the catalogue does not count, which only
+/// its stamp counts ([`remembered`]).
+fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copies>)> {
+    STAMPED.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        for extent in &extents {
+            let Some(at) = extent.last_read_at else {
+                continue;
+            };
+            if !stamped_recently(now, at.0) {
+                continue;
+            }
+            if memo.len() >= STAMP_MEMO {
+                memo.clear();
+            }
+            let seen = memo
+                .entry(extent.row.id.as_str().to_owned())
+                .or_insert(at.0);
+            *seen = (*seen).max(at.0);
+        }
+    });
+    extents
+        .into_iter()
+        .map(|extent| (extent.row, extent.copies))
+        .collect()
 }
 
 // A frozen extent may need a probe of both the cache and the safety copy.
@@ -717,21 +796,25 @@ async fn granted<
 ) -> core::result::Result<S3Response, S3Response> {
     // The grant was minted for a generation that existed and a range
     // inside it; anything else here is a fault, not a client error.
+    // The generation and the extents of the granted range in one
+    // catalogue statement.
     observed.mark_stage(Stage::Lookup);
-    let generation = bridge
+    let end = grant.start.checked_add(grant.len).ok_or_else(internal)?;
+    let pinned = bridge
         .catalog
-        .generation_by_id(&grant.bucket, &grant.generation)
+        .pinned_read(&grant.bucket, &grant.generation, grant.start, end)
         .await
         .map_err(|e| lookup_failed(observed, &e))?;
     observed.mark_stage(Stage::Grant);
-    let (bucket, generation) = generation.ok_or_else(internal)?;
+    let (bucket, generation, extents) = pinned.ok_or_else(internal)?;
     observed.record_size(generation.size);
-    let end = grant
-        .start
-        .checked_add(grant.len)
-        .filter(|&end| end <= generation.size)
+    if end > generation.size {
+        return Err(internal());
+    }
+    observed.mark_stage(Stage::Plan);
+    let todo = pieces(known(extents, bridge.clock.now()), grant.start, grant.len)
+        .filter(|todo| !todo.is_empty())
         .ok_or_else(internal)?;
-    let todo = plan_pieces(&bridge.catalog, &generation.id, grant.start, end, observed).await?;
     // A local copy can disappear after the parent's HEAD. Frozen
     // children try both read-only tiers but never try a cold fill.
     let no_cold_fill = bridge.catalog.is_frozen();
@@ -1740,7 +1823,8 @@ where
         };
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
         if !self.no_cold_fill {
-            self.wait(stamp_read(bridge, &extent.id, from_cache)).await;
+            self.wait(stamp_read(bridge, &extent.id, from_cache, piece.copies))
+                .await;
         }
         Ok(held)
     }
@@ -1928,7 +2012,7 @@ where
         let stamp = bounded(
             bridge.budget.sleeper(),
             ADMIT_WAIT_MS,
-            stamp_read(bridge, &extent.id, false),
+            stamp_read(bridge, &extent.id, false, piece.copies),
         );
         self.wait(stamp).await;
         Ok(Prepared::Cold(held))
@@ -2065,7 +2149,7 @@ where
                             let item = retain(&room, work, plain)
                                 .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                             self.read_turn = None;
-                            stamp_read(bridge, &extent.id, true).await;
+                            stamp_read(bridge, &extent.id, true, piece.copies).await;
                             return Ok(Prepared::Warm(item));
                         }
                         work
@@ -2308,6 +2392,31 @@ mod tests {
         assert!(stamped_recently(now, now.0 - (READ_STAMP_MS - 1)));
         assert!(!stamped_recently(now, now.0 - READ_STAMP_MS));
         assert!(!stamped_recently(now, now.0 + READ_STAMP_MS));
+    }
+
+    /// A stamp this isolate remembers, from its own write or from a
+    /// lookup, spares a read its stamp, but not a read from a cache copy
+    /// the catalogue does not count: that stamp is what counts the copy.
+    #[test]
+    fn a_remembered_stamp_never_skips_counting_a_cache_copy() {
+        let now = UnixMs(10_000_000);
+        let extent = ExtentId::new("ext-remembered".to_owned());
+        STAMPED.with(|memo| {
+            memo.borrow_mut()
+                .insert(extent.as_str().to_owned(), now.0 - 1_000)
+        });
+        let counted = |cache| {
+            Some(R2Copies {
+                cache,
+                safety: true,
+            })
+        };
+        assert!(remembered(now, &extent, false, counted(false)));
+        assert!(remembered(now, &extent, true, counted(true)));
+        assert!(remembered(now, &extent, true, None));
+        assert!(!remembered(now, &extent, true, counted(false)));
+        let other = ExtentId::new("ext-other".to_owned());
+        assert!(!remembered(now, &other, false, counted(true)));
     }
 
     /// Polls `stream` once for its next item.

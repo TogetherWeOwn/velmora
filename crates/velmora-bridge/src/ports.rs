@@ -813,6 +813,147 @@ pub struct Authority {
     pub perm: Option<Perm>,
 }
 
+/// The plaintext a read expects to serve, as far as its request line and
+/// headers tell before the object is known ([`Catalog::read_lookup`]).
+/// Only a guess: which extents come along with the lookup. The read is
+/// planned against the generation afterwards, and extents that do not
+/// cover what it serves are read again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadWindow {
+    /// No extents (HEAD).
+    Nothing,
+    /// `[start, end)`, cut at the size of the object.
+    Span { start: u64, end: u64 },
+    /// The last `len` bytes.
+    Tail { len: u64 },
+}
+
+/// What a GET or HEAD asks of the catalogue beside its authority.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadQuery<'a> {
+    /// The object key.
+    pub key: &'a str,
+    pub window: ReadWindow,
+    /// The longest window that brings extents: a longer read is not
+    /// served from this invocation.
+    pub max_len: u64,
+}
+
+/// An extent of a read, with the hot-tier counts of
+/// [`Catalog::extents_to_serve`] and its last read stamp.
+#[derive(Clone, Debug)]
+pub struct ReadExtent {
+    pub row: ExtentRow,
+    pub copies: Option<R2Copies>,
+    pub last_read_at: Option<UnixMs>,
+}
+
+/// The live object of a read: its generation and the extents of the
+/// window the query named. None for a key without a live object.
+#[derive(Clone, Debug, Default)]
+pub struct LiveRead {
+    pub generation: Option<GenerationRow>,
+    pub extents: Vec<ReadExtent>,
+}
+
+/// [`Catalog::read_lookup`]. The live part is looked up only for an
+/// active key with a grant on the bucket (`None` otherwise), and an error
+/// reading it is kept apart: what is wrong with an object never changes
+/// the answer to a request that is refused. No `Debug`: the key row
+/// holds a wrapped secret.
+#[derive(Default)]
+pub struct ReadLookup {
+    pub authority: Authority,
+    pub live: Option<Result<LiveRead>>,
+}
+
+/// Plaintext `[start, end)` of `window` against an object of `size`
+/// bytes; `None` when that is empty or longer than `max_len`.
+pub fn read_window(window: ReadWindow, size: u64, max_len: u64) -> Option<(u64, u64)> {
+    let (start, end) = match window {
+        ReadWindow::Nothing => return None,
+        ReadWindow::Span { start, end } => (start, end.min(size)),
+        ReadWindow::Tail { len } => (size.saturating_sub(len), size),
+    };
+    (start < end && end - start <= max_len).then_some((start, end))
+}
+
+/// [`Catalog::read_lookup`] from the single reads, in turn: what every
+/// catalogue must answer, however it reads it.
+pub async fn read_lookup_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    akid: &str,
+    bucket: &str,
+    q: &ReadQuery<'_>,
+) -> Result<ReadLookup> {
+    let authority = c.authority(akid, bucket).await?;
+    // An active key with a grant on a bucket of its own principal (the
+    // isolation rule): nothing of another owner's object is read.
+    let live = match (&authority.key, &authority.bucket) {
+        (Some(key), Some(b))
+            if key.status == crate::types::KeyStatus::Active
+                && authority.perm.is_some()
+                && b.owner == key.principal =>
+        {
+            Some(live_read_by_parts(c, &b.id, q).await)
+        }
+        _ => None,
+    };
+    Ok(ReadLookup { authority, live })
+}
+
+/// [`Catalog::pinned_read`] from the single reads, in turn.
+pub async fn pinned_read_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    bucket: &BucketId,
+    generation: &GenerationId,
+    start: u64,
+    end: u64,
+) -> Result<Option<(Bucket, GenerationRow, Vec<ReadExtent>)>> {
+    let Some((bucket, generation)) = c.generation_by_id(bucket, generation).await? else {
+        return Ok(None);
+    };
+    let extents = c.extents_to_serve(&generation.id, start, end).await?;
+    Ok(Some((bucket, generation, unstamped(extents))))
+}
+
+/// The live part of [`Catalog::read_lookup`] from the single reads.
+async fn live_read_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    bucket: &BucketId,
+    q: &ReadQuery<'_>,
+) -> Result<LiveRead> {
+    let Some(generation) = c.live_generation(bucket, q.key).await? else {
+        return Ok(LiveRead::default());
+    };
+    // The extents are a guess at what the body needs: an error reading
+    // them is met again by the plan, after the conditions and the range
+    // were judged, never in their place.
+    let extents = match read_window(q.window, generation.size, q.max_len) {
+        Some((start, end)) => c
+            .extents_to_serve(&generation.id, start, end)
+            .await
+            .map(unstamped)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(LiveRead {
+        generation: Some(generation),
+        extents,
+    })
+}
+
+fn unstamped(extents: Vec<(ExtentRow, Option<R2Copies>)>) -> Vec<ReadExtent> {
+    extents
+        .into_iter()
+        .map(|(row, copies)| ReadExtent {
+            row,
+            copies,
+            last_read_at: None,
+        })
+        .collect()
+}
+
 /// The catalogue, implemented once: `sql::SqlCatalog<S: Sql>`.
 pub trait Catalog {
     /// Allow the catalogue to reuse a connection for this sequence of reads.
@@ -1007,6 +1148,29 @@ pub trait Catalog {
             None => None,
         };
         Ok(Authority { key, bucket, perm })
+    }
+    /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
+    /// named `bucket`, with the key's live generation and the extents
+    /// ([`Self::extents_to_serve`]) of `q.window`, cut at the size of
+    /// that generation. The live part is read only for an active key with
+    /// a grant on the bucket.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn read_lookup(&self, akid: &str, bucket: &str, q: &ReadQuery<'_>) -> Result<ReadLookup> {
+        read_lookup_by_parts(self, akid, bucket, q).await
+    }
+    /// [`Self::generation_by_id`] with the extents of plaintext
+    /// `[start, end)` ([`Self::extents_to_serve`]). By default read in
+    /// turn; a catalogue may read them with one statement.
+    async fn pinned_read(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<(Bucket, GenerationRow, Vec<ReadExtent>)>> {
+        pinned_read_by_parts(self, bucket, generation, start, end).await
     }
     /// `true` while the key has a row, whatever its status.
     async fn access_key_exists(&self, akid: &str) -> Result<bool>;

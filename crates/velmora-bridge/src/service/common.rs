@@ -22,13 +22,16 @@ use crate::ingress::{
     seal_upload, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, StreamMeta};
+use crate::ports::{
+    BlobStore, Bridge, Catalog, Clock, JobSink, Kek, LiveRead, NntpConnector, ReadQuery,
+    ReadWindow, StreamMeta,
+};
 use crate::recovery::{discard_generation, revocation_recorded, Unpublished};
 use crate::replay::ReplayProbe;
 use crate::types::{
-    Body, BridgeError, Bucket, BucketId, ExtentId, GenerationId, GenerationRow, Job, KeyStatus,
-    OutboxStage, Perm, Precondition, PreconditionError, RespBody, S3Request, S3Response, UnixMs,
-    JOB_VERSION,
+    AccessKeyRow, Body, BridgeError, Bucket, BucketId, ExtentId, GenerationId, GenerationRow, Job,
+    KeyStatus, OutboxStage, Perm, Precondition, PreconditionError, RespBody, S3Request, S3Response,
+    UnixMs, JOB_VERSION,
 };
 
 /// Longest accepted origin-form target: a 1024-byte key with every byte
@@ -424,6 +427,108 @@ impl Authority for OneKey {
     }
 }
 
+/// How long a key that verified stays remembered by this isolate.
+const VERIFIED_KEY_MS: i64 = 15 * 60 * 1000;
+/// Keys this isolate remembers as verified.
+const VERIFIED_KEYS: usize = 1024;
+
+/// A key whose signature this isolate verified: its wrapped secret, as
+/// the catalogue held it then, and its principal. The secret stays
+/// wrapped; it is unwrapped per request, like the catalogue's.
+struct VerifiedKey {
+    principal: String,
+    secret_wrapped: Vec<u8>,
+    kek_version: u32,
+    until: i64,
+}
+
+thread_local! {
+    /// Keys that verified here recently ([`remember_verified`]). A read
+    /// whose signature holds under one is the only request whose object
+    /// is looked up before the catalogue's key row is: the object part of
+    /// a lookup never runs for a request whose signature was not checked.
+    static VERIFIED: std::cell::RefCell<std::collections::HashMap<String, VerifiedKey>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
+    VERIFIED.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        if keys.len() >= VERIFIED_KEYS && !keys.contains_key(&row.access_key_id) {
+            keys.clear();
+        }
+        keys.insert(
+            row.access_key_id.clone(),
+            VerifiedKey {
+                principal: row.principal.clone(),
+                secret_wrapped: row.secret_wrapped.clone(),
+                kek_version: row.kek_version,
+                until: now.0.saturating_add(VERIFIED_KEY_MS),
+            },
+        );
+    });
+}
+
+/// The signature check alone, under one secret: authorization is judged
+/// later, from the catalogue's rows.
+struct SignedBy<'a> {
+    akid: &'a str,
+    principal: &'a str,
+    secret: &'a [u8],
+}
+
+impl Authority for SignedBy<'_> {
+    fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
+        (access_key == self.akid).then_some(Credential {
+            secret: self.secret,
+            principal: self.principal,
+        })
+    }
+
+    /// The grant, the owner and the key's state are the statement's to
+    /// judge; the rule of an internal key, which it does not know, is
+    /// judged here as [`OneKey`] judges it.
+    fn authorize(&self, _principal: &str, method: &str, target: &Target) -> bool {
+        !crate::entry::is_internal_key(self.akid) || internal_key_request(method, target)
+    }
+}
+
+/// Whether `req` is signed by `akid` under the secret this isolate last
+/// verified for it. (That a key is remembered shows only in the
+/// microseconds of an unwrap and a signature check, as on `main` a key
+/// that exists does.) False for a key it does not remember, or remembers
+/// past [`VERIFIED_KEY_MS`].
+fn signed_by_verified<K: Kek>(
+    kek: &K,
+    akid: &str,
+    now: UnixMs,
+    check: impl FnOnce(&SignedBy<'_>) -> bool,
+) -> bool {
+    let known = VERIFIED.with(|keys| {
+        keys.borrow()
+            .get(akid)
+            .filter(|key| now.0 < key.until)
+            .map(|key| {
+                (
+                    key.principal.clone(),
+                    key.secret_wrapped.clone(),
+                    key.kek_version,
+                )
+            })
+    });
+    let Some((principal, wrapped, kek_version)) = known else {
+        return false;
+    };
+    let Ok(secret) = unwrap_secret(kek, kek_version, akid, &wrapped) else {
+        return false;
+    };
+    check(&SignedBy {
+        akid,
+        principal: &principal,
+        secret: &secret,
+    })
+}
+
 /// Internal keys can only authorize a presigned GET of one object.
 fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
@@ -509,8 +614,41 @@ where
     K: Kek,
     T: Clock,
 {
+    authenticate_read_observed(bridge, req, None, observed).await
+}
+
+/// What a GET or HEAD reads beside its authority ([`authenticate_read_observed`]).
+pub(super) struct ReadAsk {
+    /// HEAD: no extents.
+    pub head: bool,
+    /// The longest window whose extents come along.
+    pub max_len: u64,
+    /// The live part of the lookup, when it was read with the
+    /// authority: not under Restore, and not for a request without a
+    /// key, a bucket, an object key or a grant.
+    pub found: Option<crate::types::Result<LiveRead>>,
+}
+
+/// [`authenticate_observed`] of a GET or HEAD: with `read`, the live
+/// generation of the object and the extents its `Range` header is
+/// expected to select are read in the same catalogue statement as the
+/// authority ([`Catalog::read_lookup`]) and kept in `read.found`.
+pub(super) async fn authenticate_read_observed<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    read: Option<&mut ReadAsk>,
+    observed: &mut RequestObservation,
+) -> Result<Authed, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault).await;
+    let authed = authenticate_inner(bridge, req, &fault, read).await;
     match &authed {
         Ok(auth) => observed.record_principal(&auth.verified.principal),
         Err(_) => match fault.get() {
@@ -539,6 +677,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
+    read: Option<&mut ReadAsk>,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -597,6 +736,7 @@ where
         no_bucket: Cell::new(false),
     };
     let mut bucket = None;
+    let mut verified_row = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
@@ -642,17 +782,57 @@ where
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
-            // answered it.
-            bridge
-                .catalog
-                .authority(&authority.akid, &target.bucket)
-                .await
-                .map_err(|e| noted(fault, e))?
+            // answered it. A read signed under a secret this isolate
+            // verified asks for its object in the same statement; any
+            // other request reads its object only once it is judged, so
+            // nothing of an object is read for a signature not checked.
+            // What is wrong with the object is answered only once the
+            // request is judged.
+            let key = target.key.as_deref().filter(|key| !key.is_empty());
+            let signed = key.is_some()
+                && read.is_some()
+                && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
+                    verify(
+                        req.method.as_str(),
+                        &target,
+                        &headers,
+                        true,
+                        bridge.clock.now().secs().0,
+                        &policy,
+                        by,
+                    )
+                    .is_ok()
+                });
+            match (read.filter(|_| signed), key) {
+                (Some(read), Some(key)) => {
+                    let q = ReadQuery {
+                        key,
+                        window: match read.head {
+                            true => ReadWindow::Nothing,
+                            false => window_hint(headers.get("range")),
+                        },
+                        max_len: read.max_len,
+                    };
+                    let found = bridge
+                        .catalog
+                        .read_lookup(&authority.akid, &target.bucket, &q)
+                        .await
+                        .map_err(|e| noted(fault, e))?;
+                    read.found = found.live;
+                    found.authority
+                }
+                _ => bridge
+                    .catalog
+                    .authority(&authority.akid, &target.bucket)
+                    .await
+                    .map_err(|e| noted(fault, e))?,
+            }
         };
         let row = found
             .key
             .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
+            verified_row = Some(row.clone());
             let secret = unwrap_secret(
                 &bridge.kek,
                 row.kek_version,
@@ -692,6 +872,10 @@ where
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    // Only the row the signature verified under is remembered.
+    if let Some(row) = &verified_row {
+        remember_verified(row, bridge.clock.now());
+    }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
     }
@@ -702,6 +886,38 @@ where
         verified,
         bucket,
     })
+}
+
+/// The plaintext a `Range` header is expected to select, for the lookup
+/// that reads the extents together with the object. Only a guess: the
+/// header is judged by `plan_read` against the object, and extents that
+/// turn out not to cover the range served are read again. Without a
+/// header, or with one that is not a single plain range, the whole
+/// object.
+pub(super) fn window_hint(range: Option<&str>) -> ReadWindow {
+    let all = ReadWindow::Span {
+        start: 0,
+        end: u64::MAX,
+    };
+    let Some(spec) = range.and_then(|r| r.trim().strip_prefix("bytes=")) else {
+        return all;
+    };
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return all;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    match (first.parse::<u64>(), last.parse::<u64>()) {
+        (Ok(start), Ok(last)) => ReadWindow::Span {
+            start,
+            end: last.saturating_add(1),
+        },
+        (Ok(start), Err(_)) if last.is_empty() => ReadWindow::Span {
+            start,
+            end: u64::MAX,
+        },
+        (Err(_), Ok(len)) if first.is_empty() => ReadWindow::Tail { len },
+        _ => all,
+    }
 }
 
 /// The condition a write request names, if any. Understood are

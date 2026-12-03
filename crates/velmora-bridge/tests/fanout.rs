@@ -381,8 +381,8 @@ async fn frozen_preflight_logs_a_missing_extent_and_a_failed_head_apart() {
         if fail_head {
             // The one safety head of the preflight (the only piece the
             // cache lacks) fails. The wire counts the catalogue's calls
-            // too: three come before it.
-            rig.bridge.safety.trip.arm(3, Trip::Fail);
+            // too: two come before it.
+            rig.bridge.safety.trip.arm(2, Trip::Fail);
         } else {
             rig.bridge
                 .safety
@@ -404,9 +404,10 @@ async fn frozen_preflight_logs_a_missing_extent_and_a_failed_head_apart() {
         let resp = Rc::clone(&rig.bridge)
             .handle_observed(req.into_request(), &mut get)
             .await;
-        // One read of the key, bucket and grant, the generation, its
-        // extents, then the head.
-        assert_eq!(rig.bridge.safety.trip.calls() - calls, 4);
+        // One read of the key, bucket, grant and generation, the extents
+        // of the whole range (more than the read brings along), then the
+        // head.
+        assert_eq!(rig.bridge.safety.trip.calls() - calls, 3);
         assert_frozen_refusal(resp);
         assert_eq!(
             get.log_fields(),

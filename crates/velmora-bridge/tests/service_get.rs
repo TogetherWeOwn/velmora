@@ -93,21 +93,32 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    // The key, the bucket and the grant are one read.
+    // The key, the bucket, the grant, the generation and the extents of
+    // the range are one read: it fails at authentication.
     *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed_get(&rig, req().into_request(), "auth", "unknown")
         .await
         .expect_error(500, "InternalError");
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
-    observed_get(&rig, req().into_request(), "lookup", "unknown")
-        .await
-        .expect_error(500, "InternalError");
-    // The extent plan of the body is a lookup too.
-    *sql.fail_matching.borrow_mut() = Some(("WITH RECURSIVE", 0));
-    observed_get(&rig, req().into_request(), "lookup", "le_1gib")
-        .await
-        .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
+    // A generation that cannot be read fails the lookup, once the
+    // request is authenticated.
+    for size in [-1, 7] {
+        sql.inner
+            .fixture_exec(
+                "UPDATE generations SET size = ?1 WHERE id = ?2",
+                &[
+                    SqlValue::Int(size),
+                    SqlValue::Text(generation.id.as_str().into()),
+                ],
+            )
+            .await
+            .unwrap();
+        if size < 0 {
+            observed_get(&rig, req().into_request(), "lookup", "unknown")
+                .await
+                .expect_error(500, "InternalError");
+        }
+    }
 
     // A two-byte range of a large object is classed by the object, not
     // by the Range header or the XML response's length.
@@ -681,6 +692,44 @@ async fn an_undecodable_generation_does_not_change_a_refusal() {
     get(&rig, &ungranted, "odd", &[])
         .await
         .expect_error(404, "NoSuchBucket");
+    get(&rig, &signer, "odd", &[])
+        .await
+        .expect_error(500, "InternalError");
+}
+
+/// The extents a read looks up with its generation are a guess at what
+/// the body needs: one that does not decode never answers in place of a
+/// condition or a range the request is judged by.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_extent_does_not_change_a_condition() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "odd", b"odd body")
+        .await
+        .expect(200);
+    let head = rig.head(&signer, BUCKET, "odd").await;
+    let etag = head.expect(200).header("etag").unwrap().to_owned();
+    let inner = &rig.bridge.catalog.sql.inner;
+    let corrupt = inner.fixture(
+        "UPDATE extents SET plain_sha256 = X'0102' WHERE generation_id = \
+           (SELECT generation_id FROM objects WHERE key = ?1)",
+        "UPDATE extents SET plain_sha256 = '\\x0102'::bytea WHERE generation_id = \
+           (SELECT generation_id FROM objects WHERE key = ?1)",
+    );
+    inner
+        .fixture_exec(corrupt, &[SqlValue::Text("odd".into())])
+        .await
+        .unwrap();
+    get(&rig, &signer, "odd", &[("if-none-match", etag.as_str())])
+        .await
+        .expect(304);
+    get(&rig, &signer, "odd", &[("if-match", "\"0000\"")])
+        .await
+        .expect_error(412, "PreconditionFailed");
+    // A malformed range: the lookup reads the extents of the whole object.
+    get_range(&rig, &signer, "odd", "bytes=abc")
+        .await
+        .expect_error(416, "InvalidRange");
     get(&rig, &signer, "odd", &[])
         .await
         .expect_error(500, "InternalError");

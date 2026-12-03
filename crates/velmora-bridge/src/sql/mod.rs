@@ -85,6 +85,7 @@ mod objects;
 mod outbox;
 mod permits;
 mod publish;
+mod read;
 mod reassign;
 mod recovery;
 mod replay;
@@ -111,6 +112,9 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
     (hotctl::HOT_SHAPE, "extents_evictable"),
 ];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
+/// The one-statement read lookup for SQLite and PostgreSQL: plan tests.
+#[doc(hidden)]
+pub const READ_LOOKUP_STATEMENTS: [&str; 2] = [read::READ_LOOKUP, read::READ_LOOKUP_PG];
 #[doc(hidden)]
 pub use reassign::statements_for_plan_check as reassign_statements;
 
@@ -376,6 +380,23 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
         auth::authority(self, akid, bucket).await
+    }
+    async fn read_lookup(
+        &self,
+        akid: &str,
+        bucket: &str,
+        q: &crate::ports::ReadQuery<'_>,
+    ) -> Result<crate::ports::ReadLookup> {
+        read::read_lookup(self, akid, bucket, q).await
+    }
+    async fn pinned_read(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<(Bucket, GenerationRow, Vec<crate::ports::ReadExtent>)>> {
+        read::pinned_read(self, bucket, generation, start, end).await
     }
     async fn access_key_exists(&self, akid: &str) -> Result<bool> {
         auth::access_key_exists(self, akid).await
@@ -1529,6 +1550,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         mgmt_keys::pg_statements(),
         objects::pg_statements(),
         publish::pg_statements(),
+        read::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
