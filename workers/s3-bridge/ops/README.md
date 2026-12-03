@@ -1706,8 +1706,11 @@ no provider fails the Worker's start.
   once each, so a provider that refuses pipelines can reach a cooldown.
   Any good session on the provider (a post, a `STAT`, a cold read) clears
   the strike, so on a busy provider the gate pauses pipelining only until
-  the next one. The release watch is the gate that counts: it treats any
-  new strike as a rollback.
+  the next one. Like every health report, the strike is written once
+  and a failed write is not retried, so the next job may pipeline again.
+  The release watch is the gate that counts: it treats any new strike as
+  a rollback, and a rise in verify retries or a wire time per article
+  above the one-by-one figure as a reason to set the provider to 1.
 - While `VERIFY_BODY_PIPELINE` is set, no provider id may be `*`,
   contain `,` or `=`, or start or end with a space; the Worker refuses to
   start otherwise.
