@@ -3006,5 +3006,13 @@ Dropped part copies stay for 31 days (`GC_ORPHANS`), far past the next
 raise.
 
 To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
-and deploy. To turn it off, remove it and deploy; no data needs
-attention either way.
+and deploy. To turn it off, remove it and deploy.
+
+**Once it has been on, `INTENT_SWEEP` stays off** until every
+`write_intents` row of a part from that time has been checked against
+the recovery records. A restore during a CompleteMultipartUpload can
+leave a record that names a deferred part's slices while the restored
+intent rows carry no generation id. The sweep's record check looks the
+record up by that id, so it would not see it and would delete the only
+copy of the slices. Rows with a record are kept, not swept: mark them
+`kept` before the switch goes on.

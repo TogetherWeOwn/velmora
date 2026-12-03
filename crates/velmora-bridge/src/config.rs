@@ -1302,6 +1302,8 @@ impl BridgeConfig {
         // restore took back to before their commit. A completion that
         // read the part before that restore may already have recorded
         // them, and only the part's own raise would have refused it.
+        // Turning the sweep on later, after deferral was on, is an
+        // operations step (ops/README.md, "Deferred part stamps").
         if defer_part_stamps && (gc_mode != GcMode::Off || intent_sweep) {
             return Err(ConfigError::Invalid("DEFER_PART_STAMPS".into()));
         }
