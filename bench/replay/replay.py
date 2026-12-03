@@ -616,7 +616,27 @@ class Replay:
         )
         return s
 
+    def pin(self, mix):
+        """The schedule's inputs, fixed at the first session: a resume must replay the same schedule."""
+        pinned = {
+            "mix_sha256": hashlib.sha256(
+                json.dumps(mix, sort_keys=True).encode()
+            ).hexdigest(),
+            "hours": self.a.hours,
+            "scale": self.a.scale,
+        }
+        p = self.state / "meta.json"
+        meta = json.loads(p.read_text())
+        if "pinned" not in meta:
+            meta["pinned"] = pinned
+            p.write_text(json.dumps(meta) + "\n")
+        elif meta["pinned"] != pinned:
+            raise ValueError(
+                "this run was scheduled with another mix, scale or duration"
+            )
+
     def run(self, mix):
+        self.pin(mix)
         if (self.state / "started").exists():
             start = float((self.state / "started").read_text())
         else:
@@ -670,11 +690,13 @@ class Replay:
 
     def verify(self):
         live = self.ledger.live()
+        before = self.c["verify:ok"]
+        started = datetime.now(UTC).isoformat(timespec="seconds")
         with ThreadPoolExecutor(self.a.concurrency) as pool:
             list(pool.map(lambda o: self.get(*o, kind="verify"), live))
-        before = self.c["verify:ok"]
         s = self.summary(
             {
+                "verify_started_at": started,
                 "verified_objects": len(live),
                 "verified_ok": self.c["verify:ok"] - before,
                 "verified_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -684,7 +706,10 @@ class Replay:
 
     def cleanup(self):
         r, err = self.call(self.s3.get_bucket_versioning, Bucket=self.a.bucket)
-        if err is None and r.get("Status") in ("Enabled", "Suspended"):
+        if err is not None:
+            # Plain deletes in a versioned bucket only add delete markers: never guess.
+            sys.exit(f"cleanup: bucket versioning status unknown ({err})")
+        if r.get("Status") in ("Enabled", "Suspended"):
             return self.cleanup_versions()
         token, n = None, 0
         while True:
@@ -737,8 +762,16 @@ class Replay:
                     n += 1
                 else:
                     sys.exit(f"cleanup version delete failed: {err}")
-        print(json.dumps({"deleted_versions": n, "left_under_prefix": 0}))
-        return 0
+        r, err = self.call(
+            self.s3.list_object_versions, Bucket=self.a.bucket, Prefix=self.prefix
+        )
+        left = (
+            -1
+            if err is not None
+            else len(r.get("Versions", []) + r.get("DeleteMarkers", []))
+        )
+        print(json.dumps({"deleted_versions": n, "left_under_prefix": left}))
+        return left
 
 
 def main(argv=None):

@@ -267,8 +267,10 @@ class ReplayRunTest(unittest.TestCase):
         self.assertEqual(s["errors"], 0)
         self.assertGreater(s["live_objects"], 0)  # the seeded corpus at least
         self.assertTrue(all(k.startswith(r.prefix) for k in s3.objects))
-        v = self.make(s3).verify()
+        v = self.make(s3, action="verify").verify()
         self.assertEqual(v["sha_mismatches"], 0)
+        self.assertEqual(v["verified_ok"], v["verified_objects"])
+        self.assertGreater(v["verified_ok"], 0)
         self.assertEqual(v["counts"].get("verify:ok"), v["live_objects"])
         # A restart keeps the totals and does not seed again.
         before = s3.calls["put"] + s3.calls["create"]
@@ -381,6 +383,21 @@ class ReplayRunTest(unittest.TestCase):
         third = self.make(s3, hours=0.0005)
         self.assertEqual(third.run(MIX)["skipped_on_resume"], s["skipped_on_resume"])
 
+    def test_cleanup_stops_when_versioning_is_unknown(self):
+        s3 = FakeS3()
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        s3.get_bucket_versioning = mock.Mock(side_effect=client_error(403))
+        with self.assertRaises(SystemExit):
+            r.cleanup()
+        self.assertIn(f"{r.prefix}o/a", s3.objects)
+
+    def test_resume_with_another_schedule_is_refused(self):
+        s3 = FakeS3()
+        self.make(s3, hours=0.0005).run(MIX)
+        with self.assertRaises(ValueError):
+            self.make(s3, hours=0.0005, scale=2).run(MIX)
+
     def test_versioned_cleanup_deletes_versions(self):
         s3 = FakeS3()
         s3.versioning = "Enabled"
@@ -461,21 +478,49 @@ class ReadbackTest(unittest.TestCase):
             (10, 7, 1, 1),
         )
 
-    def report(self, d, summary, meters, interim=False):
+    START, END = "2026-01-01T00:00:00Z", "2026-01-04T00:00:00Z"  # 72 h
+    T0 = 1767225600.0  # START as a timestamp
+
+    def report(self, d, summary, meters, interim=False, end=None, ledger=True):
         ops = Path(d) / "ops.jsonl"
         ops.write_text(
-            json.dumps({"t": 10, "kind": "put", "status": "ok", "size": 10**9})
+            json.dumps(
+                {
+                    "ev": "put:0",
+                    "t": self.T0 + 10,
+                    "kind": "put",
+                    "status": "ok",
+                    "size": 10**9,
+                }
+            )
             + "\n"
-            + json.dumps({"t": 11, "kind": "get", "status": "ok", "size": 10**9})
+            + json.dumps(
+                {
+                    "ev": "get:0",
+                    "t": self.T0 + 11,
+                    "kind": "get",
+                    "status": "ok",
+                    "size": 10**9,
+                }
+            )
             + "\n"
         )
+        db = Path(d) / "ledger.sqlite"
+        if db.exists():
+            db.unlink()
+        if ledger:
+            led = replay.Ledger(db)
+            led.db.execute(
+                "INSERT INTO objects VALUES ('k', ?, 'x', ?, NULL, 0)", (10**9, self.T0)
+            )
+            led.db.close()
         sp = Path(d) / "summary.json"
         sp.write_text(json.dumps(summary))
         for name, x in (("pg0.json", 100), ("pg1.json", 112)):
             (Path(d) / name).write_text(json.dumps({"xact": x, "stats_reset": None}))
         a = types.SimpleNamespace(
-            start="1970-01-01T00:00:00Z",
-            end="1970-01-01T01:00:00Z",
+            start=self.START,
+            end=end or self.END,
             ops=str(ops),
             summary=str(sp),
             worker="w",
@@ -491,6 +536,7 @@ class ReadbackTest(unittest.TestCase):
             out=None,
             planning_tb_per_day=3.5,
             interim=interim,
+            min_hours=72,
             prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
         )
         with mock.patch.object(readback, "meters", return_value=meters):
@@ -499,10 +545,12 @@ class ReadbackTest(unittest.TestCase):
     GOOD = {
         "r2_ops": Counter({("s", "PutObject"): 2, ("c", "GetObject"): 1}),
         "storage": {
-            "s": {"1970-01-01T00:00:00Z": 10**6},
-            "c": {"1970-01-01T00:00:00Z": 10**6},
+            "s": {"2026-01-01T00:00:00Z": 10**6},
+            "c": {"2026-01-01T00:00:00Z": 10**6},
         },
-        "queues": Counter({("q-dlq", "WriteMessage"): 0}),
+        "queues": Counter(
+            {("q-post", "WriteMessage"): 3, ("q-dlq", "WriteMessage"): 0}
+        ),
         "workers": {"fetch": {"requests": 5, "cpu_ms": 1.0}},
     }
     DONE = {
@@ -512,40 +560,67 @@ class ReadbackTest(unittest.TestCase):
         "live_objects": 1,
         "finished": True,
         "skipped_on_resume": 0,
-        "verified_at": "1970-01-02T00:00:00+00:00",
+        "start": "2026-01-01T00:00:00+00:00",
+        "hours": 72,
+        "scheduled": 2,
+        "verify_started_at": "2026-01-04T01:00:00+00:00",
         "verified_objects": 1,
         "verified_ok": 1,
     }
 
     def test_final_pass_needs_a_complete_verified_run(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertTrue(self.report(d, self.DONE, self.GOOD)["pass"])
+            out = self.report(d, self.DONE, self.GOOD)
+            self.assertTrue(out["pass"], out["incomplete"])
+            self.assertAlmostEqual(out["stored_tb"], 0.001)
             out = self.report(d, dict(self.DONE, sha_mismatches=1), self.GOOD)
             self.assertEqual(out["targets"]["errors"]["result"], "FAIL")
             for broken in (
                 {"finished": False},
                 {"skipped_on_resume": 3},
                 {"verified_ok": 0},
-                {"verified_at": "1970-01-01T00:30:00+00:00"},
+                {"verify_started_at": "2026-01-03T23:00:00+00:00"},
+                {"scheduled": 3},
+                {"hours": 1},
             ):
                 out = self.report(d, dict(self.DONE, **broken), self.GOOD)
                 self.assertFalse(out["pass"], broken)
                 self.assertTrue(out["incomplete"], broken)
+            self.assertFalse(
+                self.report(d, self.DONE, self.GOOD, end="2026-01-01T01:00:00Z")["pass"]
+            )
+            self.assertFalse(self.report(d, self.DONE, self.GOOD, ledger=False)["pass"])
             self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
 
     def test_missing_meters_are_refused_or_not_judged(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(SystemExit):
                 self.report(d, self.DONE, dict(self.GOOD, r2_ops=Counter()))
+            with self.assertRaises(SystemExit):
+                self.report(d, self.DONE, dict(self.GOOD, queues=Counter()))
             out = self.report(
                 d,
                 self.DONE,
-                dict(self.GOOD, storage={"s": {"1970-01-01T00:00:00Z": 1}}),
+                dict(self.GOOD, storage={"s": {"2026-01-01T00:00:00Z": 1}}),
             )
             self.assertEqual(
                 out["targets"]["storage_usd_per_stored_tb_month"]["result"], "n/a"
             )
             self.assertFalse(out["pass"])
+
+    def test_logical_bytes_weighs_lifetimes(self):
+        with tempfile.TemporaryDirectory() as d:
+            led = replay.Ledger(Path(d) / "l.sqlite")
+            # 100 B for the first half of a 2 h window, 50 B created and deleted inside it for 30 min.
+            led.db.execute("INSERT INTO objects VALUES ('a', 100, 'x', 0, 3600, 0)")
+            led.db.execute("INSERT INTO objects VALUES ('b', 50, 'x', 1000, 2800, 0)")
+            led.db.close()
+            self.assertAlmostEqual(
+                readback.logical_bytes(
+                    Path(d) / "l.sqlite", "1970-01-01T00:00:00Z", "1970-01-01T02:00:00Z"
+                ),
+                (100 * 3600 + 50 * 1800) / 7200,
+            )
 
     def test_storage_is_the_average_of_daily_peaks(self):
         st = {

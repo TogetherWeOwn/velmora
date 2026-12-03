@@ -216,12 +216,18 @@ def in_window(t, start, end):
 def replay_totals(ops_path, start, end):
     """Bytes moved and customer requests in the window, from the replay receipt."""
     c = Counter()
+    events = set()
     with open(ops_path) as f:
         for line in f:
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
+            # Whole-run accounting: every scheduled request needs an outcome, sent or skipped.
+            if "ev" in row:
+                events.add(row["ev"])
+            if row["status"].startswith("skip"):
+                c["skipped"] += 1
             if not in_window(row["t"], start, end):
                 continue
             kind, status = row["kind"], row["status"]
@@ -233,6 +239,7 @@ def replay_totals(ops_path, start, end):
                 c["customer_gets"] += 1
             if status.startswith("err") or status == "sha_mismatch":
                 c["errors"] += 1
+    c["events"] = len(events)
     return c
 
 
@@ -266,25 +273,25 @@ def avg_storage(storage, bucket):
     return sum(days.values()) / len(days) if days else None
 
 
+def ts(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
 def logical_bytes(ledger, start, end):
-    """Live replay bytes averaged over the window's hours, from the ledger's create and delete times."""
+    """Live replay bytes averaged over the window: each object's size times its lifetime inside it."""
     import sqlite3
 
-    s = datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()
-    e = datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()
+    s, e = ts(start), ts(end)
     db = sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)
     try:
-        points = [s + i * 3600 for i in range(max(1, int((e - s) // 3600)))] + [e]
-        vals = [
-            db.execute(
-                "SELECT coalesce(sum(size),0) FROM objects WHERE created<=? AND (deleted IS NULL OR deleted>?)",
-                (t, t),
-            ).fetchone()[0]
-            for t in points
-        ]
+        total = db.execute(
+            "SELECT coalesce(sum(size * (min(coalesce(deleted, :e), :e) - max(created, :s))), 0) FROM objects "
+            "WHERE created < :e AND coalesce(deleted, :e) > :s",
+            {"s": s, "e": e},
+        ).fetchone()[0]
     finally:
         db.close()
-    return sum(vals) / len(vals)
+    return total / (e - s)
 
 
 def pg_delta(before, after):
@@ -294,24 +301,46 @@ def pg_delta(before, after):
     return b1["xact"] - b0["xact"]
 
 
-def completeness(summary, end):
+def completeness(summary, r, start, end, min_hours, ledger_ok):
     """Why this window cannot carry a final verdict, if it cannot."""
     why = []
+    if not ledger_ok:
+        why.append("no ledger: stored bytes cannot be averaged over the window")
     if not summary.get("finished"):
         why.append("the replay has not finished")
+    if summary.get("stopped"):
+        why.append(summary["stopped"])
     if summary.get("skipped_on_resume"):
         why.append(
             f"{summary['skipped_on_resume']} scheduled requests were lost to an interruption"
         )
-    if summary.get("stopped"):
-        why.append(summary["stopped"])
-    if not summary.get("verified_at") or summary["verified_at"] < end.replace(
-        "Z", "+00:00"
+    if "start" not in summary or "hours" not in summary:
+        why.append("the summary has no run bounds")
+    else:
+        run_start = ts(summary["start"])
+        run_end = run_start + summary["hours"] * 3600
+        if summary["hours"] < min_hours:
+            why.append(f"the run lasted {summary['hours']} h, under {min_hours} h")
+        if (
+            ts(start) > run_start + 300
+            or ts(end) < run_end - 300
+            or ts(end) - ts(start) < min_hours * 3600
+        ):
+            why.append("the window does not cover the whole replay")
+    scheduled = summary.get("scheduled", 0)
+    if r["events"] < scheduled:
+        why.append(
+            f"{scheduled - r['events']} of {scheduled} scheduled requests have no recorded outcome"
+        )
+    if r["skipped"] > scheduled // 1000:
+        why.append(f"{r['skipped']} scheduled requests were skipped without being sent")
+    if not summary.get("verify_started_at") or ts(summary["verify_started_at"]) < ts(
+        end
     ):
-        why.append("no full read-back verification after the window")
-    elif summary.get("verified_ok") != summary.get("verified_objects") or summary[
+        why.append("no full read-back verification started after the window")
+    elif summary.get("verified_ok") != summary.get("verified_objects") or summary.get(
         "verified_objects"
-    ] != summary.get("live_objects"):
+    ) != summary.get("live_objects"):
         why.append(
             "the read-back verification did not read every live object correctly"
         )
@@ -338,8 +367,17 @@ def report(a):
     missing = [b for b in buckets if not any(bk == b for bk, _ in m["r2_ops"])]
     fetches = m["workers"].get("fetch", {}).get("requests", 0)
     customer = sum(
-        v for k, v in r.items() if ":" in k and not k.startswith(("seed:", "verify:"))
+        v
+        for k, v in r.items()
+        if ":" in k and ":skip" not in k and not k.startswith(("seed:", "verify:"))
     )
+    queue_ops = sum(
+        n for (name, _), n in m["queues"].items() if not name.endswith("-dlq")
+    )
+    if r["bytes_up"] and not queue_ops:
+        sys.exit(
+            "no queue operations metered for a window with uploads: check names, or wait for the analytics"
+        )
     if missing or fetches < customer:
         sys.exit(
             f"meters incomplete (buckets without operations: {missing}; Worker fetches {fetches} "
@@ -442,7 +480,9 @@ def report(a):
         }
         for k, t in TARGETS.items()
     }
-    out["incomplete"] = completeness(summary, a.end)
+    out["incomplete"] = completeness(
+        summary, r, a.start, a.end, a.min_hours, ledger.exists()
+    )
     out["final"] = not a.interim
     met = all(v["result"] == "PASS" for v in out["targets"].values())
     # An interim readback never carries a proof verdict; a final one needs the whole run verified.
@@ -507,6 +547,12 @@ def main(argv=None):
         help="a progress readback: targets judged, no proof verdict",
     )
     r.add_argument("--planning-tb-per-day", type=float, default=3.5)
+    r.add_argument(
+        "--min-hours",
+        type=float,
+        default=72,
+        help="the shortest replay a final verdict accepts",
+    )
     r.add_argument(
         "--prices", default=str(Path(__file__).resolve().parent.parent / "prices.json")
     )

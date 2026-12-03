@@ -33,7 +33,11 @@ The endpoint must be an HTTPS origin whose first host label names
 sent. Give the replay a staging-only key for one bucket.
 
 Limits of the model: a GET with no Content-Length counts as a listing. Parts
-are the 8–16 MiB uploads of clients that sent CreateMultipartUpload. Ranged
+are the 8–16 MiB uploads of clients that sent CreateMultipartUpload: the
+request points carry no S3 operation name, and the Worker's structured
+request log is not retained where it can be queried. The floors are judged on
+the traffic actually replayed, so this shapes the workload; it does not change
+how a window is priced. Ranged
 GETs and conditional requests are replayed as whole-object requests. Requests
 that `mix.py` cannot classify are counted under `not_replayed_per_hour` in
 the summary. Attribution is bucket-wide, as in the production readbacks.
