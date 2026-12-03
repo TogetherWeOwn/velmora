@@ -1119,7 +1119,8 @@ where
     /// other.
     ///
     /// Only a `light` round that needs no full read and starts at the
-    /// first backbone is overlapped. There the kind of each backbone
+    /// first backbone is overlapped, when every later backbone has a
+    /// healthy provider with a free slot. There the kind of each backbone
     /// depends on nothing an earlier backbone of the round records: a
     /// full read is asked for only when one failed before, and then the
     /// round runs in order. A read whose answer the round does not reach
@@ -1152,6 +1153,21 @@ where
                 Ok(kind) if !kind.is_full() => kinds.push(kind),
                 _ => return Vec::new(),
             }
+        }
+        // A backbone after the first is asked ahead of the round only
+        // where that asks nothing of a provider the round in order would
+        // not: no strike or cooldown that a failure of the read would
+        // add to, and a slot free now, so that the first backbone's
+        // answer is not kept waiting for one.
+        let now = self.clock.now();
+        let Ok(pool) = Pool::load(&self.catalog, &self.cfg.providers, now).await else {
+            return Vec::new();
+        };
+        if !groups[1..]
+            .iter()
+            .all(|(_, providers)| pool.idle_and_healthy(providers))
+        {
+            return Vec::new();
         }
         let began = self.clock.now();
         let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);

@@ -1614,3 +1614,28 @@ async fn overlap_leaves_backbones_of_one_pool_in_order() {
         [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
     );
 }
+
+/// A later backbone whose provider has a strike on record is asked only
+/// when the round in order reaches it: a failure of a read the round
+/// might not use must not add to its strikes.
+#[tokio::test]
+async fn overlap_leaves_a_round_with_a_struck_provider_in_order() {
+    let rig = overlap_rig(0, true).await;
+    let (s, _) = rig.on_two(35).await;
+    let now = rig.bridge.clock.now();
+    velmora_bridge::ports::Catalog::provider_failed(
+        &rig.bridge.catalog,
+        "p1",
+        ProviderFault::SessionFailed,
+        now,
+    )
+    .await
+    .unwrap();
+    rig.bridge.nntp.reset_peak();
+    assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.nntp.peak(), 1);
+    assert_eq!(
+        rig.checks(&s),
+        [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
+    );
+}
