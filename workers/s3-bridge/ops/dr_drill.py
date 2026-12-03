@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import time
@@ -101,9 +102,17 @@ def read_secret_file(path):
     return values
 
 
-def write_secret_file(path, values):
+def private_file(path):
+    """A new file only its owner can read: an existing one is replaced, never
+    reused, so its old mode cannot carry over."""
     path = Path(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if path.exists():
+        path.unlink()
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+
+def write_secret_file(path, values):
+    fd = private_file(path)
     with os.fdopen(fd, "w") as out:
         for key, value in values.items():
             if "\n" in value:
@@ -122,14 +131,18 @@ class State:
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = private_file(tmp)
         with os.fdopen(fd, "w") as out:
             json.dump(self.data, out, indent=1, sort_keys=True)
         tmp.replace(self.path)
 
     def add(self, kind, **ids):
-        self.data["resources"].append({"kind": kind, **ids})
+        """Records a resource; call it before the create call, with the
+        name, so a create whose answer is lost is still torn down."""
+        entry = {"kind": kind, **ids}
+        self.data["resources"].append(entry)
         self.save()
+        return entry
 
     def mark(self, name, ms=None):
         self.data["times"][name] = now_ms() if ms is None else ms
@@ -209,7 +222,16 @@ class PlanetScale:
             time.sleep(20)
 
     def backup_delete(self, branch, backup_id):
+        if not branch.startswith(BRANCH_PREFIX):
+            raise DrillError(f"refusing to delete a backup of {branch}")
+        if self.branch(branch) is None:
+            return  # its branch, and with it the backup, is gone
         self.call("DELETE", f"branches/{branch}/backups/{backup_id}", ok=(200, 202, 204, 404))
+        for _ in range(30):
+            if self.call("GET", f"branches/{branch}/backups/{backup_id}", ok=(200, 404)) is None:
+                return
+            time.sleep(5)
+        raise DrillError(f"backup {backup_id} still listed after delete")
 
     def branch_create(self, name, cluster_size, *, backup_id=None, parent=None, restore_point=None):
         if not NAME.fullmatch(name) or not name.startswith(BRANCH_PREFIX):
@@ -247,10 +269,14 @@ class PlanetScale:
                 raise DrillError(f"branch {name} not ready after {timeout_s} s")
             time.sleep(10)
 
-    def branch_delete(self, name):
+    def branch_delete(self, name, expected_id=None):
         if not name.startswith(BRANCH_PREFIX):
             raise DrillError(f"refusing to delete {name}: not a drill branch")
+        if not self.protected:
+            raise DrillError("the production branch is not known; refusing to delete")
         branch = self.branch(name)
+        if branch and expected_id and branch["id"] != expected_id:
+            raise DrillError(f"{name} is not the branch this run created")
         if branch and (branch["id"] in self.protected or name in self.protected):
             raise DrillError(f"refusing to delete production branch {name}")
         if branch:
@@ -303,6 +329,16 @@ class Cloudflare:
         if self.call("GET", f"hyperdrive/configs/{config_id}", ok=(200, 404)) is not None:
             raise DrillError(f"Hyperdrive config {config_id} still exists")
 
+    def ids_named(self, kind, name):
+        """Ids of drill resources by their unique name (a create whose
+        answer was lost)."""
+        if not name.startswith(DRILL_PREFIX):
+            raise DrillError(f"refusing to look up {name}: not a drill resource")
+        if kind == "hyperdrive":
+            return [c["id"] for c in self.call("GET", "hyperdrive/configs") if c["name"] == name]
+        return [q["queue_id"] for q in self.call("GET", "queues?per_page=100")
+                if q["queue_name"] == name]
+
     def queue_create(self, name):
         return self.call("POST", "queues", {"queue_name": name})["queue_id"]
 
@@ -321,6 +357,24 @@ class Cloudflare:
 
 # PostgreSQL -----------------------------------------------------------------
 
+# The only connection settings a drill passes to libpq. Anything else
+# (PGSERVICE, PGPASSFILE, PGOPTIONS, ...) could point a connection
+# somewhere other than the branch it was routed to.
+PG_FIELDS = ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE",
+             "PGSSLROOTCERT", "PGCONNECT_TIMEOUT", "PGBRANCHID")
+
+
+def child_env(**extra):
+    """The environment of a child process: the operator's, without any
+    libpq, Wrangler or Cloudflare setting but the account and token."""
+    keep = {k: v for k, v in os.environ.items()
+            if not k.startswith(("PG", "WRANGLER_", "CLOUDFLARE_", "CF_"))}
+    for key in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"):
+        if key in os.environ:
+            keep[key] = os.environ[key]
+    return {**keep, **extra}
+
+
 def branch_pg(pg, branch_id, production_id, host=None):
     """The connection of `pg` (a production role file) routed to a branch
     through `host` (see PlanetScale.branch_host)."""
@@ -329,7 +383,8 @@ def branch_pg(pg, branch_id, production_id, host=None):
     role, dot, _ = pg["PGUSER"].rpartition(".")
     if not dot or not role:
         raise DrillError("the role file has no branch routing suffix")
-    out = {k: v for k, v in pg.items() if k.startswith("PG")}
+    out = {k: v for k, v in pg.items() if k in PG_FIELDS}
+    out["PGSSLMODE"] = "verify-full"  # the host is the routed one or nothing
     out["PGUSER"] = f"{role}.{branch_id}"
     out["PGBRANCHID"] = branch_id
     if host:
@@ -339,9 +394,10 @@ def branch_pg(pg, branch_id, production_id, host=None):
 
 
 def psql(pg, sql, *, check=True, timeout=120):
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/"),
-           **{k: v for k, v in pg.items() if k.startswith("PG")}}
-    env["PGAPPNAME"] = "velmora-dr-drill"
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent",
+           "PGSERVICEFILE": "/nonexistent", "PGSYSCONFDIR": "/nonexistent",
+           "PGPASSFILE": "/nonexistent", "PGAPPNAME": "velmora-dr-drill",
+           **{k: v for k, v in pg.items() if k in PG_FIELDS}}
     proc = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-f", "-"],
                           input=sql, env=env, capture_output=True, text=True, timeout=timeout)
     if check and proc.returncode != 0:
@@ -392,6 +448,30 @@ def rotate_role(ps, pg_prod, branch, production_id, out_file):
     return pg
 
 
+def isolate_catalogue(pg_migrate, catalogue_id):
+    """Keys the branch's rollback stamp row to the drill's own catalogue id,
+    so the drill neither reads production's stamp objects nor, in a
+    rehearsal, leaves objects under production's id."""
+    if not re.fullmatch(r"drill-[0-9]{8}", catalogue_id):
+        raise DrillError("drill catalogue ids are drill-<stamp>")
+    out = psql(pg_migrate, "BEGIN READ WRITE;\n"
+               f"UPDATE rollback_stamp SET catalogue_id = '{catalogue_id}' WHERE id = 1;\n"
+               "SELECT count(*) FROM rollback_stamp WHERE id = 1 "
+               f"AND catalogue_id = '{catalogue_id}';\nCOMMIT;\n").stdout.split()
+    if out[-1:] != ["1"]:
+        raise DrillError("the branch has no rollback stamp row to isolate")
+
+
+def drop_access_keys(pg_migrate):
+    """A production drill copy serves reads under maintenance with the
+    escrowed KEKs: with its access keys gone, no production key opens it.
+    The replay never needs a key row (a revocation record only deletes one)."""
+    out = psql(pg_migrate, "BEGIN READ WRITE;\nTRUNCATE grants, access_keys;\n"
+               "SELECT count(*) FROM access_keys;\nCOMMIT;\n").stdout.split()
+    if out[-1:] != ["0"]:
+        raise DrillError("access keys are still on the drill copy")
+
+
 def empty_copy(pg_migrate):
     """Empty a staging copy of its data rows (run as the migration role)."""
     tables = psql(pg_migrate, "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
@@ -409,7 +489,8 @@ def empty_copy(pg_migrate):
 
 # The drill Worker -------------------------------------------------------------
 
-def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, maintenance, kek_active):
+def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, maintenance, kek_active,
+                 catalogue_id):
     with open(WORKER / "wrangler.toml", "rb") as file:
         production = tomllib.load(file)
     vars_ = dict(production["vars"])
@@ -422,6 +503,10 @@ def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, mainten
         "GC_ORPHANS": "off",
         "INTENT_SWEEP": "off",
         "VELMORA_KEK_ACTIVE": kek_active,
+        # Its own rollback stamps (`rs/<id>/`): production's cron raises
+        # stamps under `main` all the time, and a replay that sees one raised
+        # after its start refuses to end (see isolate_catalogue).
+        "CATALOGUE_ID": catalogue_id,
         "NNTP_PROVIDERS": json.dumps([{
             "id": "drill", "host": "nntp.invalid", "port": 563, "tls": True,
             "user": "drill", "pass": "drill", "backbone": "drill",
@@ -457,13 +542,21 @@ def deploy(state, config, secrets_file):
         out.unlink()
     with (work / "wrangler.log").open("ab") as stream:
         proc = subprocess.run([str(WRANGLER), "deploy", "-c", str(cfg), "--secrets-file", str(secrets_file)],
-                              cwd=WORKER, env={**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(out)},
+                              cwd=WORKER, env={
+                                  "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                  "HOME": os.environ.get("HOME", "/"),
+                                  "CLOUDFLARE_ACCOUNT_ID": os.environ["CLOUDFLARE_ACCOUNT_ID"],
+                                  "CLOUDFLARE_API_TOKEN": os.environ["CLOUDFLARE_API_TOKEN"],
+                                  "WRANGLER_SEND_METRICS": "false",
+                                  "WRANGLER_OUTPUT_FILE_PATH": str(out)},
                               stdout=stream, stderr=subprocess.STDOUT, timeout=300)
     if proc.returncode != 0:
         codes = re.findall(r"\[code: (\d+)\]", (work / "wrangler.log").read_text(errors="replace"))
         raise DrillError(f"drill Worker deploy failed (Cloudflare codes: {codes[-3:] or 'none'})")
-    versions = [row["version_id"] for row in map(json.loads, out.read_text().splitlines())
-                if row.get("type") == "deploy"]
+    rows = [row for row in map(json.loads, out.read_text().splitlines()) if row.get("type") == "deploy"]
+    if not rows or any(row.get("worker_name", config["name"]) != config["name"] for row in rows):
+        raise DrillError("Wrangler did not report a deploy of the drill Worker")
+    versions = [row["version_id"] for row in rows]
     log("deployed", maintenance=config["vars"]["MAINTENANCE"], version=versions[-1] if versions else None)
 
 
@@ -547,12 +640,23 @@ def wait_http(host, deadline_s=300):
 
 
 def replay(state, host, token_file, since_ms, margin_ms=None):
-    env = {**os.environ, "VELMORA_ADMIN_TOKEN_FILE": str(token_file)}
+    # The script's scratch (the bearer header, raw answers) stays in the
+    # private run directory and goes at teardown, also when it is killed.
+    scratch = state.work / "tmp"
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    env = child_env(VELMORA_ADMIN_TOKEN_FILE=str(token_file), TMPDIR=str(scratch))
     out = state.work / "replay.json"
-    with out.open("w") as stdout, (state.work / "replay.log").open("w") as stderr:
-        proc = subprocess.run([str(OPS / "catalog-replay.sh"), f"https://{host}", str(since_ms),
-                               *([] if margin_ms is None else [str(margin_ms)])],
-                              env=env, stdout=stdout, stderr=stderr, timeout=6 * 3600)
+    with os.fdopen(private_file(out), "w") as stdout, (state.work / "replay.log").open("w") as stderr:
+        child = subprocess.Popen([str(OPS / "catalog-replay.sh"), f"https://{host}", str(since_ms),
+                                  *([] if margin_ms is None else [str(margin_ms)])],
+                                 env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        try:
+            child.wait(timeout=6 * 3600)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, 9)
+                child.wait()
+    proc = child
     # A status line, then the summed counts as one JSON document. The lists
     # can name objects, so only their lengths leave this function, and the
     # file goes at teardown.
@@ -563,9 +667,28 @@ def replay(state, host, token_file, since_ms, margin_ms=None):
         summary = {}
     counts = {k: v for k, v in summary.items() if not isinstance(v, (list, dict))}
     lists = {k: len(v) for k, v in summary.items() if isinstance(v, list)}
-    state.fact(replay_exit=proc.returncode, replay_counts=counts, replay_list_lengths=lists)
+    runs = state.data["facts"].get("replays", []) + [
+        {"since_ms": since_ms, "exit": proc.returncode, "counts": counts, "lists": lists}]
+    state.fact(replays=runs, replay_exit=proc.returncode, replay_counts=counts,
+               replay_list_lengths=lists)
     log("replay", exit=proc.returncode, counts=counts, lists=lists)
-    return proc.returncode
+    return proc.returncode, counts, lists
+
+
+def replay_to_end(state, host, since_ms, margin_ms=None):
+    """The Restore runbook's step 4: replay from the restore point; when
+    its only finding is pinned copies released since (`held_missing`),
+    replay again from 0. Any other damage, or a retried call (exit 3,
+    whose diagnostics may be incomplete), fails the drill."""
+    token = state.work / "admin.token"
+    code, counts, lists = replay(state, host, token, since_ms, margin_ms)
+    others = sum(n for k, n in lists.items() if k != "held_missing")
+    if (code == 2 and counts.get("held_missing_total", 0) > 0 and not others
+            and not counts.get("damaged_total") and not counts.get("other_bucket_total")):
+        log("replay_again_from_0", held_missing=counts["held_missing_total"])
+        code, counts, lists = replay(state, host, token, 0)
+    if code != 0:
+        raise DrillError(f"replay exit status {code}")
 
 
 # Shared steps -----------------------------------------------------------------
@@ -579,14 +702,16 @@ def prepare(args, state, ps):
             raise DrillError(f"{Path(f).name} is not a production role file")
     if not (Path(args.release) / "entry.js").is_file():
         raise DrillError("--release must hold the release modules (entry.js)")
-    state.fact(production_branch_id=prod["id"], database=args.database)
+    state.fact(production_branch_id=prod["id"], production_branch=args.production_branch,
+               database=args.database)
     return prod
 
 
 def restore_branch(args, state, ps, prod, name, backup_id, source):
     state.mark(f"{name}_requested")
-    created = ps.branch_create(name, args.cluster_size, backup_id=backup_id, parent=source)
-    state.add("branch", name=name, id=created.get("id"))
+    entry = state.add("branch", name=name)
+    entry["id"] = ps.branch_create(name, args.cluster_size, backup_id=backup_id, parent=source).get("id")
+    state.save()
     branch = ps.branch_wait(name)
     branch["host"] = ps.branch_host(name)
     state.mark(f"{name}_ready")
@@ -599,16 +724,17 @@ def wire_branch(args, state, ps, cf, prod, branch, tag, login_from=None):
     production files, or those of `login_from` (a drill branch's own)."""
     sources = ((state.work / f"{login_from}-app.pgenv", state.work / f"{login_from}-migrate.pgenv")
                if login_from else (args.pg_app, args.pg_migrate))
+    state.add("credentials", files=[f"{tag}-app.pgenv", f"{tag}-migrate.pgenv"])
     app = rotate_role(ps, read_secret_file(sources[0]), branch, prod["id"],
                       state.work / f"{tag}-app.pgenv")
     migrate = rotate_role(ps, read_secret_file(sources[1]), branch, prod["id"],
                           state.work / f"{tag}-migrate.pgenv")
-    state.add("credentials", files=[f"{tag}-app.pgenv", f"{tag}-migrate.pgenv"])
     pools = {}
     for side, limit in (("w", 5), ("r", 8)):
         name = f"{DRILL_PREFIX}{state.data['facts']['stamp']}-{tag}-{side}"
-        pools[side] = cf.hyperdrive_create(name, app, limit)
-        state.add("hyperdrive", id=pools[side], name=name)
+        entry = state.add("hyperdrive", name=name)
+        pools[side] = entry["id"] = cf.hyperdrive_create(name, app, limit)
+        state.save()
     state.mark(f"{tag}_wired")
     return app, migrate, pools
 
@@ -626,13 +752,18 @@ def bring_up_to_date(state, tag):
     """A backup can predate the newest migrations (the newest automatic
     backup is often hours old): apply what the branch lacks."""
     pending = subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"),
-                              "--pending"], capture_output=True, text=True, timeout=600)
+                              "--pending"], capture_output=True, text=True, timeout=600,
+                             env=child_env())
     state.fact(**{f"{tag}_pending_exit": pending.returncode,
                   f"{tag}_pending": pending.stdout.split()[:20]})
     if pending.returncode == 3:
         for extra in ([], ["--verify"]):
-            subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"), *extra],
-                           check=True, timeout=3600, capture_output=True)
+            done = subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"),
+                                   *extra], timeout=3600, capture_output=True, text=True, env=child_env())
+            if done.returncode != 0:
+                # pg-migrate prints migration names and VL codes, never credentials.
+                raise DrillError(f"pg-migrate {' '.join(extra) or 'apply'} failed: "
+                                 f"{(done.stderr or done.stdout)[-400:]}")
     elif pending.returncode != 0:
         raise DrillError(f"pg-migrate --pending failed on the branch: {pending.stderr[-300:]}")
     state.mark(f"{tag}_migrated")
@@ -641,7 +772,7 @@ def bring_up_to_date(state, tag):
 def worker_secrets(state, kek_file):
     """The admin token (fresh) and the KEK versions, in a 0600 file."""
     token = secrets.token_hex(32)
-    fd = os.open(state.work / "admin.token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = private_file(state.work / "admin.token")
     with os.fdopen(fd, "w") as out:
         out.write(token + "\n")
     values = {"ADMIN_TOKEN": token}
@@ -653,7 +784,7 @@ def worker_secrets(state, kek_file):
         keks = {"VELMORA_KEK_1": base64.b64encode(secrets.token_bytes(32)).decode()}
     values.update(keks)
     path = state.work / "secrets.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = private_file(path)
     with os.fdopen(fd, "w") as out:
         json.dump(values, out)
     state.add("credentials", files=["admin.token", "secrets.json"])
@@ -668,7 +799,9 @@ def drill_resources(state, cf):
     queues = []
     for side in ("post", "verify"):
         name = f"{DRILL_PREFIX}{stamp}-{side}"
-        state.add("queue", id=cf.queue_create(name), name=name)
+        entry = state.add("queue", name=name)
+        entry["id"] = cf.queue_create(name)
+        state.save()
         queues.append(name)
     worker = f"{DRILL_PREFIX}{stamp}"
     state.add("worker", name=worker)
@@ -677,15 +810,25 @@ def drill_resources(state, cf):
     return queues, worker, host
 
 
-def check_fenced(host, admin, cred, bucket):
-    """A write under the fence answers 503 and leaves nothing."""
-    if cred:
-        status, _ = s3(host, cred, "PUT", bucket, "fence-probe", b"fenced")
-    else:
-        status, _ = admin.call("POST", "/_admin/buckets", {"name": "drill-fence-probe", "disposable": True})
-    if status != 503:
-        raise DrillError(f"a write under the fence answered {status}, not 503")
-    return status
+def check_fenced(host, admin, cred, bucket, wait_s=120):
+    """A write under the fence answers 503. A new version reaches the edge
+    colo by colo, so right after a deploy the one before can still answer:
+    the probe is sent again until the fence holds. In a rehearsal such an
+    early probe lands in the synthetic bucket; the production drill's first
+    version is already fenced."""
+    deadline = time.time() + wait_s
+    while True:
+        if cred:
+            status, _ = s3(host, cred, "PUT", bucket, "fence-probe", b"fenced")
+        else:
+            status, _ = admin.call("POST", "/_admin/buckets",
+                                   {"name": "drill-fence-probe", "disposable": True})
+        if status == 503:
+            return status
+        if time.time() > deadline:
+            raise DrillError(f"a write under the fence answered {status}, not 503")
+        log("fence_not_yet", status=status)
+        time.sleep(5)
 
 
 # rehearse -------------------------------------------------------------------
@@ -710,6 +853,7 @@ def cmd_rehearse(args):
         _, src_migrate, src_pools = wire_branch(args, state, ps, cf, prod, src, "src")
         bring_up_to_date(state, "src")
         state.fact(emptied_tables=empty_copy(src_migrate))
+        isolate_catalogue(src_migrate, f"drill-{stamp}")
         queues, worker, host = drill_resources(state, cf)
         token, kek_active = worker_secrets(state, None)
         admin = Admin(host, token)
@@ -717,7 +861,8 @@ def cmd_rehearse(args):
         def ship(pools, maintenance):
             deploy(state, drill_config(worker, host, args.release, pools["w"], pools["r"],
                                        args.safety_bucket, args.cache_bucket, queues,
-                                       maintenance, kek_active), state.work / "secrets.json")
+                                       maintenance, kek_active, f"drill-{stamp}"),
+                   state.work / "secrets.json")
             wait_http(host)
 
         ship(src_pools, "off")
@@ -788,19 +933,23 @@ def cmd_rehearse(args):
         # runs, which no KEK of this run opens: the replay window starts
         # when this run started, not the default hour before the backup.
         margin = restore_point - state.data["times"][f"{BRANCH_PREFIX}{stamp}-src_requested"]
-        code = replay(state, host, state.work / "admin.token", restore_point, max(margin, 0))
+        replay_to_end(state, host, restore_point, max(margin, 0))
         state.mark("replay_end")
-        if code != 0:
-            raise DrillError(f"replay exit status {code}")
 
         # 4. Every acknowledged write is back, then writes reopen.
         lost = []
         for name, digest in sorted(expect.items()):
             status, data = s3(host, cred, "GET", bucket, name)
-            got = hashlib.sha256(data).hexdigest() if status == 200 else None
-            if got != digest:
+            if digest is None:  # deleted: only the Worker's NoSuchKey counts
+                ok = status == 404 and s3_code(data).startswith("NoSuchKey")
+            else:
+                ok = status == 200 and hashlib.sha256(data).hexdigest() == digest
+            if not ok:
                 lost.append({"key": name, "status": status})
         state.fact(lost_writes=lost)
+        if lost:  # never reopen writes on a catalogue that lost any
+            report(state)
+            raise DrillError(f"{len(lost)} acknowledged writes lost")
         ship(rst_pools, "off")
         put("c/after", 512)
         status, data = s3(host, cred, "GET", bucket, "c/after")
@@ -808,32 +957,9 @@ def cmd_rehearse(args):
             raise DrillError("a write after the drill did not read back")
         state.mark("t1_writes_open")
         report(state)
-        if lost:
-            raise DrillError(f"{len(lost)} acknowledged writes lost")
     finally:
         if not args.keep:
-            evict_drill_objects(state, locals().get("admin"), locals().get("expect"),
-                                f"drill-{stamp}")
             teardown(state, ps, cf)
-
-
-def evict_drill_objects(state, admin, expect, bucket):
-    """Removes the drill objects' bytes from the staging buckets (a
-    disposable bucket allows `include_safety`). The recovery records stay:
-    the Worker never deletes one, and the run's KEK, which alone opens
-    them, is gone with the Worker."""
-    if not admin or not expect:
-        return
-    evicted, failed = 0, 0
-    for name in sorted(set(expect) | {"c/after"}):
-        try:
-            status, _ = admin.call("POST", f"/_admin/evict/{bucket}/{urllib.parse.quote(name)}"
-                                           "?include_safety=1")
-        except OSError:
-            status = 0
-        evicted, failed = (evicted + 1, failed) if status == 200 else (evicted, failed + 1)
-    state.fact(evicted_objects=evicted, evict_failed=failed)
-    log("evicted", objects=evicted, failed=failed)
 
 
 # drill (production backup) ------------------------------------------------------
@@ -841,6 +967,8 @@ def evict_drill_objects(state, admin, expect, bucket):
 def cmd_drill(args):
     if os.environ.get("VELMORA_DRILL_PRODUCTION") != "yes":
         raise DrillError("the production drill needs VELMORA_DRILL_PRODUCTION=yes")
+    if args.cache_bucket in production_buckets():
+        raise DrillError("the drill's CACHE is never a production bucket")
     state, ps, cf = start(args)
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
@@ -852,53 +980,59 @@ def cmd_drill(args):
         restore_point = parse_time_ms(backup["started_at"])
         state.mark("backup_point", restore_point)
         # The newest generations committed in production when the incident
-        # is declared: each must be back after the replay.
+        # is declared: each must be on the branch after the replay.
         ro = read_secret_file(args.pg_ro)
         if ro["PGUSER"].rpartition(".")[2] != prod["id"]:
             raise DrillError("--pg-ro is not a production role file")
-        newest = psql(ro, "BEGIN READ ONLY;\nSELECT id FROM generations ORDER BY id DESC "
-                      f"LIMIT {int(args.check_generations)};\nCOMMIT;\n").stdout.split()
-        state.fact(rpo_checked_generations=len(newest))
+        newest = [i for i in psql(ro, "BEGIN READ ONLY;\nSELECT id FROM generations ORDER BY id DESC "
+                                  f"LIMIT {int(args.check_generations)};\nCOMMIT;\n").stdout.split()
+                  if re.fullmatch(r"g_[0-9a-f]{13,64}", i)]
         restored = restore_branch(args, state, ps, prod, f"{BRANCH_PREFIX}{stamp}-rst",
                                   backup["id"], args.production_branch)
-        app, migrate, pools = wire_branch(args, state, ps, cf, prod, restored, "rst")
+        _, migrate, pools = wire_branch(args, state, ps, cf, prod, restored, "rst")
+
+        def sampled():
+            if not newest:
+                return 0
+            ids = ",".join(f"'{i}'" for i in newest)
+            return int(psql(migrate, f"SELECT count(*) FROM generations WHERE id IN ({ids});")
+                       .stdout.strip())
+
+        in_backup = sampled()
+        isolate_catalogue(migrate, f"drill-{stamp}")
+        drop_access_keys(migrate)
         migrate_and_arm(state, migrate, "rst")
         queues, worker, host = drill_resources(state, cf)
         token, kek_active = worker_secrets(state, args.kek_file)
         admin = Admin(host, token)
         # Production's SAFETY bucket, read by the replay. The drill Worker
         # stays fenced from its first deploy to its deletion, so it never
-        # writes there.
+        # writes there; with no key rows nothing but the admin token opens it.
         deploy(state, drill_config(worker, host, args.release, pools["w"], pools["r"],
                                    args.safety_bucket, args.cache_bucket, queues,
-                                   "restore", kek_active), state.work / "secrets.json")
+                                   "restore", kek_active, f"drill-{stamp}"),
+               state.work / "secrets.json")
         wait_http(host)
         check_fenced(host, admin, None, None)
         state.mark("replay_start")
-        code = replay(state, host, state.work / "admin.token", restore_point)
+        replay_to_end(state, host, restore_point)
         state.mark("replay_end")
-        present = 0
-        if newest:
-            ids = ",".join("'" + i.replace("'", "") + "'" for i in newest)
-            present = int(psql(migrate, f"SELECT count(*) FROM generations WHERE id IN ({ids});")
-                          .stdout.strip())
-        after_backup = sum(1 for i in newest if i > generation_floor(restore_point))
-        state.fact(rpo_present=present, rpo_missing=len(newest) - present,
-                   rpo_after_backup_point=after_backup)
+        after = sampled()
+        done = psql(migrate, "SELECT state FROM restore_state WHERE id = 1;").stdout.strip()
+        state.fact(rpo_checked_generations=len(newest), rpo_in_backup=in_backup,
+                   rpo_replayed=after - in_backup, rpo_missing=len(newest) - after,
+                   restore_state=done)
         check_fenced(host, admin, None, None)
+        if done != "complete":
+            raise DrillError(f"restore_state is {done!r} after the replay")
+        if after != len(newest):
+            report(state)
+            raise DrillError(f"{len(newest) - after} sampled generations missing after the replay")
         state.mark("t1_recovered")
         report(state)
-        if code != 0:
-            raise DrillError(f"replay exit status {code}")
     finally:
         if not args.keep:
             teardown(state, ps, cf)
-
-
-def generation_floor(ms):
-    """Generation ids are `g_` + 13 hex digits of the mint millisecond +
-    random hex, so every id minted at or after `ms` sorts at or above this."""
-    return f"g_{ms:013x}"
 
 
 # PITR login probe -----------------------------------------------------------------
@@ -914,13 +1048,15 @@ def cmd_probe(args):
             branch = ps.branch(args.branch)
             if not branch or not args.branch.startswith(BRANCH_PREFIX) or branch["id"] in ps.protected:
                 raise DrillError("--branch must be an existing drill branch")
-            state.add("branch", name=branch["name"], id=branch["id"])
+            # Borrowed: never on this run's deletion list.
         else:
             point = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
             name = f"{BRANCH_PREFIX}{stamp}-pitr"
+            entry = state.add("branch", name=name)
             created = ps.branch_create(name, args.cluster_size, parent=args.production_branch,
                                        restore_point=point.strftime("%Y-%m-%dT%H:%M:%SZ"))
-            state.add("branch", name=name, id=created.get("id"))
+            entry["id"] = created.get("id")
+            state.save()
             branch = created
         branch = ps.branch_wait(branch["name"])
         ready = parse_time_ms(branch.get("updated_at") or branch["created_at"])
@@ -995,13 +1131,15 @@ def teardown(state, ps, cf):
         kind = res["kind"]
         try:
             if kind == "branch":
-                ps.branch_delete(res["name"])
+                ps.branch_delete(res["name"], res.get("id"))
             elif kind == "backup":
                 ps.backup_delete(res["branch"], res["id"])
             elif kind == "hyperdrive":
-                cf.hyperdrive_delete(res["id"])
+                for config_id in ([res["id"]] if res.get("id") else cf.ids_named("hyperdrive", res["name"])):
+                    cf.hyperdrive_delete(config_id)
             elif kind == "queue":
-                cf.queue_delete(res["id"])
+                for queue_id in ([res["id"]] if res.get("id") else cf.ids_named("queue", res["name"])):
+                    cf.queue_delete(queue_id)
             elif kind == "worker":
                 cf.worker_delete(res["name"])
             elif kind == "credentials":
@@ -1018,6 +1156,8 @@ def teardown(state, ps, cf):
         path = state.work / name
         if path.exists():
             path.unlink()
+    if (state.work / "tmp").exists():
+        shutil.rmtree(state.work / "tmp")
     if failures:
         log("teardown_incomplete", failures=failures)
         raise DrillError("teardown incomplete; run `teardown` again")
@@ -1027,6 +1167,7 @@ def teardown(state, ps, cf):
 def cmd_teardown(args):
     state = State(args.work)
     ps = PlanetScale(args.planetscale_env, state.data["facts"].get("database", args.database))
+    ps.production_branch(state.data["facts"].get("production_branch", args.production_branch))
     needs_cf = any(r["kind"] in ("hyperdrive", "queue", "worker") and not r.get("deleted")
                    for r in state.data["resources"])
     teardown(state, ps, Cloudflare() if needs_cf else None)
@@ -1054,7 +1195,8 @@ def main(argv=None):
     drill.add_argument("--pg-ro", required=True, help="0600 production kofra_ro connection file")
     drill.add_argument("--kek-file", required=True, help="0600 KEK escrow file")
     drill.add_argument("--safety-bucket", required=True, help="production SAFETY bucket (read by the replay)")
-    drill.add_argument("--check-generations", type=int, default=50)
+    drill.add_argument("--check-generations", type=int, default=50, choices=range(1, 201),
+                       metavar="1..200")
     probe = sub.add_parser("probe", parents=[common])
     probe.add_argument("--role-file", action="append", required=True,
                        help="0600 production connection file of a role to try (repeat)")
@@ -1064,6 +1206,7 @@ def main(argv=None):
     teardown_cmd.add_argument("--work", required=True)
     teardown_cmd.add_argument("--planetscale-env", required=True)
     teardown_cmd.add_argument("--database", default="kofra-catalogue")
+    teardown_cmd.add_argument("--production-branch", default="main")
     args = parser.parse_args(argv)
     {"rehearse": cmd_rehearse, "drill": cmd_drill, "probe": cmd_probe,
      "teardown": cmd_teardown}[args.cmd](args)

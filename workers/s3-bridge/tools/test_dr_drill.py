@@ -38,6 +38,32 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(dr_drill.branch_pg({"PGUSER": f"kofra_app.{DRILL}"}, "otherbranch1",
                                             PROD)["PGUSER"], "kofra_app.otherbranch1")
 
+    def test_only_allowlisted_libpq_settings_pass(self):
+        pg = {"PGUSER": f"kofra_app.{PROD}", "PGHOST": "h", "PGSERVICE": "prod",
+              "PGPASSFILE": "/x", "PGOPTIONS": "-c x", "PGSSLMODE": "disable"}
+        routed = dr_drill.branch_pg(pg, DRILL, PROD, "b.psdb.cloud")
+        self.assertEqual(set(routed) - set(dr_drill.PG_FIELDS), set())
+        self.assertEqual(routed["PGSSLMODE"], "verify-full")
+        old = dict(os.environ)
+        try:
+            os.environ.update({"PGSERVICE": "prod", "WRANGLER_CI_OVERRIDE_NAME": "velmora-s3",
+                               "CLOUDFLARE_API_BASE_URL": "https://x", "CLOUDFLARE_API_TOKEN": "t"})
+            env = dr_drill.child_env()
+            for key in ("PGSERVICE", "WRANGLER_CI_OVERRIDE_NAME", "CLOUDFLARE_API_BASE_URL"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["CLOUDFLARE_API_TOKEN"], "t")
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_secret_files_are_created_private(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "f.pgenv"
+            path.write_text("old\n")
+            os.chmod(path, 0o644)
+            dr_drill.write_secret_file(path, {"PGUSER": "a"})
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_rotation_refuses_production(self):
         pg = {"PGUSER": f"kofra_app.{PROD}"}
         for branch in ({"id": PROD, "name": "drill-x"}, {"id": DRILL, "name": "main"}):
@@ -53,6 +79,11 @@ class GuardTest(unittest.TestCase):
         for name in ("main", "drill-alias"):
             with self.assertRaises(SystemExit):
                 ps.branch_delete(name)
+        with self.assertRaises(SystemExit):  # same name, another branch
+            ps.branch_delete("drill-x", expected_id="otherbranch1")
+        ps.protected = set()
+        with self.assertRaises(SystemExit):  # production not looked up yet
+            ps.branch_delete("drill-x", expected_id=DRILL)
         self.assertEqual(calls, [])
 
     def test_secret_files_must_be_private(self):
@@ -77,11 +108,6 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(stored, hashlib.sha256(client).digest())
         self.assertEqual(server, hmac.new(salted, b"Server Key", hashlib.sha256).digest())
 
-    def test_generation_floor_orders_with_minted_ids(self):
-        ms = 1_764_787_200_123
-        floor = dr_drill.generation_floor(ms)
-        self.assertTrue(f"g_{ms - 1:013x}ffffffffffffffff" < floor <= f"g_{ms:013x}0000000000000000")
-
     def test_every_catalogue_table_is_classified(self):
         tables = set()
         for sql in sorted((WORKER / "pg").glob("0*.sql")):
@@ -93,11 +119,32 @@ class FormatTest(unittest.TestCase):
         self.assertFalse(set(dr_drill.DATA_TABLES) & set(dr_drill.KEPT_TABLES))
 
 
+class TeardownTest(unittest.TestCase):
+    def test_a_create_whose_answer_was_lost_is_found_by_name(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            state.add("hyperdrive", name="velmora-drill-1-src-w")  # no id recorded
+            deleted = []
+            cf = type("CF", (), {
+                "ids_named": lambda self, kind, name: ["hd1"] if kind == "hyperdrive" else [],
+                "hyperdrive_delete": lambda self, i: deleted.append(i)})()
+            dr_drill.teardown(state, None, cf)
+            self.assertEqual(deleted, ["hd1"])
+            self.assertTrue(state.data["resources"][0]["deleted"])
+
+    def test_isolated_catalogue_ids_are_drill_ids(self):
+        for bad in ("main", "drill-1", "drill-1203'1936"):
+            with self.assertRaises(SystemExit):
+                dr_drill.isolate_catalogue({}, bad)
+
+
 class ConfigTest(unittest.TestCase):
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
-                                       "safety", "cache", ["q1", "q2"], "restore", "3")
+                                       "safety", "cache", ["q1", "q2"], "restore", "3",
+                                       "drill-12031936")
         v = config["vars"]
+        self.assertEqual(v["CATALOGUE_ID"], "drill-12031936")
         self.assertEqual(v["MAINTENANCE"], "restore")
         self.assertEqual(v["CATALOG_BACKEND"], "pg")
         self.assertEqual(v["VELMORA_KEK_ACTIVE"], "3")
