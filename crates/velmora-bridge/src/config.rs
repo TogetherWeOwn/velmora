@@ -758,12 +758,13 @@ impl VerifyConfig {
         let body_pipeline = match get("VERIFY_BODY_PIPELINE").as_deref().map(str::trim) {
             None | Some("") => Vec::new(),
             Some(list) => {
-                // `*` names every provider not listed, and `,` and `=`
-                // separate the entries: an id that is or holds one could
+                // `*` names every provider not listed, `,` and `=`
+                // separate the entries and their ids are trimmed: an id
+                // that is `*`, holds a separator or has outer spaces could
                 // not be named on its own.
                 if providers
                     .iter()
-                    .any(|p| p.id == "*" || p.id.contains([',', '=']))
+                    .any(|p| p.id == "*" || p.id.contains([',', '=']) || p.id.trim() != p.id)
                 {
                     return Err(invalid());
                 }

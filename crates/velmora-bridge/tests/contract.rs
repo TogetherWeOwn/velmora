@@ -942,7 +942,7 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     }
     // `*` is every provider not named, and `,` and `=` separate entries:
     // no provider id may be `*` or hold either while the switch is set.
-    for id in ["*", "p,2", "p=2"] {
+    for id in ["*", "p,2", "p=2", " p2", "p2 "] {
         let odd = with_secrets(
             wrangler_vars().0,
             &prod_providers().replace(r#""id":"p2""#, &format!(r#""id":"{id}""#)),

@@ -158,6 +158,11 @@ fn refusal(e: &BridgeError) -> Option<Refusal> {
 /// article, a refused or duplicate POST, "too many connections" and an
 /// oversized body say nothing about its health. (A refused connect is
 /// sorted before this is asked: see [`refusal`].)
+/// The bridge's own article size limit, not anything the provider did.
+fn is_own_limit(e: &BridgeError) -> bool {
+    matches!(e, BridgeError::Nntp(velmora::Error::Io(io)) if is_article_limit_error(io))
+}
+
 fn is_provider_fault(e: &BridgeError) -> bool {
     use velmora::Error as E;
     match e {
@@ -864,6 +869,11 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     if let (true, Some(batch)) = (together > 1, batch) {
         while !first.is_empty() {
             let (now, later) = first.split_at(first.len().min(together));
+            // A lone full read overlaps nothing: it goes the one-by-one
+            // way, so its failure is never taken for a pipeline's.
+            if matches!(batch, BatchAsk::VerifyBody) && now.len() < 2 {
+                break;
+            }
             let Some(answers) = ask_together(session, lease, now, batch).await? else {
                 break;
             };
@@ -998,7 +1008,10 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
         }
         Err(e @ BridgeError::Nntp(_)) => {
             session.note_err(&e);
-            if matches!(ask, BatchAsk::VerifyBody) && is_provider_fault(&e) {
+            // Any refusal of a pipeline counts, `502` included: the
+            // provider may refuse pipelines and answer the reads one by
+            // one. Only the bridge's own article size limit does not.
+            if matches!(ask, BatchAsk::VerifyBody) && !is_own_limit(&e) {
                 session.note_pipeline_failed();
             }
             session.discard();

@@ -1698,16 +1698,19 @@ no provider fails the Worker's start.
   whatever its cap, until a good session clears it. The job reads the
   provider's health again just before its first pipeline, not only before
   its wait for a slot.
-- A pipeline that fails is a strike for its session even when the
-  articles, read again one by one in the same job, all pass. Jobs that
+- A pipeline that fails, including one refused with `502`, is a strike
+  for its session even when the articles, read again one by one in the
+  same job, all pass. A lone article left over after the full pipelines
+  is read the one-by-one way. Jobs that
   read the health before that strike was recorded can still pipeline
   once each, so a provider that refuses pipelines can reach a cooldown.
   Any good session on the provider (a post, a `STAT`, a cold read) clears
   the strike, so on a busy provider the gate pauses pipelining only until
   the next one. The release watch is the gate that counts: it treats any
   new strike as a rollback.
-- While `VERIFY_BODY_PIPELINE` is set, no provider id may be `*` or
-  contain `,` or `=`; the Worker refuses to start otherwise.
+- While `VERIFY_BODY_PIPELINE` is set, no provider id may be `*`,
+  contain `,` or `=`, or start or end with a space; the Worker refuses to
+  start otherwise.
 - The release rule, the lease checks between pipelines and the per-call
   timeout do not change. A pipeline of `n` articles is one call.
 - To measure it, divide `double8` (wire ms) by `double12` (articles) of

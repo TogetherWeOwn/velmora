@@ -107,7 +107,8 @@ pub struct TcpConnector {
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
     pub pipeline_bodies: Cell<bool>,
-    /// Every pipeline of full reads fails before it sends a command.
+    /// Every pipeline of full reads is refused with `502` before it sends
+    /// a command.
     pub break_pipelines: Cell<bool>,
 }
 
@@ -289,6 +290,7 @@ impl NntpSession for CountedSession {
         found
     }
     async fn body(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<BodyOutcome> {
+        note_event("body");
         begin(&self.slow, "body");
         self.wait_before_body(message_id).await;
         let found = NntpSession::body(self.client(), message_id, out).await;
@@ -305,8 +307,9 @@ impl NntpSession for CountedSession {
         }
         note_event("body_many");
         if self.break_pipelines {
-            return Err(BridgeError::Nntp(velmora::Error::Io(
-                std::io::Error::other("injected pipeline failure"),
+            // A `502`: not a provider fault for a single read.
+            return Err(BridgeError::Nntp(velmora::Error::NoPermission(
+                "502 injected pipeline refusal".into(),
             )));
         }
         self.client().body_many(message_ids, accept).await?;

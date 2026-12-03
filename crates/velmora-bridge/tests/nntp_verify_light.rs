@@ -119,15 +119,17 @@ async fn full_reads_go_one_by_one_without_a_pipeline_cap() {
 #[tokio::test]
 async fn the_cap_of_the_provider_read_bounds_each_pipeline() {
     // Both backbones capped at 2 by name: the three articles of the
-    // sampled read go as a pipeline of two and one of one.
+    // sampled read go as a pipeline of two, and the last one alone.
     let mut rig = light_rig(ALL, &[]).await;
     rig.bridge.cfg.release_at_verify = true;
     pipelined(&mut rig, &[("*", 1), ("p0", 2), ("p1", 2)]);
     let (seeded, _) = rig.on_two(32).await;
+    let before = events().len();
     assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
+    let serial = events()[before..].iter().filter(|e| **e == "body").count();
 
     assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(pipelines(), 2);
+    assert_eq!((pipelines(), serial), (1, 1));
 }
 
 #[tokio::test]
@@ -197,7 +199,12 @@ async fn a_pipeline_cut_after_one_reply_is_read_again_and_fences_the_next_job() 
     // The first reply of the pipeline is whole, the second stops mid-body
     // and closes the connection.
     rig.servers[0].drop_bodies_after(1, 1).await;
+    let before = events().len();
     assert_eq!(rig.run(&first, OutboxStage::Verify).await, JobOutcome::Ack);
+    // All three articles, the one whose reply was whole too, were read
+    // again one by one: nothing of the failed pipeline was kept.
+    let serial = events()[before..].iter().filter(|e| **e == "body").count();
+    assert_eq!(serial, 3);
 
     // The whole extent was read again on a new connection and passed.
     assert_eq!(rig.state(&first), SafetyState::Released);
