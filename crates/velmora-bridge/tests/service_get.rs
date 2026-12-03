@@ -1797,6 +1797,66 @@ async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
     stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
 }
 
+/// A piece read ahead without a fill holds no connection while the
+/// piece before it is still being filled: nothing would watch it then.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_piece_read_ahead_ends_its_connections() {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let mut cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+        Rc::get_mut(&mut cold.rig.bridge).unwrap().cfg.cold_fill =
+            velmora_bridge::config::ColdFill::Reread;
+        let rig = &cold.rig;
+        let parts = [pattern(141, 300_000), pattern(142, 300_000)];
+        let extents = cold_parts(&cold, "ahead", &parts, &[], &[]).await;
+        // The first was read just now and fills; the second was never
+        // read again and is served without a fill.
+        for (extent, read_at) in extents.iter().zip([rig.now().0, 0]) {
+            count_copies(rig, extent, false, false).await;
+            rig.bridge
+                .catalog
+                .sql
+                .inner
+                .fixture_exec(
+                    "UPDATE extents SET last_read_at = ?2 WHERE id = ?1",
+                    &[
+                        SqlValue::Text(extent.id.as_str().into()),
+                        SqlValue::Int(read_at),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        *rig.bridge.cache.hold_put_prefix.borrow_mut() = Some(String::new());
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "ahead"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let handle = tokio::task::spawn_local(Rc::clone(&rig.bridge).handle(req.into_request()));
+        eventually("the first fill is held", || rig.bridge.cache.held.get()).await;
+        eventually("the read-ahead connections are ended", || {
+            rig.bridge.nntp.connects() > 0 && rig.bridge.nntp.live() == 0
+        })
+        .await;
+        *rig.bridge.cache.hold_put_prefix.borrow_mut() = None;
+        let resp = handle.await.unwrap();
+        assert_eq!(resp.status, 200);
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        for part in &parts {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
+        assert!(body.next().await.is_none());
+        assert_eq!(rig.bridge.cache.puts.borrow().len(), 1);
+    };
+    local.run_until(test).await;
+}
+
 /// A two-extent cold GET whose second `stalled` query never answers.
 async fn stalled_lookup_closes_connections(stalled: &'static str) {
     let local = tokio::task::LocalSet::new();

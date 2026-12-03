@@ -1278,7 +1278,13 @@ where
         cold.mid = true;
         let (item, from_usenet) = match cold.prepare(bucket, next_piece, first_eligible_at).await {
             Ok(Prepared::Warm(held)) => (Ok(held), false),
-            Ok(Prepared::Cold(held)) => (Ok(held), true),
+            Ok(Prepared::Cold(held)) => {
+                // Done without a fill: nothing watches the connections
+                // while the piece before is filled and sent, so they end
+                // now, before they can outlive their permits.
+                cold.hang_up().await;
+                (Ok(held), true)
+            }
             Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
             Err(error) => (Err(error), false),
         };
