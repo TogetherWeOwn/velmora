@@ -176,8 +176,10 @@ def meters(start, end, worker, buckets, queue_prefix):
             g["max"]["payloadSize"] + g["max"]["metadataSize"]
         )
     names = queue_ids(queue_prefix)
-    if not names:
-        raise SystemExit(f"no queue named {queue_prefix}*: check --queue-prefix")
+    if not names or not any(n.endswith("-dlq") for n in names.values()):
+        raise SystemExit(
+            f"no queues (or no dead-letter queue) named {queue_prefix}*: check --queue-prefix"
+        )
     queues = Counter()
     for g in acct["q"]:
         name = names.get(g["dimensions"]["queueId"])
@@ -257,8 +259,63 @@ def usd(m, prices, pg_txns):
 
 
 def avg_storage(storage, bucket):
-    vals = list(storage.get(bucket, {}).values())
-    return sum(vals) / len(vals) if vals else 0.0
+    """R2 bills the average of daily peaks: the peak of each UTC day, averaged. None without samples."""
+    days = defaultdict(float)
+    for hour, size in storage.get(bucket, {}).items():
+        days[hour[:10]] = max(days[hour[:10]], size)
+    return sum(days.values()) / len(days) if days else None
+
+
+def logical_bytes(ledger, start, end):
+    """Live replay bytes averaged over the window's hours, from the ledger's create and delete times."""
+    import sqlite3
+
+    s = datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()
+    e = datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()
+    db = sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)
+    try:
+        points = [s + i * 3600 for i in range(max(1, int((e - s) // 3600)))] + [e]
+        vals = [
+            db.execute(
+                "SELECT coalesce(sum(size),0) FROM objects WHERE created<=? AND (deleted IS NULL OR deleted>?)",
+                (t, t),
+            ).fetchone()[0]
+            for t in points
+        ]
+    finally:
+        db.close()
+    return sum(vals) / len(vals)
+
+
+def pg_delta(before, after):
+    b0, b1 = json.loads(Path(before).read_text()), json.loads(Path(after).read_text())
+    if b0["stats_reset"] != b1["stats_reset"] or b1["xact"] < b0["xact"]:
+        sys.exit("pg_stat_database was reset inside the window")
+    return b1["xact"] - b0["xact"]
+
+
+def completeness(summary, end):
+    """Why this window cannot carry a final verdict, if it cannot."""
+    why = []
+    if not summary.get("finished"):
+        why.append("the replay has not finished")
+    if summary.get("skipped_on_resume"):
+        why.append(
+            f"{summary['skipped_on_resume']} scheduled requests were lost to an interruption"
+        )
+    if summary.get("stopped"):
+        why.append(summary["stopped"])
+    if not summary.get("verified_at") or summary["verified_at"] < end.replace(
+        "Z", "+00:00"
+    ):
+        why.append("no full read-back verification after the window")
+    elif summary.get("verified_ok") != summary.get("verified_objects") or summary[
+        "verified_objects"
+    ] != summary.get("live_objects"):
+        why.append(
+            "the read-back verification did not read every live object correctly"
+        )
+    return why
 
 
 def judge(value, target):
@@ -273,15 +330,7 @@ def report(a):
     buckets = [a.safety, a.cache]
     m = meters(a.start, a.end, a.worker, buckets, a.queue_prefix)
     h = hours(a.start, a.end)
-    pg_txns = None
-    if a.pg_before and a.pg_after:
-        b0, b1 = (
-            json.loads(Path(a.pg_before).read_text()),
-            json.loads(Path(a.pg_after).read_text()),
-        )
-        if b0["stats_reset"] != b1["stats_reset"]:
-            sys.exit("pg_stat_database was reset inside the window")
-        pg_txns = b1["xact"] - b0["xact"]
+    pg_txns = pg_delta(a.pg_before, a.pg_after)
     cost = usd(m, prices, pg_txns)
     r = replay_totals(a.ops, a.start, a.end)
     up_tb, down_tb = r["bytes_up"] / 1e12, r["bytes_down"] / 1e12
@@ -296,7 +345,12 @@ def report(a):
             f"meters incomplete (buckets without operations: {missing}; Worker fetches {fetches} "
             f"< replay requests {customer}): check names, or wait for the analytics to catch up"
         )
-    stored_tb = summary["live_bytes"] / 1e12
+    ledger = Path(a.ops).with_name("ledger.sqlite")
+    stored_tb = (
+        logical_bytes(ledger, a.start, a.end)
+        if ledger.exists()
+        else summary["live_bytes"]
+    ) / 1e12
     gets = sum(n for (_, act), n in m["r2_ops"].items() if act == "GetObject")
     dlq = sum(
         n
@@ -307,10 +361,13 @@ def report(a):
         "safety_bytes_avg": avg_storage(m["storage"], a.safety),
         "cache_bytes_avg": avg_storage(m["storage"], a.cache),
     }
+    have_storage = None not in storage.values()
     storage_month = (
         (storage["safety_bytes_avg"] + storage["cache_bytes_avg"])
         / 1e9
         * prices["usd"]["r2_storage_gb_month"]
+        if have_storage
+        else None
     )
     measured = {
         "ingest_usd_per_tb": (cost["r2_class_a"] + cost["queues"] + cost["pg"]) / up_tb
@@ -322,7 +379,7 @@ def report(a):
         else None,
         # No storage rows for either bucket is a missing meter, never a free month.
         "storage_usd_per_stored_tb_month": storage_month / stored_tb
-        if stored_tb and any(m["storage"].get(b) for b in buckets)
+        if stored_tb and have_storage
         else None,
         # Errors and mismatches of the whole run, verify included, not only this window.
         "errors": summary["errors"] + summary["sha_mismatches"] + dlq,
@@ -347,21 +404,23 @@ def report(a):
     if a.idle_start and a.idle_end:
         im = meters(a.idle_start, a.idle_end, a.worker, buckets, a.queue_prefix)
         ih = hours(a.idle_start, a.idle_end)
-        idle = usd(im, prices, None)
-        per_h = {k: idle[k] / ih for k in ("r2_class_a", "r2_class_b", "queues")}
+        idle = usd(im, prices, pg_delta(a.idle_pg_before, a.idle_pg_after))
+        per_h = {k: idle[k] / ih for k in ("r2_class_a", "r2_class_b", "queues", "pg")}
         day_tb = a.planning_tb_per_day
         var_a = max(
             0.0,
             cost["r2_class_a"]
             + cost["queues"]
-            - (per_h["r2_class_a"] + per_h["queues"]) * h,
+            + cost["pg"]
+            - (per_h["r2_class_a"] + per_h["queues"] + per_h["pg"]) * h,
         )
         var_b = max(0.0, cost["r2_class_b"] - per_h["r2_class_b"] * h)
         projected = dict(measured)
         if up_tb:
-            projected["ingest_usd_per_tb"] = (var_a + cost["pg"]) / up_tb + (
-                per_h["r2_class_a"] + per_h["queues"]
-            ) * 24 / day_tb
+            projected["ingest_usd_per_tb"] = (
+                var_a / up_tb
+                + (per_h["r2_class_a"] + per_h["queues"] + per_h["pg"]) * 24 / day_tb
+            )
         if down_tb:
             projected["download_r2_usd_per_tb"] = (
                 var_b / down_tb + per_h["r2_class_b"] * 24 / day_tb
@@ -383,14 +442,22 @@ def report(a):
         }
         for k, t in TARGETS.items()
     }
-    out["pass"] = all(v["result"] == "PASS" for v in out["targets"].values())
+    out["incomplete"] = completeness(summary, a.end)
+    out["final"] = not a.interim
+    met = all(v["result"] == "PASS" for v in out["targets"].values())
+    # An interim readback never carries a proof verdict; a final one needs the whole run verified.
+    out["pass"] = met and not a.interim and not out["incomplete"]
     text = json.dumps(out, indent=1, sort_keys=True, default=str)
     if a.out:
         Path(a.out).write_text(text + "\n")
     print(
         json.dumps(
             {k: [v["value"], v["result"]] for k, v in out["targets"].items()}
-            | {"pass": out["pass"]}
+            | {
+                "pass": out["pass"],
+                "final": out["final"],
+                "incomplete": out["incomplete"],
+            }
         )
     )
     return out
@@ -430,13 +497,28 @@ def main(argv=None):
         "queue-prefix",
     ):
         r.add_argument(f"--{name}", required=True)
-    for name in ("pg-before", "pg-after", "idle-start", "idle-end", "out"):
+    for name in ("pg-before", "pg-after"):
+        r.add_argument(f"--{name}", required=True)
+    for name in ("idle-start", "idle-end", "idle-pg-before", "idle-pg-after", "out"):
         r.add_argument(f"--{name}")
+    r.add_argument(
+        "--interim",
+        action="store_true",
+        help="a progress readback: targets judged, no proof verdict",
+    )
     r.add_argument("--planning-tb-per-day", type=float, default=3.5)
     r.add_argument(
         "--prices", default=str(Path(__file__).resolve().parent.parent / "prices.json")
     )
     a = ap.parse_args(argv)
+    if a.action == "report" and bool(a.idle_start) != bool(a.idle_end):
+        ap.error("--idle-start and --idle-end go together")
+    if (
+        a.action == "report"
+        and a.idle_start
+        and not (a.idle_pg_before and a.idle_pg_after)
+    ):
+        ap.error("an idle window needs --idle-pg-before and --idle-pg-after")
     if a.action == "pg-snapshot":
         return pg_snapshot()
     out = report(a)

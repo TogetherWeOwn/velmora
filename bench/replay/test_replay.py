@@ -238,7 +238,13 @@ class ReplayUnitTest(unittest.TestCase):
         for _ in range(500):
             s = replay.pick_size(rng, {"100": 1, "1000": 1})
             self.assertTrue(1 <= s <= 1000)
-        self.assertEqual(replay.band_lower({"100": 1, "1000": 1}, 1000), 100)
+        self.assertEqual(replay.band_lower(1 << 20), 65536)
+        self.assertEqual(replay.band_lower(4096), 0)
+        # Sparse bands keep their fixed lower edges: a 1 MiB band never yields 4 KiB.
+        for _ in range(200):
+            self.assertGreater(
+                replay.pick_size(rng, {"4096": 1, str(1 << 20): 1e9}), 4096
+            )
 
 
 class ReplayRunTest(unittest.TestCase):
@@ -348,6 +354,33 @@ class ReplayRunTest(unittest.TestCase):
             replay.upload_size(1, "mpu", 0, huge), replay.MAX_PARTS * replay.PART
         )
 
+    def test_delete_never_takes_a_key_being_read(self):
+        s3 = FakeS3()
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        held = r.hold(random.Random(0))
+        r.event("delete", 0, MIX)
+        self.assertEqual(r.c["delete:skip:empty"], 1)
+        r.get(*held)
+        r.release(held[0])
+        self.assertEqual(r.c["get:ok"], 1)
+        r.event("delete", 1, MIX)
+        self.assertEqual(r.c["delete:ok"], 1)
+
+    def test_resume_counts_only_lost_events(self):
+        s3 = FakeS3()
+        r = self.make(s3, hours=0.0005)
+        r.run(MIX)
+        # Pretend the session died just after the schedule ended but before any event ran.
+        (Path(self.tmp.name) / "ops.jsonl").write_text("")
+        again = self.make(s3, hours=0.0005)
+        s = again.run(MIX)
+        self.assertEqual(
+            s["skipped_on_resume"], len(replay.schedule(MIX, 0.0005, 1, 7))
+        )
+        third = self.make(s3, hours=0.0005)
+        self.assertEqual(third.run(MIX)["skipped_on_resume"], s["skipped_on_resume"])
+
     def test_versioned_cleanup_deletes_versions(self):
         s3 = FakeS3()
         s3.versioning = "Enabled"
@@ -428,7 +461,7 @@ class ReadbackTest(unittest.TestCase):
             (10, 7, 1, 1),
         )
 
-    def report(self, d, summary, meters):
+    def report(self, d, summary, meters, interim=False):
         ops = Path(d) / "ops.jsonl"
         ops.write_text(
             json.dumps({"t": 10, "kind": "put", "status": "ok", "size": 10**9})
@@ -438,6 +471,8 @@ class ReadbackTest(unittest.TestCase):
         )
         sp = Path(d) / "summary.json"
         sp.write_text(json.dumps(summary))
+        for name, x in (("pg0.json", 100), ("pg1.json", 112)):
+            (Path(d) / name).write_text(json.dumps({"xact": x, "stats_reset": None}))
         a = types.SimpleNamespace(
             start="1970-01-01T00:00:00Z",
             end="1970-01-01T01:00:00Z",
@@ -447,34 +482,81 @@ class ReadbackTest(unittest.TestCase):
             safety="s",
             cache="c",
             queue_prefix="q-",
-            pg_before=None,
-            pg_after=None,
+            pg_before=str(Path(d) / "pg0.json"),
+            pg_after=str(Path(d) / "pg1.json"),
             idle_start=None,
             idle_end=None,
+            idle_pg_before=None,
+            idle_pg_after=None,
             out=None,
             planning_tb_per_day=3.5,
+            interim=interim,
             prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
         )
         with mock.patch.object(readback, "meters", return_value=meters):
             return readback.report(a)
 
-    def test_report_counts_verify_mismatches_and_refuses_empty_meters(self):
-        good = {
-            "r2_ops": Counter({("s", "PutObject"): 2, ("c", "GetObject"): 1}),
-            "storage": {},
-            "queues": Counter({("q-dlq", "WriteMessage"): 0}),
-            "workers": {"fetch": {"requests": 5, "cpu_ms": 1.0}},
-        }
+    GOOD = {
+        "r2_ops": Counter({("s", "PutObject"): 2, ("c", "GetObject"): 1}),
+        "storage": {
+            "s": {"1970-01-01T00:00:00Z": 10**6},
+            "c": {"1970-01-01T00:00:00Z": 10**6},
+        },
+        "queues": Counter({("q-dlq", "WriteMessage"): 0}),
+        "workers": {"fetch": {"requests": 5, "cpu_ms": 1.0}},
+    }
+    DONE = {
+        "errors": 0,
+        "sha_mismatches": 0,
+        "live_bytes": 10**9,
+        "live_objects": 1,
+        "finished": True,
+        "skipped_on_resume": 0,
+        "verified_at": "1970-01-02T00:00:00+00:00",
+        "verified_objects": 1,
+        "verified_ok": 1,
+    }
+
+    def test_final_pass_needs_a_complete_verified_run(self):
         with tempfile.TemporaryDirectory() as d:
-            out = self.report(
-                d, {"errors": 0, "sha_mismatches": 1, "live_bytes": 10**9}, good
-            )
+            self.assertTrue(self.report(d, self.DONE, self.GOOD)["pass"])
+            out = self.report(d, dict(self.DONE, sha_mismatches=1), self.GOOD)
             self.assertEqual(out["targets"]["errors"]["result"], "FAIL")
-            empty = dict(good, r2_ops=Counter())
+            for broken in (
+                {"finished": False},
+                {"skipped_on_resume": 3},
+                {"verified_ok": 0},
+                {"verified_at": "1970-01-01T00:30:00+00:00"},
+            ):
+                out = self.report(d, dict(self.DONE, **broken), self.GOOD)
+                self.assertFalse(out["pass"], broken)
+                self.assertTrue(out["incomplete"], broken)
+            self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
+
+    def test_missing_meters_are_refused_or_not_judged(self):
+        with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(SystemExit):
-                self.report(
-                    d, {"errors": 0, "sha_mismatches": 0, "live_bytes": 10**9}, empty
-                )
+                self.report(d, self.DONE, dict(self.GOOD, r2_ops=Counter()))
+            out = self.report(
+                d,
+                self.DONE,
+                dict(self.GOOD, storage={"s": {"1970-01-01T00:00:00Z": 1}}),
+            )
+            self.assertEqual(
+                out["targets"]["storage_usd_per_stored_tb_month"]["result"], "n/a"
+            )
+            self.assertFalse(out["pass"])
+
+    def test_storage_is_the_average_of_daily_peaks(self):
+        st = {
+            "b": {
+                "2026-01-01T01:00:00Z": 10,
+                "2026-01-01T02:00:00Z": 30,
+                "2026-01-02T00:00:00Z": 50,
+            }
+        }
+        self.assertEqual(readback.avg_storage(st, "b"), 40)
+        self.assertIsNone(readback.avg_storage(st, "other"))
 
 
 if __name__ == "__main__":

@@ -94,29 +94,44 @@ def digest(seed, key, size):
     return h.hexdigest()
 
 
+# The fixed size bands of mix.py: a band is (previous bound, bound].
+BANDS = (
+    4096,
+    65536,
+    MIB,
+    8 * MIB,
+    16 * MIB,
+    32 * MIB,
+    64 * MIB,
+    256 * MIB,
+    1 << 30,
+    5 << 30,
+)
+
+
+def band_lower(bound):
+    """The exclusive lower edge of the fixed band ending at `bound`."""
+    lower = 0
+    for b in BANDS:
+        if b >= bound:
+            return lower
+        lower = b
+    return lower
+
+
 def pick_size(rng, bands):
-    """A size from the weighted bands: uniform within the chosen band."""
+    """A size from the weighted bands: uniform within the chosen fixed band."""
     bounds = sorted((int(b), w) for b, w in bands.items() if w > 0)
     if not bounds:
         return 0
     total = sum(w for _, w in bounds)
     x = rng.random() * total
-    lower = 0
     for bound, w in bounds:
         if x < w:
-            return rng.randint(lower + 1, bound)
+            return rng.randint(band_lower(bound) + 1, bound)
         x -= w
-        lower = bound
-    return bounds[-1][0]
-
-
-def band_lower(bands, bound):
-    lower = 0
-    for b in sorted(int(x) for x in bands):
-        if b == bound:
-            return lower
-        lower = b
-    return 0
+    bound = bounds[-1][0]
+    return rng.randint(band_lower(bound) + 1, bound)
 
 
 def schedule(mix, hours, scale, seed):
@@ -196,8 +211,9 @@ class Ledger:
                 "UPDATE objects SET deleted=? WHERE key=?", (time.time(), key)
             )
 
-    def pick(self, rng, lo=0, hi=None, deletable=False):
-        """A live object, uniform, with size in (lo, hi] when one exists, else the nearest."""
+    def pick(self, rng, lo=0, hi=None, deletable=False, exclude=()):
+        """A live object, uniform, with size in (lo, hi] when one exists, else the nearest.
+        Keys in `exclude` (being read or deleted) are never picked."""
         with self.lock:
             q = "SELECT key, size, sha256 FROM objects WHERE deleted IS NULL" + (
                 " AND seed=0" if deletable else ""
@@ -206,10 +222,13 @@ class Ledger:
                 q + " AND size>? AND size<=? ORDER BY key",
                 (lo, hi if hi is not None else 1 << 62),
             ).fetchall()
+            rows = [r for r in rows if r[0] not in exclude]
             if not rows:
                 rows = self.db.execute(
-                    q + " ORDER BY abs(size-?) , key LIMIT 8", ((lo + (hi or lo)) // 2,)
+                    q + " ORDER BY abs(size-?) , key LIMIT 64",
+                    ((lo + (hi or lo)) // 2,),
                 ).fetchall()
+                rows = [r for r in rows if r[0] not in exclude][:8]
         return rng.choice(rows) if rows else None
 
     def live(self):
@@ -241,6 +260,9 @@ class Replay:
         self.s3 = client or self.client()
         self.out = open(self.state / "ops.jsonl", "a", buffering=1)
         self.lock = threading.Lock()
+        self.local = threading.local()
+        self.reading, self.deleting = Counter(), set()
+        self.done = set()
         self.c = self.recount()
         self.reserved = 0
 
@@ -285,6 +307,8 @@ class Replay:
                 except ValueError:
                     continue  # a line cut off by a crash
                 c[f"{row['kind']}:{row['status']}"] += 1
+                if "ev" in row:
+                    self.done.add(row["ev"])
                 if row["status"] == "ok" and row["kind"] in ("put", "mpu", "seed"):
                     c["bytes_up"] += row.get("size", 0)
                 if row["status"] == "ok" and row["kind"] in ("get", "verify"):
@@ -315,7 +339,9 @@ class Replay:
         return s3
 
     def record(self, kind, status, t0, **extra):
+        ev = getattr(self.local, "ev", None)
         row = {
+            **({"ev": ev} if ev else {}),
             "t": round(time.time(), 3),
             "kind": kind,
             "status": status,
@@ -324,6 +350,8 @@ class Replay:
         }
         with self.lock:
             self.c[f"{kind}:{status}"] += 1
+            if ev:
+                self.done.add(ev)
             if kind in ("put", "mpu", "seed") and status == "ok":
                 self.c["bytes_up"] += extra.get("size", 0)
             if kind in ("get", "verify") and status == "ok":
@@ -452,10 +480,13 @@ class Replay:
                 self.reserved -= size
 
     def run_event(self, kind, n, mix):
+        self.local.ev = f"{kind}:{n}"
         try:
             return self.event(kind, n, mix)
         except Exception as e:  # recorded, never lost in a worker thread
             self.record(kind, f"err:exception:{type(e).__name__}", time.time())
+        finally:
+            self.local.ev = None
 
     def event(self, kind, n, mix):
         rng = random.Random(f"{self.seed}:{kind}:{n}")
@@ -475,15 +506,23 @@ class Replay:
             )
             bands = mix["get_bands"]
             up = min((int(b) for b in bands if int(b) >= bound), default=bound)
-            obj = self.ledger.pick(rng, band_lower(bands, up), up)
+            obj = self.hold(rng, band_lower(up), up)
             if obj is None:
                 return self.record(kind, "skip:empty", t0)
-            return self.get(*obj)
+            try:
+                return self.get(*obj)
+            finally:
+                self.release(obj[0])
         if kind == "head":
-            obj = self.ledger.pick(rng)
+            obj = self.hold(rng)
             if obj is None:
                 return self.record(kind, "skip:empty", t0)
-            _, err = self.call(self.s3.head_object, Bucket=self.a.bucket, Key=obj[0])
+            try:
+                _, err = self.call(
+                    self.s3.head_object, Bucket=self.a.bucket, Key=obj[0]
+                )
+            finally:
+                self.release(obj[0])
             return self.record(kind, "ok" if err is None else f"err:{err}", t0)
         if kind in ("head_missing", "get_missing", "delete_missing"):
             key = f"{self.prefix}missing/{kind}/{n:08d}"
@@ -504,14 +543,39 @@ class Replay:
             )
             return self.record(kind, "ok" if err is None else f"err:{err}", t0)
         if kind == "delete":
-            obj = self.ledger.pick(rng, deletable=True)
+            with self.lock:
+                obj = self.ledger.pick(
+                    rng, deletable=True, exclude=set(self.reading) | self.deleting
+                )
+                if obj is not None:
+                    self.deleting.add(obj[0])
             if obj is None:
                 return self.record(kind, "skip:empty", t0)
-            _, err = self.call(self.s3.delete_object, Bucket=self.a.bucket, Key=obj[0])
-            if err is None:
-                self.ledger.delete(obj[0])
+            try:
+                _, err = self.call(
+                    self.s3.delete_object, Bucket=self.a.bucket, Key=obj[0]
+                )
+                if err is None:
+                    self.ledger.delete(obj[0])
+            finally:
+                with self.lock:
+                    self.deleting.discard(obj[0])
             return self.record(kind, "ok" if err is None else f"err:{err}", t0)
         raise ValueError(kind)
+
+    def hold(self, rng, lo=0, hi=None):
+        """Pick a live object for a read and keep deletes off it until release()."""
+        with self.lock:
+            obj = self.ledger.pick(rng, lo, hi, exclude=self.deleting)
+            if obj is not None:
+                self.reading[obj[0]] += 1
+        return obj
+
+    def release(self, key):
+        with self.lock:
+            self.reading[key] -= 1
+            if self.reading[key] <= 0:
+                del self.reading[key]
 
     def seed_corpus(self, mix):
         """Objects for each GET size band the uploads do not produce, so reads keep the measured sizes."""
@@ -520,13 +584,14 @@ class Replay:
         bands = sorted(int(b) for b in mix["get_bands"])
         rng = random.Random(f"{self.seed}:corpus")
         for bound in bands:
-            lo = band_lower(mix["get_bands"], bound)
+            lo = band_lower(bound)
             for i in range(SEED_PER_BAND):
+                size = rng.randint(lo + 1, bound)
+                if self.c["bytes_up"] + size > self.a.max_upload_gb * 1e9:
+                    self.summary({"stopped": "upload ceiling reached while seeding"})
+                    sys.exit("upload byte ceiling reached while seeding")
                 self.put(
-                    f"{self.prefix}seed/{bound}-{i}",
-                    rng.randint(lo + 1, bound),
-                    kind="seed",
-                    seed_obj=True,
+                    f"{self.prefix}seed/{bound}-{i}", size, kind="seed", seed_obj=True
                 )
         (self.state / "seeded").write_text(datetime.now(UTC).isoformat() + "\n")
 
@@ -535,7 +600,10 @@ class Replay:
             c = dict(self.c)
         errors = sum(v for k, v in c.items() if ":err" in k)
         mismatches = sum(v for k, v in c.items() if k.endswith(":sha_mismatch"))
+        p = self.state / "summary.json"
+        old = json.loads(p.read_text()) if p.exists() else {}
         s = {
+            **old,  # keeps what earlier sessions recorded (finished, skipped, verified)
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "counts": c,
             "errors": errors,
@@ -557,11 +625,15 @@ class Replay:
             (self.state / "started").write_text(f"{start}\n")
         events = schedule(mix, self.a.hours, self.a.scale, self.seed)
         elapsed = time.time() - start
-        skipped = sum(1 for t, _, _ in events if t < elapsed)
+        # Due before this session started and never recorded: lost to an interruption.
+        skipped = sum(
+            1 for t, k, n in events if t < elapsed and f"{k}:{n}" not in self.done
+        )
         meta = {
             "start": datetime.fromtimestamp(start, UTC).isoformat(timespec="seconds"),
             "scheduled": len(events),
             "skipped_on_resume": skipped,
+            "finished": False,
             "scale": self.a.scale,
             "hours": self.a.hours,
             "not_replayed_per_hour": not_replayed(mix),
@@ -600,7 +672,14 @@ class Replay:
         live = self.ledger.live()
         with ThreadPoolExecutor(self.a.concurrency) as pool:
             list(pool.map(lambda o: self.get(*o, kind="verify"), live))
-        s = self.summary({"verified_objects": len(live)})
+        before = self.c["verify:ok"]
+        s = self.summary(
+            {
+                "verified_objects": len(live),
+                "verified_ok": self.c["verify:ok"] - before,
+                "verified_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            }
+        )
         return s
 
     def cleanup(self):
