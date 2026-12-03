@@ -116,6 +116,8 @@ struct Spool {
     discard_posts: usize,
     /// Remaining `BODY` replies to cut mid-body.
     drop_bodies: usize,
+    /// `BODY` replies to answer in full before the cuts start.
+    pass_bodies: usize,
     /// Remaining `STAT`s to close the connection on without a reply.
     drop_stats: usize,
     /// Remaining logins to close the connection on without a reply.
@@ -169,6 +171,7 @@ impl Shared {
             drop_posts: 0,
             discard_posts: 0,
             drop_bodies: 0,
+            pass_bodies: 0,
             drop_stats: 0,
             drop_logins: 0,
             stat_lag: false,
@@ -365,7 +368,15 @@ impl TestNntpServer {
 
     /// The next `n` `BODY` replies stop mid-body and close the connection.
     pub async fn drop_next_bodies(&self, n: usize) {
-        self.shared.spool.lock().await.drop_bodies = n;
+        self.drop_bodies_after(0, n).await;
+    }
+
+    /// The next `pass` `BODY` replies are whole; the `n` after them stop
+    /// mid-body and close the connection.
+    pub async fn drop_bodies_after(&self, pass: usize, n: usize) {
+        let mut spool = self.shared.spool.lock().await;
+        spool.pass_bodies = pass;
+        spool.drop_bodies = n;
     }
 
     /// The next `n` logins get no reply: the connection closes at its
@@ -856,7 +867,9 @@ async fn handle_connection(
                         let _ = writer.write_all(b"430 No such article\r\n").await;
                         continue;
                     }
-                    if cmd.as_str() == "BODY" && spool.drop_bodies > 0 {
+                    if cmd.as_str() == "BODY" && spool.drop_bodies > 0 && spool.pass_bodies > 0 {
+                        spool.pass_bodies -= 1;
+                    } else if cmd.as_str() == "BODY" && spool.drop_bodies > 0 {
                         spool.drop_bodies -= 1;
                         drop(spool);
                         let _ = writer.write_all(header_line.as_bytes()).await;

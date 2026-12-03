@@ -177,6 +177,46 @@ async fn a_failed_pipeline_is_a_strike_even_when_the_reads_after_it_pass() {
     assert_eq!(struck.len(), 1, "{struck:?}");
 }
 
+#[tokio::test]
+async fn a_pipeline_cut_after_one_reply_is_read_again_and_fences_the_next_job() {
+    let mut rig = light_rig(ALL, &[]).await;
+    rig.bridge.cfg.release_at_verify = true;
+    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
+    // Both extents are posted first: a good session (the post of the
+    // second) would clear the strike this test looks for. The first is
+    // read in full on `p0`, the provider `body` reads in full too.
+    let mut n = 35;
+    let first = loop {
+        let (s, _) = rig.on_two(n).await;
+        n += 1;
+        if rig.sample_index(&s) == 0 {
+            break s;
+        }
+    };
+    let (next, _) = rig.on_two(n).await;
+    // The first reply of the pipeline is whole, the second stops mid-body
+    // and closes the connection.
+    rig.servers[0].drop_bodies_after(1, 1).await;
+    assert_eq!(rig.run(&first, OutboxStage::Verify).await, JobOutcome::Ack);
+
+    // The whole extent was read again on a new connection and passed.
+    assert_eq!(rig.state(&first), SafetyState::Released);
+    assert!(rig
+        .checks(&first)
+        .contains(&row("bb0", VerifyKind::Sampled, VerifyResult::Ok)));
+    assert_eq!(pipelines(), 1);
+    let now = rig.bridge.clock.now();
+    let load = rig.bridge.catalog.provider_load(now).await.unwrap();
+    assert!(load.iter().any(|l| l.provider_id == "p0" && !l.healthy()));
+
+    // The next job reads `p0` in full before any good session on it
+    // (`body` asks it first), so it reads one by one.
+    rig.bridge.cfg.verify.mode = VerifyMode::Body;
+    assert_eq!(rig.run(&next, OutboxStage::Verify).await, JobOutcome::Ack);
+    assert_eq!(rig.state(&next), SafetyState::Released);
+    assert_eq!(pipelines(), 1);
+}
+
 impl Rig {
     /// Posts an extent of three articles and copies it to the second
     /// backbone.

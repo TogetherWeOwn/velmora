@@ -940,16 +940,20 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
             "{json}"
         );
     }
-    // `*` is every provider not named, so no provider may be called `*`.
-    let star = with_secrets(
-        wrangler_vars().0,
-        &prod_providers().replace(r#""id":"p2""#, r#""id":"*""#),
-    );
-    assert!(with(&star, &[("VERIFY_BODY_PIPELINE", "")]).is_ok());
-    assert_eq!(
-        with(&star, &[("VERIFY_BODY_PIPELINE", "*=4")]),
-        invalid("VERIFY_BODY_PIPELINE")
-    );
+    // `*` is every provider not named, and `,` and `=` separate entries:
+    // no provider id may be `*` or hold either while the switch is set.
+    for id in ["*", "p,2", "p=2"] {
+        let odd = with_secrets(
+            wrangler_vars().0,
+            &prod_providers().replace(r#""id":"p2""#, &format!(r#""id":"{id}""#)),
+        );
+        assert!(with(&odd, &[("VERIFY_BODY_PIPELINE", "")]).is_ok(), "{id}");
+        assert_eq!(
+            with(&odd, &[("VERIFY_BODY_PIPELINE", "*=4")]),
+            invalid("VERIFY_BODY_PIPELINE"),
+            "{id}"
+        );
+    }
 }
 
 #[test]

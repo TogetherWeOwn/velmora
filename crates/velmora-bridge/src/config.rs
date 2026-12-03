@@ -758,9 +758,13 @@ impl VerifyConfig {
         let body_pipeline = match get("VERIFY_BODY_PIPELINE").as_deref().map(str::trim) {
             None | Some("") => Vec::new(),
             Some(list) => {
-                // `*` names every provider not listed, so it cannot also
-                // be the id of one.
-                if providers.iter().any(|p| p.id == "*") {
+                // `*` names every provider not listed, and `,` and `=`
+                // separate the entries: an id that is or holds one could
+                // not be named on its own.
+                if providers
+                    .iter()
+                    .any(|p| p.id == "*" || p.id.contains([',', '=']))
+                {
                     return Err(invalid());
                 }
                 let mut out: Vec<(Option<String>, usize)> = Vec::new();
