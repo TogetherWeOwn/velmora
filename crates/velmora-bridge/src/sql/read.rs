@@ -169,11 +169,18 @@ macro_rules! pinned_sql {
     };
 }
 
-/// The bucket's versioning status, by the name `?2`.
+/// The versioning status of the bucket named `?2`, read only under the
+/// conditions `live!` joins the object under: an active key `?1` with a
+/// grant on a bucket of its own principal. Nothing of a bucket the key
+/// may not read is read.
 macro_rules! versioning_status {
     () => {
-        "(SELECT v.status FROM bucket_versioning v JOIN buckets vb ON vb.id = v.bucket_id \
-           WHERE vb.name = ?2)"
+        "(SELECT v.status FROM access_keys vk \
+           JOIN buckets vb ON vb.name = ?2 \
+           JOIN grants vg ON vg.access_key_id = vk.access_key_id AND vg.bucket_id = vb.id \
+           JOIN bucket_versioning v ON v.bucket_id = vb.id \
+           WHERE vk.access_key_id = ?1 AND vk.status = 'active' AND ?2 <> '' \
+             AND vb.owner = vk.principal)"
     };
 }
 
