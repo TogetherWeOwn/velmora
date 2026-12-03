@@ -890,19 +890,6 @@ enum Prepared<'a> {
     Fill(LocalBoxFuture<'a, Item>),
 }
 
-impl<'a> Prepared<'a> {
-    /// A cold read served without a fill, as a fill that is done: it
-    /// overlaps the read of the next piece as a fill does.
-    fn cold_as_fill(self) -> Self {
-        match self {
-            Prepared::Cold(held) => {
-                Prepared::Fill(futures_util::future::ready(Ok(held)).boxed_local())
-            }
-            other => other,
-        }
-    }
-}
-
 /// Deadline for the catalogue and R2 stages after verified NNTP input.
 pub(crate) const COLD_FILL_MS: u32 = 12_000;
 
@@ -1152,11 +1139,7 @@ async fn relay<C, B, N, J, K, T>(
                 (prefetched.item, prefetched.from_usenet)
             } else {
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
-                match cold
-                    .prepare(&bucket, piece, first)
-                    .await
-                    .map(Prepared::cold_as_fill)
-                {
+                match cold.prepare(&bucket, piece, first).await {
                     Ok(Prepared::Warm(held)) => (Ok(held), false),
                     Ok(Prepared::Cold(held)) => {
                         read_from_usenet = true;
