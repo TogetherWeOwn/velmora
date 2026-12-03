@@ -144,6 +144,12 @@ impl<'a> Pool<'a> {
             .collect()
     }
 
+    /// No strike and no cooldown on record for `p` since its last good
+    /// session ([`ProviderLoad::healthy`]); a provider with no row yet is.
+    pub(crate) fn healthy(&self, p: &ProviderConfig) -> bool {
+        self.state(&p.id).is_none_or(ProviderLoad::healthy)
+    }
+
     fn fault(&self, p: &ProviderConfig) -> Option<ProviderFault> {
         self.state(&p.id).and_then(|l| l.fault)
     }

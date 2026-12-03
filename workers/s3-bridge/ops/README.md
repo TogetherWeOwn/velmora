@@ -1686,6 +1686,45 @@ second round of `STAT`, its job and its writes are not made.
   Worker that has the switch on: without it such a release is counted as
   a verify only.
 
+## Pipelined full reads
+
+`VERIFY_BODY_PIPELINE` caps how many `BODY` commands a full verify read
+writes ahead of their replies on one connection, per provider: for example
+`*=4` for every provider, or `*=4,p2=1` to read `p2` one by one. Each
+depth is 1 to 8; unset or 1 reads one command per reply. A name that is
+no provider fails the Worker's start.
+
+- A provider with a strike or cooldown on record is read one by one,
+  whatever its cap, until a good session clears it. The job reads the
+  provider's health again just before its first pipeline, not only before
+  its wait for a slot.
+- A pipeline that fails, including one refused with `502`, is a strike
+  for its session even when the articles, read again one by one in the
+  same job, all pass. A lone article left over after the full pipelines
+  is read the one-by-one way. Jobs that
+  read the health before that strike was recorded can still pipeline
+  once each, so a provider that refuses pipelines can reach a cooldown.
+  Any good session on the provider (a post, a `STAT`, a cold read) clears
+  the strike, so on a busy provider the gate pauses pipelining only until
+  the next one. Like every health report, the strike is written once
+  and a failed write is not retried, so the next job may pipeline again.
+  The release watch is the gate that counts: it treats any new strike as
+  a rollback, and a rise in verify retries or a wire time per article
+  above the one-by-one figure as a reason to set the provider to 1.
+- While `VERIFY_BODY_PIPELINE` is set, no provider id may be `*`,
+  contain `,` or `=`, or start or end with a space; the Worker refuses to
+  start otherwise.
+- The release rule, the lease checks between pipelines and the per-call
+  timeout do not change. A pipeline of `n` articles is one call.
+- To measure it, take `job.v1` verify points with outcome `ok` and at
+  least 8 MB of extent bytes; MiB/s is `(double2 / 1048576) / (double3 /
+  1000)` (bytes, attempt ms). Read one by one, the p50 was 1.42 MiB/s per
+  attempt (2026-11, 16 MiB extents). `double8` (wire ms) is not comparable: it
+  also counts `STAT` and size commands, and a pipeline's checks of the
+  payload run inside its wire time.
+- To stop pipelining on a provider, set its depth to 1 and deploy. A
+  provider strike during the release watch rolls the Worker back.
+
 ## Permit gate
 
 A provider permit is the right to hold one connection to one provider

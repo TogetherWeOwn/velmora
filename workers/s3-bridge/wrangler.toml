@@ -115,6 +115,17 @@ RELEASE_AT_VERIFY = "off"
 # place the production value is set: a var set outside the deploy is gone
 # after the next one.
 VERIFY_MODE = "body"
+# VERIFY_BODY_PIPELINE: BODY commands a full read writes ahead of their
+# replies on one connection, per provider: comma-separated "id" and depth
+# pairs joined by an equals sign, with * for every provider not named and a
+# depth from 1 to 8. Unset or 1: one command per reply. A provider's BODY
+# reply takes about the same time whatever the article size (production
+# job points, 2026-11), so a 24-article extent read one by one spends most
+# of its verify job waiting. Only a provider with no
+# strike on record is pipelined: a failed pipeline is one strike, and its
+# reads go one by one until a good session clears it. To stop pipelining
+# on one provider, give it 1.
+VERIFY_BODY_PIPELINE = "*=4"
 # One group per article, drawn at random. Each was posted to from every
 # posting account and read back by message-id on every account.
 NEWSGROUPS = "alt.binaries.boneless,alt.binaries.misc,alt.binaries.multimedia,alt.binaries.test"

@@ -21,7 +21,7 @@ use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
     NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_SLACK_SECS,
+    READ_SLACK_SECS, VERIFY_BODY_BATCH,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -61,6 +61,10 @@ pub(crate) struct ProviderSession<'a, C: Catalog, N: NntpConnector, T: Clock> {
     /// reconnects, so a pass never dials a provider more often for
     /// having logged in first.
     broke_early: u32,
+    /// A pipeline of full reads failed on this session. The session ends
+    /// as a strike however the reads after it went, so that the next jobs
+    /// read this provider one by one ([`crate::verify`]).
+    pipeline_failed: bool,
 }
 
 impl<C: Catalog, N: NntpConnector, T: Clock> Drop for ProviderSession<'_, C, N, T> {
@@ -149,6 +153,11 @@ fn refusal(e: &BridgeError) -> Option<Refusal> {
     }))
 }
 
+/// The bridge's own article size limit, not anything the provider did.
+fn is_own_limit(e: &BridgeError) -> bool {
+    matches!(e, BridgeError::Nntp(velmora::Error::Io(io)) if is_article_limit_error(io))
+}
+
 /// Whether an error says the provider itself is in trouble: a failed
 /// connect or login, a broken connection, an unexpected reply. A missing
 /// article, a refused or duplicate POST, "too many connections" and an
@@ -210,6 +219,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             held_from: asked,
             freed: false,
             broke_early: 0,
+            pipeline_failed: false,
         }))
     }
 
@@ -406,6 +416,13 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
+    /// Records a failed pipeline of full reads: the session ends as a
+    /// strike even if the reads after it succeed.
+    fn note_pipeline_failed(&mut self) {
+        self.pipeline_failed = true;
+        self.health = Some(Err(ProviderFault::SessionFailed));
+    }
+
     /// Ends the session and frees the slot. The release is fenced by the
     /// permit token, so a holder that lost its slot frees nothing.
     ///
@@ -472,7 +489,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         if self.freed {
             crate::trace::job_note(|t| t.released(self.clock.now()));
         }
-        self.health
+        match self.pipeline_failed {
+            true => Some(Err(ProviderFault::SessionFailed)),
+            false => self.health,
+        }
     }
 }
 
@@ -549,6 +569,12 @@ enum Ask {
     /// Presence and the size the provider reports, compared with
     /// [`size_bounds`].
     Size(SizeCommand),
+}
+
+#[derive(Clone, Copy)]
+enum BatchAsk {
+    Presence(Option<SizeCommand>),
+    VerifyBody,
 }
 
 /// What one command found, before it is checked.
@@ -757,7 +783,21 @@ pub(crate) async fn read_articles<C: Catalog, N: NntpConnector, T: Clock>(
     rows: &[&ArticleRow],
     sink: impl FnMut(&ArticleRow, Vec<u8>),
 ) -> core::result::Result<ReadTally, Stop> {
-    ask_articles(session, lease, rows, Ask::Body, false, sink).await
+    ask_articles(session, lease, rows, Ask::Body, 1, sink).await
+}
+
+/// Full verification with up to `depth` BODY commands written ahead of
+/// their replies and one reply buffer. `depth` is the provider's cap
+/// ([`crate::config::VerifyConfig::body_pipeline`]); 1 reads one by one,
+/// as [`read_articles`] does.
+pub(crate) async fn verify_articles<C: Catalog, N: NntpConnector, T: Clock>(
+    session: &mut ProviderSession<'_, C, N, T>,
+    lease: &Lease,
+    rows: &[&ArticleRow],
+    depth: usize,
+) -> core::result::Result<ReadTally, Stop> {
+    let depth = depth.min(VERIFY_BODY_BATCH);
+    ask_articles(session, Some(lease), rows, Ask::Body, depth, |_, _| {}).await
 }
 
 /// Asks the provider with `STAT` whether it has each of `rows`: no article
@@ -773,7 +813,7 @@ pub(crate) async fn stat_articles<C: Catalog, N: NntpConnector, T: Clock>(
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
 ) -> core::result::Result<ReadTally, Stop> {
-    ask_articles(session, lease, rows, Ask::Stat, false, |_, _| {}).await
+    ask_articles(session, lease, rows, Ask::Stat, 1, |_, _| {}).await
 }
 
 /// Asks the provider whether it has each of `rows`, with `STAT` (`how`
@@ -802,7 +842,7 @@ pub(crate) async fn ask_articles_together<C: Catalog, N: NntpConnector, T: Clock
     how: Option<SizeCommand>,
 ) -> core::result::Result<ReadTally, Stop> {
     let ask = how.map_or(Ask::Stat, Ask::Size);
-    ask_articles(session, lease, rows, ask, true, |_, _| {}).await
+    ask_articles(session, lease, rows, ask, ASK_MANY, |_, _| {}).await
 }
 
 async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
@@ -810,7 +850,8 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
     ask: Ask,
-    together: bool,
+    // Commands per call: above 1 they are written ahead of their replies.
+    together: usize,
     mut sink: impl FnMut(&ArticleRow, Vec<u8>),
 ) -> core::result::Result<ReadTally, Stop> {
     let mut tally = ReadTally::default();
@@ -819,19 +860,25 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     let mut retry: Vec<&ArticleRow> = Vec::new();
     // The articles the calls for several did not answer for.
     let mut first = rows;
-    let how = match ask {
-        Ask::Stat => Some(None),
-        Ask::Size(how) => Some(Some(how)),
-        Ask::Body | Ask::Wire => None,
+    let batch = match ask {
+        Ask::Stat => Some(BatchAsk::Presence(None)),
+        Ask::Size(how) => Some(BatchAsk::Presence(Some(how))),
+        Ask::Body => Some(BatchAsk::VerifyBody),
+        Ask::Wire => None,
     };
-    if let (true, Some(how)) = (together, how) {
+    if let (true, Some(batch)) = (together > 1, batch) {
         while !first.is_empty() {
-            let (now, later) = first.split_at(first.len().min(ASK_MANY));
-            let Some(answers) = ask_together(session, lease, now, how).await? else {
+            let (now, later) = first.split_at(first.len().min(together));
+            // A lone full read overlaps nothing: it goes the one-by-one
+            // way, so its failure is never taken for a pipeline's.
+            if matches!(batch, BatchAsk::VerifyBody) && now.len() < 2 {
+                break;
+            }
+            let Some(answers) = ask_together(session, lease, now, batch).await? else {
                 break;
             };
             for (row, answer) in now.iter().zip(answers) {
-                match check_size(row, answer) {
+                match answer {
                     Checked::Sized => {
                         tally.ok += 1;
                         tally.sized += 1;
@@ -871,7 +918,7 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     Ok(tally)
 }
 
-/// One [`NntpSession::ask_many`] for `rows` (at most [`ASK_MANY`]):
+/// One pipeline for `rows`:
 /// their answers in order, or `None` when the call counts for nothing
 /// and the rows are to be asked one by one. The session connects first
 /// if it has to, renewed before and after as in [`read_one`]; a session
@@ -880,8 +927,8 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
-    how: Option<SizeCommand>,
-) -> core::result::Result<Option<Vec<SizeOutcome>>, Stop> {
+    ask: BatchAsk,
+) -> core::result::Result<Option<Vec<Checked>>, Stop> {
     session.keep(lease).await?;
     let fresh = !session.connected();
     match session.session().await {
@@ -900,7 +947,43 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     let ids: Vec<&str> = rows.iter().map(|r| r.message_id.as_str()).collect();
     let clock = session.clock;
     let answers = match session.session().await {
-        Ok(s) => crate::trace::observe_wire(clock, s.ask_many(&ids, how)).await,
+        Ok(s) => {
+            crate::trace::observe_wire(clock, async {
+                match ask {
+                    BatchAsk::Presence(how) => {
+                        let answers = s.ask_many(&ids, how).await?;
+                        if answers.len() != rows.len() {
+                            return Ok(None);
+                        }
+                        Ok(Some(
+                            rows.iter()
+                                .zip(answers)
+                                .map(|(row, answer)| check_size(row, answer))
+                                .collect(),
+                        ))
+                    }
+                    BatchAsk::VerifyBody => {
+                        let mut answers: Vec<Checked> = Vec::with_capacity(rows.len());
+                        let supported = s
+                            .body_many(&ids, |index, body| {
+                                if index == answers.len() && index < rows.len() {
+                                    let checked = match body {
+                                        Some(body) => match check_payload(rows[index], body) {
+                                            Checked::Good(_) => Checked::Present,
+                                            wrong => wrong,
+                                        },
+                                        None => Checked::Missing,
+                                    };
+                                    answers.push(checked);
+                                }
+                            })
+                            .await?;
+                        Ok(supported.then_some(answers))
+                    }
+                }
+            })
+            .await
+        }
         Err(Stop::Session(_)) => {
             session.discard();
             return Ok(None);
@@ -908,9 +991,16 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
         Err(stop) => return Err(stop),
     };
     match answers {
-        Ok(answers) if answers.len() == rows.len() => {
+        Ok(Some(answers)) if answers.len() == rows.len() => {
             session.note_ok();
             Ok(Some(answers))
+        }
+        // The adapter cannot pipeline: nothing was sent.
+        Ok(None) if matches!(ask, BatchAsk::VerifyBody) => Ok(None),
+        Ok(_) if matches!(ask, BatchAsk::VerifyBody) => {
+            session.note_pipeline_failed();
+            session.discard();
+            Ok(None)
         }
         Ok(_) => {
             session.discard();
@@ -918,6 +1008,12 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
         }
         Err(e @ BridgeError::Nntp(_)) => {
             session.note_err(&e);
+            // Any refusal of a pipeline counts, `502` included: the
+            // provider may refuse pipelines and answer the reads one by
+            // one. Only the bridge's own article size limit does not.
+            if matches!(ask, BatchAsk::VerifyBody) && !is_own_limit(&e) {
+                session.note_pipeline_failed();
+            }
             session.discard();
             Ok(None)
         }
@@ -955,11 +1051,12 @@ pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
 ) -> core::result::Result<Option<bool>, Stop> {
     while !rows.is_empty() {
         let (batch, rest) = rows.split_at(rows.len().min(ASK_MANY));
-        let Some(answers) = ask_together(session, None, batch, None).await? else {
+        let Some(answers) = ask_together(session, None, batch, BatchAsk::Presence(None)).await?
+        else {
             break;
         };
         for (row, answer) in batch.iter().zip(answers) {
-            if answer == SizeOutcome::Missing {
+            if matches!(answer, Checked::Missing) {
                 let found = confirm_stat_miss(session, row, confirms, budget).await?;
                 if found != Some(true) {
                     return Ok(found);
