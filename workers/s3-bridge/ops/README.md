@@ -2371,7 +2371,8 @@ writes it to CACHE. Unset or `reread` caches it only if the extent's
 creation time. Otherwise the GET serves the ciphertext the cold reader
 already checked against the extent's SHA-256, authenticates every chunk
 it serves, and stamps the read, so a re-read within 24 hours fills.
-Such a read records body bytes with no R2 PUT or GET. `always` restores
+Such a read records body bytes with no fill PUT or readback GET; only the
+CACHE probe that found the miss is charged. `always` restores
 a fill and readback on every cold read. Extents that are not released,
 or no longer releasable, always fill, the latter as their safety copy.
 
