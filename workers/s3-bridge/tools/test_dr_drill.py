@@ -26,12 +26,17 @@ class GuardTest(unittest.TestCase):
         routed = dr_drill.branch_pg(pg, DRILL, PROD)
         self.assertEqual(routed["PGUSER"], f"kofra_app.{DRILL}")
         self.assertEqual(routed["PGBRANCHID"], DRILL)
+        self.assertEqual(routed["PGHOST"], "h")
+        self.assertEqual(dr_drill.branch_pg(pg, DRILL, PROD, "b.psdb.cloud")["PGHOST"], "b.psdb.cloud")
         with self.assertRaises(SystemExit):
             dr_drill.branch_pg(pg, PROD, PROD)
         with self.assertRaises(SystemExit):
             dr_drill.branch_pg(pg, "Bad.Id", PROD)
-        with self.assertRaises(SystemExit):  # a file routed elsewhere
-            dr_drill.branch_pg({"PGUSER": f"kofra_app.{DRILL}"}, "otherbranch1", PROD)
+        with self.assertRaises(SystemExit):  # no routing suffix
+            dr_drill.branch_pg({"PGUSER": "kofra_app"}, DRILL, PROD)
+        # A drill branch's own file can log in on a branch restored from it.
+        self.assertEqual(dr_drill.branch_pg({"PGUSER": f"kofra_app.{DRILL}"}, "otherbranch1",
+                                            PROD)["PGUSER"], "kofra_app.otherbranch1")
 
     def test_rotation_refuses_production(self):
         pg = {"PGUSER": f"kofra_app.{PROD}"}
