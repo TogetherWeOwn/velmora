@@ -142,9 +142,9 @@ class ConfigTest(unittest.TestCase):
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
                                        "safety", "cache", ["q1", "q2"], "restore", "3",
-                                       "drill-12031936")
+                                       "drill-12031936ab12")
         v = config["vars"]
-        self.assertEqual(v["CATALOGUE_ID"], "drill-12031936")
+        self.assertEqual(v["CATALOGUE_ID"], "drill-12031936ab12")
         self.assertEqual(v["MAINTENANCE"], "restore")
         self.assertEqual(v["CATALOG_BACKEND"], "pg")
         self.assertEqual(v["VELMORA_KEK_ACTIVE"], "3")

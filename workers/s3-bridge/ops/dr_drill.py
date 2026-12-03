@@ -246,19 +246,38 @@ class PlanetScale:
             body["restore_point"] = restore_point
         return self.call("POST", "branches", body)
 
-    def branch_host(self, name):
+    def branch_host(self, state, name):
         """The host that routes to this branch. It can differ from the
         production branch's host: with that host the router answers
         `branch ... does not exist`. Only the API's role answer names it,
-        so a short-lived role is made and dropped again."""
-        role = self.call("POST", f"branches/{name}/roles", {"name": "drill-host-lookup"})
+        so a short-lived role is made and dropped again (recorded first,
+        so teardown drops it if this answer is lost)."""
+        role_name = f"drill-host-{state.data['facts']['stamp']}-{secrets.token_hex(3)}"
+        entry = state.add("role", branch=name, name=role_name)
+        role = self.call("POST", f"branches/{name}/roles", {"name": role_name})
         try:
             host = role["access_host_url"]
         finally:
-            self.call("DELETE", f"branches/{name}/roles/{role['id']}", ok=(200, 202, 204, 404))
+            self.role_delete(name, role_name)
+            entry["deleted"] = iso(now_ms())
+            state.save()
         if not re.fullmatch(r"[a-z0-9.-]+\.psdb\.cloud", host or ""):
             raise DrillError("PlanetScale returned no usable branch host")
         return host
+
+    def role_delete(self, branch, role_name):
+        """Drops a drill's API role on a branch by name and reads it back."""
+        if not role_name.startswith("drill-host-"):
+            raise DrillError(f"refusing to drop role {role_name}")
+        if self.branch(branch) is None:
+            return  # the role went with its branch
+        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
+        for role in roles:
+            if role.get("name") == role_name:
+                self.call("DELETE", f"branches/{branch}/roles/{role['id']}", ok=(200, 202, 204, 404))
+        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
+        if any(role.get("name") == role_name for role in roles):
+            raise DrillError(f"role {role_name} still on {branch}")
 
     def branch_wait(self, name, timeout_s=1800):
         deadline = time.time() + timeout_s
@@ -453,7 +472,7 @@ def isolate_catalogue(pg_migrate, catalogue_id):
     """Keys the branch's rollback stamp row to the drill's own catalogue id,
     so the drill neither reads production's stamp objects nor, in a
     rehearsal, leaves objects under production's id."""
-    if not re.fullmatch(r"drill-[0-9]{8}", catalogue_id):
+    if not re.fullmatch(r"drill-[0-9]{8}[0-9a-f]{4}", catalogue_id):
         raise DrillError("drill catalogue ids are drill-<stamp>")
     out = psql(pg_migrate, "BEGIN READ WRITE;\n"
                f"UPDATE rollback_stamp SET catalogue_id = '{catalogue_id}' WHERE id = 1;\n"
@@ -714,7 +733,7 @@ def restore_branch(args, state, ps, prod, name, backup_id, source):
     entry["id"] = ps.branch_create(name, args.cluster_size, backup_id=backup_id, parent=source).get("id")
     state.save()
     branch = ps.branch_wait(name)
-    branch["host"] = ps.branch_host(name)
+    branch["host"] = ps.branch_host(state, name)
     state.mark(f"{name}_ready")
     return branch
 
@@ -927,6 +946,14 @@ def cmd_rehearse(args):
         _, rst_migrate, rst_pools = wire_branch(args, state, ps, cf, prod, restored, "rst",
                                                 login_from="src")
         migrate_and_arm(state, rst_migrate, "rst")
+        # A Worker of its own for the restored branch: while a new version
+        # spreads, the old name can still answer from the source branch, so
+        # no request of the replay or of the checks below goes there.
+        host = host.replace(f"{worker}.", f"{worker}-r.", 1)
+        worker = f"{worker}-r"
+        state.add("worker", name=worker)
+        state.fact(restored_host=host)
+        admin = Admin(host, token)
         ship(rst_pools, "restore")
         check_fenced(host, admin, cred, bucket)
         state.mark("replay_start")
@@ -951,6 +978,9 @@ def cmd_rehearse(args):
         if lost:  # never reopen writes on a catalogue that lost any
             report(state)
             raise DrillError(f"{len(lost)} acknowledged writes lost")
+        done = psql(rst_migrate, "SELECT state FROM restore_state WHERE id = 1;").stdout.strip()
+        if done != "complete":
+            raise DrillError(f"restore_state is {done!r} after the replay")
         ship(rst_pools, "off")
         put("c/after", 512)
         status, data = s3(host, cred, "GET", bucket, "c/after")
@@ -1064,7 +1094,7 @@ def cmd_probe(args):
         state.mark("pitr_ready")
         # Each role through the production branch's host (what a copied
         # connection file does) and through the branch's own host.
-        hosts = {"production-host": None, "branch-host": ps.branch_host(branch["name"])}
+        hosts = {"production-host": None, "branch-host": ps.branch_host(state, branch["name"])}
         roles = {f"{Path(f).name}@{h}": (read_secret_file(f), host)
                  for f in args.role_file for h, host in hosts.items()}
         end = time.time() + args.minutes * 60
@@ -1090,21 +1120,30 @@ def cmd_probe(args):
 
 # Bookkeeping --------------------------------------------------------------------
 
+def lock_work(work):
+    """One process per run directory: a run and a teardown, or two runs,
+    would delete each other's resources."""
+    lock = open(Path(work) / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise DrillError("another process holds this --work directory") from None
+    return lock
+
+
 def start(args, need_cloudflare=True):
     work = Path(args.work)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     if stat.S_IMODE(work.stat().st_mode) & 0o077:
         raise DrillError("--work must be private (mode 0700)")
-    # One run per directory: two would share and tear down each other's resources.
-    lock = open(work / "lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise DrillError("another run holds this --work directory") from None
-    args._lock = lock
+    args._lock = lock_work(work)
+    if (work / "state.json").exists():
+        raise DrillError("--work holds an earlier run: tear it down, then use a new directory")
     state = State(work)
-    if "stamp" not in state.data["facts"]:
-        state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()), mode=args.cmd)
+    # Unique per run, so two runs never share a resource name: the minute
+    # it started and 16 random bits.
+    state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()) + secrets.token_hex(2),
+               mode=args.cmd, database=args.database, production_branch=args.production_branch)
     ps = PlanetScale(args.planetscale_env, args.database)
     cf = Cloudflare() if need_cloudflare else None
     return state, ps, cf
@@ -1150,6 +1189,8 @@ def teardown(state, ps, cf):
                     cf.queue_delete(queue_id)
             elif kind == "worker":
                 cf.worker_delete(res["name"])
+            elif kind == "role":
+                ps.role_delete(res["branch"], res["name"])
             elif kind == "credentials":
                 for name in res["files"]:
                     path = state.work / name
@@ -1173,6 +1214,7 @@ def teardown(state, ps, cf):
 
 
 def cmd_teardown(args):
+    args._lock = lock_work(args.work)
     state = State(args.work)
     ps = PlanetScale(args.planetscale_env, state.data["facts"].get("database", args.database))
     ps.production_branch(state.data["facts"].get("production_branch", args.production_branch))
