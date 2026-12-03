@@ -1784,6 +1784,58 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
+/// The next extent's plan lookup runs while the previous extent's
+/// connections are still open: a lookup that stalls must not keep them
+/// past their permits. They are closed when the idle timer fires.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        // Only the connections' idle timer fires, after 200 ms.
+        let sleeper = timed_sleeper(|ms| match ms {
+            PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
+            _ => 200,
+        });
+        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+        let extents = cold_parts(&cold, "plan", &parts, &[], &[]).await;
+        for extent in &extents {
+            count_copies(rig, extent, false, false).await;
+        }
+        // The first extent's plan is read; the second one's stalls.
+        rig.bridge
+            .catalog
+            .sql
+            .stall_query_matching
+            .set(Some(("SELECT 0 AS packed", 1)));
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "plan"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        assert_eq!(resp.status, 200);
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        eventually("the second plan lookup stalls", || {
+            rig.bridge.catalog.sql.stall_query_matching.get().is_none()
+        })
+        .await;
+        eventually("the idle connections are closed", || {
+            rig.bridge.nntp.live() == 0
+        })
+        .await;
+        drop(body);
+    };
+    local.run_until(test).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_released_piece_taken_back_is_not_filled_twice() {
     let local = tokio::task::LocalSet::new();

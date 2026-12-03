@@ -2371,9 +2371,9 @@ writes it to CACHE. Unset or `reread` caches it only if the extent's
 creation time. Otherwise the GET serves the ciphertext the cold reader
 already checked against the extent's SHA-256, authenticates every chunk
 it serves, and stamps the read, so a re-read within 24 hours fills.
-Such a read records body bytes with no fill PUT or readback GET; at most
-the CACHE probe that found the miss is charged (none when the catalogue
-already counts no R2 copy). `always` restores
+Such a read skips the fill PUT and its readback GET. Any CACHE probes
+the GET made before reading Usenet are charged as for any cold read.
+`always` restores
 a fill and readback on every cold read. Extents that are not released,
 or no longer releasable, always fill, the latter as their safety copy.
 

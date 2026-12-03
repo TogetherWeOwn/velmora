@@ -2064,6 +2064,10 @@ where
                         continue;
                     }
                 };
+            // Through `wait`: connections still open from the previous
+            // extent are closed before they outlive their permits while
+            // the catalogue answers.
+            let stored = self.wait(bridge.catalog.stored_plan(&extent.id)).await;
             let reader = match &mut self.reader {
                 Some(reader) => reader,
                 none => none.insert(
@@ -2076,11 +2080,11 @@ where
             if rebuild > 0 {
                 reader.fund(work.split_off(rebuild));
             }
-            let fetching = Spent::time(
-                &bridge.clock,
-                &self.spent.read,
-                reader.fetch_at(extent, first_eligible_at),
-            );
+            let fetching = Spent::time(&bridge.clock, &self.spent.read, async {
+                reader
+                    .fetch_planned(extent, stored?, first_eligible_at)
+                    .await
+            });
             if attempt > 0 {
                 download::provider_retry();
             }
