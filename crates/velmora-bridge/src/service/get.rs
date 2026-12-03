@@ -2012,7 +2012,7 @@ where
         let stamp = bounded(
             bridge.budget.sleeper(),
             ADMIT_WAIT_MS,
-            stamp_read(bridge, &extent.id, false),
+            stamp_read(bridge, &extent.id, false, piece.copies),
         );
         self.wait(stamp).await;
         Ok(Prepared::Cold(held))
