@@ -416,7 +416,9 @@ def report(a):
     r = replay_totals(a.ops, a.start, a.end)
     up_tb, down_tb = r["bytes_up"] / 1e12, r["bytes_down"] / 1e12
     summary = json.loads(Path(a.summary).read_text())
-    missing = [b for b in buckets if not any(bk == b for bk, _ in m["r2_ops"])]
+    # A bucket the build never touched (no CACHE fill, say) is legitimate; no operations at all is a gap.
+    used = {bk for bk, _ in m["r2_ops"]}
+    missing = [] if used & set(buckets) else buckets
     fetches = m["workers"].get("fetch", {}).get("requests", 0)
     customer = sum(
         v
@@ -449,6 +451,10 @@ def report(a):
         "safety_bytes_avg": avg_storage(m["storage"], a.safety),
         "cache_bytes_avg": avg_storage(m["storage"], a.cache),
     }
+    # A bucket with no operations in the window and no storage rows holds nothing: count it as 0.
+    for key, bucket in (("safety_bytes_avg", a.safety), ("cache_bytes_avg", a.cache)):
+        if storage[key] is None and bucket not in used:
+            storage[key] = 0.0
     have_storage = None not in storage.values()
     storage_month = (
         (storage["safety_bytes_avg"] + storage["cache_bytes_avg"])
