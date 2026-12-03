@@ -1695,10 +1695,16 @@ depth is 1 to 8; unset or 1 reads one command per reply. A name that is
 no provider fails the Worker's start.
 
 - A provider with a strike or cooldown on record is read one by one,
-  whatever its cap, until a good session clears it. A pipeline that fails
-  is one strike, and its articles are read again one by one in the same
-  job, so a failing pipeline cannot by itself drive a provider into a
-  cooldown.
+  whatever its cap, until a good session clears it. The job reads the
+  provider's health again just before its first pipeline, not only before
+  its wait for a slot.
+- A pipeline that fails is a strike for its session even when the
+  articles, read again one by one in the same job, all pass. Jobs that
+  read the health before that strike was recorded can still pipeline
+  once each, so a provider that refuses pipelines can reach a cooldown;
+  the release watch treats any new strike as a rollback.
+- No provider may have the id `*`; the Worker refuses to start when one
+  does and `VERIFY_BODY_PIPELINE` is set.
 - The release rule, the lease checks between pipelines and the per-call
   timeout do not change. A pipeline of `n` articles is one call.
 - To measure it, divide `double8` (wire ms) by `double12` (articles) of

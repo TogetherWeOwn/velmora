@@ -644,11 +644,20 @@ where
                         // Pipelined only while the provider has no strike
                         // on record: a failed pipeline is one strike, and
                         // the reads after it go one by one until a good
-                        // session clears it.
-                        let depth = if pool.healthy(provider) {
-                            self.cfg.verify.body_pipeline(&provider.id)
-                        } else {
-                            1
+                        // session clears it. The pool is read again here,
+                        // not taken from before the wait for a slot, so
+                        // jobs that started together see a strike as soon
+                        // as one of them has reported it.
+                        let cap = self.cfg.verify.body_pipeline(&provider.id);
+                        let depth = match cap > 1 && pool.healthy(provider) {
+                            true => {
+                                Pool::load(&self.catalog, &self.cfg.providers, self.clock.now())
+                                    .await
+                                    .ok()
+                                    .filter(|now| now.healthy(provider))
+                                    .map_or(1, |_| cap)
+                            }
+                            false => 1,
                         };
                         verify_articles(&mut session, lease, &rows, depth).await
                     }

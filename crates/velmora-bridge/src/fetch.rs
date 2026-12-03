@@ -61,6 +61,10 @@ pub(crate) struct ProviderSession<'a, C: Catalog, N: NntpConnector, T: Clock> {
     /// reconnects, so a pass never dials a provider more often for
     /// having logged in first.
     broke_early: u32,
+    /// A pipeline of full reads failed on this session. The session ends
+    /// as a strike however the reads after it went, so that the next jobs
+    /// read this provider one by one ([`crate::verify`]).
+    pipeline_failed: bool,
 }
 
 impl<C: Catalog, N: NntpConnector, T: Clock> Drop for ProviderSession<'_, C, N, T> {
@@ -210,6 +214,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             held_from: asked,
             freed: false,
             broke_early: 0,
+            pipeline_failed: false,
         }))
     }
 
@@ -406,6 +411,13 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
+    /// Records a failed pipeline of full reads: the session ends as a
+    /// strike even if the reads after it succeed.
+    fn note_pipeline_failed(&mut self) {
+        self.pipeline_failed = true;
+        self.health = Some(Err(ProviderFault::SessionFailed));
+    }
+
     /// Ends the session and frees the slot. The release is fenced by the
     /// permit token, so a holder that lost its slot frees nothing.
     ///
@@ -472,7 +484,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         if self.freed {
             crate::trace::job_note(|t| t.released(self.clock.now()));
         }
-        self.health
+        match self.pipeline_failed {
+            true => Some(Err(ProviderFault::SessionFailed)),
+            false => self.health,
+        }
     }
 }
 
@@ -970,13 +985,22 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
             session.note_ok();
             Ok(Some(answers))
         }
+        // The adapter cannot pipeline: nothing was sent.
         Ok(None) if matches!(ask, BatchAsk::VerifyBody) => Ok(None),
+        Ok(_) if matches!(ask, BatchAsk::VerifyBody) => {
+            session.note_pipeline_failed();
+            session.discard();
+            Ok(None)
+        }
         Ok(_) => {
             session.discard();
             Ok(None)
         }
         Err(e @ BridgeError::Nntp(_)) => {
             session.note_err(&e);
+            if matches!(ask, BatchAsk::VerifyBody) && is_provider_fault(&e) {
+                session.note_pipeline_failed();
+            }
             session.discard();
             Ok(None)
         }

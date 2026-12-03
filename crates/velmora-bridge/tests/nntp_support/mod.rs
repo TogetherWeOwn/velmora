@@ -107,6 +107,8 @@ pub struct TcpConnector {
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
     pub pipeline_bodies: Cell<bool>,
+    /// Every pipeline of full reads fails before it sends a command.
+    pub break_pipelines: Cell<bool>,
 }
 
 /// Calls that take time on the test clock, and when each one started.
@@ -215,6 +217,7 @@ pub struct CountedSession {
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
     pipeline_bodies: bool,
+    break_pipelines: bool,
 }
 
 impl Drop for CountedSession {
@@ -301,6 +304,11 @@ impl NntpSession for CountedSession {
             return Ok(false);
         }
         note_event("body_many");
+        if self.break_pipelines {
+            return Err(BridgeError::Nntp(velmora::Error::Io(
+                std::io::Error::other("injected pipeline failure"),
+            )));
+        }
         self.client().body_many(message_ids, accept).await?;
         Ok(true)
     }
@@ -375,6 +383,7 @@ impl NntpConnector for TcpConnector {
             slow: Rc::clone(&self.slow),
             park: Rc::clone(&self.park),
             pipeline_bodies: self.pipeline_bodies.get(),
+            break_pipelines: self.break_pipelines.get(),
         })
     }
 }

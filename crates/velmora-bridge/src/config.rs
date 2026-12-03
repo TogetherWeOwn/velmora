@@ -758,6 +758,11 @@ impl VerifyConfig {
         let body_pipeline = match get("VERIFY_BODY_PIPELINE").as_deref().map(str::trim) {
             None | Some("") => Vec::new(),
             Some(list) => {
+                // `*` names every provider not listed, so it cannot also
+                // be the id of one.
+                if providers.iter().any(|p| p.id == "*") {
+                    return Err(invalid());
+                }
                 let mut out: Vec<(Option<String>, usize)> = Vec::new();
                 for entry in list.split(',') {
                     let (id, depth) = entry.split_once('=').ok_or_else(invalid)?;

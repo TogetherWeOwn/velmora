@@ -150,6 +150,33 @@ async fn a_provider_with_a_strike_on_record_is_read_one_by_one() {
     assert_eq!(pipelines(), 0);
 }
 
+#[tokio::test]
+async fn a_failed_pipeline_is_a_strike_even_when_the_reads_after_it_pass() {
+    let mut rig = light_rig(ALL, &[]).await;
+    rig.bridge.cfg.release_at_verify = true;
+    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
+    rig.bridge.nntp.break_pipelines.set(true);
+    let (seeded, _) = rig.on_two(34).await;
+    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
+
+    // The articles were read again one by one and the extent released,
+    // but the provider that failed the pipeline has a strike on record.
+    assert_eq!(rig.state(&seeded), SafetyState::Released);
+    assert_eq!(pipelines(), 1);
+    let now = rig.bridge.clock.now();
+    let struck: Vec<String> = rig
+        .bridge
+        .catalog
+        .provider_load(now)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|l| !l.healthy())
+        .map(|l| l.provider_id)
+        .collect();
+    assert_eq!(struck.len(), 1, "{struck:?}");
+}
+
 impl Rig {
     /// Posts an extent of three articles and copies it to the second
     /// backbone.
