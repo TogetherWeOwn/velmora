@@ -132,6 +132,28 @@ class TeardownTest(unittest.TestCase):
             self.assertEqual(deleted, ["hd1"])
             self.assertTrue(state.data["resources"][0]["deleted"])
 
+    def test_a_create_answered_with_a_server_error_is_looked_up_first(self):
+        cf = dr_drill.Cloudflare.__new__(dr_drill.Cloudflare)
+        sleep, dr_drill.time.sleep = dr_drill.time.sleep, lambda s: None
+        try:
+            def busy():
+                raise dr_drill.CloudflareBusy("busy")
+            cf.ids_named = lambda kind, name: ["q1"]  # it was created after all
+            self.assertEqual(cf.create("queue", "velmora-drill-x-post", busy), "q1")
+            answers = iter([dr_drill.CloudflareBusy("busy"), "q2"])
+
+            def flaky():
+                answer = next(answers)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            cf.ids_named = lambda kind, name: []
+            self.assertEqual(cf.create("queue", "velmora-drill-x-post", flaky), "q2")
+            with self.assertRaises(dr_drill.CloudflareBusy):
+                cf.create("queue", "velmora-drill-x-post", busy)
+        finally:
+            dr_drill.time.sleep = sleep
+
     def test_isolated_catalogue_ids_are_drill_ids(self):
         for bad in ("main", "drill-1", "drill-1203'1936"):
             with self.assertRaises(SystemExit):

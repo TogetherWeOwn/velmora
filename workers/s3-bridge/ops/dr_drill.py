@@ -309,6 +309,10 @@ class PlanetScale:
         raise DrillError(f"branch {name} still listed after delete")
 
 
+class CloudflareBusy(DrillError):
+    """A server error (5xx) from the Cloudflare API."""
+
+
 class Cloudflare:
     def __init__(self):
         self.account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
@@ -325,7 +329,7 @@ class Cloudflare:
             return None
         if status not in ok:
             codes = re.findall(rb'"code":\s*(\d+)', data)[:3]
-            raise DrillError(f"Cloudflare {method} {path.split('/')[0]}: HTTP {status} "
+            raise (CloudflareBusy if status >= 500 else DrillError)(f"Cloudflare {method} {path.split('/')[0]}: HTTP {status} "
                              f"codes {[c.decode() for c in codes]}")
         if raw:
             return data
@@ -335,7 +339,26 @@ class Cloudflare:
     def subdomain(self):
         return self.call("GET", "workers/subdomain")["subdomain"]
 
+    def create(self, kind, name, make):
+        """A create that Cloudflare answered with a server error may still
+        have happened: look for it by its unique name before trying again."""
+        for attempt in range(4):
+            try:
+                return make()
+            except CloudflareBusy:
+                if attempt == 3:
+                    raise
+                time.sleep(5 * (attempt + 1))
+                found = self.ids_named(kind, name)
+                if len(found) == 1:
+                    return found[0]
+                if found:
+                    raise DrillError(f"{len(found)} {kind} resources named {name}") from None
+
     def hyperdrive_create(self, name, pg, limit):
+        return self.create("hyperdrive", name, lambda: self._hyperdrive_create(name, pg, limit))
+
+    def _hyperdrive_create(self, name, pg, limit):
         return self.call("POST", "hyperdrive/configs", {
             "name": name,
             "origin": {"host": pg["PGHOST"], "port": int(pg.get("PGPORT", "5432")),
@@ -361,7 +384,8 @@ class Cloudflare:
                 if q["queue_name"] == name]
 
     def queue_create(self, name):
-        return self.call("POST", "queues", {"queue_name": name})["queue_id"]
+        return self.create("queue", name,
+                           lambda: self.call("POST", "queues", {"queue_name": name})["queue_id"])
 
     def queue_delete(self, queue_id):
         self.call("DELETE", f"queues/{queue_id}", ok=(200, 404))
