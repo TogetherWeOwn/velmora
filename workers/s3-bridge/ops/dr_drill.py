@@ -166,6 +166,10 @@ def https(host, method, path, headers, body=None, timeout=60):
         conn.close()
 
 
+class PlanetScaleRefused(DrillError):
+    """A 4xx from the PlanetScale API: the call changed nothing."""
+
+
 class PlanetScale:
     def __init__(self, env_file, database):
         env = read_secret_file(env_file)
@@ -187,7 +191,8 @@ class PlanetScale:
             return None
         if status not in ok:
             # PlanetScale error bodies carry a code and a message, no secret.
-            raise DrillError(f"PlanetScale {method} {path.split('?')[0]}: HTTP {status} "
+            raise (PlanetScaleRefused if 400 <= status < 500 else DrillError)(
+                f"PlanetScale {method} {path.split('?')[0]}: HTTP {status} "
                              f"{data[:300].decode(errors='replace')}")
         return json.loads(data) if data else {}
 
@@ -246,6 +251,23 @@ class PlanetScale:
         if restore_point:
             body["restore_point"] = restore_point
         return self.call("POST", "branches", body)
+
+    def branch_create_recorded(self, state, name, cluster_size, **how):
+        """Creates a run's branch, recorded before the call so a lost answer
+        is still torn down. A name that already exists is never recorded,
+        and a refused create is struck off, so teardown deletes by name only
+        a branch this run may have made."""
+        if self.branch(name) is not None:
+            raise DrillError(f"branch {name} already exists")
+        entry = state.add("branch", name=name)
+        try:
+            entry["id"] = self.branch_create(name, cluster_size, **how).get("id")
+        except PlanetScaleRefused:
+            entry["deleted"] = "never created"
+            state.save()
+            raise
+        state.save()
+        return entry
 
     def branch_host(self, state, name):
         """The host that routes to this branch. It can differ from the
@@ -497,7 +519,7 @@ def isolate_catalogue(pg_migrate, catalogue_id):
     """Keys the branch's rollback stamp row to the drill's own catalogue id,
     so the drill neither reads production's stamp objects nor, in a
     rehearsal, leaves objects under production's id."""
-    if not re.fullmatch(r"drill-[0-9]{8}[0-9a-f]{4}", catalogue_id):
+    if not re.fullmatch(r"drill-[0-9]{8}[0-9a-f]{12}", catalogue_id):
         raise DrillError("drill catalogue ids are drill-<stamp>")
     out = psql(pg_migrate, "BEGIN READ WRITE;\n"
                f"UPDATE rollback_stamp SET catalogue_id = '{catalogue_id}' WHERE id = 1;\n"
@@ -767,9 +789,7 @@ def prepare(args, state, ps):
 
 def restore_branch(args, state, ps, prod, name, backup_id, source):
     state.mark(f"{name}_requested")
-    entry = state.add("branch", name=name)
-    entry["id"] = ps.branch_create(name, args.cluster_size, backup_id=backup_id, parent=source).get("id")
-    state.save()
+    ps.branch_create_recorded(state, name, args.cluster_size, backup_id=backup_id, parent=source)
     branch = ps.branch_wait(name)
     branch["host"] = ps.branch_host(state, name)
     state.mark(f"{name}_ready")
@@ -1122,12 +1142,9 @@ def cmd_probe(args):
         else:
             point = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
             name = f"{BRANCH_PREFIX}{stamp}-pitr"
-            entry = state.add("branch", name=name)
-            created = ps.branch_create(name, args.cluster_size, parent=args.production_branch,
-                                       restore_point=point.strftime("%Y-%m-%dT%H:%M:%SZ"))
-            entry["id"] = created.get("id")
-            state.save()
-            branch = created
+            ps.branch_create_recorded(state, name, args.cluster_size, parent=args.production_branch,
+                                      restore_point=point.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            branch = {"name": name}
         branch = ps.branch_wait(branch["name"])
         ready = parse_time_ms(branch.get("updated_at") or branch["created_at"])
         state.mark("pitr_ready")
@@ -1180,8 +1197,8 @@ def start(args, need_cloudflare=True):
         raise DrillError("--work holds an earlier run: tear it down, then use a new directory")
     state = State(work)
     # Unique per run, so two runs never share a resource name: the minute
-    # it started and 16 random bits.
-    state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()) + secrets.token_hex(2),
+    # it started and 48 random bits.
+    state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()) + secrets.token_hex(6),
                mode=args.cmd, database=args.database, production_branch=args.production_branch)
     ps = PlanetScale(args.planetscale_env, args.database)
     cf = Cloudflare() if need_cloudflare else None
@@ -1208,8 +1225,32 @@ def report(state):
     log("summary", **out)
 
 
+def wipe_local(state):
+    """The run's local secrets and raw replay output (it can name objects)."""
+    for name in ("wrangler.json", "secrets.json", "admin.token", "replay.json"):
+        path = state.work / name
+        if path.exists():
+            path.unlink()
+    if (state.work / "tmp").exists():
+        shutil.rmtree(state.work / "tmp")
+
+
 def teardown(state, ps, cf):
-    """Delete what the run created, newest first, and read back that it is gone."""
+    """Delete what the run created, newest first, and read back that it is
+    gone. The local files go first and again at the end, also when it is
+    interrupted."""
+    wipe_local(state)
+    try:
+        failures = remote_teardown(state, ps, cf)
+    finally:
+        wipe_local(state)
+    if failures:
+        log("teardown_incomplete", failures=failures)
+        raise DrillError("teardown incomplete; run `teardown` again")
+    log("teardown_done")
+
+
+def remote_teardown(state, ps, cf):
     failures = []
     for res in reversed(state.data["resources"]):
         if res.get("deleted"):
@@ -1240,21 +1281,15 @@ def teardown(state, ps, cf):
         except (DrillError, OSError, KeyError, AttributeError) as error:
             failures.append(f"{kind}: {error}")
         state.save()
-    for name in ("wrangler.json", "secrets.json", "admin.token", "replay.json"):
-        path = state.work / name
-        if path.exists():
-            path.unlink()
-    if (state.work / "tmp").exists():
-        shutil.rmtree(state.work / "tmp")
-    if failures:
-        log("teardown_incomplete", failures=failures)
-        raise DrillError("teardown incomplete; run `teardown` again")
-    log("teardown_done")
+    return failures
 
 
 def cmd_teardown(args):
+    if not (Path(args.work) / "state.json").is_file():
+        raise DrillError("--work holds no drill run (no state.json)")
     args._lock = lock_work(args.work)
     state = State(args.work)
+    wipe_local(state)
     ps = PlanetScale(args.planetscale_env, state.data["facts"].get("database", args.database))
     ps.production_branch(state.data["facts"].get("production_branch", args.production_branch))
     needs_cf = any(r["kind"] in ("hyperdrive", "queue", "worker") and not r.get("deleted")
@@ -1298,6 +1333,9 @@ def main(argv=None):
     teardown_cmd.add_argument("--database", default="kofra-catalogue")
     teardown_cmd.add_argument("--production-branch", default="main")
     args = parser.parse_args(argv)
+    # Absolute: Wrangler runs in the Worker directory and must read the
+    # run's own config, never a file a relative path finds there.
+    args.work = str(Path(args.work).resolve())
 
     def terminated(signum, frame):
         # The same path as ^C: stop the replay's process group, then tear down.

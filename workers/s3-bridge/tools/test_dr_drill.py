@@ -154,6 +154,46 @@ class TeardownTest(unittest.TestCase):
         finally:
             dr_drill.time.sleep = sleep
 
+    def test_a_branch_name_in_use_or_refused_is_never_deleted_by_name(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+            ps.branch = lambda name: {"id": "otherbranch1", "name": name}
+            with self.assertRaises(SystemExit):
+                ps.branch_create_recorded(state, "drill-x-rst", "PS_10")
+            self.assertEqual(state.data["resources"], [])
+            ps.branch = lambda name: None
+
+            def refused(*a, **k):
+                raise dr_drill.PlanetScaleRefused("HTTP 422 name taken")
+            ps.branch_create = refused
+            with self.assertRaises(dr_drill.PlanetScaleRefused):
+                ps.branch_create_recorded(state, "drill-x-rst", "PS_10")
+            self.assertTrue(state.data["resources"][0]["deleted"])
+
+    def test_local_files_go_even_when_teardown_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            state.add("worker", name="velmora-drill-x")
+            (Path(work) / "tmp").mkdir()
+            (Path(work) / "replay.json").write_text("{}")
+
+            def interrupted(name):
+                raise KeyboardInterrupt
+            cf = type("CF", (), {"worker_delete": lambda self, name: interrupted(name)})()
+            with self.assertRaises(KeyboardInterrupt):
+                dr_drill.teardown(state, None, cf)
+            self.assertFalse((Path(work) / "tmp").exists())
+            self.assertFalse((Path(work) / "replay.json").exists())
+
+    def test_teardown_refuses_a_directory_without_a_run(self):
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "tmp").mkdir()
+            args = type("A", (), {"work": work})()
+            with self.assertRaises(SystemExit):
+                dr_drill.cmd_teardown(args)
+            self.assertTrue((Path(work) / "tmp").exists())
+
     def test_isolated_catalogue_ids_are_drill_ids(self):
         for bad in ("main", "drill-1", "drill-1203'1936"):
             with self.assertRaises(SystemExit):
@@ -177,9 +217,9 @@ class ConfigTest(unittest.TestCase):
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
                                        "safety", "cache", ["q1", "q2"], "restore", "3",
-                                       "drill-12031936ab12")
+                                       "drill-12031936ab12cd34ef56")
         v = config["vars"]
-        self.assertEqual(v["CATALOGUE_ID"], "drill-12031936ab12")
+        self.assertEqual(v["CATALOGUE_ID"], "drill-12031936ab12cd34ef56")
         self.assertEqual(v["MAINTENANCE"], "restore")
         self.assertEqual(v["CATALOG_BACKEND"], "pg")
         self.assertEqual(v["VELMORA_KEK_ACTIVE"], "3")
