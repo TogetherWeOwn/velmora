@@ -22,6 +22,7 @@ environment or 0600 files, never through argv or output.
 import argparse
 import base64
 import datetime
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -1094,6 +1095,13 @@ def start(args, need_cloudflare=True):
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     if stat.S_IMODE(work.stat().st_mode) & 0o077:
         raise DrillError("--work must be private (mode 0700)")
+    # One run per directory: two would share and tear down each other's resources.
+    lock = open(work / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise DrillError("another run holds this --work directory") from None
+    args._lock = lock
     state = State(work)
     if "stamp" not in state.data["facts"]:
         state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()), mode=args.cmd)
