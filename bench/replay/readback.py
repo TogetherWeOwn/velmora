@@ -38,22 +38,62 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-R2_CLASS_A = {"ListBuckets", "PutBucket", "ListObjects", "ListObjectsV2", "PutObject", "CopyObject",
-              "CompleteMultipartUpload", "CreateMultipartUpload", "LifecycleStorageTierTransition",
-              "ListMultipartUploads", "UploadPart", "UploadPartCopy", "ListParts",
-              "PutBucketEncryption", "PutBucketCors", "PutBucketLifecycleConfiguration"}
-R2_CLASS_B = {"HeadBucket", "HeadObject", "GetObject", "UsageSummary", "GetBucketEncryption",
-              "GetBucketLocation", "GetBucketCors", "GetBucketLifecycleConfiguration"}
+R2_CLASS_A = {
+    "ListBuckets",
+    "PutBucket",
+    "ListObjects",
+    "ListObjectsV2",
+    "PutObject",
+    "CopyObject",
+    "CompleteMultipartUpload",
+    "CreateMultipartUpload",
+    "LifecycleStorageTierTransition",
+    "ListMultipartUploads",
+    "UploadPart",
+    "UploadPartCopy",
+    "ListParts",
+    "PutBucketEncryption",
+    "PutBucketCors",
+    "PutBucketLifecycleConfiguration",
+}
+R2_CLASS_B = {
+    "HeadBucket",
+    "HeadObject",
+    "GetObject",
+    "UsageSummary",
+    "GetBucketEncryption",
+    "GetBucketLocation",
+    "GetBucketCors",
+    "GetBucketLifecycleConfiguration",
+}
 R2_FREE = {"DeleteObject", "DeleteObjects", "DeleteBucket", "AbortMultipartUpload"}
 TARGETS = {
-    "ingest_usd_per_tb": ("<=", 0.10, "10X-INGESTFLOOR: R2 Class A + queues + PG load share per TB uploaded"),
-    "download_r2_usd_per_tb": ("<=", 0.02, "10X-DLFLOOR: R2 Class B per TB served"),
-    "r2_gets_per_customer_get": ("<=", 1.05, "10X-DLFLOOR gate: R2 GetObject per customer object GET (bucket-wide)"),
-    "storage_usd_per_stored_tb_month": ("<=", 0.30, "10X-CACHEFLOOR: SAFETY + CACHE storage per stored TB-month"),
-    "errors": ("==", 0, "replay errors (after retries), SHA-256 mismatches and dead-lettered messages"),
+    "ingest_usd_per_tb": (
+        "<=",
+        0.10,
+        "ingest floor: R2 Class A + queues + PG load share per TB uploaded",
+    ),
+    "download_r2_usd_per_tb": ("<=", 0.02, "download floor: R2 Class B per TB served"),
+    "r2_gets_per_customer_get": (
+        "<=",
+        1.05,
+        "download floor gate: R2 GetObject per customer object GET (bucket-wide)",
+    ),
+    "storage_usd_per_stored_tb_month": (
+        "<=",
+        0.30,
+        "storage floor: SAFETY + CACHE storage per stored TB-month",
+    ),
+    "errors": (
+        "==",
+        0,
+        "replay errors (after retries), SHA-256 mismatches (run and verify) and dead-lettered messages",
+    ),
 }
-PG_Q = ("SELECT json_build_object('xact', xact_commit + xact_rollback, 'stats_reset', stats_reset) "
-        "FROM pg_stat_database WHERE datname = current_database()")
+PG_Q = (
+    "SELECT json_build_object('xact', xact_commit + xact_rollback, 'stats_reset', stats_reset) "
+    "FROM pg_stat_database WHERE datname = current_database()"
+)
 
 
 def r2_class(action):
@@ -67,10 +107,20 @@ def r2_class(action):
 
 
 def gql(query, variables):
-    body = json.dumps({"query": query, "variables": {"a": os.environ["CLOUDFLARE_ACCOUNT_ID"], **variables}}).encode()
-    req = urllib.request.Request("https://api.cloudflare.com/client/v4/graphql", data=body,
-                                 headers={"Authorization": f"Bearer {os.environ['CLOUDFLARE_API_TOKEN']}",
-                                          "Content-Type": "application/json"})
+    body = json.dumps(
+        {
+            "query": query,
+            "variables": {"a": os.environ["CLOUDFLARE_ACCOUNT_ID"], **variables},
+        }
+    ).encode()
+    req = urllib.request.Request(
+        "https://api.cloudflare.com/client/v4/graphql",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {os.environ['CLOUDFLARE_API_TOKEN']}",
+            "Content-Type": "application/json",
+        },
+    )
     with urllib.request.urlopen(req, timeout=120) as res:
         out = json.load(res)
     if out.get("errors"):
@@ -84,10 +134,17 @@ def queue_ids(prefix):
     while True:
         req = urllib.request.Request(
             f"https://api.cloudflare.com/client/v4/accounts/{acct}/queues?per_page=100&page={page}",
-            headers={"Authorization": f"Bearer {os.environ['CLOUDFLARE_API_TOKEN']}"})
+            headers={"Authorization": f"Bearer {os.environ['CLOUDFLARE_API_TOKEN']}"},
+        )
         with urllib.request.urlopen(req, timeout=60) as res:
             rows = json.load(res)["result"] or []
-        ids.update({q["queue_id"]: q["queue_name"] for q in rows if q["queue_name"].startswith(prefix)})
+        ids.update(
+            {
+                q["queue_id"]: q["queue_name"]
+                for q in rows
+                if q["queue_name"].startswith(prefix)
+            }
+        )
         if len(rows) < 100:
             return ids
         page += 1
@@ -109,27 +166,43 @@ def meters(start, end, worker, buckets, queue_prefix):
     acct = gql(Q, {"s": start, "e": end, "b": buckets, "w": worker})
     ops = Counter()
     for g in acct["r2o"]:
-        ops[(g["dimensions"]["bucketName"], g["dimensions"]["actionType"])] += g["sum"]["requests"]
+        ops[(g["dimensions"]["bucketName"], g["dimensions"]["actionType"])] += g["sum"][
+            "requests"
+        ]
     storage = defaultdict(dict)
     for g in acct["r2s"]:
         d = g["dimensions"]
-        storage[d["bucketName"]][d["datetimeHour"]] = g["max"]["payloadSize"] + g["max"]["metadataSize"]
+        storage[d["bucketName"]][d["datetimeHour"]] = (
+            g["max"]["payloadSize"] + g["max"]["metadataSize"]
+        )
     names = queue_ids(queue_prefix)
+    if not names:
+        raise SystemExit(f"no queue named {queue_prefix}*: check --queue-prefix")
     queues = Counter()
     for g in acct["q"]:
         name = names.get(g["dimensions"]["queueId"])
         if name:
-            queues[(name, g["dimensions"]["actionType"])] += g["sum"]["billableOperations"]
-    workers = {g["dimensions"]["eventType"]: {"requests": g["sum"]["requests"], "errors": g["sum"]["errors"],
-                                              "cpu_ms": g["sum"]["cpuTimeUs"] / 1000,
-                                              "cpu_p50_ms": g["quantiles"]["cpuTimeP50"] / 1000,
-                                              "cpu_p99_ms": g["quantiles"]["cpuTimeP99"] / 1000}
-               for g in acct["w"]}
+            queues[(name, g["dimensions"]["actionType"])] += g["sum"][
+                "billableOperations"
+            ]
+    workers = {
+        g["dimensions"]["eventType"]: {
+            "requests": g["sum"]["requests"],
+            "errors": g["sum"]["errors"],
+            "cpu_ms": g["sum"]["cpuTimeUs"] / 1000,
+            "cpu_p50_ms": g["quantiles"]["cpuTimeP50"] / 1000,
+            "cpu_p99_ms": g["quantiles"]["cpuTimeP99"] / 1000,
+        }
+        for g in acct["w"]
+    }
     return {"r2_ops": ops, "storage": storage, "queues": queues, "workers": workers}
 
 
 def hours(start, end):
-    return (datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds() / 3600
+    return (
+        datetime.fromisoformat(end.replace("Z", "+00:00"))
+        - datetime.fromisoformat(start.replace("Z", "+00:00"))
+    ).total_seconds() / 3600
 
 
 def in_window(t, start, end):
@@ -167,10 +240,20 @@ def usd(m, prices, pg_txns):
     b = sum(n for (_, act), n in m["r2_ops"].items() if r2_class(act) == "b")
     q = sum(m["queues"].values())
     pg = prices["pg"]
-    pg_unit = pg["usd_per_month"] / ((pg["capacity_write_txns_per_min"] + pg["capacity_reads_per_min"]) * pg["minutes_per_month"])
-    return {"r2_class_a_ops": a, "r2_class_b_ops": b, "queue_ops": q, "pg_txns": pg_txns,
-            "r2_class_a": a * u["r2_class_a_per_m"] / 1e6, "r2_class_b": b * u["r2_class_b_per_m"] / 1e6,
-            "queues": q * u["queues_ops_per_m"] / 1e6, "pg": (pg_txns or 0) * pg_unit}
+    pg_unit = pg["usd_per_month"] / (
+        (pg["capacity_write_txns_per_min"] + pg["capacity_reads_per_min"])
+        * pg["minutes_per_month"]
+    )
+    return {
+        "r2_class_a_ops": a,
+        "r2_class_b_ops": b,
+        "queue_ops": q,
+        "pg_txns": pg_txns,
+        "r2_class_a": a * u["r2_class_a_per_m"] / 1e6,
+        "r2_class_b": b * u["r2_class_b_per_m"] / 1e6,
+        "queues": q * u["queues_ops_per_m"] / 1e6,
+        "pg": (pg_txns or 0) * pg_unit,
+    }
 
 
 def avg_storage(storage, bucket):
@@ -192,7 +275,10 @@ def report(a):
     h = hours(a.start, a.end)
     pg_txns = None
     if a.pg_before and a.pg_after:
-        b0, b1 = json.loads(Path(a.pg_before).read_text()), json.loads(Path(a.pg_after).read_text())
+        b0, b1 = (
+            json.loads(Path(a.pg_before).read_text()),
+            json.loads(Path(a.pg_after).read_text()),
+        )
         if b0["stats_reset"] != b1["stats_reset"]:
             sys.exit("pg_stat_database was reset inside the window")
         pg_txns = b1["xact"] - b0["xact"]
@@ -200,24 +286,60 @@ def report(a):
     r = replay_totals(a.ops, a.start, a.end)
     up_tb, down_tb = r["bytes_up"] / 1e12, r["bytes_down"] / 1e12
     summary = json.loads(Path(a.summary).read_text())
+    missing = [b for b in buckets if not any(bk == b for bk, _ in m["r2_ops"])]
+    fetches = m["workers"].get("fetch", {}).get("requests", 0)
+    customer = sum(
+        v for k, v in r.items() if ":" in k and not k.startswith(("seed:", "verify:"))
+    )
+    if missing or fetches < customer:
+        sys.exit(
+            f"meters incomplete (buckets without operations: {missing}; Worker fetches {fetches} "
+            f"< replay requests {customer}): check names, or wait for the analytics to catch up"
+        )
     stored_tb = summary["live_bytes"] / 1e12
     gets = sum(n for (_, act), n in m["r2_ops"].items() if act == "GetObject")
-    dlq = sum(n for (name, act), n in m["queues"].items() if name.endswith("-dlq") and act == "WriteMessage")
-    storage = {"safety_bytes_avg": avg_storage(m["storage"], a.safety), "cache_bytes_avg": avg_storage(m["storage"], a.cache)}
-    storage_month = (storage["safety_bytes_avg"] + storage["cache_bytes_avg"]) / 1e9 * prices["usd"]["r2_storage_gb_month"]
-    measured = {
-        "ingest_usd_per_tb": (cost["r2_class_a"] + cost["queues"] + cost["pg"]) / up_tb if up_tb else None,
-        "download_r2_usd_per_tb": cost["r2_class_b"] / down_tb if down_tb else None,
-        "r2_gets_per_customer_get": gets / r["customer_gets"] if r["customer_gets"] else None,
-        "storage_usd_per_stored_tb_month": storage_month / stored_tb if stored_tb else None,
-        "errors": r["errors"] + dlq,
+    dlq = sum(
+        n
+        for (name, act), n in m["queues"].items()
+        if name.endswith("-dlq") and act == "WriteMessage"
+    )
+    storage = {
+        "safety_bytes_avg": avg_storage(m["storage"], a.safety),
+        "cache_bytes_avg": avg_storage(m["storage"], a.cache),
     }
-    out = {"window": {"start": a.start, "end": a.end, "hours": round(h, 3)},
-           "replay": dict(r), "stored_tb": stored_tb, "cost_usd": cost, "storage": storage,
-           "storage_usd_month": storage_month, "dlq_writes": dlq,
-           "r2_ops": {f"{b}:{act}": n for (b, act), n in sorted(m["r2_ops"].items())},
-           "queue_ops": {f"{q}:{act}": n for (q, act), n in sorted(m["queues"].items())},
-           "workers": m["workers"], "measured": measured}
+    storage_month = (
+        (storage["safety_bytes_avg"] + storage["cache_bytes_avg"])
+        / 1e9
+        * prices["usd"]["r2_storage_gb_month"]
+    )
+    measured = {
+        "ingest_usd_per_tb": (cost["r2_class_a"] + cost["queues"] + cost["pg"]) / up_tb
+        if up_tb
+        else None,
+        "download_r2_usd_per_tb": cost["r2_class_b"] / down_tb if down_tb else None,
+        "r2_gets_per_customer_get": gets / r["customer_gets"]
+        if r["customer_gets"]
+        else None,
+        # No storage rows for either bucket is a missing meter, never a free month.
+        "storage_usd_per_stored_tb_month": storage_month / stored_tb
+        if stored_tb and any(m["storage"].get(b) for b in buckets)
+        else None,
+        # Errors and mismatches of the whole run, verify included, not only this window.
+        "errors": summary["errors"] + summary["sha_mismatches"] + dlq,
+    }
+    out = {
+        "window": {"start": a.start, "end": a.end, "hours": round(h, 3)},
+        "replay": dict(r),
+        "stored_tb": stored_tb,
+        "cost_usd": cost,
+        "storage": storage,
+        "storage_usd_month": storage_month,
+        "dlq_writes": dlq,
+        "r2_ops": {f"{b}:{act}": n for (b, act), n in sorted(m["r2_ops"].items())},
+        "queue_ops": {f"{q}:{act}": n for (q, act), n in sorted(m["queues"].items())},
+        "workers": m["workers"],
+        "measured": measured,
+    }
     cpu_ms = sum(w["cpu_ms"] for w in m["workers"].values())
     mib = (r["bytes_up"] + r["bytes_down"]) / (1 << 20)
     out["worker_cpu_ms_per_mib_moved"] = cpu_ms / mib if mib else None
@@ -228,32 +350,67 @@ def report(a):
         idle = usd(im, prices, None)
         per_h = {k: idle[k] / ih for k in ("r2_class_a", "r2_class_b", "queues")}
         day_tb = a.planning_tb_per_day
-        var_a = max(0.0, cost["r2_class_a"] + cost["queues"] - (per_h["r2_class_a"] + per_h["queues"]) * h)
+        var_a = max(
+            0.0,
+            cost["r2_class_a"]
+            + cost["queues"]
+            - (per_h["r2_class_a"] + per_h["queues"]) * h,
+        )
         var_b = max(0.0, cost["r2_class_b"] - per_h["r2_class_b"] * h)
         projected = dict(measured)
         if up_tb:
-            projected["ingest_usd_per_tb"] = (var_a + cost["pg"]) / up_tb + (per_h["r2_class_a"] + per_h["queues"]) * 24 / day_tb
+            projected["ingest_usd_per_tb"] = (var_a + cost["pg"]) / up_tb + (
+                per_h["r2_class_a"] + per_h["queues"]
+            ) * 24 / day_tb
         if down_tb:
-            projected["download_r2_usd_per_tb"] = var_b / down_tb + per_h["r2_class_b"] * 24 / day_tb
-        out["idle"] = {"window": {"start": a.idle_start, "end": a.idle_end, "hours": round(ih, 3)},
-                       "usd_per_hour": per_h, "cost_usd": idle}
+            projected["download_r2_usd_per_tb"] = (
+                var_b / down_tb + per_h["r2_class_b"] * 24 / day_tb
+            )
+        out["idle"] = {
+            "window": {"start": a.idle_start, "end": a.idle_end, "hours": round(ih, 3)},
+            "usd_per_hour": per_h,
+            "cost_usd": idle,
+        }
         out["projected"] = projected
         out["planning_tb_per_day"] = day_tb
         judged = projected
-    out["targets"] = {k: {"value": judged[k], "target": f"{t[0]} {t[1]}", "what": t[2], "result": judge(judged[k], t)}
-                      for k, t in TARGETS.items()}
+    out["targets"] = {
+        k: {
+            "value": judged[k],
+            "target": f"{t[0]} {t[1]}",
+            "what": t[2],
+            "result": judge(judged[k], t),
+        }
+        for k, t in TARGETS.items()
+    }
     out["pass"] = all(v["result"] == "PASS" for v in out["targets"].values())
     text = json.dumps(out, indent=1, sort_keys=True, default=str)
     if a.out:
         Path(a.out).write_text(text + "\n")
-    print(json.dumps({k: [v["value"], v["result"]] for k, v in out["targets"].items()} | {"pass": out["pass"]}))
+    print(
+        json.dumps(
+            {k: [v["value"], v["result"]] for k, v in out["targets"].items()}
+            | {"pass": out["pass"]}
+        )
+    )
     return out
 
 
 def pg_snapshot():
-    env = {k: v for k, v in os.environ.items() if k.startswith("PG") or k in ("PATH", "HOME")}
-    out = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", PG_Q], env=env,
-                         capture_output=True, text=True, check=True).stdout.strip()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith("PG") or k in ("PATH", "HOME")
+    }
+    env.setdefault("PGSSLMODE", "verify-full")
+    env.setdefault("PGCONNECT_TIMEOUT", "15")
+    out = subprocess.run(
+        ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", PG_Q],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
     print(out)
 
 
@@ -262,12 +419,23 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="action", required=True)
     sub.add_parser("pg-snapshot")
     r = sub.add_parser("report")
-    for name in ("start", "end", "ops", "summary", "worker", "safety", "cache", "queue-prefix"):
+    for name in (
+        "start",
+        "end",
+        "ops",
+        "summary",
+        "worker",
+        "safety",
+        "cache",
+        "queue-prefix",
+    ):
         r.add_argument(f"--{name}", required=True)
     for name in ("pg-before", "pg-after", "idle-start", "idle-end", "out"):
         r.add_argument(f"--{name}")
     r.add_argument("--planning-tb-per-day", type=float, default=3.5)
-    r.add_argument("--prices", default=str(Path(__file__).resolve().parent.parent / "prices.json"))
+    r.add_argument(
+        "--prices", default=str(Path(__file__).resolve().parent.parent / "prices.json")
+    )
     a = ap.parse_args(argv)
     if a.action == "pg-snapshot":
         return pg_snapshot()

@@ -16,6 +16,7 @@ read in the environment.
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.request
 from collections import Counter
@@ -24,7 +25,18 @@ from datetime import UTC, datetime
 MIB = 1 << 20
 # Upper bounds of the size bands, in bytes. A size lands in the first band
 # whose bound is at least that size.
-BANDS = (4096, 65536, MIB, 8 * MIB, 16 * MIB, 32 * MIB, 64 * MIB, 256 * MIB, 1 << 30, 5 << 30)
+BANDS = (
+    4096,
+    65536,
+    MIB,
+    8 * MIB,
+    16 * MIB,
+    32 * MIB,
+    64 * MIB,
+    256 * MIB,
+    1 << 30,
+    5 << 30,
+)
 # Upload parts: the clients seen in production send 8 to 16 MiB parts.
 PART_BAND = (8 * MIB, 16 * MIB)
 DATASET = "velmora_requests"
@@ -49,7 +61,7 @@ def query(account, token, sql):
 
 
 def ident(name):
-    if not name.replace("_", "").isalnum():
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         raise ValueError("dataset names are letters, digits and underscores")
     return name
 
@@ -81,7 +93,13 @@ def build(rows, cold_rows, days, dataset):
         elif method == "GET" and cls == "4xx":
             counts["get_missing"] += w
         elif method == "HEAD":
-            counts["head" if cls == "2xx" else "head_missing" if cls == "4xx" else "head_other"] += w
+            counts[
+                "head"
+                if cls == "2xx"
+                else "head_missing"
+                if cls == "4xx"
+                else "head_other"
+            ] += w
         elif method == "PUT" and cls == "2xx":
             if PART_BAND[0] < bi <= PART_BAND[1]:
                 counts["part"] += w
@@ -106,11 +124,19 @@ def build(rows, cold_rows, days, dataset):
     per_hour = {k: v / hours for k, v in sorted(counts.items()) if v}
     return {
         "version": 1,
-        "source": {"dataset": dataset, "days": days, "read_at": datetime.now(UTC).isoformat(timespec="seconds")},
+        "source": {
+            "dataset": dataset,
+            "days": days,
+            "read_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        },
         "per_hour": per_hour,
         "put_bands": {str(k): v for k, v in sorted(put_sizes.items())},
         "get_bands": {str(k): v for k, v in sorted(get_sizes.items())},
-        "multipart": {"uploads_per_hour": mpu / hours, "parts_per_upload": parts_per, "part_bytes": PART_BAND[1]},
+        "multipart": {
+            "uploads_per_hour": mpu / hours,
+            "parts_per_upload": parts_per,
+            "part_bytes": PART_BAND[1],
+        },
         "cold_reads_per_get": cold / counts["get"] if counts["get"] else 0.0,
         "notes": [
             "Weighted by each point's sample interval and weight; counts are estimates.",
@@ -128,22 +154,46 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not 1 <= a.days <= 90:
         sys.exit("--days must be 1 to 90 (Analytics Engine keeps 90 days)")
-    account, token = os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["CLOUDFLARE_API_TOKEN"]
+    account, token = (
+        os.environ["CLOUDFLARE_ACCOUNT_ID"],
+        os.environ["CLOUDFLARE_API_TOKEN"],
+    )
     ds = ident(a.dataset)
     window = f"timestamp > NOW() - INTERVAL '{a.days}' DAY"
-    rows = query(account, token, f"""SELECT blob2 AS m, blob3 AS c, double3 AS bi, double4 AS bo,
+    rows = query(
+        account,
+        token,
+        f"""SELECT blob2 AS m, blob3 AS c, double3 AS bi, double4 AS bo,
         _sample_interval * double5 AS w FROM {ds}
-        WHERE index1 = 'req' AND blob4 = 's3' AND {window} LIMIT {ROW_LIMIT} FORMAT JSON""")
+        WHERE index1 = 'req' AND blob4 = 's3' AND {window} LIMIT {ROW_LIMIT} FORMAT JSON""",
+    )
     if len(rows) >= ROW_LIMIT:
-        sys.exit("the window holds more sampled rows than one query returns; use fewer days")
-    cold = query(account, token, f"""SELECT _sample_interval * double1 AS w FROM {ds}
-        WHERE index1 = 'cold' AND {window} LIMIT {ROW_LIMIT} FORMAT JSON""")
+        sys.exit(
+            "the window holds more sampled rows than one query returns; use fewer days"
+        )
+    cold = query(
+        account,
+        token,
+        f"""SELECT _sample_interval * double1 AS w FROM {ds}
+        WHERE index1 = 'cold' AND {window} LIMIT {ROW_LIMIT} FORMAT JSON""",
+    )
+    if len(cold) >= ROW_LIMIT:
+        sys.exit(
+            "the window holds more cold-read rows than one query returns; use fewer days"
+        )
     mix = build(rows, cold, a.days, ds)
     with open(a.out, "w") as f:
         json.dump(mix, f, indent=1)
         f.write("\n")
-    print(json.dumps({"per_hour": mix["per_hour"], "multipart": mix["multipart"],
-                      "cold_reads_per_get": round(mix["cold_reads_per_get"], 4)}))
+    print(
+        json.dumps(
+            {
+                "per_hour": mix["per_hour"],
+                "multipart": mix["multipart"],
+                "cold_reads_per_get": round(mix["cold_reads_per_get"], 4),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

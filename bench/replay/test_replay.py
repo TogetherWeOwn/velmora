@@ -4,14 +4,14 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest import mock
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import mix  # noqa: E402
-import readback  # noqa: E402
-import replay  # noqa: E402
+import mix
+import readback
+import replay
 
 MIB = 1 << 20
 
@@ -22,7 +22,14 @@ class Missing(Exception):
 
 def client_error(code):
     from botocore.exceptions import ClientError
-    return ClientError({"Error": {"Code": str(code)}, "ResponseMetadata": {"HTTPStatusCode": code, "HTTPHeaders": {}}}, "op")
+
+    return ClientError(
+        {
+            "Error": {"Code": str(code)},
+            "ResponseMetadata": {"HTTPStatusCode": code, "HTTPHeaders": {}},
+        },
+        "op",
+    )
 
 
 class Body:
@@ -33,7 +40,7 @@ class Body:
 
     def iter_chunks(self, n):
         for i in range(0, len(self.data), n):
-            yield bytes(self.data[i:i + n])
+            yield bytes(self.data[i : i + n])
 
 
 class FakeS3:
@@ -43,7 +50,9 @@ class FakeS3:
         self.objects, self.uploads, self.calls = {}, {}, Counter()
         self.corrupt = set()
         self.slowdowns = 0
-        self.meta = types.SimpleNamespace(events=types.SimpleNamespace(register=lambda *a, **k: None))
+        self.meta = types.SimpleNamespace(
+            events=types.SimpleNamespace(register=lambda *a, **k: None)
+        )
 
     def _count(self, name):
         self.calls[name] += 1
@@ -67,9 +76,18 @@ class FakeS3:
             raise client_error(404)
         return {}
 
-    def delete_object(self, Bucket, Key):
+    versioning = None
+
+    def delete_object(self, Bucket, Key, VersionId=None):
         self._count("delete")
         self.objects.pop(Key, None)
+
+    def get_bucket_versioning(self, Bucket):
+        return {"Status": self.versioning} if self.versioning else {}
+
+    def list_object_versions(self, Bucket, Prefix):
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        return {"Versions": [{"Key": k, "VersionId": "v1"} for k in keys]}
 
     def list_objects_v2(self, Bucket, Prefix, MaxKeys=1000, ContinuationToken=None):
         self._count("list")
@@ -90,7 +108,9 @@ class FakeS3:
     def complete_multipart_upload(self, Bucket, Key, UploadId, MultipartUpload):
         self._count("complete")
         parts = self.uploads.pop(UploadId)
-        self.objects[Key] = b"".join(parts[p["PartNumber"]] for p in MultipartUpload["Parts"])
+        self.objects[Key] = b"".join(
+            parts[p["PartNumber"]] for p in MultipartUpload["Parts"]
+        )
 
     def abort_multipart_upload(self, Bucket, Key, UploadId):
         self._count("abort")
@@ -98,18 +118,43 @@ class FakeS3:
 
 
 MIX = {
-    "per_hour": {"put": 20, "get": 30, "list": 10, "head": 10, "head_missing": 5, "get_missing": 5,
-                 "delete": 2, "delete_missing": 1, "part": 8, "mpu_create": 2, "post_body": 3},
+    "per_hour": {
+        "put": 20,
+        "get": 30,
+        "list": 10,
+        "head": 10,
+        "head_missing": 5,
+        "get_missing": 5,
+        "delete": 2,
+        "delete_missing": 1,
+        "part": 8,
+        "mpu_create": 2,
+        "post_body": 3,
+    },
     "put_bands": {"4096": 5, "1048576": 5},
     "get_bands": {"65536": 3, "1048576": 3},
-    "multipart": {"uploads_per_hour": 2, "parts_per_upload": 1.5, "part_bytes": 16 * MIB},
+    "multipart": {
+        "uploads_per_hour": 2,
+        "parts_per_upload": 1.5,
+        "part_bytes": 16 * MIB,
+    },
     "cold_reads_per_get": 0.1,
 }
 
 
 def args(state, **kw):
-    a = dict(state=state, endpoint="https://velmora-fp-s3.example.workers.dev", bucket="fp-real",
-             hours=1, scale=1, seed=7, concurrency=2, max_upload_gb=1, mix=None)
+    a = dict(
+        state=state,
+        endpoint="https://velmora-fp-s3.example.workers.dev",
+        bucket="fp-real",
+        hours=1,
+        scale=1,
+        seed=7,
+        concurrency=2,
+        max_upload_gb=1,
+        mix=None,
+        action="run",
+    )
     a.update(kw)
     return types.SimpleNamespace(**a)
 
@@ -117,8 +162,8 @@ def args(state, **kw):
 class MixTest(unittest.TestCase):
     def test_build_classifies_requests(self):
         rows = [
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},        # listing
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},     # object
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},  # listing
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},  # object
             {"m": "GET", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
             {"m": "HEAD", "c": "2xx", "bi": 0, "bo": 9, "w": 10},
             {"m": "HEAD", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
@@ -142,7 +187,9 @@ class MixTest(unittest.TestCase):
         self.assertIn("other_options_4xx", ph)
 
     def test_parts_without_create_are_single_puts(self):
-        m = mix.build([{"m": "PUT", "c": "2xx", "bi": 12 * MIB, "bo": 0, "w": 3}], [], 1, "ds")
+        m = mix.build(
+            [{"m": "PUT", "c": "2xx", "bi": 12 * MIB, "bo": 0, "w": 3}], [], 1, "ds"
+        )
         self.assertNotIn("part", m["per_hour"])
         self.assertAlmostEqual(m["per_hour"]["put"], 3 / 24)
         self.assertEqual(m["put_bands"], {str(16 * MIB): 3.0})
@@ -159,8 +206,12 @@ class ReplayUnitTest(unittest.TestCase):
     def test_endpoint_must_be_staging(self):
         replay.check_endpoint("https://velmora-fp-s3.example.workers.dev")
         replay.check_endpoint("https://s3-staging.example.invalid")
-        for bad in ("https://s3.kofra.example", "http://velmora-fp-s3.x.dev", "https://fpx.example",
-                    "https://velmora-fp-s3.example.workers.dev/path"):
+        for bad in (
+            "https://s3.kofra.example",
+            "http://velmora-fp-s3.x.dev",
+            "https://fpx.example",
+            "https://velmora-fp-s3.example.workers.dev/path",
+        ):
             with self.assertRaises(ValueError, msg=bad):
                 replay.check_endpoint(bad)
 
@@ -260,6 +311,69 @@ class ReplayRunTest(unittest.TestCase):
         self.assertEqual(r.cleanup(), 0)
         self.assertEqual(list(s3.objects), ["unrelated"])
 
+    def test_verify_refuses_a_state_without_a_run(self):
+        with self.assertRaises(ValueError):
+            replay.Replay(args(self.tmp.name, action="verify"), client=FakeS3())
+
+    def test_seed_zero_is_kept_and_prefix_is_per_run(self):
+        a = self.make(FakeS3(), seed=0)
+        self.assertEqual(a.seed, 0)
+        with tempfile.TemporaryDirectory() as other:
+            b = replay.Replay(args(other, seed=0), client=FakeS3())
+            self.addCleanup(b.close)
+            self.assertNotEqual(a.prefix, b.prefix)
+
+    def test_upload_ceiling_counts_reserved_uploads(self):
+        s3 = FakeS3()
+        big = dict(
+            MIX,
+            put_bands={"60000000": 1},
+            get_bands={"4096": 1},
+            per_hour={"put": 3600 * 50},
+            multipart={"uploads_per_hour": 0, "parts_per_upload": 0, "part_bytes": 0},
+        )
+        r = self.make(s3, hours=0.01, max_upload_gb=0.2)
+        with self.assertRaises(SystemExit):
+            r.run(big)
+        self.assertLessEqual(r.c["bytes_up"], 0.2e9)
+
+    def test_schedule_size_is_bounded(self):
+        with self.assertRaises(ValueError):
+            replay.schedule(dict(MIX, per_hour={"get": 1e12}), 72, 1, 1)
+        huge = dict(
+            MIX,
+            multipart={"uploads_per_hour": 1, "parts_per_upload": 1e9, "part_bytes": 0},
+        )
+        self.assertLessEqual(
+            replay.upload_size(1, "mpu", 0, huge), replay.MAX_PARTS * replay.PART
+        )
+
+    def test_versioned_cleanup_deletes_versions(self):
+        s3 = FakeS3()
+        s3.versioning = "Enabled"
+        s3.objects["unrelated"] = b"x"
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        self.assertEqual(r.cleanup(), 0)
+        self.assertEqual(list(s3.objects), ["unrelated"])
+
+    def test_guard_refuses_other_hosts(self):
+        try:
+            import boto3  # noqa: F401
+        except ImportError:
+            self.skipTest("boto3 not installed")
+        env = {
+            "AWS_ACCESS_KEY_ID": "x",
+            "AWS_SECRET_ACCESS_KEY": "y",
+            "AWS_CONFIG_FILE": "/dev/null",
+            "AWS_SHARED_CREDENTIALS_FILE": "/dev/null",
+        }
+        with mock.patch.dict("os.environ", env):
+            r = self.make(None)
+            r.host = "other-staging.example"  # every real request now targets a host the guard refuses
+            with self.assertRaises(RuntimeError):
+                r.s3.head_object(Bucket="fp-real", Key="k")
+
 
 class ReadbackTest(unittest.TestCase):
     def test_classes(self):
@@ -269,29 +383,98 @@ class ReadbackTest(unittest.TestCase):
         self.assertEqual(readback.r2_class("SomethingNew"), "a")
 
     def test_usd_and_judge(self):
-        prices = json.loads((Path(__file__).resolve().parent.parent / "prices.json").read_text())
-        m = {"r2_ops": Counter({("b", "PutObject"): 1_000_000, ("b", "GetObject"): 1_000_000, ("b", "DeleteObject"): 9}),
-             "queues": Counter({("q", "WriteMessage"): 1_000_000})}
+        prices = json.loads(
+            (Path(__file__).resolve().parent.parent / "prices.json").read_text()
+        )
+        m = {
+            "r2_ops": Counter(
+                {
+                    ("b", "PutObject"): 1_000_000,
+                    ("b", "GetObject"): 1_000_000,
+                    ("b", "DeleteObject"): 9,
+                }
+            ),
+            "queues": Counter({("q", "WriteMessage"): 1_000_000}),
+        }
         c = readback.usd(m, prices, 10800 + 1500)
         self.assertAlmostEqual(c["r2_class_a"], 4.5)
         self.assertAlmostEqual(c["r2_class_b"], 0.36)
         self.assertAlmostEqual(c["queues"], 0.4)
         self.assertAlmostEqual(c["pg"], 28.0 / 43800)
-        self.assertEqual(readback.judge(0.1, readback.TARGETS["ingest_usd_per_tb"]), "PASS")
-        self.assertEqual(readback.judge(0.11, readback.TARGETS["ingest_usd_per_tb"]), "FAIL")
+        self.assertEqual(
+            readback.judge(0.1, readback.TARGETS["ingest_usd_per_tb"]), "PASS"
+        )
+        self.assertEqual(
+            readback.judge(0.11, readback.TARGETS["ingest_usd_per_tb"]), "FAIL"
+        )
         self.assertEqual(readback.judge(1, readback.TARGETS["errors"]), "FAIL")
         self.assertEqual(readback.judge(None, readback.TARGETS["errors"]), "n/a")
 
     def test_replay_totals_window(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "ops.jsonl"
-            rows = [{"t": 1000, "kind": "put", "status": "ok", "size": 10},
-                    {"t": 1001, "kind": "get", "status": "ok", "size": 7},
-                    {"t": 1002, "kind": "get", "status": "sha_mismatch", "size": 7},
-                    {"t": 5000, "kind": "put", "status": "ok", "size": 99}]
+            rows = [
+                {"t": 1000, "kind": "put", "status": "ok", "size": 10},
+                {"t": 1001, "kind": "get", "status": "ok", "size": 7},
+                {"t": 1002, "kind": "get", "status": "sha_mismatch", "size": 7},
+                {"t": 5000, "kind": "put", "status": "ok", "size": 99},
+            ]
             p.write_text("\n".join(json.dumps(r) for r in rows) + "\n{cut")
-            c = readback.replay_totals(p, "1970-01-01T00:00:00Z", "1970-01-01T01:00:00Z")
-        self.assertEqual((c["bytes_up"], c["bytes_down"], c["customer_gets"], c["errors"]), (10, 7, 1, 1))
+            c = readback.replay_totals(
+                p, "1970-01-01T00:00:00Z", "1970-01-01T01:00:00Z"
+            )
+        self.assertEqual(
+            (c["bytes_up"], c["bytes_down"], c["customer_gets"], c["errors"]),
+            (10, 7, 1, 1),
+        )
+
+    def report(self, d, summary, meters):
+        ops = Path(d) / "ops.jsonl"
+        ops.write_text(
+            json.dumps({"t": 10, "kind": "put", "status": "ok", "size": 10**9})
+            + "\n"
+            + json.dumps({"t": 11, "kind": "get", "status": "ok", "size": 10**9})
+            + "\n"
+        )
+        sp = Path(d) / "summary.json"
+        sp.write_text(json.dumps(summary))
+        a = types.SimpleNamespace(
+            start="1970-01-01T00:00:00Z",
+            end="1970-01-01T01:00:00Z",
+            ops=str(ops),
+            summary=str(sp),
+            worker="w",
+            safety="s",
+            cache="c",
+            queue_prefix="q-",
+            pg_before=None,
+            pg_after=None,
+            idle_start=None,
+            idle_end=None,
+            out=None,
+            planning_tb_per_day=3.5,
+            prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
+        )
+        with mock.patch.object(readback, "meters", return_value=meters):
+            return readback.report(a)
+
+    def test_report_counts_verify_mismatches_and_refuses_empty_meters(self):
+        good = {
+            "r2_ops": Counter({("s", "PutObject"): 2, ("c", "GetObject"): 1}),
+            "storage": {},
+            "queues": Counter({("q-dlq", "WriteMessage"): 0}),
+            "workers": {"fetch": {"requests": 5, "cpu_ms": 1.0}},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            out = self.report(
+                d, {"errors": 0, "sha_mismatches": 1, "live_bytes": 10**9}, good
+            )
+            self.assertEqual(out["targets"]["errors"]["result"], "FAIL")
+            empty = dict(good, r2_ops=Counter())
+            with self.assertRaises(SystemExit):
+                self.report(
+                    d, {"errors": 0, "sha_mismatches": 0, "live_bytes": 10**9}, empty
+                )
 
 
 if __name__ == "__main__":

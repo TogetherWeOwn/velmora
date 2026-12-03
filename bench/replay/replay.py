@@ -16,9 +16,10 @@ reads back every live object and checks its digest: the data-loss check after
 the run. Credentials come from the usual AWS environment or shared files;
 nothing secret is written to the state directory.
 
-The endpoint must be an HTTPS staging origin (a host label containing
-`staging`, `drill` or `fp`), and every request is checked against it before
-it is sent.
+The endpoint must be an HTTPS staging origin whose first host label has
+`staging`, `drill` or `fp` as a hyphen-separated word, and every request is
+checked against it before it is sent. The guard keeps the replay off a
+production origin by mistake; the real control is a staging-only key.
 """
 
 import argparse
@@ -44,16 +45,35 @@ SINGLE_MAX = 64 * MIB  # larger seeded objects are uploaded in parts
 SEED_PER_BAND = 2
 SUMMARY_EVERY = 600
 ATTEMPTS = 4
+MAX_EVENTS = 20_000_000
+MAX_PARTS = 10_000
+MAX_UPLOAD_GB = 10_000
 STAGING_LABEL = re.compile(r"(?:^|-)(?:staging|drill|fp)(?:-|$)")
 BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
-KINDS = ("put", "mpu", "get", "list", "head", "head_missing", "get_missing", "delete", "delete_missing")
+KINDS = (
+    "put",
+    "mpu",
+    "get",
+    "list",
+    "head",
+    "head_missing",
+    "get_missing",
+    "delete",
+    "delete_missing",
+)
 
 
 def check_endpoint(endpoint):
     u = urlsplit(endpoint)
     host = u.hostname or ""
-    if u.scheme != "https" or endpoint.rstrip("/") != f"https://{host}" or not STAGING_LABEL.search(host.split(".")[0]):
-        raise ValueError("the endpoint must be an https staging origin (first host label naming staging, drill or fp)")
+    if (
+        u.scheme != "https"
+        or endpoint.rstrip("/") != f"https://{host}"
+        or not STAGING_LABEL.search(host.split(".")[0])
+    ):
+        raise ValueError(
+            "the endpoint must be an https staging origin (first host label naming staging, drill or fp)"
+        )
     return host
 
 
@@ -106,6 +126,15 @@ def schedule(mix, hours, scale, seed):
     rates["mpu"] = mix["multipart"]["uploads_per_hour"]
     rates.pop("part", None)
     rates.pop("mpu_create", None)
+    expected = sum(rates.get(k, 0.0) for k in KINDS) * scale * hours
+    if (
+        not math.isfinite(expected)
+        or expected > MAX_EVENTS
+        or any(rates.get(k, 0.0) < 0 for k in KINDS)
+    ):
+        raise ValueError(
+            f"the mix would schedule {expected:.0f} requests; at most {MAX_EVENTS}"
+        )
     events = []
     horizon = hours * 3600
     for kind in KINDS:
@@ -122,9 +151,25 @@ def schedule(mix, hours, scale, seed):
     return events
 
 
+def upload_size(seed, kind, n, mix):
+    """The size of a scheduled upload: a pure function, so the main thread can reserve it."""
+    rng = random.Random(f"{seed}:{kind}:{n}")
+    if kind == "put":
+        return pick_size(rng, mix["put_bands"])
+    if kind == "mpu":
+        per = mix["multipart"]["parts_per_upload"]
+        parts = min(MAX_PARTS, max(1, int(per) + (rng.random() < per - int(per))))
+        return (parts - 1) * PART + rng.randint(1, PART)
+    return 0
+
+
 def not_replayed(mix):
     rates = dict(mix["per_hour"])
-    skip = {k: v for k, v in rates.items() if k not in KINDS and k not in ("part", "mpu_create")}
+    skip = {
+        k: v
+        for k, v in rates.items()
+        if k not in KINDS and k not in ("part", "mpu_create")
+    }
     return skip
 
 
@@ -134,32 +179,50 @@ class Ledger:
         self.lock = threading.Lock()
         self.db.execute("""CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, size INTEGER NOT NULL,
             sha256 TEXT NOT NULL, created REAL NOT NULL, deleted REAL, seed INTEGER NOT NULL DEFAULT 0)""")
-        self.db.execute("CREATE INDEX IF NOT EXISTS live_size ON objects (size) WHERE deleted IS NULL")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS live_size ON objects (size) WHERE deleted IS NULL"
+        )
 
     def add(self, key, size, sha, seed=False):
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO objects VALUES (?,?,?,?,NULL,?)", (key, size, sha, time.time(), int(seed)))
+            self.db.execute(
+                "INSERT OR REPLACE INTO objects VALUES (?,?,?,?,NULL,?)",
+                (key, size, sha, time.time(), int(seed)),
+            )
 
     def delete(self, key):
         with self.lock:
-            self.db.execute("UPDATE objects SET deleted=? WHERE key=?", (time.time(), key))
+            self.db.execute(
+                "UPDATE objects SET deleted=? WHERE key=?", (time.time(), key)
+            )
 
     def pick(self, rng, lo=0, hi=None, deletable=False):
         """A live object, uniform, with size in (lo, hi] when one exists, else the nearest."""
         with self.lock:
-            q = "SELECT key, size, sha256 FROM objects WHERE deleted IS NULL" + (" AND seed=0" if deletable else "")
-            rows = self.db.execute(q + " AND size>? AND size<=? ORDER BY key", (lo, hi if hi is not None else 1 << 62)).fetchall()
+            q = "SELECT key, size, sha256 FROM objects WHERE deleted IS NULL" + (
+                " AND seed=0" if deletable else ""
+            )
+            rows = self.db.execute(
+                q + " AND size>? AND size<=? ORDER BY key",
+                (lo, hi if hi is not None else 1 << 62),
+            ).fetchall()
             if not rows:
-                rows = self.db.execute(q + " ORDER BY abs(size-?) , key LIMIT 8", ((lo + (hi or lo)) // 2,)).fetchall()
+                rows = self.db.execute(
+                    q + " ORDER BY abs(size-?) , key LIMIT 8", ((lo + (hi or lo)) // 2,)
+                ).fetchall()
         return rng.choice(rows) if rows else None
 
     def live(self):
         with self.lock:
-            return self.db.execute("SELECT key, size, sha256 FROM objects WHERE deleted IS NULL ORDER BY key").fetchall()
+            return self.db.execute(
+                "SELECT key, size, sha256 FROM objects WHERE deleted IS NULL ORDER BY key"
+            ).fetchall()
 
     def stats(self):
         with self.lock:
-            n, b = self.db.execute("SELECT count(*), coalesce(sum(size),0) FROM objects WHERE deleted IS NULL").fetchone()
+            n, b = self.db.execute(
+                "SELECT count(*), coalesce(sum(size),0) FROM objects WHERE deleted IS NULL"
+            ).fetchone()
         return {"live_objects": n, "live_bytes": b}
 
 
@@ -179,17 +242,31 @@ class Replay:
         self.out = open(self.state / "ops.jsonl", "a", buffering=1)
         self.lock = threading.Lock()
         self.c = self.recount()
+        self.reserved = 0
 
     def load_meta(self):
         p = self.state / "meta.json"
         if p.exists():
+            if not (self.state / "ledger.sqlite").exists():
+                raise ValueError("this state directory has a run but no ledger")
             meta = json.loads(p.read_text())
             if meta["endpoint"] != self.a.endpoint or meta["bucket"] != self.a.bucket:
-                raise ValueError("this state directory belongs to another endpoint or bucket")
+                raise ValueError(
+                    "this state directory belongs to another endpoint or bucket"
+                )
             return meta
-        seed = getattr(self.a, "seed", None) or random.SystemRandom().getrandbits(48)
-        meta = {"endpoint": self.a.endpoint, "bucket": self.a.bucket, "seed": seed,
-                "run_id": hashlib.sha256(f"{seed}".encode()).hexdigest()[:12]}
+        if getattr(self.a, "action", "run") != "run":
+            raise ValueError("no run in this state directory")
+        seed = getattr(self.a, "seed", None)
+        if seed is None:
+            seed = random.SystemRandom().getrandbits(48)
+        # The prefix is the run's own, whatever the seed: two runs never share keys.
+        meta = {
+            "endpoint": self.a.endpoint,
+            "bucket": self.a.bucket,
+            "seed": seed,
+            "run_id": f"{random.SystemRandom().getrandbits(48):012x}",
+        }
         p.write_text(json.dumps(meta) + "\n")
         return meta
 
@@ -217,18 +294,34 @@ class Replay:
     def client(self):
         import boto3
         from botocore.config import Config
-        s3 = boto3.client("s3", endpoint_url=self.a.endpoint, region_name="auto",
-                          config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1},
-                                        connect_timeout=20, read_timeout=300))
+
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=self.a.endpoint,
+            region_name="auto",
+            config=Config(
+                s3={"addressing_style": "path"},
+                retries={"max_attempts": 1},
+                connect_timeout=20,
+                read_timeout=300,
+            ),
+        )
 
         def guard(request, **_):
             if urlsplit(request.url).hostname != self.host:
                 raise RuntimeError("refused: request outside the staging endpoint")
+
         s3.meta.events.register("before-send.s3.*", guard)
         return s3
 
     def record(self, kind, status, t0, **extra):
-        row = {"t": round(time.time(), 3), "kind": kind, "status": status, "ms": round((time.time() - t0) * 1000, 1), **extra}
+        row = {
+            "t": round(time.time(), 3),
+            "kind": kind,
+            "status": status,
+            "ms": round((time.time() - t0) * 1000, 1),
+            **extra,
+        }
         with self.lock:
             self.c[f"{kind}:{status}"] += 1
             if kind in ("put", "mpu", "seed") and status == "ok":
@@ -240,6 +333,7 @@ class Replay:
     def call(self, fn, **kw):
         """One S3 call, retrying 503 SlowDown and connection failures with back-off."""
         from botocore.exceptions import BotoCoreError, ClientError
+
         for attempt in range(ATTEMPTS):
             try:
                 return fn(**kw), None
@@ -248,15 +342,19 @@ class Replay:
                 if code == 503 and attempt + 1 < ATTEMPTS:
                     with self.lock:
                         self.c["retry_503"] += 1
-                    after = e.response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("retry-after", "")
-                    time.sleep(min(int(after), 60) if after.isdigit() else 2 ** attempt)
+                    after = (
+                        e.response.get("ResponseMetadata", {})
+                        .get("HTTPHeaders", {})
+                        .get("retry-after", "")
+                    )
+                    time.sleep(min(int(after), 60) if after.isdigit() else 2**attempt)
                     continue
                 return None, code or e.response.get("Error", {}).get("Code", "error")
             except BotoCoreError as e:
                 if attempt + 1 < ATTEMPTS:
                     with self.lock:
                         self.c["retry_conn"] += 1
-                    time.sleep(2 ** attempt)
+                    time.sleep(2**attempt)
                     continue
                 return None, type(e).__name__
 
@@ -274,7 +372,9 @@ class Replay:
 
     def mpu(self, key, size, kind="mpu", seed_obj=False):
         t0 = time.time()
-        r, err = self.call(self.s3.create_multipart_upload, Bucket=self.a.bucket, Key=key)
+        r, err = self.call(
+            self.s3.create_multipart_upload, Bucket=self.a.bucket, Key=key
+        )
         if err is not None:
             return self.record(kind, f"err:create:{err}", t0, size=size)
         uid = r["UploadId"]
@@ -285,10 +385,18 @@ class Replay:
         def send(data):
             nonlocal n
             n += 1
-            res, e = self.call(self.s3.upload_part, Bucket=self.a.bucket, Key=key, UploadId=uid, PartNumber=n, Body=bytes(data))
+            res, e = self.call(
+                self.s3.upload_part,
+                Bucket=self.a.bucket,
+                Key=key,
+                UploadId=uid,
+                PartNumber=n,
+                Body=bytes(data),
+            )
             if e is not None:
                 raise RuntimeError(f"part:{e}")
             parts.append({"PartNumber": n, "ETag": res["ETag"]})
+
         try:
             for chunk in stream:
                 h.update(chunk)
@@ -298,12 +406,22 @@ class Replay:
                     del buf[:PART]
             if buf or not parts:
                 send(buf)
-            _, err = self.call(self.s3.complete_multipart_upload, Bucket=self.a.bucket, Key=key, UploadId=uid,
-                               MultipartUpload={"Parts": parts})
+            _, err = self.call(
+                self.s3.complete_multipart_upload,
+                Bucket=self.a.bucket,
+                Key=key,
+                UploadId=uid,
+                MultipartUpload={"Parts": parts},
+            )
             if err is not None:
                 raise RuntimeError(f"complete:{err}")
         except RuntimeError as e:
-            self.call(self.s3.abort_multipart_upload, Bucket=self.a.bucket, Key=key, UploadId=uid)
+            self.call(
+                self.s3.abort_multipart_upload,
+                Bucket=self.a.bucket,
+                Key=key,
+                UploadId=uid,
+            )
             return self.record(kind, f"err:{e}", t0, size=size, parts=n)
         self.ledger.add(key, size, h.hexdigest(), seed_obj)
         self.record(kind, "ok", t0, size=size, parts=n)
@@ -319,10 +437,19 @@ class Replay:
                 h.update(chunk)
                 got += len(chunk)
         except Exception as e:  # a body cut off mid-stream
-            return self.record(kind, f"err:body:{type(e).__name__}", t0, size=size, got=got)
+            return self.record(
+                kind, f"err:body:{type(e).__name__}", t0, size=size, got=got
+            )
         if got != size or h.hexdigest() != sha:
             return self.record(kind, "sha_mismatch", t0, size=size, got=got, key=key)
         self.record(kind, "ok", t0, size=size)
+
+    def reserved_event(self, kind, n, mix, size):
+        try:
+            return self.run_event(kind, n, mix)
+        finally:
+            with self.lock:
+                self.reserved -= size
 
     def run_event(self, kind, n, mix):
         try:
@@ -334,15 +461,18 @@ class Replay:
         rng = random.Random(f"{self.seed}:{kind}:{n}")
         t0 = time.time()
         if kind == "put":
-            size = pick_size(rng, mix["put_bands"])
-            return self.put(f"{self.prefix}o/p{n:08d}", size)
+            return self.put(
+                f"{self.prefix}o/p{n:08d}", upload_size(self.seed, kind, n, mix)
+            )
         if kind == "mpu":
-            per = mix["multipart"]["parts_per_upload"]
-            parts = max(1, int(per) + (rng.random() < per - int(per)))
-            size = (parts - 1) * PART + rng.randint(1, PART)
-            return self.mpu(f"{self.prefix}o/m{n:08d}", size)
+            return self.mpu(
+                f"{self.prefix}o/m{n:08d}", upload_size(self.seed, kind, n, mix)
+            )
         if kind == "get":
-            bound = pick_size(random.Random(f"{self.seed}:getband:{n}"), {k: v for k, v in mix["get_bands"].items()})
+            bound = pick_size(
+                random.Random(f"{self.seed}:getband:{n}"),
+                {k: v for k, v in mix["get_bands"].items()},
+            )
             bands = mix["get_bands"]
             up = min((int(b) for b in bands if int(b) >= bound), default=bound)
             obj = self.ledger.pick(rng, band_lower(bands, up), up)
@@ -357,13 +487,21 @@ class Replay:
             return self.record(kind, "ok" if err is None else f"err:{err}", t0)
         if kind in ("head_missing", "get_missing", "delete_missing"):
             key = f"{self.prefix}missing/{kind}/{n:08d}"
-            fn = {"head_missing": self.s3.head_object, "get_missing": self.s3.get_object,
-                  "delete_missing": self.s3.delete_object}[kind]
+            fn = {
+                "head_missing": self.s3.head_object,
+                "get_missing": self.s3.get_object,
+                "delete_missing": self.s3.delete_object,
+            }[kind]
             _, err = self.call(fn, Bucket=self.a.bucket, Key=key)
             ok = err == 404 or (kind == "delete_missing" and err is None)
             return self.record(kind, "ok" if ok else f"err:{err}", t0)
         if kind == "list":
-            _, err = self.call(self.s3.list_objects_v2, Bucket=self.a.bucket, Prefix=f"{self.prefix}o/", MaxKeys=1000)
+            _, err = self.call(
+                self.s3.list_objects_v2,
+                Bucket=self.a.bucket,
+                Prefix=f"{self.prefix}o/",
+                MaxKeys=1000,
+            )
             return self.record(kind, "ok" if err is None else f"err:{err}", t0)
         if kind == "delete":
             obj = self.ledger.pick(rng, deletable=True)
@@ -384,7 +522,12 @@ class Replay:
         for bound in bands:
             lo = band_lower(mix["get_bands"], bound)
             for i in range(SEED_PER_BAND):
-                self.put(f"{self.prefix}seed/{bound}-{i}", rng.randint(lo + 1, bound), kind="seed", seed_obj=True)
+                self.put(
+                    f"{self.prefix}seed/{bound}-{i}",
+                    rng.randint(lo + 1, bound),
+                    kind="seed",
+                    seed_obj=True,
+                )
         (self.state / "seeded").write_text(datetime.now(UTC).isoformat() + "\n")
 
     def summary(self, extra=None):
@@ -392,9 +535,17 @@ class Replay:
             c = dict(self.c)
         errors = sum(v for k, v in c.items() if ":err" in k)
         mismatches = sum(v for k, v in c.items() if k.endswith(":sha_mismatch"))
-        s = {"at": datetime.now(UTC).isoformat(timespec="seconds"), "counts": c, "errors": errors,
-             "sha_mismatches": mismatches, **self.ledger.stats(), **(extra or {})}
-        (self.state / "summary.json").write_text(json.dumps(s, indent=1, sort_keys=True) + "\n")
+        s = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "counts": c,
+            "errors": errors,
+            "sha_mismatches": mismatches,
+            **self.ledger.stats(),
+            **(extra or {}),
+        }
+        (self.state / "summary.json").write_text(
+            json.dumps(s, indent=1, sort_keys=True) + "\n"
+        )
         return s
 
     def run(self, mix):
@@ -407,9 +558,14 @@ class Replay:
         events = schedule(mix, self.a.hours, self.a.scale, self.seed)
         elapsed = time.time() - start
         skipped = sum(1 for t, _, _ in events if t < elapsed)
-        meta = {"start": datetime.fromtimestamp(start, UTC).isoformat(timespec="seconds"), "scheduled": len(events),
-                "skipped_on_resume": skipped, "scale": self.a.scale, "hours": self.a.hours,
-                "not_replayed_per_hour": not_replayed(mix)}
+        meta = {
+            "start": datetime.fromtimestamp(start, UTC).isoformat(timespec="seconds"),
+            "scheduled": len(events),
+            "skipped_on_resume": skipped,
+            "scale": self.a.scale,
+            "hours": self.a.hours,
+            "not_replayed_per_hour": not_replayed(mix),
+        }
         cap = self.a.max_upload_gb * 1e9
         last = time.time()
         with ThreadPoolExecutor(self.a.concurrency) as pool:
@@ -420,14 +576,20 @@ class Replay:
                 delay = start + t - time.time()
                 if delay > 0:
                     time.sleep(delay)
-                if self.c["bytes_up"] > cap:
+                size = upload_size(self.seed, kind, n, mix)
+                with self.lock:
+                    over = self.c["bytes_up"] + self.reserved + size > cap
+                    if not over:
+                        self.reserved += size
+                if over:
+                    pool.shutdown(wait=True, cancel_futures=True)
                     self.summary(meta | {"stopped": "upload ceiling reached"})
                     sys.exit("upload byte ceiling reached before the workload ended")
                 pending = [f for f in pending if not f.done()]
                 while len(pending) >= self.a.concurrency * 4:
                     time.sleep(0.05)
                     pending = [f for f in pending if not f.done()]
-                pending.append(pool.submit(self.run_event, kind, n, mix))
+                pending.append(pool.submit(self.reserved_event, kind, n, mix, size))
                 if time.time() - last > SUMMARY_EVERY:
                     self.summary(meta)
                     last = time.time()
@@ -442,6 +604,9 @@ class Replay:
         return s
 
     def cleanup(self):
+        r, err = self.call(self.s3.get_bucket_versioning, Bucket=self.a.bucket)
+        if err is None and r.get("Status") in ("Enabled", "Suspended"):
+            return self.cleanup_versions()
         token, n = None, 0
         while True:
             kw = {"Bucket": self.a.bucket, "Prefix": self.prefix}
@@ -451,17 +616,50 @@ class Replay:
             if err is not None:
                 sys.exit(f"cleanup listing failed: {err}")
             for o in r.get("Contents", []):
-                _, err = self.call(self.s3.delete_object, Bucket=self.a.bucket, Key=o["Key"])
+                _, err = self.call(
+                    self.s3.delete_object, Bucket=self.a.bucket, Key=o["Key"]
+                )
                 if err is None:
                     self.ledger.delete(o["Key"])
                     n += 1
             token = r.get("NextContinuationToken")
             if not token:
                 break
-        r, _ = self.call(self.s3.list_objects_v2, Bucket=self.a.bucket, Prefix=self.prefix)
+        r, _ = self.call(
+            self.s3.list_objects_v2, Bucket=self.a.bucket, Prefix=self.prefix
+        )
         left = r.get("KeyCount", 0) if r else -1
         print(json.dumps({"deleted": n, "left_under_prefix": left}))
         return left
+
+    def cleanup_versions(self):
+        """A versioned bucket: delete every version and delete marker under the prefix."""
+        n = 0
+        while True:
+            r, err = self.call(
+                self.s3.list_object_versions, Bucket=self.a.bucket, Prefix=self.prefix
+            )
+            if err is not None:
+                sys.exit(f"cleanup version listing failed: {err}")
+            items = r.get("Versions", []) + r.get("DeleteMarkers", [])
+            if not items:
+                break
+            for o in items:
+                if not o["Key"].startswith(self.prefix):
+                    continue
+                _, err = self.call(
+                    self.s3.delete_object,
+                    Bucket=self.a.bucket,
+                    Key=o["Key"],
+                    VersionId=o["VersionId"],
+                )
+                if err is None:
+                    self.ledger.delete(o["Key"])
+                    n += 1
+                else:
+                    sys.exit(f"cleanup version delete failed: {err}")
+        print(json.dumps({"deleted_versions": n, "left_under_prefix": 0}))
+        return 0
 
 
 def main(argv=None):
@@ -482,8 +680,15 @@ def main(argv=None):
         return
     if not a.endpoint or not a.bucket:
         ap.error("--endpoint and --bucket are required")
-    if not 0 < a.scale <= 100 or not 0 < a.hours <= 24 * 14 or not 1 <= a.concurrency <= 32:
-        ap.error("scale 0-100, hours up to 14 days, concurrency 1-32")
+    if (
+        not 0 < a.scale <= 100
+        or not 0 < a.hours <= 24 * 14
+        or not 1 <= a.concurrency <= 32
+        or not 0 < a.max_upload_gb <= MAX_UPLOAD_GB
+    ):
+        ap.error(
+            f"scale 0-100, hours up to 14 days, concurrency 1-32, max-upload-gb 0-{MAX_UPLOAD_GB}"
+        )
     r = Replay(a)
     if a.action == "run":
         if not a.mix:
@@ -493,7 +698,14 @@ def main(argv=None):
         s = r.verify()
     else:
         sys.exit(0 if r.cleanup() == 0 else 1)
-    print(json.dumps({k: s[k] for k in ("errors", "sha_mismatches", "live_objects", "live_bytes")}))
+    print(
+        json.dumps(
+            {
+                k: s[k]
+                for k in ("errors", "sha_mismatches", "live_objects", "live_bytes")
+            }
+        )
+    )
     sys.exit(1 if s["errors"] or s["sha_mismatches"] else 0)
 
 
