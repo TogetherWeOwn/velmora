@@ -1660,8 +1660,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         ProviderSession::close_all(core::mem::take(&mut self.sessions)).await;
     }
 
-    /// Waits for work between reads, such as the catalogue lookups before
-    /// the next extent is read. Sessions still open from the extent
+    /// Waits for a catalogue lookup between reads, such as those before
+    /// the next extent is read. Only for a lookup that may be parked:
+    /// never for one that ends sessions. Sessions still open from the extent
     /// before are ended before they outlive their slots
     /// ([`Self::idle_ms`]), including when both finish on the same poll.
     async fn between_reads<F: core::future::Future>(&mut self, f: F) -> F::Output {
@@ -2523,7 +2524,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        self.between_reads(ProviderSession::close_all(gone)).await;
+        // Not through `between_reads`: parking a QUIT in flight to end the
+        // kept sessions could keep the detached one open longer.
+        ProviderSession::close_all(gone).await;
 
         let mut desk = Desk {
             drill,
