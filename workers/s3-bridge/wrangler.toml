@@ -119,9 +119,9 @@ VERIFY_MODE = "body"
 # replies on one connection, per provider: comma-separated "id" and depth
 # pairs joined by an equals sign, with * for every provider not named and a
 # depth from 1 to 8. Unset or 1: one command per reply. A provider's BODY
-# reply waits about 260 ms whatever the article size (production job
-# points, 2026-11), so a 24-article extent read one by one spends most of
-# its verify job waiting. Only a provider with no
+# reply takes about the same time whatever the article size (production
+# job points, 2026-11), so a 24-article extent read one by one spends most
+# of its verify job waiting. Only a provider with no
 # strike on record is pipelined: a failed pipeline is one strike, and its
 # reads go one by one until a good session clears it. To stop pipelining
 # on one provider, give it 1.

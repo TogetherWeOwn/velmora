@@ -1716,9 +1716,12 @@ no provider fails the Worker's start.
   start otherwise.
 - The release rule, the lease checks between pipelines and the per-call
   timeout do not change. A pipeline of `n` articles is one call.
-- To measure it, divide `double8` (wire ms) by `double12` (articles) of
-  `job.v1` verify points with outcome `ok`: about 260 ms per article
-  read one by one (2026-11).
+- To measure it, take `job.v1` verify points with outcome `ok` and at
+  least 8 MB of extent bytes, and divide `double2` (bytes) by `double3`
+  (attempt ms): read one by one, the p50 was 1.42 MiB/s per attempt
+  (2026-11, 16 MiB extents). `double8` (wire ms) is not comparable: it
+  also counts `STAT` and size commands, and a pipeline's checks of the
+  payload run inside its wire time.
 - To stop pipelining on a provider, set its depth to 1 and deploy. A
   provider strike during the release watch rolls the Worker back.
 

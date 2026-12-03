@@ -368,7 +368,20 @@ async fn light_passes_without_the_parity_articles_release_nothing() {
 /// full reads, and nothing is released while it stays so.
 #[tokio::test]
 async fn a_corrupt_parity_article_in_the_sample_releases_nothing() {
-    let rig = rig_of(Check::LightSampled, true).await;
+    corrupt_parity_in_the_sample_releases_nothing(false).await;
+}
+
+#[tokio::test]
+async fn a_corrupt_parity_article_read_in_a_pipeline_releases_nothing() {
+    corrupt_parity_in_the_sample_releases_nothing(true).await;
+}
+
+async fn corrupt_parity_in_the_sample_releases_nothing(pipelined: bool) {
+    let mut rig = rig_of(Check::LightSampled, true).await;
+    if pipelined {
+        rig.bridge.nntp.pipeline_bodies.set(true);
+        rig.bridge.cfg.verify.body_pipeline = vec![(None, VERIFY_BODY_BATCH)];
+    }
     let s = rig.seed(41, &marked_plaintext(TEN)).await;
     // The addendum is stored by a first job that cannot post; another
     // payload is then planted under the id of a parity article.
@@ -406,6 +419,8 @@ async fn a_corrupt_parity_article_in_the_sample_releases_nothing() {
         assert!(rig.try_claim(&s, OutboxStage::Release).await.is_none());
         assert!(rig.held(&s));
     }
+    // The pipelined run really read the sample in pipelines.
+    assert_eq!(events().contains(&"body_many"), pipelined);
     let rows = rig.bridge.catalog.verifications(&s.extent);
     let corrupt = |v: &VerificationRow| {
         v.backbone == name
