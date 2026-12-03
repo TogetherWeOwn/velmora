@@ -144,7 +144,7 @@ class TeardownTest(unittest.TestCase):
 
             def flaky():
                 answer = next(answers)
-                if isinstance(answer, Exception):
+                if isinstance(answer, BaseException):
                     raise answer
                 return answer
             cf.ids_named = lambda kind, name: []
