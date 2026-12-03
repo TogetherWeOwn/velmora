@@ -1639,3 +1639,46 @@ async fn overlap_leaves_a_round_with_a_struck_provider_in_order() {
         [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
     );
 }
+
+/// A later backbone with no free slot is not waited for ahead of the
+/// round: an article missing on the first backbone settles at once, as
+/// in order, and the busy backbone is never asked.
+#[tokio::test]
+async fn overlap_does_not_wait_for_a_busy_later_backbone() {
+    use velmora_bridge::ports::{Catalog, PermitClass};
+    let rig = overlap_rig(0, true).await;
+    let (s, plan) = rig.on_two(36).await;
+    rig.servers[0].hide(&plan[1].message_id).await;
+    let now = rig.bridge.clock.now();
+    let p1 = rig
+        .bridge
+        .cfg
+        .providers
+        .iter()
+        .find(|p| p.id == "p1")
+        .unwrap()
+        .clone();
+    let mut held = Vec::new();
+    for n in 0..p1.max_conns {
+        let holder = format!("busy:{n}");
+        if let Some(permit) = rig
+            .bridge
+            .catalog
+            .acquire_permit(&p1, PermitClass::Background, &holder, now)
+            .await
+            .unwrap()
+        {
+            held.push(permit);
+        }
+    }
+    assert!(!held.is_empty());
+    let dialed = rig.bridge.nntp.connects_to("p1");
+    let started = rig.bridge.clock.now();
+    assert_eq!(
+        retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+        MISSING_BACKOFF_SECS[0]
+    );
+    assert_eq!(rig.bridge.nntp.connects_to("p1"), dialed);
+    assert!(rig.bridge.clock.now().0 - started.0 < 2_000);
+    assert!(rig.checks(&s).is_empty());
+}

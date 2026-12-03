@@ -604,6 +604,21 @@ where
         providers: &[&'p ProviderConfig],
         kind: VerifyKind,
     ) -> Staged<(&'p ProviderConfig, ReadTally)> {
+        self.read_backbone_or_wait(lease, plan, providers, kind, true)
+            .await
+    }
+
+    /// [`Self::read_backbone`]; without `wait` a backbone with no free
+    /// slot ends at once with [`Stop::NoPermit`] instead of waiting for
+    /// one.
+    async fn read_backbone_or_wait<'p>(
+        &self,
+        lease: &Lease,
+        plan: &[ArticleRow],
+        providers: &[&'p ProviderConfig],
+        kind: VerifyKind,
+        wait: bool,
+    ) -> Staged<(&'p ProviderConfig, ReadTally)> {
         let holder = job_holder(lease);
         let rows: Vec<&ArticleRow> = plan.iter().collect();
         let together = self.cfg.verify.mode == VerifyMode::Light;
@@ -683,6 +698,9 @@ where
             }
             if refused {
                 return Err(Stop::Refused);
+            }
+            if !wait {
+                return Err(Stop::NoPermit);
             }
             // No slot on this backbone. It is waited for under the claim
             // for a bounded time ([`crate::jobs::SLOT_WAIT_MS`]): the
@@ -1171,11 +1189,16 @@ where
         }
         let began = self.clock.now();
         let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);
-        crate::trace::job_note(|t| t.ask(began, wanted));
+        crate::trace::job_note(|t| t.wanted = t.wanted.max(wanted));
         let reads = groups
             .iter()
             .zip(&kinds)
-            .map(|((_, providers), kind)| self.read_backbone(lease, &plan.rows, providers, *kind));
+            .enumerate()
+            .map(|(index, ((_, providers), kind))| {
+                // Only the first backbone waits for a slot: the round in
+                // order reads one that had none when it gets there.
+                self.read_backbone_or_wait(lease, &plan.rows, providers, *kind, index == 0)
+            });
         // Every read runs to its end: one dropped halfway would leave its
         // slot to expire instead of giving it back.
         let reads = join_all(reads).await;
@@ -1223,7 +1246,10 @@ where
                 true => lease.cursor,
                 false => index as u32 * CURSOR_STEPS,
             };
-            let (kind, began, read) = match overlapped.next() {
+            let ahead = overlapped
+                .next()
+                .filter(|(_, _, read)| index == first || !matches!(read, Err(Stop::NoPermit)));
+            let (kind, began, read) = match ahead {
                 Some((kind, began, read)) => (kind, began, read),
                 None => {
                     let kind = self
