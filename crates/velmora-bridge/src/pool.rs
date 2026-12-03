@@ -88,6 +88,16 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// Whether a background job could read from `candidates` now and no
+    /// health change of theirs is pending: none of the enabled ones has
+    /// a strike or a cooldown on record since its last good session, and
+    /// one of them has a free slot.
+    pub(crate) fn idle_and_healthy(&self, candidates: &[&ProviderConfig]) -> bool {
+        let enabled = || candidates.iter().filter(|p| p.enabled);
+        enabled().all(|p| self.state(&p.id).is_none_or(ProviderLoad::healthy))
+            && enabled().any(|p| self.free(p, PermitClass::Background) > 0)
+    }
+
     /// The enabled providers among `candidates` that are not cooling, in
     /// the order a caller of `class` should try them.
     pub(crate) fn order<'c>(

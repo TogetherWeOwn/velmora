@@ -141,6 +141,9 @@
 //! backbones. An addendum that cannot be read fails the job, and nothing
 //! is released.
 
+use core::cell::RefCell;
+
+use futures_util::future::join_all;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -149,7 +152,8 @@ use zeroize::Zeroizing;
 
 use crate::config::VerifyMode;
 use crate::fetch::{
-    ask_articles_together, job_holder, read_articles, stat_articles, ProviderSession, ReadTally,
+    ask_articles_together, job_holder, read_articles, report_health, stat_articles, Health,
+    ProviderSession, ReadTally,
 };
 use crate::parity::ParityPlan;
 use crate::pool::Pool;
@@ -269,6 +273,18 @@ pub fn sample_backbone(kek: &KekBytes, extent: &ExtentId, backbones: usize) -> u
     (draw_word(&sample_draw(kek, extent), 8) % count) as usize
 }
 
+/// A read of a backbone made ahead of the round ([`VERIFY_OVERLAP`]):
+/// the kind it asked for, the time before its first question, its result,
+/// and the health of its sessions, not reported yet.
+///
+/// [`VERIFY_OVERLAP`]: crate::config::VerifyConfig::overlap
+struct Overlapped<'p> {
+    kind: VerifyKind,
+    began: UnixMs,
+    read: Staged<(&'p ProviderConfig, ReadTally)>,
+    health: Vec<(&'p str, Health)>,
+}
+
 /// What the light check asks for one extent.
 struct Light {
     /// The extent is in the sample.
@@ -325,6 +341,24 @@ pub(crate) fn release_backbones(
         }
     }
     groups
+}
+
+/// Whether two backbones of `groups` have providers in one connection
+/// pool (`pool`). Their reads would compete for its slots if asked at
+/// once, where one after the other each finds the slot the other gave
+/// back: such a round is not overlapped.
+fn shares_a_pool(groups: &[(String, Vec<&ProviderConfig>)]) -> bool {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for (index, (_, providers)) in groups.iter().enumerate() {
+        for pool in providers.iter().filter_map(|p| p.pool.as_deref()) {
+            match seen.iter().find(|(name, _)| *name == pool) {
+                Some((_, at)) if *at != index => return true,
+                Some(_) => {}
+                None => seen.push((pool, index)),
+            }
+        }
+    }
+    false
 }
 
 /// The labels of [`release_backbones`].
@@ -585,6 +619,24 @@ where
         providers: &[&'p ProviderConfig],
         kind: VerifyKind,
     ) -> Staged<(&'p ProviderConfig, ReadTally)> {
+        self.read_backbone_or_wait(lease, plan, providers, kind, true, None)
+            .await
+    }
+
+    /// [`Self::read_backbone`]; without `wait` a backbone with no free
+    /// slot ends at once with [`Stop::NoPermit`] instead of waiting for
+    /// one. With `deferred` the health of each session is put there
+    /// instead of being reported: the caller reports it only if it takes
+    /// the read ([`report_deferred`]).
+    async fn read_backbone_or_wait<'p>(
+        &self,
+        lease: &Lease,
+        plan: &[ArticleRow],
+        providers: &[&'p ProviderConfig],
+        kind: VerifyKind,
+        wait: bool,
+        deferred: Option<&RefCell<Vec<(&'p str, Health)>>>,
+    ) -> Staged<(&'p ProviderConfig, ReadTally)> {
         let holder = job_holder(lease);
         let rows: Vec<&ArticleRow> = plan.iter().collect();
         let together = self.cfg.verify.mode == VerifyMode::Light;
@@ -654,7 +706,13 @@ where
                         ask_articles_together(&mut session, Some(lease), &rows, how).await
                     }
                 };
-                session.close().await;
+                match deferred {
+                    Some(deferred) => {
+                        let health = session.finish().await;
+                        deferred.borrow_mut().push((provider.id.as_str(), health));
+                    }
+                    None => session.close().await,
+                }
                 match tally {
                     // The provider refused the account: the next one of the
                     // backbone is asked.
@@ -664,6 +722,9 @@ where
             }
             if refused {
                 return Err(Stop::Refused);
+            }
+            if !wait {
+                return Err(Stop::NoPermit);
             }
             // No slot on this backbone. It is waited for under the claim
             // for a bounded time ([`crate::jobs::SLOT_WAIT_MS`]): the
@@ -1045,6 +1106,152 @@ where
         Ok(named.all(|(_, name)| failed(name)))
     }
 
+    /// How the backbone `name` at `index` is checked in this round.
+    ///
+    /// `BODY` until a backbone before this one has passed it, and `BODY`
+    /// again on a backbone whose last full read failed: the release takes
+    /// no `STAT` answer from it until it has passed one, so `STAT` here
+    /// would send the extent round for ever.
+    #[allow(clippy::too_many_arguments)]
+    async fn backbone_kind(
+        &self,
+        extent: &ExtentRow,
+        plan: &Posted,
+        labels: &[String],
+        index: usize,
+        name: &str,
+        providers: &[&ProviderConfig],
+        light: Option<&Light>,
+    ) -> Staged<VerifyKind> {
+        let Some(light) = light else {
+            if index > 0 {
+                let status = self.catalog.backbone_status(&extent.id).await?;
+                let full = |s: &BackboneStatus| {
+                    s.counts && s.kind.is_full() && labels[..index].contains(&label(&s.backbone))
+                };
+                if status.iter().any(full)
+                    && !self.full_read_failed(extent, name, plan.total()).await?
+                {
+                    return Ok(VerifyKind::Stat);
+                }
+            }
+            return Ok(VerifyKind::Body);
+        };
+        // The light check: a full read only where the last check of the
+        // bytes failed, where the backbone is under full reads, and for
+        // the sample; the size or `STAT` else.
+        Ok(
+            if self.full_read_failed(extent, name, plan.total()).await? {
+                VerifyKind::Body
+            } else if light.names(index, name)
+                || (light.need_full() && self.full_read_owed(extent, labels, light).await?)
+            {
+                VerifyKind::Sampled
+            } else if self.has_size_command(providers) {
+                VerifyKind::Size
+            } else {
+                VerifyKind::Stat
+            },
+        )
+    }
+
+    /// The reads of a round asked of every backbone at once
+    /// (`VERIFY_OVERLAP`), each with its kind and the time before the
+    /// first question; empty when the round reads one backbone after the
+    /// other.
+    ///
+    /// Only a `light` round that needs no full read and starts at the
+    /// first backbone is overlapped, when every later backbone has a
+    /// healthy provider with a free slot. There the kind of each backbone
+    /// depends on nothing an earlier backbone of the round records: a
+    /// full read is asked for only when one failed before, and then the
+    /// round runs in order. A read whose answer the round does not reach
+    /// (an earlier backbone stopped it) is not recorded, as if it had not
+    /// been made.
+    async fn overlapped_reads<'p>(
+        &self,
+        lease: &Lease,
+        extent: &ExtentRow,
+        plan: &Posted,
+        groups: &'p [(String, Vec<&'p ProviderConfig>)],
+        first: usize,
+        light: Option<&Light>,
+    ) -> Vec<Overlapped<'p>> {
+        let overlap =
+            self.cfg.verify.overlap && first == 0 && groups.len() > 1 && !shares_a_pool(groups);
+        let Some(light) = light.filter(|l| overlap && !l.need_full()) else {
+            return Vec::new();
+        };
+        let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
+        let mut kinds = Vec::with_capacity(groups.len());
+        for (index, (name, providers)) in groups.iter().enumerate() {
+            // A catalogue error here runs the round in order, which asks
+            // for this backbone's kind only once the ones before it are
+            // on record.
+            let kind = self
+                .backbone_kind(extent, plan, &labels, index, name, providers, Some(light))
+                .await;
+            match kind {
+                Ok(kind) if !kind.is_full() => kinds.push(kind),
+                _ => return Vec::new(),
+            }
+        }
+        // A backbone after the first is asked ahead of the round only
+        // where that asks nothing of a provider the round in order would
+        // not: no strike or cooldown that a failure of the read would
+        // add to, and a slot free now, so that the first backbone's
+        // answer is not kept waiting for one.
+        let now = self.clock.now();
+        let Ok(pool) = Pool::load(&self.catalog, &self.cfg.providers, now).await else {
+            return Vec::new();
+        };
+        if !groups[1..]
+            .iter()
+            .all(|(_, providers)| pool.idle_and_healthy(providers))
+        {
+            return Vec::new();
+        }
+        let began = self.clock.now();
+        let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);
+        crate::trace::job_note(|t| t.wanted = t.wanted.max(wanted));
+        // The health of a later backbone's sessions is reported only when
+        // the round in order takes its read: a read the round does not
+        // reach leaves no strike, as if it had not been made.
+        let deferred: Vec<RefCell<Vec<(&'p str, Health)>>> =
+            groups.iter().map(|_| RefCell::new(Vec::new())).collect();
+        let reads = groups
+            .iter()
+            .zip(&kinds)
+            .enumerate()
+            .map(|(index, ((_, providers), kind))| {
+                // Only the first backbone waits for a slot: the round in
+                // order reads one that had none when it gets there.
+                let later = (index > 0).then(|| &deferred[index]);
+                self.read_backbone_or_wait(lease, &plan.rows, providers, *kind, index == 0, later)
+            });
+        // Every read runs to its end: one dropped halfway would leave its
+        // slot to expire instead of giving it back.
+        let reads = join_all(reads).await;
+        kinds
+            .into_iter()
+            .zip(reads)
+            .zip(deferred)
+            .map(|((kind, read), health)| Overlapped {
+                kind,
+                began,
+                read,
+                health: health.into_inner(),
+            })
+            .collect()
+    }
+
+    /// Reports the health a read of [`Self::overlapped_reads`] put off.
+    async fn report_deferred(&self, health: Vec<(&str, Health)>) {
+        for (id, health) in health {
+            report_health(&self.catalog, &self.clock, id, health).await;
+        }
+    }
+
     /// `reached` is the resume point the job has got to and the row does
     /// not say yet: `Some` once a backbone has its result and until a
     /// write stores a resume point or the reads are over. The caller
@@ -1067,6 +1274,13 @@ where
         // before its first question to the provider: a check counts as
         // made after the minimum age only if all of it was.
         let mut seen: Vec<(UnixMs, VerificationRow)> = Vec::new();
+        // Under `VERIFY_OVERLAP` every backbone of a round that asks only
+        // for presence or size is asked at once, and the answers are taken
+        // below in backbone order, as if they had come one after the other.
+        let mut overlapped = self
+            .overlapped_reads(lease, extent, &plan, &groups, first, light.as_ref())
+            .await
+            .into_iter();
 
         for (index, (name, providers)) in groups.iter().enumerate().skip(first) {
             // The retries used count for the backbone the row names;
@@ -1075,46 +1289,40 @@ where
                 true => lease.cursor,
                 false => index as u32 * CURSOR_STEPS,
             };
-            // `BODY` until a backbone before this one has passed it, and
-            // `BODY` again on a backbone whose last full read failed: the
-            // release takes no `STAT` answer from it until it has passed
-            // one, so `STAT` here would send the extent round for ever.
-            let mut kind = VerifyKind::Body;
-            if let Some(light) = &light {
-                // The light check: a full read only where the last check
-                // of the bytes failed, where the backbone is under full
-                // reads, and for the sample; the size or `STAT` else.
-                kind = if self.full_read_failed(extent, name, plan.total()).await? {
-                    VerifyKind::Body
-                } else if light.names(index, name)
-                    || (need_full && self.full_read_owed(extent, &labels, light).await?)
-                {
-                    VerifyKind::Sampled
-                } else if self.has_size_command(providers) {
-                    VerifyKind::Size
-                } else {
-                    VerifyKind::Stat
-                };
-            } else if index > 0 {
-                let status = self.catalog.backbone_status(&extent.id).await?;
-                let full = |s: &BackboneStatus| {
-                    s.counts && s.kind.is_full() && labels[..index].contains(&label(&s.backbone))
-                };
-                if status.iter().any(full)
-                    && !self.full_read_failed(extent, name, plan.total()).await?
-                {
-                    kind = VerifyKind::Stat;
+            // A later read that found no slot is read again here, in
+            // order; its own health stays unreported, as the read was
+            // not taken.
+            let ahead = overlapped
+                .next()
+                .filter(|o| index == first || !matches!(o.read, Err(Stop::NoPermit)));
+            let (kind, began, read) = match ahead {
+                Some(o) => {
+                    self.report_deferred(o.health).await;
+                    (o.kind, o.began, o.read)
                 }
-            }
+                None => {
+                    let kind = self
+                        .backbone_kind(
+                            extent,
+                            &plan,
+                            &labels,
+                            index,
+                            name,
+                            providers,
+                            light.as_ref(),
+                        )
+                        .await?;
+                    let began = self.clock.now();
+                    let read = self.read_backbone(lease, &plan.rows, providers, kind).await;
+                    (kind, began, read)
+                }
+            };
             // Under the light check a full read that fails may raise the
             // backbone to full reads, once for this extent and plan
             // ([`Self::sample_failed`]).
             let watched = light.is_some() && kind.is_full();
             let mut asked = false;
-            let began = self.clock.now();
-            let (provider, mut tally) = self
-                .read_backbone(lease, &plan.rows, providers, kind)
-                .await?;
+            let (provider, mut tally) = read?;
             if watched && result_of(&tally) == VerifyResult::Missing {
                 // Before the waits for a missing article, which may take
                 // hours: a provider that says with `STAT` it has what it

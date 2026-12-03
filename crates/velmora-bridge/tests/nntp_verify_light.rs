@@ -33,6 +33,7 @@ async fn light_rig(ppm: u32, sizes: &[(&str, SizeCommand)]) -> Rig {
         sample_ppm: ppm,
         escalate_secs: ESCALATE_SECS,
         size_commands: sizes.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
+        overlap: false,
     };
     rig
 }
@@ -392,6 +393,7 @@ async fn a_backbone_verify_did_not_pass_does_not_count_at_release() {
         sample_ppm: 0,
         escalate_secs: ESCALATE_SECS,
         size_commands: Vec::new(),
+        overlap: false,
     };
     let (s, plan) = rig.on_two(20).await;
     rig.verify_until_ack(&s).await;
@@ -427,6 +429,7 @@ async fn three_backbone_rig(specs: [(&'static str, bool); 3]) -> Rig {
         sample_ppm: 0,
         escalate_secs: ESCALATE_SECS,
         size_commands: Vec::new(),
+        overlap: false,
     };
     rig
 }
@@ -1503,4 +1506,200 @@ async fn size_commands_against_a_server() {
     assert!(!NntpSession::stat(&mut client, "absent@x").await.unwrap());
     assert!(NntpSession::stat(&mut client, id).await.unwrap());
     client.quit().await;
+}
+
+/// Two backbones under the light check, nothing sampled, with
+/// `VERIFY_OVERLAP` as `overlap` says.
+async fn overlap_rig(ppm: u32, overlap: bool) -> Rig {
+    let mut rig = light_rig(ppm, &[]).await;
+    rig.bridge.cfg.verify.overlap = overlap;
+    rig
+}
+
+/// Under `VERIFY_OVERLAP` a round of presence checks asks both backbones
+/// at once, and records and releases what the round in order does.
+#[tokio::test]
+async fn overlap_asks_both_backbones_at_once() {
+    for overlap in [false, true] {
+        let rig = overlap_rig(0, overlap).await;
+        let (s, plan) = rig.on_two(30).await;
+        let n = plan.len();
+        rig.bridge.nntp.reset_peak();
+        assert_eq!(rig.logged(&s, OutboxStage::Verify).await, JobOutcome::Ack);
+        assert_eq!(rig.bridge.nntp.peak(), if overlap { 2 } else { 1 });
+        assert_eq!(rig.calls(), (0, 2 * n, 0));
+        assert_eq!(
+            rig.checks(&s),
+            [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
+        );
+        assert_eq!(rig.stage(&s), OutboxStage::Release);
+        rig.bridge.clock.advance_secs(1);
+        assert_eq!(rig.run(&s, OutboxStage::Release).await, JobOutcome::Ack);
+        assert_eq!(rig.state(&s), SafetyState::Released);
+    }
+}
+
+/// A round with a full read runs one backbone after the other, as
+/// without `VERIFY_OVERLAP`: which backbone is read in full may depend on
+/// what the backbone before it recorded.
+#[tokio::test]
+async fn overlap_leaves_a_sampled_round_in_order() {
+    let rig = overlap_rig(ALL, true).await;
+    let (s, _) = rig.on_two(31).await;
+    rig.bridge.nntp.reset_peak();
+    assert_eq!(rig.verify_until_ack(&s).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.nntp.peak(), 1);
+    let full = rig.checks(&s).iter().filter(|c| c.1.is_full()).count();
+    assert_eq!(full, 1);
+    assert_eq!(rig.stage(&s), OutboxStage::Release);
+}
+
+/// An article missing on the first backbone stops the round there with
+/// or without `VERIFY_OVERLAP`: the answer of the second backbone, asked
+/// at the same time, is not recorded.
+#[tokio::test]
+async fn overlap_records_nothing_past_a_missing_article() {
+    let mut seen = Vec::new();
+    for overlap in [false, true] {
+        let rig = overlap_rig(0, overlap).await;
+        let (s, plan) = rig.on_two(32).await;
+        rig.servers[0].hide(&plan[1].message_id).await;
+        assert_eq!(
+            retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+            MISSING_BACKOFF_SECS[0]
+        );
+        assert_eq!(rig.stage(&s), OutboxStage::Verify);
+        assert_eq!(rig.state(&s), SafetyState::Held);
+        seen.push((rig.checks(&s), rig.bridge.catalog.outbox(&s.extent).cursor));
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// A second backbone that lacks an article after the first passed: the
+/// first is on record and the round resumes at the second, as in order.
+#[tokio::test]
+async fn overlap_records_the_first_backbone_when_the_second_misses() {
+    let mut seen = Vec::new();
+    for overlap in [false, true] {
+        let rig = overlap_rig(0, overlap).await;
+        let (s, plan) = rig.on_two(33).await;
+        rig.servers[1].hide(&plan[2].message_id).await;
+        assert_eq!(
+            retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+            MISSING_BACKOFF_SECS[0]
+        );
+        assert_eq!(rig.state(&s), SafetyState::Held);
+        seen.push((rig.checks(&s), rig.bridge.catalog.outbox(&s.extent).cursor));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[1].0, [ok("bb0", VerifyKind::Stat)]);
+}
+
+/// Backbones whose providers share one connection pool are asked one
+/// after the other under `VERIFY_OVERLAP`: asked at once they would wait
+/// on each other's slot.
+#[tokio::test]
+async fn overlap_leaves_backbones_of_one_pool_in_order() {
+    let mut rig = overlap_rig(0, true).await;
+    for p in rig.bridge.cfg.providers.iter_mut().filter(|p| p.read) {
+        p.pool = Some("bundle".into());
+        p.pool_max_conns = Some(8);
+    }
+    let (s, _) = rig.on_two(34).await;
+    rig.bridge.nntp.reset_peak();
+    assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.nntp.peak(), 1);
+    assert_eq!(
+        rig.checks(&s),
+        [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
+    );
+}
+
+/// A later backbone whose provider has a strike on record is asked only
+/// when the round in order reaches it: a failure of a read the round
+/// might not use must not add to its strikes.
+#[tokio::test]
+async fn overlap_leaves_a_round_with_a_struck_provider_in_order() {
+    let rig = overlap_rig(0, true).await;
+    let (s, _) = rig.on_two(35).await;
+    let now = rig.bridge.clock.now();
+    velmora_bridge::ports::Catalog::provider_failed(
+        &rig.bridge.catalog,
+        "p1",
+        ProviderFault::SessionFailed,
+        now,
+    )
+    .await
+    .unwrap();
+    rig.bridge.nntp.reset_peak();
+    assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.nntp.peak(), 1);
+    assert_eq!(
+        rig.checks(&s),
+        [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
+    );
+}
+
+/// A later backbone with no free slot is not waited for ahead of the
+/// round: an article missing on the first backbone settles at once, as
+/// in order, and the busy backbone is never asked.
+#[tokio::test]
+async fn overlap_does_not_wait_for_a_busy_later_backbone() {
+    use velmora_bridge::ports::{Catalog, PermitClass};
+    let rig = overlap_rig(0, true).await;
+    let (s, plan) = rig.on_two(36).await;
+    rig.servers[0].hide(&plan[1].message_id).await;
+    let now = rig.bridge.clock.now();
+    let p1 = rig
+        .bridge
+        .cfg
+        .providers
+        .iter()
+        .find(|p| p.id == "p1")
+        .unwrap()
+        .clone();
+    let mut held = Vec::new();
+    for n in 0..p1.max_conns {
+        let holder = format!("busy:{n}");
+        if let Some(permit) = rig
+            .bridge
+            .catalog
+            .acquire_permit(&p1, PermitClass::Background, &holder, now)
+            .await
+            .unwrap()
+        {
+            held.push(permit);
+        }
+    }
+    assert!(!held.is_empty());
+    let dialed = rig.bridge.nntp.connects_to("p1");
+    let started = rig.bridge.clock.now();
+    assert_eq!(
+        retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+        MISSING_BACKOFF_SECS[0]
+    );
+    assert_eq!(rig.bridge.nntp.connects_to("p1"), dialed);
+    assert!(rig.bridge.clock.now().0 - started.0 < 2_000);
+    assert!(rig.checks(&s).is_empty());
+}
+
+/// A later backbone read ahead of a round that stops at the first leaves
+/// no strike: its health is reported only when the round in order takes
+/// the read.
+#[tokio::test]
+async fn overlap_reports_no_health_for_a_read_the_round_does_not_take() {
+    let rig = overlap_rig(0, true).await;
+    let (s, plan) = rig.on_two(37).await;
+    rig.servers[0].hide(&plan[1].message_id).await;
+    rig.servers[1].drop_next_logins(8).await;
+    let dialed = rig.bridge.nntp.dials_to("p1");
+    let reported = rig.bridge.catalog.failures_reported.get();
+    assert_eq!(
+        retry_delay(&rig.run(&s, OutboxStage::Verify).await),
+        MISSING_BACKOFF_SECS[0]
+    );
+    // The second backbone was asked ahead of the round, and failed.
+    assert!(rig.bridge.nntp.dials_to("p1") > dialed);
+    assert_eq!(rig.bridge.catalog.failures_reported.get(), reported);
+    assert!(rig.checks(&s).is_empty());
 }

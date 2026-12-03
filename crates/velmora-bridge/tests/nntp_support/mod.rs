@@ -168,6 +168,10 @@ impl TcpConnector {
     pub fn peak(&self) -> u32 {
         self.peak.get()
     }
+    /// Counts [`Self::peak`] again from the sessions open now.
+    pub fn reset_peak(&self) {
+        self.peak.set(self.live.get());
+    }
     pub fn live(&self) -> u32 {
         self.live.get()
     }

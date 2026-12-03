@@ -48,6 +48,7 @@ pub struct JobTrace {
     last_release: Option<UnixMs>,
     held: u32,
     dials: Activity,
+    waits: Activity,
     commands: Activity,
 }
 
@@ -117,6 +118,16 @@ impl JobTrace {
 
     pub(crate) fn connect_finished(&mut self, now: UnixMs) {
         self.connect_ms += self.dials.finish(now);
+    }
+
+    /// Integrate the union of slot waits: reads of one round that wait
+    /// at the same time count the wall time once.
+    pub(crate) fn slot_waiting(&mut self, now: UnixMs) {
+        self.waits.start(now);
+    }
+
+    pub(crate) fn slot_wait_finished(&mut self, now: UnixMs) {
+        self.slot_wait_ms += self.waits.finish(now);
     }
 
     pub(crate) fn sent(&mut self, provider: &str, bytes: u64) {
@@ -241,6 +252,19 @@ mod tests {
         t.connecting(UnixMs(18));
         t.connect_finished(UnixMs(22));
         assert_eq!(t.connect_ms, 11);
+    }
+
+    #[test]
+    fn slot_waits_of_one_round_count_their_overlap_once() {
+        let mut t = JobTrace::default();
+        // Two backbones of an overlapped round wait for a slot together.
+        t.slot_waiting(UnixMs(0));
+        t.slot_waiting(UnixMs(1));
+        t.slot_wait_finished(UnixMs(2000));
+        t.slot_wait_finished(UnixMs(2001));
+        t.slot_waiting(UnixMs(3000));
+        t.slot_wait_finished(UnixMs(5000));
+        assert_eq!(t.slot_wait_ms, 4001);
     }
 
     #[test]

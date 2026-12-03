@@ -700,11 +700,9 @@ where
         let age = self.clock.now().0 - lease.claimed_at.0;
         match self.budget.sleeper() {
             Some(sleep) if (0..SLOT_WAIT_MS).contains(&age) => {
-                let started = self.clock.now();
+                crate::trace::job_note(|t| t.slot_waiting(self.clock.now()));
                 sleep(slot_poll_ms(providers)).await;
-                crate::trace::job_note(|t| {
-                    t.slot_wait_ms += crate::trace::elapsed(started, self.clock.now());
-                });
+                crate::trace::job_note(|t| t.slot_wait_finished(self.clock.now()));
                 true
             }
             _ => false,
