@@ -963,7 +963,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let slice_bytes = bridge.cfg.slice_bytes;
+    let slice_bytes = bridge.cfg.multipart_slice_bytes;
     let count =
         usize::try_from(lengths.decoded.div_ceil(slice_bytes)).map_err(|_| Fail::Internal)?;
     // Complete refuses an upload that holds more extents than an object

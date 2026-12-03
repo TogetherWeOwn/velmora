@@ -27,8 +27,8 @@ pub const MAX_EXTENT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 pub const MAX_PUT_BYTES_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 const STANDARD_EDGE_PUT_BYTES: u64 = 99 * 1024 * 1024;
 
-/// `SLICE_BYTES` when the variable is absent: 8 MiB, or one extent when
-/// that is smaller.
+/// Default PutObject slice size when `SLICE_BYTES` is absent, capped by
+/// the configured extent size.
 pub const DEFAULT_SLICE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Most slices one PutObject is cut into. Their ids travel in single
@@ -358,8 +358,11 @@ pub struct BridgeConfig {
     /// into slices of `slice_bytes`, each its own extent. Equal to
     /// `max_extent_bytes` = no body is sliced.
     pub max_put_bytes: u64,
-    /// Plaintext bytes of one slice of a sliced body.
+    /// Plaintext bytes of one slice of a sliced PutObject.
     pub slice_bytes: u64,
+    /// Plaintext bytes of one slice of a streamed UploadPart. A full
+    /// extent by default since the writer only buffers bounded chunks.
+    pub multipart_slice_bytes: u64,
     /// Most extents CompleteMultipartUpload publishes as one object.
     pub max_object_extents: u32,
     /// Delete the safety blobs of sliced writes that were never
@@ -1060,6 +1063,7 @@ impl BridgeConfig {
         }
         let set_slice_bytes = optional_u64(&get, "SLICE_BYTES")?;
         let slice_bytes = set_slice_bytes.unwrap_or(DEFAULT_SLICE_BYTES.min(max_extent_bytes));
+        let multipart_slice_bytes = set_slice_bytes.unwrap_or(max_extent_bytes);
         // A slice is an extent, and a maximal body stays within the
         // slice count one write may have.
         if slice_bytes == 0 || slice_bytes > max_extent_bytes {
@@ -1358,6 +1362,7 @@ impl BridgeConfig {
             max_extent_bytes,
             max_put_bytes,
             slice_bytes,
+            multipart_slice_bytes,
             max_object_extents,
             intent_sweep,
             gc_orphans,

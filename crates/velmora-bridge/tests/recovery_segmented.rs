@@ -159,6 +159,7 @@ async fn replay(rig: &Rig, limits: ReplayLimits) -> (ReplayReport, u32) {
 fn small_slices(layout: &Layout) -> Rig {
     let mut cfg = config(Vec::new());
     cfg.slice_bytes = SLICE as u64;
+    cfg.multipart_slice_bytes = SLICE as u64;
     cfg.max_extent_bytes = SLICE as u64;
     cfg.records = layout.clone();
     rig_with_selected(NoNntp, cfg)
