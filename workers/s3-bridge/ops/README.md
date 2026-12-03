@@ -564,8 +564,8 @@ older Worker cannot enforce it on a direct replay call.
    - PostgreSQL point-in-time restore (PlanetScale branch restore):
      1. Maintenance first: step 1 is live before anything else, and
         stays on until step 6. Check that no deploy is running.
-     2. Restore the catalogue to time `T`, into a new branch. The
-        restore point is `T` in milliseconds.
+     2. Restore the catalogue into a new branch (a backup's start or a
+        point in time is `T`, in ms; its host: see "Recovery drill").
      3. Bring that branch's schema up to date before the Worker sees
         it: a branch can be older than a migration (the tenancy
         tables `0007`/`0008`, for one).
@@ -3016,3 +3016,165 @@ intent rows carry no generation id. The sweep's record check looks the
 record up by that id, so it would not see it and would delete the only
 copy of the slices. Rows with a record are kept, not swept: mark them
 `kept` before the switch goes on.
+
+## Recovery drill
+
+`ops/dr_drill.py` times a whole catalogue recovery end to end: a
+PlanetScale backup restored into a new branch, both Hyperdrive pools
+(`CATALOG_PG_W` and `CATALOG_PG_R`) pointed at that branch, writes
+fenced, the recovery records replayed, and every acknowledged write
+checked. It runs on an isolated drill Worker (`velmora-drill-<stamp>`)
+built from the **pre-merge** release modules: the CI artifact
+`s3-bridge-release-<attempt>` of the main push run before the change
+under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
+check its digest with `tools/release_digest.py`). The production Worker,
+its two Hyperdrive configs and the `main` branch are never changed, so
+a drill costs customers nothing and has no fail-back step.
+
+Every run keeps `state.json` in its private `--work` directory and
+records each branch, backup, Hyperdrive config, bucket, queue, Worker
+and credential file the moment it exists. The run deletes all of them
+at its end and reads back that each is gone; after an interrupted run,
+`dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
+job. Use `--keep` only while debugging, and tear down the same day.
+
+Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
+service token file, the production connection files of `kofra_app` and
+`kofra_migrate` (used only to log in once on the new branch with the
+inherited password and set a fresh one there: production passwords
+never change), the Cloudflare account and token in the environment, and
+for a production drill also `kofra_ro`'s file and the KEK escrow file.
+
+### Staging rehearsal
+
+```
+python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
+  --release <pre-merge release dir> --pg-app <file> --pg-migrate <file> \
+  --safety-bucket velmora-release-stage-safety \
+  --cache-bucket velmora-release-stage-cache
+```
+
+1. Restores the newest production backup into `drill-<stamp>-src`,
+   applies the migrations it lacks (the newest automatic backup is
+   often older than the last migration, and the Worker's writes fail
+   on a schema behind it) and empties it of every data row before
+   anything reads it (`DATA_TABLES`; `tools/test_dr_drill.py` fails
+   when a migration adds a table that is not classified). No member
+   data is read, written out or kept.
+2. Deploys the drill Worker on the staging buckets
+   (`--safety-bucket velmora-release-stage-safety --cache-bucket
+   velmora-release-stage-cache`; production bucket names are refused,
+   and the deploy token can bind a bucket but cannot create one), with
+   queues of its own without consumers, a fresh KEK and admin token, no
+   cron, production's placement, an unreachable Usenet provider and a
+   catalogue id of its own (`CATALOGUE_ID=drill-<stamp>`, also set in
+   the copy's `rollback_stamp` row), so its rollback stamps never mix
+   with production's. Writes N objects through S3.
+3. Backs the source branch up; the backup's start is the restore point.
+   Writes N more objects, overwrites one and deletes one. That is the
+   window a restore loses and the replay brings back.
+4. **t0:** fences (`MAINTENANCE = "restore"`, checked with a PUT that
+   must answer 503), restores the backup into `drill-<stamp>-rst`, sets
+   fresh credentials there, creates two Hyperdrive configs for it,
+   lists and applies pending migrations, runs `pg-restore-arm.sql`,
+   redeploys with both pools on the restored branch, checks the fence
+   again and runs `catalog-replay.sh` from the restore point. The
+   restored branch has the source branch's (rotated) passwords, so the
+   fresh ones are set with those. A replay whose only finding is
+   `held_missing` runs again from 0, as step 4 of the Restore asks;
+   any other damage, or exit status 3, fails the run. The replay's margin reaches back to
+   the run's start only: the staging SAFETY bucket keeps the sealed
+   records of earlier runs, which no key of this run opens.
+5. GETs every object: each acknowledged write must read back with its
+   SHA-256, the deleted one must answer 404 `NoSuchKey`. Any miss stops
+   the run with the fence on. Then lifts the fence and writes and reads
+   one more object. **t1.** The objects never post (no consumer), so
+   their only copies and their recovery records stay in the staging
+   SAFETY bucket, sealed under the run's KEK, which goes with the
+   Worker. The deploy token has no R2 API to delete them.
+
+RTO is t1 - t0. RPO is the number of acknowledged writes missing after
+the replay (it must be 0); the backup's age at the incident is reported
+next to it, as the window the replay had to close. Rehearsals with the pre-merge
+release of #415 (20 + 20 objects, one overwrite, one delete) measured
+RTO 175-204 s (three runs), of which the branch restore took 66-76 s and
+the replay 32-35 s, with 0 acknowledged writes lost.
+
+### Production drill
+
+Only on the lead's go, after any production deploy it depends on has
+settled. It needs `VELMORA_DRILL_PRODUCTION=yes`.
+
+```
+VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
+  --planetscale-env <file> --release <pre-merge release dir> \
+  --pg-app <file> --pg-migrate <file> --pg-ro <file> \
+  --kek-file <escrow file> --safety-bucket <production SAFETY bucket> \
+  --cache-bucket velmora-release-stage-cache
+```
+
+1. **t0:** the incident is declared. The newest successful automatic
+   backup of `main` is what a real recovery starts from; its start is
+   the restore point. The 50 newest generation ids are read from `main`
+   with `kofra_ro` (primary-key order, read only).
+2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
+   two Hyperdrive configs, counts how many of the 50 generations the
+   backup already holds, keys the copy to `CATALOGUE_ID=drill-<stamp>`
+   (production's cron raises its stamps under `main` every few minutes,
+   and a replay that sees a stamp raised after its start refuses to
+   end), deletes the copy's access keys and grants (it serves reads
+   under maintenance with the escrowed KEKs: without key rows no
+   production key opens it; the replay never needs one), applies the
+   migrations since the backup and runs `pg-restore-arm.sql`.
+3. Deploys the pre-merge drill Worker with both pools on the branch,
+   production's SAFETY bucket for the records and the escrowed KEK
+   versions, and `MAINTENANCE = "restore"` from its first deploy to
+   its deletion: it never writes there (the replay only reads records,
+   and every write answers 503, checked before and after the replay).
+4. Replays as the Restore's step 4 does (again from 0 on
+   `held_missing` only), checks `restore_state` is `complete`, counts
+   the 50 generations on the branch again (point lookups) and checks
+   the fence once more. **t1**, only when every one is there.
+
+RTO is t1 - t0. RPO is the number of those generations missing (it
+must be 0); the run also reports how many the backup held and how many
+came back through the replay. With no key rows on the copy, the one admin
+route served under maintenance that writes to SAFETY (`DELETE
+/_admin/keys/<id>`, which stores a revocation record) answers 404
+before it writes; the drill's admin token stays in the run directory
+and goes at teardown.
+
+The tool passes libpq only the connection fields it routes
+(`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
+and token, so a `PGSERVICE` or a Wrangler name override in the
+operator's shell cannot point it at production. Only counts leave the run:
+the replay's lists can name objects, so its JSON stays in the work
+directory and is deleted at teardown.
+
+Cost: one PS-10 branch per restore for about an hour, two for a
+rehearsal (plus the probe below). The drill copy is temporary under the
+same rules as a release restore proof: fresh credentials, counts and
+ids only, deleted and read back the same day.
+
+### New branches answer on their own host
+
+A new branch (point-in-time or backup restore) can be served behind a
+different PlanetScale host than `main`. A connection file copied from
+production keeps `main`'s host, and that host's router answers
+`FATAL: branch <id> does not exist` to every login on the new branch,
+for as long as one cares to retry (the router does not learn it
+later). Point-in-time branches showed it first, so it read as a
+point-in-time defect; it is the host. The branch's host is the
+`access_host_url` of a role the API creates on that branch;
+`dr_drill.py` makes such a role, reads the host and drops the role
+before it routes anything there. `dr_drill.py probe` shows both sides
+(`--branch` for an existing drill branch, which the probe never
+deletes; without it the probe makes and deletes its own point-in-time
+branch): each role through production's host and through the branch's
+host, once a minute.
+
+Restored branches also carry PlanetScale's `production` flag, so the
+tool tells production apart by the name and id of the branch it is
+given, never by that flag. A recovery may still restore a backup
+rather than a point in time: the backup's start is the restore point
+and the replay brings the records forward from there.
