@@ -855,6 +855,18 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     assert_eq!(over.size_command("p1"), Some(SizeCommand::Over));
     assert_eq!(over.size_command("p2"), None);
 
+    // The overlap of a round's backbones: off unless asked for.
+    assert!(!unset.overlap);
+    assert_eq!(with(&prod, &[("VERIFY_OVERLAP", "off")]).unwrap(), unset);
+    assert_eq!(with(&prod, &[("VERIFY_OVERLAP", "")]).unwrap(), unset);
+    assert!(with(&prod, &[("VERIFY_OVERLAP", "on")]).unwrap().overlap);
+    for value in ["On", "1", "true", "yes"] {
+        assert_eq!(
+            with(&prod, &[("VERIFY_OVERLAP", value)]),
+            invalid("VERIFY_OVERLAP")
+        );
+    }
+
     // No mode but the two.
     for mode in ["Light", "stat", "off", "sampled"] {
         assert_eq!(

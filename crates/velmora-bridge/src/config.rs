@@ -558,6 +558,14 @@ pub struct VerifyConfig {
     /// `over` or `head`). A provider without an entry is only
     /// asked with `STAT`.
     pub size_commands: Vec<(String, SizeCommand)>,
+    /// Whether a `light` round whose backbones are all asked for presence
+    /// or size asks them at the same time instead of one after the other
+    /// (`VERIFY_OVERLAP`, `off` or `on`, default `off`). Each backbone is
+    /// another provider with its own slot, so a provider holds a slot for
+    /// as long as before; the job ends one connect and one backbone's
+    /// questions sooner. A round with a full read, or one that resumes
+    /// past its first backbone, runs one backbone after the other.
+    pub overlap: bool,
 }
 
 impl Default for VerifyConfig {
@@ -567,6 +575,7 @@ impl Default for VerifyConfig {
             sample_ppm: DEFAULT_VERIFY_SAMPLE_PPM,
             escalate_secs: DEFAULT_VERIFY_ESCALATE_SECS,
             size_commands: Vec::new(),
+            overlap: false,
         }
     }
 }
@@ -759,11 +768,17 @@ impl VerifyConfig {
                 out
             }
         };
+        let overlap = match get("VERIFY_OVERLAP").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err(ConfigError::Invalid("VERIFY_OVERLAP".into())),
+        };
         Ok(VerifyConfig {
             mode,
             sample_ppm,
             escalate_secs,
             size_commands,
+            overlap,
         })
     }
 }

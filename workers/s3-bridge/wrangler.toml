@@ -103,6 +103,9 @@ RELEASE_AT_VERIFY = "off"
 #                          presence. A provider without an entry, or an
 #                          answer without a size, is checked with STAT
 #                          alone. The verification row says which it was.
+#   VERIFY_OVERLAP         off | on, default off: a round that only asks
+#                          for presence or size asks its backbones at
+#                          once instead of one after the other.
 # Under light the articles of an extent are asked for together on each
 # provider (the commands written ahead of their replies): a round trip
 # for an extent instead of one per article, at verify and at release.

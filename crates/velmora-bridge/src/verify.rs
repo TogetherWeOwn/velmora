@@ -141,6 +141,7 @@
 //! backbones. An addendum that cannot be read fails the job, and nothing
 //! is released.
 
+use futures_util::future::join_all;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -1045,6 +1046,106 @@ where
         Ok(named.all(|(_, name)| failed(name)))
     }
 
+    /// How the backbone `name` at `index` is checked in this round.
+    ///
+    /// `BODY` until a backbone before this one has passed it, and `BODY`
+    /// again on a backbone whose last full read failed: the release takes
+    /// no `STAT` answer from it until it has passed one, so `STAT` here
+    /// would send the extent round for ever.
+    #[allow(clippy::too_many_arguments)]
+    async fn backbone_kind(
+        &self,
+        extent: &ExtentRow,
+        plan: &Posted,
+        labels: &[String],
+        index: usize,
+        name: &str,
+        providers: &[&ProviderConfig],
+        light: Option<&Light>,
+    ) -> Staged<VerifyKind> {
+        let Some(light) = light else {
+            if index > 0 {
+                let status = self.catalog.backbone_status(&extent.id).await?;
+                let full = |s: &BackboneStatus| {
+                    s.counts && s.kind.is_full() && labels[..index].contains(&label(&s.backbone))
+                };
+                if status.iter().any(full)
+                    && !self.full_read_failed(extent, name, plan.total()).await?
+                {
+                    return Ok(VerifyKind::Stat);
+                }
+            }
+            return Ok(VerifyKind::Body);
+        };
+        // The light check: a full read only where the last check of the
+        // bytes failed, where the backbone is under full reads, and for
+        // the sample; the size or `STAT` else.
+        Ok(
+            if self.full_read_failed(extent, name, plan.total()).await? {
+                VerifyKind::Body
+            } else if light.names(index, name)
+                || (light.need_full() && self.full_read_owed(extent, labels, light).await?)
+            {
+                VerifyKind::Sampled
+            } else if self.has_size_command(providers) {
+                VerifyKind::Size
+            } else {
+                VerifyKind::Stat
+            },
+        )
+    }
+
+    /// The reads of a round asked of every backbone at once
+    /// (`VERIFY_OVERLAP`), each with its kind and the time before the
+    /// first question; empty when the round reads one backbone after the
+    /// other.
+    ///
+    /// Only a `light` round that needs no full read and starts at the
+    /// first backbone is overlapped. There the kind of each backbone
+    /// depends on nothing an earlier backbone of the round records: a
+    /// full read is asked for only when one failed before, and then the
+    /// round runs in order. A read whose answer the round does not reach
+    /// (an earlier backbone stopped it) is not recorded, as if it had not
+    /// been made.
+    async fn overlapped_reads<'p>(
+        &self,
+        lease: &Lease,
+        extent: &ExtentRow,
+        plan: &Posted,
+        groups: &'p [(String, Vec<&'p ProviderConfig>)],
+        first: usize,
+        light: Option<&Light>,
+    ) -> Staged<Vec<(VerifyKind, UnixMs, Staged<(&'p ProviderConfig, ReadTally)>)>> {
+        let overlap = self.cfg.verify.overlap && first == 0 && groups.len() > 1;
+        let Some(light) = light.filter(|l| overlap && !l.need_full()) else {
+            return Ok(Vec::new());
+        };
+        let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
+        let mut kinds = Vec::with_capacity(groups.len());
+        for (index, (name, providers)) in groups.iter().enumerate() {
+            let kind = self
+                .backbone_kind(extent, plan, &labels, index, name, providers, Some(light))
+                .await?;
+            if kind.is_full() {
+                return Ok(Vec::new());
+            }
+            kinds.push(kind);
+        }
+        let began = self.clock.now();
+        let reads = groups
+            .iter()
+            .zip(&kinds)
+            .map(|((_, providers), kind)| self.read_backbone(lease, &plan.rows, providers, *kind));
+        // Every read runs to its end: one dropped halfway would leave its
+        // slot to expire instead of giving it back.
+        let reads = join_all(reads).await;
+        Ok(kinds
+            .into_iter()
+            .zip(reads)
+            .map(|(kind, read)| (kind, began, read))
+            .collect())
+    }
+
     /// `reached` is the resume point the job has got to and the row does
     /// not say yet: `Some` once a backbone has its result and until a
     /// write stores a resume point or the reads are over. The caller
@@ -1067,6 +1168,13 @@ where
         // before its first question to the provider: a check counts as
         // made after the minimum age only if all of it was.
         let mut seen: Vec<(UnixMs, VerificationRow)> = Vec::new();
+        // Under `VERIFY_OVERLAP` every backbone of a round that asks only
+        // for presence or size is asked at once, and the answers are taken
+        // below in backbone order, as if they had come one after the other.
+        let mut overlapped = self
+            .overlapped_reads(lease, extent, &plan, &groups, first, light.as_ref())
+            .await?
+            .into_iter();
 
         for (index, (name, providers)) in groups.iter().enumerate().skip(first) {
             // The retries used count for the backbone the row names;
@@ -1075,46 +1183,31 @@ where
                 true => lease.cursor,
                 false => index as u32 * CURSOR_STEPS,
             };
-            // `BODY` until a backbone before this one has passed it, and
-            // `BODY` again on a backbone whose last full read failed: the
-            // release takes no `STAT` answer from it until it has passed
-            // one, so `STAT` here would send the extent round for ever.
-            let mut kind = VerifyKind::Body;
-            if let Some(light) = &light {
-                // The light check: a full read only where the last check
-                // of the bytes failed, where the backbone is under full
-                // reads, and for the sample; the size or `STAT` else.
-                kind = if self.full_read_failed(extent, name, plan.total()).await? {
-                    VerifyKind::Body
-                } else if light.names(index, name)
-                    || (need_full && self.full_read_owed(extent, &labels, light).await?)
-                {
-                    VerifyKind::Sampled
-                } else if self.has_size_command(providers) {
-                    VerifyKind::Size
-                } else {
-                    VerifyKind::Stat
-                };
-            } else if index > 0 {
-                let status = self.catalog.backbone_status(&extent.id).await?;
-                let full = |s: &BackboneStatus| {
-                    s.counts && s.kind.is_full() && labels[..index].contains(&label(&s.backbone))
-                };
-                if status.iter().any(full)
-                    && !self.full_read_failed(extent, name, plan.total()).await?
-                {
-                    kind = VerifyKind::Stat;
+            let (kind, began, read) = match overlapped.next() {
+                Some((kind, began, read)) => (kind, began, read),
+                None => {
+                    let kind = self
+                        .backbone_kind(
+                            extent,
+                            &plan,
+                            &labels,
+                            index,
+                            name,
+                            providers,
+                            light.as_ref(),
+                        )
+                        .await?;
+                    let began = self.clock.now();
+                    let read = self.read_backbone(lease, &plan.rows, providers, kind).await;
+                    (kind, began, read)
                 }
-            }
+            };
             // Under the light check a full read that fails may raise the
             // backbone to full reads, once for this extent and plan
             // ([`Self::sample_failed`]).
             let watched = light.is_some() && kind.is_full();
             let mut asked = false;
-            let began = self.clock.now();
-            let (provider, mut tally) = self
-                .read_backbone(lease, &plan.rows, providers, kind)
-                .await?;
+            let (provider, mut tally) = read?;
             if watched && result_of(&tally) == VerifyResult::Missing {
                 // Before the waits for a missing article, which may take
                 // hours: a provider that says with `STAT` it has what it

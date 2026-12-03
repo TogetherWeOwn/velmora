@@ -62,6 +62,7 @@ async fn rig_of(check: Check, parity: bool) -> Rig {
         sample_ppm,
         escalate_secs: 3600,
         size_commands: sizes.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
+        overlap: false,
     };
     cfg.verify = match check {
         Check::Body => VerifyConfig::default(),
