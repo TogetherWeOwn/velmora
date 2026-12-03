@@ -36,7 +36,7 @@ import subprocess
 import sys
 import urllib.request
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 R2_CLASS_A = {
@@ -199,6 +199,24 @@ def meters(start, end, worker, buckets, queue_prefix):
         for g in acct["w"]
     }
     return {"r2_ops": ops, "storage": storage, "queues": queues, "workers": workers}
+
+
+DLQ_Q = """query($a:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTag:$a}){
+ q: queueMessageOperationsAdaptiveGroups(limit:10000, filter:{datetime_geq:$s, datetime_lt:$e, actionType:"WriteMessage"}){
+   sum{billableOperations} dimensions{queueId}}
+}}}"""
+DRAIN_SECS = 2700  # a post or verify message's last retry: 20 retries, up to 120 s apart, and slack
+
+
+def dlq_writes(start, end, prefix):
+    """Messages dead-lettered from `start` until `end`: past the window, as the last retries drain."""
+    names = queue_ids(prefix)
+    acct = gql(DLQ_Q, {"s": start, "e": end})
+    return sum(
+        g["sum"]["billableOperations"]
+        for g in acct["q"]
+        if names.get(g["dimensions"]["queueId"], "").endswith("-dlq")
+    )
 
 
 def hours(start, end):
@@ -391,11 +409,9 @@ def report(a):
         else summary["live_bytes"]
     ) / 1e12
     gets = sum(n for (_, act), n in m["r2_ops"].items() if act == "GetObject")
-    dlq = sum(
-        n
-        for (name, act), n in m["queues"].items()
-        if name.endswith("-dlq") and act == "WriteMessage"
-    )
+    # Dead letters are counted from the window start until now, not only inside the window.
+    dlq_end = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    dlq = dlq_writes(a.start, dlq_end, a.queue_prefix)
     storage = {
         "safety_bytes_avg": avg_storage(m["storage"], a.safety),
         "cache_bytes_avg": avg_storage(m["storage"], a.cache),
@@ -443,6 +459,15 @@ def report(a):
     if a.idle_start and a.idle_end:
         im = meters(a.idle_start, a.idle_end, a.worker, buckets, a.queue_prefix)
         ih = hours(a.idle_start, a.idle_end)
+        # The idle window must be idle: no replay, seed or verify rows, and only stray Worker fetches.
+        busy = replay_totals(a.ops, a.idle_start, a.idle_end)
+        idle_fetches = im["workers"].get("fetch", {}).get("requests", 0)
+        if any(v for k, v in busy.items() if ":" in k):
+            sys.exit("the idle window holds replay, seed or verify requests")
+        if idle_fetches / ih > max(1.0, 0.01 * fetches / h):
+            sys.exit(
+                f"the idle window is not idle: {idle_fetches} Worker fetches in {ih:.1f} h"
+            )
         idle = usd(im, prices, pg_delta(a.idle_pg_before, a.idle_pg_after))
         per_h = {k: idle[k] / ih for k in ("r2_class_a", "r2_class_b", "queues", "pg")}
         day_tb = a.planning_tb_per_day
@@ -468,6 +493,7 @@ def report(a):
             "window": {"start": a.idle_start, "end": a.idle_end, "hours": round(ih, 3)},
             "usd_per_hour": per_h,
             "cost_usd": idle,
+            "worker_fetches": idle_fetches,
         }
         out["projected"] = projected
         out["planning_tb_per_day"] = day_tb
@@ -484,6 +510,14 @@ def report(a):
     out["incomplete"] = completeness(
         summary, r, a.start, a.end, a.min_hours, ledger.exists()
     )
+    if "start" in summary and "hours" in summary:
+        drained = ts(summary["start"]) + summary["hours"] * 3600 + DRAIN_SECS
+        if ts(dlq_end) < drained:
+            out["incomplete"].append(
+                "dead letters are not final yet: report again 45 min after the run ends"
+            )
+    out["dlq_counted_until"] = dlq_end
+    out["min_hours"] = a.min_hours
     out["final"] = not a.interim
     met = all(v["result"] == "PASS" for v in out["targets"].values())
     # An interim readback never carries a proof verdict; a final one needs the whole run verified.

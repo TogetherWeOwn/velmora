@@ -260,7 +260,15 @@ class Replay:
         self.prefix = f"replay-{self.meta['run_id']}/"
         self.ledger = Ledger(self.state / "ledger.sqlite")
         self.s3 = client or self.client()
-        self.out = open(self.state / "ops.jsonl", "a", buffering=1)
+        ops = self.state / "ops.jsonl"
+        torn = (
+            ops.exists() and ops.stat().st_size and not ops.read_bytes().endswith(b"\n")
+        )
+        self.out = open(ops, "a", buffering=1)
+        if torn:
+            self.out.write(
+                "\n"
+            )  # a line cut off by a crash must not swallow the next row
         self.lock = threading.Lock()
         self.local = threading.local()
         self.reading, self.deleting = Counter(), set()
@@ -751,26 +759,34 @@ class Replay:
 
     def abort_uploads(self):
         """Abort the run's unfinished multipart uploads, so no orphaned parts stay billed."""
-        r, err = self.call(
-            self.s3.list_multipart_uploads, Bucket=self.a.bucket, Prefix=self.prefix
-        )
-        if err is not None:
-            sys.exit(f"cleanup: listing unfinished uploads failed ({err})")
-        for u in r.get("Uploads", []):
-            if not u["Key"].startswith(self.prefix):
-                sys.exit(
-                    "cleanup: the upload listing returned a key outside the run prefix"
-                )
-            self.call(
-                self.s3.abort_multipart_upload,
-                Bucket=self.a.bucket,
-                Key=u["Key"],
-                UploadId=u["UploadId"],
+        for _ in range(10_000):
+            r, err = self.call(
+                self.s3.list_multipart_uploads, Bucket=self.a.bucket, Prefix=self.prefix
             )
+            if err is not None:
+                sys.exit(f"cleanup: listing unfinished uploads failed ({err})")
+            uploads = r.get("Uploads", [])
+            if not uploads:
+                return
+            for u in uploads:
+                if not u["Key"].startswith(self.prefix):
+                    sys.exit(
+                        "cleanup: the upload listing returned a key outside the run prefix"
+                    )
+                _, err = self.call(
+                    self.s3.abort_multipart_upload,
+                    Bucket=self.a.bucket,
+                    Key=u["Key"],
+                    UploadId=u["UploadId"],
+                )
+                if err is not None and err != 404:
+                    sys.exit(f"cleanup: aborting an unfinished upload failed ({err})")
+        sys.exit("cleanup: unfinished uploads keep reappearing")
 
     def cleanup_versions(self):
         """A versioned bucket: delete every version and delete marker under the prefix."""
         n = 0
+        seen = set()
         while True:
             r, err = self.call(
                 self.s3.list_object_versions, Bucket=self.a.bucket, Prefix=self.prefix
@@ -785,6 +801,9 @@ class Replay:
                     sys.exit(
                         "cleanup: the version listing returned a key outside the run prefix"
                     )
+                if (o["Key"], o["VersionId"]) in seen:
+                    sys.exit("cleanup: a deleted version is still listed")
+                seen.add((o["Key"], o["VersionId"]))
                 _, err = self.call(
                     self.s3.delete_object,
                     Bucket=self.a.bucket,

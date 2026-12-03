@@ -413,6 +413,15 @@ class ReplayRunTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             r.cleanup()
 
+    def test_torn_receipt_line_does_not_swallow_the_next_row(self):
+        r = self.make(FakeS3())
+        r.out.write('{"kind": "put", "sta')
+        r.out.flush()
+        again = self.make(FakeS3())
+        again.record("get", "err:500", 0)
+        again.out.flush()
+        self.assertEqual(again.recount()["get:err:500"], 1)
+
     def test_cleanup_stops_when_versioning_is_unknown(self):
         s3 = FakeS3()
         r = self.make(s3)
@@ -511,7 +520,9 @@ class ReadbackTest(unittest.TestCase):
     START, END = "2026-01-01T00:00:00Z", "2026-01-04T00:00:00Z"  # 72 h
     T0 = 1767225600.0  # START as a timestamp
 
-    def report(self, d, summary, meters, interim=False, end=None, ledger=True):
+    def report(
+        self, d, summary, meters, interim=False, end=None, ledger=True, dlq=0, idle=None
+    ):
         ops = Path(d) / "ops.jsonl"
         ops.write_text(
             json.dumps(
@@ -569,7 +580,13 @@ class ReadbackTest(unittest.TestCase):
             min_hours=72,
             prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
         )
-        with mock.patch.object(readback, "meters", return_value=meters):
+        if idle:
+            a.idle_start, a.idle_end = idle
+            a.idle_pg_before, a.idle_pg_after = a.pg_before, a.pg_after
+        with (
+            mock.patch.object(readback, "meters", return_value=meters),
+            mock.patch.object(readback, "dlq_writes", return_value=dlq),
+        ):
             return readback.report(a)
 
     GOOD = {
@@ -621,6 +638,23 @@ class ReadbackTest(unittest.TestCase):
             )
             self.assertFalse(self.report(d, self.DONE, self.GOOD, ledger=False)["pass"])
             self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
+
+    def test_dead_letters_after_the_window_fail_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = self.report(d, self.DONE, self.GOOD, dlq=1)
+            self.assertEqual(out["targets"]["errors"]["result"], "FAIL")
+            self.assertFalse(out["pass"])
+
+    def test_idle_window_must_be_idle(self):
+        with tempfile.TemporaryDirectory() as d:
+            # The idle window holds the seed/replay rows written at T0 + 10 s.
+            with self.assertRaises(SystemExit):
+                self.report(
+                    d,
+                    self.DONE,
+                    self.GOOD,
+                    idle=("2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z"),
+                )
 
     def test_missing_meters_are_refused_or_not_judged(self):
         with tempfile.TemporaryDirectory() as d:
