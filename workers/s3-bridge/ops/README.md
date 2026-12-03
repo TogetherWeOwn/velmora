@@ -2745,6 +2745,14 @@ body fails. Compare the failure signature before and after deployment,
 and compare the shipped-file digests and version settings with the
 rollback target before attributing the exception to the release.
 
+When the main push run fails a test job, `ci-ok` fails and the
+production job is skipped, so main is ahead of the live Worker. Before
+merging a code change, confirm that the commit on main has the same tree
+as the pull request head that passed CI, and find the failing test. If
+the failure is unrelated to the change, release main with a separate
+documentation-only pull request, so the deployed change can still be
+attributed to one release. Do not re-run the failed main run.
+
 The staging script uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
