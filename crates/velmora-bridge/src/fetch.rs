@@ -153,16 +153,16 @@ fn refusal(e: &BridgeError) -> Option<Refusal> {
     }))
 }
 
-/// Whether an error says the provider itself is in trouble: a failed
-/// connect or login, a broken connection, an unexpected reply. A missing
-/// article, a refused or duplicate POST, "too many connections" and an
-/// oversized body say nothing about its health. (A refused connect is
-/// sorted before this is asked: see [`refusal`].)
 /// The bridge's own article size limit, not anything the provider did.
 fn is_own_limit(e: &BridgeError) -> bool {
     matches!(e, BridgeError::Nntp(velmora::Error::Io(io)) if is_article_limit_error(io))
 }
 
+/// Whether an error says the provider itself is in trouble: a failed
+/// connect or login, a broken connection, an unexpected reply. A missing
+/// article, a refused or duplicate POST, "too many connections" and an
+/// oversized body say nothing about its health. (A refused connect is
+/// sorted before this is asked: see [`refusal`].)
 fn is_provider_fault(e: &BridgeError) -> bool {
     use velmora::Error as E;
     match e {
