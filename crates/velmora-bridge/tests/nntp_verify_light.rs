@@ -33,7 +33,6 @@ async fn light_rig(ppm: u32, sizes: &[(&str, SizeCommand)]) -> Rig {
         sample_ppm: ppm,
         escalate_secs: ESCALATE_SECS,
         size_commands: sizes.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
-        body_pipeline: Vec::new(),
     };
     rig
 }
@@ -67,161 +66,6 @@ async fn light_verify_and_release_job_metrics_time_pipelined_commands() {
         }
         assert_eq!(point.doubles[7], (7 * (body + stat + size)) as f64);
     }
-}
-
-#[tokio::test]
-async fn sampled_verify_releases_only_after_the_pipelined_bodies_pass() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
-    let (seeded, _) = rig.on_two(30).await;
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(
-        events()
-            .iter()
-            .filter(|event| **event == "body_many")
-            .count(),
-        1
-    );
-    assert!(rig
-        .checks(&seeded)
-        .iter()
-        .any(|(_, kind, result)| { *kind == VerifyKind::Sampled && *result == VerifyResult::Ok }));
-}
-
-/// Lets the test adapter pipeline and caps each provider as `caps` says.
-fn pipelined(rig: &mut Rig, caps: &[(&str, usize)]) {
-    rig.bridge.nntp.pipeline_bodies.set(true);
-    rig.bridge.cfg.verify.body_pipeline = caps
-        .iter()
-        .map(|(id, n)| ((*id != "*").then(|| id.to_string()), *n))
-        .collect();
-}
-
-fn pipelines() -> usize {
-    events().iter().filter(|e| **e == "body_many").count()
-}
-
-#[tokio::test]
-async fn full_reads_go_one_by_one_without_a_pipeline_cap() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[]);
-    let (seeded, _) = rig.on_two(31).await;
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(pipelines(), 0);
-}
-
-#[tokio::test]
-async fn the_cap_of_the_provider_read_bounds_each_pipeline() {
-    // Both backbones capped at 2 by name: the three articles of the
-    // sampled read go as a pipeline of two, and the last one alone.
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[("*", 1), ("p0", 2), ("p1", 2)]);
-    let (seeded, _) = rig.on_two(32).await;
-    let before = events().len();
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-    let serial = events()[before..].iter().filter(|e| **e == "body").count();
-
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!((pipelines(), serial), (1, 1));
-}
-
-#[tokio::test]
-async fn a_provider_with_a_strike_on_record_is_read_one_by_one() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
-    let (seeded, _) = rig.on_two(33).await;
-    let now = rig.bridge.clock.now();
-    for id in ["p0", "p1"] {
-        rig.bridge
-            .catalog
-            .provider_failed(id, ProviderFault::SessionFailed, now)
-            .await
-            .unwrap();
-    }
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(pipelines(), 0);
-}
-
-#[tokio::test]
-async fn a_failed_pipeline_is_a_strike_even_when_the_reads_after_it_pass() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
-    rig.bridge.nntp.break_pipelines.set(true);
-    let (seeded, _) = rig.on_two(34).await;
-    assert_eq!(rig.run(&seeded, OutboxStage::Verify).await, JobOutcome::Ack);
-
-    // The articles were read again one by one and the extent released,
-    // but the provider that failed the pipeline has a strike on record.
-    assert_eq!(rig.state(&seeded), SafetyState::Released);
-    assert_eq!(pipelines(), 1);
-    let now = rig.bridge.clock.now();
-    let struck: Vec<String> = rig
-        .bridge
-        .catalog
-        .provider_load(now)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|l| !l.healthy())
-        .map(|l| l.provider_id)
-        .collect();
-    assert_eq!(struck.len(), 1, "{struck:?}");
-}
-
-#[tokio::test]
-async fn a_pipeline_cut_after_one_reply_is_read_again_and_fences_the_next_job() {
-    let mut rig = light_rig(ALL, &[]).await;
-    rig.bridge.cfg.release_at_verify = true;
-    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
-    // Both extents are posted first: a good session (the post of the
-    // second) would clear the strike this test looks for. The first is
-    // read in full on `p0`, the provider `body` reads in full too.
-    let mut n = 35;
-    let first = loop {
-        let (s, _) = rig.on_two(n).await;
-        n += 1;
-        if rig.sample_index(&s) == 0 {
-            break s;
-        }
-    };
-    let (next, _) = rig.on_two(n).await;
-    // The first reply of the pipeline is whole, the second stops mid-body
-    // and closes the connection.
-    rig.servers[0].drop_bodies_after(1, 1).await;
-    let before = events().len();
-    assert_eq!(rig.run(&first, OutboxStage::Verify).await, JobOutcome::Ack);
-    // All three articles, the one whose reply was whole too, were read
-    // again one by one: nothing of the failed pipeline was kept.
-    let serial = events()[before..].iter().filter(|e| **e == "body").count();
-    assert_eq!(serial, 3);
-
-    // The whole extent was read again on a new connection and passed.
-    assert_eq!(rig.state(&first), SafetyState::Released);
-    assert!(rig
-        .checks(&first)
-        .contains(&row("bb0", VerifyKind::Sampled, VerifyResult::Ok)));
-    assert_eq!(pipelines(), 1);
-    let now = rig.bridge.clock.now();
-    let load = rig.bridge.catalog.provider_load(now).await.unwrap();
-    assert!(load.iter().any(|l| l.provider_id == "p0" && !l.healthy()));
-
-    // The next job reads `p0` in full before any good session on it
-    // (`body` asks it first), so it reads one by one.
-    rig.bridge.cfg.verify.mode = VerifyMode::Body;
-    assert_eq!(rig.run(&next, OutboxStage::Verify).await, JobOutcome::Ack);
-    assert_eq!(rig.state(&next), SafetyState::Released);
-    assert_eq!(pipelines(), 1);
 }
 
 impl Rig {
@@ -548,7 +392,6 @@ async fn a_backbone_verify_did_not_pass_does_not_count_at_release() {
         sample_ppm: 0,
         escalate_secs: ESCALATE_SECS,
         size_commands: Vec::new(),
-        body_pipeline: Vec::new(),
     };
     let (s, plan) = rig.on_two(20).await;
     rig.verify_until_ack(&s).await;
@@ -584,7 +427,6 @@ async fn three_backbone_rig(specs: [(&'static str, bool); 3]) -> Rig {
         sample_ppm: 0,
         escalate_secs: ESCALATE_SECS,
         size_commands: Vec::new(),
-        body_pipeline: Vec::new(),
     };
     rig
 }
@@ -916,8 +758,7 @@ async fn a_corrupt_sample_raises_the_backbone_to_full_reads() {
 /// `STAT` says they are there, and the backbone is raised to full reads.
 #[tokio::test]
 async fn a_sample_that_cannot_be_read_where_stat_passes_escalates() {
-    let mut rig = light_rig(ALL, &[]).await;
-    pipelined(&mut rig, &[("*", VERIFY_BODY_BATCH)]);
+    let rig = light_rig(ALL, &[]).await;
     let (s, _) = rig.on_two(13).await;
     let drawn = rig.sample_index(&s);
     let name = ["bb0", "bb1"][drawn];
