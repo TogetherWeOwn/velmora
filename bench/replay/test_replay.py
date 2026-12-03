@@ -1,0 +1,298 @@
+import json
+import random
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mix  # noqa: E402
+import readback  # noqa: E402
+import replay  # noqa: E402
+
+MIB = 1 << 20
+
+
+class Missing(Exception):
+    pass
+
+
+def client_error(code):
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": str(code)}, "ResponseMetadata": {"HTTPStatusCode": code, "HTTPHeaders": {}}}, "op")
+
+
+class Body:
+    def __init__(self, data, corrupt=False):
+        self.data = bytearray(data)
+        if corrupt and self.data:
+            self.data[0] ^= 1
+
+    def iter_chunks(self, n):
+        for i in range(0, len(self.data), n):
+            yield bytes(self.data[i:i + n])
+
+
+class FakeS3:
+    """An in-memory S3 with the calls replay.py makes."""
+
+    def __init__(self):
+        self.objects, self.uploads, self.calls = {}, {}, Counter()
+        self.corrupt = set()
+        self.slowdowns = 0
+        self.meta = types.SimpleNamespace(events=types.SimpleNamespace(register=lambda *a, **k: None))
+
+    def _count(self, name):
+        self.calls[name] += 1
+        if self.slowdowns:
+            self.slowdowns -= 1
+            raise client_error(503)
+
+    def put_object(self, Bucket, Key, Body):
+        self._count("put")
+        self.objects[Key] = bytes(Body)
+
+    def get_object(self, Bucket, Key):
+        self._count("get")
+        if Key not in self.objects:
+            raise client_error(404)
+        return {"Body": Body(self.objects[Key], Key in self.corrupt)}
+
+    def head_object(self, Bucket, Key):
+        self._count("head")
+        if Key not in self.objects:
+            raise client_error(404)
+        return {}
+
+    def delete_object(self, Bucket, Key):
+        self._count("delete")
+        self.objects.pop(Key, None)
+
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys=1000, ContinuationToken=None):
+        self._count("list")
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        return {"Contents": [{"Key": k} for k in keys[:MaxKeys]], "KeyCount": len(keys)}
+
+    def create_multipart_upload(self, Bucket, Key):
+        self._count("create")
+        uid = f"u{len(self.uploads)}"
+        self.uploads[uid] = {}
+        return {"UploadId": uid}
+
+    def upload_part(self, Bucket, Key, UploadId, PartNumber, Body):
+        self._count("part")
+        self.uploads[UploadId][PartNumber] = Body
+        return {"ETag": f'"{PartNumber}"'}
+
+    def complete_multipart_upload(self, Bucket, Key, UploadId, MultipartUpload):
+        self._count("complete")
+        parts = self.uploads.pop(UploadId)
+        self.objects[Key] = b"".join(parts[p["PartNumber"]] for p in MultipartUpload["Parts"])
+
+    def abort_multipart_upload(self, Bucket, Key, UploadId):
+        self._count("abort")
+        self.uploads.pop(UploadId, None)
+
+
+MIX = {
+    "per_hour": {"put": 20, "get": 30, "list": 10, "head": 10, "head_missing": 5, "get_missing": 5,
+                 "delete": 2, "delete_missing": 1, "part": 8, "mpu_create": 2, "post_body": 3},
+    "put_bands": {"4096": 5, "1048576": 5},
+    "get_bands": {"65536": 3, "1048576": 3},
+    "multipart": {"uploads_per_hour": 2, "parts_per_upload": 1.5, "part_bytes": 16 * MIB},
+    "cold_reads_per_get": 0.1,
+}
+
+
+def args(state, **kw):
+    a = dict(state=state, endpoint="https://velmora-fp-s3.example.workers.dev", bucket="fp-real",
+             hours=1, scale=1, seed=7, concurrency=2, max_upload_gb=1, mix=None)
+    a.update(kw)
+    return types.SimpleNamespace(**a)
+
+
+class MixTest(unittest.TestCase):
+    def test_build_classifies_requests(self):
+        rows = [
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},        # listing
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},     # object
+            {"m": "GET", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "HEAD", "c": "2xx", "bi": 0, "bo": 9, "w": 10},
+            {"m": "HEAD", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "PUT", "c": "2xx", "bi": 16 * MIB, "bo": 0, "w": 40},  # parts
+            {"m": "PUT", "c": "2xx", "bi": 2000, "bo": 0, "w": 10},
+            {"m": "POST", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "POST", "c": "2xx", "bi": 300, "bo": 0, "w": 10},
+            {"m": "DELETE", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "DELETE", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "OPTIONS", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
+        ]
+        m = mix.build(rows, [{"w": 5}], 1, "ds")
+        ph = m["per_hour"]
+        self.assertAlmostEqual(ph["list"], 10 / 24)
+        self.assertAlmostEqual(ph["get"], 10 / 24)
+        self.assertAlmostEqual(ph["part"], 40 / 24)
+        self.assertAlmostEqual(m["multipart"]["parts_per_upload"], 4)
+        self.assertEqual(m["get_bands"], {"65536": 10.0})
+        self.assertEqual(m["put_bands"], {"4096": 10.0})
+        self.assertAlmostEqual(m["cold_reads_per_get"], 0.5)
+        self.assertIn("other_options_4xx", ph)
+
+    def test_parts_without_create_are_single_puts(self):
+        m = mix.build([{"m": "PUT", "c": "2xx", "bi": 12 * MIB, "bo": 0, "w": 3}], [], 1, "ds")
+        self.assertNotIn("part", m["per_hour"])
+        self.assertAlmostEqual(m["per_hour"]["put"], 3 / 24)
+        self.assertEqual(m["put_bands"], {str(16 * MIB): 3.0})
+
+    def test_band_and_dataset_name(self):
+        self.assertEqual(mix.band(0), 4096)
+        self.assertEqual(mix.band(4097), 65536)
+        self.assertEqual(mix.band(10 << 30), 5 << 30)
+        with self.assertRaises(ValueError):
+            mix.ident("x; DROP")
+
+
+class ReplayUnitTest(unittest.TestCase):
+    def test_endpoint_must_be_staging(self):
+        replay.check_endpoint("https://velmora-fp-s3.example.workers.dev")
+        replay.check_endpoint("https://s3-staging.example.invalid")
+        for bad in ("https://s3.kofra.example", "http://velmora-fp-s3.x.dev", "https://fpx.example",
+                    "https://velmora-fp-s3.example.workers.dev/path"):
+            with self.assertRaises(ValueError, msg=bad):
+                replay.check_endpoint(bad)
+
+    def test_payload_is_deterministic(self):
+        a = b"".join(replay.payload(1, "k", 20 * MIB))
+        self.assertEqual(len(a), 20 * MIB)
+        self.assertEqual(a, b"".join(replay.payload(1, "k", 20 * MIB)))
+        self.assertNotEqual(a[:64], b"".join(replay.payload(1, "k2", 64)))
+        self.assertEqual(b"".join(replay.payload(1, "k", 0)), b"")
+
+    def test_schedule_is_deterministic_and_scaled(self):
+        e1 = replay.schedule(MIX, 10, 2, 3)
+        self.assertEqual(e1, replay.schedule(MIX, 10, 2, 3))
+        kinds = Counter(k for _, k, _ in e1)
+        self.assertNotIn("part", kinds)
+        self.assertNotIn("post_body", kinds)
+        self.assertTrue(400 * 0.7 < kinds["put"] < 400 * 1.3)
+        self.assertTrue(40 * 0.5 < kinds["mpu"] < 40 * 1.5)
+        self.assertEqual([t for t, _, _ in e1], sorted(t for t, _, _ in e1))
+        self.assertEqual(replay.not_replayed(MIX), {"post_body": 3})
+
+    def test_pick_size_stays_in_band(self):
+        rng = random.Random(1)
+        for _ in range(500):
+            s = replay.pick_size(rng, {"100": 1, "1000": 1})
+            self.assertTrue(1 <= s <= 1000)
+        self.assertEqual(replay.band_lower({"100": 1, "1000": 1}, 1000), 100)
+
+
+class ReplayRunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(replay, "SUMMARY_EVERY", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make(self, s3, **kw):
+        r = replay.Replay(args(self.tmp.name, **kw), client=s3)
+        self.addCleanup(r.close)
+        return r
+
+    def test_run_writes_verifies_and_resumes(self):
+        s3 = FakeS3()
+        r = self.make(s3, hours=0.0005)
+        s = r.run(MIX)
+        self.assertEqual(s["errors"], 0)
+        self.assertGreater(s["live_objects"], 0)  # the seeded corpus at least
+        self.assertTrue(all(k.startswith(r.prefix) for k in s3.objects))
+        v = self.make(s3).verify()
+        self.assertEqual(v["sha_mismatches"], 0)
+        self.assertEqual(v["counts"].get("verify:ok"), v["live_objects"])
+        # A restart keeps the totals and does not seed again.
+        before = s3.calls["put"] + s3.calls["create"]
+        again = self.make(s3, hours=0.0005)
+        self.assertEqual(again.c["seed:ok"], s["counts"]["seed:ok"])
+        again.run(MIX)
+        self.assertEqual(s3.calls["put"] + s3.calls["create"], before)
+
+    def test_mismatch_and_errors_are_counted(self):
+        s3 = FakeS3()
+        r = self.make(s3)
+        r.put("replay-x/o/a", 5000)
+        key = next(iter(s3.objects))
+        s3.corrupt.add(key)
+        obj = r.ledger.pick(random.Random(0))
+        r.get(*obj)
+        s3.objects.clear()
+        r.get(*obj)
+        s = r.summary()
+        self.assertEqual(s["sha_mismatches"], 1)
+        self.assertEqual(s["errors"], 1)
+
+    def test_multipart_and_slowdown_retry(self):
+        s3 = FakeS3()
+        r = self.make(s3)
+        s3.slowdowns = 1
+        with mock.patch.object(replay.time, "sleep"):
+            r.mpu("replay-x/o/m", 2 * replay.PART + 5)
+        self.assertEqual(s3.calls["part"], 3)
+        self.assertEqual(r.c["retry_503"], 1)
+        key, size, sha = r.ledger.pick(random.Random(0))
+        self.assertEqual(len(s3.objects[key]), size)
+        r.get(key, size, sha)
+        self.assertEqual(r.c["get:ok"], 1)
+
+    def test_state_is_bound_to_endpoint(self):
+        self.make(FakeS3())
+        with self.assertRaises(ValueError):
+            self.make(FakeS3(), bucket="other-bucket")
+
+    def test_cleanup_deletes_only_the_run_prefix(self):
+        s3 = FakeS3()
+        s3.objects["unrelated"] = b"x"
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        self.assertEqual(r.cleanup(), 0)
+        self.assertEqual(list(s3.objects), ["unrelated"])
+
+
+class ReadbackTest(unittest.TestCase):
+    def test_classes(self):
+        self.assertEqual(readback.r2_class("PutObject"), "a")
+        self.assertEqual(readback.r2_class("GetObject"), "b")
+        self.assertEqual(readback.r2_class("DeleteObject"), "free")
+        self.assertEqual(readback.r2_class("SomethingNew"), "a")
+
+    def test_usd_and_judge(self):
+        prices = json.loads((Path(__file__).resolve().parent.parent / "prices.json").read_text())
+        m = {"r2_ops": Counter({("b", "PutObject"): 1_000_000, ("b", "GetObject"): 1_000_000, ("b", "DeleteObject"): 9}),
+             "queues": Counter({("q", "WriteMessage"): 1_000_000})}
+        c = readback.usd(m, prices, 10800 + 1500)
+        self.assertAlmostEqual(c["r2_class_a"], 4.5)
+        self.assertAlmostEqual(c["r2_class_b"], 0.36)
+        self.assertAlmostEqual(c["queues"], 0.4)
+        self.assertAlmostEqual(c["pg"], 28.0 / 43800)
+        self.assertEqual(readback.judge(0.1, readback.TARGETS["ingest_usd_per_tb"]), "PASS")
+        self.assertEqual(readback.judge(0.11, readback.TARGETS["ingest_usd_per_tb"]), "FAIL")
+        self.assertEqual(readback.judge(1, readback.TARGETS["errors"]), "FAIL")
+        self.assertEqual(readback.judge(None, readback.TARGETS["errors"]), "n/a")
+
+    def test_replay_totals_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "ops.jsonl"
+            rows = [{"t": 1000, "kind": "put", "status": "ok", "size": 10},
+                    {"t": 1001, "kind": "get", "status": "ok", "size": 7},
+                    {"t": 1002, "kind": "get", "status": "sha_mismatch", "size": 7},
+                    {"t": 5000, "kind": "put", "status": "ok", "size": 99}]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n{cut")
+            c = readback.replay_totals(p, "1970-01-01T00:00:00Z", "1970-01-01T01:00:00Z")
+        self.assertEqual((c["bytes_up"], c["bytes_down"], c["customer_gets"], c["errors"]), (10, 7, 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
