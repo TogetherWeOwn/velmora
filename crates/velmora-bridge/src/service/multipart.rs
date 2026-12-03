@@ -26,18 +26,16 @@
 //!   collection.
 //!
 //! Conditional headers are refused with `501 NotImplemented`, never
-//! ignored. Checksums: Create accepts `x-amz-checksum-algorithm` (type
-//! absent or `FULL_OBJECT`) because default SDK transfers send it; every
-//! part is verified against the checksum it carries (header or aws-chunked
-//! trailer). No checksum of the whole multipart object is computed or
-//! reported, so GET/HEAD return none, UploadPart does not echo one (clients
-//! then list no part checksums in Complete), and Complete refuses a
-//! client-supplied object checksum or a `COMPOSITE` type with `501`.
+//! ignored. UploadPart verifies checksums in headers and aws-chunked
+//! trailers. It records validated SHA-256 alongside the part's ETag.
+//! Complete publishes the SHA-256 composite of the selected parts when
+//! all of them have SHA-256 evidence, and saves it in the retry receipt.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_s3_proto::mutation::{
@@ -45,8 +43,8 @@ use velmora_s3_proto::mutation::{
     UploadMetadata,
 };
 use velmora_s3_proto::{
-    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits,
-    PartUploadValidator, Policy, Target, UploadValidator, VerifiedRequest,
+    verify, Authority, ChecksumAlgorithm, Credential, DecodedUpload, ErrorCode, Headers, Limits,
+    PartUploadValidator, Policy, StoredChecksum, Target, UploadValidator, VerifiedRequest,
 };
 use zeroize::Zeroizing;
 
@@ -69,12 +67,12 @@ use crate::ports::{
 use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS};
 use crate::service::common::{
     auth_refused, check_precondition_observed, discard_failure, discard_refused,
-    discard_unless_present, header_refused, hold_precondition, host_refused, precondition,
-    restore_gate_observed, send_post_jobs, signed_host, store_streamed, writes_refused,
-    REGION_ALIASES,
+    discard_unless_present, header_refused, hold_precondition, host_refused, parse_stored_checksum,
+    precondition, restore_gate_observed, send_post_jobs, signed_host, store_streamed,
+    writes_refused, REGION_ALIASES,
 };
 use crate::service::slices::{SliceError, SliceSink};
-use crate::service::streamed_parts::store_part_slices;
+use crate::service::streamed_parts::{store_part_slices, StoredPartSlices};
 use crate::types::{
     Body, BridgeError, Bucket, CompleteUpload, CompleteUploadParts, ExtentId, ExtentPlacement,
     ExtentRow, ExtentState, GenerationRow, GenerationState, KeyStatus, PartExtent, PartPlacement,
@@ -576,8 +574,8 @@ fn part_number(target: &Target) -> Outcome<u16> {
     }
 }
 
-/// Charges the budget, reads exactly the declared body and checks it
-/// against the signed payload hash, `Content-MD5` and any checksum header.
+/// Reads and validates the signed Complete XML body. The checksum type
+/// describes the published object and is handled by Complete.
 async fn read_verified_body<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
@@ -594,7 +592,16 @@ where
     T: Clock,
 {
     let lengths = upload_lengths(&req.headers, max)?;
-    let mut validator = UploadValidator::new(&a.headers, &a.verified, &a.policy)?;
+    let fields: Vec<_> = req
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("x-amz-checksum-type") && !crate::entry::dropped_header(name)
+        })
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let body_headers = Headers::new(&fields, &a.policy)?;
+    let mut validator = UploadValidator::new(&body_headers, &a.verified, &a.policy)?;
     let charge = bridge
         .budget
         .charge_body(lengths.decoded)
@@ -643,14 +650,14 @@ where
 {
     let a = authenticate(bridge, &req, observed).await?;
     refuse_conditional(&a.headers)?;
-    // Parts are verified against their own checksums; a whole-object
-    // checksum is never computed, so only the FULL_OBJECT shape (whose
-    // absence a client tolerates) is accepted, never COMPOSITE.
-    if a.headers
-        .get("x-amz-checksum-type")
-        .is_some_and(|t| t != "FULL_OBJECT")
-    {
-        return Err(ErrorCode::NotImplemented.into());
+    let sha256_composite = bridge.catalog.multipart_sha256_enabled()
+        && a.headers
+            .get("x-amz-checksum-algorithm")
+            .or_else(|| a.headers.get("x-amz-sdk-checksum-algorithm"))
+            == Some("SHA256");
+    match (a.headers.get("x-amz-checksum-type"), sha256_composite) {
+        (None, _) | (Some("COMPOSITE"), true) | (Some("FULL_OBJECT"), false) => {}
+        _ => return Err(ErrorCode::NotImplemented.into()),
     }
     let metadata = UploadMetadata::from_headers(&a.headers)?;
     let (user, content): (BTreeMap<String, String>, BTreeMap<String, String>) = metadata
@@ -673,6 +680,8 @@ where
             completed_generation_id: None,
             complete_digest: None,
             result_etag: None,
+            result_checksum_json: None,
+            sha256_composite,
             initiated_at: bridge.clock.now(),
         })
         .await?;
@@ -721,6 +730,24 @@ struct StoredPart {
     plain_md5: [u8; 16],
     plain_sha256: [u8; 32],
     cipher_sha256: [u8; 32],
+    checksum_sha256: Option<String>,
+}
+
+fn validated_sha256(decoded: &DecodedUpload, enabled: bool) -> Option<String> {
+    let (algorithm, value) = decoded.checksum()?;
+    (enabled && *algorithm == ChecksumAlgorithm::Sha256).then(|| value.clone())
+}
+
+fn upload_part_response(part: UploadPartRow) -> S3Response {
+    let mut headers = vec![("etag".into(), part.etag)];
+    if let Some(checksum) = part.checksum_sha256 {
+        headers.push((ChecksumAlgorithm::Sha256.header().into(), checksum));
+    }
+    S3Response {
+        status: 200,
+        headers,
+        body: RespBody::Empty,
+    }
 }
 
 async fn upload_part_inner<C, B, N, J, K, T>(
@@ -754,15 +781,15 @@ where
     // anything is stored. The guarded batch below decides for real.
     // The state alone: reading the parts here would cost a row per part
     // already uploaded, on every part.
-    if bridge
-        .catalog
-        .upload_state(&target)
-        .await
-        .inspect_err(observed.on_error(Stage::Lookup))?
-        != Some(UploadState::Open)
-    {
+    let Some((UploadState::Open, sha256_composite)) =
+        bridge
+            .catalog
+            .upload_status(&target)
+            .await
+            .inspect_err(observed.on_error(Stage::Lookup))?
+    else {
         return Err(ErrorCode::NoSuchUpload.into());
-    }
+    };
 
     // A fresh id per seal: the key wrap binds the id, never a version.
     let extent_id = ExtentId::mint(random()?);
@@ -806,6 +833,7 @@ where
             plain_md5: sealed.plain_md5,
             plain_sha256: sealed.plain_sha256,
             cipher_sha256: sealed.cipher_sha256,
+            checksum_sha256: sha256_composite.then(|| STANDARD.encode(sealed.plain_sha256)),
         }
     } else {
         // A part may be as long as a PutObject. Above one extent it is
@@ -847,6 +875,7 @@ where
             plain_md5: *decoded.md5(),
             plain_sha256: *decoded.sha256(),
             cipher_sha256: sealed.cipher_sha256,
+            checksum_sha256: validated_sha256(&decoded, bridge.catalog.multipart_sha256_enabled()),
         }
     };
     let declared = stored.plain_size;
@@ -881,7 +910,8 @@ where
         part_number: number,
         extent_id,
         size: declared,
-        etag: etag.clone(),
+        etag,
+        checksum_sha256: stored.checksum_sha256,
         uploaded_at: now,
     };
     match bridge
@@ -890,12 +920,12 @@ where
         .await
         .inspect_err(observed.on_error(Stage::Commit))?
     {
-        Guard::Applied(()) if copy => Ok(from_proto(copy_part_response(&etag, now.0)?)),
-        Guard::Applied(()) => Ok(S3Response {
-            status: 200,
-            headers: vec![("etag".into(), etag)],
-            body: RespBody::Empty,
-        }),
+        Guard::Applied(()) if copy => Ok(from_proto(copy_part_response(
+            &part.etag,
+            now.0,
+            part.checksum_sha256.as_deref(),
+        )?)),
+        Guard::Applied(()) => Ok(upload_part_response(part)),
         Guard::Lost => {
             // The upload was completed or aborted meanwhile. The batch
             // wrote nothing, so the blob just stored is an orphan no
@@ -1002,7 +1032,11 @@ where
         slice_bytes,
         rng: &mut rng,
     };
-    let (stored, part_md5) = match store_part_slices(sink, body, lengths, charge, validator).await {
+    let StoredPartSlices {
+        slices,
+        md5,
+        checksum_sha256,
+    } = match store_part_slices(sink, body, lengths, charge, validator).await {
         Ok(stored) => stored,
         Err(e) => {
             give_up().await;
@@ -1017,7 +1051,7 @@ where
             });
         }
     };
-    if stored.len() != count {
+    if slices.len() != count {
         give_up().await;
         return Err(Fail::Internal);
     }
@@ -1025,10 +1059,10 @@ where
     let now = bridge.clock.now();
     // The ETag of a part is the MD5 of its whole body, whatever the
     // number of extents it is stored in.
-    let etag = format!("\"{}\"", hex(&part_md5));
+    let etag = format!("\"{}\"", hex(&md5));
     let extents: Vec<ExtentRow> = ids
         .iter()
-        .zip(stored)
+        .zip(slices)
         .map(|(id, slice)| ExtentRow {
             id: id.clone(),
             bucket_id: a.bucket.id.clone(),
@@ -1062,7 +1096,8 @@ where
         part_number: number,
         extent_id: first.clone(),
         size: lengths.decoded,
-        etag: etag.clone(),
+        etag,
+        checksum_sha256: checksum_sha256.filter(|_| bridge.catalog.multipart_sha256_enabled()),
         uploaded_at: now,
     };
     // A write this old stops here. The sweep takes `open` rows only
@@ -1114,11 +1149,7 @@ where
         observed.mark_error(Stage::stamp(&error), &error);
         return Err(ErrorCode::SlowDown.into());
     }
-    Ok(S3Response {
-        status: 200,
-        headers: vec![("etag".into(), etag)],
-        body: RespBody::Empty,
-    })
+    Ok(upload_part_response(part))
 }
 
 /// `x-amz-copy-source-range`: `bytes=first-last`, both ends given and
@@ -1220,6 +1251,21 @@ where
 /// request: one `<number>:<etag without quotes>\n` line per part.
 fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
     let mut h = Sha256::new();
+    if listed.iter().any(|part| part.checksum.is_some()) {
+        h.update(b"\0sha256-parts");
+        for part in listed {
+            let etag = bare_etag(&part.etag).as_bytes();
+            h.update(part.number.to_be_bytes());
+            h.update((etag.len() as u64).to_be_bytes());
+            h.update(etag);
+            h.update([u8::from(part.checksum.is_some())]);
+            if let Some(checksum) = &part.checksum {
+                h.update(checksum);
+            }
+        }
+        return h.finalize().into();
+    }
+    // Keep the receipt digest used by uploads completed before SHA-256 support.
     for p in listed {
         h.update(p.number.to_string().as_bytes());
         h.update(b":");
@@ -1243,14 +1289,20 @@ struct Publication {
     size: u64,
     /// `"<md5 of the concatenated part MD5s>-<parts>"`.
     etag: String,
+    checksum: Option<StoredChecksum>,
 }
 
 /// Checks the listed parts (already ascending) against the stored ones:
 /// each must exist with the same ETag, and every part but the last must be
 /// at least [`MIN_PART_BYTES`].
-fn plan(listed: &[PartEvidence], stored: &[UploadPartRow]) -> Outcome<Publication> {
+fn plan(
+    listed: &[PartEvidence],
+    stored: &[UploadPartRow],
+    requires_composite: bool,
+) -> Outcome<Publication> {
     let mut parts = Vec::with_capacity(listed.len());
     let mut md5s = Vec::with_capacity(listed.len() * 16);
+    let mut checksums = Vec::with_capacity(listed.len());
     let mut size = 0u64;
     let mut too_small = false;
     for (i, want) in listed.iter().enumerate() {
@@ -1261,6 +1313,12 @@ fn plan(listed: &[PartEvidence], stored: &[UploadPartRow]) -> Outcome<Publicatio
         if bare_etag(&want.etag) != bare_etag(&have.etag) {
             return Err(ErrorCode::InvalidPart.into());
         }
+        if let Some(checksum) = &want.checksum {
+            if have.checksum_sha256.as_deref() != Some(STANDARD.encode(checksum).as_str()) {
+                return Err(ErrorCode::InvalidPart.into());
+            }
+        }
+        checksums.extend(have.checksum_sha256.iter().cloned());
         // A missing or mismatched part anywhere in the list is reported
         // before a size problem.
         too_small |= i + 1 < listed.len() && have.size < MIN_PART_BYTES;
@@ -1279,7 +1337,29 @@ fn plan(listed: &[PartEvidence], stored: &[UploadPartRow]) -> Outcome<Publicatio
         return Err(ErrorCode::EntityTooLarge.into());
     }
     let etag = format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), listed.len());
-    Ok(Publication { parts, size, etag })
+    let requires_composite =
+        requires_composite || listed.iter().any(|part| part.checksum.is_some());
+    let consecutive = listed
+        .iter()
+        .enumerate()
+        .all(|(i, part)| usize::from(part.number) == i + 1);
+    if requires_composite && !consecutive {
+        return Err(ErrorCode::InvalidPartOrder.into());
+    }
+    let checksum = if consecutive && checksums.len() == listed.len() {
+        Some(StoredChecksum::composite_sha256(checksums).map_err(|_| Fail::Internal)?)
+    } else {
+        if requires_composite {
+            return Err(ErrorCode::InvalidPart.into());
+        }
+        None
+    };
+    Ok(Publication {
+        parts,
+        size,
+        etag,
+        checksum,
+    })
 }
 
 /// The extents of the listed parts as the generation will hold them: in
@@ -1369,7 +1449,7 @@ async fn refused_unless_completed<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     target: &UploadTarget<'_>,
     digest: &[u8; 32],
-    a: &Authed,
+    request: &CompletionRequest,
     refusal: S3Response,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
@@ -1389,19 +1469,44 @@ where
     {
         if upload.state == UploadState::Completed && upload.complete_digest == Some(*digest) {
             observed.mark_stage(Stage::Other);
-            let etag = upload.result_etag.ok_or(Fail::Internal)?;
-            return complete_response(a, etag, bridge.clock.now().0);
+            return complete_from_receipt(request, upload, bridge.clock.now().0);
         }
     }
     Err(refusal.into())
 }
 
-fn complete_response(a: &Authed, etag: String, modified_ms: i64) -> Outcome<S3Response> {
+fn complete_from_receipt(
+    request: &CompletionRequest,
+    upload: UploadRow,
+    modified_ms: i64,
+) -> Outcome<S3Response> {
+    let a = &request.authed;
+    if request.deferred && upload.result_checksum_json.is_some() {
+        return Err(ErrorCode::SlowDown.into());
+    }
+    let etag = upload.result_etag.ok_or(Fail::Internal)?;
+    let checksum = upload
+        .result_checksum_json
+        .as_deref()
+        .map(|json| parse_stored_checksum(json).ok_or(Fail::Internal))
+        .transpose()?;
+    if checksum.is_none() && a.headers.get("x-amz-checksum-type") == Some("COMPOSITE") {
+        return Err(ErrorCode::InvalidPart.into());
+    }
+    complete_response(a, etag, checksum, modified_ms)
+}
+
+fn complete_response(
+    a: &Authed,
+    etag: String,
+    checksum: Option<StoredChecksum>,
+    modified_ms: i64,
+) -> Outcome<S3Response> {
     let result = CommitResult {
         bucket: a.target.bucket.clone(),
         key: a.key.clone(),
         etag,
-        checksum: None,
+        checksum,
         modified_ms,
     };
     Ok(from_proto(result.complete_response(&a.target, &a.policy)?))
@@ -1412,6 +1517,7 @@ struct CompletionRequest {
     id: UploadId,
     condition: Option<Precondition>,
     listed: Vec<PartEvidence>,
+    deferred: bool,
 }
 
 /// Loads and validates only one window of selected parts at a time.
@@ -1482,29 +1588,39 @@ where
     // *` or `If-Match` is a condition on the key, held to by the batch
     // that publishes. Any other conditional header is refused.
     let condition = precondition(&a.headers)?;
-    // A whole-object checksum cannot be checked: none is computed.
+    // Complete validates part evidence supplied in the XML body.
+    let sha256_enabled = bridge.catalog.multipart_sha256_enabled();
+    let checksum_type = a.headers.get("x-amz-checksum-type");
     if ChecksumAlgorithm::ALL
         .iter()
         .any(|c| a.headers.get(c.header()).is_some())
-        || a.headers.get("x-amz-checksum-type").is_some()
+        || checksum_type.is_some_and(|t| !sha256_enabled || t != "COMPOSITE")
     {
         return Err(ErrorCode::NotImplemented.into());
     }
     let id = upload_id(&a.target)?;
     let max = MAX_COMPLETE_BODY_BYTES.min(bridge.cfg.max_extent_bytes);
     let body = read_verified_body(bridge, &a, req, max, observed).await?;
-    let listed = parse_complete(&body, &a.policy, MAX_PARTS, MultipartChecksum::None).map_err(
-        |e| match e {
-            // A document that lists no part at all is not a part list,
-            // whether its root is empty or self-closing.
-            ErrorCode::InvalidPart | ErrorCode::InvalidRequest
-                if !body.windows(5).any(|w| w == b"<Part") =>
-            {
-                ErrorCode::MalformedXML
-            }
-            e => e,
+    let listed = parse_complete(
+        &body,
+        &a.policy,
+        MAX_PARTS,
+        if sha256_enabled {
+            MultipartChecksum::OptionalCompositeSha256
+        } else {
+            MultipartChecksum::None
         },
-    )?;
+    )
+    .map_err(|e| match e {
+        // A document that lists no part at all is not a part list,
+        // whether its root is empty or self-closing.
+        ErrorCode::InvalidPart | ErrorCode::InvalidRequest
+            if !body.windows(5).any(|w| w == b"<Part") =>
+        {
+            ErrorCode::MalformedXML
+        }
+        e => e,
+    })?;
     drop(body);
     let target = UploadTarget {
         bucket: &a.bucket.id,
@@ -1524,20 +1640,47 @@ where
             .await
             .inspect_err(observed.on_error(Stage::Lookup))?
             > u64::from(SINGLE_RECORD_EXTENTS);
+    // A streaming Complete sends its response headers before publication.
+    // SHA-256 completions wait for the guarded commit so the checksum header
+    // describes the same generation as the XML and receipt.
+    let initial = if large && sha256_enabled {
+        bridge
+            .catalog
+            .upload(&target)
+            .await
+            .inspect_err(observed.on_error(Stage::Lookup))?
+    } else {
+        None
+    };
+    let sha256_response = checksum_type.is_some()
+        || listed.iter().any(|part| part.checksum.is_some())
+        || initial.as_ref().is_some_and(|(upload, parts)| {
+            upload.sha256_composite
+                || upload.result_checksum_json.is_some()
+                || parts.iter().any(|part| part.checksum_sha256.is_some())
+        });
+    let deferred = large && !sha256_response;
     let request = CompletionRequest {
         authed: a,
         id,
         condition,
         listed,
+        deferred,
     };
-    if !large {
-        return publish_complete(bridge, &request, observed).await;
+    if !deferred {
+        return publish_complete(bridge, &request, initial, observed).await;
     }
     let work = {
         let bridge = Rc::clone(bridge);
         async move {
             let response = respond(
-                publish_complete(&bridge, &request, &mut RequestObservation::default()).await,
+                publish_complete(
+                    &bridge,
+                    &request,
+                    initial,
+                    &mut RequestObservation::default(),
+                )
+                .await,
             );
             complete_document(response)
         }
@@ -1566,6 +1709,7 @@ fn complete_document(response: S3Response) -> Vec<u8> {
 async fn publish_complete<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     request: &CompletionRequest,
+    mut initial: Option<(UploadRow, Vec<UploadPartRow>)>,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
@@ -1581,6 +1725,7 @@ where
         id,
         condition,
         listed,
+        ..
     } = request;
     let target = UploadTarget {
         bucket: &a.bucket.id,
@@ -1592,12 +1737,15 @@ where
     // Revision of the previous attempt, if its batch lost the guard.
     let mut lost_at: Option<u64> = None;
     for _ in 0..COMPLETE_ATTEMPTS {
-        let Some((upload, parts)) = bridge
-            .catalog
-            .upload(&target)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
-        else {
+        let loaded = match initial.take() {
+            Some(upload) => Some(upload),
+            None => bridge
+                .catalog
+                .upload(&target)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?,
+        };
+        let Some((upload, parts)) = loaded else {
             return Err(ErrorCode::NoSuchUpload.into());
         };
         match upload.state {
@@ -1612,8 +1760,7 @@ where
                 if upload.complete_digest != Some(digest) {
                     return Err(ErrorCode::NoSuchUpload.into());
                 }
-                let etag = upload.result_etag.ok_or(Fail::Internal)?;
-                return complete_response(a, etag, bridge.clock.now().0);
+                return complete_from_receipt(request, upload, bridge.clock.now().0);
             }
         }
         if lost_at == Some(upload.revision) {
@@ -1627,11 +1774,22 @@ where
             if let Err(refusal) =
                 check_precondition_observed(bridge, &a.bucket.id, &a.key, condition, observed).await
             {
-                return refused_unless_completed(bridge, &target, &digest, a, refusal, observed)
-                    .await;
+                return refused_unless_completed(
+                    bridge, &target, &digest, request, refusal, observed,
+                )
+                .await;
             }
         }
-        let publication = plan(listed, &parts)?;
+        let publication = plan(
+            listed,
+            &parts,
+            upload.sha256_composite || a.headers.get("x-amz-checksum-type") == Some("COMPOSITE"),
+        )?;
+        if request.deferred && publication.checksum.is_some() {
+            // A part gained evidence after the response started. Retry
+            // before publishing so the checksum can accompany the commit.
+            return Err(ErrorCode::SlowDown.into());
+        }
         observed.record_size(publication.size);
         drop(parts);
         // The size the client says the object has is its guard against a
@@ -1745,7 +1903,14 @@ where
             state: GenerationState::Live,
             size: publication.size,
             etag: publication.etag.clone(),
-            checksum_json: None,
+            checksum_json: publication.checksum.as_ref().map(|c| {
+                serde_json::json!({
+                    "algorithm": c.algorithm().name(),
+                    "type": c.checksum_type(),
+                    "value": c.value(),
+                })
+                .to_string()
+            }),
             content_json: upload.content_json,
             user_meta_json: upload.user_meta_json,
             extent_count: count,
@@ -1766,7 +1931,8 @@ where
         )
         .await
         {
-            return refused_unless_completed(bridge, &target, &digest, a, refusal, observed).await;
+            return refused_unless_completed(bridge, &target, &digest, request, refusal, observed)
+                .await;
         }
         let outcome = if let Some((writer, parts)) = segments {
             let record = writer
@@ -1837,7 +2003,7 @@ where
                     let ids = rows.into_iter().map(|e| e.id).collect();
                     send_post_jobs(bridge, &generation.id, ids, now).await;
                 }
-                return complete_response(a, publication.etag, now.0);
+                return complete_response(a, publication.etag, publication.checksum, now.0);
             }
             PublishOutcome::Refused(record) => {
                 // Nothing was published under this id, so its record
@@ -1882,7 +2048,7 @@ where
                     .await
                     {
                         return refused_unless_completed(
-                            bridge, &target, &digest, a, refusal, observed,
+                            bridge, &target, &digest, request, refusal, observed,
                         )
                         .await;
                     }

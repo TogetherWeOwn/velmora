@@ -165,6 +165,7 @@ async fn parts<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             size: p.size,
             etag: p.etag,
             last_modified_ms: p.uploaded_at.0,
+            checksum_sha256: p.checksum_sha256,
         })
         .collect();
     paging

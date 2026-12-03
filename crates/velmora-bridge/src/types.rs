@@ -1143,9 +1143,11 @@ pub struct UploadRow {
     pub state: UploadState,
     pub revision: u64,
     pub completed_generation_id: Option<GenerationId>,
-    /// SHA-256 of the canonical `(part_number, etag)` list.
+    /// SHA-256 of the canonical part list, including any client checksums.
     pub complete_digest: Option<[u8; 32]>,
     pub result_etag: Option<String>,
+    pub result_checksum_json: Option<String>,
+    pub sha256_composite: bool,
     pub initiated_at: UnixMs,
 }
 
@@ -1158,6 +1160,8 @@ pub struct UploadPartRow {
     pub extent_id: ExtentId,
     pub size: u64,
     pub etag: String,
+    /// Base64 SHA-256, present only when validated against the upload body.
+    pub checksum_sha256: Option<String>,
     pub uploaded_at: UnixMs,
 }
 

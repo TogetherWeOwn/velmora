@@ -77,6 +77,7 @@ pub enum MultipartChecksum {
     None,
     Full(ChecksumAlgorithm),
     CompositeSha256,
+    OptionalCompositeSha256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,10 +151,17 @@ pub struct CommitResult {
     pub modified_ms: i64,
 }
 
-/// The answer to UploadPartCopy: the ETag of the part that was stored.
-pub fn copy_part_response(etag: &str, modified_ms: i64) -> Result<Response> {
+/// The answer to UploadPartCopy with the stored part's ETag and requested SHA-256.
+pub fn copy_part_response(
+    etag: &str,
+    modified_ms: i64,
+    checksum_sha256: Option<&str>,
+) -> Result<Response> {
+    let checksum = checksum_sha256.map_or(String::new(), |sum| {
+        format!("<ChecksumSHA256>{}</ChecksumSHA256>", xml(sum))
+    });
     Ok(xml_response(format!(
-        "<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyPartResult>",
+        "<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag>{checksum}</CopyPartResult>",
         iso_date_ms(modified_ms)?,
         xml(etag)
     )))
@@ -168,7 +176,7 @@ impl CommitResult {
             return Err(ErrorCode::InvalidArgument);
         }
         let location = format!("https://{}{}", policy.host, target.canonical_path());
-        Ok(self.result_response(
+        let mut response = self.result_response(
             "CompleteMultipartUploadResult",
             &format!(
                 "<Location>{}</Location><Bucket>{}</Bucket><Key>{}</Key>",
@@ -176,7 +184,18 @@ impl CommitResult {
                 xml(&target.bucket),
                 xml(key)
             ),
-        ))
+        );
+        if let Some(checksum) = &self.checksum {
+            response.headers.push((
+                checksum.algorithm().header().into(),
+                checksum.value().into(),
+            ));
+            response.headers.push((
+                "x-amz-checksum-type".into(),
+                checksum.checksum_type().into(),
+            ));
+        }
+        Ok(response)
     }
 
     pub fn copy_response(&self) -> Result<Response> {

@@ -477,6 +477,8 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
             completed_generation_id: None,
             complete_digest: None,
             result_etag: None,
+            result_checksum_json: None,
+            sha256_composite: false,
             initiated_at: NOW,
         })
         .await
@@ -489,6 +491,7 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
             size: 5,
             etag: "\"part\"".into(),
             uploaded_at: NOW,
+            checksum_sha256: None,
         };
         assert_eq!(
             c.put_upload_part(&t, &part(&old), &old, NOW).await.unwrap(),
@@ -894,6 +897,8 @@ async fn orphan_claim_recognizes_the_part_of_an_aborted_upload() {
         completed_generation_id: None,
         complete_digest: None,
         result_etag: None,
+        result_checksum_json: None,
+        sha256_composite: false,
         initiated_at: NOW,
     })
     .await
@@ -906,6 +911,7 @@ async fn orphan_claim_recognizes_the_part_of_an_aborted_upload() {
         size: x.plain_size,
         etag: "\"part\"".into(),
         uploaded_at: NOW,
+        checksum_sha256: None,
     };
     assert_eq!(
         c.put_upload_part(&target, &part, &x, NOW).await.unwrap(),

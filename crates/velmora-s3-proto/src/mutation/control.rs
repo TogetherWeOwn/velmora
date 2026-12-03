@@ -320,7 +320,10 @@ pub fn parse_complete(
                 name if value.is_none() => {
                     let algorithm = match checksum {
                         MultipartChecksum::None => return Err(ErrorCode::InvalidRequest),
-                        MultipartChecksum::CompositeSha256 => super::ChecksumAlgorithm::Sha256,
+                        MultipartChecksum::CompositeSha256
+                        | MultipartChecksum::OptionalCompositeSha256 => {
+                            super::ChecksumAlgorithm::Sha256
+                        }
                         MultipartChecksum::Full(algorithm) => algorithm,
                     };
                     let size = algorithm.size();
@@ -332,7 +335,11 @@ pub fn parse_complete(
                 _ => return Err(ErrorCode::InvalidRequest),
             }
         }
-        if (checksum != MultipartChecksum::None) != value.is_some() {
+        if matches!(
+            checksum,
+            MultipartChecksum::Full(_) | MultipartChecksum::CompositeSha256
+        ) && value.is_none()
+        {
             return Err(ErrorCode::InvalidPart);
         }
         parts.push(PartEvidence {

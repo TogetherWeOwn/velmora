@@ -931,15 +931,22 @@ pub(super) fn checksum_json(algorithm: ChecksumAlgorithm, value: &str) -> String
         .to_string()
 }
 
-/// The full-object checksum stored with a generation. Any other shape
-/// (none, or a composite one) is not reported on reads.
+/// The checksum stored with a generation.
 pub(super) fn stored_checksum(g: &GenerationRow) -> Option<StoredChecksum> {
-    let v: serde_json::Value = serde_json::from_str(g.checksum_json.as_deref()?).ok()?;
-    if v.get("type")?.as_str()? != "FULL_OBJECT" {
-        return None;
-    }
+    parse_stored_checksum(g.checksum_json.as_deref()?)
+}
+
+pub(super) fn parse_stored_checksum(json: &str) -> Option<StoredChecksum> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let algorithm = ChecksumAlgorithm::from_name(v.get("algorithm")?.as_str()?)?;
-    StoredChecksum::full(algorithm, v.get("value")?.as_str()?.to_owned()).ok()
+    let value = v.get("value")?.as_str()?;
+    match (v.get("type")?.as_str()?, algorithm) {
+        ("FULL_OBJECT", _) => StoredChecksum::full(algorithm, value.to_owned()).ok(),
+        ("COMPOSITE", ChecksumAlgorithm::Sha256) => {
+            StoredChecksum::composite_sha256_from_value(value.to_owned()).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Removes the recovery record of a generation whose publication the

@@ -5,6 +5,7 @@
 
 mod service_support;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use service_support::*;
 use velmora_bridge::*;
 
@@ -112,6 +113,45 @@ async fn sources(rig: &Rig, signer: &Signer) -> (Vec<u8>, Vec<u8>) {
     let one = pattern(3, 300_000);
     rig.put(signer, BUCKET, "one", &one).await.expect(200);
     ([a, b].concat(), one)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copied_part_in_a_sha256_upload_returns_and_completes_with_checksum() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let bytes = b"copied part";
+    rig.put(&signer, BUCKET, "src", bytes).await.expect(200);
+    let created = rig
+        .call(
+            &signer,
+            Method::Post,
+            &path(BUCKET, "dst"),
+            &[("uploads", "")],
+            &[("x-amz-checksum-algorithm", "SHA256")],
+            b"",
+        )
+        .await;
+    created.expect(200);
+    let id = created.values("UploadId").remove(0);
+    let part = part_copy(
+        &rig,
+        &signer,
+        "dst",
+        &id,
+        1,
+        &[("x-amz-copy-source", &source("src"))],
+    )
+    .await;
+    part.expect(200);
+    let digest = sha256(bytes);
+    assert_eq!(part.values("ChecksumSHA256"), vec![STANDARD.encode(digest)]);
+    let result = complete(&rig, &signer, "dst", &id, &[copied_etag(&part)]).await;
+    result.expect(200);
+    let composite = format!("{}-1", STANDARD.encode(sha256(&digest)));
+    assert_eq!(
+        result.header("x-amz-checksum-sha256"),
+        Some(composite.as_str())
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -223,6 +223,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         self.sql.with_read_connection(work).await
     }
 
+    fn multipart_sha256_enabled(&self) -> bool {
+        self.sql.supports_multipart_sha256()
+    }
+
     fn is_frozen(&self) -> bool {
         self.sql.is_frozen()
     }
@@ -650,8 +654,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
     }
-    async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
-        uploads::upload_state(self, t).await
+    async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
+        uploads::upload_status(self, t).await
     }
     async fn list_uploads(
         &self,

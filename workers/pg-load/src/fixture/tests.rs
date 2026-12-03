@@ -60,6 +60,11 @@ async fn create_catalogue(local: &Local, schema: &str) -> PgConnection {
     ))
     .await
     .unwrap();
+    db.batch_execute(include_str!(
+        "../../../s3-bridge/pg/0014_multipart_sha256.sql"
+    ))
+    .await
+    .unwrap();
     conn
 }
 

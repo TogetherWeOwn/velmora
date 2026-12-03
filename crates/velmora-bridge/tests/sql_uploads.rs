@@ -130,6 +130,8 @@ impl Fx {
                 completed_generation_id: None,
                 complete_digest: None,
                 result_etag: None,
+                result_checksum_json: None,
+                sha256_composite: false,
                 initiated_at: T0,
             })
             .await
@@ -174,6 +176,7 @@ impl Fx {
             size,
             etag: format!("\"etag-{number}-{}\"", e.id),
             uploaded_at: T0,
+            checksum_sha256: None,
         };
         let g = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         (e.id, g)
@@ -298,6 +301,8 @@ async fn create_refuses_a_row_that_is_not_a_fresh_open_upload() {
         completed_generation_id: None,
         complete_digest: None,
         result_etag: None,
+        result_checksum_json: None,
+        sha256_composite: false,
         initiated_at: T0,
     };
     assert!(matches!(
@@ -340,6 +345,29 @@ async fn upload_part_replace_sends_old_extent_to_gc() {
 }
 
 #[tokio::test]
+async fn part_checksum_is_tied_to_the_extent_across_an_old_worker_replacement() {
+    let fx = Fx::new().await;
+    let id = fx.create(&fx.bucket, KEY).await;
+    let t = target(&fx.bucket, KEY, &id);
+    let (old, _) = fx.part(&t, 1, 500).await;
+    let digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let evidence = [text(&format!("{old}:{digest}")), text(id.as_str())];
+    let set_evidence = "UPDATE upload_parts SET sha256_evidence = ?1 WHERE upload_id = ?2";
+    fx.run(set_evidence, &evidence).await;
+    assert_eq!(
+        fx.read(&t).await.1[0].checksum_sha256.as_deref(),
+        Some(digest)
+    );
+
+    let (replacement, _) = fx.part(&t, 1, 900).await;
+    // The pre-migration upsert leaves this column at the old value.
+    fx.run(set_evidence, &evidence).await;
+    let (_, parts) = fx.read(&t).await;
+    assert_eq!(parts[0].extent_id, replacement);
+    assert_eq!(parts[0].checksum_sha256, None);
+}
+
+#[tokio::test]
 async fn upload_part_refuses_a_mismatched_extent() {
     let fx = Fx::new().await;
     let id = fx.create(&fx.bucket, KEY).await;
@@ -353,6 +381,7 @@ async fn upload_part_refuses_a_mismatched_extent() {
         size: 10,
         etag: "\"e\"".into(),
         uploaded_at: T0,
+        checksum_sha256: None,
     };
     assert!(matches!(
         fx.cat.put_upload_part(&t, &part, &e, T0).await,
@@ -395,6 +424,7 @@ async fn wrong_target_is_unknown(
         size: 10,
         etag: "\"e\"".into(),
         uploaded_at: T0,
+        checksum_sha256: None,
     };
     assert_eq!(
         fx.cat.put_upload_part(&wrong, &part, &e, T0).await.unwrap(),
@@ -1290,6 +1320,8 @@ async fn a_bucket_is_deleted_only_while_nothing_names_it() {
             completed_generation_id: None,
             complete_digest: None,
             result_etag: None,
+            result_checksum_json: None,
+            sha256_composite: false,
             initiated_at: T0,
         })
         .await
@@ -1425,6 +1457,7 @@ fn sliced_row(t: &UploadTarget<'_>, number: u16, extents: &[ExtentRow]) -> Uploa
         size: extents.iter().map(|e| e.plain_size).sum(),
         etag: format!("\"etag-{number}\""),
         uploaded_at: T0,
+        checksum_sha256: None,
     }
 }
 

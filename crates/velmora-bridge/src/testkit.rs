@@ -352,6 +352,9 @@ const MIGRATION_MGMT_KEYS: &str =
 /// The isolated smoke tenant catalogue: the twin of PostgreSQL stage 0013.
 const MIGRATION_SMOKE_TENANTS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0013_smoke_tenants.sql");
+/// The additive checksum stage required by the current multipart catalogue.
+pub const MIGRATION_MULTIPART_SHA256: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0014_multipart_sha256.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.
 pub const MIGRATION_BUCKET_CORS: &str =
@@ -562,6 +565,13 @@ impl RusqliteSql {
     /// As [`Self::with_schema`], with the usage counters as the migration
     /// leaves them: off, until a recount has run.
     pub fn with_schema_unarmed() -> Result<Self> {
+        let db = Self::with_frozen_schema()?;
+        db.apply_local_migrations()?;
+        Ok(db)
+    }
+
+    /// Only the migrations applied to the legacy D1 catalogue.
+    pub fn with_frozen_schema() -> Result<Self> {
         let db = Self::open_in_memory()?;
         db.apply(MIGRATION_0001)?;
         db.apply(MIGRATION_0002)?;
@@ -587,7 +597,6 @@ impl RusqliteSql {
         db.apply(MIGRATION_0022)?;
         db.apply(MIGRATION_0025)?;
         db.apply(MIGRATION_0026)?;
-        db.apply_local_migrations()?;
         Ok(db)
     }
 
@@ -602,7 +611,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_SCRUB_AGE_INDEX)?;
         self.apply(MIGRATION_MGMT_IDEMPOTENCY)?;
         self.apply(MIGRATION_MGMT_KEYS)?;
-        self.apply(MIGRATION_SMOKE_TENANTS)
+        self.apply(MIGRATION_SMOKE_TENANTS)?;
+        self.apply(MIGRATION_MULTIPART_SHA256)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the

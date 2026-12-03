@@ -74,6 +74,10 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
         "0013_smoke_tenants.sql",
         include_str!("../../../workers/s3-bridge/pg/0013_smoke_tenants.sql"),
     ),
+    (
+        "0014_multipart_sha256.sql",
+        include_str!("../../../workers/s3-bridge/pg/0014_multipart_sha256.sql"),
+    ),
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";
 

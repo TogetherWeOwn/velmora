@@ -1869,6 +1869,8 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         completed_generation_id: None,
         complete_digest: None,
         result_etag: None,
+        result_checksum_json: None,
+        sha256_composite: false,
         initiated_at: T0,
     };
     let part = UploadPartRow {
@@ -1878,6 +1880,7 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         size: 5,
         etag: "\"e\"".into(),
         uploaded_at: T0,
+        checksum_sha256: None,
     };
     let lease = Lease {
         extent: extent.id.clone(),

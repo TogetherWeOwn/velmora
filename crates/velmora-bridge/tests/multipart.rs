@@ -27,7 +27,7 @@ use velmora_bridge::config::BridgeConfig;
 use velmora_bridge::crypto::{open_range, unwrap_bdk, wrap_bdk, wrap_secret, DataKey};
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, TestKek, TestSql};
+use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, RusqliteSql, TestKek, TestSql};
 use velmora_bridge::*;
 
 // None of these values is a secret: they exist only inside this test.
@@ -115,6 +115,8 @@ fn batch_gate(write: RaceWrite) -> (RaceBatch, BatchControl) {
 
 struct Probe {
     db: TestSql,
+    multipart_sha256: bool,
+    simulate_large_upload: Cell<bool>,
     /// When set, every statement is kept here with its parameters.
     recorded: RefCell<Option<Vec<Recorded>>>,
     /// One synthetic PostgreSQL overload at a selected SQL boundary.
@@ -147,9 +149,19 @@ impl Sql for Probe {
     fn dialect(&self) -> Dialect {
         self.db.dialect()
     }
+    fn supports_multipart_sha256(&self) -> bool {
+        self.multipart_sha256
+    }
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         self.record(sql, params);
         self.fault(sql, params)?;
+        if self.simulate_large_upload.get()
+            && sql.starts_with("SELECT (SELECT COUNT(*) FROM upload_parts")
+        {
+            return Ok(vec![vec![SqlValue::Int(i64::from(
+                velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1,
+            ))]]);
+        }
         self.db.query(sql, params).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
@@ -497,10 +509,19 @@ impl Rig {
     }
 
     async fn with_maintenance(maintenance: &str) -> Rig {
-        let cfg = config(maintenance);
+        Self::with_config(config(maintenance)).await
+    }
+
+    async fn with_config(cfg: BridgeConfig) -> Rig {
+        Self::with_catalogue(cfg, TestSql::with_schema().expect("schema applies"), true).await
+    }
+
+    async fn with_catalogue(cfg: BridgeConfig, db: TestSql, multipart_sha256: bool) -> Rig {
         let kek = TestKek::new();
         let catalog = SqlCatalog::new(Probe {
-            db: TestSql::with_schema().expect("schema applies"),
+            db,
+            multipart_sha256,
+            simulate_large_upload: Cell::new(false),
             recorded: RefCell::new(None),
             overload: Cell::new(None),
         });
@@ -1760,6 +1781,261 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
     let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
     assert_eq!(plain, [one, two].concat());
     assert_eq!(generation.checksum_json, None);
+}
+
+#[tokio::test]
+async fn frozen_d1_schema_keeps_legacy_sha256_multipart_transfers() {
+    let db = RusqliteSql::with_frozen_schema().unwrap();
+    let rig = Rig::with_catalogue(config("off"), TestSql::Sqlite(Box::new(db)), false).await;
+    let algorithm = ("x-amz-checksum-algorithm", "SHA256");
+    let composite = ("x-amz-checksum-type", "COMPOSITE");
+    let create = |headers: &[(&str, &str)]| create_req(RW_KEY, "alpha", KEY, headers);
+    assert_eq!(
+        rig.send(create(&[algorithm, composite])).await.outcome(),
+        "501 NotImplemented"
+    );
+    let created = rig.send(create(&[algorithm])).await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    let bytes = b"legacy part";
+    let checksum = b64(&sha256(bytes));
+    let put = |checksum: &str| {
+        sign(
+            RW_KEY,
+            Method::Put,
+            &path,
+            &[("partNumber", "1"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", checksum)],
+            bytes.to_vec(),
+        )
+    };
+    assert_eq!(
+        rig.send(put(&b64(&sha256(b"wrong")))).await.outcome(),
+        "400 BadDigest"
+    );
+    let part = rig.send(put(&checksum)).await;
+    assert_eq!(part.outcome(), "200");
+    assert_eq!(part.header("x-amz-checksum-sha256"), None);
+
+    let list = rig
+        .send(sign(
+            RW_KEY,
+            Method::Get,
+            &path,
+            &[("uploadId", &id)],
+            &[],
+            vec![],
+        ))
+        .await;
+    assert_eq!(list.outcome(), "200");
+    assert_eq!(xml_value(&list.body, "ChecksumSHA256"), None);
+    let parts = [(1, part.header("etag").unwrap())];
+    let completed = rig.complete("alpha", KEY, &id, &parts).await;
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(completed.header("x-amz-checksum-sha256"), None);
+    assert_eq!(
+        rig.complete("alpha", KEY, &id, &parts).await.body,
+        completed.body
+    );
+    assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, bytes);
+}
+
+#[tokio::test]
+async fn sha256_composite_survives_part_replacement_and_completion_retry() {
+    let mut cfg = config("off");
+    cfg.max_put_bytes = 32 * MIB as u64;
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+    let rig = Rig::with_config(cfg).await;
+    let created = rig
+        .send(create_req(
+            RW_KEY,
+            "alpha",
+            KEY,
+            &[
+                ("x-amz-checksum-algorithm", "SHA256"),
+                ("x-amz-checksum-type", "COMPOSITE"),
+            ],
+        ))
+        .await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    let first = test_bytes(1, 16 * MIB + 1);
+    let first_sha = sha256(&first);
+    let first_sum = b64(&first_sha);
+    let (request, _) = chunked_req(
+        &path,
+        &[("partNumber", "1"), ("uploadId", &id)],
+        UNSIGNED_TRAILER,
+        first.len(),
+        &[("x-amz-trailer", "x-amz-checksum-sha256")],
+    );
+    let wire = unsigned_chunks(
+        &first,
+        64 * 1024,
+        &format!("x-amz-checksum-sha256:{first_sum}"),
+    );
+    let first_part = rig.send(with_body(request, wire, false)).await;
+    assert_eq!(first_part.outcome(), "200");
+    assert_eq!(
+        first_part.header("x-amz-checksum-sha256"),
+        Some(first_sum.as_str())
+    );
+
+    let old = b"old part";
+    let old_sum = b64(&sha256(old));
+    let latest = b"latest part";
+    let latest_sha = sha256(latest);
+    let latest_sum = b64(&latest_sha);
+    let part = |data: &[u8], checksum: &str| {
+        sign(
+            RW_KEY,
+            Method::Put,
+            &path,
+            &[("partNumber", "2"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", checksum)],
+            data.to_vec(),
+        )
+    };
+    assert_eq!(rig.send(part(old, &old_sum)).await.outcome(), "200");
+    let latest_part = rig.send(part(latest, &latest_sum)).await;
+    assert_eq!(latest_part.outcome(), "200");
+    assert_eq!(
+        latest_part.header("x-amz-checksum-sha256"),
+        Some(latest_sum.as_str())
+    );
+    assert_eq!(
+        rig.send(part(old, &latest_sum)).await.outcome(),
+        "400 BadDigest"
+    );
+
+    let list = rig
+        .send(sign(
+            RW_KEY,
+            Method::Get,
+            &path,
+            &[("uploadId", &id)],
+            &[],
+            vec![],
+        ))
+        .await;
+    assert_eq!(list.outcome(), "200");
+    for sum in [&first_sum, &latest_sum] {
+        assert!(list
+            .body
+            .contains(&format!("<ChecksumSHA256>{sum}</ChecksumSHA256>")));
+    }
+    assert!(!list.body.contains(&old_sum));
+
+    let complete = |checksum: &str| {
+        let xml = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag>\
+             <ChecksumSHA256>{first_sum}</ChecksumSHA256></Part><Part><PartNumber>2</PartNumber>\
+             <ETag>{}</ETag><ChecksumSHA256>{checksum}</ChecksumSHA256></Part></CompleteMultipartUpload>",
+            first_part.header("etag").unwrap(),
+            latest_part.header("etag").unwrap(),
+        );
+        sign(
+            RW_KEY,
+            Method::Post,
+            &path,
+            &[("uploadId", &id)],
+            &[("x-amz-checksum-type", "COMPOSITE")],
+            xml.into_bytes(),
+        )
+    };
+    assert_eq!(
+        rig.send(complete(&old_sum)).await.outcome(),
+        "400 InvalidPart"
+    );
+    let expected = format!("{}-2", b64(&sha256(&[first_sha, latest_sha].concat())));
+    rig.bridge.catalog.sql.simulate_large_upload.set(true);
+    let completed = rig.send(complete(&latest_sum)).await;
+    rig.bridge.catalog.sql.simulate_large_upload.set(false);
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(
+        completed.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        xml_value(&completed.body, "ChecksumSHA256").as_deref(),
+        Some(expected.as_str())
+    );
+    let generation = rig
+        .bridge
+        .catalog
+        .live_generation(&rig.alpha.id, KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(generation.checksum_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"algorithm": "SHA256", "type": "COMPOSITE", "value": expected})
+    );
+    let head = rig
+        .send(sign(
+            RW_KEY,
+            Method::Head,
+            &path,
+            &[],
+            &[("x-amz-checksum-mode", "ENABLED")],
+            vec![],
+        ))
+        .await;
+    assert_eq!(head.outcome(), "200");
+    assert_eq!(
+        head.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+
+    let next = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &next, 1, b"overwrite").await;
+    assert_eq!(
+        rig.complete("alpha", KEY, &next, &[(1, &etag)])
+            .await
+            .outcome(),
+        "200"
+    );
+    let retry = rig.send(complete(&latest_sum)).await;
+    assert_eq!(retry.outcome(), "200");
+    assert_eq!(retry.body, completed.body);
+    assert_eq!(
+        retry.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        rig.send(complete(&old_sum)).await.outcome(),
+        "404 NoSuchUpload"
+    );
+    assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, b"overwrite");
+}
+
+#[tokio::test]
+async fn sparse_legacy_completion_accepts_sha256_on_an_individual_part() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let bytes = b"part three";
+    let checksum = b64(&sha256(bytes));
+    let uploaded = rig
+        .send(sign(
+            RW_KEY,
+            Method::Put,
+            &object_path("alpha", KEY),
+            &[("partNumber", "3"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", &checksum)],
+            bytes.to_vec(),
+        ))
+        .await;
+    assert_eq!(uploaded.outcome(), "200");
+    let completed = rig
+        .complete("alpha", KEY, &id, &[(3, uploaded.header("etag").unwrap())])
+        .await;
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(completed.header("x-amz-checksum-sha256"), None);
 }
 
 #[tokio::test]
