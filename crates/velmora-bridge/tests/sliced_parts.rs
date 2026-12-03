@@ -1241,9 +1241,17 @@ async fn a_catalogue_restored_into_a_part_keeps_its_slices() {
 
 /// Stages synthetic extents through the normal catalogue schema. Only
 /// their metadata is synthetic, so no test allocates TiB of plaintext.
-async fn stage_large_upload(rig: &Rig, bucket: &Bucket, upload: &str, pairs: u32) {
+async fn stage_large_upload(
+    rig: &Rig,
+    bucket: &Bucket,
+    upload: &str,
+    pairs: u32,
+    widths: [u32; 2],
+) {
     let db = &rig.bridge.catalog.sql.inner;
-    let extent_count = pairs * 80;
+    let [first, second] = widths;
+    let pair_width = first + second;
+    let extent_count = pairs * pair_width;
     let sqlite = format!(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < {extent_count}) "
     );
@@ -1253,10 +1261,12 @@ async fn stage_large_upload(rig: &Rig, bucket: &Bucket, upload: &str, pairs: u32
     );
     let sequence = db.fixture(&sqlite, &postgres);
     let extent_id = db.fixture("printf('x_%026x', i)", "'x_' || lpad(to_hex(i), 26, '0')");
-    // Alternate part widths of 39 and 41 extents. Every pair of parts
-    // contributes exactly 80 extents, with many page and segment crossings.
-    let part = "2 * (i / 80) + CASE WHEN i % 80 < 39 THEN 1 ELSE 2 END";
-    let piece = "CASE WHEN i % 80 < 39 THEN i % 80 ELSE i % 80 - 39 END";
+    let within_pair = format!("i % {pair_width}");
+    let part =
+        format!("2 * (i / {pair_width}) + CASE WHEN {within_pair} < {first} THEN 1 ELSE 2 END");
+    let piece = format!(
+        "CASE WHEN {within_pair} < {first} THEN {within_pair} ELSE {within_pair} - {first} END"
+    );
     let id = SqlValue::Text(upload.to_owned());
     db.fixture_exec(
         &format!(
@@ -1272,7 +1282,7 @@ async fn stage_large_upload(rig: &Rig, bucket: &Bucket, upload: &str, pairs: u32
     db.fixture_exec(
         &format!(
             "{sequence}INSERT INTO upload_parts(upload_id, part_number, extent_id, size, etag, uploaded_at) \
-             SELECT ?1, {part}, {extent_id}, (CASE WHEN i % 80 = 0 THEN 39 ELSE 41 END) * 16777216, \
+             SELECT ?1, {part}, {extent_id}, (CASE WHEN {within_pair} = 0 THEN {first} ELSE {second} END) * 16777216, \
              ?2, ?3 FROM n WHERE ({piece}) = 0"
         ),
         &[id.clone(), SqlValue::Text(md5_etag(b"part")), SqlValue::Int(rig.now().0)],
@@ -1286,6 +1296,51 @@ async fn stage_large_upload(rig: &Rig, bucket: &Bucket, upload: &str, pairs: u32
     )
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn complete_and_abort_at_the_10000_part_limit() {
+    for completing in [true, false] {
+        let mut cfg = config(Vec::new());
+        cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+        cfg.max_object_extents = 70_000;
+        cfg.max_object_bytes = 1_000_000_000_000;
+        let rig = rig_with_selected(NoNntp, cfg);
+        let (bucket, signer) = rig.standard(BUCKET).await;
+        let id = create(&rig, &signer, KEY).await;
+        stage_large_upload(&rig, &bucket, &id, 5000, [1, 2]).await;
+
+        if completing {
+            let etags = vec![md5_etag(b"part"); 10_000];
+            let response = complete(&rig, &signer, &id, &etags).await;
+            response.expect(200);
+            assert!(response.text().contains("-10000"));
+            let retry = complete(&rig, &signer, &id, &etags).await;
+            retry.expect(200);
+            assert!(retry.text().contains("-10000"));
+            let generation = rig
+                .bridge
+                .catalog
+                .live_generation(&bucket.id, KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(generation.extent_count, 15_000);
+            assert_eq!(generation.size, 15_000 * (16 * MIB as u64));
+        } else {
+            abort(&rig, &signer, &id).await.expect(204);
+            abort(&rig, &signer, &id).await.expect(204);
+            assert_eq!(rig.count("upload_part_extents"), 0);
+            assert_eq!(rig.count("gc"), 30_000);
+            assert!(rig
+                .bridge
+                .catalog
+                .live_generation(&bucket.id, KEY)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1303,7 +1358,7 @@ async fn completes_five_tib_with_the_same_order_in_recovery_and_catalogue() {
     let rig = rig_with_selected(NoNntp, cfg);
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
-    stage_large_upload(&rig, &bucket, &id, 4096).await;
+    stage_large_upload(&rig, &bucket, &id, 4096, [39, 41]).await;
     let etags = vec![md5_etag(b"part"); 8192];
     let db = &rig.bridge.catalog.sql.inner;
     let part_id = [SqlValue::Text(id.clone())];
@@ -1428,7 +1483,7 @@ async fn a_failed_segment_never_publishes_and_retry_recovers_the_actual_bytes() 
     let mut rig = rig_with_selected(NoNntp, cfg);
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
-    stage_large_upload(&rig, &bucket, &id, 128).await;
+    stage_large_upload(&rig, &bucket, &id, 128, [39, 41]).await;
     // Replace part 1 with real data. The other staged parts force the
     // paged route, but the client only asks to publish part 1.
     let actual = body(5, 17 * MIB);
@@ -1508,7 +1563,7 @@ async fn segmented_completion_handles_page_crossings_and_part_changes() {
         let rig = rig_with_selected(NoNntp, cfg);
         let (bucket, signer) = rig.standard(BUCKET).await;
         let id = create(&rig, &signer, KEY).await;
-        stage_large_upload(&rig, &bucket, &id, 128).await;
+        stage_large_upload(&rig, &bucket, &id, 128, [39, 41]).await;
         let layout = &rig.bridge.cfg.records;
         let mut expected = None;
         if let Some(mutation) = mutation {

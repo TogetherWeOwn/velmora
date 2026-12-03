@@ -327,6 +327,7 @@ fn config_loads_from_documented_vars() {
     // One object holds at most 10 000 extents unless the variable says
     // fewer.
     assert_eq!(cfg.max_object_extents, 10_000);
+    assert_eq!(cfg.max_object_bytes, 5 << 40);
 
     // The dev environment is complete on its own (envs do not inherit vars).
     let cfg = load(&with_secrets(dev.clone(), PROVIDER_PLAIN)).unwrap();
@@ -1301,6 +1302,21 @@ fn config_scales_part_size_with_the_ingress_plan() {
     }
     prod.remove("RECORD_LAYOUT");
     assert!(matches!(load(&prod), Err(ConfigError::Refused(_))));
+}
+
+#[test]
+fn logical_object_limit_must_cover_the_maximum_put_body() {
+    let (prod, _) = wrangler_vars();
+    let mut prod = with_secrets(prod, &prod_providers());
+    for bad in ["0", "103809023", "5497558138881"] {
+        prod.insert("MAX_OBJECT_BYTES".into(), bad.into());
+        assert_eq!(
+            load(&prod).unwrap_err(),
+            ConfigError::Invalid("MAX_OBJECT_BYTES".into())
+        );
+    }
+    prod.insert("MAX_OBJECT_BYTES".into(), "1000000000000".into());
+    assert_eq!(load(&prod).unwrap().max_object_bytes, 1_000_000_000_000);
 }
 
 #[test]

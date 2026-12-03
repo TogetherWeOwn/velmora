@@ -84,8 +84,6 @@ use crate::types::{
 pub const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 /// Highest part number, and the most parts one Complete may list.
 pub const MAX_PARTS: u16 = 10_000;
-/// Maximum size supported by a completed object.
-pub const MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 /// Covers one bounded extent page, one segment seal, and the part list.
 const SEGMENTED_COMPLETE_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest accepted CompleteMultipartUpload body.
@@ -563,14 +561,26 @@ fn upload_id(target: &Target) -> Outcome<UploadId> {
     Ok(UploadId::new(raw))
 }
 
-fn part_number(target: &Target) -> Outcome<u16> {
+fn part_count_error(max_part_bytes: u64) -> S3Response {
+    S3Response::error(
+        400,
+        "InvalidArgument",
+        &format!(
+            "Part numbers must be 1 through {MAX_PARTS}. Use at most {MAX_PARTS} parts. \
+             Divide the object size in bytes by {MAX_PARTS} and round up to get the required \
+             part size. This endpoint accepts up to {max_part_bytes} decoded bytes per part."
+        ),
+    )
+}
+
+fn part_number(target: &Target, max_part_bytes: u64) -> Outcome<u16> {
     let raw = query_one(target, "partNumber")?.ok_or(ErrorCode::InvalidRequest)?;
     if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ErrorCode::InvalidArgument.into());
+        return Err(part_count_error(max_part_bytes).into());
     }
     match raw.parse::<u16>() {
         Ok(n) if (1..=MAX_PARTS).contains(&n) => Ok(n),
-        _ => Err(ErrorCode::InvalidArgument.into()),
+        _ => Err(part_count_error(max_part_bytes).into()),
     }
 }
 
@@ -770,7 +780,7 @@ where
     if !copy && a.headers.get("x-amz-copy-source-range").is_some() {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    let number = part_number(&a.target)?;
+    let number = part_number(&a.target, bridge.cfg.max_put_bytes)?;
     let id = upload_id(&a.target)?;
     let target = UploadTarget {
         bucket: &a.bucket.id,
@@ -838,7 +848,20 @@ where
     } else {
         // A part may be as long as a PutObject. Above one extent it is
         // stored as slices, never read whole.
-        let lengths = upload_lengths(&req.headers, bridge.cfg.max_put_bytes)?;
+        let max = bridge.cfg.max_put_bytes;
+        let lengths = upload_lengths(&req.headers, max).map_err(|error| {
+            if error == IngressError::EntityTooLarge {
+                Fail::Response(S3Response::error(
+                    400,
+                    "EntityTooLarge",
+                    &format!(
+                        "UploadPart accepts up to {max} decoded bytes per part. Use smaller parts."
+                    ),
+                ))
+            } else {
+                error.into()
+            }
+        })?;
         if lengths.decoded > bridge.cfg.max_extent_bytes {
             return sliced_part(bridge, &a, &target, number, req.body, lengths, observed).await;
         }
@@ -1333,9 +1356,6 @@ fn plan(
     if too_small {
         return Err(ErrorCode::EntityTooSmall.into());
     }
-    if size > MAX_OBJECT_BYTES {
-        return Err(ErrorCode::EntityTooLarge.into());
-    }
     let etag = format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), listed.len());
     let requires_composite =
         requires_composite || listed.iter().any(|part| part.checksum.is_some());
@@ -1612,14 +1632,15 @@ where
         },
     )
     .map_err(|e| match e {
+        ErrorCode::InvalidArgument => part_count_error(bridge.cfg.max_put_bytes).into(),
         // A document that lists no part at all is not a part list,
         // whether its root is empty or self-closing.
         ErrorCode::InvalidPart | ErrorCode::InvalidRequest
             if !body.windows(5).any(|w| w == b"<Part") =>
         {
-            ErrorCode::MalformedXML
+            ErrorCode::MalformedXML.into()
         }
-        e => e,
+        e => Fail::from(e),
     })?;
     drop(body);
     let target = UploadTarget {
@@ -1785,6 +1806,10 @@ where
             &parts,
             upload.sha256_composite || a.headers.get("x-amz-checksum-type") == Some("COMPOSITE"),
         )?;
+        let max = bridge.cfg.max_object_bytes;
+        if publication.size > max {
+            return Err(super::common::object_too_large(max).into());
+        }
         if request.deferred && publication.checksum.is_some() {
             // A part gained evidence after the response started. Retry
             // before publishing so the checksum can accompany the commit.
@@ -2142,13 +2167,10 @@ where
         {
             return Ok(no_content());
         }
-        match bridge.catalog.upload(&target).await? {
-            Some((upload, _)) => match upload.state {
-                UploadState::Aborted => return Ok(no_content()),
-                UploadState::Completed => return Err(ErrorCode::NoSuchUpload.into()),
-                UploadState::Open => {}
-            },
-            None => return Err(ErrorCode::NoSuchUpload.into()),
+        match bridge.catalog.upload_state(&target).await? {
+            Some(UploadState::Aborted) => return Ok(no_content()),
+            Some(UploadState::Open) => {}
+            Some(UploadState::Completed) | None => return Err(ErrorCode::NoSuchUpload.into()),
         }
     }
     Err(ErrorCode::SlowDown.into())

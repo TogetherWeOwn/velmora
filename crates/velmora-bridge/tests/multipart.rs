@@ -1390,6 +1390,63 @@ async fn complete_validates_the_part_list() {
 }
 
 #[tokio::test]
+async fn multipart_part_count_includes_part_10000() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 10_000, b"last part").await;
+    let mut parts = (1..=10_001).map(|n| (n, etag.as_str())).collect::<Vec<_>>();
+
+    let response = rig.complete("alpha", KEY, &id, &parts).await;
+    assert_eq!(response.outcome(), "400 InvalidArgument");
+    assert!(response.body.contains("at most 10000 parts"));
+    assert!(response.body.contains("16777216 decoded bytes per part"));
+
+    parts.pop();
+    let response = rig.complete("alpha", KEY, &id, &parts).await;
+    // The part list parsed successfully. Part 1 has not been uploaded.
+    assert_eq!(response.outcome(), "400 InvalidPart");
+    let response = rig.complete("alpha", KEY, &id, &parts[9_999..]).await;
+    assert_eq!(response.outcome(), "200", "{}", response.body);
+}
+
+#[tokio::test]
+async fn multipart_object_cap_preserves_the_open_upload_and_completion_receipt() {
+    let mut rig = Rig::new().await;
+    let cap = 16 * MIB;
+    Rc::get_mut(&mut rig.bridge).unwrap().cfg.max_object_bytes = cap as u64;
+    let id = rig.create("alpha", KEY).await;
+    let part = test_bytes(1, cap / 2);
+    let first = rig.part("alpha", KEY, &id, 1, &part).await;
+    let second = rig.part("alpha", KEY, &id, 2, &part).await;
+    let last = rig.part("alpha", KEY, &id, 3, b"x").await;
+
+    let all = [
+        (1, first.as_str()),
+        (2, second.as_str()),
+        (3, last.as_str()),
+    ];
+    let response = rig.complete("alpha", KEY, &id, &all).await;
+    assert_eq!(response.outcome(), "400 EntityTooLarge");
+    assert!(response.body.contains(&format!(
+        "<Message>This endpoint accepts objects up to {cap} bytes. \
+         Split larger files into multiple objects.</Message>"
+    )));
+    assert_eq!(
+        rig.upload_state(&rig.alpha, KEY, &id).await,
+        Some(UploadState::Open)
+    );
+    assert!(rig.object(&rig.alpha, KEY).await.is_none());
+
+    let response = rig.complete("alpha", KEY, &id, &all[..2]).await;
+    assert_eq!(response.outcome(), "200", "{}", response.body);
+    Rc::get_mut(&mut rig.bridge).unwrap().cfg.max_object_bytes = (cap - 1) as u64;
+    assert_eq!(
+        rig.complete("alpha", KEY, &id, &all[..2]).await.body,
+        response.body
+    );
+}
+
+#[tokio::test]
 async fn upload_part_refuses_bad_input_and_stores_nothing() {
     let rig = Rig::new().await;
     let id = rig.create("alpha", KEY).await;

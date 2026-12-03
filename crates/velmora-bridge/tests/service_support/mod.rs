@@ -977,6 +977,7 @@ pub fn config(providers: Vec<ProviderConfig>) -> BridgeConfig {
         region: REGION.to_string(),
         max_extent_bytes: 16 * 1024 * 1024,
         max_put_bytes: 16 * 1024 * 1024,
+        max_object_bytes: velmora_bridge::config::MAX_OBJECT_BYTES_LIMIT,
         slice_bytes: 8 * 1024 * 1024,
         multipart_slice_bytes: 8 * 1024 * 1024,
         max_object_extents: 10_000,
