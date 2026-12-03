@@ -20,8 +20,13 @@ then reads the providers' own meters back and judges each floor target.
    and storage by bucket, queue operations, Worker requests and CPU) and the
    PostgreSQL transaction count (`readback.py pg-snapshot` before and
    after). It prices them with `bench/prices.json` and judges every target.
-   With an idle window from the same stack, it also projects the floors to
-   a planning load. `replay.py cleanup` deletes the run's prefix.
+   With an idle window from the same stack (and its own PostgreSQL
+   snapshots), it also projects the floors to a planning load. A final
+   report passes only for a finished run with no requests lost to an
+   interruption and a full `verify` after the window; `--interim` judges the
+   targets without a verdict. Missing meters stop the report instead of
+   pricing as zero. `replay.py cleanup` deletes the run's prefix (every
+   version, in a versioned bucket).
 
 The endpoint must be an HTTPS origin whose first host label names
 `staging`, `drill` or `fp`. Every request is checked against it before it is
