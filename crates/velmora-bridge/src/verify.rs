@@ -1133,24 +1133,29 @@ where
         groups: &'p [(String, Vec<&'p ProviderConfig>)],
         first: usize,
         light: Option<&Light>,
-    ) -> Staged<Vec<(VerifyKind, UnixMs, Staged<(&'p ProviderConfig, ReadTally)>)>> {
+    ) -> Vec<(VerifyKind, UnixMs, Staged<(&'p ProviderConfig, ReadTally)>)> {
         let overlap =
             self.cfg.verify.overlap && first == 0 && groups.len() > 1 && !shares_a_pool(groups);
         let Some(light) = light.filter(|l| overlap && !l.need_full()) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
         let mut kinds = Vec::with_capacity(groups.len());
         for (index, (name, providers)) in groups.iter().enumerate() {
+            // A catalogue error here runs the round in order, which asks
+            // for this backbone's kind only once the ones before it are
+            // on record.
             let kind = self
                 .backbone_kind(extent, plan, &labels, index, name, providers, Some(light))
-                .await?;
-            if kind.is_full() {
-                return Ok(Vec::new());
+                .await;
+            match kind {
+                Ok(kind) if !kind.is_full() => kinds.push(kind),
+                _ => return Vec::new(),
             }
-            kinds.push(kind);
         }
         let began = self.clock.now();
+        let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);
+        crate::trace::job_note(|t| t.ask(began, wanted));
         let reads = groups
             .iter()
             .zip(&kinds)
@@ -1158,11 +1163,11 @@ where
         // Every read runs to its end: one dropped halfway would leave its
         // slot to expire instead of giving it back.
         let reads = join_all(reads).await;
-        Ok(kinds
+        kinds
             .into_iter()
             .zip(reads)
             .map(|(kind, read)| (kind, began, read))
-            .collect())
+            .collect()
     }
 
     /// `reached` is the resume point the job has got to and the row does
@@ -1192,7 +1197,7 @@ where
         // below in backbone order, as if they had come one after the other.
         let mut overlapped = self
             .overlapped_reads(lease, extent, &plan, &groups, first, light.as_ref())
-            .await?
+            .await
             .into_iter();
 
         for (index, (name, providers)) in groups.iter().enumerate().skip(first) {
