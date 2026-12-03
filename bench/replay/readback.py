@@ -245,6 +245,9 @@ def replay_totals(ops_path, start, end):
             # Whole-run accounting: every scheduled request needs an outcome, sent or skipped.
             if "ev" in row:
                 events.add(row["ev"])
+                c["last_outcome"] = max(c["last_outcome"], row["t"])
+                if not in_window(row["t"], start, end):
+                    c["outcomes_outside"] += 1
             if row["status"].startswith("skip"):
                 c["skipped"] += 1
             if not in_window(row["t"], start, end):
@@ -259,6 +262,12 @@ def replay_totals(ops_path, start, end):
             if status.startswith("err") or status == "sha_mismatch":
                 c["errors"] += 1
     c["events"] = len(events)
+    per_kind = defaultdict(set)
+    for ev in events:
+        kind, _, n = ev.partition(":")
+        per_kind[kind].add(int(n))
+    # Each kind's ids are 0..k-1 when every scheduled request of the run left an outcome.
+    c["ids_contiguous"] = all(ns == set(range(len(ns))) for ns in per_kind.values())
     return c
 
 
@@ -320,12 +329,31 @@ def pg_delta(before, after):
     return b1["xact"] - b0["xact"]
 
 
-def completeness(summary, r, start, end, min_hours, ledger_ok):
+def run_files(state):
+    """The run's own records in its state directory: start, finish and run id."""
+    out = {}
+    try:
+        out["started"] = float((state / "started").read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        out["finished"] = ts((state / "finished").read_text().strip())
+    except (OSError, ValueError):
+        pass
+    try:
+        out["run_id"] = json.loads((state / "meta.json").read_text())["run_id"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return out
+
+
+def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
     """Why this window cannot carry a final verdict, if it cannot."""
+    run = run or {}
     why = []
     if not ledger_ok:
         why.append("no ledger: stored bytes cannot be averaged over the window")
-    if not summary.get("finished"):
+    if not summary.get("finished") or "finished" not in run:
         why.append("the replay has not finished")
     if summary.get("stopped"):
         why.append(summary["stopped"])
@@ -333,23 +361,28 @@ def completeness(summary, r, start, end, min_hours, ledger_ok):
         why.append(
             f"{summary['skipped_on_resume']} scheduled requests were lost to an interruption"
         )
-    if "start" not in summary or "hours" not in summary:
-        why.append("the summary has no run bounds")
+    if "started" not in run or "hours" not in summary:
+        why.append("the run has no recorded start or duration")
     else:
-        run_start = ts(summary["start"])
-        run_end = run_start + summary["hours"] * 3600
         if summary["hours"] < min_hours:
             why.append(f"the run lasted {summary['hours']} h, under {min_hours} h")
+        last = max(run.get("finished", 0), r["last_outcome"])
         if (
-            ts(start) > run_start + 300
-            or ts(end) < run_end - 300
+            ts(start) > run["started"]
+            or ts(end) < last
             or ts(end) - ts(start) < min_hours * 3600
         ):
-            why.append("the window does not cover the whole replay")
-    scheduled = summary.get("scheduled", 0)
-    if r["events"] < scheduled:
+            why.append(
+                "the window does not cover the whole replay, from its start to its last outcome"
+            )
+    if r["outcomes_outside"]:
         why.append(
-            f"{scheduled - r['events']} of {scheduled} scheduled requests have no recorded outcome"
+            f"{r['outcomes_outside']} scheduled outcomes fall outside the window"
+        )
+    scheduled = summary.get("scheduled", 0)
+    if r["events"] != scheduled or not r["ids_contiguous"]:
+        why.append(
+            f"the receipt records {r['events']} scheduled requests, not the run's {scheduled}"
         )
     if r["skipped"] > scheduled // 1000:
         why.append(f"{r['skipped']} scheduled requests were skipped without being sent")
@@ -507,8 +540,15 @@ def report(a):
         }
         for k, t in TARGETS.items()
     }
+    state = Path(a.ops).parent
+    if Path(a.summary).parent != state:
+        sys.exit("--ops and --summary must come from one run's state directory")
+    run = run_files(state)
+    if summary.get("run_id", run.get("run_id")) != run.get("run_id"):
+        sys.exit("the summary belongs to another run")
+    out["run_id"] = run.get("run_id")
     out["incomplete"] = completeness(
-        summary, r, a.start, a.end, a.min_hours, ledger.exists()
+        summary, r, a.start, a.end, a.min_hours, ledger.exists(), run
     )
     if "start" in summary and "hours" in summary:
         drained = ts(summary["start"]) + summary["hours"] * 3600 + DRAIN_SECS

@@ -521,7 +521,16 @@ class ReadbackTest(unittest.TestCase):
     T0 = 1767225600.0  # START as a timestamp
 
     def report(
-        self, d, summary, meters, interim=False, end=None, ledger=True, dlq=0, idle=None
+        self,
+        d,
+        summary,
+        meters,
+        interim=False,
+        end=None,
+        ledger=True,
+        dlq=0,
+        idle=None,
+        start=None,
     ):
         ops = Path(d) / "ops.jsonl"
         ops.write_text(
@@ -557,10 +566,13 @@ class ReadbackTest(unittest.TestCase):
             led.db.close()
         sp = Path(d) / "summary.json"
         sp.write_text(json.dumps(summary))
+        (Path(d) / "started").write_text(f"{self.T0}\n")
+        (Path(d) / "finished").write_text("2026-01-03T23:59:00+00:00\n")
+        (Path(d) / "meta.json").write_text(json.dumps({"run_id": "r1"}))
         for name, x in (("pg0.json", 100), ("pg1.json", 112)):
             (Path(d) / name).write_text(json.dumps({"xact": x, "stats_reset": None}))
         a = types.SimpleNamespace(
-            start=self.START,
+            start=start or self.START,
             end=end or self.END,
             ops=str(ops),
             summary=str(sp),
@@ -638,6 +650,19 @@ class ReadbackTest(unittest.TestCase):
             )
             self.assertFalse(self.report(d, self.DONE, self.GOOD, ledger=False)["pass"])
             self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
+
+    def test_final_window_binds_to_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit):
+                self.report(d, dict(self.DONE, run_id="other"), self.GOOD)
+            out = self.report(
+                d,
+                self.DONE,
+                self.GOOD,
+                start="2026-01-01T00:00:30Z",
+                end="2026-01-04T00:01:00Z",
+            )
+            self.assertFalse(out["pass"])  # starts after the run's first request
 
     def test_dead_letters_after_the_window_fail_the_run(self):
         with tempfile.TemporaryDirectory() as d:

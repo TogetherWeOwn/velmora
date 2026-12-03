@@ -210,7 +210,9 @@ class Ledger:
     def delete(self, key):
         with self.lock:
             self.db.execute(
-                "UPDATE objects SET deleted=? WHERE key=?", (time.time(), key)
+                # The first deletion time stands: a later purge must not lengthen a lifetime.
+                "UPDATE objects SET deleted=? WHERE key=? AND deleted IS NULL",
+                (time.time(), key),
             )
 
     def pick(self, rng, lo=0, hi=None, deletable=False, exclude=()):
@@ -615,6 +617,7 @@ class Replay:
         s = {
             **old,  # keeps what earlier sessions recorded (finished, skipped, verified)
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "run_id": self.meta["run_id"],
             "counts": c,
             "errors": errors,
             "sha_mismatches": mismatches,
@@ -651,11 +654,13 @@ class Replay:
         self.pin(mix)
         if (self.state / "started").exists():
             start = float((self.state / "started").read_text())
+            events = schedule(mix, self.a.hours, self.a.scale, self.seed)
         else:
             self.seed_corpus(mix)
+            # The schedule first: the clock starts when the first request can be sent.
+            events = schedule(mix, self.a.hours, self.a.scale, self.seed)
             start = time.time()
             (self.state / "started").write_text(f"{start}\n")
-        events = schedule(mix, self.a.hours, self.a.scale, self.seed)
         elapsed = time.time() - start
         # Due before this session started and never recorded: lost to an interruption.
         skipped = sum(
