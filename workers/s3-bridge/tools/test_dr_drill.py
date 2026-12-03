@@ -138,6 +138,19 @@ class TeardownTest(unittest.TestCase):
                 dr_drill.isolate_catalogue({}, bad)
 
 
+class ArgsTest(unittest.TestCase):
+    def test_rehearsal_object_count_is_bounded(self):
+        base = ["rehearse", "--work", "/nonexistent", "--planetscale-env", "x", "--release", "r",
+                "--pg-app", "a", "--pg-migrate", "m", "--safety-bucket", "s", "--cache-bucket", "c"]
+        for bad in ("1", "201"):
+            with self.assertRaises(SystemExit), open(os.devnull, "w") as null:
+                old, sys.stderr = sys.stderr, null
+                try:
+                    dr_drill.main(base + ["--objects", bad])
+                finally:
+                    sys.stderr = old
+
+
 class ConfigTest(unittest.TestCase):
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",

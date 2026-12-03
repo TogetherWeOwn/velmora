@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import shutil
 import stat
 import subprocess
@@ -560,8 +561,14 @@ def deploy(state, config, secrets_file):
     out = work / "wrangler.ndjson"
     if out.exists():
         out.unlink()
+    # An explicit, empty env file: Wrangler otherwise loads `.env` and
+    # `.env.local` from the Worker directory, which could name another
+    # Worker or another API endpoint.
+    no_env = work / "empty.env"
+    no_env.write_text("")
     with (work / "wrangler.log").open("ab") as stream:
-        proc = subprocess.run([str(WRANGLER), "deploy", "-c", str(cfg), "--secrets-file", str(secrets_file)],
+        proc = subprocess.run([str(WRANGLER), "deploy", "-c", str(cfg), "--secrets-file", str(secrets_file),
+                               "--env-file", str(no_env)],
                               cwd=WORKER, env={
                                   "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                                   "HOME": os.environ.get("HOME", "/"),
@@ -574,7 +581,8 @@ def deploy(state, config, secrets_file):
         codes = re.findall(r"\[code: (\d+)\]", (work / "wrangler.log").read_text(errors="replace"))
         raise DrillError(f"drill Worker deploy failed (Cloudflare codes: {codes[-3:] or 'none'})")
     rows = [row for row in map(json.loads, out.read_text().splitlines()) if row.get("type") == "deploy"]
-    if not rows or any(row.get("worker_name", config["name"]) != config["name"] for row in rows):
+    if not rows or any(row.get("worker_name") != config["name"] or row.get("worker_name_overridden")
+                       for row in rows):
         raise DrillError("Wrangler did not report a deploy of the drill Worker")
     versions = [row["version_id"] for row in rows]
     log("deployed", maintenance=config["vars"]["MAINTENANCE"], version=versions[-1] if versions else None)
@@ -664,9 +672,15 @@ def replay(state, host, token_file, since_ms, margin_ms=None):
     # private run directory and goes at teardown, also when it is killed.
     scratch = state.work / "tmp"
     scratch.mkdir(mode=0o700, exist_ok=True)
-    env = child_env(VELMORA_ADMIN_TOKEN_FILE=str(token_file), TMPDIR=str(scratch))
+    # Only what the script needs: HOME in the scratch directory, so no
+    # operator curl config (a trace file, say) sees the bearer header.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(scratch),
+           "CURL_HOME": str(scratch), "LC_ALL": "C.UTF-8", "TMPDIR": str(scratch),
+           "VELMORA_ADMIN_TOKEN_FILE": str(token_file)}
     out = state.work / "replay.json"
-    with os.fdopen(private_file(out), "w") as stdout, (state.work / "replay.log").open("w") as stderr:
+    # Its stderr can carry raw answers that name objects: scratch, too.
+    with os.fdopen(private_file(out), "w") as stdout, \
+            os.fdopen(private_file(scratch / "replay.err"), "w") as stderr:
         child = subprocess.Popen([str(OPS / "catalog-replay.sh"), f"https://{host}", str(since_ms),
                                   *([] if margin_ms is None else [str(margin_ms)])],
                                  env=env, stdout=stdout, stderr=stderr, start_new_session=True)
@@ -1012,7 +1026,8 @@ def cmd_drill(args):
         state.mark("backup_point", restore_point)
         # The newest generations committed in production when the incident
         # is declared: each must be on the branch after the replay.
-        ro = read_secret_file(args.pg_ro)
+        ro = {k: v for k, v in read_secret_file(args.pg_ro).items() if k in PG_FIELDS}
+        ro["PGSSLMODE"] = "verify-full"
         if ro["PGUSER"].rpartition(".")[2] != prod["id"]:
             raise DrillError("--pg-ro is not a production role file")
         newest = [i for i in psql(ro, "BEGIN READ ONLY;\nSELECT id FROM generations ORDER BY id DESC "
@@ -1240,7 +1255,8 @@ def main(argv=None):
     worker.add_argument("--cache-bucket", required=True, help="an existing staging R2 bucket for CACHE")
     rehearse = sub.add_parser("rehearse", parents=[common, worker])
     rehearse.add_argument("--safety-bucket", required=True, help="an existing staging R2 bucket for SAFETY")
-    rehearse.add_argument("--objects", type=int, default=20)
+    rehearse.add_argument("--objects", type=int, default=20, choices=range(2, 201),
+                          metavar="2..200")
     drill = sub.add_parser("drill", parents=[common, worker])
     drill.add_argument("--pg-ro", required=True, help="0600 production kofra_ro connection file")
     drill.add_argument("--kek-file", required=True, help="0600 KEK escrow file")
@@ -1258,6 +1274,11 @@ def main(argv=None):
     teardown_cmd.add_argument("--database", default="kofra-catalogue")
     teardown_cmd.add_argument("--production-branch", default="main")
     args = parser.parse_args(argv)
+
+    def terminated(signum, frame):
+        # The same path as ^C: stop the replay's process group, then tear down.
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminated)
     {"rehearse": cmd_rehearse, "drill": cmd_drill, "probe": cmd_probe,
      "teardown": cmd_teardown}[args.cmd](args)
 
