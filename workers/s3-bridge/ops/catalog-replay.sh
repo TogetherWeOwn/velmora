@@ -119,7 +119,7 @@ while :; do
     . as $s
     | reduce ("disables","tenants","manifests","published","present","superseded","extents",
               "article_plans","safety_missing","tombstones","deleted","duplicate",
-              "other_bucket_total","held_checked","held_missing_total") as $k
+              "other_bucket_total","held_checked","held_missing_total","held_dropped_total") as $k
         ($t[0]; .[$k] = ((.[$k] // 0) + $s[$k]))
     | .unpublishable = ((.unpublishable // []) + $s.unpublishable)
     | .damaged_unpublished = ((.damaged_unpublished // []) + $s.damaged_unpublished)
