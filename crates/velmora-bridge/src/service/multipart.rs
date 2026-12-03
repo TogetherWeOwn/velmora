@@ -77,7 +77,7 @@ use crate::types::{
     Body, BridgeError, Bucket, CompleteUpload, CompleteUploadParts, ExtentId, ExtentPlacement,
     ExtentRow, ExtentState, GenerationRow, GenerationState, KeyStatus, PartExtent, PartPlacement,
     Perm, Precondition, RespBody, S3Request, S3Response, SafetyState, UploadId, UploadPartRow,
-    UploadRow, UploadState, WriteId,
+    UploadRow, UploadState, VersionStamp, WriteId,
 };
 
 /// Smallest non-final part.
@@ -1489,19 +1489,56 @@ where
     {
         if upload.state == UploadState::Completed && upload.complete_digest == Some(*digest) {
             observed.mark_stage(Stage::Other);
-            return complete_from_receipt(request, upload, bridge.clock.now().0);
+            let version = receipt_version(bridge, &upload, observed).await?;
+            return complete_from_receipt(request, upload, bridge.clock.now().0, &version);
         }
     }
     Err(refusal.into())
+}
+
+/// The version a completed upload published, for the answer to a retry
+/// of its Complete. Only where the catalogue has versioning.
+async fn receipt_version<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    upload: &UploadRow,
+    observed: &mut RequestObservation,
+) -> Outcome<VersionStamp>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let Some(id) = upload
+        .completed_generation_id
+        .as_ref()
+        .filter(|_| bridge.catalog.bucket_versioning_enabled())
+    else {
+        return Ok(VersionStamp::Unversioned);
+    };
+    Ok(bridge
+        .catalog
+        .generation_stamp(&upload.bucket_id, id)
+        .await
+        .inspect_err(observed.on_error(Stage::Lookup))?)
 }
 
 fn complete_from_receipt(
     request: &CompletionRequest,
     upload: UploadRow,
     modified_ms: i64,
+    version: &VersionStamp,
 ) -> Outcome<S3Response> {
     let a = &request.authed;
-    if request.deferred && upload.result_checksum_json.is_some() {
+    // A deferred answer sent its headers before it found the receipt:
+    // one that carries a checksum or a version id (the bucket has had
+    // versioning configured since this request read it) cannot be told
+    // whole. The client's retry is not deferred and answers in full.
+    if request.deferred
+        && (upload.result_checksum_json.is_some() || *version != VersionStamp::Unversioned)
+    {
         return Err(ErrorCode::SlowDown.into());
     }
     let etag = upload.result_etag.ok_or(Fail::Internal)?;
@@ -1513,7 +1550,9 @@ fn complete_from_receipt(
     if checksum.is_none() && a.headers.get("x-amz-checksum-type") == Some("COMPOSITE") {
         return Err(ErrorCode::InvalidPart.into());
     }
-    complete_response(a, etag, checksum, modified_ms)
+    let mut response = complete_response(a, etag, checksum, modified_ms)?;
+    super::versioning::with_version(&mut response, version);
+    Ok(response)
 }
 
 fn complete_response(
@@ -1680,7 +1719,18 @@ where
                 || upload.result_checksum_json.is_some()
                 || parts.iter().any(|part| part.checksum_sha256.is_some())
         });
-    let deferred = large && !sha256_response;
+    // A deferred answer has sent its headers before the object is
+    // published, so a bucket with versioning configured, whose answer
+    // carries the new version id, is answered when the batch is done.
+    let deferred = large
+        && !sha256_response
+        && !(bridge.catalog.bucket_versioning_enabled()
+            && bridge
+                .catalog
+                .bucket_versioning(&a.bucket.id)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?
+                .is_some());
     let request = CompletionRequest {
         authed: a,
         id,
@@ -1781,7 +1831,8 @@ where
                 if upload.complete_digest != Some(digest) {
                     return Err(ErrorCode::NoSuchUpload.into());
                 }
-                return complete_from_receipt(request, upload, bridge.clock.now().0);
+                let version = receipt_version(bridge, &upload, observed).await?;
+                return complete_from_receipt(request, upload, bridge.clock.now().0, &version);
             }
         }
         if lost_at == Some(upload.revision) {
@@ -1965,6 +2016,7 @@ where
                 .await
                 .inspect_err(|error| observed.mark_error(Stage::storage(error), error))?;
             let commit = CompleteUploadParts {
+                headers_sent: request.deferred,
                 generation: generation.clone(),
                 parts,
                 now,
@@ -1973,7 +2025,7 @@ where
             // A response does not wait for hundreds of queue requests.
             bridge
                 .catalog
-                .complete_upload_parts(
+                .complete_upload_parts_stamped(
                     &target,
                     upload.revision,
                     &digest,
@@ -2005,13 +2057,14 @@ where
                 })
                 .collect::<Outcome<Vec<_>>>()?;
             let commit = CompleteUpload {
+                headers_sent: request.deferred,
                 generation: generation.clone(),
                 placements,
                 now,
             };
             bridge
                 .catalog
-                .complete_upload(
+                .complete_upload_stamped(
                     &target,
                     upload.revision,
                     &digest,
@@ -2022,13 +2075,17 @@ where
                 .await
         }
         .inspect_err(observed.on_error(Stage::Commit))?;
+        let (outcome, version) = outcome;
         match outcome {
             PublishOutcome::Applied => {
                 if !use_segments {
                     let ids = rows.into_iter().map(|e| e.id).collect();
                     send_post_jobs(bridge, &generation.id, ids, now).await;
                 }
-                return complete_response(a, publication.etag, publication.checksum, now.0);
+                let mut response =
+                    complete_response(a, publication.etag, publication.checksum, now.0)?;
+                super::versioning::with_version(&mut response, &version);
+                return Ok(response);
             }
             PublishOutcome::Refused(record) => {
                 // Nothing was published under this id, so its record
@@ -2044,6 +2101,19 @@ where
                     .restore_pending()
                     .await
                     .inspect_err(observed.on_error(Stage::Lookup))?
+                {
+                    return Err(ErrorCode::SlowDown.into());
+                }
+                // A deferred answer whose bucket has had versioning
+                // configured since: refused, as its headers carry no
+                // version id. The client's retry is answered in full.
+                if request.deferred
+                    && bridge
+                        .catalog
+                        .bucket_versioning(&a.bucket.id)
+                        .await
+                        .inspect_err(observed.on_error(Stage::Lookup))?
+                        .is_some()
                 {
                     return Err(ErrorCode::SlowDown.into());
                 }

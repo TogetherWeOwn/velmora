@@ -282,6 +282,7 @@ async fn delete_objects_takes_a_document_larger_than_an_extent() {
 #[tokio::test(flavor = "current_thread")]
 async fn delete_objects_refuses_a_document_it_cannot_take() {
     let rig = rig_selected();
+    rig.bridge.catalog.sql.no_versioning.set(true);
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "k0", b"payload").await.expect(200);
 
@@ -302,7 +303,8 @@ async fn delete_objects_refuses_a_document_it_cannot_take() {
             "<Other><Object><Key>k0</Key></Object></Other>".to_string(),
             "MalformedXML",
         ),
-        // A version cannot be deleted here: refused, not ignored.
+        // Where the catalogue has no versioning (below), a version
+        // cannot be deleted: refused, not ignored.
         (
             "<Delete><Object><Key>k0</Key><VersionId>1</VersionId></Object></Delete>".to_string(),
             "InvalidRequest",

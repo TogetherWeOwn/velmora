@@ -65,6 +65,11 @@ async fn create_catalogue(local: &Local, schema: &str) -> PgConnection {
     ))
     .await
     .unwrap();
+    db.batch_execute(include_str!(
+        "../../../s3-bridge/pg/0015_bucket_versioning.sql"
+    ))
+    .await
+    .unwrap();
     conn
 }
 

@@ -265,6 +265,8 @@ async fn a_head_bucket_and_an_unsupported_route_log_their_reason() {
     resp.expect(500);
     assert_eq!(fields(&line), "stage=auth err=Sql code=sql_other");
 
+    // Not served where the catalogue has no versioning.
+    rig.bridge.catalog.sql.no_versioning.set(true);
     let versions = signer.sign(
         rig.now(),
         Method::Get,

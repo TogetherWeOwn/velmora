@@ -266,6 +266,66 @@ async fn a_grant_across_owners_joins_nothing_of_the_object() {
     assert_eq!(live.extents.len(), 1);
 }
 
+/// Nor is the versioning status of a bucket the key may not read: the
+/// statement returns it only under the grant and owner rule.
+#[tokio::test(flavor = "current_thread")]
+async fn a_grant_across_owners_reads_no_versioning_status() {
+    let rig = rig_selected();
+    if !rig.bridge.catalog.sql.supports_bucket_versioning() {
+        return;
+    }
+    let theirs = rig
+        .bucket_owned("bkt-theirs", true, "t_bbbbbbbbbbbbbbbb")
+        .await;
+    rig.key_of(
+        "AKIDTESTOWNER0000001",
+        secret(),
+        KeyStatus::Active,
+        "t_bbbbbbbbbbbbbbbb",
+    )
+    .await;
+    rig.grant("AKIDTESTOWNER0000001", &theirs, Perm::Rw).await;
+    rig.key_of(
+        "AKIDTESTOTHER0000001",
+        secret(),
+        KeyStatus::Active,
+        "t_aaaaaaaaaaaaaaaa",
+    )
+    .await;
+    rig.grant("AKIDTESTOTHER0000001", &theirs, Perm::Rw).await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.inner
+        .fixture_exec(
+            "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) \
+             VALUES (?1, 'Suspended', 1)",
+            &[SqlValue::Text(theirs.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let statement = sql.dialect().pick(
+        velmora_bridge::sql::READ_LOOKUP_STATEMENTS[2],
+        velmora_bridge::sql::READ_LOOKUP_STATEMENTS[3],
+    );
+    let params = |akid: &str| {
+        let mut p = vec![
+            SqlValue::Text(akid.into()),
+            SqlValue::Text("bkt-theirs".into()),
+            SqlValue::Text("obj".into()),
+        ];
+        p.extend((0..5).map(|_| SqlValue::Int(0)));
+        p
+    };
+    let suspended = |rows: &[Row]| {
+        rows.iter()
+            .flatten()
+            .any(|col| *col == SqlValue::Text("Suspended".into()))
+    };
+    let theirs = sql.query(statement, &params("AKIDTESTOTHER0000001")).await;
+    assert!(!suspended(&theirs.unwrap()));
+    let owner = sql.query(statement, &params("AKIDTESTOWNER0000001")).await;
+    assert!(suspended(&owner.unwrap()));
+}
+
 /// A window past the longest that brings extents reads no extent
 /// reference at all: the cut is made before the bisections and the
 /// extent join, not after them (PostgreSQL plan, as production runs it).

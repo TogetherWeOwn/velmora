@@ -1014,6 +1014,12 @@ the code real data relies on. Never roll back past the floor:
   variable back to `flat` does not lower the floor, because the tenant
   records that were written stay. This floor is independent of the
   `PACKED_PLANS` floor: the later of the two versions is the floor.
+- **Once `BUCKET_VERSIONING=on` has been deployed** (from then on a
+  `bucket_versioning` row can exist): never, with writes open, to a
+  version from before bucket versioning; it would retire versions for
+  good (see the rollback hazard under Bucket versioning). Fix forward,
+  or roll back with writes refused. The deploy that turns it on rolls
+  back to a release with versioning, which is safe.
 
 Above the floor a rollback is still not free:
 
@@ -1655,6 +1661,136 @@ and outstanding copies before quoting a deadline. Hyperdrive uses
 uncached catalogue queries in production. The frozen D1 catalogue
 and any retained catalogue exports or cutover snapshots have their
 own expiry and can still contain pre-cutover wraps.
+
+## Bucket versioning
+
+A bucket opts in with PutBucketVersioning (`Enabled`, later
+`Suspended`; never back to unversioned, and `MfaDelete` is
+`NotImplemented`). Only the PostgreSQL catalogue serves it: on D1 the
+`?versioning`, `?versions` and `versionId` requests answer
+`501 NotImplemented`. A bucket that never opted in answers as before.
+
+**The switch.** PutBucketVersioning is served only with the Worker
+variable `BUCKET_VERSIONING=on` (on PostgreSQL; `on` on D1 fails the
+Worker's start, as `BUCKET_CORS` does). Absent or `off`, it answers
+`501 NotImplemented` and stores nothing. Everything else does not wait
+for the switch: GET `?versioning`, ListObjectVersions, `versionId`
+reads and deletes, and every write and delete follow the bucket's
+stored `bucket_versioning` row whenever the catalogue has versioning.
+A Worker deployed with the switch off therefore keeps the versions of
+any bucket configured later. Turning it on is a separate, later
+configuration deploy, and it is the floor event below: its own
+rollback target (the release deployed with the switch off) already
+understands versioning, so an automatic rollback of that deploy is
+safe. Leave `wrangler.toml` without the variable (absent is off);
+set it for the deploy that turns it on.
+
+Versions are catalogue rows. A noncurrent version is a `generations`
+row with `state = 'live'` that the `objects` pointer does not name, so
+its extents stay in service; a delete marker is a row with
+`state = 'deleted'` and `delete_marker = 1`, and no extents. A
+noncurrent version counts in the usage counters as a live object
+(`live_objects`, `live_bytes`); a marker does not. A delete without a
+`versionId` stores a tombstone record under the marker's id before the
+batch, as any delete does. A delete with `versionId` stores no record.
+
+**Refused deletes.** A delete reads the bucket's status before its
+batch. When versioning is configured in between, the unversioned batch
+is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
+key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+a plain delete leaves a marker; a retry of a conditional delete gets
+`501` again, as every conditional delete on a bucket with versioning
+configured does. Residual: a delete that was refused or lost keeps its
+tombstone record, as a lost delete does without versioning, and a
+replay of the records may apply it. The same records always replay the
+same way. While the bucket is `Enabled`, the replay puts a numbered
+marker over the key's retained version: nothing is lost, the version
+stays readable by its id, and deleting the marker by its version id
+restores the object. While the bucket is `Suspended`, the replay puts
+a null marker that replaces the key's null version, as a Suspended
+delete does: the null version is retired and deleting the marker does
+not bring it back. Numbered versions of the key are kept either way.
+
+**Restores.** A PlanetScale point-in-time branch restore (the
+production restore path) keeps every version and marker: they are
+rows. A replay of the R2 records keeps versions only where the
+catalogue it replays into already has the bucket's versioning
+configuration (`bucket_versioning` is not in the records). There a
+replayed PUT replaces what a PUT under the current status replaces
+(nothing while `Enabled`, the null version while `Suspended`) and is
+stamped as a numbered or null version, and a replayed tombstone
+becomes a delete marker only when its id sorts above every version and
+marker the key lists: an older tombstone changes nothing (it neither
+adds a marker nor retires a version), as an older delete never wins
+over a newer write. An older replayed PUT is refused the same way. The
+status used is the one at replay time, not the one at the original
+write: replayed while `Suspended`, a version written while `Enabled`
+becomes the null version and the key's next replayed write replaces
+it, so set the bucket `Enabled` before a replay to keep every replayed
+write as a version. Into a catalogue without the configuration, for example a fresh
+one, a replay restores each key to its newest generation as on a
+bucket without versioning: a replayed PUT retires the generation it
+replaces, its extents are collected, and a replayed tombstone deletes
+the key. Restore a bucket with versioning from a branch; replay only
+the records after the branch's restore point.
+
+**Known limit of record replay.** A permanent version delete
+(`versionId`) and the removal of a delete marker store no R2 record.
+A replay of the records after a restore point can therefore publish a
+version that was deleted for good after that point, or bring back a
+marker that was removed. This must have a record before the GC of
+deleted versions is enabled (#382); until then, check the versions of
+a replayed bucket against what its owner expects.
+
+**Deploy order.** Apply and verify PG stage 0014 before deploying the
+Worker that returns multipart SHA-256 checksums. Part evidence is
+bound to the extent id, so an older Worker can replace a part without
+carrying its checksum forward. D1 Workers keep the ETag-only multipart
+response. The SQLite twin exercises the PG schema in native tests.
+
+Apply and verify PG stages 0015 (`bucket_versioning`,
+`generations.versioned`, `generations.delete_marker`) and 0016 (the
+partial indexes `generations_versions` and `generations_null_versions`,
+built `CONCURRENTLY` outside a transaction) before deploying the
+Worker that serves versioning. That Worker reads `bucket_versioning`
+in every write batch and in the GET lookup, so on a catalogue without
+0015 every write and read fails. Without 0016, ListObjectVersions and
+version lookups scan the superseded history of a key, and a `null`
+lookup the numbered versions above it. D1 Workers do not read either
+stage. The SQLite twins exercise the PG schema in native tests.
+
+**Rollback hazard.** Once any `bucket_versioning` row exists, never
+roll the Worker back below this release while writes are open. With
+the switch, the first row can only appear after `BUCKET_VERSIONING=on`
+has been deployed, so the floor is the deploy that turned it on:
+after it, roll back (by hand or by the CI rollback after a failed
+smoke) only to a release with versioning, or with writes refused. An
+older Worker ignores `bucket_versioning` and the new columns: its PUT
+on a key of a bucket with versioning `Enabled` retires the current
+version for good (and its extents are collected) instead of keeping it
+as noncurrent, and its DELETE retires the current version instead of
+writing a marker. Those versions cannot be brought back short of a
+branch restore. Fix forward instead, or roll back only with writes
+refused (maintenance) until a release with versioning serves again.
+Reads on an older Worker are safe: a noncurrent version stays `live`
+and invisible (its extents stay in service and keep counting in
+usage), and a delete marker is invisible.
+
+An older Worker's PUT under `Suspended` writes an unstamped
+generation (`versioned = 0`) without retiring the existing null
+version, which can leave two live null versions of one key. The
+current release tolerates that: `versionId=null` and ListObjectVersions
+name the newest of them only, and the next PUT under `Suspended` or
+delete of `versionId=null` retires all of them, the older ones first,
+so that extents they share leave service with the newest.
+
+**Cost.** `generations_versions` holds every live generation and
+marker, and `generations_null_versions` every live null version and
+null marker (in a bucket without versioning, every live generation):
+two more index entries per PutObject, CopyObject and Complete, and two
+removals when a generation is retired. A write batch probes the
+newest listed id of the key (which orders a new version after every
+listed one) and the key's null versions, each one index probe.
 
 ## Packed article plans
 

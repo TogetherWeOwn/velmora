@@ -1184,7 +1184,9 @@ async fn a_refused_write_that_is_published_after_all_does_not_answer_412() {
         sql(
             rig,
             &format!(
-                "INSERT INTO generations SELECT '{}', bucket_id, key, 'superseded', size, etag, \
+                "INSERT INTO generations(id, bucket_id, key, state, size, etag, checksum_json, \
+                 content_json, user_meta_json, extent_count, created_at, retired_at) \
+                 SELECT '{}', bucket_id, key, 'superseded', size, etag, \
                  checksum_json, content_json, user_meta_json, extent_count, created_at, \
                  created_at FROM generations WHERE key = 'k' AND state = 'live';",
                 mine[0]

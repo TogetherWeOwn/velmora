@@ -1306,6 +1306,171 @@ pub struct CopyGeneration {
     pub now: UnixMs,
 }
 
+db_enum!(
+    /// `bucket_versioning.status`. A bucket without a row never had
+    /// versioning configured, and S3 never returns it to that state.
+    VersioningStatus { Enabled => "Enabled", Suspended => "Suspended" }
+);
+
+/// The S3 version a publication, delete or read is about: the value of
+/// `x-amz-version-id`, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionStamp {
+    /// The bucket never had versioning configured: no header.
+    Unversioned,
+    /// The null version (`generations.versioned = 0`) of a bucket that
+    /// has versioning configured.
+    Null,
+    /// A version written while versioning was enabled: its generation id.
+    Id(GenerationId),
+}
+
+impl VersionStamp {
+    /// The stamp of a generation, given its `versioned` flag and whether
+    /// its bucket has versioning configured.
+    pub fn of(id: &GenerationId, versioned: bool, configured: bool) -> Self {
+        match (versioned, configured) {
+            (true, _) => Self::Id(id.clone()),
+            (false, true) => Self::Null,
+            (false, false) => Self::Unversioned,
+        }
+    }
+
+    /// The `x-amz-version-id` value.
+    pub fn header(&self) -> Option<&str> {
+        match self {
+            Self::Unversioned => None,
+            Self::Null => Some("null"),
+            Self::Id(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// How a request names one version of a key (`versionId`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionRef {
+    /// `versionId=null`: the key's null version or null delete marker.
+    Null,
+    Id(GenerationId),
+}
+
+impl VersionRef {
+    /// A `versionId` value: `null`, or a generation id as this service
+    /// mints them (`g_` then 29 lowercase hex digits). `None` when it is
+    /// neither: S3 answers `InvalidArgument`.
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == "null" {
+            return Some(Self::Null);
+        }
+        let hex = value.strip_prefix("g_")?;
+        (hex.len() == 29 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self::Id(GenerationId::new(value)))
+    }
+
+    /// The `versionId` value it was read from.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Null => "null",
+            Self::Id(id) => id.as_str(),
+        }
+    }
+}
+
+/// One version of a key that S3 still lists: a live generation or an
+/// active delete marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectVersion {
+    /// For a delete marker: state `deleted`, size 0, no extents.
+    pub generation: GenerationRow,
+    /// Written while versioning was enabled (its version id is its id).
+    pub versioned: bool,
+    pub delete_marker: bool,
+}
+
+impl ObjectVersion {
+    /// The `versionId` S3 shows for it.
+    pub fn version_id(&self) -> &str {
+        if self.versioned {
+            self.generation.id.as_str()
+        } else {
+            "null"
+        }
+    }
+}
+
+/// What a GET, HEAD or DELETE without `versionId` needs to know about a
+/// key, read in one statement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectHead {
+    /// The bucket's versioning status; `None` = never configured.
+    pub status: Option<VersioningStatus>,
+    /// The current version, as [`crate::ports::Catalog::live_generation`].
+    pub current: Option<GenerationRow>,
+    /// The current version was written while versioning was enabled.
+    pub current_versioned: bool,
+    /// Without a current version: the version of the key's newest listed
+    /// entry, if that is an active delete marker.
+    pub marker: Option<VersionStamp>,
+}
+
+impl ObjectHead {
+    /// The stamp of the current version.
+    pub fn current_stamp(&self) -> VersionStamp {
+        match &self.current {
+            Some(g) => VersionStamp::of(&g.id, self.current_versioned, self.status.is_some()),
+            None => VersionStamp::Unversioned,
+        }
+    }
+}
+
+/// One row of a ListObjectVersions page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedVersion {
+    pub id: GenerationId,
+    pub key: String,
+    pub versioned: bool,
+    pub delete_marker: bool,
+    pub size: u64,
+    pub etag: String,
+    pub created_at: UnixMs,
+}
+
+impl ListedVersion {
+    /// The `VersionId` S3 shows for it.
+    pub fn version_id(&self) -> &str {
+        if self.versioned {
+            self.id.as_str()
+        } else {
+            "null"
+        }
+    }
+}
+
+/// A ListObjectVersions read: the listed entries of a bucket in key order
+/// and, within a key, newest first, strictly after `after` (a key and,
+/// optionally, a generation id of that key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionQuery {
+    pub prefix: String,
+    /// Exclusive bound: the key, and the generation id below which the
+    /// key's entries continue. `(key, None)` = after every entry of `key`.
+    pub after: Option<(String, Option<GenerationId>)>,
+    /// Skip every key that starts with this (a folded CommonPrefix).
+    pub skip_prefix: Option<String>,
+    /// At most this many rows, at most 1,001.
+    pub limit: u32,
+}
+
+/// What a DELETE did in a bucket with versioning configured, or with a
+/// `versionId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionDeleted {
+    /// `x-amz-version-id`: the version removed, or the marker created.
+    pub version: VersionStamp,
+    /// The version removed or created is a delete marker.
+    pub delete_marker: bool,
+}
+
 /// Where one staged part extent lands in the completed object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtentPlacement {
@@ -1324,6 +1489,10 @@ pub struct CompleteUpload {
     /// In part order.
     pub placements: Vec<ExtentPlacement>,
     pub now: UnixMs,
+    /// The answer's headers were sent before the publication (a deferred
+    /// Complete) and carry no version id: the batch is refused where the
+    /// bucket has versioning configured, and the client tries again.
+    pub headers_sent: bool,
 }
 
 /// Where a validated multipart part begins in the completed object.
@@ -1341,6 +1510,8 @@ pub struct CompleteUploadParts {
     pub generation: GenerationRow,
     pub parts: Vec<PartPlacement>,
     pub now: UnixMs,
+    /// As [`CompleteUpload::headers_sent`].
+    pub headers_sent: bool,
 }
 
 /// `GET /_admin/status` catalogue figures.

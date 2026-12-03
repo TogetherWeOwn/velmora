@@ -3,7 +3,8 @@
 // Copied verbatim except: line 4 `use crate::s3::{...}` -> `use crate::{...}`; this header;
 // `parse_complete` names the part checksum element from `ChecksumAlgorithm::name`;
 // `parse_delete` answers `MalformedXML` (as S3 does) for a list that is empty or
-// longer than the maximum; `DeleteOutcome` and `delete_result` are added.
+// longer than the maximum, and reads an optional `VersionId` per entry;
+// `DeleteOutcome` and `delete_result` are added.
 
 use quick_xml::{events::Event, Reader};
 
@@ -13,6 +14,8 @@ use crate::{decimal, upload::digest_value, ErrorCode, Policy, Result};
 #[derive(Clone, Debug)]
 pub struct DeleteRequest {
     pub keys: Vec<String>,
+    /// The `VersionId` of each entry, parallel to `keys`.
+    pub version_ids: Vec<Option<String>>,
     pub quiet: bool,
 }
 
@@ -53,11 +56,25 @@ pub(super) fn xml_char(c: char) -> bool {
 /// tiny elements would otherwise build a tree many times its own size
 /// before any count of its entries is taken.
 pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, false)
+}
+
+/// [`tree`] that reads a self-closing element (`<A/>`) as `<A></A>`.
+pub(super) fn tree_expanding_empty(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, true)
+}
+
+fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: bool) -> Result<Node> {
     if bytes.len() > max_bytes {
         return Err(ErrorCode::InvalidRequest);
     }
     let mut nodes = 0usize;
     let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = expand_empty;
     let mut stack: Vec<Node> = Vec::new();
     let mut root = None;
     let mut declared = false;
@@ -184,11 +201,12 @@ pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<N
 }
 
 pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<DeleteRequest> {
-    // The root, one `Quiet`, and an `Object` with its `Key` per entry.
+    // The root, one `Quiet`, and an `Object` with its `Key` and
+    // `VersionId` per entry.
     let root = tree(
         bytes,
         policy.limits.control_xml_bytes,
-        2 * maximum.min(1000) + 2,
+        3 * maximum.min(1000) + 2,
     )?;
     if root.name != "Delete" {
         return Err(ErrorCode::MalformedXML);
@@ -196,6 +214,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     root.container()?;
     let mut quiet = None;
     let mut keys = Vec::new();
+    let mut version_ids = Vec::new();
     for node in root.children {
         match node.name.as_str() {
             "Quiet" if quiet.is_none() => {
@@ -216,17 +235,26 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
                 {
                     return Err(ErrorCode::NotImplemented);
                 }
-                if node.children.len() != 1 || node.children[0].name != "Key" {
-                    return Err(ErrorCode::InvalidRequest);
+                let mut key = None;
+                let mut version_id = None;
+                for field in &node.children {
+                    match field.name.as_str() {
+                        "Key" if key.is_none() => key = Some(field.leaf()?),
+                        "VersionId" if version_id.is_none() => version_id = Some(field.leaf()?),
+                        _ => return Err(ErrorCode::InvalidRequest),
+                    }
                 }
-                let key = node.children[0].leaf()?;
-                if key.is_empty() {
-                    return Err(ErrorCode::InvalidRequest);
+                let key = key
+                    .filter(|k| !k.is_empty())
+                    .ok_or(ErrorCode::InvalidRequest)?;
+                if version_id == Some("") {
+                    return Err(ErrorCode::InvalidArgument);
                 }
                 if keys.len() >= maximum.min(1000) {
                     return Err(ErrorCode::MalformedXML);
                 }
                 keys.push(key.to_owned());
+                version_ids.push(version_id.map(str::to_owned));
             }
             _ => return Err(ErrorCode::InvalidRequest),
         }
@@ -236,6 +264,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     }
     Ok(DeleteRequest {
         keys,
+        version_ids,
         quiet: quiet.unwrap_or(false),
     })
 }
@@ -244,6 +273,13 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     Deleted,
+    /// Deleted on a bucket with versioning: the version removed, or the
+    /// delete marker written (`delete_marker` with its version id).
+    Removed {
+        version_id: Option<String>,
+        delete_marker: bool,
+        delete_marker_version_id: Option<String>,
+    },
     /// An S3 error code and its message, for this key only.
     Failed {
         code: &'static str,
@@ -259,25 +295,66 @@ pub fn delete_result(
     outcomes: &[DeleteOutcome],
     quiet: bool,
 ) -> Result<crate::Response> {
+    delete_result_versions(keys, &[], outcomes, quiet)
+}
+
+/// [`delete_result`] where an entry may name a version: an `Error` for it
+/// carries the `VersionId` it asked for. `version_ids` is in request order
+/// and may be shorter than `keys` (the rest name none).
+pub fn delete_result_versions(
+    keys: &[String],
+    version_ids: &[Option<String>],
+    outcomes: &[DeleteOutcome],
+    quiet: bool,
+) -> Result<crate::Response> {
     if keys.len() != outcomes.len() {
         return Err(ErrorCode::InternalError);
     }
     let mut out = format!("<DeleteResult xmlns=\"{}\">", crate::listing::NS);
-    for (key, outcome) in keys.iter().zip(outcomes) {
+    let versions = version_ids
+        .iter()
+        .map(Option::as_deref)
+        .chain(std::iter::repeat(None));
+    for ((key, outcome), version) in keys.iter().zip(outcomes).zip(versions) {
         match outcome {
-            DeleteOutcome::Deleted if quiet => {}
+            DeleteOutcome::Deleted | DeleteOutcome::Removed { .. } if quiet => {}
             DeleteOutcome::Deleted => {
                 out.push_str(&format!(
                     "<Deleted><Key>{}</Key></Deleted>",
                     crate::xml(key)
                 ));
             }
-            DeleteOutcome::Failed { code, message } => out.push_str(&format!(
-                "<Error><Key>{}</Key><Code>{}</Code><Message>{}</Message></Error>",
-                crate::xml(key),
-                crate::xml(code),
-                crate::xml(message)
-            )),
+            DeleteOutcome::Removed {
+                version_id,
+                delete_marker,
+                delete_marker_version_id,
+            } => {
+                out.push_str(&format!("<Deleted><Key>{}</Key>", crate::xml(key)));
+                if let Some(v) = version_id {
+                    out.push_str(&format!("<VersionId>{}</VersionId>", crate::xml(v)));
+                }
+                if *delete_marker {
+                    out.push_str("<DeleteMarker>true</DeleteMarker>");
+                }
+                if let Some(m) = delete_marker_version_id {
+                    out.push_str(&format!(
+                        "<DeleteMarkerVersionId>{}</DeleteMarkerVersionId>",
+                        crate::xml(m)
+                    ));
+                }
+                out.push_str("</Deleted>");
+            }
+            DeleteOutcome::Failed { code, message } => {
+                out.push_str(&format!("<Error><Key>{}</Key>", crate::xml(key)));
+                if let Some(v) = version {
+                    out.push_str(&format!("<VersionId>{}</VersionId>", crate::xml(v)));
+                }
+                out.push_str(&format!(
+                    "<Code>{}</Code><Message>{}</Message></Error>",
+                    crate::xml(code),
+                    crate::xml(message)
+                ));
+            }
         }
     }
     out.push_str("</DeleteResult>");

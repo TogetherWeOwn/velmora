@@ -19,11 +19,16 @@
 
 mod control;
 mod cors;
+mod versioning;
 pub use control::{
-    completion_result, delete_result, parse_complete, parse_delete, DeleteOutcome, DeleteRequest,
+    completion_result, delete_result, delete_result_versions, parse_complete, parse_delete,
+    DeleteOutcome, DeleteRequest,
 };
 pub use cors::{
     valid_cors_header, valid_cors_origin, CorsConfiguration, CorsMatch, MAX_CORS_BYTES,
+};
+pub use versioning::{
+    parse_versioning, versioning_response, VersioningStatus, MAX_VERSIONING_BYTES,
 };
 
 use std::collections::BTreeMap;

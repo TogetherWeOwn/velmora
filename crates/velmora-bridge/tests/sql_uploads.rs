@@ -198,6 +198,7 @@ impl Fx {
             })
             .collect::<Vec<_>>();
         CompleteUpload {
+            headers_sent: false,
             generation: GenerationRow {
                 id: GenerationId::mint(T0, [self.next(); 8]),
                 bucket_id: bucket.clone(),

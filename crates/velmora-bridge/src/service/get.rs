@@ -35,8 +35,8 @@ use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, ReadExtent};
 use crate::types::{
-    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, R2Copies, RespBody, Result,
-    S3Request, S3Response, SafetyState, UnixMs,
+    BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, GenerationRow, R2Copies,
+    RespBody, Result, S3Request, S3Response, SafetyState, UnixMs, VersionStamp,
 };
 
 /// Least time between two `last_read_at` writes for one extent. The
@@ -528,17 +528,32 @@ async fn plan<
     let authed = authenticate_read_observed(bridge, &req, Some(&mut ask), observed).await?;
     let (bucket, key) = authed.object()?;
     observed.mark_stage(Stage::Lookup);
-    let (generation, near) = match ask.found {
-        Some(found) => {
+    // The fused lookup answers a read of the current version; a
+    // `versionId`, or a miss in a bucket with versioning configured (a
+    // delete marker answers it), is looked up on its own.
+    let wants_version = super::versioning::requested_version(&authed.target)?.is_some();
+    let (generation, version, near) = match ask.found {
+        Some(found) if !wants_version => {
             let found = found.map_err(|e| lookup_failed(observed, &e))?;
-            (found.generation, found.extents)
+            match found.generation {
+                Some(generation) => {
+                    let stamp =
+                        VersionStamp::of(&generation.id, found.versioned, found.status.is_some());
+                    (generation, stamp, found.extents)
+                }
+                None if found.status.is_none() => return Err(s3_error(ErrorCode::NoSuchKey)),
+                None => {
+                    let (generation, version) =
+                        resolve(bridge, bucket, key, &authed, observed).await?;
+                    (generation, version, Vec::new())
+                }
+            }
         }
-        None => {
-            let live = bridge.catalog.live_generation(&bucket.id, key).await;
-            (live.map_err(|e| lookup_failed(observed, &e))?, Vec::new())
+        _ => {
+            let (generation, version) = resolve(bridge, bucket, key, &authed, observed).await?;
+            (generation, version, Vec::new())
         }
     };
-    let generation = generation.ok_or_else(|| s3_error(ErrorCode::NoSuchKey))?;
     // A live pointer is served only for the object it was asked for.
     if generation.bucket_id != bucket.id || generation.key != key {
         return Err(internal());
@@ -580,6 +595,7 @@ async fn plan<
         headers,
         body: RespBody::Empty,
     };
+    super::versioning::with_version(&mut resp, &version);
     let Some(range) = plan.body else {
         return Ok(Planned::Done(resp));
     };
@@ -693,6 +709,50 @@ fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copi
         .into_iter()
         .map(|extent| (extent.row, extent.copies))
         .collect()
+}
+
+/// The generation a GET or HEAD reads and the version it shows. With
+/// `versionId`: that version, which must be live (a delete marker is
+/// `405`, anything else `NoSuchVersion`). Without: the current version,
+/// read with the bucket's versioning status in one statement; a key
+/// whose newest entry is a delete marker is `NoSuchKey` that says so.
+async fn resolve<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    key: &str,
+    authed: &super::common::Authed,
+    observed: &mut GetObservation,
+) -> core::result::Result<(GenerationRow, VersionStamp), S3Response> {
+    let catalog = &bridge.catalog;
+    if let Some(version) = super::versioning::requested_version(&authed.target)? {
+        let found = catalog
+            .object_version(&bucket.id, key, &version)
+            .await
+            .map_err(|e| lookup_failed(observed, &e))?
+            .ok_or_else(super::versioning::no_such_version)?;
+        let stamp = super::versioning::stamp_of(found.versioned, &found.generation.id);
+        if found.delete_marker {
+            return Err(super::versioning::marker_not_allowed(
+                &stamp,
+                found.generation.created_at,
+            ));
+        }
+        return Ok((found.generation, stamp));
+    }
+    let head = catalog
+        .object_head(&bucket.id, key)
+        .await
+        .map_err(|e| lookup_failed(observed, &e))?;
+    let stamp = head.current_stamp();
+    match (head.current, head.marker) {
+        (Some(generation), _) => Ok((generation, stamp)),
+        (None, Some(marker)) => {
+            let mut response = s3_error(ErrorCode::NoSuchKey);
+            super::versioning::with_marker(&mut response, &marker);
+            Err(response)
+        }
+        (None, None) => Err(s3_error(ErrorCode::NoSuchKey)),
+    }
 }
 
 // A frozen extent may need a probe of both the cache and the safety copy.

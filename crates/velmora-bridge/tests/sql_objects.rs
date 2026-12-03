@@ -452,9 +452,23 @@ async fn failed_overwrite_keeps_the_old_generation_live() {
     assert_eq!(fx.strings("SELECT stage FROM outbox"), ["post"]);
 }
 
+/// The last statement of the batch before the version stamps, which
+/// only label the generation the batch published.
+fn pointer_move(fx: &Fx) -> Option<&'static str> {
+    fx.cat
+        .sql
+        .last_batch
+        .borrow()
+        .iter()
+        .rev()
+        .find(|s| !s.starts_with("UPDATE generations SET versioned"))
+        .cloned()
+}
+
 /// The pointer move is the last statement of a publication and the
-/// pointer removal the last of a deletion. Failing exactly there proves
-/// everything before it was in the same transaction.
+/// pointer removal the last of a deletion (bar the version stamps).
+/// Failing exactly there proves everything before it was in the same
+/// transaction.
 #[tokio::test(flavor = "current_thread")]
 async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     let fx = Fx::new();
@@ -471,13 +485,7 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
         fx.int("SELECT COUNT(*) FROM outbox WHERE sent_at = next_at AND sent_at = updated_at"),
         2
     );
-    assert!(fx
-        .cat
-        .sql
-        .last_batch
-        .borrow()
-        .last()
-        .is_some_and(|s| s.starts_with("INSERT INTO objects")));
+    assert!(pointer_move(&fx).is_some_and(|s| s.starts_with("INSERT INTO objects")));
     fx.cat
         .publish_sent(&fx.commit(&b.id, "k", 1, T0.plus_ms(1)))
         .await
@@ -485,13 +493,7 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     assert_eq!(fx.writes(), (1, 0), "overwrite");
     fx.cat.delete_now(&b.id, "k", T0.plus_ms(2)).await.unwrap();
     assert_eq!(fx.writes(), (1, 0), "delete");
-    assert!(fx
-        .cat
-        .sql
-        .last_batch
-        .borrow()
-        .last()
-        .is_some_and(|s| s.starts_with("DELETE FROM objects")));
+    assert!(pointer_move(&fx).is_some_and(|s| s.starts_with("DELETE FROM objects")));
 
     let live = fx.put(&b.id, "live", T0.plus_ms(3)).await;
     let before = fx.footprint();
@@ -635,18 +637,25 @@ async fn outbox_cancel_does_not_scan_the_outbox() {
             .iter()
             .filter(|s| s.starts_with("UPDATE outbox"))
             .collect();
-        assert_eq!(cancel.len(), 1);
-        let plan = explain(cancel[0]);
-        assert!(plan.contains("SEARCH outbox USING"), "{plan}");
+        // An overwrite also cancels for the older null versions a Worker
+        // from before versioning can leave (found by key, see below),
+        // before the replaced generation.
+        assert!((1..=2).contains(&cancel.len()), "{cancel:?}");
+        for sql in &cancel {
+            let plan = explain(sql);
+            assert!(plan.contains("SEARCH outbox USING"), "{plan}");
+            assert!(plan.contains("SEARCH ge USING"), "{plan}");
+        }
+        let plan = explain(cancel.last().unwrap());
         assert!(plan.contains("SEARCH o USING PRIMARY KEY"), "{plan}");
-        assert!(plan.contains("SEARCH ge USING"), "{plan}");
         // No statement of a retirement reads a whole table.
         for sql in batch.iter() {
             let plan = explain(sql);
             let scans: Vec<_> = plan
                 .lines()
-                // `a` is the constant action list and `x` the retiring
-                // extents, themselves found through the live pointer.
+                // `a` is the constant action list, `r` the replaced
+                // generations (the live pointer or the key's null versions,
+                // found by key) and `x` the retiring extents of those.
                 // `SCAN objects` is the foreign-key recheck SQLite
                 // compiles into an insert of a parent row once the
                 // table has an insert trigger; it runs only while the
@@ -654,7 +663,14 @@ async fn outbox_cancel_does_not_scan_the_outbox() {
                 // generation never has (`usage` tests count its steps).
                 .filter(|l| {
                     l.starts_with("SCAN")
-                        && !["SCAN CONSTANT ROW", "SCAN a", "SCAN x", "SCAN objects"].contains(l)
+                        && ![
+                            "SCAN CONSTANT ROW",
+                            "SCAN a",
+                            "SCAN r",
+                            "SCAN x",
+                            "SCAN objects",
+                        ]
+                        .contains(l)
                 })
                 .collect();
             assert!(scans.is_empty(), "{sql}\n{plan}");

@@ -184,6 +184,15 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
         Some("on") => catalog.enable_bucket_cors().map_err(|e| e.to_string())?,
         Some(_) => return Err("invalid BUCKET_CORS".into()),
     }
+    // Absent = off: PutBucketVersioning answers NotImplemented. Turning it
+    // on is the versioning rollback floor (ops/README.md, Bucket versioning).
+    match get("BUCKET_VERSIONING").as_deref().map(str::trim) {
+        None | Some("") | Some("off") => {}
+        Some("on") => catalog
+            .enable_bucket_versioning()
+            .map_err(|e| e.to_string())?,
+        Some(_) => return Err("invalid BUCKET_VERSIONING".into()),
+    }
     Ok(Bridge {
         catalog,
         safety: R2Blobs::new(

@@ -18,7 +18,7 @@ use crate::recovery::Recorded;
 use crate::types::{
     BridgeError, BucketId, CompleteUpload, CompleteUploadParts, ExtentId, ExtentRow, ExtentState,
     GenerationId, GenerationState, OpenUpload, Precondition, Result, UnixMs, UploadId,
-    UploadListQuery, UploadPartRow, UploadRow, UploadState, WriteId,
+    UploadListQuery, UploadPartRow, UploadRow, UploadState, VersionStamp, WriteId,
 };
 
 /// A retired extent's key is shredded this long after retirement; its
@@ -131,22 +131,33 @@ pub(super) async fn guarded<S: Sql>(c: &SqlCatalog<S>, stmts: Vec<Stmt>) -> Resu
 /// Runs the batch that publishes the generation `id`. It runs only
 /// against the proof of that generation's recovery record, and turns the
 /// proof into the one that deletes only when the guard failed and
-/// nothing was written.
-pub(super) async fn published<S: Sql>(
+/// nothing was written. With `stamped` the batch ends with
+/// [`super::versioning::stamp_stmts`] of `id`, and the answer says which
+/// version it published.
+pub(super) async fn published_stamped<S: Sql>(
     c: &SqlCatalog<S>,
     stmts: Vec<Stmt>,
     id: &GenerationId,
     record: Recorded,
-) -> Result<PublishOutcome> {
+    stamped: bool,
+) -> Result<(PublishOutcome, VersionStamp)> {
     if record.generation() != id {
         return Err(BridgeError::Invalid(
             "the recovery record is of another generation",
         ));
     }
     match c.sql.batch(stmts).await {
-        Ok(_) => Ok(PublishOutcome::Applied),
-        Err(BridgeError::GuardFailed) => Ok(PublishOutcome::Refused(
-            record.refused(super::GuardRefused(())),
+        Ok(changed) => Ok((
+            PublishOutcome::Applied,
+            if stamped {
+                super::versioning::stamp(&changed, id)?
+            } else {
+                VersionStamp::Unversioned
+            },
+        )),
+        Err(BridgeError::GuardFailed) => Ok((
+            PublishOutcome::Refused(record.refused(super::GuardRefused(()))),
+            VersionStamp::Unversioned,
         )),
         Err(e) => Err(e),
     }
@@ -613,7 +624,7 @@ pub(super) async fn complete_upload<S: Sql>(
     commit: Completion<'_>,
     condition: Option<&Precondition>,
     record: Recorded,
-) -> Result<PublishOutcome> {
+) -> Result<(PublishOutcome, VersionStamp)> {
     let (g, now, valid) = match &commit {
         Completion::Extents(commit) => {
             let valid = usize::try_from(commit.generation.extent_count).ok()
@@ -648,6 +659,10 @@ pub(super) async fn complete_upload<S: Sql>(
             "completion does not describe one live generation of this target",
         ));
     }
+    let headers_sent = match &commit {
+        Completion::Extents(commit) => commit.headers_sent,
+        Completion::Parts(commit) => commit.headers_sent,
+    };
     let gen_id = || text(g.id.as_str());
     let key = || vec![text(t.bucket.as_str()), text(t.key)];
 
@@ -676,7 +691,15 @@ pub(super) async fn complete_upload<S: Sql>(
     stmts.push((GUARD_REVISION, guard));
     stmts.push(guard_no_replay());
     stmts.extend(condition.map(|c| guard_precondition(t.bucket, t.key, c)));
-    stmts.push(guard_newest(t.bucket, t.key, &g.id));
+    stmts.push(guard_newest(
+        t.bucket,
+        t.key,
+        &g.id,
+        c.sql.supports_bucket_versioning(),
+    ));
+    if headers_sent {
+        stmts.extend(super::recovery::guard_unversioned(c, t.bucket));
+    }
     stmts.push(clear_floor(t.bucket, t.key, &g.id));
     stmts.push((
         INSERT_GENERATION,
@@ -734,14 +757,20 @@ pub(super) async fn complete_upload<S: Sql>(
     stmts.push(gc_staged_parts(c.sql.dialect(), t.id, None, now));
     // Nothing reads the order within a part once the upload is closed.
     stmts.push(drop_pieces(t.id));
-    // Retire the generation the live pointer names, before moving it.
-    stmts.extend(super::objects::retire_live_in(
-        c.sql.dialect(),
-        t.bucket,
-        t.key,
-        GenerationState::Superseded,
-        now,
-    ));
+    // Retire the generation the live pointer names, before moving it
+    // (with versioning configured: what the new version replaces).
+    let versioning = c.sql.supports_bucket_versioning();
+    if versioning {
+        stmts.extend(super::versioning::replaced_in(t.bucket, t.key, &g.id, now));
+    } else {
+        stmts.extend(super::objects::retire_live_in(
+            c.sql.dialect(),
+            t.bucket,
+            t.key,
+            GenerationState::Superseded,
+            now,
+        ));
+    }
     let mut pointer = key();
     pointer.push(gen_id());
     stmts.push((UPSERT_POINTER, pointer));
@@ -759,16 +788,27 @@ pub(super) async fn complete_upload<S: Sql>(
         COMPLETE_RECEIPT_D1
     };
     stmts.push((receipt_stmt, receipt));
+    if versioning {
+        stmts.extend(super::versioning::stamp_stmts(t.bucket, &g.id));
+    }
     if record.generation() != &g.id {
         return Err(BridgeError::Invalid(
             "the recovery record is of another generation",
         ));
     }
     let failed = match c.sql.batch(stmts).await {
-        Ok(_) => return Ok(PublishOutcome::Applied),
+        Ok(changed) => {
+            let stamp = if versioning {
+                super::versioning::stamp(&changed, &g.id)?
+            } else {
+                VersionStamp::Unversioned
+            };
+            return Ok((PublishOutcome::Applied, stamp));
+        }
         Err(BridgeError::GuardFailed) => {
-            return Ok(PublishOutcome::Refused(
-                record.refused(super::GuardRefused(())),
+            return Ok((
+                PublishOutcome::Refused(record.refused(super::GuardRefused(()))),
+                VersionStamp::Unversioned,
             ))
         }
         Err(e) => e,
@@ -785,11 +825,12 @@ pub(super) async fn complete_upload<S: Sql>(
     match c.sql.batch(fence).await {
         Ok(_) => {
             let unpublished = record.refused(super::GuardRefused(()));
-            if failed.is_pg_overloaded() {
-                Ok(PublishOutcome::FencedOverloaded(unpublished))
+            let outcome = if failed.is_pg_overloaded() {
+                PublishOutcome::FencedOverloaded(unpublished)
             } else {
-                Ok(PublishOutcome::Fenced(unpublished))
-            }
+                PublishOutcome::Fenced(unpublished)
+            };
+            Ok((outcome, VersionStamp::Unversioned))
         }
         // Still unknown, or it had applied: the record stays.
         Err(_) => Err(failed),
@@ -1184,6 +1225,7 @@ mod complete_fence_tests {
         let id = GenerationId::new("g_before_fence");
         let digest = [7; 32];
         let completion = CompleteUpload {
+            headers_sent: false,
             generation: GenerationRow {
                 id: id.clone(),
                 bucket_id: bucket.clone(),

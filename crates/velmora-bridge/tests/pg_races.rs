@@ -498,6 +498,7 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
             Guard::Applied(())
         );
         let commit = CompleteUpload {
+            headers_sent: false,
             generation: generation(&b, &key, 70 + i),
             placements: vec![ExtentPlacement {
                 extent_id: old.id.clone(),

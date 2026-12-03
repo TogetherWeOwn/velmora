@@ -465,6 +465,7 @@ impl Fx {
         let sizes: Vec<u64> = extents.iter().map(|(_, size)| *size).collect();
         let ids: Vec<ExtentId> = extents.iter().map(|(id, _)| id.clone()).collect();
         CompleteUpload {
+            headers_sent: false,
             generation: self.generation(bucket, key, T0, &sizes),
             placements: placed(&ids, &sizes),
             now: T0.plus_ms(5),
@@ -667,8 +668,8 @@ async fn complete_sends_one_adopt_statement_per_value_of_placements() {
     let s = fx.staged_large().await;
     assert_eq!(s.commit.placements.len(), 233);
     assert_eq!(fx.complete(&s, None).await, Guard::Applied(()));
-    // 16 statements and one per value: 100, 100 and 33 placements.
-    assert_eq!(fx.last_batch_len(), 16 + 3);
+    // 18 statements (two the version stamp) and one per value: 100, 100, 33.
+    assert_eq!(fx.last_batch_len(), 21 + 3);
     let set = fx.last_set_statements();
     assert_eq!(set.len(), 3);
     assert!(set.iter().all(|(sql, p)| is_adopt(sql) && p.len() == 4));
@@ -685,13 +686,13 @@ async fn complete_sends_one_adopt_statement_per_value_of_placements() {
         fx.complete(&s, Some(&Precondition::Absent)).await,
         Guard::Applied(())
     );
-    assert_eq!(fx.last_batch_len(), 17 + 3);
+    assert_eq!(fx.last_batch_len(), 22 + 3);
 
     // The batch does not grow with the extents: one value, one statement.
     let fx = Fx::new(false).await;
     let s = fx.staged(&fx.bucket, KEY, 100, |_| 100).await;
     assert_eq!(fx.complete(&s, None).await, Guard::Applied(()));
-    assert_eq!(fx.last_batch_len(), 16 + 1);
+    assert_eq!(fx.last_batch_len(), 21 + 1);
 }
 
 #[tokio::test]
@@ -699,10 +700,10 @@ async fn a_replay_sends_two_statements_per_value_of_placements() {
     let fx = Fx::new(false).await;
     let r = fx.recorded().await;
     assert_eq!(fx.replay(&r.first).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 12 + 2 * 2);
+    assert_eq!(fx.last_batch_len(), 17 + 2 * 2);
     assert_eq!(r.copy.1.len(), 220);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 12 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
     let set = fx.last_set_statements();
     assert_eq!(set.len(), 6);
     for pair in set.chunks(2) {
@@ -942,7 +943,7 @@ async fn a_failure_of_the_last_statement_takes_every_value_back() {
     fx.sql().faults.borrow_mut().push_back(Fault::Guard);
     assert_eq!(fx.complete(&s, None).await, Guard::Lost);
     // All three values ran before it, and none of them is left.
-    assert_eq!(fx.last_batch_len(), 16 + 3);
+    assert_eq!(fx.last_batch_len(), 21 + 3);
     assert_eq!(fx.dump().await, before);
     // The same commit then publishes.
     assert_eq!(fx.complete(&s, None).await, Guard::Applied(()));
@@ -953,7 +954,7 @@ async fn a_failure_of_the_last_statement_takes_every_value_back() {
     let before = fx.dump().await;
     fx.sql().faults.borrow_mut().push_back(Fault::Guard);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Refused);
-    assert_eq!(fx.last_batch_len(), 12 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
     assert_eq!(fx.dump().await, before);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
 }
@@ -967,6 +968,7 @@ async fn a_failure_of_the_last_statement_takes_every_value_back() {
 /// tiling would pass if the extent were adopted.
 async fn refuses_foreign(fx: &Fx, s: &Staged, foreign: &ExtentId, what: &str) {
     let mut commit = CompleteUpload {
+        headers_sent: false,
         generation: s.commit.generation.clone(),
         placements: s.commit.placements.clone(),
         now: s.commit.now,
@@ -985,6 +987,7 @@ async fn refuses_foreign(fx: &Fx, s: &Staged, foreign: &ExtentId, what: &str) {
 
     // And named beside all of its own, as one extent more.
     let mut more = CompleteUpload {
+        headers_sent: false,
         generation: s.commit.generation.clone(),
         placements: s.commit.placements.clone(),
         now: s.commit.now,
@@ -1544,6 +1547,7 @@ async fn completing_from_part_starts_writes_the_same_number_of_rows() {
         fx.sql().db.sqlite().meter_writes().unwrap();
         let applied = if from_parts {
             let commit = CompleteUploadParts {
+                headers_sent: false,
                 generation: g.clone(),
                 parts,
                 now: s.commit.now,

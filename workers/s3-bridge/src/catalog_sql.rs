@@ -254,6 +254,10 @@ impl Sql for CatalogSql {
         matches!(self, Self::Pg(_) | Self::PgFrozen(_))
     }
 
+    fn supports_bucket_versioning(&self) -> bool {
+        matches!(self, Self::Pg(_) | Self::PgFrozen(_))
+    }
+
     fn is_frozen(&self) -> bool {
         matches!(self, Self::D1Frozen(_) | Self::PgFrozen(_))
     }

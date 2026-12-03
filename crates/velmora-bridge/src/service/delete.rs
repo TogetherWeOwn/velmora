@@ -17,13 +17,20 @@
 //! only the object the condition names, which the batch that deletes
 //! checks itself, and answers `412` or `404` otherwise. DeleteObjects
 //! takes no condition, in a header or per key: `501`.
+//!
+//! On a bucket with versioning configured (PostgreSQL catalogue only),
+//! a delete without `versionId` puts a delete marker on top of the key
+//! ([`delete_marker`]) and one with `versionId` removes that version for
+//! good ([`delete_version`]). Neither takes a condition: `501`. A bucket
+//! that never configured versioning deletes as above; `versionId=null`
+//! names its object, and any other version id names nothing.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use velmora::rng::{FillRandom, SystemRng};
-use velmora_s3_proto::mutation::{delete_result, parse_delete, DeleteOutcome};
+use velmora_s3_proto::mutation::{delete_result_versions, parse_delete, DeleteOutcome};
 use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidator};
 
 use super::common::{
@@ -33,10 +40,13 @@ use super::common::{
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::keepalive::Deferred;
 use crate::metrics::RequestObservation;
+use crate::ports::Guard;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::recovery::id_after;
 use crate::recovery::{tombstone_id, write_tombstone, write_tombstones, NewTombstone};
 use crate::types::{
     BridgeError, Bucket, GenerationId, Precondition, RespBody, S3Request, S3Response, UnixMs,
+    VersionRef, VersionStamp, VersioningStatus,
 };
 
 /// Most keys one DeleteObjects request may name (the S3 limit).
@@ -136,6 +146,44 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
 ) -> Result<S3Response, S3Response> {
     let authed = authenticate_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
+    let versions = bridge.catalog.bucket_versioning_enabled();
+    let version = if versions {
+        super::versioning::requested_version(&authed.target)?
+    } else {
+        None
+    };
+    let status = if versions {
+        bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(catalog_error)?
+    } else {
+        None
+    };
+    if status.is_some() || version.is_some() {
+        let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
+        if condition.is_some() {
+            return Err(S3Response::not_implemented());
+        }
+        let removed = delete_versioned(bridge, bucket, key, status, version.as_ref())
+            .await
+            .map_err(|e| e.response())?;
+        let mut response = S3Response {
+            status: 204,
+            headers: Vec::new(),
+            body: RespBody::Empty,
+        };
+        if removed.delete_marker {
+            response
+                .headers
+                .push(("x-amz-delete-marker".into(), "true".into()));
+        }
+        if let Some(id) = removed.version_id.or(removed.delete_marker_version_id) {
+            response.headers.push(("x-amz-version-id".into(), id));
+        }
+        return Ok(response);
+    }
     match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
         None => delete_key(bridge, bucket, key)
             .await
@@ -149,6 +197,174 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         headers: Vec::new(),
         body: RespBody::Empty,
     })
+}
+
+/// What a delete on the versioning path did: the fields of a `Deleted`
+/// entry, and of the headers of a DeleteObject.
+struct Removed {
+    /// The version named by the request.
+    version_id: Option<String>,
+    delete_marker: bool,
+    /// The marker this delete wrote.
+    delete_marker_version_id: Option<String>,
+}
+
+impl Removed {
+    fn outcome(self) -> DeleteOutcome {
+        DeleteOutcome::Removed {
+            version_id: self.version_id,
+            delete_marker: self.delete_marker,
+            delete_marker_version_id: self.delete_marker_version_id,
+        }
+    }
+}
+
+/// A delete with `versionId`, or of a bucket with versioning configured
+/// (`status`). Only where the catalogue has versioning.
+async fn delete_versioned<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    key: &str,
+    status: Option<VersioningStatus>,
+    version: Option<&VersionRef>,
+) -> Result<Removed, DeleteError> {
+    match (version, status) {
+        // A DeleteObjects entry without a version id, in a request that
+        // names one for another key, on a bucket that never had
+        // versioning: a plain delete. A marker attempt there could not
+        // apply, yet would leave its tombstone above the live object.
+        (None, None) => {
+            delete_key(bridge, bucket, key).await?;
+            Ok(Removed {
+                version_id: None,
+                delete_marker: false,
+                delete_marker_version_id: None,
+            })
+        }
+        (None, Some(_)) => {
+            let stamp = delete_marker(bridge, bucket, key).await?;
+            Ok(Removed {
+                version_id: None,
+                delete_marker: true,
+                delete_marker_version_id: stamp.header().map(str::to_owned),
+            })
+        }
+        // A bucket that never had versioning: its one object is the
+        // `null` version, and it is deleted as without a version id.
+        (Some(VersionRef::Null), None) => {
+            delete_key(bridge, bucket, key).await?;
+            Ok(Removed {
+                version_id: Some("null".into()),
+                delete_marker: false,
+                delete_marker_version_id: None,
+            })
+        }
+        (Some(v @ VersionRef::Id(_)), None) => Ok(Removed {
+            version_id: Some(v.as_str().to_owned()),
+            delete_marker: false,
+            delete_marker_version_id: None,
+        }),
+        (Some(v), Some(_)) => delete_version(bridge, bucket, key, v).await,
+    }
+}
+
+/// A delete without `versionId` on a bucket with versioning configured:
+/// a delete marker on top of the key, under an id after everything on
+/// it. Its tombstone is on record first, as for any delete: a replay
+/// puts the marker again where the catalogue it replays into has the
+/// bucket's versioning, and deletes the key where not. An attempt whose
+/// batch is refused leaves its record, as every delete does.
+async fn delete_marker<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    key: &str,
+) -> Result<VersionStamp, DeleteError> {
+    let failed = DeleteError::from;
+    for _ in 0..DELETE_ATTEMPTS {
+        if bridge.catalog.restore_pending().await.map_err(failed)? {
+            return Err(DeleteError::Refused);
+        }
+        let newest = bridge
+            .catalog
+            .newest_id(&bucket.id, key)
+            .await
+            .map_err(failed)?;
+        let now = bridge.clock.now();
+        let mut rand = [0u8; 8];
+        SystemRng
+            .fill_bytes(&mut rand)
+            .map_err(|_| DeleteError::Internal)?;
+        let marker = id_after(now, newest.as_ref(), rand);
+        write_tombstone(
+            &bridge.catalog,
+            &bridge.safety,
+            &bridge.kek,
+            &bridge.cfg.records,
+            &bucket.id,
+            key,
+            &marker,
+            now,
+        )
+        .await
+        .map_err(failed)?;
+        match bridge
+            .catalog
+            .put_delete_marker(&bucket.id, key, &marker, now)
+            .await
+            .map_err(failed)?
+        {
+            Guard::Applied(stamp) => return Ok(stamp),
+            // A replay, or a newer id on the key: the next turn says
+            // which, and sorts after it.
+            Guard::Lost => {}
+        }
+    }
+    Err(DeleteError::Busy)
+}
+
+/// A delete with `versionId` on a bucket with versioning configured:
+/// that version goes for good. One that is not there is deleted too.
+async fn delete_version<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    key: &str,
+    version: &VersionRef,
+) -> Result<Removed, DeleteError> {
+    let failed = DeleteError::from;
+    if bridge.catalog.restore_pending().await.map_err(failed)? {
+        return Err(DeleteError::Refused);
+    }
+    let now = bridge.clock.now();
+    match bridge
+        .catalog
+        .delete_version(&bucket.id, key, version, now)
+        .await
+        .map_err(failed)?
+    {
+        Guard::Applied(deleted) => {
+            let id = version.as_str().to_owned();
+            Ok(Removed {
+                delete_marker_version_id: deleted.delete_marker.then(|| id.clone()),
+                version_id: Some(id),
+                delete_marker: deleted.delete_marker,
+            })
+        }
+        Guard::Lost => Err(DeleteError::Refused),
+    }
 }
 
 /// Deletes `key` of `bucket` for a request that is authorized to write
@@ -288,6 +504,18 @@ async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     // the gate: the delete was not done.
     if bridge.catalog.restore_pending().await.map_err(failed)? {
         return Err(DeleteError::Refused);
+    }
+    // Or the bucket has had versioning configured since the request read
+    // its status: a delete there leaves a marker, which the client's
+    // retry does.
+    if bridge
+        .catalog
+        .bucket_versioning(&bucket.id)
+        .await
+        .map_err(failed)?
+        .is_some()
+    {
+        return Err(DeleteError::Busy);
     }
     // Or the key has an id above the tombstone, of a write that is
     // published or on its way: the next attempt sorts after it.
@@ -590,6 +818,17 @@ async fn delete_key_if<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         {
             return Ok(());
         }
+        // Versioning configured since the status was read: a conditional
+        // delete is not served there.
+        if bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(catalog_error)?
+            .is_some()
+        {
+            return Err(S3Response::not_implemented());
+        }
         // Nothing was deleted: the key changed after the look above, or
         // a replay began. The next turn says which.
     }
@@ -687,6 +926,21 @@ async fn delete_many<
 
     let request = parse_delete(&body, &xml_policy, MAX_DELETE_KEYS).map_err(s3_error)?;
     drop(body);
+    let versions = bridge.catalog.bucket_versioning_enabled();
+    // Without versioning in the catalogue a version id is refused, as
+    // before there was any.
+    if !versions && request.version_ids.iter().any(Option::is_some) {
+        return Err(s3_error(ErrorCode::InvalidRequest));
+    }
+    let status = if versions {
+        bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(catalog_error)?
+    } else {
+        None
+    };
     // Only the list of keys outlives the charge: the document and the
     // tree read from it are gone.
     drop(charge);
@@ -696,11 +950,21 @@ async fn delete_many<
     // sent after its headers (see `crate::keepalive`).
     let keys = Rc::new(request.keys);
     let quiet = request.quiet;
+    let version_ids = Rc::new(request.version_ids);
+    // Known limit: one version id sends every entry through the per-key
+    // versioned path, also on a bucket that never had versioning, so its
+    // ordinary deletes are not batched by chunk there.
+    let versioned = status.is_some() || version_ids.iter().any(Option::is_some);
     let work = {
         let (bridge, bucket, keys) = (Rc::clone(bridge), bucket.clone(), Rc::clone(&keys));
+        let version_ids = Rc::clone(&version_ids);
         async move {
-            let outcomes = delete_keys(&bridge, &bucket, &keys).await;
-            delete_document(&keys, &outcomes, quiet)
+            let outcomes = if versioned {
+                delete_versions(&bridge, &bucket, &keys, &version_ids, status).await
+            } else {
+                delete_keys(&bridge, &bucket, &keys).await
+            };
+            delete_document(&keys, &version_ids, &outcomes, quiet)
         }
     };
     // Work that ends without its document (it was dropped) is answered
@@ -708,7 +972,7 @@ async fn delete_many<
     // tries the keys again.
     let fallback = move || {
         let outcomes = vec![DeleteError::Internal.outcome(); keys.len()];
-        delete_document(&keys, &outcomes, quiet)
+        delete_document(&keys, &version_ids, &outcomes, quiet)
     };
     Ok(S3Response {
         status: 200,
@@ -767,14 +1031,83 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
     slots.into_iter().map(|i| done[i].clone()).collect()
 }
 
+/// [`delete_keys`] where a key names a version or the bucket has
+/// versioning configured: each distinct key and version once, as a
+/// DeleteObject with that `versionId` deletes it, some at the same time.
+async fn delete_versions<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    keys: &[String],
+    version_ids: &[Option<String>],
+    status: Option<VersioningStatus>,
+) -> Vec<DeleteOutcome> {
+    let mut first: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    let mut distinct: Vec<(&str, Option<&str>)> = Vec::new();
+    let slots: Vec<usize> = keys
+        .iter()
+        .zip(
+            version_ids
+                .iter()
+                .map(Option::as_deref)
+                .chain(std::iter::repeat(None)),
+        )
+        .map(|(key, version)| {
+            *first.entry((key.as_str(), version)).or_insert_with(|| {
+                distinct.push((key.as_str(), version));
+                distinct.len() - 1
+            })
+        })
+        .collect();
+    let done: Vec<DeleteOutcome> = stream::iter(distinct)
+        .map(|(key, version)| async move {
+            if !storable_key(key) {
+                return DeleteOutcome::Failed {
+                    code: "InvalidArgument",
+                    message: "The key is not valid.",
+                };
+            }
+            let version = match version.map(VersionRef::parse) {
+                None => None,
+                Some(Some(v)) => Some(v),
+                Some(None) => {
+                    return DeleteOutcome::Failed {
+                        code: "InvalidArgument",
+                        message: "Invalid version id specified",
+                    }
+                }
+            };
+            match delete_versioned(bridge, bucket, key, status, version.as_ref()).await {
+                Ok(removed) => removed.outcome(),
+                Err(e) => e.outcome(),
+            }
+        })
+        .buffered(DELETE_CONCURRENCY)
+        .collect()
+        .await;
+    slots.into_iter().map(|i| done[i].clone()).collect()
+}
+
 /// The `DeleteResult` document. It cannot fail any more: when the
 /// answers do not match the keys, every key is answered `InternalError`.
-fn delete_document(keys: &[String], outcomes: &[DeleteOutcome], quiet: bool) -> Vec<u8> {
-    match delete_result(keys, outcomes, quiet) {
+/// An error for an entry that names a version carries that version id.
+fn delete_document(
+    keys: &[String],
+    version_ids: &[Option<String>],
+    outcomes: &[DeleteOutcome],
+    quiet: bool,
+) -> Vec<u8> {
+    match delete_result_versions(keys, version_ids, outcomes, quiet) {
         Ok(resp) => resp.body,
         Err(_) => {
             let failed = vec![DeleteError::Internal.outcome(); keys.len()];
-            delete_result(keys, &failed, quiet)
+            delete_result_versions(keys, version_ids, &failed, quiet)
                 .map(|resp| resp.body)
                 .unwrap_or_default()
         }

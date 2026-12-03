@@ -252,6 +252,10 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
             (Some(d1), Ok(_)) => {
                 // Local stages 0008 and 0009 add one index entry per insert
                 // into these tables; the frozen D1 observations stay unchanged.
+                // Local stage 0016 adds two to the insert of a live
+                // generation: the partial indexes `generations_versions`
+                // and, while it is a null version (`versioned` 0),
+                // `generations_null_versions`.
                 let extra = u64::from(
                     [
                         "INSERT INTO buckets(",
@@ -260,6 +264,8 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
                     ]
                     .into_iter()
                     .any(|prefix| sql.starts_with(prefix)),
+                ) + 2 * u64::from(
+                    sql.starts_with("INSERT INTO generations(") && sql.contains("'live'"),
                 );
                 let want = figure(sql, *d1) + extra;
                 total += want;
