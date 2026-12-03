@@ -113,10 +113,9 @@ fn a_delete_document_that_is_not_one_is_refused() {
         malformed("<Remove><Object><Key>k</Key></Object></Remove>"),
         ErrorCode::MalformedXML
     );
-    // What this service does not do is refused, never ignored: a version
-    // to delete, an empty key, an unknown element, a second Quiet.
+    // What this service does not do is refused, never ignored: an empty
+    // key, an unknown element, a second Quiet.
     for xml in [
-        "<Delete><Object><Key>k</Key><VersionId>v</VersionId></Object></Delete>",
         "<Delete><Object><Key></Key></Object></Delete>",
         "<Delete><Object><Key>k</Key></Object><Other/></Delete>",
         "<Delete><Quiet>true</Quiet><Quiet>false</Quiet><Object><Key>k</Key></Object></Delete>",
@@ -155,14 +154,15 @@ fn a_delete_document_that_is_not_one_is_refused() {
 }
 
 /// The count of elements is capped while the document is read, not after
-/// a tree of it is built: 1000 entries and `Quiet` fit, and one element
-/// more is refused whatever it is.
+/// a tree of it is built: 1000 versioned entries and `Quiet` fit, and one
+/// element more is refused whatever it is.
 #[test]
 fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
-    let entries = "<Object><Key>k</Key></Object>".repeat(1000);
+    let entries = "<Object><Key>k</Key><VersionId>v</VersionId></Object>".repeat(1000);
     let full = format!("<Delete><Quiet>true</Quiet>{entries}</Delete>");
     let request = parse_delete(full.as_bytes(), &policy(), 1000).unwrap();
     assert_eq!((request.keys.len(), request.quiet), (1000, true));
+    assert_eq!(request.version_ids.len(), 1000);
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
 
     // A few unknown elements are an invalid request ...
@@ -170,9 +170,9 @@ fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
     assert_eq!(malformed(&few), ErrorCode::InvalidRequest);
     // ... and past the cap the document is refused as malformed, before
     // the unknown element is looked at.
-    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(2002));
+    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(3002));
     assert_eq!(malformed(&unknown), ErrorCode::MalformedXML);
-    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(1001));
+    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(1501));
     assert_eq!(malformed(&nested), ErrorCode::MalformedXML);
     // The cap follows the caller's maximum.
     let three = format!(
@@ -225,6 +225,88 @@ fn a_delete_result_has_one_entry_per_key_in_request_order() {
         delete_result(&keys, &outcomes[..2], false).unwrap_err(),
         ErrorCode::InternalError
     );
+}
+
+#[test]
+fn a_delete_entry_may_name_one_version_of_its_key() {
+    let xml = "<Delete><Object><Key>a</Key><VersionId>v1</VersionId></Object>\
+               <Object><VersionId>null</VersionId><Key>b</Key></Object>\
+               <Object><Key>c</Key></Object></Delete>";
+    let request = parse_delete(xml.as_bytes(), &policy(), 1000).unwrap();
+    assert_eq!(request.keys, ["a", "b", "c"]);
+    assert_eq!(
+        request.version_ids,
+        [Some("v1".to_string()), Some("null".to_string()), None]
+    );
+
+    let refused = |object: &str| {
+        parse_delete(
+            format!("<Delete><Object>{object}</Object></Delete>").as_bytes(),
+            &policy(),
+            1000,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        refused("<Key>k</Key><VersionId></VersionId>"),
+        ErrorCode::InvalidArgument
+    );
+    for object in [
+        "<Key>k</Key><VersionId>v</VersionId><VersionId>w</VersionId>",
+        "<Key>k</Key><Key>k</Key>",
+        "<VersionId>v</VersionId>",
+        "<Key>k</Key><VersionId><a/></VersionId>",
+    ] {
+        assert!(
+            matches!(
+                refused(object),
+                ErrorCode::InvalidRequest | ErrorCode::MalformedXML
+            ),
+            "{object}"
+        );
+    }
+    assert_eq!(
+        refused("<Key>k</Key><VersionId>v</VersionId><Other/>"),
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        refused("<VersionId>v</VersionId><Key>k</Key><Size>1</Size>"),
+        ErrorCode::NotImplemented
+    );
+}
+
+#[test]
+fn a_versioned_delete_result_names_versions_and_markers() {
+    let keys = ["a".to_string(), "b".to_string(), "c &".to_string()];
+    let outcomes = [
+        DeleteOutcome::Removed {
+            version_id: Some("v1".into()),
+            delete_marker: false,
+            delete_marker_version_id: None,
+        },
+        DeleteOutcome::Removed {
+            version_id: None,
+            delete_marker: true,
+            delete_marker_version_id: Some("m1".into()),
+        },
+        DeleteOutcome::Removed {
+            version_id: Some("m0".into()),
+            delete_marker: true,
+            delete_marker_version_id: Some("m0".into()),
+        },
+    ];
+    let xml = text(&delete_result(&keys, &outcomes, false).unwrap());
+    assert_eq!(
+        xml,
+        "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Deleted><Key>a</Key><VersionId>v1</VersionId></Deleted>\
+         <Deleted><Key>b</Key><DeleteMarker>true</DeleteMarker>\
+         <DeleteMarkerVersionId>m1</DeleteMarkerVersionId></Deleted>\
+         <Deleted><Key>c &amp;</Key><VersionId>m0</VersionId><DeleteMarker>true</DeleteMarker>\
+         <DeleteMarkerVersionId>m0</DeleteMarkerVersionId></Deleted></DeleteResult>"
+    );
+    let xml = text(&delete_result(&keys, &outcomes, true).unwrap());
+    assert!(!xml.contains("<Deleted>"));
 }
 
 // ---------------------------------------------------------------------------

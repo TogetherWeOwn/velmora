@@ -26,10 +26,11 @@ mod read;
 pub mod sign;
 mod upload;
 mod upload_sha256;
+pub mod versions;
 mod wire;
 
 pub use auth::{verify, AuthMode, Authority, Credential, VerifiedRequest, SINGLE_VALUE_HEADERS};
-pub use civil::{civil_from_days, days_from_civil};
+pub use civil::{civil_from_days, days_from_civil, http_date};
 pub use read::{plan_read, ByteRange, Conditions, ObjectMetadata, ReadPlan, StoredChecksum};
 pub use upload::{
     is_aws_chunked, ChecksumAlgorithm, DecodedUpload, PartUploadValidator, UploadValidator,

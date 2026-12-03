@@ -1329,6 +1329,9 @@ async fn an_old_worker_is_not_disturbed_until_the_counters_are_on() {
     old.apply(MIGRATION_SCRUB).unwrap();
     old.apply(MIGRATION_SCRUB_INDEXES).unwrap();
     old.apply(MIGRATION_BUCKET_REF_INDEXES).unwrap();
+    old.apply(MIGRATION_MULTIPART_SHA256).unwrap();
+    old.apply(MIGRATION_BUCKET_VERSIONING).unwrap();
+    old.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX).unwrap();
     add_buckets_sqlite(&old);
     old.meter_writes().unwrap();
     let expected = old_worker_changes(&old).await;

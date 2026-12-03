@@ -372,6 +372,7 @@ async fn publish<C: PgConnect>(
                     plain_offset: 0,
                 }],
                 now: row.now,
+                headers_sent: false,
             },
             None,
             record,

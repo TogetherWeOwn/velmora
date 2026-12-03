@@ -32,6 +32,10 @@ use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
     ScrubRun, ScrubState, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{
+    ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
+    VersionStamp, VersioningStatus,
+};
 
 // ---------------------------------------------------------------------------
 // SQL
@@ -121,6 +125,12 @@ pub trait Sql {
     }
     /// False when the catalogue has only the frozen D1 schema.
     fn supports_multipart_sha256(&self) -> bool {
+        true
+    }
+    /// Whether the schema has opt-in bucket versioning (PostgreSQL stage
+    /// 0015 and its SQLite twin). False for the frozen D1 schema: no
+    /// statement there names `bucket_versioning` or the version columns.
+    fn supports_bucket_versioning(&self) -> bool {
         true
     }
     /// This backend refuses mutations for the duration of a cutover freeze.
@@ -853,6 +863,10 @@ pub struct ReadExtent {
 #[derive(Clone, Debug, Default)]
 pub struct LiveRead {
     pub generation: Option<GenerationRow>,
+    /// The generation was written while versioning was enabled.
+    pub versioned: bool,
+    /// The bucket's versioning status; `None` = never configured.
+    pub status: Option<VersioningStatus>,
     pub extents: Vec<ReadExtent>,
 }
 
@@ -923,8 +937,12 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
     bucket: &BucketId,
     q: &ReadQuery<'_>,
 ) -> Result<LiveRead> {
-    let Some(generation) = c.live_generation(bucket, q.key).await? else {
-        return Ok(LiveRead::default());
+    let head = c.object_head(bucket, q.key).await?;
+    let Some(generation) = head.current else {
+        return Ok(LiveRead {
+            status: head.status,
+            ..LiveRead::default()
+        });
     };
     // The extents are a guess at what the body needs: an error reading
     // them is met again by the plan, after the conditions and the range
@@ -939,6 +957,8 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
     };
     Ok(LiveRead {
         generation: Some(generation),
+        versioned: head.current_versioned,
+        status: head.status,
         extents,
     })
 }
@@ -965,6 +985,192 @@ pub trait Catalog {
     /// Whether this catalogue can store part SHA-256 and completion checksums.
     fn multipart_sha256_enabled(&self) -> bool {
         false
+    }
+
+    /// Whether this catalogue serves S3 bucket versioning. Without it the
+    /// versioning routes are `NotImplemented` and every write and read is
+    /// the unversioned one.
+    fn bucket_versioning_enabled(&self) -> bool {
+        false
+    }
+
+    /// Whether PutBucketVersioning may create or change a configuration
+    /// (`BUCKET_VERSIONING=on`). Off, it answers `NotImplemented` while
+    /// every other versioning route and behaviour follows the stored
+    /// configuration as [`Self::bucket_versioning_enabled`] says.
+    fn bucket_versioning_puts(&self) -> bool {
+        false
+    }
+
+    /// The bucket's versioning status; `None` = never configured.
+    async fn bucket_versioning(&self, _bucket: &BucketId) -> Result<Option<VersioningStatus>> {
+        Ok(None)
+    }
+
+    /// PutBucketVersioning. `Lost` = the bucket is gone or a replay is
+    /// under way; nothing was written.
+    async fn set_bucket_versioning(
+        &self,
+        _bucket: &Bucket,
+        _status: VersioningStatus,
+        _now: UnixMs,
+    ) -> Result<Guard<()>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    /// The current version of the key with the bucket's versioning status
+    /// and, without a current version, a delete marker on top: one read.
+    async fn object_head(&self, bucket: &BucketId, key: &str) -> Result<ObjectHead> {
+        Ok(ObjectHead {
+            current: self.live_generation(bucket, key).await?,
+            ..ObjectHead::default()
+        })
+    }
+
+    /// The version `v` of the key if S3 still lists it: a live version or
+    /// an active delete marker.
+    async fn object_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+    ) -> Result<Option<ObjectVersion>> {
+        Ok(match v {
+            VersionRef::Null => {
+                self.live_generation(bucket, key)
+                    .await?
+                    .map(|generation| ObjectVersion {
+                        generation,
+                        versioned: false,
+                        delete_marker: false,
+                    })
+            }
+            VersionRef::Id(_) => None,
+        })
+    }
+
+    /// The version a published generation is (a completion retry).
+    async fn generation_stamp(
+        &self,
+        _bucket: &BucketId,
+        _generation: &GenerationId,
+    ) -> Result<VersionStamp> {
+        Ok(VersionStamp::Unversioned)
+    }
+
+    /// DeleteObject without `versionId` in a bucket with versioning
+    /// configured: the delete marker `marker` goes on top of the key.
+    /// `Lost` = a replay is under way, versioning is not configured, or
+    /// the key has an id at or above `marker` (take a newer one).
+    async fn put_delete_marker(
+        &self,
+        _bucket: &BucketId,
+        _key: &str,
+        _marker: &GenerationId,
+        _now: UnixMs,
+    ) -> Result<Guard<VersionStamp>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    /// DeleteObject with `versionId`: that version is removed for good.
+    /// `Lost` = a replay is under way.
+    async fn delete_version(
+        &self,
+        _bucket: &BucketId,
+        _key: &str,
+        _v: &VersionRef,
+        _now: UnixMs,
+    ) -> Result<Guard<VersionDeleted>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    /// One read of a ListObjectVersions page.
+    async fn list_versions(
+        &self,
+        _bucket: &BucketId,
+        _q: &VersionQuery,
+    ) -> Result<Vec<ListedVersion>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    /// [`Self::commit_generation`], with the version it published.
+    async fn commit_generation_stamped(
+        &self,
+        c: &CommitGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.commit_generation(c, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    /// [`Self::commit_sliced`], with the version it published.
+    async fn commit_sliced_stamped(
+        &self,
+        c: &CommitGeneration,
+        write: &WriteId,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.commit_sliced(c, write, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    /// [`Self::copy_generation`], with the version it published. With
+    /// `source_version` the source is the generation `c.source` of
+    /// `c.source_key` as long as it is live, current or not.
+    async fn copy_generation_stamped(
+        &self,
+        c: &CopyGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+        source_version: bool,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        if source_version {
+            return Err(BridgeError::Invalid("bucket versioning is not supported"));
+        }
+        Ok((
+            self.copy_generation(c, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    /// [`Self::complete_upload`], with the version it published.
+    async fn complete_upload_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUpload,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.complete_upload(t, revision, digest, c, condition, record)
+                .await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    /// [`Self::complete_upload_parts`], with the version it published.
+    async fn complete_upload_parts_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.complete_upload_parts(t, revision, digest, c, condition, record)
+                .await?,
+            VersionStamp::Unversioned,
+        ))
     }
 
     /// This catalogue is frozen. Check before starting operations whose

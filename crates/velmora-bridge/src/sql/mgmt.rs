@@ -452,8 +452,9 @@ mod tests {
             "EXPLAIN QUERY PLAN"
         };
         let args = [text("pristine")];
-        let guard = plan(&db, explain, auth::GUARD_EMPTY_BUCKET, &args).await;
-        let in_use = plan(&db, explain, auth::BUCKET_IN_USE, &args).await;
+        // The statements of a catalogue with versioning, as production's.
+        let guard = plan(&db, explain, auth::GUARD_EMPTY_BUCKET_VERSIONS, &args).await;
+        let in_use = plan(&db, explain, auth::BUCKET_IN_USE_VERSIONS, &args).await;
         let delete = plan(&db, explain, auth::DELETE_BUCKET, &args).await;
         let grants = plan(&db, explain, auth::DELETE_BUCKET_GRANTS, &args).await;
         let cors = plan(&db, explain, super::super::cors::DELETE_BUCKET_CORS, &args).await;

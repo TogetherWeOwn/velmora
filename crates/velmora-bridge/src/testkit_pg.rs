@@ -78,6 +78,14 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
         "0014_multipart_sha256.sql",
         include_str!("../../../workers/s3-bridge/pg/0014_multipart_sha256.sql"),
     ),
+    (
+        "0015_bucket_versioning.sql",
+        include_str!("../../../workers/s3-bridge/pg/0015_bucket_versioning.sql"),
+    ),
+    (
+        "0016_generations_versions_index.sql",
+        include_str!("../../../workers/s3-bridge/pg/0016_generations_versions_index.sql"),
+    ),
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";
 

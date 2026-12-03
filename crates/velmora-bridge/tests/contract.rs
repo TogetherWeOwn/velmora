@@ -1613,6 +1613,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "access_keys",
             "articles",
             "bucket_cors",
+            "bucket_versioning",
             "buckets",
             "extents",
             "gc",
@@ -1889,6 +1890,7 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         now: T0,
     };
     let complete = CompleteUpload {
+        headers_sent: false,
         generation: gen.clone(),
         placements: vec![ExtentPlacement {
             extent_id: extent.id.clone(),
@@ -2200,6 +2202,7 @@ fn complete_upload_takes_placements_not_extent_rows() {
         })
         .collect();
     let complete = CompleteUpload {
+        headers_sent: false,
         generation: GenerationRow {
             id: gen,
             bucket_id: BucketId::mint([4; 8]),
@@ -2222,7 +2225,9 @@ fn complete_upload_takes_placements_not_extent_rows() {
         generation,
         placements,
         now,
+        headers_sent,
     } = complete;
+    assert!(!headers_sent);
     for ExtentPlacement {
         extent_id,
         seq,

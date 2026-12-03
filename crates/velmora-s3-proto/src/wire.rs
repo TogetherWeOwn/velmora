@@ -162,6 +162,12 @@ impl Target {
                     | "part-number-marker"
                     | "max-parts"
                     | "max-uploads"
+                    // Bucket versioning; the router answers `NotImplemented`
+                    // where the catalogue has none.
+                    | "versioning"
+                    | "versions"
+                    | "versionId"
+                    | "version-id-marker"
                     // The AWS SDKs (Go v2, JS v3) append `x-id=<Operation>`.
                     // S3 ignores it for routing and so does the router; like
                     // every query pair it stays in the canonical query, so it

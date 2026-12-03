@@ -94,6 +94,7 @@ mod scrub;
 mod tenancy;
 mod uploads;
 pub mod usage;
+mod versioning;
 
 pub(crate) use health::LOGIN_REFUSED_COOLDOWN_MAX_MS;
 /// Hot-tier statements that must use covering partial indexes.
@@ -114,7 +115,12 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
 /// The one-statement read lookup for SQLite and PostgreSQL: plan tests.
 #[doc(hidden)]
-pub const READ_LOOKUP_STATEMENTS: [&str; 2] = [read::READ_LOOKUP, read::READ_LOOKUP_PG];
+pub const READ_LOOKUP_STATEMENTS: [&str; 4] = [
+    read::READ_LOOKUP,
+    read::READ_LOOKUP_PG,
+    read::READ_LOOKUP_VERSIONED,
+    read::READ_LOOKUP_VERSIONED_PG,
+];
 #[doc(hidden)]
 pub use reassign::statements_for_plan_check as reassign_statements;
 
@@ -140,6 +146,10 @@ use crate::types::{
 };
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
+};
+use crate::types::{
+    ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
+    VersionStamp, VersioningStatus,
 };
 use crate::types::{R2Copies, Resend, UploadState};
 
@@ -171,6 +181,8 @@ pub struct SqlCatalog<S: Sql> {
     nudged: Cell<i64>,
     cors_enabled: bool,
     cors_cache: cors::Cache,
+    /// PutBucketVersioning is served ([`Self::enable_bucket_versioning`]).
+    versioning_puts: bool,
 }
 
 impl<S: Sql> SqlCatalog<S> {
@@ -185,6 +197,21 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
+    /// Serve PutBucketVersioning (`BUCKET_VERSIONING=on`). Everything else
+    /// about versioning follows the catalogue's `bucket_versioning` rows
+    /// whether or not this is on: a Worker with it off still keeps the
+    /// versions of a bucket configured by another, so the first row can
+    /// only appear once a release that understands versioning serves.
+    pub fn enable_bucket_versioning(&mut self) -> Result<()> {
+        if !self.sql.supports_bucket_versioning() {
+            return Err(BridgeError::Sql(
+                "bucket versioning requires PostgreSQL outside local tests".into(),
+            ));
+        }
+        self.versioning_puts = true;
+        Ok(())
+    }
+
     pub fn new(sql: S) -> Self {
         SqlCatalog {
             sql,
@@ -192,6 +219,7 @@ impl<S: Sql> SqlCatalog<S> {
             nudged: Cell::new(0),
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
+            versioning_puts: false,
         }
     }
 
@@ -204,6 +232,7 @@ impl<S: Sql> SqlCatalog<S> {
             nudged: Cell::new(0),
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
+            versioning_puts: false,
         }
     }
 
@@ -229,6 +258,67 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
 
     fn multipart_sha256_enabled(&self) -> bool {
         self.sql.supports_multipart_sha256()
+    }
+
+    fn bucket_versioning_enabled(&self) -> bool {
+        self.sql.supports_bucket_versioning()
+    }
+    fn bucket_versioning_puts(&self) -> bool {
+        self.versioning_puts && self.sql.supports_bucket_versioning()
+    }
+    async fn bucket_versioning(&self, bucket: &BucketId) -> Result<Option<VersioningStatus>> {
+        versioning::status(self, bucket).await
+    }
+    async fn set_bucket_versioning(
+        &self,
+        bucket: &Bucket,
+        status: VersioningStatus,
+        now: UnixMs,
+    ) -> Result<Guard<()>> {
+        versioning::set_status(self, bucket, status, now).await
+    }
+    async fn object_head(&self, bucket: &BucketId, key: &str) -> Result<ObjectHead> {
+        versioning::object_head(self, bucket, key).await
+    }
+    async fn object_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+    ) -> Result<Option<ObjectVersion>> {
+        versioning::object_version(self, bucket, key, v).await
+    }
+    async fn generation_stamp(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+    ) -> Result<VersionStamp> {
+        versioning::generation_stamp(self, bucket, generation).await
+    }
+    async fn put_delete_marker(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        marker: &GenerationId,
+        now: UnixMs,
+    ) -> Result<Guard<VersionStamp>> {
+        versioning::put_marker(self, bucket, key, marker, now).await
+    }
+    async fn delete_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+        now: UnixMs,
+    ) -> Result<Guard<VersionDeleted>> {
+        versioning::delete_version(self, bucket, key, v, now).await
+    }
+    async fn list_versions(
+        &self,
+        bucket: &BucketId,
+        q: &VersionQuery,
+    ) -> Result<Vec<ListedVersion>> {
+        versioning::list_versions(self, bucket, q).await
     }
 
     fn is_frozen(&self) -> bool {
@@ -504,7 +594,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        objects::commit_generation(self, c, None, condition, record).await
+        objects::commit_generation(self, c, None, condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
     }
     async fn commit_sliced(
         &self,
@@ -513,6 +605,25 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
+        objects::commit_generation(self, c, Some(write), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn commit_generation_stamped(
+        &self,
+        c: &CommitGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        objects::commit_generation(self, c, None, condition, record).await
+    }
+    async fn commit_sliced_stamped(
+        &self,
+        c: &CommitGeneration,
+        write: &WriteId,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
         objects::commit_generation(self, c, Some(write), condition, record).await
     }
     async fn open_intents(
@@ -595,7 +706,18 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        objects::copy_generation(self, c, condition, record).await
+        objects::copy_generation(self, c, condition, record, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn copy_generation_stamped(
+        &self,
+        c: &CopyGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+        source_version: bool,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        objects::copy_generation(self, c, condition, record, source_version).await
     }
     async fn delete_object_before(
         &self,
@@ -645,6 +767,11 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         objects::raise_floor(self, bucket, key, id, false).await?;
         objects::settle_floor(self, bucket, key, id).await?;
+        // On a bucket with versioning configured (a restored branch) the
+        // tombstone is the delete marker it was written for.
+        if versioning::status(self, bucket).await?.is_some() {
+            return versioning::replay_marker(self, bucket, key, id, now).await;
+        }
         recovery::delete_object_before(self, bucket, key, id, None, now, false).await
     }
     async fn list(&self, bucket: &BucketId, q: &ListQuery) -> Result<ListPage> {
@@ -713,6 +840,30 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn complete_upload_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUpload,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+    }
+    async fn complete_upload_parts_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
         uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
     }
     async fn complete_upload_parts(
@@ -724,7 +875,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
     }
     async fn upload_extents(&self, t: &UploadTarget<'_>, limit: u32) -> Result<Vec<PartExtent>> {
         recovery::upload_extents(self, t, limit, None).await
@@ -1553,6 +1706,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         read::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
+        versioning::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         idem::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]

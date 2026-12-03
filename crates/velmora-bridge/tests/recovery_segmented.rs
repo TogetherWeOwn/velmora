@@ -64,9 +64,10 @@ fn fresh_replay_rows(rig: &Rig) -> String {
 }
 
 /// The rows the golden pins: [`fresh_replay_rows`] without the scrub's
-/// columns of `extents`, which its migrations added after the golden was
-/// captured. The test that compares with the golden checks those
-/// separately, at their defaults.
+/// columns of `extents` and the versioning columns of `generations`,
+/// which their migrations added after the golden was captured. The test
+/// that compares with the golden checks those separately, at their
+/// defaults.
 fn golden_replay_rows(rig: &Rig) -> String {
     replay_rows(rig, true)
 }
@@ -80,7 +81,8 @@ fn replay_rows(rig: &Rig, but_the_scrubs: bool) -> String {
             "outbox" => "extent_id, generation_id, stage, attempts, next_at, lease_token, \
                          lease_owner, lease_until, cursor, last_error, updated_at, sent_at"
                 .to_owned(),
-            "extents" if but_the_scrubs => extents_columns_but_the_scrubs(rig),
+            "extents" if but_the_scrubs => columns_but(rig, "extents", &SCRUBS),
+            "generations" if but_the_scrubs => columns_but(rig, "generations", &VERSIONING),
             _ => "*".to_owned(),
         };
         for row in rig
@@ -97,28 +99,31 @@ fn replay_rows(rig: &Rig, but_the_scrubs: bool) -> String {
     out
 }
 
-fn extents_columns_but_the_scrubs(rig: &Rig) -> String {
+const SCRUBS: [&str; 4] = [
+    "scrub_enrolled",
+    "last_scrubbed_at",
+    "scrub_result",
+    "scrub_next_at",
+];
+
+const VERSIONING: [&str; 2] = ["versioned", "delete_marker"];
+
+fn columns_but(rig: &Rig, table: &str, but: &[&str]) -> String {
     let db = &rig.bridge.catalog.sql.inner;
     let sql = match db.dialect() {
-        Dialect::Postgres => {
+        Dialect::Postgres => format!(
             "SELECT column_name FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = 'extents' \
+             WHERE table_schema = current_schema() AND table_name = '{table}' \
              ORDER BY ordinal_position"
-        }
-        _ => "SELECT name FROM pragma_table_info('extents') ORDER BY cid",
+        ),
+        _ => format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"),
     };
-    let scrubs = [
-        "scrub_enrolled",
-        "last_scrubbed_at",
-        "scrub_result",
-        "scrub_next_at",
-    ];
     let mut columns = Vec::new();
-    for row in db.fixture_query_now(sql, &[]).unwrap() {
+    for row in db.fixture_query_now(&sql, &[]).unwrap() {
         let SqlValue::Text(name) = &row[0] else {
             panic!("a column name: {row:?}")
         };
-        if !scrubs.contains(&name.as_str()) {
+        if !but.contains(&name.as_str()) {
             columns.push(name.clone());
         }
     }
@@ -333,6 +338,19 @@ async fn default_replay_preserves_main_reports_and_catalogue_bytes() {
                 "SELECT COUNT(*) FROM extents WHERE scrub_enrolled <> 0 \
                  OR last_scrubbed_at IS NOT NULL OR scrub_result IS NOT NULL \
                  OR scrub_next_at IS NOT NULL",
+                &[],
+            )
+            .unwrap()[0][0],
+        SqlValue::Int(0)
+    );
+    // Nor any version: a replay publishes as on a bucket without them.
+    assert_eq!(
+        rig.bridge
+            .catalog
+            .sql
+            .inner
+            .fixture_query_now(
+                "SELECT COUNT(*) FROM generations WHERE versioned <> 0 OR delete_marker <> 0",
                 &[],
             )
             .unwrap()[0][0],

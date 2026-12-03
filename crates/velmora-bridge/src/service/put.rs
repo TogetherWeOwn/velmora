@@ -224,7 +224,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         now,
     };
     let mut attempts = 0;
-    let generation_id = loop {
+    let (generation_id, version) = loop {
         // A conditional PUT that lost the key to another write, or to a
         // delete, ends here with `412` or `404`: before a record exists
         // under this id, and after the record of an earlier attempt was
@@ -255,14 +255,14 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         })?;
         let refused = match bridge
             .catalog
-            .commit_generation(&commit, condition.as_ref(), record)
+            .commit_generation_stamped(&commit, condition.as_ref(), record)
             .await
             .inspect_err(observed.on_error(Stage::Commit))
             .map_err(catalog_error)?
         {
-            PublishOutcome::Applied => break commit.generation.id.clone(),
-            PublishOutcome::Refused(record) | PublishOutcome::Fenced(record) => record,
-            PublishOutcome::FencedOverloaded(_) => {
+            (PublishOutcome::Applied, version) => break (commit.generation.id.clone(), version),
+            (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));
             }
@@ -314,7 +314,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         ),
         None => None,
     };
-    Ok(from_proto(
+    let mut response = from_proto(
         CommitResult {
             bucket: bucket.name.clone(),
             key: key.to_owned(),
@@ -323,7 +323,9 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             modified_ms: now.0,
         }
         .put_response(),
-    ))
+    );
+    super::versioning::with_version(&mut response, &version);
+    Ok(response)
 }
 
 /// A body above one extent, after authentication and the length check.
@@ -509,7 +511,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         now,
     };
     let mut attempts = 0;
-    loop {
+    let version = loop {
         // A write this old stops before it writes a record. The sweep
         // takes `open` rows only long after this age, so a writer that
         // passed here still has its rows when it publishes.
@@ -590,14 +592,14 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         })?;
         let refused = match bridge
             .catalog
-            .commit_sliced(&commit, &write, condition.as_ref(), record)
+            .commit_sliced_stamped(&commit, &write, condition.as_ref(), record)
             .await
             .inspect_err(observed.on_error(Stage::Commit))
             .map_err(catalog_error)?
         {
-            PublishOutcome::Applied => break,
-            PublishOutcome::Refused(record) | PublishOutcome::Fenced(record) => record,
-            PublishOutcome::FencedOverloaded(_) => {
+            (PublishOutcome::Applied, stamp) => break stamp,
+            (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));
             }
@@ -651,7 +653,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             e.generation_id = Some(id.clone());
         }
         commit.generation.id = id;
-    }
+    };
     // Once more with the commit confirmed, before the answer: a restore
     // to a point before this commit is then found as such, and closes
     // the write gate. A raise that fails does not undo the commit.
@@ -668,7 +670,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         ),
         None => None,
     };
-    Ok(from_proto(
+    let mut response = from_proto(
         CommitResult {
             bucket: bucket.name.clone(),
             key: key.to_owned(),
@@ -677,5 +679,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             modified_ms: now.0,
         }
         .put_response(),
-    ))
+    );
+    super::versioning::with_version(&mut response, &version);
+    Ok(response)
 }

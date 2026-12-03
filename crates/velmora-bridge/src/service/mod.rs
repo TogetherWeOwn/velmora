@@ -22,6 +22,7 @@ mod multipart_list;
 mod put;
 mod slices;
 mod streamed_parts;
+mod versioning;
 
 use std::rc::Rc;
 
@@ -53,6 +54,14 @@ pub enum Route<'a> {
         bucket: &'a str,
     },
     BucketCors {
+        bucket: &'a str,
+    },
+    /// `GET|PUT /<bucket>?versioning`.
+    BucketVersioning {
+        bucket: &'a str,
+    },
+    /// `GET /<bucket>?versions`.
+    ListObjectVersions {
         bucket: &'a str,
     },
     ListObjects {
@@ -103,8 +112,22 @@ pub enum Route<'a> {
         bucket: &'a str,
         key: &'a str,
     },
-    /// Recognised S3 shape outside the slice (versioning, ACLs, …).
+    /// Recognised S3 shape outside the slice (ACLs, tagging, …).
     NotImplemented,
+}
+
+/// Whether the request is a bucket versioning operation, or names an
+/// object version (`versionId`). A catalogue without bucket versioning
+/// answers it `NotImplemented`.
+pub(crate) fn uses_versioning(route: &Route<'_>, raw_target: &str) -> bool {
+    match route {
+        Route::BucketVersioning { .. } | Route::ListObjectVersions { .. } => true,
+        Route::GetObject { .. } | Route::HeadObject { .. } | Route::DeleteObject { .. } => {
+            let query = raw_target.split_once('?').map_or("", |(_, q)| q);
+            query_names(query).is_some_and(|names| names.iter().any(|n| n == b"versionId"))
+        }
+        _ => false,
+    }
 }
 
 impl Route<'_> {
@@ -118,6 +141,8 @@ impl Route<'_> {
             Route::HeadBucket { .. } => "HeadBucket",
             Route::GetBucketLocation { .. } => "GetBucketLocation",
             Route::BucketCors { .. } => "BucketCors",
+            Route::BucketVersioning { .. } => "BucketVersioning",
+            Route::ListObjectVersions { .. } => "ListObjectVersions",
             Route::ListObjects { .. } => "ListObjects",
             Route::DeleteObjects { .. } => "DeleteObjects",
             Route::ListMultipartUploads { .. } => "ListMultipartUploads",
@@ -258,6 +283,8 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
             (Method::Head, []) => Route::HeadBucket { bucket },
             (Method::Get, ["location"]) => Route::GetBucketLocation { bucket },
             (Method::Get | Method::Put | Method::Delete, ["cors"]) => Route::BucketCors { bucket },
+            (Method::Get | Method::Put, ["versioning"]) => Route::BucketVersioning { bucket },
+            (Method::Get, ["versions"]) => Route::ListObjectVersions { bucket },
             (Method::Delete, []) => Route::DeleteBucket { bucket },
             (Method::Post, ["delete"]) => Route::DeleteObjects { bucket },
             (Method::Get, ["uploads"]) => Route::ListMultipartUploads { bucket },
@@ -268,9 +295,9 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     match (method, sub.as_slice()) {
         (Method::Put, []) => Route::PutObject { bucket, key },
         (Method::Put, ["partNumber", "uploadId"]) => Route::UploadPart { bucket, key },
-        (Method::Get, []) => Route::GetObject { bucket, key },
-        (Method::Head, []) => Route::HeadObject { bucket, key },
-        (Method::Delete, []) => Route::DeleteObject { bucket, key },
+        (Method::Get, [] | ["versionId"]) => Route::GetObject { bucket, key },
+        (Method::Head, [] | ["versionId"]) => Route::HeadObject { bucket, key },
+        (Method::Delete, [] | ["versionId"]) => Route::DeleteObject { bucket, key },
         (Method::Delete, ["uploadId"]) => Route::AbortMultipartUpload { bucket, key },
         (Method::Post, ["uploads"]) => Route::CreateMultipartUpload { bucket, key },
         (Method::Post, ["uploadId"]) => Route::CompleteMultipartUpload { bucket, key },
@@ -363,7 +390,11 @@ where
         } else {
             None
         };
-        let mut response = match classify(&req.method, &target) {
+        let mut route = classify(&req.method, &target);
+        if !self.catalog.bucket_versioning_enabled() && uses_versioning(&route, &target) {
+            route = Route::NotImplemented;
+        }
+        let mut response = match route {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
             Route::ListBuckets => list::list_buckets(&self, req, observed).await,
             Route::CreateBucket { bucket } => {
@@ -395,6 +426,10 @@ where
             }
             Route::BucketCors { .. } if cors_enabled => {
                 cors::configuration(&self, req, observed).await
+            }
+            Route::BucketVersioning { .. } => versioning::configuration(&self, req, observed).await,
+            Route::ListObjectVersions { .. } => {
+                versioning::list_versions(&self, req, observed).await
             }
             Route::ListObjects { bucket } => list::list_objects(&self, req, observed, bucket).await,
             Route::PutObject { .. } => put::put_object(&self, req, observed).await,
@@ -563,8 +598,57 @@ mod tests {
             ),
             // Outside the slice: never silently the plain operation.
             (Get, "/b/k?acl", Route::NotImplemented),
-            (Get, "/b/k?versionId=1", Route::NotImplemented),
-            (Get, "/b?versions", Route::NotImplemented),
+            (
+                Get,
+                "/b/k?versionId=1",
+                Route::GetObject {
+                    bucket: "b",
+                    key: "k",
+                },
+            ),
+            (
+                Head,
+                "/b/k?versionId=null",
+                Route::HeadObject {
+                    bucket: "b",
+                    key: "k",
+                },
+            ),
+            (
+                Delete,
+                "/b/k?versionId=g_1",
+                Route::DeleteObject {
+                    bucket: "b",
+                    key: "k",
+                },
+            ),
+            (
+                Get,
+                "/b?versions",
+                Route::ListObjectVersions { bucket: "b" },
+            ),
+            (
+                Get,
+                "/b/?versions&prefix=a%2F&key-marker=k",
+                Route::ListObjectVersions { bucket: "b" },
+            ),
+            (
+                Get,
+                "/b?versioning",
+                Route::BucketVersioning { bucket: "b" },
+            ),
+            (
+                Put,
+                "/b?versioning",
+                Route::BucketVersioning { bucket: "b" },
+            ),
+            (Delete, "/b?versioning", Route::NotImplemented),
+            (Put, "/b?versions", Route::NotImplemented),
+            (Get, "/b/k?versions", Route::NotImplemented),
+            (Get, "/b/k?versioning", Route::NotImplemented),
+            (Put, "/b/k?versionId=1", Route::NotImplemented),
+            (Post, "/b/k?uploads&versionId=1", Route::NotImplemented),
+            (Get, "/b/k?versionId=1&acl", Route::NotImplemented),
             (
                 Get,
                 "/b?uploads",
@@ -649,6 +733,27 @@ mod tests {
         ];
         for (method, target, want) in cases {
             assert_eq!(&classify(method, target), want, "{method:?} {target}");
+        }
+    }
+
+    #[test]
+    fn versioning_routes_are_told_apart() {
+        use super::uses_versioning;
+        use Method::*;
+        for (method, target, versioned) in [
+            (Get, "/b?versioning", true),
+            (Put, "/b?versioning", true),
+            (Get, "/b?versions", true),
+            (Get, "/b/k?versionId=null", true),
+            (Head, "/b/k?version%49d=g_1", true),
+            (Delete, "/b/k?versionId=g_1", true),
+            (Get, "/b/k", false),
+            (Delete, "/b/k", false),
+            (Get, "/b?list-type=2", false),
+            (Put, "/b/k", false),
+        ] {
+            let route = classify(&method, target);
+            assert_eq!(uses_versioning(&route, target), versioned, "{target}");
         }
     }
 }

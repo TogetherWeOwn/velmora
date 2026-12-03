@@ -9,7 +9,7 @@
 
 use super::intents::publish_intents;
 use super::replay::guard_no_replay;
-use super::uploads::published;
+use super::uploads::published_stamped;
 use super::SqlCatalog;
 use crate::ports::{Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
 use crate::recovery::Recorded;
@@ -17,12 +17,12 @@ use crate::types::{
     BackboneStatus, BridgeError, BucketId, CommitGeneration, CopyGeneration, ExtentId, ExtentRow,
     ExtentState, ExtentStatus, GenerationId, GenerationRow, GenerationState, ListCursor, ListEntry,
     ListPage, ListQuery, ObjectStatus, OutboxStage, Precondition, R2Copies, Result, SafetyState,
-    UnixMs, VerifyKind, VerifyResult, WriteId,
+    UnixMs, VerifyKind, VerifyResult, VersionStamp, WriteId,
 };
 
 /// A retired generation's key is shredded this long after retirement;
 /// its cached and pinned ciphertext is due for deletion immediately.
-const SHRED_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
+pub(super) const SHRED_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Catalogue queries one LIST page may spend. D1 allows 1,000 per
 /// invocation and the request also pays for auth; a page that runs out
@@ -54,7 +54,7 @@ pub(super) fn opt<T>(v: Option<T>, f: impl FnOnce(T) -> SqlValue) -> SqlValue {
     v.map_or(SqlValue::Null, f)
 }
 
-fn bad(what: &'static str) -> BridgeError {
+pub(super) fn bad(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("row decode: {what}"))
 }
 
@@ -127,13 +127,14 @@ impl Cols {
 }
 
 /// How many columns the generation projection selects.
-const GENERATION_WIDTH: usize = 12;
+pub(super) const GENERATION_WIDTH: usize = 12;
 macro_rules! generation_cols {
     () => {
         "g.id, g.bucket_id, g.key, g.state, g.size, g.etag, \
      g.checksum_json, g.content_json, g.user_meta_json, g.extent_count, g.created_at, g.retired_at"
     };
 }
+pub(super) use generation_cols;
 
 pub(super) fn generation_row(row: Row) -> Result<GenerationRow> {
     let mut c = Cols::new(row);
@@ -316,7 +317,6 @@ macro_rules! bisect {
     };
 }
 pub(super) use bisect;
-pub(super) use generation_cols;
 pub(super) use placed_extent_cols;
 
 /// The extents of `generation` that hold plaintext `[start, end)`.
@@ -458,7 +458,7 @@ fn generation_insert(g: &GenerationRow) -> Result<Stmt> {
 }
 
 /// Points `(bucket, key)` of `g` at it.
-fn pointer_upsert(g: &GenerationRow) -> Stmt {
+pub(super) fn pointer_upsert(g: &GenerationRow) -> Stmt {
     (
         UPSERT_POINTER,
         vec![
@@ -668,9 +668,23 @@ pub(super) async fn unpublished_floor<S: Sql>(
 /// and neither can a write that sorts before the record of a delete or
 /// of a write that failed. The floor itself passes: it is this
 /// publication's own id, or an id only 64 equal random bits could repeat.
-pub(super) fn guard_newest(bucket: &BucketId, key: &str, id: &GenerationId) -> Stmt {
+///
+/// Where the catalogue has versioning (`versions`), `id` also sorts after
+/// every version and delete marker of the key: a key whose current
+/// version was deleted for good has no pointer, and its versions still
+/// order its history.
+pub(super) fn guard_newest(
+    bucket: &BucketId,
+    key: &str,
+    id: &GenerationId,
+    versions: bool,
+) -> Stmt {
     (
-        GUARD_NEWEST,
+        if versions {
+            GUARD_NEWEST_VERSIONS
+        } else {
+            GUARD_NEWEST
+        },
         vec![text(bucket.as_str()), text(key), text(id.as_str())],
     )
 }
@@ -705,7 +719,8 @@ pub(super) fn clear_floor(bucket: &BucketId, key: &str, id: &GenerationId) -> St
 }
 
 /// The newest id in the history of `(bucket, key)`: the live generation
-/// or the floor, whichever sorts later.
+/// or the floor, whichever sorts later, and where the catalogue has
+/// versioning, any version or delete marker of the key.
 pub(super) async fn newest_id<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -713,7 +728,14 @@ pub(super) async fn newest_id<S: Sql>(
 ) -> Result<Option<GenerationId>> {
     let rows = c
         .sql
-        .query(NEWEST_ID, &[text(bucket.as_str()), text(key)])
+        .query(
+            if c.sql.supports_bucket_versioning() {
+                NEWEST_ID_VERSIONS
+            } else {
+                NEWEST_ID
+            },
+            &[text(bucket.as_str()), text(key)],
+        )
         .await?;
     match rows.first().map(Vec::as_slice) {
         Some([SqlValue::Text(id)]) => Ok(Some(GenerationId::new(id.clone()))),
@@ -737,7 +759,7 @@ pub(super) async fn commit_generation<S: Sql>(
     write: Option<&WriteId>,
     condition: Option<&Precondition>,
     record: Recorded,
-) -> Result<PublishOutcome> {
+) -> Result<(PublishOutcome, VersionStamp)> {
     let g = &commit.generation;
     // The extents must tile the object exactly, in order: a gap or an
     // overlap here would be served as wrong bytes later. Each must still
@@ -762,7 +784,12 @@ pub(super) async fn commit_generation<S: Sql>(
     let mut stmts: Vec<Stmt> = Vec::with_capacity(10 + 3 * commit.extents.len());
     stmts.push(guard_no_replay());
     stmts.extend(condition.map(|c| guard_precondition(&g.bucket_id, &g.key, c)));
-    stmts.push(guard_newest(&g.bucket_id, &g.key, &g.id));
+    stmts.push(guard_newest(
+        &g.bucket_id,
+        &g.key,
+        &g.id,
+        c.sql.supports_bucket_versioning(),
+    ));
     stmts.push(clear_floor(&g.bucket_id, &g.key, &g.id));
     stmts.push(generation_insert(g)?);
     for e in &commit.extents {
@@ -790,15 +817,41 @@ pub(super) async fn commit_generation<S: Sql>(
             commit.extents.len(),
         )?);
     }
-    stmts.extend(retire_live_in(
-        c.sql.dialect(),
-        &g.bucket_id,
-        &g.key,
-        GenerationState::Superseded,
-        commit.now,
-    ));
+    let versioning = c.sql.supports_bucket_versioning();
+    replace_and_point(c, &mut stmts, g, commit.now, versioning);
+    published_stamped(c, stmts, &g.id, record, versioning).await
+}
+
+/// The end of a publication of `g`: what it replaces retired (with
+/// versioning: [`super::versioning::replaced_in`]), the pointer moved,
+/// and with versioning the statements that say which version it is.
+fn replace_and_point<S: Sql>(
+    c: &SqlCatalog<S>,
+    stmts: &mut Vec<Stmt>,
+    g: &GenerationRow,
+    now: UnixMs,
+    versioning: bool,
+) {
+    if versioning {
+        stmts.extend(super::versioning::replaced_in(
+            &g.bucket_id,
+            &g.key,
+            &g.id,
+            now,
+        ));
+    } else {
+        stmts.extend(retire_live_in(
+            c.sql.dialect(),
+            &g.bucket_id,
+            &g.key,
+            GenerationState::Superseded,
+            now,
+        ));
+    }
     stmts.push(pointer_upsert(g));
-    published(c, stmts, &g.id, record).await
+    if versioning {
+        stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
+    }
 }
 
 /// Publishes a copy: a new generation that references the extents of the
@@ -818,15 +871,32 @@ pub(super) async fn copy_generation<S: Sql>(
     copy: &CopyGeneration,
     condition: Option<&Precondition>,
     record: Recorded,
-) -> Result<PublishOutcome> {
+    source_version: bool,
+) -> Result<(PublishOutcome, VersionStamp)> {
     let g = &copy.generation;
     if g.state != GenerationState::Live || g.retired_at.is_some() || g.id == copy.source {
         return Err(BridgeError::Invalid(
             "copy does not describe one new live generation",
         ));
     }
+    let versioning = c.sql.supports_bucket_versioning();
+    if source_version && !versioning {
+        return Err(BridgeError::Invalid(
+            "a copy from a version requires bucket versioning",
+        ));
+    }
     let source = || text(copy.source.as_str());
-    let mut stmts: Vec<Stmt> = vec![
+    let source_guard = if source_version {
+        // A version named by id: live, current or not.
+        super::versioning::guard_copy_version(
+            &g.bucket_id,
+            &copy.source_key,
+            &copy.source,
+            g.size,
+            &g.etag,
+            g.extent_count,
+        )?
+    } else {
         (
             GUARD_COPY_SOURCE,
             vec![
@@ -837,14 +907,14 @@ pub(super) async fn copy_generation<S: Sql>(
                 text(&g.etag),
                 SqlValue::Int(i64::from(g.extent_count)),
             ],
-        ),
-        guard_no_replay(),
-    ];
+        )
+    };
+    let mut stmts: Vec<Stmt> = vec![source_guard, guard_no_replay()];
     // On the destination key. The source has its own guard above.
     stmts.extend(condition.map(|c| guard_precondition(&g.bucket_id, &g.key, c)));
     stmts.extend([
         // The copy is the newest id of its key as well, as for a PUT.
-        guard_newest(&g.bucket_id, &g.key, &g.id),
+        guard_newest(&g.bucket_id, &g.key, &g.id, versioning),
         clear_floor(&g.bucket_id, &g.key, &g.id),
         generation_insert(g)?,
         (COPY_REFERENCES, vec![text(g.id.as_str()), source()]),
@@ -859,15 +929,8 @@ pub(super) async fn copy_generation<S: Sql>(
             ],
         ),
     ]);
-    stmts.extend(retire_live_in(
-        c.sql.dialect(),
-        &g.bucket_id,
-        &g.key,
-        GenerationState::Superseded,
-        copy.now,
-    ));
-    stmts.push(pointer_upsert(g));
-    published(c, stmts, &g.id, record).await
+    replace_and_point(c, &mut stmts, g, copy.now, versioning);
+    published_stamped(c, stmts, &g.id, record, versioning).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,6 +1339,15 @@ const GUARD_NEWEST: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELE
          OR EXISTS (SELECT 1 FROM key_floors \
            WHERE bucket_id = ?1 AND key = ?2 AND floor_id > ?3)";
 
+const GUARD_NEWEST_VERSIONS: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM objects \
+           WHERE bucket_id = ?1 AND key = ?2 AND generation_id >= ?3) \
+         OR EXISTS (SELECT 1 FROM key_floors \
+           WHERE bucket_id = ?1 AND key = ?2 AND floor_id > ?3) \
+         OR EXISTS (SELECT 1 FROM generations \
+           WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1) \
+             AND id >= ?3)";
+
 const GUARD_ABSENT: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM objects \
                WHERE bucket_id = ?1 AND key = ?2)";
 
@@ -1295,6 +1367,15 @@ const NEWEST_ID: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM ob
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
                WHERE bucket_id = ?1 AND key = ?2)";
+
+/// [`NEWEST_ID`] with the newest version or marker of the key, read from
+/// `generations_versions`.
+const NEWEST_ID_VERSIONS: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
+               WHERE bucket_id = ?1 AND key = ?2 \
+             UNION ALL SELECT floor_id FROM key_floors \
+               WHERE bucket_id = ?1 AND key = ?2 \
+             UNION ALL SELECT max(id) FROM generations \
+               WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1))";
 
 const INSERT_EXTENT_REFERENCE_PG: &str =
     "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
@@ -1549,11 +1630,14 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (KEY_HEADS_PG, "TT"),
         (UNPUBLISHED_FLOOR, "TT"),
         (GUARD_NEWEST, "TTT"),
+        (GUARD_NEWEST_VERSIONS, "TTT"),
         (GUARD_ABSENT, "TT"),
         (GUARD_PRESENT, "TT"),
         (GUARD_ETAG, "TTT"),
         (CLEAR_FLOOR, "TTT"),
+        // Run on PostgreSQL by a catalogue without versioning (tests).
         (NEWEST_ID, "TT"),
+        (NEWEST_ID_VERSIONS, "TT"),
         (INSERT_EXTENT_REFERENCE_PG, "T"),
         (ENQUEUE_POST, "TTI"),
         (GUARD_COPY_SOURCE, "TTTITI"),

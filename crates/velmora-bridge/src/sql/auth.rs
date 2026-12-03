@@ -107,7 +107,12 @@ pub(super) async fn bucket_by_name<S: Sql>(
 /// `extents` and `uploads` have no index on the bucket: this reads them
 /// through, which a rare call can afford.
 pub(super) async fn bucket_in_use<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) -> Result<bool> {
-    let rows = c.sql.query(BUCKET_IN_USE, &[text(bucket.as_str())]).await?;
+    let sql = if c.sql.supports_bucket_versioning() {
+        BUCKET_IN_USE_VERSIONS
+    } else {
+        BUCKET_IN_USE
+    };
+    let rows = c.sql.query(sql, &[text(bucket.as_str())]).await?;
     match rows.first().map(Vec::as_slice) {
         Some([SqlValue::Int(n)]) => Ok(*n != 0),
         _ => Err(crate::types::BridgeError::Sql(
@@ -129,14 +134,31 @@ pub(super) async fn delete_bucket_guarded<S: Sql>(
     identity_guard: (&'static str, Vec<SqlValue>),
 ) -> Result<Guard<()>> {
     let id = || vec![text(bucket.as_str())];
+    let versions = c.sql.supports_bucket_versioning();
     let mut stmts = vec![
         identity_guard,
         guard_no_replay(),
-        (GUARD_EMPTY_BUCKET, id()),
+        (
+            if versions {
+                GUARD_EMPTY_BUCKET_VERSIONS
+            } else {
+                GUARD_EMPTY_BUCKET
+            },
+            id(),
+        ),
         (DELETE_BUCKET_GRANTS, id()),
     ];
+    if versions {
+        // What the guard lets through: removed delete markers of keys
+        // that never held data, and the floors they raised.
+        stmts.push((DELETE_BUCKET_FLOORS, id()));
+        stmts.push((DELETE_BUCKET_MARKERS, id()));
+    }
     if c.cors_enabled {
         stmts.push((super::cors::DELETE_BUCKET_CORS, id()));
+    }
+    if c.sql.supports_bucket_versioning() {
+        stmts.push((super::versioning::DELETE_BUCKET_VERSIONING, id()));
     }
     stmts.push((DELETE_BUCKET, id()));
     guarded(c, stmts).await
@@ -457,6 +479,58 @@ pub(super) const BUCKET_IN_USE: &str =
                  OR EXISTS (SELECT 1 FROM uploads WHERE bucket_id = ?1) \
                  OR EXISTS (SELECT 1 FROM extents WHERE bucket_id = ?1)";
 
+/// A delete marker removed by its version id: a `deleted` row without
+/// extents, bytes or ETag (every object has one). Unlike a deleted
+/// object, it never held data.
+macro_rules! removed_marker {
+    ($g:literal) => {
+        concat!(
+            $g,
+            ".state = 'deleted' AND ",
+            $g,
+            ".delete_marker = 0 AND ",
+            $g,
+            ".extent_count = 0 AND ",
+            $g,
+            ".size = 0 AND ",
+            $g,
+            ".etag = ''"
+        )
+    };
+}
+
+/// What keeps a bucket where the catalogue has versioning: as
+/// [`BUCKET_IN_USE`], except that removed delete markers, and the floors
+/// they left (nothing written on the key after them), do not.
+macro_rules! in_use_versions {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM generations g WHERE g.bucket_id = ?1 AND NOT (",
+            removed_marker!("g"),
+            ")) \
+             OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?1) \
+             OR EXISTS (SELECT 1 FROM key_floors k WHERE k.bucket_id = ?1 \
+                AND NOT (k.unpublished = 0 AND EXISTS (SELECT 1 FROM generations m \
+                  WHERE m.id = k.floor_id AND m.bucket_id = ?1 AND m.key = k.key AND ",
+            removed_marker!("m"),
+            "))) \
+             OR EXISTS (SELECT 1 FROM uploads WHERE bucket_id = ?1) \
+             OR EXISTS (SELECT 1 FROM extents WHERE bucket_id = ?1)"
+        )
+    };
+}
+
+pub(super) const BUCKET_IN_USE_VERSIONS: &str = concat!("SELECT ", in_use_versions!());
+
+pub(super) const GUARD_EMPTY_BUCKET_VERSIONS: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE ",
+    in_use_versions!()
+);
+
+/// After [`GUARD_EMPTY_BUCKET_VERSIONS`]: only removed markers are left.
+const DELETE_BUCKET_MARKERS: &str = "DELETE FROM generations WHERE bucket_id = ?1";
+const DELETE_BUCKET_FLOORS: &str = "DELETE FROM key_floors WHERE bucket_id = ?1";
+
 const GUARD_BUCKET_ID: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
                    (SELECT 1 FROM buckets WHERE id = ?1 AND name = ?2)";
 
@@ -600,9 +674,13 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (UPSERT_PRESENT_GRANT, "TTT"),
         (GRANT_STATE, "TT"),
         (BUCKET_BY_NAME, "T"),
-        (BUCKET_IN_USE, "T"),
+        // `BUCKET_IN_USE` and `GUARD_EMPTY_BUCKET` are not here:
+        // PostgreSQL always has versioning, and takes the variants below.
         (GUARD_BUCKET_ID, "TT"),
-        (GUARD_EMPTY_BUCKET, "T"),
+        (GUARD_EMPTY_BUCKET_VERSIONS, "T"),
+        (BUCKET_IN_USE_VERSIONS, "T"),
+        (DELETE_BUCKET_MARKERS, "T"),
+        (DELETE_BUCKET_FLOORS, "T"),
         (DELETE_BUCKET_GRANTS, "T"),
         (DELETE_BUCKET, "T"),
         (BUCKETS_FOR, "T"),
@@ -675,9 +753,19 @@ mod tests {
     const EMPTY_BUCKET: &str = "empty";
     const OBJECT_CHILDREN: &[&str] = &["extents", "uploads"];
     const CHILDREN: &[&str] = &["extents", "uploads", "grants"];
-    const BUCKET_DELETE_STATEMENTS: [(&str, &str, &[&str]); 4] = [
+    const BUCKET_DELETE_STATEMENTS: [(&str, &str, &[&str]); 6] = [
         ("GUARD_EMPTY_BUCKET", GUARD_EMPTY_BUCKET, OBJECT_CHILDREN),
         ("BUCKET_IN_USE", BUCKET_IN_USE, OBJECT_CHILDREN),
+        (
+            "GUARD_EMPTY_BUCKET_VERSIONS",
+            GUARD_EMPTY_BUCKET_VERSIONS,
+            OBJECT_CHILDREN,
+        ),
+        (
+            "BUCKET_IN_USE_VERSIONS",
+            BUCKET_IN_USE_VERSIONS,
+            OBJECT_CHILDREN,
+        ),
         ("DELETE_BUCKET_GRANTS", DELETE_BUCKET_GRANTS, &["grants"]),
         ("DELETE_BUCKET", DELETE_BUCKET, CHILDREN),
     ];

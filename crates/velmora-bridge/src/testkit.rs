@@ -355,6 +355,12 @@ const MIGRATION_SMOKE_TENANTS: &str =
 /// The additive checksum stage required by the current multipart catalogue.
 pub const MIGRATION_MULTIPART_SHA256: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0014_multipart_sha256.sql");
+/// Opt-in S3 bucket versioning: the twin of PostgreSQL stage 0015.
+pub const MIGRATION_BUCKET_VERSIONING: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
+/// The listed-versions index: the twin of PostgreSQL stage 0016.
+pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.
 pub const MIGRATION_BUCKET_CORS: &str =
@@ -612,7 +618,9 @@ impl RusqliteSql {
         self.apply(MIGRATION_MGMT_IDEMPOTENCY)?;
         self.apply(MIGRATION_MGMT_KEYS)?;
         self.apply(MIGRATION_SMOKE_TENANTS)?;
-        self.apply(MIGRATION_MULTIPART_SHA256)
+        self.apply(MIGRATION_MULTIPART_SHA256)?;
+        self.apply(MIGRATION_BUCKET_VERSIONING)?;
+        self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the

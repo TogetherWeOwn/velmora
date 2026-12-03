@@ -733,6 +733,8 @@ pub struct FailSql {
     pub trip: Tripwire,
     /// Catalogue round trips: every `query`, `exec` and `batch` call.
     pub round_trips: Cell<u32>,
+    /// Says the catalogue has no bucket versioning, as D1 does.
+    pub no_versioning: Cell<bool>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -811,6 +813,10 @@ impl std::ops::Deref for FailSql {
 impl Sql for FailSql {
     fn is_frozen(&self) -> bool {
         self.frozen.get()
+    }
+
+    fn supports_bucket_versioning(&self) -> bool {
+        !self.no_versioning.get()
     }
 
     fn dialect(&self) -> Dialect {
@@ -1044,6 +1050,7 @@ pub fn rig_with_budget<N: NntpConnector + 'static>(
         cfg,
         budget,
         TestSql::Sqlite(Box::new(RusqliteSql::with_schema().unwrap())),
+        true,
     )
 }
 
@@ -1061,7 +1068,14 @@ pub fn rig_with_budget_selected<N: NntpConnector + 'static>(
     cfg: BridgeConfig,
     budget: ByteBudget,
 ) -> Rig<N> {
-    rig_on(nntp, cfg, budget, TestSql::with_schema().unwrap())
+    rig_on(nntp, cfg, budget, TestSql::with_schema().unwrap(), true)
+}
+
+/// A selected-backend rig deployed with `BUCKET_VERSIONING` off.
+pub fn rig_selected_without_versioning_puts() -> Rig {
+    let cfg = config(Vec::new());
+    let budget = ByteBudget::new(cfg.inflight_budget_bytes);
+    rig_on(NoNntp, cfg, budget, TestSql::with_schema().unwrap(), false)
 }
 
 fn rig_on<N: NntpConnector + 'static>(
@@ -1069,36 +1083,42 @@ fn rig_on<N: NntpConnector + 'static>(
     cfg: BridgeConfig,
     budget: ByteBudget,
     db: TestSql,
+    versioning_puts: bool,
 ) -> Rig<N> {
     // One wire over the safety store and the database: a request is a
     // single sequence of calls to the two.
     let trip = Tripwire::default();
+    let mut catalog = SqlCatalog::new(FailSql {
+        trip: trip.clone(),
+        inner: db,
+        cors_queries: Cell::new(0),
+        fail_writes: Cell::new(false),
+        frozen: Cell::new(false),
+        frozen_write_attempts: Cell::new(0),
+        fail_publish: Cell::new(None),
+        refuse_publishes: Cell::new(0),
+        fail_next_batch: Cell::new(false),
+        fail_matching: RefCell::new(None),
+        fail_read_for: RefCell::new(None),
+        stall_exec_matching: Cell::new(None),
+        selected_exec: Tripwire::default(),
+        stall_query_matching: Cell::new(None),
+        selected_query: Tripwire::default(),
+        stall_batch_key: Cell::new(None),
+        lose_batch_matching: Cell::new(None),
+        selected_batch: Tripwire::default(),
+        before_matching: RefCell::new(None),
+        fail_batches: Cell::new(0),
+        overloaded: Cell::new(0),
+        round_trips: Cell::new(0),
+        no_versioning: Cell::new(false),
+    });
+    if versioning_puts {
+        catalog.enable_bucket_versioning().unwrap();
+    }
     Rig {
         bridge: Rc::new(Bridge {
-            catalog: SqlCatalog::new(FailSql {
-                trip: trip.clone(),
-                inner: db,
-                cors_queries: Cell::new(0),
-                fail_writes: Cell::new(false),
-                frozen: Cell::new(false),
-                frozen_write_attempts: Cell::new(0),
-                fail_publish: Cell::new(None),
-                refuse_publishes: Cell::new(0),
-                fail_next_batch: Cell::new(false),
-                fail_matching: RefCell::new(None),
-                fail_read_for: RefCell::new(None),
-                stall_exec_matching: Cell::new(None),
-                selected_exec: Tripwire::default(),
-                stall_query_matching: Cell::new(None),
-                selected_query: Tripwire::default(),
-                stall_batch_key: Cell::new(None),
-                lose_batch_matching: Cell::new(None),
-                selected_batch: Tripwire::default(),
-                before_matching: RefCell::new(None),
-                fail_batches: Cell::new(0),
-                overloaded: Cell::new(0),
-                round_trips: Cell::new(0),
-            }),
+            catalog,
             safety: Blobs {
                 trip,
                 ..Blobs::default()

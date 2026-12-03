@@ -29,6 +29,7 @@ pub(super) async fn delete_object_before<S: Sql>(
     let mut stmts = Vec::new();
     if client {
         stmts.push(guard_no_replay());
+        stmts.extend(guard_unversioned(c, bucket));
     }
     delete_before(
         c.sql.dialect(),
@@ -59,6 +60,7 @@ pub(super) async fn delete_objects_before<S: Sql>(
         return Ok(true);
     }
     let mut stmts = vec![guard_no_replay()];
+    stmts.extend(guard_unversioned(c, bucket));
     for (key, before, now) in deletes {
         delete_before(
             c.sql.dialect(),
@@ -75,6 +77,16 @@ pub(super) async fn delete_objects_before<S: Sql>(
         Err(BridgeError::GuardFailed) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// A client's unversioned delete chose its path from a versioning status
+/// it read before the batch. Versioning configured since then makes the
+/// delete a marker, never a permanent retirement: the batch is refused
+/// and the client's retry reads the status again.
+pub(super) fn guard_unversioned<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) -> Option<Stmt> {
+    c.sql
+        .supports_bucket_versioning()
+        .then(|| (GUARD_UNVERSIONED, vec![text(bucket.as_str())]))
 }
 
 /// The statements that retire the live generation of `(bucket, key)` if
@@ -162,6 +174,9 @@ pub(super) async fn upload_extents<S: Sql>(
         .collect()
 }
 
+const GUARD_UNVERSIONED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
+     (SELECT 1 FROM bucket_versioning WHERE bucket_id = ?1)";
+
 const GUARD_DELETE_FLOOR: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM key_floors \
              WHERE bucket_id = ?1 AND key = ?2 AND floor_id > ?3)";
@@ -170,17 +185,17 @@ const GUARD_DELETE_POINTER: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM objects \
          WHERE bucket_id = ?1 AND key = ?2 AND generation_id < ?3)";
 
-const RAISE_TOMBSTONE_PG: &str =
+pub(super) const RAISE_TOMBSTONE_PG: &str =
     "INSERT INTO key_floors(bucket_id, key, floor_id) VALUES (?1, ?2, ?3) \
          ON CONFLICT(bucket_id, key) DO UPDATE SET \
            floor_id = GREATEST(key_floors.floor_id, excluded.floor_id)";
 
-const RAISE_TOMBSTONE: &str =
+pub(super) const RAISE_TOMBSTONE: &str =
     "INSERT INTO key_floors(bucket_id, key, floor_id) VALUES (?1, ?2, ?3) \
          ON CONFLICT(bucket_id, key) DO UPDATE SET \
            floor_id = max(floor_id, excluded.floor_id)";
 
-const DELETE_POINTER: &str = "DELETE FROM objects WHERE bucket_id = ?1 AND key = ?2";
+pub(super) const DELETE_POINTER: &str = "DELETE FROM objects WHERE bucket_id = ?1 AND key = ?2";
 
 macro_rules! upload_extents {
     ($range:literal) => {
@@ -204,6 +219,7 @@ const UPLOAD_EXTENTS_BETWEEN: &str = upload_extents!(" AND part_number BETWEEN ?
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<Stmt> {
     super::pg_manifest(&[
+        (GUARD_UNVERSIONED, "T"),
         (GUARD_DELETE_FLOOR, "TTT"),
         (GUARD_DELETE_POINTER, "TTT"),
         (RAISE_TOMBSTONE_PG, "TTT"),

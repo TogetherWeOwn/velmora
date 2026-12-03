@@ -297,7 +297,7 @@ fn month(name: &[u8]) -> Option<u32> {
 
 /// HTTP date of a representable Unix time in seconds; years outside
 /// 0000-9999 are rendered signed (see [`Civil::write_year`]).
-pub(crate) fn http_date(unix_secs: i64) -> Option<String> {
+pub fn http_date(unix_secs: i64) -> Option<String> {
     Civil::from_unix(unix_secs).map(|t| t.imf_fixdate())
 }
 

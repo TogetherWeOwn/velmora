@@ -960,9 +960,14 @@ pub(super) async fn replay_publish<S: Sql>(
     let values = super::publish::placement_values(placements, limits)?;
     let gen_id = || text(g.id.as_str());
     let bucket = || text(g.bucket_id.as_str());
-    let mut stmts: Vec<Stmt> = Vec::with_capacity(12 + 2 * values.len());
+    let versions = c.sql.supports_bucket_versioning();
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(14 + 2 * values.len());
     stmts.push((
-        GUARD_REPLAY_NEW_GENERATION,
+        if versions {
+            GUARD_REPLAY_NEW_GENERATION_VERSIONS
+        } else {
+            GUARD_REPLAY_NEW_GENERATION
+        },
         vec![gen_id(), bucket(), text(&g.key)],
     ));
     stmts.push(clear_floor(&g.bucket_id, &g.key, &g.id));
@@ -1011,17 +1016,32 @@ pub(super) async fn replay_publish<S: Sql>(
     // that this reference undoes. When the extent really leaves service,
     // the retirement that takes its last reference queues fresh rows.
     stmts.push((CLOSE_REPLAY_GC, vec![gen_id(), ms(now)]));
-    stmts.extend(retire_live_in(
-        c.sql.dialect(),
-        &g.bucket_id,
-        &g.key,
-        GenerationState::Superseded,
-        now,
-    ));
+    // What a publication replaces: on a bucket with versioning
+    // configured (a restored branch that has it), the versions stay and
+    // the generation is published as a version, as its write was.
+    if versions {
+        stmts.extend(super::versioning::replaced_in(
+            &g.bucket_id,
+            &g.key,
+            &g.id,
+            now,
+        ));
+    } else {
+        stmts.extend(retire_live_in(
+            c.sql.dialect(),
+            &g.bucket_id,
+            &g.key,
+            GenerationState::Superseded,
+            now,
+        ));
+    }
     stmts.push((
         SET_REPLAY_LIVE_POINTER,
         vec![bucket(), text(&g.key), gen_id()],
     ));
+    if versions {
+        stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
+    }
     match c.sql.batch(stmts).await {
         Ok(_) => Ok(ReplayPublish::Published),
         Err(BridgeError::GuardFailed) => {
@@ -1357,6 +1377,15 @@ const GUARD_REPLAY_NEW_GENERATION: &str =
          OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?2 AND key = ?3 \
                     AND generation_id > ?1)";
 
+/// [`GUARD_REPLAY_NEW_GENERATION`] where the catalogue has versioning: a
+/// newer version or delete marker of the key also refuses it.
+const GUARD_REPLAY_NEW_GENERATION_VERSIONS: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM generations WHERE id = ?1) \
+         OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?2 AND key = ?3 \
+                    AND generation_id > ?1) \
+         OR EXISTS (SELECT 1 FROM generations WHERE bucket_id = ?2 AND key = ?3 \
+                    AND (state = 'live' OR delete_marker = 1) AND id > ?1)";
+
 const GUARD_REPLAY_TILING: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
            (SELECT COUNT(*) FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
              WHERE ge.generation_id = ?1 AND e.wrapped_file_key IS NOT NULL) <> ?2 \
@@ -1455,7 +1484,12 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ADVANCE_REPLAY_PROGRESS.to_owned(), vec![I, I, T, I]),
         (COUNT_REPLAY_EXTENTS.to_owned(), vec![T]),
         (HAS_OLDER_GENERATION.to_owned(), vec![T, T, T]),
-        (GUARD_REPLAY_NEW_GENERATION.to_owned(), vec![T, T, T]),
+        // `GUARD_REPLAY_NEW_GENERATION` is not here: PostgreSQL always has
+        // versioning, and replays with the variant below.
+        (
+            GUARD_REPLAY_NEW_GENERATION_VERSIONS.to_owned(),
+            vec![T, T, T],
+        ),
         (GUARD_REPLAY_TILING.to_owned(), vec![T, I, I]),
         (GUARD_DAMAGED_REPLAY.to_owned(), vec![T, T, T]),
         (REARM_REPLAY_OUTBOX.to_owned(), vec![T, I]),

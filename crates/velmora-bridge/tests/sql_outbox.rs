@@ -257,6 +257,7 @@ impl Fx {
             retired_at: None,
         };
         let c = CompleteUpload {
+            headers_sent: false,
             generation: generation.clone(),
             placements: vec![ExtentPlacement {
                 extent_id: extent.id.clone(),
@@ -5174,6 +5175,8 @@ async fn the_parity_migration_applies_to_a_catalogue_with_plans() {
         MIGRATION_0020,
         MIGRATION_0021,
         MIGRATION_MULTIPART_SHA256,
+        MIGRATION_BUCKET_VERSIONING,
+        MIGRATION_GENERATIONS_VERSIONS_INDEX,
     ] {
         db.apply(script).unwrap();
     }

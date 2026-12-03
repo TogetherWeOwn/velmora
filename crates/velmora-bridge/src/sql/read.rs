@@ -19,12 +19,17 @@ use super::objects::{
 };
 use super::SqlCatalog;
 use crate::ports::{LiveRead, ReadExtent, ReadLookup, ReadQuery, ReadWindow, Row, Sql, SqlValue};
-use crate::types::{BridgeError, Bucket, BucketId, GenerationId, GenerationRow, KeyStatus, Result};
+use crate::types::{
+    BridgeError, Bucket, BucketId, GenerationId, GenerationRow, KeyStatus, Result, VersioningStatus,
+};
 
 /// Columns of a generation row.
 const GENERATION_WIDTH: usize = 12;
 /// Columns of a bucket row.
 const BUCKET_WIDTH: usize = 7;
+/// Columns after a generation: its `versioned` flag and the bucket's
+/// versioning status.
+const VERSIONING_WIDTH: usize = 2;
 /// Columns of an extent of a read: the placed extent, its two hot-tier
 /// counts and its read stamp.
 const EXTENT_WIDTH: usize = 21 + 3;
@@ -42,13 +47,16 @@ fn bad(what: &'static str) -> BridgeError {
 /// key `?1` with a grant on it and the same owner (the isolation rule,
 /// `service::common::owned_by`), with the window `[ws, we)` the extents
 /// are read for: `?4` its start (the length of a tail when `?6` is 1),
-/// `?5` its end, both cut at the size of the object.
+/// `?5` its end, both cut at the size of the object. `$versioned` is
+/// the generation's `versioned` column where the catalogue has one.
 macro_rules! live {
-    ($greatest:literal, $least:literal) => {
+    ($greatest:literal, $least:literal, $versioned:literal) => {
         concat!(
             "live AS (SELECT ",
             generation_cols!(),
-            ", CASE WHEN ?6 = 1 THEN ",
+            ", ",
+            $versioned,
+            " AS versioned, CASE WHEN ?6 = 1 THEN ",
             $greatest,
             "(g.size - ?4, 0) ELSE ?4 END AS ws, ",
             $least,
@@ -100,11 +108,14 @@ macro_rules! extent_cols_of_read {
 /// to ask for them. Both bisections and the extent join run on `xid`,
 /// which is NULL unless extents are asked for and the window is within
 /// `?7`: a window past the fan-out size reads no extent reference.
+/// After the generation: its `versioned` flag and the bucket's
+/// versioning status (`$status`), both constant where the catalogue has
+/// no versioning.
 macro_rules! lookup_sql {
-    ($greatest:literal, $least:literal, $seed:literal) => {
+    ($greatest:literal, $least:literal, $seed:literal, $versioned:literal, $status:expr) => {
         concat!(
             "WITH RECURSIVE ",
-            live!($greatest, $least),
+            live!($greatest, $least, $versioned),
             ", ",
             bisect!(
                 "first_ref",
@@ -125,6 +136,8 @@ macro_rules! lookup_sql {
             authority_cols!(),
             ", ",
             generation_cols!(),
+            ", g.versioned, ",
+            $status,
             ", ",
             extent_cols_of_read!(),
             " FROM ",
@@ -156,8 +169,25 @@ macro_rules! pinned_sql {
     };
 }
 
-pub(super) const READ_LOOKUP: &str = lookup_sql!("MAX", "MIN", "-1");
-pub(super) const READ_LOOKUP_PG: &str = lookup_sql!("GREATEST", "LEAST", "-1::bigint");
+/// The bucket's versioning status, by the name `?2`.
+macro_rules! versioning_status {
+    () => {
+        "(SELECT v.status FROM bucket_versioning v JOIN buckets vb ON vb.id = v.bucket_id \
+           WHERE vb.name = ?2)"
+    };
+}
+
+pub(super) const READ_LOOKUP: &str = lookup_sql!("MAX", "MIN", "-1", "0", "NULL");
+pub(super) const READ_LOOKUP_PG: &str = lookup_sql!("GREATEST", "LEAST", "-1::bigint", "0", "NULL");
+pub(super) const READ_LOOKUP_VERSIONED: &str =
+    lookup_sql!("MAX", "MIN", "-1", "g.versioned", versioning_status!());
+pub(super) const READ_LOOKUP_VERSIONED_PG: &str = lookup_sql!(
+    "GREATEST",
+    "LEAST",
+    "-1::bigint",
+    "g.versioned",
+    versioning_status!()
+);
 pub(super) const PINNED_READ: &str = pinned_sql!("MAX", "-1");
 pub(super) const PINNED_READ_PG: &str = pinned_sql!("GREATEST", "-1::bigint");
 
@@ -215,7 +245,13 @@ pub(super) async fn read_lookup<S: Sql>(
         ReadWindow::Tail { len } => (len, u64::MAX, true),
     };
     let want = q.window != ReadWindow::Nothing;
-    let sql = c.sql.dialect().pick(READ_LOOKUP, READ_LOOKUP_PG);
+    let sql = match c.sql.supports_bucket_versioning() {
+        true => c
+            .sql
+            .dialect()
+            .pick(READ_LOOKUP_VERSIONED, READ_LOOKUP_VERSIONED_PG),
+        false => c.sql.dialect().pick(READ_LOOKUP, READ_LOOKUP_PG),
+    };
     let mut rows = c
         .sql
         .query(
@@ -235,7 +271,7 @@ pub(super) async fn read_lookup<S: Sql>(
     if rows.is_empty() {
         return Err(bad("row count"));
     }
-    let width = AUTHORITY_WIDTH + GENERATION_WIDTH + EXTENT_WIDTH;
+    let width = AUTHORITY_WIDTH + GENERATION_WIDTH + VERSIONING_WIDTH + EXTENT_WIDTH;
     if rows.iter().any(|row| row.len() != width) {
         return Err(bad("width"));
     }
@@ -255,10 +291,12 @@ pub(super) async fn read_lookup<S: Sql>(
         _ => false,
     };
     let generation = rest[..GENERATION_WIDTH].to_vec();
+    let (versioned, status) = (&rest[GENERATION_WIDTH], rest[GENERATION_WIDTH + 1].clone());
+    let extent_at = GENERATION_WIDTH + VERSIONING_WIDTH;
     if !granted {
         // Nothing of the object is joined otherwise; anything
         // else is a statement that does not do what it says.
-        if rows.len() != 1 || present(&generation, 0) || present(&rest, GENERATION_WIDTH) {
+        if rows.len() != 1 || present(&generation, 0) || present(&rest, extent_at) {
             return Err(bad("rows"));
         }
         return Ok(ReadLookup {
@@ -269,21 +307,32 @@ pub(super) async fn read_lookup<S: Sql>(
     // What is wrong with the object is answered after the request was
     // judged, never in place of it.
     let live = (|| {
+        let status = match status {
+            SqlValue::Null => None,
+            SqlValue::Text(s) => Some(VersioningStatus::parse(&s).ok_or_else(|| bad("status"))?),
+            _ => return Err(bad("status")),
+        };
         if !present(&generation, 0) {
-            if rows.len() != 1 || present(&rest, GENERATION_WIDTH) {
+            if rows.len() != 1 || present(&rest, extent_at) {
                 return Err(bad("rows"));
             }
-            return Ok(LiveRead::default());
+            return Ok(LiveRead {
+                status,
+                ..LiveRead::default()
+            });
         }
         let generation = generation_row(generation)?;
+        let versioned = matches!(versioned, SqlValue::Int(1));
         for row in &mut rows {
-            row.drain(..AUTHORITY_WIDTH + GENERATION_WIDTH);
+            row.drain(..AUTHORITY_WIDTH + extent_at);
         }
         // The extents are a guess at what the body needs: one that does
         // not decode is read again by the plan, after the conditions and
         // the range were judged, so it never answers in their place.
         Ok(LiveRead {
             generation: Some(generation),
+            versioned,
+            status,
             extents: extents(rows, 0).unwrap_or_default(),
         })
     })();
@@ -341,6 +390,10 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     let i = || SqlValue::Int(0);
     vec![
         (READ_LOOKUP_PG, vec![t(), t(), t(), i(), i(), i(), i(), i()]),
+        (
+            READ_LOOKUP_VERSIONED_PG,
+            vec![t(), t(), t(), i(), i(), i(), i(), i()],
+        ),
         (PINNED_READ_PG, vec![t(), t(), i(), i()]),
     ]
 }
@@ -356,6 +409,11 @@ mod tests {
             .replace("LEAST", "MIN")
             .replace("-1::bigint", "-1");
         assert_eq!(pg, READ_LOOKUP);
+        let pg = READ_LOOKUP_VERSIONED_PG
+            .replace("GREATEST", "MAX")
+            .replace("LEAST", "MIN")
+            .replace("-1::bigint", "-1");
+        assert_eq!(pg, READ_LOOKUP_VERSIONED);
         let pg = PINNED_READ_PG
             .replace("GREATEST", "MAX")
             .replace("-1::bigint", "-1");

@@ -117,6 +117,9 @@ struct Probe {
     db: TestSql,
     multipart_sha256: bool,
     simulate_large_upload: Cell<bool>,
+    /// As `simulate_large_upload`, for the next count only: the Complete
+    /// that reads it is deferred, and publishes what it really holds.
+    simulate_large_once: Cell<bool>,
     /// When set, every statement is kept here with its parameters.
     recorded: RefCell<Option<Vec<Recorded>>>,
     /// One synthetic PostgreSQL overload at a selected SQL boundary.
@@ -152,11 +155,16 @@ impl Sql for Probe {
     fn supports_multipart_sha256(&self) -> bool {
         self.multipart_sha256
     }
+    // A schema without the SHA-256 columns (the frozen D1 one) has no
+    // versioning tables either.
+    fn supports_bucket_versioning(&self) -> bool {
+        self.multipart_sha256
+    }
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         self.record(sql, params);
         self.fault(sql, params)?;
-        if self.simulate_large_upload.get()
-            && sql.starts_with("SELECT (SELECT COUNT(*) FROM upload_parts")
+        if sql.starts_with("SELECT (SELECT COUNT(*) FROM upload_parts")
+            && (self.simulate_large_upload.get() || self.simulate_large_once.take())
         {
             return Ok(vec![vec![SqlValue::Int(i64::from(
                 velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1,
@@ -522,6 +530,7 @@ impl Rig {
             db,
             multipart_sha256,
             simulate_large_upload: Cell::new(false),
+            simulate_large_once: Cell::new(false),
             recorded: RefCell::new(None),
             overload: Cell::new(None),
         });
@@ -2612,4 +2621,68 @@ async fn pg_overload_during_write_preflight_is_consistent() {
             .collect();
         assert_eq!(retry, ["1"], "{needle}");
     }
+}
+
+/// A deferred Complete sends its headers before it publishes. When an
+/// identical Complete, answered in full with a version id (the bucket had
+/// versioning configured after the deferred one read its status), wins
+/// before the deferred one's turn, the deferred one finds the receipt,
+/// whose version id its sent headers cannot carry: it answers SlowDown,
+/// and the client's retry, which is not deferred, answers as the winner.
+///
+/// The deferred Complete is held at its batch while the other wins; its
+/// refused batch would answer SlowDown on its own when it sees the
+/// configuration, so the row is out of the way until the next turn reads
+/// the receipt, as for a turn that began after the winner.
+#[tokio::test]
+async fn a_deferred_complete_refuses_a_versioned_receipt() {
+    let mut cfg = config("off");
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    let rig = Rig::with_config(cfg).await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"versioned").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    let configure = |sql: &'static str| async {
+        rig.bridge
+            .catalog
+            .sql
+            .db
+            .fixture_exec(sql, &[SqlValue::Text(rig.alpha.id.as_str().into())])
+            .await
+            .unwrap()
+    };
+    const ENABLE: &str = "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) \
+                          VALUES (?1, 'Enabled', 1)";
+    rig.bridge.catalog.sql.simulate_large_once.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let deferred = RACE_BATCH.scope(gate, rig.send(complete()));
+    let winner = async {
+        control
+            .arrived
+            .await
+            .expect("the deferred Complete reached its batch");
+        configure(ENABLE).await;
+        let won = rig.send(complete()).await;
+        configure("DELETE FROM bucket_versioning WHERE bucket_id = ?1").await;
+        control.release.send(()).expect("the deferred batch waits");
+        control.finished.await.expect("the deferred batch finished");
+        won
+    };
+    let (deferred, won) = tokio::time::timeout(Duration::from_secs(20), join(deferred, winner))
+        .await
+        .expect("the deferred Complete reached and finished its batch");
+    configure(ENABLE).await;
+    assert_eq!(won.outcome(), "200", "{}", won.body);
+    let version = won.header("x-amz-version-id").unwrap().to_owned();
+    assert_ne!(version, "null");
+    assert_eq!(deferred.header("x-amz-version-id"), None);
+    assert!(
+        deferred.body.contains("<Code>SlowDown</Code>"),
+        "{}",
+        deferred.body
+    );
+    let retry = rig.send(complete()).await;
+    assert_eq!(retry.outcome(), "200");
+    assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
+    assert_eq!(retry.body, won.body);
 }

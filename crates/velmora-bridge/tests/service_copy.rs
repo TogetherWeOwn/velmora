@@ -378,9 +378,22 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
         r.expect_error(501, "NotImplemented");
         assert!(r.text().contains("another bucket"), "{}", r.text());
     }
+    // A version id this service never mints; without versioning in the
+    // catalogue, any version id.
     copy(&rig, &signer, &format!("/{BUCKET}/a?versionId=3"), "b", &[])
         .await
-        .expect_error(501, "NotImplemented");
+        .expect_error(400, "InvalidArgument");
+    rig.bridge.catalog.sql.no_versioning.set(true);
+    copy(
+        &rig,
+        &signer,
+        &format!("/{BUCKET}/a?versionId=null"),
+        "b",
+        &[],
+    )
+    .await
+    .expect_error(501, "NotImplemented");
+    rig.bridge.catalog.sql.no_versioning.set(false);
     copy(&rig, &signer, &format!("/{BUCKET}/a?x=1"), "b", &[])
         .await
         .expect_error(400, "InvalidArgument");
