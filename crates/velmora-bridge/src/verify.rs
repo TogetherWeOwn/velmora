@@ -149,7 +149,7 @@ use zeroize::Zeroizing;
 
 use crate::config::VerifyMode;
 use crate::fetch::{
-    ask_articles_together, job_holder, stat_articles, verify_articles, ProviderSession, ReadTally,
+    ask_articles_together, job_holder, read_articles, stat_articles, ProviderSession, ReadTally,
 };
 use crate::parity::ParityPlan;
 use crate::pool::Pool;
@@ -641,25 +641,7 @@ where
                 });
                 let tally = match kind {
                     VerifyKind::Body | VerifyKind::Sampled => {
-                        // Pipelined only while the provider has no strike
-                        // on record: a failed pipeline is one strike, and
-                        // the reads after it go one by one until a good
-                        // session clears it. The pool is read again here,
-                        // not taken from before the wait for a slot, so
-                        // jobs that started together see a strike as soon
-                        // as one of them has reported it.
-                        let cap = self.cfg.verify.body_pipeline(&provider.id);
-                        let depth = match cap > 1 && pool.healthy(provider) {
-                            true => {
-                                Pool::load(&self.catalog, &self.cfg.providers, self.clock.now())
-                                    .await
-                                    .ok()
-                                    .filter(|now| now.healthy(provider))
-                                    .map_or(1, |_| cap)
-                            }
-                            false => 1,
-                        };
-                        verify_articles(&mut session, lease, &rows, depth).await
+                        read_articles(&mut session, Some(lease), &rows, |_, _| {}).await
                     }
                     // Under the light check the articles of an extent are
                     // asked for together; under `body` one by one, as before.
@@ -1597,9 +1579,8 @@ where
             let released = self
                 .catalog
                 .release_at_verify(lease, required, &labels, &evidence, at, light)
-                .await;
-            crate::trace::job_note(|t| t.advance_ms += crate::trace::elapsed(at, self.clock.now()));
-            return match released? {
+                .await?;
+            return match released {
                 Guard::Applied(()) => Ok(()),
                 // As below: the job comes back and reads again.
                 Guard::Lost => Err(Stop::fail(FailClass::Internal)),

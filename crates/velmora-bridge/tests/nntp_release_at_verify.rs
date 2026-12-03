@@ -56,7 +56,6 @@ async fn light_rig(ppm: u32, sizes: &[(&str, SizeCommand)]) -> Rig {
         sample_ppm: ppm,
         escalate_secs: 3_600,
         size_commands: sizes.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
-        body_pipeline: Vec::new(),
     };
     rig
 }
