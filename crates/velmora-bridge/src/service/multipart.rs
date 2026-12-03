@@ -956,6 +956,9 @@ where
 /// restored catalogue from this one: it is raised after the part is
 /// committed and before the answer, and a part whose raise failed is not
 /// acknowledged. The client sends it again, and that replaces it.
+/// With `DEFER_PART_STAMPS` on, the part is answered without a raise and
+/// the raise that CompleteMultipartUpload makes before its recovery
+/// record covers it.
 async fn sliced_part<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
@@ -1154,6 +1157,18 @@ where
     // Before the answer: a catalogue restored to a point before this
     // commit is then behind its stamp, the sweep refuses there, and the
     // slices stay. Without the raise the part is not acknowledged.
+    // Deferred (`DEFER_PART_STAMPS`), the raise before Complete covers
+    // the part instead. A rollback into the part loses its row, and
+    // the completion that names it fails, as for any open upload a
+    // restore does not bring back. Collection (`GC_MODE`) and the intent
+    // sweep must be off: either could delete slices before any raise
+    // covers what named them.
+    let deferred = bridge.cfg.defer_part_stamps
+        && bridge.cfg.gc_mode == crate::config::GcMode::Off
+        && !bridge.cfg.intent_sweep;
+    if deferred {
+        return Ok(upload_part_response(part));
+    }
     if let Err(error) = bridge.raise_stamp().await {
         restore_gate_observed(bridge, observed).await?;
         observed.mark_error(Stage::stamp(&error), &error);

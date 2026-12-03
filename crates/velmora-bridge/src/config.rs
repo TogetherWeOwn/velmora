@@ -389,6 +389,17 @@ pub struct BridgeConfig {
     /// (`GC_ORPHANS`). Independent of `gc_mode`. Off: they stay, and a
     /// later run with the switch on takes them.
     pub gc_orphans: bool,
+    /// Leave the rollback stamp of a sliced UploadPart to the raise
+    /// before its CompleteMultipartUpload publishes it
+    /// (`DEFER_PART_STAMPS`). A stamp raise is one list and one put in
+    /// `SAFETY`, two Class A operations per part. No recovery record
+    /// names a part and a restore does not bring back open uploads, so
+    /// a rollback into an unpublished part costs its client a failed
+    /// completion, not data; a part of one extent has never raised one.
+    /// Off: every sliced part raises the stamp before its answer. Only
+    /// with `GC_MODE=off` and `INTENT_SWEEP=off`: either could otherwise
+    /// delete slices before any raise covers what named them.
+    pub defer_part_stamps: bool,
     /// Store the article plan of a new extent packed on its row
     /// (`PACKED_PLANS`, [`crate::plan`]) instead of as one row per
     /// article. Every Worker from the one that knows this switch reads
@@ -1126,6 +1137,11 @@ impl BridgeConfig {
             Some("on") => true,
             Some(_) => return Err(ConfigError::Invalid("GC_ORPHANS".into())),
         };
+        let defer_part_stamps = match get("DEFER_PART_STAMPS").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err(ConfigError::Invalid("DEFER_PART_STAMPS".into())),
+        };
         let packed_plans = match get("PACKED_PLANS").as_deref().map(str::trim) {
             None | Some("") | Some("off") => false,
             Some("on") => true,
@@ -1278,6 +1294,19 @@ impl BridgeConfig {
             }
             _ => return Err(ConfigError::Invalid("GC_MODE".into())),
         };
+        // A replaced part goes to `GC_MODE` collection at once. Deleted
+        // before any raise, a rollback to before its replacement would
+        // be invisible and name blobs that are gone, so a deferred
+        // part's stamp needs collection off.
+        // The intent sweep deletes the slices of a write whose rows a
+        // restore took back to before their commit. A completion that
+        // read the part before that restore may already have recorded
+        // them, and only the part's own raise would have refused it.
+        // Turning the sweep on later, after deferral was on, is an
+        // operations step (ops/README.md, "Deferred part stamps").
+        if defer_part_stamps && (gc_mode != GcMode::Off || intent_sweep) {
+            return Err(ConfigError::Invalid("DEFER_PART_STAMPS".into()));
+        }
 
         // Optional: absent or empty is the default. 0 keeps nothing hot.
         let hot_cap_bytes = match get("HOT_CAP_BYTES") {
@@ -1397,6 +1426,7 @@ impl BridgeConfig {
             max_object_extents,
             intent_sweep,
             gc_orphans,
+            defer_part_stamps,
             packed_plans,
             parity,
             records,

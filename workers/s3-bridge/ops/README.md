@@ -1303,8 +1303,8 @@ payload per part on average, plus any framing.
   that died leaves its rows, and its slices in `SAFETY`.
 - A sliced UploadPart has no recovery record: an open upload is in none
   (see the table at the top). Its commit stores the part and removes
-  the rows in one batch, and the request raises the rollback stamp
-  after it, before it answers. If that raise fails it answers 503
+  the rows in one batch, and the request raises the rollback stamp after
+  it, before it answers (not with `DEFER_PART_STAMPS` on). If that fails it answers 503
   `SlowDown`; the part is stored all the same, and the client's retry
   replaces it. A client may instead take the part from ListParts, so
   CompleteMultipartUpload raises the stamp again, before the recovery
@@ -2972,3 +2972,47 @@ the R2 buckets `velmora-release-stage-safety` and
 these dedicated to staging. The database is bound read-only in the Worker.
 The queues have no consumers. The Worker has no cron, production service
 bindings or Usenet credentials.
+
+## Deferred part stamps
+
+`DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
+when an UploadPart above one extent raises the rollback stamp.
+
+- **Off (shipped):** each such part raises the stamp before its `200`.
+  A raise is one list and one put in `SAFETY`, so two Class A
+  operations per part. That is about $0.09/TB with 96 MiB parts and
+  $0.27/TB with 32 MiB parts.
+- **On:** the part answers without a raise. CompleteMultipartUpload
+  still raises before it writes the recovery record, so a published
+  object is covered as before. A part of one extent has never raised
+  one. It needs `GC_MODE = "off"` and `INTENT_SWEEP = "off"`, and the
+  Worker refuses to start otherwise. Either could delete slices before
+  a raise covers what named them: `GC_MODE` a replaced part, and the
+  sweep the slices of a part that a completion recorded just before a
+  restore.
+
+What changes is how much a restore can hide. No recovery record names a
+part, and a restore does not bring open uploads back (clients restart
+them). So a catalogue restored to a point inside an open upload has no
+row of the part, and the completion that names it fails with
+`InvalidPart`. The stamp finds a rollback only to a point before a
+later raise. The cron tick raises it every five minutes, as does every
+sliced PutObject and every completion of an upload that holds a sliced
+part. With fewer raises, a restore can also
+land after the last raise and hide other writes made since, such as a
+single-extent PutObject. The restore procedure therefore always ends
+with the replay from the recovery records, whatever the stamp says.
+Dropped part copies stay for 31 days (`GC_ORPHANS`), far past the next
+raise.
+
+To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
+and deploy. To turn it off, remove it and deploy.
+
+**Once it has been on, `INTENT_SWEEP` stays off** until every
+`write_intents` row of a part from that time has been checked against
+the recovery records. A restore during a CompleteMultipartUpload can
+leave a record that names a deferred part's slices while the restored
+intent rows carry no generation id. The sweep's record check looks the
+record up by that id, so it would not see it and would delete the only
+copy of the slices. Rows with a record are kept, not swept: mark them
+`kept` before the switch goes on.

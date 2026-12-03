@@ -2471,6 +2471,7 @@ mod tests {
                 max_object_extents: 10_000,
                 intent_sweep: false,
                 gc_orphans: false,
+                defer_part_stamps: false,
                 records: crate::recovery::Layout::flat(),
                 replay_read_ahead: false,
                 packed_plans: false,
