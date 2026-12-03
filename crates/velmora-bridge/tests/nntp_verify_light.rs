@@ -1594,3 +1594,23 @@ async fn overlap_records_the_first_backbone_when_the_second_misses() {
     assert_eq!(seen[0], seen[1]);
     assert_eq!(seen[1].0, [ok("bb0", VerifyKind::Stat)]);
 }
+
+/// Backbones whose providers share one connection pool are asked one
+/// after the other under `VERIFY_OVERLAP`: asked at once they would wait
+/// on each other's slot.
+#[tokio::test]
+async fn overlap_leaves_backbones_of_one_pool_in_order() {
+    let mut rig = overlap_rig(0, true).await;
+    for p in rig.bridge.cfg.providers.iter_mut().filter(|p| p.read) {
+        p.pool = Some("bundle".into());
+        p.pool_max_conns = Some(8);
+    }
+    let (s, _) = rig.on_two(34).await;
+    rig.bridge.nntp.reset_peak();
+    assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.nntp.peak(), 1);
+    assert_eq!(
+        rig.checks(&s),
+        [ok("bb0", VerifyKind::Stat), ok("bb1", VerifyKind::Stat)]
+    );
+}

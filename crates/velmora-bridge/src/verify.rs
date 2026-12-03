@@ -328,6 +328,24 @@ pub(crate) fn release_backbones(
     groups
 }
 
+/// Whether two backbones of `groups` have providers in one connection
+/// pool (`pool`). Their reads would compete for its slots if asked at
+/// once, where one after the other each finds the slot the other gave
+/// back: such a round is not overlapped.
+fn shares_a_pool(groups: &[(String, Vec<&ProviderConfig>)]) -> bool {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for (index, (_, providers)) in groups.iter().enumerate() {
+        for pool in providers.iter().filter_map(|p| p.pool.as_deref()) {
+            match seen.iter().find(|(name, _)| *name == pool) {
+                Some((_, at)) if *at != index => return true,
+                Some(_) => {}
+                None => seen.push((pool, index)),
+            }
+        }
+    }
+    false
+}
+
 /// The labels of [`release_backbones`].
 pub(crate) fn release_labels(providers: &[ProviderConfig]) -> Vec<String> {
     release_backbones(providers)
@@ -1116,7 +1134,8 @@ where
         first: usize,
         light: Option<&Light>,
     ) -> Staged<Vec<(VerifyKind, UnixMs, Staged<(&'p ProviderConfig, ReadTally)>)>> {
-        let overlap = self.cfg.verify.overlap && first == 0 && groups.len() > 1;
+        let overlap =
+            self.cfg.verify.overlap && first == 0 && groups.len() > 1 && !shares_a_pool(groups);
         let Some(light) = light.filter(|l| overlap && !l.need_full()) else {
             return Ok(Vec::new());
         };
