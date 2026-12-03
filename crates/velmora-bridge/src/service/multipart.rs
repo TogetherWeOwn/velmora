@@ -1160,9 +1160,13 @@ where
     // Deferred (`DEFER_PART_STAMPS`), the raise before Complete covers
     // the part instead. A rollback into the part loses its row, and
     // the completion that names it fails, as for any open upload a
-    // restore does not bring back. Collection (`GC_MODE`) must be off:
-    // it could delete a replaced part before any raise covers that.
-    if bridge.cfg.defer_part_stamps && bridge.cfg.gc_mode == crate::config::GcMode::Off {
+    // restore does not bring back. Collection (`GC_MODE`) and the intent
+    // sweep must be off: either could delete slices before any raise
+    // covers what named them.
+    let deferred = bridge.cfg.defer_part_stamps
+        && bridge.cfg.gc_mode == crate::config::GcMode::Off
+        && !bridge.cfg.intent_sweep;
+    if deferred {
         return Ok(upload_part_response(part));
     }
     if let Err(error) = bridge.raise_stamp().await {

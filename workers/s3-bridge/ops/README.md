@@ -2982,22 +2982,27 @@ when an UploadPart above one extent raises the rollback stamp.
   A raise is one list and one put in `SAFETY`, so two Class A
   operations per part. That is about $0.09/TB with 96 MiB parts and
   $0.27/TB with 32 MiB parts.
-- **On (needs `GC_MODE = "off"`; the Worker refuses to start otherwise):**
-  the part answers without a raise. CompleteMultipartUpload
+- **On:** the part answers without a raise. CompleteMultipartUpload
   still raises before it writes the recovery record, so a published
   object is covered as before. A part of one extent has never raised
-  one.
+  one. It needs `GC_MODE = "off"` and `INTENT_SWEEP = "off"`, and the
+  Worker refuses to start otherwise. Either could delete slices before
+  a raise covers what named them: `GC_MODE` a replaced part, and the
+  sweep the slices of a part that a completion recorded just before a
+  restore.
 
-What changes is only how a catalogue restored to a point inside an open
-upload is seen. No recovery record names a part, and a restore does not
-bring open uploads back (clients restart them), so the restored
-catalogue has no row of the part. The completion that names it fails
-with `InvalidPart` and publishes nothing. The stamp still finds any
-rollback to a point before a later raise, and the cron tick raises it
-every five minutes, as does every completion. Dropped part copies stay
-for 31 days (`GC_ORPHANS`), far past that raise. `GC_MODE` collection
-could delete a replaced part before any raise covers its replacement,
-which is why it must be off.
+What changes is how much a restore can hide. No recovery record names a
+part, and a restore does not bring open uploads back (clients restart
+them). So a catalogue restored to a point inside an open upload has no
+row of the part, and the completion that names it fails with
+`InvalidPart`. The stamp finds a rollback only to a point before a
+later raise. The cron tick raises it every five minutes, as does every
+completion and sliced PutObject. With fewer raises, a restore can also
+land after the last raise and hide other writes made since, such as a
+single-extent PutObject. The restore procedure therefore always ends
+with the replay from the recovery records, whatever the stamp says.
+Dropped part copies stay for 31 days (`GC_ORPHANS`), far past the next
+raise.
 
 To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
 and deploy. To turn it off, remove it and deploy; no data needs

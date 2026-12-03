@@ -1643,7 +1643,18 @@ fn deferred() -> config::BridgeConfig {
     let mut cfg = small_config();
     cfg.defer_part_stamps = true;
     cfg.gc_mode = config::GcMode::Off;
+    cfg.intent_sweep = false;
     cfg
+}
+
+/// With the intent sweep on, every part still raises.
+#[tokio::test(flavor = "current_thread")]
+async fn deferral_does_not_apply_while_the_intent_sweep_is_on() {
+    let mut cfg = deferred();
+    cfg.intent_sweep = true;
+    let s = setup_with(cfg).await;
+    s.part(1, &four()).await;
+    assert_eq!(stamps(&s.rig).len(), 1);
 }
 
 /// With `GC_MODE` collecting, a replaced part could be deleted before

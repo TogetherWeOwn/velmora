@@ -397,8 +397,8 @@ pub struct BridgeConfig {
     /// a rollback into an unpublished part costs its client a failed
     /// completion, not data; a part of one extent has never raised one.
     /// Off: every sliced part raises the stamp before its answer. Only
-    /// with `GC_MODE=off`: collection could otherwise delete a replaced
-    /// part before any raise covers its replacement.
+    /// with `GC_MODE=off` and `INTENT_SWEEP=off`: either could otherwise
+    /// delete slices before any raise covers what named them.
     pub defer_part_stamps: bool,
     /// Store the article plan of a new extent packed on its row
     /// (`PACKED_PLANS`, [`crate::plan`]) instead of as one row per
@@ -1298,7 +1298,11 @@ impl BridgeConfig {
         // before any raise, a rollback to before its replacement would
         // be invisible and name blobs that are gone, so a deferred
         // part's stamp needs collection off.
-        if defer_part_stamps && gc_mode != GcMode::Off {
+        // The intent sweep deletes the slices of a write whose rows a
+        // restore took back to before their commit. A completion that
+        // read the part before that restore may already have recorded
+        // them, and only the part's own raise would have refused it.
+        if defer_part_stamps && (gc_mode != GcMode::Off || intent_sweep) {
             return Err(ConfigError::Invalid("DEFER_PART_STAMPS".into()));
         }
 
