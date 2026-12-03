@@ -1160,8 +1160,9 @@ where
     // Deferred (`DEFER_PART_STAMPS`), the raise before Complete covers
     // the part instead. A rollback into the part loses its row, and
     // the completion that names it fails, as for any open upload a
-    // restore does not bring back.
-    if bridge.cfg.defer_part_stamps {
+    // restore does not bring back. Collection (`GC_MODE`) must be off:
+    // it could delete a replaced part before any raise covers that.
+    if bridge.cfg.defer_part_stamps && bridge.cfg.gc_mode == crate::config::GcMode::Off {
         return Ok(upload_part_response(part));
     }
     if let Err(error) = bridge.raise_stamp().await {

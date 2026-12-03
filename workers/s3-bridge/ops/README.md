@@ -2982,7 +2982,8 @@ when an UploadPart above one extent raises the rollback stamp.
   A raise is one list and one put in `SAFETY`, so two Class A
   operations per part. That is about $0.09/TB with 96 MiB parts and
   $0.27/TB with 32 MiB parts.
-- **On:** the part answers without a raise. CompleteMultipartUpload
+- **On (needs `GC_MODE = "off"`; the Worker refuses to start otherwise):**
+  the part answers without a raise. CompleteMultipartUpload
   still raises before it writes the recovery record, so a published
   object is covered as before. A part of one extent has never raised
   one.
@@ -2994,7 +2995,9 @@ catalogue has no row of the part. The completion that names it fails
 with `InvalidPart` and publishes nothing. The stamp still finds any
 rollback to a point before a later raise, and the cron tick raises it
 every five minutes, as does every completion. Dropped part copies stay
-for 31 days (`GC_ORPHANS`), far past that raise.
+for 31 days (`GC_ORPHANS`), far past that raise. `GC_MODE` collection
+could delete a replaced part before any raise covers its replacement,
+which is why it must be off.
 
 To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
 and deploy. To turn it off, remove it and deploy; no data needs

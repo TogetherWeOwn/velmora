@@ -396,7 +396,9 @@ pub struct BridgeConfig {
     /// names a part and a restore does not bring back open uploads, so
     /// a rollback into an unpublished part costs its client a failed
     /// completion, not data; a part of one extent has never raised one.
-    /// Off: every sliced part raises the stamp before its answer.
+    /// Off: every sliced part raises the stamp before its answer. Only
+    /// with `GC_MODE=off`: collection could otherwise delete a replaced
+    /// part before any raise covers its replacement.
     pub defer_part_stamps: bool,
     /// Store the article plan of a new extent packed on its row
     /// (`PACKED_PLANS`, [`crate::plan`]) instead of as one row per
@@ -1292,6 +1294,13 @@ impl BridgeConfig {
             }
             _ => return Err(ConfigError::Invalid("GC_MODE".into())),
         };
+        // A replaced part goes to `GC_MODE` collection at once. Deleted
+        // before any raise, a rollback to before its replacement would
+        // be invisible and name blobs that are gone, so a deferred
+        // part's stamp needs collection off.
+        if defer_part_stamps && gc_mode != GcMode::Off {
+            return Err(ConfigError::Invalid("DEFER_PART_STAMPS".into()));
+        }
 
         // Optional: absent or empty is the default. 0 keeps nothing hot.
         let hot_cap_bytes = match get("HOT_CAP_BYTES") {

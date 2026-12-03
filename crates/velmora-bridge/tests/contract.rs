@@ -1012,6 +1012,11 @@ fn config_rejects_invalid_and_unsafe_values() {
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.defer_part_stamps, on, "DEFER_PART_STAMPS={value:?}");
     }
+    // Deferral needs collection off.
+    let mut tuned = prod.clone();
+    tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
+    tuned.insert("GC_MODE".into(), "disposable".into());
+    assert_eq!(load(&tuned).unwrap_err(), invalid("DEFER_PART_STAMPS"));
     // The parity switch: absent, blank and `off` are off.
     for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
         let mut tuned = prod.clone();

@@ -1642,7 +1642,21 @@ async fn segmented_completion_handles_page_crossings_and_part_changes() {
 fn deferred() -> config::BridgeConfig {
     let mut cfg = small_config();
     cfg.defer_part_stamps = true;
+    cfg.gc_mode = config::GcMode::Off;
     cfg
+}
+
+/// With `GC_MODE` collecting, a replaced part could be deleted before
+/// any raise covers its replacement, so every part still raises.
+#[tokio::test(flavor = "current_thread")]
+async fn deferral_does_not_apply_while_collection_is_on() {
+    let mut cfg = deferred();
+    cfg.gc_mode = config::GcMode::Disposable;
+    let s = setup_with(cfg).await;
+    s.part(1, &four()).await;
+    assert_eq!(stamps(&s.rig).len(), 1);
+    s.part(1, &body(2, SLICES * SLICE)).await;
+    assert_eq!(stamps(&s.rig).len(), 2);
 }
 
 /// `DEFER_PART_STAMPS`: the parts raise no stamp, the completion raises
