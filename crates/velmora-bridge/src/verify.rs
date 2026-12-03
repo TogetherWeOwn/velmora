@@ -641,7 +641,16 @@ where
                 });
                 let tally = match kind {
                     VerifyKind::Body | VerifyKind::Sampled => {
-                        verify_articles(&mut session, lease, &rows).await
+                        // Pipelined only while the provider has no strike
+                        // on record: a failed pipeline is one strike, and
+                        // the reads after it go one by one until a good
+                        // session clears it.
+                        let depth = if pool.healthy(provider) {
+                            self.cfg.verify.body_pipeline(&provider.id)
+                        } else {
+                            1
+                        };
+                        verify_articles(&mut session, lease, &rows, depth).await
                     }
                     // Under the light check the articles of an extent are
                     // asked for together; under `body` one by one, as before.

@@ -709,6 +709,15 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
+        // The full-read pipeline: absent or blank is one command per
+        // reply on every provider, the stage as it was before the switch.
+        if name == "VERIFY_BODY_PIPELINE" {
+            for _ in 0..2 {
+                assert_eq!(load(&vars).unwrap().verify.body_pipeline("p1"), 1);
+                vars.insert(name.clone(), "  ".into());
+            }
+            continue;
+        }
         // Packed plans: absent or blank is off, the way a catalogue was
         // before the switch existed.
         if name == "PACKED_PLANS" {
@@ -799,13 +808,24 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     };
     let invalid = |k: &str| Err(ConfigError::Invalid(k.to_string()));
 
-    // Nothing set: the full read of every extent.
-    let unset = with(&prod, &[]).unwrap();
+    // Nothing set: the full read of every extent. Production pipelines
+    // its full reads (`VERIFY_BODY_PIPELINE`); the rest is the default.
+    let unset = with(&prod, &[("VERIFY_BODY_PIPELINE", "")]).unwrap();
     assert_eq!(unset, VerifyConfig::default());
+    assert_eq!(unset.body_pipeline("p1"), 1);
+    let deployed = with(&prod, &[]).unwrap();
+    assert_eq!(deployed.body_pipeline("p1"), 4);
+    assert_eq!(
+        VerifyConfig {
+            body_pipeline: Vec::new(),
+            ..deployed.clone()
+        },
+        unset
+    );
     assert_eq!(unset.mode, VerifyMode::Body);
     assert_eq!((unset.sample_ppm, unset.escalate_secs), (20_000, 86_400));
-    assert_eq!(with(&prod, &[("VERIFY_MODE", "body")]).unwrap(), unset);
-    assert_eq!(with(&prod, &[("VERIFY_MODE", "")]).unwrap(), unset);
+    assert_eq!(with(&prod, &[("VERIFY_MODE", "body")]).unwrap(), deployed);
+    assert_eq!(with(&prod, &[("VERIFY_MODE", "")]).unwrap(), deployed);
 
     let light = with(
         &prod,
@@ -882,6 +902,41 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
         assert_eq!(
             with(&prod, &[("VERIFY_SIZE_COMMANDS", json)]),
             invalid("VERIFY_SIZE_COMMANDS"),
+            "{json}"
+        );
+    }
+    // The pipeline cap: a provider's own entry, else `*`, else one by one.
+    let caps = with(&prod, &[("VERIFY_BODY_PIPELINE", "*=4, p2=1,p1=8")]).unwrap();
+    assert_eq!(
+        (
+            caps.body_pipeline("p1"),
+            caps.body_pipeline("p2"),
+            caps.body_pipeline("p3")
+        ),
+        (8, 1, 4)
+    );
+    let named = with(&prod, &[("VERIFY_BODY_PIPELINE", "p1=2")]).unwrap();
+    assert_eq!(
+        (named.body_pipeline("p1"), named.body_pipeline("p2")),
+        (2, 1)
+    );
+    // Known providers, 1 through 8 commands. A typo would leave the
+    // provider meant on `*`.
+    for json in [
+        "p9=2",
+        "p1=0",
+        "p1=9",
+        "*=-1",
+        "p1=four",
+        "p1=2,p1=3",
+        "*=2,*=2",
+        "4",
+        "p1",
+        "p1=2,",
+    ] {
+        assert_eq!(
+            with(&prod, &[("VERIFY_BODY_PIPELINE", json)]),
+            invalid("VERIFY_BODY_PIPELINE"),
             "{json}"
         );
     }

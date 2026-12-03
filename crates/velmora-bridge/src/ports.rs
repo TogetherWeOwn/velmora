@@ -516,7 +516,9 @@ pub trait NntpSession {
     async fn quit(self);
 }
 
-/// Bound a full verify read to eight commands between lease checks.
+/// The most `BODY` commands a full verify read writes ahead of their
+/// replies on one connection, and so the most it reads between lease
+/// checks: the ceiling of each provider's `VERIFY_BODY_PIPELINE` cap.
 /// Reply bodies are consumed one at a time under the normal call timeout.
 pub const VERIFY_BODY_BATCH: usize = 8;
 

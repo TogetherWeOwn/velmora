@@ -1686,6 +1686,27 @@ second round of `STAT`, its job and its writes are not made.
   Worker that has the switch on: without it such a release is counted as
   a verify only.
 
+## Pipelined full reads
+
+`VERIFY_BODY_PIPELINE` caps how many `BODY` commands a full verify read
+writes ahead of their replies on one connection, per provider: for example
+`*=4` for every provider, or `*=4,p2=1` to read `p2` one by one. Each
+depth is 1 to 8; unset or 1 reads one command per reply. A name that is
+no provider fails the Worker's start.
+
+- A provider with a strike or cooldown on record is read one by one,
+  whatever its cap, until a good session clears it. A pipeline that fails
+  is one strike, and its articles are read again one by one in the same
+  job, so a failing pipeline cannot by itself drive a provider into a
+  cooldown.
+- The release rule, the lease checks between pipelines and the per-call
+  timeout do not change. A pipeline of `n` articles is one call.
+- To measure it, divide `double8` (wire ms) by `double12` (articles) of
+  `job.v1` verify points with outcome `ok`: about 260 ms per article
+  read one by one (2026-11).
+- To stop pipelining on a provider, set its depth to 1 and deploy. A
+  provider strike during the release watch rolls the Worker back.
+
 ## Permit gate
 
 A provider permit is the right to hold one connection to one provider

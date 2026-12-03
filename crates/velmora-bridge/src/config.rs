@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 
-use crate::ports::Kek;
+use crate::ports::{Kek, VERIFY_BODY_BATCH};
 use crate::types::{KekBytes, ProviderConfig, Secret, SizeCommand, MAX_POSTS_PER_MESSAGE};
 
 /// Real-data gate. While `false`, `create_bucket` refuses
@@ -535,6 +535,12 @@ pub struct VerifyConfig {
     /// `over` or `head`). A provider without an entry is only
     /// asked with `STAT`.
     pub size_commands: Vec<(String, SizeCommand)>,
+    /// `BODY` commands a full read writes ahead of their replies on one
+    /// connection, per provider (`VERIFY_BODY_PIPELINE`, comma-separated
+    /// `id=n`, with `*` for every provider not named, `n` 1 through
+    /// [`VERIFY_BODY_BATCH`]). `None` key = `*`. Unset: 1 everywhere,
+    /// one command per reply.
+    pub body_pipeline: Vec<(Option<String>, usize)>,
 }
 
 impl Default for VerifyConfig {
@@ -544,6 +550,7 @@ impl Default for VerifyConfig {
             sample_ppm: DEFAULT_VERIFY_SAMPLE_PPM,
             escalate_secs: DEFAULT_VERIFY_ESCALATE_SECS,
             size_commands: Vec::new(),
+            body_pipeline: Vec::new(),
         }
     }
 }
@@ -692,6 +699,17 @@ impl VerifyConfig {
             .map(|(_, c)| *c)
     }
 
+    /// The pipeline cap of provider `id`: its own entry, else `*`, else 1.
+    pub fn body_pipeline(&self, id: &str) -> usize {
+        let find = |key: Option<&str>| {
+            self.body_pipeline
+                .iter()
+                .find(|(k, _)| k.as_deref() == key)
+                .map(|(_, n)| *n)
+        };
+        find(Some(id)).or_else(|| find(None)).unwrap_or(1)
+    }
+
     fn from_env(
         get: &impl Fn(&str) -> Option<String>,
         providers: &[ProviderConfig],
@@ -736,11 +754,41 @@ impl VerifyConfig {
                 out
             }
         };
+        let invalid = || ConfigError::Invalid("VERIFY_BODY_PIPELINE".into());
+        let body_pipeline = match get("VERIFY_BODY_PIPELINE").as_deref().map(str::trim) {
+            None | Some("") => Vec::new(),
+            Some(list) => {
+                let mut out: Vec<(Option<String>, usize)> = Vec::new();
+                for entry in list.split(',') {
+                    let (id, depth) = entry.split_once('=').ok_or_else(invalid)?;
+                    let (id, depth) = (id.trim(), depth.trim());
+                    let depth: usize = depth
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=VERIFY_BODY_BATCH).contains(n))
+                        .ok_or_else(invalid)?;
+                    let key = if id == "*" {
+                        None
+                    } else if providers.iter().any(|p| p.id == id) {
+                        Some(id.to_string())
+                    } else {
+                        // A typo would leave the provider meant on `*`.
+                        return Err(invalid());
+                    };
+                    if out.iter().any(|(k, _)| *k == key) {
+                        return Err(invalid());
+                    }
+                    out.push((key, depth));
+                }
+                out
+            }
+        };
         Ok(VerifyConfig {
             mode,
             sample_ppm,
             escalate_secs,
             size_commands,
+            body_pipeline,
         })
     }
 }

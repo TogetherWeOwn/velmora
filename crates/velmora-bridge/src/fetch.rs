@@ -763,16 +763,21 @@ pub(crate) async fn read_articles<C: Catalog, N: NntpConnector, T: Clock>(
     rows: &[&ArticleRow],
     sink: impl FnMut(&ArticleRow, Vec<u8>),
 ) -> core::result::Result<ReadTally, Stop> {
-    ask_articles(session, lease, rows, Ask::Body, false, sink).await
+    ask_articles(session, lease, rows, Ask::Body, 1, sink).await
 }
 
-/// Full verification with pipelined BODY commands and one reply buffer.
+/// Full verification with up to `depth` BODY commands written ahead of
+/// their replies and one reply buffer. `depth` is the provider's cap
+/// ([`crate::config::VerifyConfig::body_pipeline`]); 1 reads one by one,
+/// as [`read_articles`] does.
 pub(crate) async fn verify_articles<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: &Lease,
     rows: &[&ArticleRow],
+    depth: usize,
 ) -> core::result::Result<ReadTally, Stop> {
-    ask_articles(session, Some(lease), rows, Ask::Body, true, |_, _| {}).await
+    let depth = depth.min(VERIFY_BODY_BATCH);
+    ask_articles(session, Some(lease), rows, Ask::Body, depth, |_, _| {}).await
 }
 
 /// Asks the provider with `STAT` whether it has each of `rows`: no article
@@ -788,7 +793,7 @@ pub(crate) async fn stat_articles<C: Catalog, N: NntpConnector, T: Clock>(
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
 ) -> core::result::Result<ReadTally, Stop> {
-    ask_articles(session, lease, rows, Ask::Stat, false, |_, _| {}).await
+    ask_articles(session, lease, rows, Ask::Stat, 1, |_, _| {}).await
 }
 
 /// Asks the provider whether it has each of `rows`, with `STAT` (`how`
@@ -817,7 +822,7 @@ pub(crate) async fn ask_articles_together<C: Catalog, N: NntpConnector, T: Clock
     how: Option<SizeCommand>,
 ) -> core::result::Result<ReadTally, Stop> {
     let ask = how.map_or(Ask::Stat, Ask::Size);
-    ask_articles(session, lease, rows, ask, true, |_, _| {}).await
+    ask_articles(session, lease, rows, ask, ASK_MANY, |_, _| {}).await
 }
 
 async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
@@ -825,7 +830,8 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     lease: Option<&Lease>,
     rows: &[&ArticleRow],
     ask: Ask,
-    together: bool,
+    // Commands per call: above 1 they are written ahead of their replies.
+    together: usize,
     mut sink: impl FnMut(&ArticleRow, Vec<u8>),
 ) -> core::result::Result<ReadTally, Stop> {
     let mut tally = ReadTally::default();
@@ -835,14 +841,14 @@ async fn ask_articles<C: Catalog, N: NntpConnector, T: Clock>(
     // The articles the calls for several did not answer for.
     let mut first = rows;
     let batch = match ask {
-        Ask::Stat => Some((BatchAsk::Presence(None), ASK_MANY)),
-        Ask::Size(how) => Some((BatchAsk::Presence(Some(how)), ASK_MANY)),
-        Ask::Body => Some((BatchAsk::VerifyBody, VERIFY_BODY_BATCH)),
+        Ask::Stat => Some(BatchAsk::Presence(None)),
+        Ask::Size(how) => Some(BatchAsk::Presence(Some(how))),
+        Ask::Body => Some(BatchAsk::VerifyBody),
         Ask::Wire => None,
     };
-    if let (true, Some((batch, width))) = (together, batch) {
+    if let (true, Some(batch)) = (together > 1, batch) {
         while !first.is_empty() {
-            let (now, later) = first.split_at(first.len().min(width));
+            let (now, later) = first.split_at(first.len().min(together));
             let Some(answers) = ask_together(session, lease, now, batch).await? else {
                 break;
             };
