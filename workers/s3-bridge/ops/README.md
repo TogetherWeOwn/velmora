@@ -3095,10 +3095,10 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
 
 RTO is t1 - t0. RPO is the number of acknowledged writes missing after
 the replay (it must be 0); the backup's age at the incident is reported
-next to it, as the window the replay had to close. The first passing rehearsal
-(pre-merge release of #415, 20 + 20 objects, one overwrite, one
-delete) measured RTO 175 s, of which the replay took 35 s and the
-branch restore 66 s, with 0 acknowledged writes lost.
+next to it, as the window the replay had to close. Rehearsals with the pre-merge
+release of #415 (20 + 20 objects, one overwrite, one delete) measured
+RTO 175 s and 204 s, of which the branch restore took 66-76 s and the
+replay 33-35 s, with 0 acknowledged writes lost.
 
 ### Production drill
 
