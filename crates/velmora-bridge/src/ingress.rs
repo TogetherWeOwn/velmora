@@ -28,6 +28,7 @@
 //! (dev only) is set, so every request that reaches a handler arrived over
 //! trusted transport and the handler passes `https = true` to SigV4.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
@@ -142,6 +143,8 @@ pub enum IngressError {
     MissingContentLength,
     /// Declared or actual body over the cap: `400 EntityTooLarge`.
     EntityTooLarge,
+    /// UploadPart declares more decoded bytes than the configured cap.
+    UploadPartTooLarge(u64),
     /// Body shorter than declared, or the stream failed: `400 IncompleteBody`.
     IncompleteBody,
     /// Budget not available in time: `503 SlowDown` (SDKs retry).
@@ -165,6 +168,7 @@ impl IngressError {
             | IngressError::EntryRefused
             | IngressError::InvalidContentLength
             | IngressError::EntityTooLarge
+            | IngressError::UploadPartTooLarge(_)
             | IngressError::IncompleteBody => 400,
         }
     }
@@ -180,15 +184,15 @@ impl IngressError {
             IngressError::AdminUnauthenticated => "Unauthorized",
             IngressError::AdminHidden => "NotFound",
             IngressError::MissingContentLength => "MissingContentLength",
-            IngressError::EntityTooLarge => "EntityTooLarge",
+            IngressError::EntityTooLarge | IngressError::UploadPartTooLarge(_) => "EntityTooLarge",
             IngressError::IncompleteBody => "IncompleteBody",
             IngressError::SlowDown => "SlowDown",
             IngressError::Internal => "InternalError",
         }
     }
 
-    fn message(self) -> &'static str {
-        match self {
+    fn message(self) -> Cow<'static, str> {
+        let message = match self {
             IngressError::InvalidTarget => "The request target is not valid.",
             IngressError::EntryRefused => "The request is not valid.",
             IngressError::InsecureTransport => "Requests must use HTTPS.",
@@ -201,17 +205,24 @@ impl IngressError {
             IngressError::EntityTooLarge => {
                 "Your proposed upload exceeds the maximum allowed size."
             }
+            IngressError::UploadPartTooLarge(max) => {
+                return format!(
+                    "UploadPart accepts up to {max} decoded bytes per part. Use smaller parts."
+                )
+                .into();
+            }
             IngressError::IncompleteBody => {
                 "You did not provide the number of bytes specified by the Content-Length HTTP header."
             }
             IngressError::SlowDown => "Please reduce your request rate.",
             IngressError::Internal => "We encountered an internal error. Please try again.",
-        }
+        };
+        message.into()
     }
 
     /// The S3 XML error response.
     pub fn response(self) -> S3Response {
-        let mut resp = S3Response::error(self.status(), self.code(), self.message());
+        let mut resp = S3Response::error(self.status(), self.code(), &self.message());
         match self {
             IngressError::AdminUnauthenticated => resp
                 .headers
@@ -391,6 +402,16 @@ pub fn upload_lengths(
         return Err(IngressError::InvalidContentLength);
     }
     Ok(UploadLengths { encoded, decoded })
+}
+
+pub(crate) fn upload_part_lengths(
+    headers: &[(String, String)],
+    max: u64,
+) -> Result<UploadLengths, IngressError> {
+    upload_lengths(headers, max).map_err(|error| match error {
+        IngressError::EntityTooLarge => IngressError::UploadPartTooLarge(max),
+        error => error,
+    })
 }
 
 fn header<'a>(req: &'a S3Request, name: &str) -> Option<&'a str> {
@@ -723,10 +744,12 @@ fn precheck_inner(
     // declare a length. The handler refuses one that declares a body.
     let copy = header(req, "x-amz-copy-source").is_some();
     match route {
-        // A PutObject or UploadPart body above one extent is stored as
-        // slices.
-        Route::PutObject { .. } | Route::UploadPart { .. } if !copy => {
+        // A PutObject or UploadPart body above one extent is stored as slices.
+        Route::PutObject { .. } if !copy => {
             upload_lengths(&req.headers, cfg.max_put_bytes)?;
+        }
+        Route::UploadPart { .. } if !copy => {
+            upload_part_lengths(&req.headers, cfg.max_put_bytes)?;
         }
         // A control document with its own limit, whatever an extent is.
         Route::DeleteObjects { .. } => {

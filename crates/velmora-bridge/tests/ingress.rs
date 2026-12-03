@@ -322,11 +322,14 @@ fn a_raised_put_limit_covers_parts_and_leaves_every_other_body_at_one_extent() {
         let req = request(Method::Put, target, &headers, Body::Empty);
         check(&req, &cfg, true)
     };
-    for target in ["/bucket/key", part] {
+    for (target, oversized) in [
+        ("/bucket/key", too_large),
+        (part, Err(IngressError::UploadPartTooLarge(PUT))),
+    ] {
         assert_eq!(decide(Method::Put, target, PUT, &[]), Ok(()), "{target}");
-        assert_eq!(decide(Method::Put, target, PUT + 1, &[]), too_large);
+        assert_eq!(decide(Method::Put, target, PUT + 1, &[]), oversized);
         assert_eq!(chunked(target, PUT), Ok(()), "{target}");
-        assert_eq!(chunked(target, PUT + 1), too_large, "{target}");
+        assert_eq!(chunked(target, PUT + 1), oversized, "{target}");
     }
 
     // A copy that declares a length, and a body of any other operation,
@@ -351,10 +354,18 @@ fn a_raised_put_limit_covers_parts_and_leaves_every_other_body_at_one_extent() {
 fn oversized_declared_length_rejected_unread() {
     let cfg = cfg(true);
     let over = (MAX + 1).to_string();
-    for (method, target) in [
-        (Method::Put, "/bucket/key"),
-        (Method::Put, "/bucket/key?partNumber=1&uploadId=u"),
-        (Method::Post, "/bucket/key?uploadId=u"),
+    for (method, target, expected) in [
+        (Method::Put, "/bucket/key", IngressError::EntityTooLarge),
+        (
+            Method::Put,
+            "/bucket/key?partNumber=1&uploadId=u",
+            IngressError::UploadPartTooLarge(MAX),
+        ),
+        (
+            Method::Post,
+            "/bucket/key?uploadId=u",
+            IngressError::EntityTooLarge,
+        ),
     ] {
         let polled = Rc::new(Cell::new(0));
         let req = request(
@@ -364,8 +375,19 @@ fn oversized_declared_length_rejected_unread() {
             watched_body(Some(MAX + 1), vec![vec![0; 8]], polled.clone()),
         );
         let err = check(&req, &cfg, true).unwrap_err();
-        assert_eq!(err, IngressError::EntityTooLarge, "{method:?} {target}");
-        assert_eq!(err.response().status, 400);
+        assert_eq!(err, expected, "{method:?} {target}");
+        let response = err.response();
+        assert_eq!(response.status, 400);
+        if err == IngressError::UploadPartTooLarge(MAX) {
+            let velmora_bridge::RespBody::Bytes(body) = response.body else {
+                panic!("S3 error response must contain XML");
+            };
+            let xml = std::str::from_utf8(&body).unwrap();
+            assert!(xml.contains("<Code>EntityTooLarge</Code>"));
+            assert!(xml.contains(&format!(
+                "<Message>UploadPart accepts up to {MAX} decoded bytes per part. Use smaller parts.</Message>"
+            )));
+        }
         assert_eq!(polled.get(), 0, "body must not be read");
     }
 
@@ -460,7 +482,11 @@ fn aws_chunked_uploads_are_capped_by_the_decoded_length() {
             &all,
             Body::Empty,
         );
-        assert_eq!(check(&req, &cfg, true), Err(err), "{pairs:?}");
+        let part_error = match err {
+            IngressError::EntityTooLarge => IngressError::UploadPartTooLarge(MAX),
+            error => error,
+        };
+        assert_eq!(check(&req, &cfg, true), Err(part_error), "{pairs:?}");
     }
 }
 

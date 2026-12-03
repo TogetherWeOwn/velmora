@@ -54,8 +54,8 @@ use velmora::media::HEADER_SIZE;
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
 use crate::ingress::{
-    body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths, Charge,
-    IngressError, SealedUpload, UploadLengths, UploadReadError,
+    body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
+    upload_part_lengths, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::keepalive::{Deferred, XML_DECLARATION};
@@ -848,20 +848,7 @@ where
     } else {
         // A part may be as long as a PutObject. Above one extent it is
         // stored as slices, never read whole.
-        let max = bridge.cfg.max_put_bytes;
-        let lengths = upload_lengths(&req.headers, max).map_err(|error| {
-            if error == IngressError::EntityTooLarge {
-                Fail::Response(S3Response::error(
-                    400,
-                    "EntityTooLarge",
-                    &format!(
-                        "UploadPart accepts up to {max} decoded bytes per part. Use smaller parts."
-                    ),
-                ))
-            } else {
-                error.into()
-            }
-        })?;
+        let lengths = upload_part_lengths(&req.headers, bridge.cfg.max_put_bytes)?;
         if lengths.decoded > bridge.cfg.max_extent_bytes {
             return sliced_part(bridge, &a, &target, number, req.body, lengths, observed).await;
         }
