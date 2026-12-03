@@ -56,11 +56,25 @@ pub(super) fn xml_char(c: char) -> bool {
 /// tiny elements would otherwise build a tree many times its own size
 /// before any count of its entries is taken.
 pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, false)
+}
+
+/// [`tree`] that reads a self-closing element (`<A/>`) as `<A></A>`.
+pub(super) fn tree_expanding_empty(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, true)
+}
+
+fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: bool) -> Result<Node> {
     if bytes.len() > max_bytes {
         return Err(ErrorCode::InvalidRequest);
     }
     let mut nodes = 0usize;
     let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = expand_empty;
     let mut stack: Vec<Node> = Vec::new();
     let mut root = None;
     let mut declared = false;
@@ -281,11 +295,27 @@ pub fn delete_result(
     outcomes: &[DeleteOutcome],
     quiet: bool,
 ) -> Result<crate::Response> {
+    delete_result_versions(keys, &[], outcomes, quiet)
+}
+
+/// [`delete_result`] where an entry may name a version: an `Error` for it
+/// carries the `VersionId` it asked for. `version_ids` is in request order
+/// and may be shorter than `keys` (the rest name none).
+pub fn delete_result_versions(
+    keys: &[String],
+    version_ids: &[Option<String>],
+    outcomes: &[DeleteOutcome],
+    quiet: bool,
+) -> Result<crate::Response> {
     if keys.len() != outcomes.len() {
         return Err(ErrorCode::InternalError);
     }
     let mut out = format!("<DeleteResult xmlns=\"{}\">", crate::listing::NS);
-    for (key, outcome) in keys.iter().zip(outcomes) {
+    let versions = version_ids
+        .iter()
+        .map(Option::as_deref)
+        .chain(std::iter::repeat(None));
+    for ((key, outcome), version) in keys.iter().zip(outcomes).zip(versions) {
         match outcome {
             DeleteOutcome::Deleted | DeleteOutcome::Removed { .. } if quiet => {}
             DeleteOutcome::Deleted => {
@@ -314,12 +344,17 @@ pub fn delete_result(
                 }
                 out.push_str("</Deleted>");
             }
-            DeleteOutcome::Failed { code, message } => out.push_str(&format!(
-                "<Error><Key>{}</Key><Code>{}</Code><Message>{}</Message></Error>",
-                crate::xml(key),
-                crate::xml(code),
-                crate::xml(message)
-            )),
+            DeleteOutcome::Failed { code, message } => {
+                out.push_str(&format!("<Error><Key>{}</Key>", crate::xml(key)));
+                if let Some(v) = version {
+                    out.push_str(&format!("<VersionId>{}</VersionId>", crate::xml(v)));
+                }
+                out.push_str(&format!(
+                    "<Code>{}</Code><Message>{}</Message></Error>",
+                    crate::xml(code),
+                    crate::xml(message)
+                ));
+            }
         }
     }
     out.push_str("</DeleteResult>");

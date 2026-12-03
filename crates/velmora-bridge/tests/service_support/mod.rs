@@ -703,6 +703,9 @@ pub struct FailSql {
     /// Fails every statement (read or write) whose text contains the
     /// string, after letting the given number of them through.
     pub fail_matching: RefCell<Option<(&'static str, u32)>>,
+    /// Answers the next read whose text contains the string as the
+    /// PostgreSQL adapter answers overload, once.
+    pub overload_matching: Cell<Option<&'static str>>,
     /// Fails every read whose text contains the string and whose first
     /// parameter is this text.
     pub fail_read_for: RefCell<Option<(&'static str, String)>>,
@@ -846,6 +849,14 @@ impl Sql for FailSql {
         self.over_budget()?;
         if self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
+        }
+        if self
+            .overload_matching
+            .get()
+            .is_some_and(|t| sql.contains(t))
+        {
+            self.overload_matching.set(None);
+            return Err(BridgeError::Sql("pg: overloaded".into()));
         }
         let failed = matches!(
             (self.fail_read_for.borrow().as_ref(), params.first()),
@@ -1099,6 +1110,7 @@ fn rig_on<N: NntpConnector + 'static>(
         refuse_publishes: Cell::new(0),
         fail_next_batch: Cell::new(false),
         fail_matching: RefCell::new(None),
+        overload_matching: Cell::new(None),
         fail_read_for: RefCell::new(None),
         stall_exec_matching: Cell::new(None),
         selected_exec: Tripwire::default(),

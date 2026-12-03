@@ -34,8 +34,8 @@
 //! word, so that both PostgreSQL and SQLite match the partial index.
 
 use super::objects::{
-    bad, generation_cols, generation_row, guard_newest, ms, successor, text, uint, Cols, Stmt,
-    GENERATION_WIDTH, SHRED_GRACE_MS,
+    bad, before_nul, generation_cols, generation_row, guard_newest, ms, skip_prefix_bound,
+    successor, text, uint, Cols, Stmt, GENERATION_WIDTH, SHRED_GRACE_MS,
 };
 use super::recovery::{DELETE_POINTER, RAISE_TOMBSTONE, RAISE_TOMBSTONE_PG};
 use super::replay::guard_no_replay;
@@ -801,9 +801,16 @@ pub(super) async fn list_versions<S: Sql>(
     if q.limit > 1001 {
         return Err(BridgeError::Invalid("version page above 1,001 rows"));
     }
+    // No stored key contains NUL, and PostgreSQL text cannot carry one:
+    // a prefix with it lists nothing, and so does the rest of a key with
+    // it, as in ListObjects.
+    if q.prefix.contains('\0') {
+        return Ok(Vec::new());
+    }
     let limit = SqlValue::Int(i64::from(q.limit));
     let b = || text(bucket.as_str());
     let rows = match &q.after {
+        Some((key, Some(_))) if key.contains('\0') => return Ok(Vec::new()),
         Some((key, Some(below))) => {
             c.sql
                 .query(
@@ -813,9 +820,9 @@ pub(super) async fn list_versions<S: Sql>(
                 .await?
         }
         after => {
-            let after = after.as_ref().map_or("", |(key, _)| key.as_str());
+            let after = before_nul(after.as_ref().map_or("", |(key, _)| key.as_str()));
             let mut from = q.prefix.clone();
-            if let Some(next) = q.skip_prefix.as_deref().map(successor) {
+            if let Some(next) = q.skip_prefix.as_deref().map(skip_prefix_bound) {
                 // Nothing at all after a skipped group that no string follows.
                 let Some(next) = next else {
                     return Ok(Vec::new());

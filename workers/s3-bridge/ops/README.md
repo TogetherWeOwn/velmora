@@ -1724,7 +1724,10 @@ marker the key lists: an older tombstone changes nothing (it neither
 adds a marker nor retires a version), as an older delete never wins
 over a newer write. An older replayed PUT is refused the same way. The
 status used is the one at replay time, not the one at the original
-write. Into a catalogue without the configuration, for example a fresh
+write: replayed while `Suspended`, a version written while `Enabled`
+becomes the null version and the key's next replayed write replaces
+it, so set the bucket `Enabled` before a replay to keep every replayed
+write as a version. Into a catalogue without the configuration, for example a fresh
 one, a replay restores each key to its newest generation as on a
 bucket without versioning: a replayed PUT retires the generation it
 replaces, its extents are collected, and a replayed tombstone deletes

@@ -178,7 +178,7 @@ async fn configuration_is_read_back_and_never_removed() {
     // Without a status nothing changes.
     set_versioning(&rig, &signer, b"<VersioningConfiguration/>")
         .await
-        .expect(400);
+        .expect(200);
     set_versioning(
         &rig,
         &signer,
@@ -1477,4 +1477,166 @@ async fn a_replayed_marker_put_meanwhile_is_refused_in_the_batch() {
         get(&rig, &signer, "k", &[("versionId", &v)]).await.body,
         b"one"
     );
+}
+
+/// A copy of the current source names the version it copied: its id, or
+/// `null` for a version from before versioning, and nothing on a bucket
+/// that never had versioning configured.
+#[tokio::test(flavor = "current_thread")]
+async fn a_copy_of_the_current_source_names_its_version() {
+    async fn copy(rig: &Rig, signer: &Signer, from: &str) -> Resp {
+        let source = format!("/{BUCKET}/{from}");
+        let resp = rig
+            .call(
+                signer,
+                Method::Put,
+                &path(BUCKET, "dst"),
+                &[],
+                &[("x-amz-copy-source", source.as_str())],
+                b"",
+            )
+            .await;
+        resp.expect(200);
+        resp
+    }
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    put(&rig, &signer, "old", b"before").await;
+    assert_eq!(
+        copy(&rig, &signer, "old")
+            .await
+            .header("x-amz-copy-source-version-id"),
+        None
+    );
+    set_versioning(&rig, &signer, &doc("Enabled"))
+        .await
+        .expect(200);
+    assert_eq!(
+        copy(&rig, &signer, "old")
+            .await
+            .header("x-amz-copy-source-version-id"),
+        Some("null")
+    );
+    let v = version(&put(&rig, &signer, "src", b"bytes").await);
+    assert_eq!(
+        copy(&rig, &signer, "src")
+            .await
+            .header("x-amz-copy-source-version-id"),
+        Some(v.as_str())
+    );
+}
+
+/// An entry of DeleteObjects that names a version and fails says which
+/// version it asked for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_version_entry_names_its_version() {
+    let (rig, _, signer) = enabled_rig().await;
+    put(&rig, &signer, "k", b"x").await;
+    let resp = delete_objects(
+        &rig,
+        &signer,
+        &delete_body(&[("k", Some("not-a-version")), ("j", None)]),
+    )
+    .await;
+    resp.expect(200);
+    let text = resp.text();
+    assert!(
+        text.contains(
+            "<Error><Key>k</Key><VersionId>not-a-version</VersionId>\
+             <Code>InvalidArgument</Code>"
+        ),
+        "{text}"
+    );
+}
+
+/// A NUL in a bound of ListObjectVersions names no stored key (none has
+/// one), as in ListObjects: nothing under such a prefix, and the keys
+/// after such a marker.
+#[tokio::test(flavor = "current_thread")]
+async fn a_nul_in_a_listing_bound_names_no_key() {
+    let (rig, _, signer) = enabled_rig().await;
+    put(&rig, &signer, "a", b"x").await;
+    put(&rig, &signer, "b", b"y").await;
+    // Echoed in the document, a NUL needs `encoding-type=url`; without it
+    // the answer is `InvalidArgument`, not a catalogue error.
+    let plain = rig
+        .call(
+            &signer,
+            Method::Get,
+            &format!("/{BUCKET}"),
+            &[("versions", ""), ("prefix", "a\0b")],
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(plain.status, 400, "{}", plain.text());
+    assert_eq!(plain.code(), "InvalidArgument");
+    let url = ("encoding-type", "url");
+    assert!(listed(&list(&rig, &signer, &[("prefix", "a\0b"), url]).await).is_empty());
+    let keys = |resp: &Resp| -> Vec<String> { listed(resp).into_iter().map(|e| e.0).collect() };
+    let page = list(&rig, &signer, &[("key-marker", "a\0"), url]).await;
+    assert_eq!(keys(&page), ["b"]);
+    let page = list(
+        &rig,
+        &signer,
+        &[("key-marker", "a\0"), ("version-id-marker", "null"), url],
+    )
+    .await;
+    assert_eq!(keys(&page), ["b"]);
+    let page = list(
+        &rig,
+        &signer,
+        &[("key-marker", "a\0/x"), ("delimiter", "/"), url],
+    )
+    .await;
+    assert_eq!(keys(&page), ["b"]);
+}
+
+/// Catalogue overload during the scan of a page answers SlowDown, as it
+/// does during the lookup of its marker.
+#[tokio::test(flavor = "current_thread")]
+async fn an_overloaded_version_scan_answers_slow_down() {
+    let (rig, _, signer) = enabled_rig().await;
+    put(&rig, &signer, "k", b"x").await;
+    rig.bridge
+        .catalog
+        .sql
+        .overload_matching
+        .set(Some("ORDER BY key, id DESC LIMIT"));
+    let resp = rig
+        .call(
+            &signer,
+            Method::Get,
+            &format!("/{BUCKET}"),
+            &[("versions", "")],
+            &[],
+            b"",
+        )
+        .await;
+    assert!(rig.bridge.catalog.sql.overload_matching.get().is_none());
+    assert_eq!(resp.status, 503, "{}", resp.text());
+    assert_eq!(resp.code(), "SlowDown");
+}
+
+/// A write that reserved an id below a delete marker and never published
+/// does not keep the bucket once the marker is removed: storing the
+/// marker's tombstone settled the floor that write raised.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_write_below_a_removed_marker_does_not_keep_the_bucket() {
+    let (rig, bucket, signer) = enabled_rig().await;
+    let stalled = velmora_bridge::recovery::id_after(rig.now(), None, [1; 8]);
+    rig.bridge
+        .catalog
+        .raise_floor(&bucket.id, "k", &stalled, true)
+        .await
+        .unwrap();
+    assert!(rig.bridge.catalog.bucket_in_use(&bucket.id).await.unwrap());
+    let marker = version(&delete(&rig, &signer, "k", &[]).await);
+    assert!(marker.as_str() > stalled.as_str());
+    delete(&rig, &signer, "k", &[("versionId", &marker)])
+        .await
+        .expect(204);
+    assert!(!rig.bridge.catalog.bucket_in_use(&bucket.id).await.unwrap());
+    let gone = rig.bridge.catalog.delete_bucket(&bucket).await.unwrap();
+    assert!(matches!(gone, Guard::Applied(())));
 }

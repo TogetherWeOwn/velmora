@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use velmora::rng::{FillRandom, SystemRng};
-use velmora_s3_proto::mutation::{delete_result, parse_delete, DeleteOutcome};
+use velmora_s3_proto::mutation::{delete_result_versions, parse_delete, DeleteOutcome};
 use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidator};
 
 use super::common::{
@@ -950,17 +950,21 @@ async fn delete_many<
     // sent after its headers (see `crate::keepalive`).
     let keys = Rc::new(request.keys);
     let quiet = request.quiet;
-    let version_ids = request.version_ids;
+    let version_ids = Rc::new(request.version_ids);
+    // Known limit: one version id sends every entry through the per-key
+    // versioned path, also on a bucket that never had versioning, so its
+    // ordinary deletes are not batched by chunk there.
     let versioned = status.is_some() || version_ids.iter().any(Option::is_some);
     let work = {
         let (bridge, bucket, keys) = (Rc::clone(bridge), bucket.clone(), Rc::clone(&keys));
+        let version_ids = Rc::clone(&version_ids);
         async move {
             let outcomes = if versioned {
                 delete_versions(&bridge, &bucket, &keys, &version_ids, status).await
             } else {
                 delete_keys(&bridge, &bucket, &keys).await
             };
-            delete_document(&keys, &outcomes, quiet)
+            delete_document(&keys, &version_ids, &outcomes, quiet)
         }
     };
     // Work that ends without its document (it was dropped) is answered
@@ -968,7 +972,7 @@ async fn delete_many<
     // tries the keys again.
     let fallback = move || {
         let outcomes = vec![DeleteError::Internal.outcome(); keys.len()];
-        delete_document(&keys, &outcomes, quiet)
+        delete_document(&keys, &version_ids, &outcomes, quiet)
     };
     Ok(S3Response {
         status: 200,
@@ -1092,12 +1096,18 @@ async fn delete_versions<
 
 /// The `DeleteResult` document. It cannot fail any more: when the
 /// answers do not match the keys, every key is answered `InternalError`.
-fn delete_document(keys: &[String], outcomes: &[DeleteOutcome], quiet: bool) -> Vec<u8> {
-    match delete_result(keys, outcomes, quiet) {
+/// An error for an entry that names a version carries that version id.
+fn delete_document(
+    keys: &[String],
+    version_ids: &[Option<String>],
+    outcomes: &[DeleteOutcome],
+    quiet: bool,
+) -> Vec<u8> {
+    match delete_result_versions(keys, version_ids, outcomes, quiet) {
         Ok(resp) => resp.body,
         Err(_) => {
             let failed = vec![DeleteError::Internal.outcome(); keys.len()];
-            delete_result(keys, &failed, quiet)
+            delete_result_versions(keys, version_ids, &failed, quiet)
                 .map(|resp| resp.body)
                 .unwrap_or_default()
         }

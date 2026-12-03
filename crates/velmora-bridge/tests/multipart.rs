@@ -2623,6 +2623,56 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     }
 }
 
+/// A deferred Complete whose bucket has versioning configured while its
+/// batch waits, with nothing else at the upload: its batch is refused by
+/// the configuration alone (`GUARD_UNVERSIONED`), it answers SlowDown as
+/// its sent headers carry no version id, the upload stays open, and the
+/// client's retry publishes a version.
+#[tokio::test]
+async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
+    let mut cfg = config("off");
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    let rig = Rig::with_config(cfg).await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"versioned").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.simulate_large_once.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let deferred = RACE_BATCH.scope(gate, rig.send(complete()));
+    let enable = async {
+        control
+            .arrived
+            .await
+            .expect("the deferred Complete reached its batch");
+        rig.bridge
+            .catalog
+            .sql
+            .db
+            .fixture_exec(
+                "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) \
+                 VALUES (?1, 'Enabled', 1)",
+                &[SqlValue::Text(rig.alpha.id.as_str().into())],
+            )
+            .await
+            .unwrap();
+        control.release.send(()).expect("the deferred batch waits");
+        control.finished.await.expect("the deferred batch finished");
+    };
+    let (deferred, ()) = tokio::time::timeout(Duration::from_secs(20), join(deferred, enable))
+        .await
+        .expect("the deferred Complete reached and finished its batch");
+    assert_eq!(deferred.header("x-amz-version-id"), None);
+    assert!(
+        deferred.body.contains("<Code>SlowDown</Code>"),
+        "{}",
+        deferred.body
+    );
+    let retry = rig.send(complete()).await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    let version = retry.header("x-amz-version-id").unwrap();
+    assert_ne!(version, "null");
+}
+
 /// A deferred Complete sends its headers before it publishes. When an
 /// identical Complete, answered in full with a version id (the bucket had
 /// versioning configured after the deferred one read its status), wins

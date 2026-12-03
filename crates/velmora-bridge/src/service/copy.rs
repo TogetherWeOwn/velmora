@@ -39,8 +39,8 @@ use crate::ports::{
 };
 use crate::recovery::{id_after, write_generation};
 use crate::types::{
-    Body, Bucket, CopyGeneration, ExtentRow, GenerationRow, GenerationState, Precondition,
-    S3Response, VersionRef, VersionStamp,
+    Body, Bucket, CopyGeneration, ExtentRow, GenerationId, GenerationRow, GenerationState,
+    Precondition, S3Response, VersionRef, VersionStamp,
 };
 
 /// Times the copy is re-planned when the source changes under it.
@@ -226,7 +226,46 @@ where
     if generation.extent_count.max(count) > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
-    Ok((generation, extents, VersionStamp::Unversioned))
+    let stamp = current_stamp(bridge, bucket, &generation.id, fault).await?;
+    Ok((generation, extents, stamp))
+}
+
+/// The version the current source of a copy is, by the id of the
+/// generation copied (so a later write to the key does not change it):
+/// none where the bucket never had versioning configured.
+async fn current_stamp<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    id: &GenerationId,
+    fault: &Cell<Option<Fault>>,
+) -> Result<VersionStamp, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if !bridge.catalog.bucket_versioning_enabled()
+        || bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(|e| noted(fault, e))?
+            .is_none()
+    {
+        return Ok(VersionStamp::Unversioned);
+    }
+    let stamp = bridge
+        .catalog
+        .generation_stamp(&bucket.id, id)
+        .await
+        .map_err(|e| noted(fault, e))?;
+    Ok(match stamp {
+        VersionStamp::Id(_) => stamp,
+        VersionStamp::Null | VersionStamp::Unversioned => VersionStamp::Null,
+    })
 }
 
 /// The version a CopyObject names with `?versionId=` in its source, with

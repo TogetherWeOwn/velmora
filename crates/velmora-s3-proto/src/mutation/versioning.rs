@@ -1,6 +1,6 @@
 //! PutBucketVersioning / GetBucketVersioning documents.
 
-use super::control::tree;
+use super::control::tree_expanding_empty;
 use crate::{listing::NS, xml_response, ErrorCode, Response, Result};
 
 /// A versioning document is a few dozen bytes; anything far larger is not one.
@@ -38,7 +38,11 @@ pub fn parse_versioning(bytes: &[u8]) -> Result<Option<VersioningStatus>> {
         return Err(ErrorCode::MalformedXML);
     }
     // The root and its two fields; a third child is malformed anyway.
-    let root = tree(bytes, MAX_VERSIONING_BYTES, 3).map_err(|_| ErrorCode::MalformedXML)?;
+    // `<VersioningConfiguration/>` (what GetBucketVersioning answers for
+    // a bucket without versioning) is the empty root; an empty `<Status/>`
+    // stays malformed.
+    let root = tree_expanding_empty(bytes, MAX_VERSIONING_BYTES, 3)
+        .map_err(|_| ErrorCode::MalformedXML)?;
     if root.name != "VersioningConfiguration" {
         return Err(ErrorCode::MalformedXML);
     }
@@ -113,6 +117,15 @@ mod tests {
         );
         assert_eq!(parse(""), Ok(None));
         assert_eq!(parse("<MfaDelete>Disabled</MfaDelete>"), Ok(None));
+    }
+
+    #[test]
+    fn a_self_closing_root_changes_nothing() {
+        assert_eq!(parse_versioning(b"<VersioningConfiguration/>"), Ok(None));
+        let got = versioning_response(None);
+        assert_eq!(parse_versioning(&got.body), Ok(None));
+        assert_eq!(parse("<Status/>"), Err(ErrorCode::MalformedXML));
+        assert_eq!(parse("<MfaDelete/>"), Err(ErrorCode::MalformedXML));
     }
 
     #[test]

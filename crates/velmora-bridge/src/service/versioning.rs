@@ -14,8 +14,8 @@ use velmora_s3_proto::versions::{ListObjectVersions, VersionRow};
 use velmora_s3_proto::{ErrorCode, Target, UploadValidator};
 
 use super::common::{
-    authenticate_observed, catalog_error, from_proto, internal, mutation_gate, policy_with,
-    restore_gate, s3_error, signed_host,
+    authenticate_observed, catalog_error, from_proto, mutation_gate, policy_with, restore_gate,
+    s3_error, signed_host,
 };
 use crate::config::Maintenance;
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
@@ -261,7 +261,10 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
         .then(|| after.as_ref().map(|(key, _)| key.clone()))
         .flatten();
     // The key whose newest entry this page has passed: the rows of a
-    // key below a version-id-marker are not its latest.
+    // key below a version-id-marker are not its latest. Known limit: if
+    // that newest entry is removed for good between the pages, the next
+    // row of the key is the latest but is still listed `IsLatest=false`;
+    // telling it needs the flag from the statement that reads the row.
     let mut seen = after
         .as_ref()
         .filter(|(_, below)| below.is_some())
@@ -292,7 +295,7 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
                 },
             )
             .await
-            .map_err(|_| internal())?;
+            .map_err(catalog_error)?;
         let complete = u32::try_from(rows.len()).is_ok_and(|n| n >= wanted);
         for row in rows {
             if !page.wants_more() {
@@ -349,12 +352,18 @@ async fn start<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
     let Some(marker) = page.version_id_marker() else {
         return Ok((Some((key.to_owned(), None)), false));
     };
-    let null = bridge
-        .catalog
-        .object_version(bucket, key, &VersionRef::Null)
-        .await
-        .map_err(catalog_error)?
-        .map(|v| v.generation.id);
+    // No stored key contains NUL (nor can PostgreSQL text): such a key
+    // has no entries.
+    let null = if key.contains('\0') {
+        None
+    } else {
+        bridge
+            .catalog
+            .object_version(bucket, key, &VersionRef::Null)
+            .await
+            .map_err(catalog_error)?
+            .map(|v| v.generation.id)
+    };
     let (below, passed) = match VersionRef::parse(marker).ok_or_else(invalid_version)? {
         VersionRef::Id(id) => {
             let passed = null.is_some_and(|n| n > id);
