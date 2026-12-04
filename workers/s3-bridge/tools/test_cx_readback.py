@@ -2,9 +2,11 @@
 """Offline checks of ops/cx_readback.py. No credential, no network."""
 
 from datetime import date
+import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 WORKER = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKER / "ops"))
@@ -33,10 +35,12 @@ class FakeAe:
         return self.lat
 
 
-def runtime(_tok, _q, _v):
+def runtime(_tok, _q, _v, groups=None):
+    if groups is None:
+        groups = [("success", 200, 99990), ("success", 0, 50), ("scriptThrewException", 206, 2)]
     return {"viewer": {"accounts": [{"workersInvocationsAdaptive": [
-        {"dimensions": {"status": "success"}, "sum": {"requests": 90, "errors": 0}},
-        {"dimensions": {"status": "scriptThrewException"}, "sum": {"requests": 2, "errors": 2}}]}]}}
+        {"dimensions": {"status": st, "httpResponseStatus": code}, "sum": {"requests": n}}
+        for st, code, n in groups]}]}}
 
 
 class QuantileTest(unittest.TestCase):
@@ -56,11 +60,19 @@ class QuantileTest(unittest.TestCase):
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 900)
         self.assertIsNone(cx.quantile(pts, 0.5, trim=50))
 
+    def test_trim_from_the_fast_end(self):
+        pts = [(40, 95), (150, 5)]
+        self.assertEqual(cx.quantile(pts, 0.95), 40)
+        # Five fast GETs were cold: the warm p95 can be 150.
+        self.assertEqual(cx.quantile(pts, 0.95, trim=5, low=True), 150)
+        self.assertEqual(cx.quantile(pts, 0.95, trim=5), 40)
+
 
 class ReportTest(unittest.TestCase):
-    def report(self, lat, status, cold=0, body=(), mgmt=None):
+    def report(self, lat, status, cold=0, body=(), groups=None):
         ae = FakeAe(lat, status, list(body), cold)
-        rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae, graphql=runtime, mgmt=mgmt)
+        rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae,
+                         graphql=lambda t, q, v: runtime(t, q, v, groups))
         return rep, ae
 
     def test_targets_and_window(self):
@@ -83,6 +95,11 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(rep["throughput"]["peak_hour_mib_s"], 1.0)
         self.assertAlmostEqual(rep["throughput"]["avg_mib_s"], 1 / 24)
         self.assertEqual(rep["runtime"]["not_success"], {"scriptThrewException": 2})
+        self.assertEqual(rep["runtime"]["http_requests"], 99992)
+        cold_q = next(q for q in ae.sql if "'cold'" in q)
+        self.assertIn("timestamp < toDateTime('2026-12-04 01:00:00')", cold_q)
+        status_q = next(q for q in ae.sql if "GROUP BY status" in q)
+        self.assertIn("blob6 NOT LIKE 'grant:%'", status_q)
         self.assertIsNone(rep["tenants"])
         text = cx.markdown(rep)
         self.assertIn("not measured", text)
@@ -92,13 +109,42 @@ class ReportTest(unittest.TestCase):
         lat = [point("GET", "EWR", 30)] * 9 + [point("GET", "EWR", 800)]
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=10)
         enam = rep["latency"]["GET"]["enam"]
-        self.assertEqual((enam["warm_p95_lower_ms"], enam["p95_ms"]), (30, 800))
+        self.assertEqual((enam["warm_p95_low_ms"], enam["warm_p95_high_ms"], enam["p95_ms"]), (30, 800, 800))
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=0)
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
 
+    def test_fast_cold_gets_cannot_pass(self):
+        lat = [point("GET", "IAD", 40, 1)] * 95 + [point("GET", "IAD", 150, 1)] * 5
+        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=5)
+        self.assertEqual(rep["latency"]["GET"]["enam"]["p95_ms"], 40)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
+
+    def test_everything_cold_is_inconclusive(self):
+        lat = [point("GET", "IAD", 900)] * 3
+        rep, _ = self.report(lat, [{"status": 200, "requests": 30}], cold=100)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
+        cx.markdown(rep)
+
+    def test_truncated_latency_has_no_verdict(self):
+        real, cx.MAX_ROWS = cx.MAX_ROWS, 3
+        try:
+            rep, _ = self.report([point("GET", "IAD", 5)] * 3, [{"status": 200, "requests": 30}])
+        finally:
+            cx.MAX_ROWS = real
+        self.assertTrue(rep["latency_truncated"])
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "TRUNCATED")
+
+    def test_wrapper_500_without_a_point_fails(self):
+        # Two 500s answered by the JavaScript wrapper: in Workers Analytics only.
+        rep, _ = self.report([], [{"status": 200, "requests": 10000}],
+                             groups=[("success", 200, 9998), ("success", 500, 2)])
+        self.assertEqual(rep["errors"]["non503_5xx"], 0)
+        self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
+        self.assertEqual(rep["verdict"]["rate_503"], "PASS")
+
     def test_no_traffic_is_no_data(self):
-        rep, _ = self.report([], [])
+        rep, _ = self.report([], [], groups=[])
         self.assertEqual(rep["verdict"], {"warm_get_p95_ms_enam": "NO DATA", "non503_5xx_rate": "NO DATA",
                                           "rate_503": "NO DATA"})
         cx.markdown(rep)
@@ -108,25 +154,36 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["rate_503"], "FAIL")
         self.assertEqual(rep["verdict"]["non503_5xx_rate"], "PASS")
 
-    def test_tenants_read_only_and_masked(self):
-        calls = []
+    def test_credentials_never_reach_output(self):
+        real, cx.collect = cx.collect, None  # a call would raise TypeError, not exit with the message
+        self.addCleanup(setattr, cx, "collect", real)
+        for tok, acct in (("secret-token\nvalue-0123456789", "0" * 32), ("x" * 40, "0" * 32 + " junk")):
+            env = {"CF_API_TOKEN": tok, "CF_ACCOUNT_ID": acct}
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    cx.main(["--day", "2026-12-03"])
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            self.assertNotIn("secret", str(e.exception.code))
+            self.assertIn("set CF_API_TOKEN", str(e.exception.code))
 
-        def fake_get(base, tok, path):
-            calls.append(path)
-            return {"items": [{"day": "2026-12-02", "status": "final", "downloaded_bytes": 1},
-                              {"day": "2026-12-03", "status": "open", "downloaded_bytes": 86400 * cx.MIB,
-                               "requests_approx": 7}]}
+    def test_errors_print_no_detail(self):
+        def boom(*_a):
+            raise ValueError("Bearer secret-token")
 
-        real, cx.mgmt_get = cx.mgmt_get, fake_get
+        real, cx.collect = cx.collect, boom
+        env = mock.patch.dict(os.environ, {"CF_API_TOKEN": "x" * 40, "CF_ACCOUNT_ID": "0" * 32})
+        env.start()
+        self.addCleanup(env.stop)
         try:
-            rep, _ = self.report([], [], mgmt=("https://m.invalid", "tok", ["t_0123456789abcdef"]))
+            with self.assertRaises(SystemExit) as e:
+                cx.main(["--day", "2026-12-03"])
         finally:
-            cx.mgmt_get = real
-        self.assertEqual(calls, ["/v1/tenants/t_0123456789abcdef/usage/days?after_day=2026-12-02&limit=1"])
-        t = rep["tenants"]["…cdef"]
-        self.assertEqual((t["days"], t["final"], t["requests_approx"]), (1, False, 7))
-        self.assertAlmostEqual(t["avg_mib_s"], 1.0)
-        self.assertNotIn("t_0123456789abcdef", cx.markdown(rep))
+            cx.collect = real
+        self.assertEqual(e.exception.code, "cx_readback: ValueError")
 
     def test_queries_are_reads(self):
         _, ae = self.report([], [])

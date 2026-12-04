@@ -2681,10 +2681,9 @@ not change its HTTP status or that point.
 
 `ops/cx_readback.py` reads the points above for closed UTC days and
 reports against the CX targets: warm GET p95 at most 60 ms from ENAM
-colos, non-503 5xx at most 0.01% and 503 at most 0.1% of public S3
-requests. It only reads: Analytics Engine SQL, one Workers Analytics
-query for runtime-ended invocations, and, when configured, the
-`usage:read` management calls `GET /v1/tenants/{t}/usage/days`.
+colos, non-503 5xx at most 0.01% and 503 at most 0.1%. It only runs
+read-only analytics queries: Analytics Engine SQL and one Workers
+Analytics query.
 
 ```sh
 CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
@@ -2693,17 +2692,24 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
 - Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
-- Points carry no cache tier. Warm GET p95 is a range: the upper end
-  counts every GET, the lower end drops as many requests from the slow
-  end as there were `cold` points. Only an upper end within the target
-  passes; a lower end within it alone is `INCONCLUSIVE`.
+  Points carry no S3 operation, so GET includes bucket listings.
+- Points carry no cache tier either. Warm GET p95 is a range: as many
+  requests as there were `cold` points (counted up to an hour past the
+  window, as a run is recorded when its read ends) are dropped from the
+  slow end for the low figure and from the fast end for the high one.
+  Only a high figure within the target passes, only a low figure above
+  it fails, and anything else is `INCONCLUSIVE`. A latency query that
+  hits the row cap gets `TRUNCATED`, not a verdict.
 - 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
   latency points; the report gives the count.
-- Analytics Engine carries no tenant. Per-tenant MiB/s is daily
-  downloaded bytes from the usage ledger divided by the day, read only
-  when `VELMORA_MGMT_URL`, `VELMORA_USAGE_TOKEN` and
-  `VELMORA_USAGE_TENANTS` are set. Tenants print as their last four
-  characters.
+- Error rates leave refused fan-out children out of the denominator.
+  A 500 the JavaScript entry answers after a Rust throw has no point, so
+  the rates are also taken from Workers Analytics response statuses of
+  all HTTP invocations (admin and sub-requests included), and each
+  verdict uses the worse of the two.
+- Analytics Engine carries no tenant, so per-tenant MiB/s is not
+  reported. The usage ledger's read calls can record state, so the
+  readback does not use them.
 
 ## Looking up a request by its ID
 

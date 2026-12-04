@@ -8,24 +8,28 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   America (ENAM). `latency_ms` is taken when the Worker hands the response
   head to the runtime, before the body streams: the Worker's time to first
   byte, without the client's own round trip to the colo. Only 200/206 answers
-  of the public S3 route count.
-- Warm GET p95 as a range. Points carry no cache tier, so the upper bound
-  counts every GET; the lower bound drops, from the slow end, as many
-  requests as there were reads from Usenet (`cold` points, never sampled,
-  carrying no colo). The target is met only when the upper bound meets it.
-- 5xx and 503 rates of the public S3 route. Every 5xx has its own point;
-  a request the runtime ended has none, so the Worker's runtime error count
-  from Workers Analytics is reported beside them.
-- Downloaded MiB/s: fleet-wide from `get.body.v1` streamed plaintext bytes,
-  and per tenant from the management API's daily usage when a `usage:read`
-  token and tenant IDs are given. Analytics Engine carries no tenant.
+  of the public S3 route count. Points carry no S3 operation, so GET
+  includes bucket listings as well as object reads.
+- Warm GET p95 as a range. Points carry no cache tier. Reads from Usenet
+  (`cold` points, never sampled, no colo) are counted over the window plus
+  COLD_MARGIN, since a run is recorded when its read ends. The low end drops
+  that many requests from the slow end, the high end from the fast end, so
+  the warm p95 lies within the range whichever GETs were cold. It passes
+  only when the high end meets the target and fails only when the low end
+  misses it; anything between is INCONCLUSIVE.
+- 5xx and 503 rates. Analytics Engine has a point for every 5xx the Rust
+  Worker answers on the public S3 route; refused fan-out children are left
+  out of the denominator. A 500 the JavaScript wrapper answers after a
+  Rust throw has no point, so Workers Analytics response statuses of all
+  HTTP invocations are read too, and each verdict takes the worse rate.
+- Downloaded MiB/s, fleet-wide, from `get.body.v1` streamed plaintext bytes.
+  Per tenant is not measured: Analytics Engine carries no tenant, and the
+  usage ledger's read call can record state, so it is not used here.
 
-Nothing is written anywhere but stdout and `--json`. Every call is a GET or
-a read-only query.
+Nothing is written anywhere but stdout and `--json`. Every call is a
+read-only analytics query.
 
 Env: CF_API_TOKEN, CF_ACCOUNT_ID (Account Analytics: Read).
-Optional per tenant: VELMORA_MGMT_URL, VELMORA_USAGE_TOKEN (scope `usage:read`),
-VELMORA_USAGE_TENANTS (comma-separated tenant IDs).
 
 Usage: cx_readback.py [--day YYYY-MM-DD] [--days N] [--json PATH]
 """
@@ -33,8 +37,9 @@ Usage: cx_readback.py [--day YYYY-MM-DD] [--days N] [--json PATH]
 import argparse
 import json
 import os
+import re
 import sys
-import urllib.parse
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -49,6 +54,8 @@ ATL BNA BOS BUF CHS CLE CLT CMH CVG DTW EWR IAD IND JAX MCI MCO MEM MIA MSP
 OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
+# A cold run is recorded when its read ends, after the GET's own point.
+COLD_MARGIN = timedelta(hours=1)
 MIB = 1 << 20
 
 
@@ -71,13 +78,6 @@ def gql(tok, query, variables):
     return out["data"]
 
 
-def mgmt_get(base, tok, path):
-    req = urllib.request.Request(base.rstrip("/") + path,
-                                 headers={"authorization": f"Bearer {tok}", "user-agent": "velmora-cx-readback/1"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())
-
-
 def ts(dt):
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -95,7 +95,8 @@ def latency_sql(start, end):
 
 def status_sql(start, end):
     return (f"SELECT double1 AS status, SUM(_sample_interval * double5) AS requests FROM {DATASET} "
-            f"WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 's3' GROUP BY status")
+            f"WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 's3' "
+            f"AND blob6 NOT LIKE 'grant:%' GROUP BY status")
 
 
 def body_sql(start, end):
@@ -110,13 +111,14 @@ def cold_sql(start, end):
 
 RUNTIME_GQL = """query($a:String!,$s:Time!,$e:Time!,$n:String!){viewer{accounts(filter:{accountTag:$a}){
 workersInvocationsAdaptive(limit:100,filter:{datetime_geq:$s,datetime_lt:$e,scriptName:$n}){
-dimensions{status} sum{requests errors}}}}}"""
+dimensions{status httpResponseStatus} sum{requests}}}}}"""
 
 
-def quantile(points, q, trim=0.0):
+def quantile(points, q, trim=0.0, low=False):
     """Weighted quantile of (value, weight) pairs, after dropping `trim`
-    weight from the high end. None when nothing is left."""
-    pts = sorted((float(v), float(w)) for v, w in points if float(w) > 0)
+    weight from the high end (from the low end with `low`). None when
+    nothing is left."""
+    pts = sorted(((float(v), float(w)) for v, w in points if float(w) > 0), reverse=low)
     cut = trim
     while pts and cut > 0:
         v, w = pts[-1]
@@ -126,6 +128,8 @@ def quantile(points, q, trim=0.0):
         else:
             pts[-1] = (v, w - cut)
             cut = 0
+    if low:
+        pts.reverse()
     total = sum(w for _, w in pts)
     if total <= 0:
         return None
@@ -153,8 +157,10 @@ def latency_summary(rows, cold_runs):
                  "by_colo": {c: stats([r for r in mine if r["colo"] == c])
                              for c in sorted({r["colo"] for r in mine})}}
         if method == "GET":
-            entry["all"]["warm_p95_lower_ms"] = quantile([(r["ms"], r["w"]) for r in mine], 0.95, cold_runs)
-            entry["enam"]["warm_p95_lower_ms"] = quantile([(r["ms"], r["w"]) for r in enam], 0.95, cold_runs)
+            for key, sel in (("all", mine), ("enam", enam)):
+                pts = [(r["ms"], r["w"]) for r in sel]
+                entry[key]["warm_p95_low_ms"] = quantile(pts, 0.95, cold_runs)
+                entry[key]["warm_p95_high_ms"] = quantile(pts, 0.95, cold_runs, low=True)
         out[method] = entry
     return out
 
@@ -178,58 +184,59 @@ def throughput_summary(rows, seconds):
 
 
 def runtime_summary(data):
+    """Workers Analytics for every invocation: runtime outcomes, and the
+    response status of HTTP ones (admin and sub-requests included)."""
     groups = data["viewer"]["accounts"][0]["workersInvocationsAdaptive"] if data["viewer"]["accounts"] else []
-    by = {}
+    by, http = {}, {}
     for g in groups:
-        st = g["dimensions"]["status"]
-        by[st] = by.get(st, 0) + g["sum"]["requests"]
-    return {"invocations": sum(by.values()), "not_success": {k: v for k, v in sorted(by.items()) if k != "success"}}
+        st, code, n = g["dimensions"]["status"], int(g["dimensions"].get("httpResponseStatus") or 0), g["sum"]["requests"]
+        by[st] = by.get(st, 0) + n
+        if code:
+            http[code] = http.get(code, 0) + n
+    total = sum(http.values())
+    s5xx = sum(n for c, n in http.items() if 500 <= c < 600)
+    s503 = http.get(503, 0)
+    return {"invocations": sum(by.values()), "not_success": {k: v for k, v in sorted(by.items()) if k != "success"},
+            "http_requests": total, "http_5xx_by_status": {str(c): n for c, n in sorted(http.items()) if 500 <= c < 600},
+            "non503_5xx_rate": (s5xx - s503) / total if total else None, "rate_503": s503 / total if total else None}
 
 
-def tenant_summary(base, tok, tenants, first, last):
-    """Daily downloaded bytes per tenant from `/usage/days`, as MiB/s over
-    each day. Tenants are shown by their last four characters only."""
-    out = {}
-    days = (last - first).days + 1
-    for t in tenants:
-        q = urllib.parse.urlencode({"after_day": (first - timedelta(days=1)).isoformat(), "limit": days})
-        got = mgmt_get(base, tok, f"/v1/tenants/{urllib.parse.quote(t)}/usage/days?{q}")
-        rows = [d for d in got.get("items", []) if first.isoformat() <= d["day"] <= last.isoformat()]
-        dl = sum(int(d.get("downloaded_bytes") or 0) for d in rows)
-        out[f"…{t[-4:]}"] = {"days": len(rows), "final": all(d.get("status") == "final" for d in rows),
-                             "downloaded_bytes": dl, "avg_mib_s": dl / (days * 86400) / MIB,
-                             "peak_day_mib_s": max((int(d.get("downloaded_bytes") or 0) for d in rows), default=0)
-                             / 86400 / MIB,
-                             "requests_approx": sum(int(d.get("requests_approx") or 0) for d in rows)}
-    return out
-
-
-def verdict(value, target, lower=None):
-    if value is None:
+def rate_verdict(rates, target):
+    known = [r for r in rates if r is not None]
+    if not known:
         return "NO DATA"
-    if value <= target:
+    return "PASS" if max(known) <= target else "FAIL"
+
+
+def warm_verdict(stats, truncated, target):
+    if truncated:
+        return "TRUNCATED"
+    if not stats["points"]:
+        return "NO DATA"
+    high, low = stats.get("warm_p95_high_ms"), stats.get("warm_p95_low_ms")
+    if high is not None and high <= target:
         return "PASS"
-    if lower is not None and lower <= target:
-        return "INCONCLUSIVE"
-    return "FAIL"
+    if low is not None and low > target:
+        return "FAIL"
+    return "INCONCLUSIVE"
 
 
 def judge(rep):
-    get_enam = rep["latency"]["GET"]["enam"]
-    err = rep["errors"]
+    err, rt = rep["errors"], rep.get("runtime") or {}
     return {
-        "warm_get_p95_ms_enam": verdict(get_enam["p95_ms"], TARGETS["warm_get_p95_ms_enam"],
-                                        get_enam.get("warm_p95_lower_ms")),
-        "non503_5xx_rate": verdict(err["non503_5xx_rate"], TARGETS["non503_5xx_rate"]),
-        "rate_503": verdict(err["rate_503"], TARGETS["rate_503"]),
+        "warm_get_p95_ms_enam": warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"],
+                                             TARGETS["warm_get_p95_ms_enam"]),
+        "non503_5xx_rate": rate_verdict([err["non503_5xx_rate"], rt.get("non503_5xx_rate")],
+                                        TARGETS["non503_5xx_rate"]),
+        "rate_503": rate_verdict([err["rate_503"], rt.get("rate_503")], TARGETS["rate_503"]),
     }
 
 
-def collect(tok, acct, first, last, sql=ae_sql, graphql=gql, mgmt=None):
+def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
     start = datetime.combine(first, datetime.min.time(), timezone.utc)
     end = datetime.combine(last + timedelta(days=1), datetime.min.time(), timezone.utc)
     lat = sql(tok, acct, latency_sql(start, end))
-    cold = sql(tok, acct, cold_sql(start, end))
+    cold = sql(tok, acct, cold_sql(start, end + COLD_MARGIN))
     cold_runs = float((cold[0] if cold else {}).get("runs") or 0)
     rep = {
         "window": {"from": start.isoformat(), "to": end.isoformat()},
@@ -244,13 +251,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql, mgmt=None):
                                                                     "e": end.isoformat(), "n": SCRIPT}))
     except Exception as e:  # noqa: BLE001 - reported, not fatal
         rep["runtime"] = {"error": type(e).__name__}
-    if mgmt:
-        try:
-            rep["tenants"] = tenant_summary(*mgmt, first, last)
-        except Exception as e:  # noqa: BLE001
-            rep["tenants"] = {"error": type(e).__name__}
-    else:
-        rep["tenants"] = None
+    rep["tenants"] = None
     rep["targets"] = TARGETS
     rep["verdict"] = judge(rep)
     return rep
@@ -268,10 +269,12 @@ def markdown(rep, top=8):
     w, v, err, lat = rep["window"], rep["verdict"], rep["errors"], rep["latency"]
     g = lat["GET"]
     lines = [f"Velmora CX readback {w['from'][:10]}..{w['to'][:10]} (UTC, end exclusive)", ""]
-    lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam'].get('warm_p95_lower_ms'))}..{fmt_ms(g['enam']['p95_ms'])} ms "
-                 f"(n={g['enam']['points']} points, ~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
-    lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all'].get('warm_p95_lower_ms'))}..{fmt_ms(g['all']['p95_ms'])} ms, "
-                 f"p50 {fmt_ms(g['all']['p50_ms'])} ms (n={g['all']['points']}, cold runs {rep['cold_runs']})")
+    lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
+                 f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
+                 f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+    lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all']['warm_p95_low_ms'])}..{fmt_ms(g['all']['warm_p95_high_ms'])} ms "
+                 f"(all GETs p50 {fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms, "
+                 f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")
     h = lat["HEAD"]["all"]
     lines.append(f"- HEAD p50/p95 all colos: {fmt_ms(h['p50_ms'])}/{fmt_ms(h['p95_ms'])} ms (n={h['points']})")
     lines.append(f"- non-503 5xx: {err['non503_5xx']}/{err['requests']} = {fmt_pct(err['non503_5xx_rate'])} "
@@ -279,24 +282,19 @@ def markdown(rep, top=8):
     lines.append(f"- 503: {err['503']}/{err['requests']} = {fmt_pct(err['rate_503'])} vs <= 0.1%: {v['rate_503']}")
     rt = rep.get("runtime") or {}
     if "error" in rt:
-        lines.append(f"- runtime-ended invocations: unavailable ({rt['error']})")
+        lines.append(f"- Workers Analytics: unavailable ({rt['error']}); rates above are Analytics Engine only")
     else:
-        lines.append(f"- runtime-ended invocations (all handlers, no AE point): {rt.get('not_success') or 'none'} "
+        lines.append(f"- Workers Analytics, all HTTP invocations: non-503 5xx {fmt_pct(rt['non503_5xx_rate'])}, "
+                     f"503 {fmt_pct(rt['rate_503'])} of {rt['http_requests']} "
+                     f"(5xx by status {rt['http_5xx_by_status'] or 'none'}); verdicts take the worse rate")
+        lines.append(f"- runtime outcomes other than success (all handlers): {rt.get('not_success') or 'none'} "
                      f"of {rt.get('invocations', 0)}")
     t = rep["throughput"]
     lines.append(f"- downloaded (fleet): {t['bytes'] / MIB:.1f} MiB, avg {t['avg_mib_s']:.3f} MiB/s, "
                  f"peak hour {t['peak_hour_mib_s']:.3f} MiB/s")
-    tn = rep.get("tenants")
-    if tn is None:
-        lines.append("- per tenant MiB/s: not measured (no usage:read token configured)")
-    elif "error" in tn:
-        lines.append(f"- per tenant MiB/s: unavailable ({tn['error']})")
-    else:
-        for k, d in tn.items():
-            lines.append(f"- tenant {k}: avg {d['avg_mib_s']:.4f} MiB/s, peak day {d['peak_day_mib_s']:.4f} MiB/s, "
-                         f"{d['requests_approx']} requests{'' if d['final'] else ' (not final)'}")
+    lines.append("- per tenant MiB/s: not measured (Analytics Engine carries no tenant)")
     if rep["latency_truncated"]:
-        lines.append(f"- WARNING: latency points capped at {MAX_ROWS}; percentiles cover a subset")
+        lines.append(f"- WARNING: latency points capped at {MAX_ROWS}; percentiles cover a subset, no latency verdict")
     lines += ["", "GET by colo (top by requests): colo n p50 p95"]
     colos = sorted(g["by_colo"].items(), key=lambda kv: -kv[1]["requests"])[:top]
     for c, s in colos:
@@ -317,14 +315,16 @@ def main(argv=None):
     if last >= datetime.now(timezone.utc).date():
         sys.exit("--day must be a closed UTC day")
     first = last - timedelta(days=a.days - 1)
-    tok, acct = os.environ.get("CF_API_TOKEN"), os.environ.get("CF_ACCOUNT_ID")
-    if not tok or not acct:
-        sys.exit("set CF_API_TOKEN and CF_ACCOUNT_ID")
-    mgmt = None
-    tenants = [t.strip() for t in os.environ.get("VELMORA_USAGE_TENANTS", "").split(",") if t.strip()]
-    if os.environ.get("VELMORA_MGMT_URL") and os.environ.get("VELMORA_USAGE_TOKEN") and tenants:
-        mgmt = (os.environ["VELMORA_MGMT_URL"], os.environ["VELMORA_USAGE_TOKEN"], tenants)
-    rep = collect(tok, acct, first, last, mgmt=mgmt)
+    tok, acct = os.environ.get("CF_API_TOKEN", "").strip(), os.environ.get("CF_ACCOUNT_ID", "").strip()
+    # Checked here so that no credential can reach a traceback below.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", tok) or not re.fullmatch(r"[0-9a-f]{32}", acct):
+        sys.exit("set CF_API_TOKEN and CF_ACCOUNT_ID (32 hex digits)")
+    try:
+        rep = collect(tok, acct, first, last)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"cx_readback: HTTP {e.code} from the analytics API")
+    except Exception as e:  # noqa: BLE001 - no message: it could quote a request
+        sys.exit(f"cx_readback: {type(e).__name__}")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(rep, fh, indent=1, sort_keys=True)
