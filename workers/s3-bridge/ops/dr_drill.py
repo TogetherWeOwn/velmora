@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import ssl
 import shutil
 import stat
 import subprocess
@@ -156,8 +157,17 @@ class State:
         self.save()
 
 
+def tls_context():
+    """Certificate and host checks on, and no TLS key log: Python writes
+    session keys to $SSLKEYLOGFILE otherwise, which would open a capture of
+    the bearer and the answers."""
+    context = ssl.create_default_context()
+    context.keylog_filename = None
+    return context
+
+
 def https(host, method, path, headers, body=None, timeout=60):
-    conn = http.client.HTTPSConnection(host, timeout=timeout)
+    conn = http.client.HTTPSConnection(host, timeout=timeout, context=tls_context())
     try:
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -735,7 +745,7 @@ def post_with_deadline(host, path, headers, body, seconds, limit=256 << 20):
     """A POST whose whole answer must arrive within `seconds` (a socket
     timeout alone lets a trickling answer run on) and stay under `limit`."""
     deadline = time.monotonic() + seconds
-    conn = http.client.HTTPSConnection(host, timeout=seconds)
+    conn = http.client.HTTPSConnection(host, timeout=seconds, context=tls_context())
     try:
         conn.request("POST", path, body=body, headers=headers)
         sock = conn.sock  # getresponse() drops conn.sock when the server closes
@@ -782,6 +792,25 @@ def replay_step(token, host, body, retries=5, pause=time.sleep):
     return status, answer, resent
 
 
+PHASE = re.compile(r"[a-z_]{1,32}")
+
+
+def well_formed(answer):
+    """A whole replay report: `next` present (null or a cursor object), every
+    count a non-negative integer and every list a list. Anything else (a
+    cut-off or foreign body) is refused with a fixed message, so no field
+    of it reaches a log line or an exception."""
+    if not isinstance(answer, dict) or "next" not in answer:
+        return False
+    if answer["next"] is not None and not isinstance(answer["next"], dict):
+        return False
+    for k in (*REPLAY_SUMS, "damaged_total"):
+        v = answer.get(k, 0)
+        if type(v) is not int or v < 0:
+            return False
+    return all(isinstance(answer.get(k, []), list) for k in (*REPLAY_LISTS, "damaged"))
+
+
 def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
     same sums and exit status) driven from here. Its answers can name
@@ -803,31 +832,33 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step):
         calls += 1
         status, answer, again = step(token, host, body)
         resent += again
-        if status == 200 and "next" not in answer:
+        if status == 200 and not well_formed(answer):
             # Not a whole report (a cut-off or foreign body): its damage
             # lists are unknown, so the replay cannot count as clean.
             log("replay_unreadable_answer", call=calls)
             code = 1
             break
         if status != 200:
+            conflicts = answer.get("tenant_conflicts")
             log("replay_refused", call=calls, status=status,
-                unfinished=isinstance(answer.get("unfinished_since_ms"), int),
-                tenant_conflicts=len(answer.get("tenant_conflicts") or []))
+                unfinished=type(answer.get("unfinished_since_ms")) is int,
+                tenant_conflicts=len(conflicts) if isinstance(conflicts, list) else 0)
             code = 1
             break
         for k in REPLAY_SUMS:
-            counts[k] += int(answer.get(k) or 0)
+            counts[k] += answer.get(k, 0)
         for k in REPLAY_LISTS:
-            items = answer.get(k) or []
+            items = answer.get(k, [])
             if k in seen:
                 seen[k].update(json.dumps(i, sort_keys=True) for i in items)
                 lengths[k] = len(seen[k])
             else:
                 lengths[k] += len(items)
-        counts["damaged_total"] = int(answer.get("damaged_total") or 0)
-        lengths["damaged"] = len(answer.get("damaged") or [])
-        log("replay_call", call=calls, extents=counts["extents"], phase=(answer.get("next") or {}).get("phase")
-            if isinstance(answer.get("next"), dict) else None)
+        counts["damaged_total"] = answer.get("damaged_total", 0)
+        lengths["damaged"] = len(answer.get("damaged", []))
+        phase = answer["next"].get("phase") if isinstance(answer["next"], dict) else None
+        log("replay_call", call=calls, extents=counts["extents"],
+            phase=phase if isinstance(phase, str) and PHASE.fullmatch(phase) else None)
         if answer.get("next") is None:
             code = 0
         elif body.get("cursor") == answer["next"]:

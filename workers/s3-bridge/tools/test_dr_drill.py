@@ -244,6 +244,28 @@ class ReplayTest(unittest.TestCase):
         finally:
             dr_drill.post_with_deadline = real
 
+    def test_a_foreign_answer_is_refused_without_its_content(self):
+        for bad in ({"next": None, "extents": "secret-key"}, {"next": None, "unreadable": "secret-key"},
+                    {"next": "secret-key"}, {"next": None, "extents": True}, {"next": None, "extents": -1}):
+            self.assertFalse(dr_drill.well_formed(bad))
+            self.assertEqual(self.run_replay([(200, bad, 0)])[0], 1)  # and no content in state
+        page = {"extents": 1, "next": {"phase": "secret-key/with.dots"}}
+        last = {"extents": 1, "next": None}
+        self.assertEqual(self.run_replay([(200, page, 0), (200, last, 0)])[0], 0)
+
+    def test_tls_keeps_checks_and_writes_no_key_log(self):
+        old = os.environ.get("SSLKEYLOGFILE")
+        with tempfile.TemporaryDirectory() as work:
+            os.environ["SSLKEYLOGFILE"] = str(Path(work) / "keys")
+            try:
+                context = dr_drill.tls_context()
+            finally:
+                os.environ.pop("SSLKEYLOGFILE")
+                if old is not None:
+                    os.environ["SSLKEYLOGFILE"] = old
+            self.assertIsNone(context.keylog_filename)
+            self.assertTrue(context.check_hostname)
+
     def test_a_cut_off_answer_or_a_stuck_cursor_is_never_clean(self):
         self.assertEqual(self.run_replay([(200, {}, 0)])[0], 1)  # no `next`: not a whole report
         page = {"extents": 1, "next": {"phase": "x", "after": 1}}
