@@ -1,7 +1,13 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
+
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 import sample_check as sample
 
@@ -62,6 +68,37 @@ class SampleTest(unittest.TestCase):
             result = sample.run(config)
         self.assertFalse(result["ok"])
         self.assertEqual((result["sampled"], result["mismatch"], result["unavailable"]), (0, 0, 1))
+
+    def test_operator_proxy_and_access_errors_have_different_results(self):
+        for code, expected in ((429, "unavailable"), (502, "unavailable"), (403, "mismatch")):
+            with self.subTest(code=code):
+                result = sample.check_fixture(self.reader, "probe-bucket", self.entry, Mock(return_value=(code, {})))
+                self.assertEqual(result, expected)
+
+    def test_s3_connection_and_service_errors_hold_without_mismatch(self):
+        for error, expected in (
+            (EndpointConnectionError(endpoint_url="https://s3.example.test"), "unavailable"),
+            (ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject"), "unavailable"),
+            (ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "GetObject"), "mismatch"),
+        ):
+            with self.subTest(error=type(error).__name__, expected=expected):
+                self.reader.get_object.side_effect = error
+                request = Mock(side_effect=[(200, self.released), (200, self.drill)])
+                result = sample.check_fixture(self.reader, "probe-bucket", self.entry, request)
+                self.assertEqual(result, expected)
+
+    def test_failed_configuration_appends_a_fresh_hold(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            output = Path(workdir) / "checks.jsonl"
+            output.write_text('{"ok": true, "sampled": 3}\n', encoding="utf-8")
+            argv = ["sample_check.py", "--config", str(output.with_suffix(".missing")), str(output)]
+            stdout = io.StringIO()
+            with patch.object(sample.sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                self.assertEqual(sample.main(), 1)
+            result = json.loads(output.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(result, json.loads(stdout.getvalue()))
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["sampled"], result["mismatch"], result["unavailable"]), (0, 0, 3))
 
 
 if __name__ == "__main__":

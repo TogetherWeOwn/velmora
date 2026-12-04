@@ -13,17 +13,18 @@ import sys
 import time
 from urllib.parse import quote
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ConnectionError, HTTPClientError
 
 # The host runner uses python -I. Import the sibling from the installed bundle.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from canary_client import bucket_name, https_origin, load_config, s3_client
+from canary_client import bucket_name, https_origin, load_config, private_file, s3_client
 
 
 FIXTURE_COUNT = 3
 MAX_FIXTURE_BYTES = 4 * 1024 * 1024
 MAX_REPLY = 64 * 1024
 DRILL_BACKOFF = (15, 30)
+OPERATOR_UNAVAILABLE = (0, 429, 502, 503, 504)
 
 
 def fixtures(config):
@@ -43,7 +44,8 @@ def fixtures(config):
 
 def operator_call(config):
     endpoint = https_origin(config["operator_endpoint"])
-    header = Path(config["operator_header_file"]).read_text(encoding="utf-8").strip()
+    with private_file(config["operator_header_file"]) as source:
+        header = source.read(MAX_REPLY + 1).strip()
     name, _, value = header.partition(":")
     if name.lower() != "authorization" or not re.fullmatch(r"Bearer [!-~]+", value.strip()):
         raise ValueError("Expected one operator authorization header")
@@ -74,7 +76,7 @@ def check_fixture(s3, bucket, entry, request, sleep=time.sleep):
     address = f"{bucket}/{quote(key, safe='')}"
     status, state = request("GET", f"/_admin/objects/{address}")
     if status != 200:
-        return "unavailable" if status in (0, 503) else "mismatch"
+        return "unavailable" if status in OPERATOR_UNAVAILABLE else "mismatch"
     generation = state.get("generation")
     if state.get("size") != size or not generation:
         return "mismatch"
@@ -89,7 +91,7 @@ def check_fixture(s3, bucket, entry, request, sleep=time.sleep):
     drill_path = f"/_admin/drill/{address}?range=0-{size - 1}"
     status, drill = request("POST", drill_path)
     for delay in DRILL_BACKOFF:
-        if status not in (0, 503):
+        if status not in OPERATOR_UNAVAILABLE:
             break
         sleep(delay)
         status, drill = request("POST", drill_path)
@@ -99,11 +101,16 @@ def check_fixture(s3, bucket, entry, request, sleep=time.sleep):
         response = s3.get_object(Bucket=bucket, Key=key)
         with closing(response["Body"]) as body:
             data = body.read(size + 1)
-    except (BotoCoreError, ClientError, OSError):
+    except ClientError as error:
+        http_status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        return "unavailable" if http_status == 429 or 500 <= http_status < 600 else "mismatch"
+    except (ConnectionError, HTTPClientError, TimeoutError):
+        return "unavailable"
+    except BotoCoreError:
         return "mismatch"
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         return "mismatch"
-    if status in (0, 503):
+    if status in OPERATOR_UNAVAILABLE:
         return "unavailable"
     if (status != 200 or drill.get("match") is not True or drill.get("plaintext_sha256") != digest
             or drill.get("source") != "nntp" or drill.get("generation") != generation or drill.get("size") != size):
@@ -117,6 +124,10 @@ def run(config):
     s3 = s3_client(config)
     request = operator_call(config)
     states = [check_fixture(s3, bucket, entry, request) for entry in entries]
+    return sample_record(states)
+
+
+def sample_record(states):
     passed = states.count("ok")
     return {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -138,11 +149,15 @@ def main():
     args = parser.parse_args()
     try:
         result = run(load_config(args.config))
-        with args.checks_file.open("a", encoding="utf-8") as output:
-            output.write(json.dumps(result) + "\n")
     except (BotoCoreError, ClientError, KeyError, OSError, TypeError, ValueError):
         print("Could not run the synthetic sample. Check its private configuration.", file=sys.stderr)
-        return 1
+        result = sample_record(["unavailable"] * FIXTURE_COUNT)
+    try:
+        with args.checks_file.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(result) + "\n")
+    except OSError:
+        print("Could not append the synthetic sample result.", file=sys.stderr)
+        result = sample_record(["unavailable"] * FIXTURE_COUNT)
     print(json.dumps(result))
     return 0 if result["ok"] else 1
 

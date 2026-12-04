@@ -9,7 +9,7 @@ Install `canary_client.py` and `sample_check.py` together from the reviewed revi
 In the reader file, add the following fields.
 
 - `operator_endpoint` is the HTTPS origin that already serves the operator drill.
-- `operator_header_file` points to the existing private file with one `Authorization: Bearer …` header. The sampler uses it only on the operator HTTPS origin. S3 GET uses the scoped reader credentials.
+- `operator_header_file` points to the existing private file with one `Authorization: Bearer …` header. Give it the same permissions as the credential files. The sampler uses it only on the operator HTTPS origin. S3 GET uses the scoped reader credentials.
 - `samples` is a list of exactly three supported fixture records. Each has a distinct `key` below `samples/`, `bytes` from 1 to 4 MiB inclusive, and a lowercase hex `sha256` of the original bytes.
 
 Use the write credential to upload three synthetic fixtures to the new bucket. Wait until each has released, and store the sizes and SHA-256 digests from the original bytes in the reader file. Keep the fixtures outside the prefix used for write-and-delete probes.
@@ -18,7 +18,7 @@ Use the write credential to upload three synthetic fixtures to the new bucket. W
 python3 -I sample_check.py --config "$CANARY_READ_CONFIG" "$RELEASE_SAMPLE_LOG"
 ```
 
-A run succeeds when all three fixtures have released and every hash matches. The final JSON line carries `sampled`, `mismatch`, and `unavailable` for the release gate. Partial availability returns `sampled: 0` so a gate that accepts any positive count holds. The existing migration integrity check continues to sample migrated data on its existing schedule.
+A run succeeds when all three fixtures have released and every hash matches. The release gate reads the current invocation's final stdout line and checks `sampled`, `mismatch`, and `unavailable`. Partial availability and configuration failures return `sampled: 0` to hold the gate. If using the appended log for verification, also require a successful exit and a fresh `at` from the current invocation. The existing migration integrity check continues to sample migrated data on its existing schedule.
 
 ## Cutover and rollback
 

@@ -1,5 +1,6 @@
 """Load one bucket and one credential for an S3 probe."""
 
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -10,15 +11,26 @@ import boto3
 from botocore.config import Config
 
 
-def load_config(path):
+@contextmanager
+def private_file(path):
     with open(path, encoding="utf-8") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            raise ValueError("Canary configuration needs a private regular file")
-        return json.load(source)
+            raise ValueError("Canary credentials need a private regular file")
+        yield source
+
+
+def load_config(path):
+    with private_file(path) as source:
+        config = json.load(source)
+    if not isinstance(config, dict):
+        raise ValueError("Expected a canary configuration object")
+    return config
 
 
 def https_origin(value):
+    if not isinstance(value, str):
+        raise ValueError("Expected an HTTPS origin")
     url = urlsplit(value)
     if (url.scheme != "https" or not url.hostname or url.username is not None
             or url.path not in ("", "/") or url.query or url.fragment):
