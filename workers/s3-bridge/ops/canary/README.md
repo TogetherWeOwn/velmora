@@ -20,6 +20,12 @@ python3 -I sample_check.py --config "$CANARY_READ_CONFIG" "$RELEASE_SAMPLE_LOG"
 
 A run succeeds when all three fixtures have released and every hash matches. The release gate reads the current invocation's final stdout line and checks `sampled`, `mismatch`, and `unavailable`. Partial availability and configuration failures return `sampled: 0` to hold the gate. If using the appended log for verification, also require a successful exit and a fresh `at` from the current invocation. The existing migration integrity check continues to sample migrated data on its existing schedule.
 
+Run the sampler regression tests on the probe host or in the rehearsal environment, which already has `boto3`. The Worker CI exercises the bootstrap route. Run this Python check manually on the candidate revision.
+
+```sh
+python3 -m unittest discover -s workers/s3-bridge/ops/canary -v
+```
+
 ## Cutover and rollback
 
 1. Rehearse on isolated staging with independent credentials. Send an empty operator-authenticated `POST /_admin/ops-tenant` to the operator origin. The first call creates the fixed tenant and returns its ID. Repeating the request returns the same active tenant. Use the existing operator bucket and key routes to create a fresh bucket with one `rw` and one `ro` key, each granted only that bucket. Assign the bucket and both keys together to the returned tenant ID. Verify the writer and reader see exactly one bucket. Verify write rejection with the reader and cross-tenant access rejection with both keys. Confirm the current release and migration check entry points work with the candidate host configuration.

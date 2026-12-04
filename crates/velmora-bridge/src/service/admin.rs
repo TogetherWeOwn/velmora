@@ -12,7 +12,7 @@
 //! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `409` `CrossOwnerGrantRefused` when the bucket's owner is not the key's principal; `404` unknown key or bucket; `400` bad `perm` |
 //! | `DELETE /_admin/keys/<access_key_id>` | `204` revoked; `404` unknown (so a second call is `404`) |
 //! | `DELETE /_admin/keys/<access_key_id>/grants` | `405`: grants are not removed one by one |
-//! | `POST /_admin/ops-tenant` (with the tenancy catalogue) | `201` to create the fixed monitoring tenant, `200` to return the same active tenant, `409` if it is inactive |
+//! | `POST /_admin/ops-tenant` (with the tenancy catalogue) | `201` to create the fixed monitoring tenant, `200` to return the same active tenant; `400` for a query or body, `405` for a different method, `409` for an inactive tenant, `503` during maintenance or an unfinished restore or if the catalogue is behind its rollback stamp |
 //! | `POST /_admin/tenants/<t>/assign` `{buckets, keys, drop_other_grants}` (with the tenancy catalogue) | `200` `{tenant, buckets, keys, drop_other_grants}`: the buckets and keys belong to `<t>` (a tenant id, or `admin`), and no grant crosses owners; the same answer, with no further change, when they already did. `404` `NoSuchTenant`, `NoSuchBucket`, `NoSuchAccessKey`; `409` `TenantNotActive`; `409` `CrossOwnerGrantRefused` (with the `grants`) when a key that moves holds a grant on a bucket of another owner that stays, unless `drop_other_grants` removes it; `400` bad body or bucket name; `503` `SlowDown` (send it again); `503` `ServiceUnavailable` while the catalogue is behind its rollback stamp |
 //! | `GET /_admin/objects/<bucket>/<key>` | `200` per-extent state |
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
@@ -1407,8 +1407,14 @@ async fn ops_tenant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
 ) -> Admin<S3Response> {
-    if req.raw_target.contains('?') || !matches!(req.body, Body::Empty) {
-        return Err(fail(400, "InvalidArgument", "Expected an empty request."));
+    let bad = || fail(400, "InvalidArgument", "Expected an empty request.");
+    if req.raw_target.contains('?') {
+        return Err(bad());
+    }
+    // Workerd can present an empty HTTP POST as a zero-length stream.
+    let charge = bridge.budget.charge(0).await.map_err(ingress)?;
+    if ingress::read_capped(req.body, 0, &charge).await.is_err() {
+        return Err(bad());
     }
     mutable(bridge).await?;
     if bridge.stamp_checked().await.or_internal()?.is_none() {
@@ -1422,7 +1428,7 @@ async fn ops_tenant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         &bridge.catalog,
         &bridge.safety,
         &bridge.kek,
-        "ops-canary",
+        crate::tenancy::OPS_TENANT_REF,
         Some("Kofra ops"),
         bridge.clock.now(),
     )

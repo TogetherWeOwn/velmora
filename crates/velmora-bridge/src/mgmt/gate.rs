@@ -44,7 +44,8 @@
 //!     is `active` (`409 tenant_read_only` for a write while suspended
 //!     `read_only`, `409 tenant_unavailable` otherwise): a point lookup by
 //!     id (`Catalog::tenant_get`). Smoke IDs use the isolated catalogue
-//!     and reject every write on a tenant path. A lookup failure returns `503`.
+//!     and reject every write on a tenant path. The operator's monitoring
+//!     tenant is hidden from the management plane. A lookup failure returns `503`.
 //!
 //! An answer is a status, the contract's `{"code": "<code>"}` and, for a
 //! code that has one, `Retry-After`. Nothing of the request, the token or
@@ -384,6 +385,9 @@ pub async fn admit<C: Catalog, B: BlobStore>(
             Err(_) => return Err(refuse(Answer::unavailable(RETRY_AFTER_SECS))),
         },
         Some(id) => match catalog.tenant_get(id).await {
+            Ok(Some(tenant)) if tenant.external_ref == crate::tenancy::OPS_TENANT_REF => {
+                return Err(refuse(Answer::refused(Code::TenantNotFound)));
+            }
             Ok(Some(tenant)) => (
                 Some(active(tenant, &call).map_err(|c| refuse(Answer::refused(c)))?),
                 false,

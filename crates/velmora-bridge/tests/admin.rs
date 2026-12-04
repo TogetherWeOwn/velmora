@@ -618,7 +618,10 @@ async fn ops_tenant_bootstraps_only_the_fixed_active_tenant() {
         fx.bridge.safety.keys(),
         [velmora_bridge::tenancy::tenant_record_key(&id)]
     );
-    let repeated = fx.post("/ops-tenant").await;
+    let auth = format!("Bearer {TOKEN}");
+    let repeated = fx
+        .send("POST", "/_admin/ops-tenant", Some(&auth), Some(""))
+        .await;
     assert_eq!(repeated.status, 200);
     assert_eq!(repeated.json(), created.json());
     assert_eq!(fx.bridge.safety.keys().len(), 1);

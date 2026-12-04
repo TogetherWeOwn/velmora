@@ -98,11 +98,18 @@ def main():
     check("ops tenant bootstrap requires the operator bearer", status == 401, status)
     status, _, _ = send("POST", ops, token=conf)
     check("management token cannot bootstrap the ops tenant", status == 403, status)
+    plane("management tenant create refuses the reserved reference",
+          send("POST", "/v1/tenants", via="mgmt", token=conf, headers={"idempotency-key": "ops-tenant-e2e"},
+               body='{"external_ref":"ops-canary"}'), 400, "bad_request")
     status, headers, body = send("POST", ops, bearer=admin)
     check("ops tenant bootstrap creates one tenant", status == 201 and json.loads(body)["tenant"].startswith("t_"), status)
     check("ops tenant bootstrap response is private", headers.get("cache-control") == "no-store", status)
     repeat_status, _, repeat_body = send("POST", ops, bearer=admin)
     check("ops tenant bootstrap is idempotent", repeat_status == 200 and repeat_body == body, repeat_status)
+    ops_id = json.loads(body)["tenant"]
+    for resource in ("keys", "buckets"):
+        plane(f"management cannot list the monitoring tenant's {resource}",
+              send("GET", f"/v1/tenants/{ops_id}/{resource}", via="mgmt", token=conf), 404, "tenant_not_found")
 
     t = f"/v1/tenants/{tenant}"
     write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}

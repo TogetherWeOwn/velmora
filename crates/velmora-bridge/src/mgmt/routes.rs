@@ -106,6 +106,9 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     }
     if admitted.call == Call::TenantCreate {
         let input: wire::TenantCreate = parse_request(&admitted.body)?;
+        if input.external_ref == tenancy::OPS_TENANT_REF {
+            return Err(Code::BadRequest);
+        }
         if input
             .jurisdiction
             .as_deref()
