@@ -98,8 +98,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["runtime"]["http_requests"], 99992)
         self.assertAlmostEqual(rep["runtime"]["non503_5xx_rate"], 0.0)
         cold_q = next(q for q in ae.sql if "'cold'" in q)
-        self.assertIn("timestamp < toDateTime('2026-12-04 01:00:00')", cold_q)
-        self.assertIn("timestamp >= toDateTime('2026-12-02 23:00:00')", cold_q)
+        self.assertIn("timestamp < toDateTime('2026-12-04 06:00:00')", cold_q)
+        self.assertIn("timestamp >= toDateTime('2026-12-02 18:00:00')", cold_q)
         status_q = next(q for q in ae.sql if "GROUP BY status" in q)
         self.assertIn("blob6 NOT LIKE 'grant:%'", status_q)
         self.assertIsNone(rep["tenants"])
@@ -164,6 +164,19 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["rate_503"], "FAIL")
         cx.markdown(rep)
 
+    def test_sampled_denominator_is_a_lower_bound(self):
+        # 10,000 estimated from points of weight 10; one wrapper 500 is
+        # exactly 0.01% of the estimate but may be above it in truth.
+        rep, _ = self.report([], [{"status": 200, "requests": 10000, "w": 10}],
+                             groups=[("success", 200, 9800), ("success", 500, 1)])
+        self.assertLess(rep["errors"]["requests_low"], 9801)
+        self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
+
+    def test_total_wrapper_outage_fails(self):
+        rep, _ = self.report([], [], groups=[("success", 500, 300)])
+        self.assertEqual(rep["runtime"]["non503_5xx_rate"], 1.0)
+        self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
+
     def test_wrapper_500_without_a_point_fails(self):
         # Two 500s answered by the JavaScript wrapper: in Workers Analytics only.
         rep, _ = self.report([], [{"status": 200, "requests": 10000}],
@@ -192,7 +205,7 @@ class ReportTest(unittest.TestCase):
             os.environ.update(env)
             try:
                 with self.assertRaises(SystemExit) as e:
-                    cx.main(["--day", "2026-12-03"])
+                    cx.main(["--day", "2026-11-01"])
             finally:
                 for k, v in old.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -209,7 +222,7 @@ class ReportTest(unittest.TestCase):
         self.addCleanup(env.stop)
         try:
             with self.assertRaises(SystemExit) as e:
-                cx.main(["--day", "2026-12-03"])
+                cx.main(["--day", "2026-11-01"])
         finally:
             cx.collect = real
         self.assertEqual(e.exception.code, "cx_readback: ValueError")

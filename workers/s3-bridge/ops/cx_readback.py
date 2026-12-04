@@ -12,7 +12,7 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   includes bucket listings as well as object reads.
 - Warm GET p95 as a range. Points carry no cache tier. Reads from Usenet
   (`cold` points, never sampled, no colo) are counted over the window
-  widened by COLD_MARGIN on both sides, since a run is recorded when its
+  widened by COLD_MARGIN (6 h) on both sides, since a run is recorded when its
   read ends. A cold run can sit behind a sampled point, so each run trims
   the heaviest point weight: the low end from the slow end, the high end
   from the fast end, so
@@ -39,6 +39,7 @@ Usage: cx_readback.py [--day YYYY-MM-DD] [--days N] [--json PATH]
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -58,7 +59,7 @@ OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
 # A cold run is recorded when its read ends, after the GET's own point.
-COLD_MARGIN = timedelta(hours=1)
+COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
 
 
@@ -97,7 +98,8 @@ def latency_sql(start, end):
 
 
 def status_sql(start, end):
-    return (f"SELECT double1 AS status, SUM(_sample_interval * double5) AS requests FROM {DATASET} "
+    return (f"SELECT double1 AS status, SUM(_sample_interval * double5) AS requests, "
+            f"MAX(_sample_interval * double5) AS w FROM {DATASET} "
             f"WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 's3' "
             f"AND blob6 NOT LIKE 'grant:%' GROUP BY status")
 
@@ -176,8 +178,15 @@ def error_summary(rows):
     total = sum(by.values())
     s5xx = sum(n for s, n in by.items() if 500 <= s < 600)
     s503 = by.get(503, 0.0)
-    rate = (lambda n: n / total) if total else (lambda n: None)
-    return {"requests": round(total), "5xx": round(s5xx), "503": round(s503), "non503_5xx": round(s5xx - s503),
+    # The count of sampled requests is an estimate. Rates divide by its
+    # lower bound (three standard deviations, as if every point had the
+    # heaviest weight), never less than the 5xx themselves: those always
+    # have their own point.
+    wmax = max((float(r.get("w") or 1) for r in rows), default=1.0)
+    low = max(total - 3 * math.sqrt(total * max(wmax - 1, 0)), s5xx)
+    rate = (lambda n: n / low) if low else (lambda n: None)
+    return {"requests": round(total), "requests_low": low, "5xx": round(s5xx), "503": round(s503),
+            "non503_5xx": round(s5xx - s503),
             "non503_5xx_rate": rate(s5xx - s503), "rate_503": rate(s503),
             "5xx_by_status": {str(s): round(n) for s, n in sorted(by.items()) if 500 <= s < 600}}
 
@@ -189,11 +198,13 @@ def throughput_summary(rows, seconds):
             "peak_hour_mib_s": max(hours) / 3600 / MIB if hours else 0.0}
 
 
-def runtime_summary(data, public_requests):
+def runtime_summary(data, public_low):
     """Workers Analytics for every invocation: runtime outcomes, and the
     5xx of HTTP ones (admin and sub-requests included). The rates divide
     those by the public S3 requests, so internal traffic cannot dilute a
-    5xx the Rust Worker never recorded; the result can only overstate."""
+    5xx the Rust Worker never recorded; the result can only overstate.
+    `public_low` is the lower bound of the public requests; a 5xx with no
+    request point (a total wrapper outage) still counts as a request."""
     groups = data["viewer"]["accounts"][0]["workersInvocationsAdaptive"] if data["viewer"]["accounts"] else []
     by, http = {}, {}
     for g in groups:
@@ -206,8 +217,8 @@ def runtime_summary(data, public_requests):
     s503 = http.get(503, 0)
     return {"invocations": sum(by.values()), "not_success": {k: v for k, v in sorted(by.items()) if k != "success"},
             "http_requests": total, "http_5xx_by_status": {str(c): n for c, n in sorted(http.items()) if 500 <= c < 600},
-            "non503_5xx_rate": (s5xx - s503) / public_requests if public_requests else None,
-            "rate_503": s503 / public_requests if public_requests else None}
+            "non503_5xx_rate": (s5xx - s503) / max(public_low, s5xx) if max(public_low, s5xx) else None,
+            "rate_503": s503 / max(public_low, s5xx) if max(public_low, s5xx) else None}
 
 
 def rate_verdict(rates, target, complete=True):
@@ -262,7 +273,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
     try:
         rep["runtime"] = runtime_summary(graphql(tok, RUNTIME_GQL, {"a": acct, "s": start.isoformat(),
                                                                     "e": end.isoformat(), "n": SCRIPT}),
-                                         rep["errors"]["requests"])
+                                         rep["errors"]["requests_low"])
     except Exception as e:  # noqa: BLE001 - reported, not fatal
         rep["runtime"] = {"error": type(e).__name__}
     rep["tenants"] = None
@@ -291,9 +302,9 @@ def markdown(rep, top=8):
                  f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")
     h = lat["HEAD"]["all"]
     lines.append(f"- HEAD p50/p95 all colos: {fmt_ms(h['p50_ms'])}/{fmt_ms(h['p95_ms'])} ms (n={h['points']})")
-    lines.append(f"- non-503 5xx: {err['non503_5xx']}/{err['requests']} = {fmt_pct(err['non503_5xx_rate'])} "
+    lines.append(f"- non-503 5xx: {err['non503_5xx']}/{err['requests_low']:.0f} = {fmt_pct(err['non503_5xx_rate'])} "
                  f"vs <= 0.01%: {v['non503_5xx_rate']} (5xx by status {err['5xx_by_status'] or 'none'})")
-    lines.append(f"- 503: {err['503']}/{err['requests']} = {fmt_pct(err['rate_503'])} vs <= 0.1%: {v['rate_503']}")
+    lines.append(f"- 503: {err['503']}/{err['requests_low']:.0f} = {fmt_pct(err['rate_503'])} vs <= 0.1%: {v['rate_503']}")
     rt = rep.get("runtime") or {}
     if "error" in rt:
         lines.append(f"- Workers Analytics: unavailable ({rt['error']}); rates above are Analytics Engine only")

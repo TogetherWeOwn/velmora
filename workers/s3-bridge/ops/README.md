@@ -2694,9 +2694,10 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   client's round trip to the colo. ENAM is a fixed list of colo codes.
   Points carry no S3 operation, so GET includes bucket listings.
 - Points carry no cache tier either. Warm GET p95 is a range. `cold`
-  points are counted over the window widened by an hour on both sides,
-  as a run is recorded when its read ends, so a day can be read only
-  from 01:00 UTC the next day. Each cold run could sit behind a sampled
+  points are counted over the window widened by six hours on both
+  sides, as a run is recorded when its read ends, so a day can be read
+  only from 06:00 UTC the next day. A GET whose cold read starts more
+  than six hours after its response head is not covered. Each cold run could sit behind a sampled
   point, so it drops the heaviest point weight: from the slow end for
   the low figure, from the fast end for the high one.
   Only a high figure within the target passes, only a low figure above
@@ -2704,7 +2705,9 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   hits the row cap gets `TRUNCATED`, not a verdict.
 - 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
   latency points; the report gives the count.
-- Error rates leave refused fan-out children out of the denominator.
+- Error rates leave refused fan-out children out of the denominator,
+  and divide by a lower bound of the sampled request count (three
+  standard deviations), never below the 5xx count.
   A 500 the JavaScript entry answers after a Rust throw has no point, so
   the 5xx of all HTTP invocations in Workers Analytics (admin and
   sub-requests included) are also divided by the public requests, and
