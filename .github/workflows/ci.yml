@@ -1294,8 +1294,11 @@ jobs:
           if mgmt not in ("", "on", "off"):
               sys.exit("VELMORA_MGMT_ENTRY must be unset, on or off")
           quotas = os.environ.get("VELMORA_TENANT_QUOTAS", "")
-          if quotas not in ("", "off", "on"):
-              sys.exit("VELMORA_TENANT_QUOTAS must be unset, on or off")
+          cohort = re.fullmatch(r"from:([1-9][0-9]{0,15})", quotas)
+          if quotas not in ("", "off", "on") and (
+              cohort is None or int(cohort[1]) > (1 << 53) - 1
+          ):
+              sys.exit("VELMORA_TENANT_QUOTAS must be unset, off, on or from:<Unix milliseconds>")
           presign = os.environ.get("VELMORA_MGMT_OBJECTS_PRESIGN", "")
           if presign not in ("", "false", "true"):
               sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN must be unset, false or true")
@@ -1461,7 +1464,7 @@ jobs:
               sys.exit("the generated config does not carry the management entry setting that was asked for")
           if prod_vars.get("TENANT_QUOTAS") != (quotas or None):
               sys.exit("the generated config does not carry the tenant quota setting that was asked for")
-          if quotas == "on":
+          if quotas == "on" or cohort is not None:
               storage_limit = prod_vars.get("TENANT_STORAGE_LIMIT_BYTES")
               if (catalog_backend != "pg" or mgmt != "on" or not isinstance(storage_limit, str)
                       or not re.fullmatch(r"[0-9]{1,16}", storage_limit)
