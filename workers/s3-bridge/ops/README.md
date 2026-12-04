@@ -2641,9 +2641,12 @@ traffic.
 `COLD_FILL` decides when a GET that reads a released extent from Usenet
 writes it to CACHE. Unset or `reread` caches it only if the extent's
 `last_read_at` is under 24 hours old. Release seeds that stamp from the
-creation time. Otherwise the GET serves the ciphertext the cold reader
-already checked against the extent's SHA-256, authenticates every chunk
-it serves, and stamps the read, so a re-read within 24 hours fills.
+creation time for eviction order. For extents under 1 MiB, the first
+actual read replaces that creation stamp and a subsequent cold read can
+promote the extent. When the read skips promotion, the GET serves from
+the ciphertext the cold reader checked against the extent's SHA-256,
+authenticates every chunk it serves, and stamps the read, so a re-read
+within 24 hours fills.
 Such a read skips the fill PUT and its readback GET. Any CACHE probes
 the GET made before reading Usenet are charged as for any cold read.
 `always` restores

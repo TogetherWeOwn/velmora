@@ -2,8 +2,8 @@
 //!
 //! HEAD answers from the catalogue alone. GET serves each extent from the
 //! R2 cache or safety copy. On a miss, it verifies the Usenet ciphertext,
-//! waits for a confirmed R2 write, then reads the requested span from
-//! R2. Only plaintext whose sealed chunks authenticated is returned.
+//! then serves it directly or fills R2 and reads back the requested span.
+//! Only plaintext whose sealed chunks authenticated is returned.
 //! A read stamps the extent's
 //! `last_read_at`, at most once an hour: the hot-tier eviction order.
 
@@ -42,6 +42,9 @@ use crate::types::{
 /// Least time between two `last_read_at` writes for one extent. The
 /// eviction order only needs to be this fine.
 pub const READ_STAMP_MS: i64 = 3_600_000;
+/// A second provider fetch is bounded to one small extent when the first
+/// cold read skips promotion based on a creation-only stamp.
+const SMALL_EXTENT_BYTES: u64 = 1024 * 1024;
 const HIT_FLUSH_MS: i64 = 15 * 60 * 1_000;
 // Bound the unflushed traffic when a busy isolate is retired before the
 // time gate. Sparse traffic can still lose its last best-effort batch.
@@ -144,7 +147,7 @@ fn remembered(now: UnixMs, extent: &ExtentId, from_cache: bool, copies: Option<R
 /// whatever this isolate remembers, since only the stamp counts it.
 async fn stamp_read<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
-    extent: &ExtentId,
+    extent: &ExtentRow,
     from_cache: bool,
     copies: Option<R2Copies>,
 ) where
@@ -159,13 +162,23 @@ async fn stamp_read<C, B, N, J, K, T>(
         return;
     }
     let now = bridge.clock.now();
-    if remembered(now, extent, from_cache, copies) {
+    if remembered(now, &extent.id, from_cache, copies) {
         return;
     }
+    // Let a small extent's first read replace the creation seed even
+    // within the first hour. A concurrent read's newer stamp still wins.
+    let min_gap_ms = if extent.plain_size < SMALL_EXTENT_BYTES {
+        READ_STAMP_MS.min(now.0.saturating_sub(extent.created_at.0).max(0))
+    } else {
+        READ_STAMP_MS
+    };
     let stamped = bridge
         .catalog
-        .touch_read(extent, now, READ_STAMP_MS, from_cache);
+        .touch_read(&extent.id, now, min_gap_ms, from_cache);
     if let Ok(at) = stamped.await {
+        if small_creation_seed(extent, at) {
+            return;
+        }
         // Another isolate may have stamped it: remember the stamp the
         // catalogue holds, not the time of this read.
         STAMPED.with(|memo| {
@@ -173,17 +186,22 @@ async fn stamp_read<C, B, N, J, K, T>(
             if memo.len() >= STAMP_MEMO {
                 memo.clear();
             }
-            memo.insert(extent.as_str().to_owned(), at.0);
+            memo.insert(extent.id.as_str().to_owned(), at.0);
         });
     }
 }
 
+fn small_creation_seed(extent: &ExtentRow, at: UnixMs) -> bool {
+    extent.plain_size < SMALL_EXTENT_BYTES && at == extent.created_at
+}
+
 /// Whether a verified cold read of `extent` is written to R2. Under
 /// [`ColdFill::Reread`] a released extent is cached only if it was read
-/// within [`COLD_FILL_REREAD_MS`] (release seeds the stamp from creation),
-/// so a one-time read costs no R2 write and readback. An extent that is
-/// not released, or is no longer releasable (the fill is its safety
-/// copy), always fills, as does one whose stamp cannot be read.
+/// within [`COLD_FILL_REREAD_MS`]. For small extents the creation time
+/// seeded at release only sets eviction order and does not count as a
+/// read. An extent that is not released, or is no longer releasable (the
+/// fill is its safety copy), always fills, as does one whose stamp cannot
+/// be read.
 async fn admit_fill<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
 where
     C: Catalog,
@@ -205,7 +223,9 @@ where
         bridge.catalog.last_read_at(&extent.id),
     );
     match stamp.await {
-        Some(Ok(Some(at))) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
+        Some(Ok(Some(at))) => {
+            !small_creation_seed(extent, at) && bridge.clock.now().within(at, COLD_FILL_REREAD_MS)
+        }
         Some(Ok(None)) => false,
         Some(Err(_)) | None => true,
     }
@@ -698,7 +718,7 @@ fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copi
             let Some(at) = extent.last_read_at else {
                 continue;
             };
-            if !stamped_recently(now, at.0) {
+            if small_creation_seed(&extent.row, at) || !stamped_recently(now, at.0) {
                 continue;
             }
             if memo.len() >= STAMP_MEMO {
@@ -1893,7 +1913,6 @@ where
             return Err(ReadFail::Unavailable(Fault::named("ExtentMissing")));
         }
         let bridge = self.bridge;
-        let extent = &piece.extent;
         let spent = Rc::clone(&self.spent);
         let all = span.len + piece.len;
         let room = Rc::clone(&self.room);
@@ -1905,7 +1924,7 @@ where
         let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
         if !self.no_cold_fill {
-            self.wait(stamp_read(bridge, &extent.id, from_cache, piece.copies))
+            self.wait(stamp_read(bridge, &piece.extent, from_cache, piece.copies))
                 .await;
         }
         Ok(held)
@@ -2120,7 +2139,7 @@ where
         let stamp = bounded(
             bridge.budget.sleeper(),
             ADMIT_WAIT_MS,
-            stamp_read(bridge, &extent.id, false, piece.copies),
+            stamp_read(bridge, extent, false, piece.copies),
         );
         self.wait(stamp).await;
         Ok(Prepared::Cold(held))
@@ -2258,7 +2277,7 @@ where
                             let item = retain(&room, work, plain)
                                 .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                             self.read_turn = None;
-                            stamp_read(bridge, &extent.id, true, piece.copies).await;
+                            stamp_read(bridge, extent, true, piece.copies).await;
                             return Ok(Prepared::Warm(item));
                         }
                         work
