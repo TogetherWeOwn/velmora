@@ -92,10 +92,13 @@ paths and S3 subrequest paths, including object keys.
    protected staging evidence, the currently active version for rollback,
    and independent production release approval.
 2. Set `CONSOLE_RELEASE_SHA` in the protected, main-only `production`
-   GitHub environment to the approved current main SHA. Dispatch
+   GitHub environment to the approved current main SHA. Provision a
+   short-lived Access session for a console smoke identity in the
+   environment secret `CONSOLE_SMOKE_ACCESS_JWT`, using that session's
+   `CF_Authorization` cookie value. Dispatch
    `console-deploy` on main with that same SHA as `production_sha`.
    The workflow reruns staging and checks exact-main CI and Gitleaks
-   before promoting. Clear the authorization after the attempt.
+   before promoting. Clear the authorization and smoke secret after the attempt.
 3. Check the workflow's version and Access smoke readback. Watch production
    errors and health for at least 30 minutes. Use the previous version for
    rollback on regression. The workflow automatically rolls it back if
@@ -104,9 +107,11 @@ paths and S3 subrequest paths, including object keys.
 Production expects an existing `velmora-console` Worker on its custom
 domain behind Access. Its Access settings, S3 host and credentials
 (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned
-on that Worker. Production promotion preserves those bindings and checks
-the existing Access redirect before and after deployment. Workers Logs
-and Traces are disabled in both environments.
+on that Worker. Production promotion preserves those bindings. The smoke
+checks the anonymous Access redirect, an authenticated session response,
+and an authenticated static asset before and after deployment. It does
+not issue an S3 operation. Workers Logs and Traces are disabled in both
+environments.
 
 ## Tests
 

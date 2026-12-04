@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -28,6 +29,14 @@ class DeployError(Exception):
 def require(condition, message):
     if not condition:
         raise DeployError(message)
+
+
+def interrupted(signum, _frame):
+    # Let cleanup run after the first interrupt, even if the runner sends both
+    # SIGINT and SIGTERM. The hourly sweep covers hard termination.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise DeployError(f"Deploy interrupted by signal {signum}.")
 
 
 def cloudflare(path, method="GET", missing_ok=False):
@@ -55,9 +64,11 @@ def cloudflare(path, method="GET", missing_ok=False):
 def wrangler(*args, output_type=None):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
+        environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
+        environment.pop("CONSOLE_SMOKE_ACCESS_JWT", None)
         result = subprocess.run(
             [str(WRANGLER), *args, "--config", str(APP / "wrangler.toml")],
-            env={**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"},
+            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -89,9 +100,9 @@ def active_version(script):
     return str(UUID(versions[0]["version_id"]))
 
 
-def probe(hostname, path):
+def probe(hostname, path, headers=None):
     with closing(http.client.HTTPSConnection(hostname, timeout=10)) as connection:
-        connection.request("GET", path)
+        connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
         return response.status, response.headers, response.read(32)
 
@@ -145,7 +156,7 @@ def stage():
         require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
         print(f"Cleanup verified for {name}.", flush=True)
 
-    print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} at https://{hostname}.")
+    print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} on {name} (workers.dev).")
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
 
 
@@ -170,13 +181,24 @@ def production():
     require(len(domains) == 1, "Expected one existing production custom domain.")
     access_team = bindings["ACCESS_TEAM_DOMAIN"]["text"]
     require(re.fullmatch(r"[a-z0-9-]+\.cloudflareaccess\.com", access_team), "Invalid Access team domain.")
+    jwt = os.environ.get("CONSOLE_SMOKE_ACCESS_JWT", "")
+    require(len(jwt) <= 16384 and re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", jwt, re.ASCII),
+            "A current Access session for the console smoke is required.")
+    cookie = {"Cookie": f"CF_Authorization={jwt}"}
 
-    def access_redirect():
-        status, headers, _ = probe(domains[0], "/")
+    def production_smoke():
+        hostname = domains[0]
+        status, headers, _ = probe(hostname, "/")
         redirect = urlsplit(headers.get("Location", ""))
-        return status == 302 and redirect.scheme == "https" and redirect.hostname == access_team
+        if status != 302 or redirect.scheme != "https" or redirect.hostname != access_team:
+            return False
+        for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript")):
+            status, headers, body = probe(hostname, path, cookie)
+            if status != 200 or content_type not in headers.get("Content-Type", "") or not body:
+                return False
+        return True
 
-    wait_for_smoke(access_redirect)
+    wait_for_smoke(production_smoke)
     print(f"Previous production version: {previous}.", flush=True)
     version = wrangler("versions", "upload", "--env", "", "--keep-vars", output_type="version-upload")
     require(active_version(script) == previous, "Production changed while uploading the release.")
@@ -190,22 +212,33 @@ def production():
             "Production bindings changed during promotion.",
         )
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
-        wait_for_smoke(access_redirect)
-    except (DeployError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-        if active_version(script) == version:
+        wait_for_smoke(production_smoke)
+    except Exception as error:
+        # Any failure to verify the promoted build requires rollback if it is
+        # still active. Never roll back a version deployed by another writer.
+        try:
+            current = active_version(script)
+        except Exception:
+            raise DeployError("Unable to confirm the active version for automatic rollback.") from error
+        if current == version:
             wrangler("rollback", previous, "--env", "", "--yes", "--message", "Protected console deploy failed verification")
             require(active_version(script) == previous, "Automatic rollback did not restore the previous version.")
             print(f"Restored production version {previous}.", flush=True)
+            wait_for_smoke(production_smoke)
+        elif current != previous:
+            raise DeployError("A different production version is active. Automatic rollback stopped.") from error
         raise
-    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Access smoke passed and telemetry is off.")
+    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated smoke passed and telemetry is off.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=("staging", "production"))
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
     try:
         {"staging": stage, "production": production}[parser.parse_args().target]()
     except DeployError as error:
         raise SystemExit(str(error)) from None
-    except (OSError, KeyError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
+    except Exception:
         raise SystemExit("Deploy could not verify the provider response or complete the command.") from None
