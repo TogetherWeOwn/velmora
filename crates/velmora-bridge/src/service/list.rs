@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use super::common::{authenticate_observed, from_proto, internal, s3_error};
 use crate::config::Maintenance;
 use crate::crypto::list_token_key;
-use crate::metrics::RequestObservation;
+use crate::metrics::{FailureStage, Fault, RequestObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{ListQuery, S3Request, S3Response};
 
@@ -119,7 +119,10 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let mut page = match version {
         Some(b"2") => ListObjectsV2::parse(&authed.target, &token_key[..]),
         None => ListObjectsV2::parse_v1(&authed.target),
-        Some(_) => return Err(S3Response::not_implemented()),
+        Some(_) => {
+            observed.mark_fault(FailureStage::Plan, Fault::named("UnsupportedListType"));
+            return Err(S3Response::not_implemented());
+        }
     }
     .map_err(s3_error)?;
 

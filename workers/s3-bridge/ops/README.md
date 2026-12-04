@@ -2541,6 +2541,10 @@ series when counting requests. The error point uses these fields:
 | `blob9` | Redacted provider code, if available |
 | `blob10` | `legacy`, `smoke`, one of 16 shared `managed_*` buckets, or `unattributed` |
 
+For 501s, `blob8` can identify a known unsupported S3 subresource, header
+feature or listing type. Other handler responses may only carry the
+`NotImplemented` class and their operation.
+
 The tenant bucket comes only from the verified S3 principal. Each managed
 bucket groups multiple possible tenant IDs and contains no ID or full hash.
 Errors without a verified principal, including failures before authentication

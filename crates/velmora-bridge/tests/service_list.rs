@@ -2,7 +2,10 @@
 
 mod service_support;
 
+use std::rc::Rc;
+
 use service_support::*;
+use velmora_bridge::metrics::RequestObservation;
 use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-list";
@@ -365,16 +368,28 @@ async fn only_list_objects_v1_and_v2_are_served() {
     rig.call(&signer, Method::Get, "/bkt-list", &[], &[], b"")
         .await
         .expect(200);
-    rig.call(
-        &signer,
-        Method::Get,
-        "/bkt-list",
-        &[("list-type", "1")],
-        &[],
-        b"",
-    )
-    .await
-    .expect_error(501, "NotImplemented");
+    for (query, headers, fields) in [
+        (
+            &[("list-type", "1")][..],
+            &[][..],
+            "stage=plan err=UnsupportedListType code=-",
+        ),
+        (
+            &[][..],
+            &[("x-amz-unsupported-fixture", "private-value")][..],
+            "stage=auth err=UnsupportedHeader code=-",
+        ),
+    ] {
+        let req = signer.sign(rig.now(), Method::Get, "/bkt-list", query, headers, vec![]);
+        let mut observed = RequestObservation::default();
+        let resp = Rc::clone(&rig.bridge)
+            .handle_observed(req.into_request(), &mut observed)
+            .await;
+        Resp::collect(resp)
+            .await
+            .expect_error(501, "NotImplemented");
+        assert_eq!(observed.log_fields(), fields);
+    }
     let resp = list(&rig, &signer, BUCKET, &[("max-keys", "many")]).await;
     assert_eq!(resp.status, 400);
 }
