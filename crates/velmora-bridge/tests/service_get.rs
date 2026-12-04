@@ -2372,6 +2372,75 @@ async fn a_cold_body_without_room_beside_the_cache_write_reads_one_extent_at_a_t
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_prefetched_fill_overlaps_the_following_fetch_when_the_reader_is_ready() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(100, 300_000),
+                pattern(101, 300_000),
+                pattern(102, 300_000),
+                pattern(103, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+            for extent in &extents {
+                count_copies(rig, extent, false, false).await;
+            }
+            let third = rig
+                .bridge
+                .catalog
+                .stored_plan(&extents[2].id)
+                .await
+                .unwrap()
+                .rows
+                .remove(0)
+                .message_id;
+            let third_requested = Rc::new(Cell::new(false));
+            nntp_support::before_body({
+                let requested = Rc::clone(&third_requested);
+                move |_, id| {
+                    if id.trim_matches(['<', '>']) == third.trim_matches(['<', '>']) {
+                        requested.set(true);
+                    }
+                    None
+                }
+            });
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let puts = cache.puts.borrow().len();
+            let previous: Vec<_> = extents.iter().map(|extent| r2_ops(rig, extent)).collect();
+
+            let expect_overlap = async {
+                eventually("the second fill is held", || cache.held.get()).await;
+                eventually("the third extent is fetched beside the second fill", || {
+                    third_requested.get()
+                })
+                .await;
+                assert!(!cached(rig, &extents[1]));
+                assert!(!cached(rig, &extents[2]));
+                assert!(rig.bridge.budget.in_use() <= rig.bridge.budget.capacity());
+                *cache.hold_put_prefix.borrow_mut() = None;
+            };
+            let (response, ()) =
+                futures_util::future::join(get(rig, &cold.signer, "multi", &[]), expect_overlap)
+                    .await;
+            assert!(response.expect(200).body == parts.concat());
+            assert_eq!(cache.puts.borrow().len(), puts + extents.len());
+            for (extent, (cache_before, safety_before, _)) in extents.iter().zip(previous) {
+                let (cache_after, safety_after, _) = r2_ops(rig, extent);
+                assert_eq!(
+                    (cache_after, safety_after),
+                    (cache_before + 1, safety_before)
+                );
+            }
+            assert_eq!(rig.bridge.budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
 /// A later extent that Usenet does not have ends the body with an error
 /// after the bytes before it. What was read is in the cache, and the
 /// connections are ended before the error is handed over.

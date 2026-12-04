@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures_util::future::{maybe_done, poll_fn, select, Either, FutureExt, LocalBoxFuture};
+use futures_util::future::{poll_fn, select, Either, FutureExt, LocalBoxFuture};
 use futures_util::stream::{self, Stream, StreamExt};
 use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 
@@ -1033,7 +1033,7 @@ type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
-    /// Read from Usenet and served without an R2 fill.
+    /// Read from Usenet and ready to serve.
     Cold((Vec<u8>, Charge)),
     Fill(LocalBoxFuture<'a, Item>),
 }
@@ -1269,7 +1269,7 @@ async fn relay<C, B, N, J, K, T>(
     // again when the reader asks, and the body runs ahead again once
     // the reader asks for a piece soon after it took the one before.
     let mut eager = can_run_ahead;
-    let mut prefetched: Option<Prefetched> = None;
+    let mut prefetched: Option<Prefetched<'_>> = None;
     for (at, piece) in todo.iter().enumerate() {
         // A piece taken back after a client stall is still the same read.
         let mut first_eligible_at = None;
@@ -1282,45 +1282,53 @@ async fn relay<C, B, N, J, K, T>(
                 out.wanted().await;
             }
             cold.mid = at > 0;
-            let (item, from_usenet) = if let Some(prefetched) = prefetched.take() {
+            let was_prefetched = prefetched.is_some();
+            let prepared = if let Some(prefetched) = prefetched.take() {
                 first_eligible_at = Some(prefetched.first_eligible_at);
-                (prefetched.item, prefetched.from_usenet)
+                prefetched.prepared
             } else {
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
-                match cold.prepare(&bucket, piece, first).await {
-                    Ok(Prepared::Warm(held)) => (Ok(held), false),
-                    Ok(Prepared::Cold(held)) => {
-                        read_from_usenet = true;
-                        (Ok(held), true)
-                    }
-                    Ok(Prepared::Fill(fill)) => {
-                        read_from_usenet = true;
-                        match (timer, todo.get(at + 1)) {
-                            (Some(sleep), Some(next)) if eager && cold.can_prefetch(next) => {
-                                match Box::pin(send_cold_with_prefetch(
-                                    &mut cold, &bucket, &out, fill, next, sleep,
-                                ))
-                                .await
-                                {
-                                    PairResult::Sent(next) => {
-                                        prefetched = Some(next);
-                                        break;
-                                    }
-                                    PairResult::Stalled => {
-                                        download::stalled_piece();
-                                        eager = false;
-                                        continue;
-                                    }
-                                    PairResult::Failed(error) => {
-                                        (cold.after_fill(&bucket, piece, error).await, true)
-                                    }
+                cold.prepare(&bucket, piece, first).await
+            };
+            let (item, from_usenet) = match prepared {
+                Ok(Prepared::Warm(held)) => (Ok(held), false),
+                Ok(Prepared::Cold(held)) => (Ok(held), true),
+                Ok(Prepared::Fill(fill)) => {
+                    read_from_usenet = true;
+                    match (timer, &todo[at + 1..]) {
+                        (Some(sleep), [next, rest @ ..])
+                            if eager
+                                && piece.extent.id != next.extent.id
+                                && cold.can_prefetch(next) =>
+                        {
+                            let next = ReadAhead {
+                                piece: next,
+                                last: rest.is_empty(),
+                                wait_for_reader: was_prefetched,
+                            };
+                            match Box::pin(send_cold_with_prefetch(
+                                &mut cold, &bucket, &out, fill, next, sleep,
+                            ))
+                            .await
+                            {
+                                PairResult::Sent(next) => {
+                                    prefetched = next;
+                                    break;
+                                }
+                                PairResult::Stalled => {
+                                    download::stalled_piece();
+                                    eager = false;
+                                    continue;
+                                }
+                                PairResult::Failed(error) => {
+                                    (cold.after_fill(&bucket, piece, error).await, true)
                                 }
                             }
-                            _ => (cold.settle(&bucket, piece, fill).await, true),
                         }
+                        _ => (cold.settle(&bucket, piece, fill).await, true),
                     }
-                    Err(error) => (Err(error), false),
                 }
+                Err(error) => (Err(error), false),
             };
             let failed = item.is_err();
             // A warm retry of a previously cold piece is still the same miss.
@@ -1389,29 +1397,35 @@ async fn relay<C, B, N, J, K, T>(
     }
 }
 
-struct Prefetched {
-    item: Item,
-    from_usenet: bool,
+struct Prefetched<'a> {
+    prepared: core::result::Result<Prepared<'a>, ReadFail>,
     first_eligible_at: UnixMs,
 }
 
-enum PairResult {
-    Sent(Prefetched),
+enum PairResult<'a> {
+    Sent(Option<Prefetched<'a>>),
     Stalled,
     Failed(ReadFail),
 }
 
-/// Overlaps the first fill and readback with one following piece. Only
-/// the first result is allowed into the body until its client takes it.
-async fn send_cold_with_prefetch<'b, C, B, N, J, K, T>(
+struct ReadAhead<'a> {
+    piece: &'a Piece,
+    last: bool,
+    wait_for_reader: bool,
+}
+
+/// Overlaps the fill and readback with preparing the next piece. Return
+/// its fill to the relay if there is another fetch to overlap with it.
+async fn send_cold_with_prefetch<'b, 'p, C, B, N, J, K, T>(
     cold: &mut Cold<'b, C, B, N, J, K, T>,
-    bucket: &Bucket,
+    bucket: &'p Bucket,
     out: &Out<(Item, u64)>,
     fill: LocalBoxFuture<'_, Item>,
-    next_piece: &Piece,
+    next: ReadAhead<'p>,
     sleep: &Sleeper,
-) -> PairResult
+) -> PairResult<'p>
 where
+    'b: 'p,
     C: Catalog,
     B: BlobStore,
     N: NntpConnector,
@@ -1421,51 +1435,60 @@ where
 {
     let bridge = cold.bridge;
     let spent = Rc::clone(&cold.spent);
-    let first_eligible_at = bridge.clock.now();
-    let mut ahead = core::pin::pin!(maybe_done(async {
-        cold.mid = true;
-        let prepared = cold.prepare(bucket, next_piece, first_eligible_at).await;
-        // Only a fill keeps its connections watched (`settle`), and leaves
-        // them for the next extent. A read served without one, or one that
-        // failed, has nothing watching them while the piece before is
-        // filled and sent: they end now, before they outlive their permits.
-        let (item, from_usenet) = match prepared {
-            Ok(Prepared::Warm(held)) => (Ok(held), false),
-            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
-            Ok(Prepared::Cold(held)) => {
-                cold.hang_up().await;
-                (Ok(held), true)
+    let started = Cell::new(false);
+    let mut current = core::pin::pin!(async {
+        let held = fill.await?;
+        let send = out.send_within((Ok(held), 0), sleep(PIECE_WAIT_MS));
+        Ok(Spent::time(&bridge.clock, &spent.send, send).await)
+    });
+    let prepared = {
+        let ahead = core::pin::pin!(async {
+            // While the client is still busy with the previous piece, a
+            // prefetched fill is already as far ahead as it may go.
+            if next.wait_for_reader && !out.is_wanted() {
+                cold.wait(out.wanted()).await;
+                if !cold.can_prefetch(next.piece) {
+                    return None;
+                }
             }
-            Err(error) => {
+            started.set(true);
+            let first_eligible_at = bridge.clock.now();
+            cold.mid = true;
+            let prepared = cold.prepare(bucket, next.piece, first_eligible_at).await;
+            let prepared = match prepared {
+                // There is no following fetch to start beside the last
+                // fill, so it can run beside the preceding one.
+                Ok(Prepared::Fill(fill)) if next.last => cold
+                    .settle(bucket, next.piece, fill)
+                    .await
+                    .map(Prepared::Cold),
+                other => other,
+            };
+            if matches!(prepared, Ok(Prepared::Cold(_)) | Err(_)) {
                 cold.hang_up().await;
-                (Err(error), false)
             }
-        };
-        Prefetched {
-            item,
-            from_usenet,
-            first_eligible_at,
+            Some(Prefetched {
+                prepared,
+                first_eligible_at,
+            })
+        });
+        match select(current.as_mut(), ahead).await {
+            Either::Left((Ok(true), ahead)) if started.get() => {
+                return PairResult::Sent(ahead.await)
+            }
+            Either::Left((Ok(true), _)) => return PairResult::Sent(None),
+            Either::Left((Ok(false), _)) => return PairResult::Stalled,
+            Either::Left((Err(error), _)) => return PairResult::Failed(error),
+            Either::Right((prepared, _)) => prepared,
         }
-    }));
-    let item = match select(fill, ahead.as_mut()).await {
-        Either::Left((item, _)) => item,
-        Either::Right(((), fill)) => fill.await,
     };
-    let held = match item {
-        Ok(held) => held,
-        Err(error) => return PairResult::Failed(error),
-    };
-    let send = out.send_within((Ok(held), 0), sleep(PIECE_WAIT_MS));
-    let send = core::pin::pin!(Spent::time(&bridge.clock, &spent.send, send));
-    let sent = match select(send, ahead.as_mut()).await {
-        Either::Left((sent, _)) => sent,
-        Either::Right(((), send)) => send.await,
-    };
-    if !sent {
-        return PairResult::Stalled;
+    // The fetch already finished. Watch its open sessions while the
+    // preceding piece finishes its fill and waits for the client.
+    match cold.wait(current).await {
+        Ok(true) => PairResult::Sent(prepared),
+        Ok(false) => PairResult::Stalled,
+        Err(error) => PairResult::Failed(error),
     }
-    ahead.as_mut().await;
-    PairResult::Sent(ahead.take_output().expect("prefetch completed"))
 }
 
 /// How long a piece that was produced ahead waits for the reader of the
