@@ -9,9 +9,10 @@ Tombstones stay available to replay.
 The procedure accepts whole-object erasures in buckets that have never
 enabled S3 versioning. The catalogue must show every reference retired
 at least 31 days ago, no open upload using the extent, a cleared catalogue
-wrap, and a committed tombstone floor for each object. The planner also
-requires each store to have that exact tombstone, sealed for the same
-bucket and object name, aged at least 31 days. A wrap in an unpublished or
+wrap, and a settled key floor for each object. The planner also requires
+each store to have a current tombstone sealed for the same bucket and
+object name, aged at least 31 days. Its ID must be above the retired
+generation's and at or below the key floor. A wrap in an unpublished or
 otherwise unproved generation or segment stops the operation.
 
 1. Establish the restore and recovery-store fence for the erasure window. Confirm

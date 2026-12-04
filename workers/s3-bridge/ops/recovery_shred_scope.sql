@@ -51,7 +51,7 @@ SELECT jsonb_build_object(
     'extent_ids', (SELECT jsonb_agg(id ORDER BY id) FROM eligible),
     'retirements', (
         SELECT jsonb_agg(jsonb_build_object(
-            'generation_id', id, 'tombstone_id', floor_id, 'retired_at_ms', retired_at
+            'generation_id', id, 'floor_id', floor_id, 'retired_at_ms', retired_at
         ) ORDER BY id) FROM retired
     )
 )

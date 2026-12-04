@@ -10,6 +10,8 @@ const SOURCE: &str = "g_00000000000010000000000000000";
 const COPY: &str = "g_00000000000020000000000000000";
 const SOURCE_DELETE: &str = "g_00000000000030000000000000000";
 const COPY_DELETE: &str = "g_00000000000040000000000000000";
+const SOURCE_FLOOR: &str = "g_0000000000003ffffffffffffffff";
+const COPY_FLOOR: &str = "g_0000000000004ffffffffffffffff";
 const KEEP: &str = "g_00000000000050000000000000000";
 const NOW: i64 = 32 * 24 * 60 * 60 * 1_000;
 
@@ -27,11 +29,11 @@ impl Fixture {
             scope: Scope {
                 bucket_id: "b_fixture".into(),
                 extent_ids: ["x_target".into()].into(),
-                retirements: [(SOURCE, SOURCE_DELETE), (COPY, COPY_DELETE)]
+                retirements: [(SOURCE, SOURCE_FLOOR), (COPY, COPY_FLOOR)]
                     .into_iter()
-                    .map(|(generation_id, tombstone_id)| Retirement {
+                    .map(|(generation_id, floor_id)| Retirement {
                         generation_id: generation_id.into(),
-                        tombstone_id: tombstone_id.into(),
+                        floor_id: floor_id.into(),
                         retired_at_ms: 4,
                     })
                     .collect(),
@@ -274,9 +276,9 @@ fn refuses_orphan_target_segment_and_damaged_version() {
 #[test]
 fn refuses_wrong_or_young_tombstones() {
     let mut f = Fixture::new();
-    f.scope.retirements[0].tombstone_id = COPY_DELETE.into();
+    f.scope.retirements[0].floor_id = COPY.into();
     assert!(matches!(f.plan(), Err(Error::Coverage)));
-    f.scope.retirements[0].tombstone_id = SOURCE_DELETE.into();
+    f.scope.retirements[0].floor_id = SOURCE_FLOOR.into();
     f.scope.retirements[0].retired_at_ms = NOW;
     assert!(matches!(f.plan(), Err(Error::Coverage)));
     f.scope.retirements[0].retired_at_ms = 4;
@@ -291,6 +293,25 @@ fn refuses_wrong_or_young_tombstones() {
             bucket_id: "b_fixture".into(),
             key: "source".into(),
             deleted_at: NOW,
+        },
+    );
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+}
+
+#[test]
+fn refuses_a_tombstone_in_the_window_for_a_different_key() {
+    let mut f = Fixture::new();
+    f.remove(&[4]);
+    f.add(
+        format!("m/del/{SOURCE_DELETE}"),
+        None,
+        true,
+        &recovery::Tombstone {
+            v: 1,
+            id: SOURCE_DELETE.into(),
+            bucket_id: "b_fixture".into(),
+            key: "different".into(),
+            deleted_at: 4,
         },
     );
     assert!(matches!(f.plan(), Err(Error::Coverage)));

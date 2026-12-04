@@ -26,14 +26,15 @@ const GRACE_MS: i64 = 31 * 24 * 60 * 60 * 1_000;
 #[serde(deny_unknown_fields)]
 pub struct Retirement {
     pub generation_id: String,
-    pub tombstone_id: String,
+    pub floor_id: String,
     pub retired_at_ms: i64,
 }
 
 /// The catalogue must prove that every requested extent is past grace and
 /// has no live generation or open upload reference. The list includes
-/// each approved deleted generation, including copies, and its committed
-/// owner tombstone. An unlisted generation is never eligible.
+/// each approved retired generation, including copies, and the settled
+/// key floor. The catalogue can raise that floor above the stored
+/// tombstone's ID. An unlisted generation is never eligible.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
@@ -162,8 +163,8 @@ pub fn plan(
     let mut retirements = BTreeMap::new();
     for r in &scope.retirements {
         if !valid_generation(&r.generation_id)
-            || !valid_generation(&r.tombstone_id)
-            || r.tombstone_id <= r.generation_id
+            || !valid_generation(&r.floor_id)
+            || r.floor_id <= r.generation_id
             || !(0..=cutoff).contains(&r.retired_at_ms)
             || retirements.insert(r.generation_id.as_str(), r).is_some()
         {
@@ -302,13 +303,24 @@ fn select(
     let mut doomed = BTreeSet::new();
     let mut kept = BTreeSet::new();
     let mut wraps = 0;
+    let mut tombstones_by_key = BTreeMap::<&str, Vec<&str>>::new();
+    // The map iterates in ID order, so each key's run stays sorted.
+    for (id, key) in &tombstones {
+        tombstones_by_key.entry(key).or_default().push(id);
+    }
     for (g, children) in generations.iter().zip(&by_head) {
         if !heads.contains(versions[g.position].name.as_str()) {
             kept.extend(children.iter());
             continue;
         }
         let retired = retirements.get(g.id.as_str()).ok_or(Error::Coverage)?;
-        if g.bucket != scope.bucket_id || tombstones.get(&retired.tombstone_id) != Some(&g.key) {
+        let covering_tombstone = tombstones_by_key.get(g.key.as_str()).and_then(|ids| {
+            let first_after_generation = ids.partition_point(|id| *id <= g.id.as_str());
+            ids.get(first_after_generation)
+        });
+        if g.bucket != scope.bucket_id
+            || !covering_tombstone.is_some_and(|id| *id <= retired.floor_id.as_str())
+        {
             return Err(Error::Coverage);
         }
         wraps += g.wraps;
