@@ -2,6 +2,7 @@
 """Plan and apply an exact, fenced recovery-record purge on both stores."""
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -75,7 +76,7 @@ class Store:
 
     def download(self, row, output):
         response = self.client.get_object(**self.address(row), IfMatch=row["etag"])
-        with response["Body"] as body:
+        with closing(response["Body"]) as body:
             if response["ETag"] != row["etag"] or response["ContentLength"] != row["size"]:
                 raise ShredError("recovery version changed during staging")
             size = 0
@@ -132,12 +133,17 @@ def plan_store(store, control, args, scratch, scope):
 
 def survivors(store, evidence):
     expected = {identity(row): row for row in evidence["inventory"]}
+    names = {row["name"] for row in evidence["inventory"]}
     selected = [evidence["inventory"][i] for i in evidence["delete"]]
     allowed_absent = {identity(row) for row in selected}
     rows = store.inventory()
     live = {identity(row): row for row in rows}
+    # Writers may add new record names. The catalogue scope excludes
+    # live and open-upload references to the retired extents, so ordinary
+    # publication cannot put a target wrap in those records. A new
+    # version at any inventoried name is still a change to the proof.
     if (len(rows) != len(live)
-            or any(expected.get(ref) != row for ref, row in live.items())
+            or any(expected.get(ref) != row for ref, row in live.items() if row["name"] in names)
             or expected.keys() - live.keys() - allowed_absent):
         raise ShredError("live recovery inventory differs from the planned inventory")
     return live, selected
@@ -193,7 +199,7 @@ def run(args):
         if hashlib.sha256(args.scope.read_bytes()).hexdigest() != journal["scope_sha256"]:
             raise ShredError("the current catalogue scope differs from the planned scope")
         apply(stores, journal["evidence"])
-        print('{"verified_remaining_file_key_wraps":0}')
+        print('{"selected_versions_absent":true}')
         return
     if args.kek is None or args.active_kek is None:
         raise ShredError("planning needs an approved scope and its key ring")

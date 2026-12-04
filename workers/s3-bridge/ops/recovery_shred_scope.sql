@@ -39,7 +39,7 @@ WITH
         JOIN generations g ON g.id = r.generation_id AND g.bucket_id = r.bucket_id
         JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
         CROSS JOIN clock_cutoff cutoff
-        WHERE g.state = 'deleted' AND g.retired_at <= cutoff.ms
+        WHERE g.state IN ('superseded', 'deleted') AND g.retired_at <= cutoff.ms
           AND g.versioned = 0 AND g.delete_marker = 0
           AND f.unpublished = 0 AND f.floor_id > g.id
           AND NOT EXISTS (

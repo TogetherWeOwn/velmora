@@ -247,6 +247,22 @@ fn refuses_to_erase_when_a_live_or_unpublished_generation_also_holds_the_wrap() 
 }
 
 #[test]
+fn erases_the_superseded_source_after_a_later_delete_of_its_key() {
+    let mut f = Fixture::new();
+    let overwrite = "g_00000000000025000000000000000";
+    f.add(
+        format!("m/{overwrite}"),
+        None,
+        true,
+        &generation(overwrite, "source", "x_overwrite"),
+    );
+    let plan = f.plan().unwrap();
+    assert_eq!(plan.wraps, 3);
+    assert_eq!(plan.heads, [0, 1, 3]);
+    assert_eq!(plan.segments, [2]);
+}
+
+#[test]
 fn refuses_orphan_target_segment_and_damaged_version() {
     let mut f = Fixture::new();
     f.remove(&[3]);

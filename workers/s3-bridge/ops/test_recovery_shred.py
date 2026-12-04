@@ -1,3 +1,4 @@
+import io
 import unittest
 
 from recovery_shred import ShredError, Store, apply, identity
@@ -59,7 +60,9 @@ class TestShred(unittest.TestCase):
         source = version("m/g_source")
         copy = version("m/g_copy", "old")
         primary = FixtureStore([source])
-        offsite = FixtureStore([copy, version("m/g_surprise", "new")])
+        offsite = FixtureStore([
+            dict(copy, current=False), version("m/g_copy", "new"),
+        ])
         with self.assertRaises(ShredError):
             apply([primary, offsite], [
                 {"inventory": [source], "delete": [0]},
@@ -67,6 +70,13 @@ class TestShred(unittest.TestCase):
             ])
         self.assertEqual(primary.deleted, [])
         self.assertEqual(offsite.deleted, [])
+
+    def test_allows_new_record_names_without_deleting_them(self):
+        source = version("m/g_source")
+        live = version("m/g_surprise")
+        primary = FixtureStore([source, live])
+        apply([primary], [{"inventory": [source], "delete": [0]}])
+        self.assertEqual(primary.inventory(), [live])
 
     def test_s3_delete_uses_the_primary_validator_and_exact_offsite_version(self):
         class FakeClient:
@@ -83,6 +93,32 @@ class TestShred(unittest.TestCase):
             {"Bucket": "primary", "Key": "m/g_source", "IfMatch": '"etag"'},
             {"Bucket": "replica", "Key": "data/m/g_source", "VersionId": "old"},
         ])
+
+    def test_reads_and_closes_the_sdk_streaming_body(self):
+        class StreamingBody:
+            closed = False
+
+            def __enter__(self):
+                return object()  # The SDK context exposes the raw connection body.
+
+            def iter_chunks(self, chunk_size):
+                return iter([b"sealed ", b"record"])
+
+            def close(self):
+                self.closed = True
+
+        class FakeClient:
+            body = StreamingBody()
+
+            def get_object(self, **args):
+                return {"Body": self.body, "ETag": '"etag"', "ContentLength": 13}
+
+        client = FakeClient()
+        output = io.BytesIO()
+        row = dict(version("m/g_source", "old"), size=13)
+        Store(client, "replica", "data/", True).download(row, output)
+        self.assertEqual(output.getvalue(), b"sealed record")
+        self.assertTrue(client.body.closed)
 
 
 if __name__ == "__main__":
