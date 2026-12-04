@@ -2677,6 +2677,34 @@ not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
 
+### CX readback
+
+`ops/cx_readback.py` reads the points above for closed UTC days and
+reports against the CX targets: warm GET p95 at most 60 ms from ENAM
+colos, non-503 5xx at most 0.01% and 503 at most 0.1% of public S3
+requests. It only reads: Analytics Engine SQL, one Workers Analytics
+query for runtime-ended invocations, and, when configured, the
+`usage:read` management calls `GET /v1/tenants/{t}/usage/days`.
+
+```sh
+CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
+```
+
+- Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
+  the Worker's time to hand over the response head, without the
+  client's round trip to the colo. ENAM is a fixed list of colo codes.
+- Points carry no cache tier. Warm GET p95 is a range: the upper end
+  counts every GET, the lower end drops as many requests from the slow
+  end as there were `cold` points. Only an upper end within the target
+  passes; a lower end within it alone is `INCONCLUSIVE`.
+- 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
+  latency points; the report gives the count.
+- Analytics Engine carries no tenant. Per-tenant MiB/s is daily
+  downloaded bytes from the usage ledger divided by the day, read only
+  when `VELMORA_MGMT_URL`, `VELMORA_USAGE_TOKEN` and
+  `VELMORA_USAGE_TENANTS` are set. Tenants print as their last four
+  characters.
+
 ## Looking up a request by its ID
 
 Every S3 answer carries `x-amz-request-id` and `x-amz-id-2`, both set to the
