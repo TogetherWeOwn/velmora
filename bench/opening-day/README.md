@@ -80,10 +80,7 @@ Run these on dedicated sandbox accounts outside the load cohort and record each 
   Divide non-503 5xx by all attempts in the same measurement window. Count transport errors, unexpected
   4xx, and 503 responses without both `SlowDown` and a positive `Retry-After` separately.
 - This run reports the largest account's accepted upload-byte share in every hold minute.
-  For a fairness verdict, repeat an overload segment with one tenant using several distinct
-  keys and the other tenants continuing to submit uploads. Compare shares of accepted bytes
-  and admissions in minutes when other tenants are waiting, using server-side wait evidence.
-  An uncongested byte share alone gives no fairness verdict.
+  Use the multi-key drill below to measure tenant admissions under overload.
 
 For saturation, align UTC load-generator timestamps with one-minute staging telemetry for:
 
@@ -101,6 +98,46 @@ capacity result is inconclusive. Capture a clean rerun after any fix. For the re
 restore a staging-only synthetic snapshot into a fresh isolated target and read back and
 hash the same small and multipart fixtures, including a download after discarding the isolated
 hot-cache copy.
+
+## Multi-key tenant fairness
+
+Use a separate synthetic-only S3 stack and a mode-0600 manifest with an `origin` and a
+`tenants` array. Each entry has a `bucket` and a `keys` array of `{ "key_id": "...",
+"secret": "..." }` objects. Provision one tenant with two to four keys and two to four
+other tenants with one key each. Verify in the staging catalogue that each bucket and
+its keys belong to the same tenant, with distinct owners across buckets. Use disposable
+buckets that have never been versioned, and restrict each key to its fixture bucket.
+For a rehearsal, the fairness actions also accept an explicit `127.0.0.1` origin with
+a port and an isolated local Worker stack.
+
+```sh
+umask 077
+origin=https://s3-staging.example.invalid
+run_id=fairness-20260104
+python3 bench/opening-day/run.py fairness --fixtures ./fairness.json \
+  --staging-origin "$origin" --run-id "$run_id" --receipt "./$run_id.jsonl"
+```
+
+Set a bounded bottleneck on the synthetic stack and collect server-side wait telemetry
+for it. The runner seeds and verifies each key, then offers twelve bursts with one
+simultaneous PUT per key and SDK retries disabled. The default payload is 1 MiB.
+`--put-mib` accepts 1 through 4, for a maximum of 96 measured PUTs and 384 MiB offered.
+The runner reads back every acknowledged PUT after the bursts and checks byte length
+and SHA-256.
+
+A measured burst counts as contended when all keys have overlapping PUTs and at least
+one receives `503 SlowDown` with a positive integer `Retry-After`. The receipt includes
+request IDs when available to correlate those refusals with server-side waits. The
+summary compares each tenant's offers, admissions, accepted bytes, admission rate and
+share of admissions across those bursts. The command succeeds when it observes
+contention, every tenant makes progress under contention, every measured PUT is either
+acknowledged or correctly throttled, all acknowledged bytes verify, and teardown passes.
+Use the admission shares to assess imbalance before drawing a fairness conclusion.
+
+The receipt records the empty object and multipart listings for the run prefix in
+each bucket. If the run is killed or teardown fails, repeat with `fairness-cleanup`
+and the original fixtures, origin and run ID. Remove the fixture keys and isolated
+resources after recording the results.
 
 ## Capacity runs
 
