@@ -1391,6 +1391,40 @@ else: the objects are ordinary generations, which it reads, posts,
 verifies and replays. It answers `EntityTooLarge` to a new PutObject
 above one extent.
 
+## Full R2 garbage collection
+
+`GET /_admin/gc-dry-run` on the admin host uses the regular admin bearer
+and reports the full collector's next page while `GC_MODE` is `off`,
+`disposable`, or `full`. It reads the catalogue and R2 without changing
+either. Follow `next` as `?after=<cursor>` until it is `null`. Record
+`gc_mode`, `scanned`, and `cutoff_ms` for each page. The queue is live, so
+the cutoff and catalogue evidence are evaluated again on each request.
+
+Each candidate names the `x/` object in `SAFETY` or the `c/` object in
+`CACHE`, whether it currently exists, its queue timestamp, and the
+authenticated tombstone ID and timestamps covering each generation that
+references it. All timestamps are Unix milliseconds. The queue row,
+every generation retirement, and every tombstone must be at least 31 days
+old. Each tombstone must match the generation's bucket, key and retirement
+time and sort after the generation. The original generation and all its
+copy aliases must be deleted, with no open upload reference.
+
+The report lists rows kept for missing proof in `held`. This includes
+superseded generations, buckets with versioning configured, and
+historical or heavily copied extents whose evidence the
+bounded lookup cannot prove. A blocked page returns HTTP 409, a `blocked`
+reason and no deletion candidates. Stop the preflight on that result or
+an error. A catalogue behind its rollback stamp, a replay in progress or
+finished inside the grace window, and unsettled recovery records that
+could publish another alias all stop collection.
+
+`GC_MODE=full` uses that same planner and rechecks the whole page in the
+catalogue before issuing any R2 deletes. It handles ciphertext only.
+Wrapped keys, article metadata and recovery records remain subject to
+their own retention paths. `GC_ORPHANS` retains its independent rules.
+Keep full GC off across restores and for 31 days after any restore,
+including one undone before a replay recorded it.
+
 ## Upload parts that left their upload
 
 Three things take a part out of a multipart upload for good: the part

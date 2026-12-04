@@ -63,7 +63,8 @@ def staging_config(name, host, database_id):
             "NEWSGROUPS": "alt.binaries.test",
             "VELMORA_KEK_ACTIVE": "1",
             "INFLIGHT_BUDGET_BYTES": "50331648",
-            "GC_MODE": "off",
+            # This Worker has no scheduled trigger or queue consumers.
+            "GC_MODE": "full",
             "MAINTENANCE": "off",
             "SERVER_SIDE_COPY": "off",
             "NNTP_PROVIDERS": json.dumps([{
@@ -90,6 +91,22 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def gc_dry_run(host, admin_token):
+    connection = http.client.HTTPSConnection(host, timeout=30)
+    try:
+        connection.request("GET", "/_admin/gc-dry-run",
+                           headers={"Authorization": f"Bearer {admin_token}"})
+        response = connection.getresponse()
+        if response.status != 200 or response.getheader("Cache-Control") != "no-store":
+            raise SystemExit(f"Staging GC dry run refused (HTTP {response.status})")
+        report = json.load(response)
+        if (report["gc_mode"] != "full" or report["blocked"] is not None
+                or report["next"] is not None or report["candidates"] or report["held"]):
+            raise SystemExit("The staging GC dry run did not return a clean empty report")
+    finally:
+        connection.close()
+
+
 def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
@@ -113,8 +130,9 @@ def main():
         config = Path(work) / "wrangler.json"
         config.write_text(json.dumps(staging_config(name, host, ids[0])))
         secret_file = Path(work) / "secrets.json"
+        admin_token = secrets.token_hex(32)
         secret_file.write_text(json.dumps({
-            "ADMIN_TOKEN": secrets.token_hex(32),
+            "ADMIN_TOKEN": admin_token,
             "VELMORA_KEK_1": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
         }))
         output = Path(work) / "wrangler.ndjson"
@@ -138,6 +156,7 @@ def main():
             clean_env = {key: value for key, value in os.environ.items()
                          if key not in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")}
             subprocess.run(["bash", "smoke/unsigned-get.sh", host], env=clean_env, check=True)
+            gc_dry_run(host, admin_token)
             print(f"Staging smoke passed for Worker version {versions[0]}")
         except subprocess.CalledProcessError as error:
             # Wrangler logs can contain account and fixture identifiers.

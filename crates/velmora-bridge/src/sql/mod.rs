@@ -69,6 +69,7 @@ macro_rules! part_ref {
 mod auth;
 mod cors;
 mod gc;
+mod gc_full;
 mod health;
 mod hot;
 mod hotctl;
@@ -1137,6 +1138,40 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn gc_done(&self, id: i64, now: UnixMs) -> Result<()> {
         gc::gc_done(self, id, now).await
     }
+    async fn gc_full_window(
+        &self,
+        after: crate::gc_full::Position,
+        cutoff: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        gc_full::window(self, after, cutoff, limit).await
+    }
+    async fn gc_full_references(
+        &self,
+        extent: &ExtentId,
+    ) -> Result<Option<crate::gc_full::ExtentEvidence>> {
+        gc_full::references(self, extent).await
+    }
+    async fn gc_full_replay_blocks(&self, cutoff: UnixMs) -> Result<bool> {
+        gc_full::replay_blocks(self, cutoff).await
+    }
+    async fn gc_full_unpublished(&self) -> Result<bool> {
+        gc_full::unpublished(self).await
+    }
+    async fn gc_full_cursor(&self) -> Result<Option<String>> {
+        gc_full::cursor(self).await
+    }
+    async fn gc_full_save_cursor(&self, previous: Option<&str>, next: &str) -> Result<()> {
+        gc_full::save_cursor(self, previous, next).await
+    }
+    async fn gc_full_claim(
+        &self,
+        claims: &[crate::gc_full::Claim],
+        cutoff: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<()> {
+        gc_full::claim(self, claims, cutoff, stamp).await
+    }
     async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool> {
         gc::gc_orphans_due(self, now).await
     }
@@ -1767,6 +1802,7 @@ pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
         outbox::pg_statements(),
         replay::pg_statements(),
         gc::pg_statements(),
+        gc_full::pg_statements(),
         usage::pg_statements(),
         hot::pg_statements(),
         hotctl::pg_statements(),

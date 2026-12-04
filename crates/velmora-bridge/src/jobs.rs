@@ -718,6 +718,7 @@ where
         let rows = match self.cfg.gc_mode {
             GcMode::Off => Ok(()),
             GcMode::Disposable => self.gc_batch(true).await,
+            GcMode::Full => self.gc_full_batch().await,
         };
         if rows.is_err() {
             outcome = RETRY;
@@ -1763,6 +1764,7 @@ where
         let gc_due = match self.cfg.gc_mode {
             GcMode::Off => false,
             GcMode::Disposable => !self.catalog.gc_due(now, 1, true).await?.is_empty(),
+            GcMode::Full => self.gc_full_due(now).await?,
         };
         // One window of orphaned parts per run, until a pass is through.
         let orphans_due = self.cfg.gc_orphans && self.catalog.gc_orphans_due(now).await?;

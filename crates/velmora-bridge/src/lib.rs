@@ -16,6 +16,7 @@ pub mod entry;
 pub mod fanout;
 pub mod fetch;
 pub mod gate;
+pub mod gc_full;
 pub mod hashstate;
 pub mod hosts;
 pub mod hotctl;

@@ -160,6 +160,16 @@ where
         Ok(self.stamp_checked().await?.is_none())
     }
 
+    /// Compare the rollback stamp without recording a detected rollback.
+    /// A concurrent stamp raise can make this refuse conservatively.
+    pub(crate) async fn stamp_read_checked(&self) -> Result<Option<Option<u64>>> {
+        let row = self.stamp_row().await?;
+        if row.rolled_back || self.stamp_ahead(row.counter).await? {
+            return Ok(None);
+        }
+        Ok(Some(row.counter))
+    }
+
     /// [`Self::catalogue_rolled_back`], with what it compared: `Some` =
     /// not rolled back, and no stamp object exists after the one of the
     /// counter in it (`Some(None)` = no stamp row and no stamp object).

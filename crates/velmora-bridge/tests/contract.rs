@@ -943,9 +943,11 @@ fn config_rejects_invalid_and_unsafe_values() {
     let invalid = |k: &str| ConfigError::Invalid(k.to_string());
 
     // Safety rules (the gate itself is pinned at compile time below).
-    // There is no full GC yet: the name is not a mode.
-    assert_eq!(set(&prod, "GC_MODE", "full"), invalid("GC_MODE"));
-    assert_eq!(set(&dev, "GC_MODE", "full"), invalid("GC_MODE"));
+    for base in [&prod, &dev] {
+        let mut full = base.clone();
+        full.insert("GC_MODE".into(), "full".into());
+        assert_eq!(load(&full).unwrap().gc_mode, GcMode::Full);
+    }
     assert!(matches!(
         set(&prod, "REQUIRED_BACKBONES", "1"),
         ConfigError::Refused(_)

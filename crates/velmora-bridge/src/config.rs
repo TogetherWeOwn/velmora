@@ -93,14 +93,25 @@ pub enum Environment {
     Prod,
 }
 
-/// `GC_MODE`. There is no `full` mode: nothing collects the extents of a
-/// non-disposable bucket, so `full` is refused as an invalid value.
+/// `GC_MODE`, the policy for the whole-object GC queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcMode {
     /// `gc` rows accumulate; nothing is deleted.
     Off,
     /// The GC job acts only for extents in `disposable = 1` buckets.
     Disposable,
+    /// Delete only R2 ciphertext covered by an aged object tombstone.
+    Full,
+}
+
+impl GcMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Disposable => "disposable",
+            Self::Full => "full",
+        }
+    }
 }
 
 /// How long an upload part stays after it stopped being part of its
@@ -134,6 +145,9 @@ pub enum GcMode {
 /// tell by: for that one the ops notes keep the rule that the switch
 /// stays off for this long ("After a restore").
 pub const ORPHAN_GRACE_MS: i64 = 31 * 24 * 60 * 60 * 1000;
+
+/// The same restore window applies to explicitly deleted objects.
+pub const FULL_GC_GRACE_MS: i64 = ORPHAN_GRACE_MS;
 
 /// What a host name the service answers on is for. `S3_HOST` is always
 /// [`HostClass::Legacy`]; the hosts of `S3_HOSTS` name their class.
@@ -1307,6 +1321,7 @@ impl BridgeConfig {
                     "GC_MODE=full while REAL_DATA_READY=false",
                 ))
             }
+            "full" => GcMode::Full,
             _ => return Err(ConfigError::Invalid("GC_MODE".into())),
         };
         // A replaced part goes to `GC_MODE` collection at once. Deleted

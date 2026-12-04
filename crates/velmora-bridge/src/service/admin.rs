@@ -18,6 +18,7 @@
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
+//! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
 //! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
@@ -396,6 +397,20 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
 
     match rest {
         "/status" if get => status(bridge).await,
+        "/gc-dry-run" if get => {
+            let after = match query_param(&req.raw_target, "after") {
+                None => crate::gc_full::START,
+                Some(value) => match crate::gc_full::Scan::decode(value) {
+                    Some(crate::gc_full::Scan::After(after)) => after,
+                    _ => return Err(fail(400, "InvalidArgument", "Invalid GC cursor.")),
+                },
+            };
+            let report = bridge.gc_full_report(after).await.or_internal()?;
+            Ok(json_response(
+                if report.blocked() { 409 } else { 200 },
+                &json!(report),
+            ))
+        }
         #[cfg(feature = "tenancy-catalogue")]
         "/ops-tenant" if post => ops_tenant(bridge, req).await,
         #[cfg(feature = "tenancy-catalogue")]
@@ -473,8 +488,10 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             bridge.catalog.usage_off().await.or_internal()?;
             Ok(ok(&json!({ "counters": "off" })))
         }
-        "/status" | "/buckets" | "/keys" | "/restore" | "/pack-plans" | "/ops-snapshot"
-        | "/usage/buckets" | "/cost" | "/usage/recount" | "/usage/off" => Err(wrong_method()),
+        "/status" | "/gc-dry-run" | "/buckets" | "/keys" | "/restore" | "/pack-plans"
+        | "/ops-snapshot" | "/usage/buckets" | "/cost" | "/usage/recount" | "/usage/off" => {
+            Err(wrong_method())
+        }
         _ => Err(not_found()),
     }
 }
@@ -2441,10 +2458,7 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         // `CATALOGUE_ID` is not the id this catalogue's stamp was raised
         // under: no stamp is raised and no job runs until it is put right.
         "catalogue_id_mismatch": id_mismatch,
-        "gc_mode": match cfg.gc_mode {
-            crate::config::GcMode::Off => "off",
-            crate::config::GcMode::Disposable => "disposable",
-        },
+        "gc_mode": cfg.gc_mode.as_str(),
         "real_data_ready": REAL_DATA_READY,
         "required_backbones": cfg.required_backbones,
         // Empty unless the configuration needs attention. While a
