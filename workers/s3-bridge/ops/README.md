@@ -2521,6 +2521,45 @@ too, so these points show how much is read from Usenet over time; they
 are not a hit rate and are not to be subtracted from the GET count. No
 bucket, key, query, header, ID, IP address or token is written.
 
+### Diagnose HTTP 5xx responses
+
+Each handled S3, admin or fan-out 5xx also emits a `req.error.v1` point
+with the actual HTTP status in `double1`. This includes the public entry
+wrapper's catch-all 500. The error point is independent of request sampling
+and the existing `req` points used for the SLO. Do not combine the two
+series when counting requests. The error point uses these fields:
+
+| Field | Value |
+|---|---|
+| `blob2` | HTTP method |
+| `blob3` | `s3`, `admin`, `sub` for an admitted fan-out child, or `unrouted` for the wrapper catch |
+| `blob4` | Fixed S3 operation label |
+| `blob5` | Edge colo |
+| `blob6` | Failure stage, or `other` |
+| `blob7` | S3 error class when known, otherwise the observed cause or `unknown` |
+| `blob8` | Observed cause, such as `ExtentMissing`, `R2Read`, `ColdFillWrite`, `ColdFillReadback` or `ColdFillTimeout` |
+| `blob9` | Redacted provider code, if available |
+| `blob10` | `legacy`, `smoke`, one of 16 shared `managed_*` buckets, or `unattributed` |
+
+The tenant bucket comes only from the verified S3 principal. Each managed
+bucket groups multiple possible tenant IDs and contains no ID or full hash.
+Errors without a verified principal, including failures before authentication
+and fan-out children, use `unattributed`. These points contain no request ID,
+bucket name, object key, query values, headers, provider messages or secrets.
+Use Workers Analytics separately for responses generated outside the handlers.
+
+```sql
+SELECT double1 AS status, blob3 AS route, blob4 AS operation, blob6 AS stage,
+       blob7 AS error_class, blob8 AS cause, blob9 AS provider_code,
+       blob10 AS tenant_bucket, SUM(_sample_interval) AS requests
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' HOUR
+  AND index1 = 'req.error.v1' AND double1 IN (501, 503)
+GROUP BY status, route, operation, stage, error_class, cause, provider_code, tenant_bucket
+ORDER BY requests DESC
+LIMIT 100
+```
+
 ### R2 operations per downloaded TB
 
 Use the `get.r2.v1` and `get.body.v1` points on `METRICS` over the same
@@ -2708,16 +2747,16 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
 - Error rates leave refused fan-out children out of the denominator,
   and divide by a lower bound of the sampled request count (three
   standard deviations), never below the 5xx count.
-  A 500 the JavaScript entry answers after a Rust throw has no point, so
-  the 5xx of all HTTP invocations in Workers Analytics (admin and
+  Workers Analytics covers a 500 the JavaScript entry answers after a
+  Rust throw. The 5xx of all HTTP invocations (admin and
   sub-requests included) are also divided by the public requests, and
   each verdict uses the worse rate. If that query fails, no rate passes:
   a rate within target is `INCONCLUSIVE`.
-- Analytics Engine carries no tenant. For per-tenant averages, pass
-  `--tenant-labels FILE`, a private JSON object mapping short report
-  aliases to managed tenant IDs. In addition to the analytics credentials,
-  set `VELMORA_CX_ADMIN_ORIGIN` to the HTTPS admin origin and
-  `VELMORA_CX_ADMIN_TOKEN` to the operator bearer inside the process.
+- Analytics Engine error diagnostics use coarse tenant buckets. For
+  per-tenant averages, pass `--tenant-labels FILE`, a private JSON object
+  mapping short report aliases to managed tenant IDs. In addition to the
+  analytics credentials, set `VELMORA_CX_ADMIN_ORIGIN` to the HTTPS admin
+  origin and `VELMORA_CX_ADMIN_TOKEN` to the operator bearer inside the process.
   The report contains aliases and totals. Days before metering coverage
   or a tenant's first full day are excluded. The average divides recorded
   bytes, including late arrivals, by all covered UTC seconds, including

@@ -43,7 +43,7 @@ export * from "./build/index.js";
 // `x-amz-request-id` and `<RequestId>`, and logged under that ID as the
 // Rust request record is (src/request_log.rs). Nothing is read from the
 // thrown value, the target or a header other than `cf-ray`.
-async function answered(request, fetch) {
+async function answered(request, env, fetch) {
   const started = Date.now();
   try {
     return await fetch();
@@ -79,6 +79,24 @@ async function answered(request, fetch) {
       err: "Thrown",
       code: "-",
     });
+    // Same req.error.v1 schema as the Rust response path. No request
+    // target, identifiers or thrown values go into Analytics Engine.
+    try {
+      const method = ["GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS"].includes(request.method)
+        ? request.method
+        : "other";
+      env.METRICS?.writeDataPoint({
+        indexes: ["req.error.v1"],
+        blobs: [
+          "req.error.v1", method, "unrouted", "unrouted",
+          /^[a-z0-9]{3,4}$/i.test(colo ?? "") ? colo.toUpperCase() : "-",
+          "other", "InternalError", "Thrown", "-", "unattributed",
+        ],
+        doubles: [500],
+      });
+    } catch {
+      // Analytics is best effort, including when a binding is unavailable.
+    }
     return new Response(body, {
       status: 500,
       headers: {
@@ -93,7 +111,7 @@ async function answered(request, fetch) {
 
 export default class extends WorkerEntrypoint {
   fetch(request) {
-    return answered(request, () =>
+    return answered(request, this.env, () =>
       new Bridge(this.ctx, this.env).fetch(marked(request, null)),
     );
   }

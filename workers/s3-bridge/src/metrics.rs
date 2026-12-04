@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 
 use velmora_bridge::metrics::download::body_point;
-use velmora_bridge::metrics::{job_sample, Point};
+use velmora_bridge::metrics::{job_sample, Point, RequestError, REQUEST_ERROR_INDEX};
 use worker::js_sys::Reflect;
 use worker::wasm_bindgen::JsValue;
 use worker::{AnalyticsEngineDataPointBuilder, AnalyticsEngineDataset, Env};
@@ -74,16 +74,32 @@ fn read_sample<E>(value: Result<Option<Option<String>>, E>) -> u32 {
 /// Writes one point. A write is buffered by the runtime and never
 /// awaited; its failure is not the request's.
 pub fn write(point: &Point) {
-    DATASET.with(|d| {
-        let d = d.borrow();
-        let Some(dataset) = d.as_ref() else {
-            return;
-        };
+    write_to(|dataset| {
         let _ = AnalyticsEngineDataPointBuilder::new()
             .indexes([point.index])
             .blobs(point.analytics_blobs())
             .doubles(point.doubles.iter().copied())
             .write_to(dataset);
+    });
+}
+
+pub fn write_request_error(error: &RequestError<'_>) {
+    write_to(|dataset| {
+        let _ = AnalyticsEngineDataPointBuilder::new()
+            .indexes([REQUEST_ERROR_INDEX])
+            .blobs(error.blobs())
+            .doubles([f64::from(error.status)])
+            .write_to(dataset);
+    });
+}
+
+fn write_to(write: impl FnOnce(&AnalyticsEngineDataset)) {
+    DATASET.with(|d| {
+        let d = d.borrow();
+        let Some(dataset) = d.as_ref() else {
+            return;
+        };
+        write(dataset);
     });
 }
 

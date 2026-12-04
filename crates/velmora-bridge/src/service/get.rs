@@ -241,10 +241,10 @@ enum ReadFail {
     /// Out of byte budget or provider slots, or interrupted: `503 SlowDown`.
     Busy(Stage),
     /// No source holds the extent intact: `503 ServiceUnavailable`.
-    Unavailable(Stage),
+    Unavailable(Fault),
     /// The GET already spent its cold-path retry or operation allowance.
     ColdBusy(Stage),
-    ColdUnavailable(Stage),
+    ColdUnavailable(Stage, Fault),
     /// With the port error behind it, when there was one.
     Internal(Stage, Option<Fault>),
 }
@@ -264,7 +264,10 @@ impl ReadFail {
     /// Marks this failure on `observed`: its stage, and its error if known.
     fn mark(&self, observed: &mut GetObservation) {
         match *self {
-            Self::Internal(stage, Some(fault)) => observed.mark_fault(stage, fault),
+            Self::Internal(stage, Some(fault)) | Self::ColdUnavailable(stage, fault) => {
+                observed.mark_fault(stage, fault)
+            }
+            Self::Unavailable(fault) => observed.mark_fault(Stage::R2, fault),
             _ => observed.mark_stage(self.stage()),
         }
     }
@@ -272,17 +275,17 @@ impl ReadFail {
     fn stage(&self) -> Stage {
         match *self {
             Self::Busy(stage)
-            | Self::Unavailable(stage)
             | Self::ColdBusy(stage)
-            | Self::ColdUnavailable(stage)
+            | Self::ColdUnavailable(stage, _)
             | Self::Internal(stage, _) => stage,
+            Self::Unavailable(_) => Stage::R2,
         }
     }
 
     fn response(&self) -> S3Response {
         match self {
             ReadFail::Busy(_) | ReadFail::ColdBusy(_) => s3_error(ErrorCode::SlowDown),
-            ReadFail::Unavailable(_) | ReadFail::ColdUnavailable(_) => unavailable(),
+            ReadFail::Unavailable(_) | ReadFail::ColdUnavailable(..) => unavailable(),
             ReadFail::Internal(..) => internal(),
         }
     }
@@ -293,7 +296,9 @@ impl ReadFail {
             Self::Busy(_) => ("Busy", "read interrupted: busy"),
             Self::ColdBusy(_) => ("ColdBusy", "read interrupted: busy"),
             Self::Unavailable(_) => ("Unavailable", "read interrupted: extent unavailable"),
-            Self::ColdUnavailable(_) => ("ColdUnavailable", "read interrupted: extent unavailable"),
+            Self::ColdUnavailable(..) => {
+                ("ColdUnavailable", "read interrupted: extent unavailable")
+            }
             Self::Internal(_, fault) => (
                 fault.map_or("Internal", |fault| fault.variant()),
                 "read interrupted",
@@ -992,7 +997,7 @@ async fn body<
         Some((Err(fail), _)) => {
             fail.mark(observed);
             let mut response = fail.response();
-            if fanout_child && matches!(fail, ReadFail::ColdUnavailable(_) | ReadFail::ColdBusy(_))
+            if fanout_child && matches!(fail, ReadFail::ColdUnavailable(..) | ReadFail::ColdBusy(_))
             {
                 response
                     .headers
@@ -1569,13 +1574,22 @@ fn open<K: Kek>(kek: &K, bucket: &Bucket, piece: &Piece, base: u64, src: &[u8]) 
     (n == plain.len()).then_some(plain)
 }
 
-/// A blob-store read of exactly `span`. A missing, short or failing read
-/// is a miss.
-async fn warm<B: BlobStore>(store: &B, key: &str, span: ByteSpan) -> Option<Vec<u8>> {
-    let got: Result<Option<Vec<u8>>> = store.get(key, Some(span)).await;
-    got.ok()
-        .flatten()
-        .filter(|bytes| bytes.len() as u64 == span.len)
+/// A blob-store read of exactly `span`. Warm reads treat faults as misses.
+/// Cold fill readback keeps the fault for the response diagnostics.
+async fn read_span<B: BlobStore>(
+    store: &B,
+    key: &str,
+    span: ByteSpan,
+) -> core::result::Result<Vec<u8>, Fault> {
+    let bytes = store
+        .get(key, Some(span))
+        .await
+        .map_err(|error| Fault::of(&error).with_variant("R2Read"))?
+        .ok_or(Fault::named("ExtentMissing"))?;
+    if bytes.len() as u64 != span.len {
+        return Err(Fault::named("ExtentLength"));
+    }
+    Ok(bytes)
 }
 
 /// The plaintext of `piece` from the first of `stores` (`true`: the
@@ -1589,7 +1603,7 @@ async fn from_r2<C, B, N, J, K, T>(
     span: ByteSpan,
     stores: &[bool],
     spent: &Spent,
-) -> Option<(Vec<u8>, bool)>
+) -> core::result::Result<(Vec<u8>, bool), Fault>
 where
     C: Catalog,
     B: BlobStore,
@@ -1599,21 +1613,26 @@ where
     T: Clock,
 {
     let extent = &piece.extent;
+    let mut failure = Fault::named("ExtentMissing");
     for &from_cache in stores {
         let asked = async {
             match from_cache {
-                true => warm(&bridge.cache, &extent.id.cache_key(), span).await,
-                false => warm(&bridge.safety, &extent.id.safety_key(), span).await,
+                true => read_span(&bridge.cache, &extent.id.cache_key(), span).await,
+                false => read_span(&bridge.safety, &extent.id.safety_key(), span).await,
             }
         };
-        let Some(src) = Spent::time(&bridge.clock, &spent.warm, asked).await else {
-            continue;
-        };
-        if let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) {
-            return Some((plain, from_cache));
+        match Spent::time(&bridge.clock, &spent.warm, asked).await {
+            Ok(src) => {
+                if let Some(plain) = open(&bridge.kek, bucket, piece, span.start, &src) {
+                    return Ok((plain, from_cache));
+                }
+                failure = Fault::named("ExtentAuthentication");
+            }
+            Err(fault) if fault.variant() != "ExtentMissing" => failure = fault,
+            Err(_) => {}
         }
     }
-    None
+    Err(failure)
 }
 
 /// Swaps the working charge of a finished piece for one that covers
@@ -1866,7 +1885,7 @@ where
         stores: &[bool],
     ) -> Item {
         if stores.is_empty() {
-            return Err(ReadFail::Unavailable(Stage::R2));
+            return Err(ReadFail::Unavailable(Fault::named("ExtentMissing")));
         }
         let bridge = self.bridge;
         let extent = &piece.extent;
@@ -1878,9 +1897,7 @@ where
             None => self.charge(all).await?,
         };
         let found = from_r2(bridge, bucket, piece, span, stores, &spent);
-        let Some((plain, from_cache)) = self.wait(found).await else {
-            return Err(ReadFail::Unavailable(Stage::R2));
-        };
+        let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
         if !self.no_cold_fill {
             self.wait(stamp_read(bridge, &extent.id, from_cache, piece.copies))
@@ -1909,29 +1926,45 @@ where
         let extent = &piece.extent;
         let span = cipher_span(extent.plain_size, piece.off, piece.len)
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
-        let can_fill = !self.no_cold_fill && !bridge.catalog.is_frozen();
+        let frozen = bridge.catalog.is_frozen();
+        let can_fill = !self.no_cold_fill && !frozen;
         let (first, skipped) = self.plan(piece);
-        match self.warm(bucket, piece, span, &first).await {
-            Err(ReadFail::Unavailable(_)) => {}
+        let warm_failure = match self.warm(bucket, piece, span, &first).await {
+            Err(ReadFail::Unavailable(fault)) => fault,
             found => {
                 self.hang_up().await;
                 return found.map(Prepared::Warm);
             }
-        }
+        };
 
         if !can_fill {
-            return Err(ReadFail::ColdUnavailable(Stage::R2));
+            let reason = if frozen {
+                "ColdFillFenced"
+            } else {
+                "ColdFillDisabled"
+            };
+            return Err(ReadFail::ColdUnavailable(
+                Stage::R2,
+                warm_failure.with_variant(reason),
+            ));
         }
         let cold = if matches!(self.wrote(extent), FillWrite::Unread(_)) {
             // A fill of this body was confirmed and could not be read
             // back: as on a first failure, it is not fetched or filled
             // again by the same body.
-            Err(ReadFail::ColdUnavailable(Stage::R2))
+            Err(ReadFail::ColdUnavailable(
+                Stage::R2,
+                Fault::named("ColdFillReadbackUnconfirmed"),
+            ))
         } else {
             Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
         };
         let Err(cold_fail) = cold else {
             return cold;
+        };
+        let cold_fail = match cold_fail {
+            ReadFail::Unavailable(_) => ReadFail::Unavailable(warm_failure),
+            other => other,
         };
         // A copy the catalogue does not count still serves a read the
         // cold path could not.
@@ -1943,6 +1976,12 @@ where
         self.hang_up().await;
         match self.warm(bucket, piece, span, &skipped).await {
             Ok(held) => Ok(Prepared::Warm(held)),
+            Err(ReadFail::Unavailable(fault))
+                if matches!(cold_fail, ReadFail::Unavailable(_))
+                    && fault.variant() != "ExtentMissing" =>
+            {
+                Err(ReadFail::Unavailable(fault))
+            }
             Err(_) => Err(cold_fail),
         }
     }
@@ -2044,8 +2083,9 @@ where
             .zip(usize::try_from(span.start + span.len).ok())
             .and_then(|(from, to)| cipher.get(from..to))
             .ok_or(ReadFail::Internal(Stage::Plan, None))?;
-        let plain = open(&bridge.kek, bucket, piece, span.start, src)
-            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+        let plain = open(&bridge.kek, bucket, piece, span.start, src).ok_or(
+            ReadFail::ColdUnavailable(Stage::Decrypt, Fault::named("ColdDecrypt")),
+        )?;
         drop(cipher);
         // Keep the part of the working charge that covers the plaintext:
         // no new admission, which live input may have overcommitted.
@@ -2066,7 +2106,10 @@ where
                     .and_then(Result::ok),
                 None => ghost.now_or_never().and_then(Result::ok),
             }
-            .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
+            .ok_or(ReadFail::ColdUnavailable(
+                Stage::Lookup,
+                Fault::named("ColdGhostLookup"),
+            ))?;
         }
         // Best effort: a stalled stamp never costs the read.
         let stamp = bounded(
@@ -2199,9 +2242,10 @@ where
                             Spent::time(
                                 &bridge.clock,
                                 &self.spent.warm,
-                                warm(&bridge.cache, &extent.id.cache_key(), span),
+                                read_span(&bridge.cache, &extent.id.cache_key(), span),
                             )
                             .await
+                            .ok()
                         };
                         if let Some(plain) = cached
                             .and_then(|src| open(&bridge.kek, bucket, piece, span.start, &src))
@@ -2281,7 +2325,10 @@ where
                                 Some(_) => ghost.await.ok(),
                                 None => ghost.now_or_never().and_then(Result::ok),
                             }
-                            .ok_or(ReadFail::ColdUnavailable(Stage::Lookup))?;
+                            .ok_or(ReadFail::ColdUnavailable(
+                                Stage::Lookup,
+                                Fault::named("ColdGhostLookup"),
+                            ))?;
                         }
                         let store = Spent::time(
                             &bridge.clock,
@@ -2289,7 +2336,12 @@ where
                             bridge.cache_fill(extent, cipher, &wrote),
                         )
                         .await
-                        .map_err(|_| ReadFail::ColdUnavailable(Stage::R2))?;
+                        .map_err(|error| {
+                            ReadFail::ColdUnavailable(
+                                Stage::R2,
+                                Fault::of(&error).with_variant("ColdFillWrite"),
+                            )
+                        })?;
                         let mut charge = charge;
                         drop(charge.split_off(charge.bytes().saturating_sub(span.len + piece.len)));
                         let filled = store;
@@ -2300,11 +2352,20 @@ where
                         // Until the read back succeeds, also if the deadline
                         // drops it midway.
                         wrote.set(FillWrite::Unread(filled));
-                        let src = Spent::time(&bridge.clock, &spent.warm, warm(store, &key, span))
-                            .await
-                            .ok_or(ReadFail::ColdUnavailable(Stage::R2))?;
-                        let plain = open(&bridge.kek, bucket, piece, span.start, &src)
-                            .ok_or(ReadFail::ColdUnavailable(Stage::Decrypt))?;
+                        let src =
+                            Spent::time(&bridge.clock, &spent.warm, read_span(store, &key, span))
+                                .await
+                                .map_err(|fault| {
+                                    let reason = match fault.variant() {
+                                        "ExtentMissing" => "ColdFillReadbackMissing",
+                                        "ExtentLength" => "ColdFillReadbackLength",
+                                        _ => "ColdFillReadback",
+                                    };
+                                    ReadFail::ColdUnavailable(Stage::R2, fault.with_variant(reason))
+                                })?;
+                        let plain = open(&bridge.kek, bucket, piece, span.start, &src).ok_or(
+                            ReadFail::ColdUnavailable(Stage::Decrypt, Fault::named("ColdDecrypt")),
+                        )?;
                         wrote.set(FillWrite::Stored(filled));
                         drop(src);
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
@@ -2316,7 +2377,10 @@ where
                             Some(sleep) => {
                                 match select(core::pin::pin!(fill), sleep(COLD_FILL_MS)).await {
                                     Either::Left((item, _)) => item,
-                                    Either::Right(_) => Err(ReadFail::ColdUnavailable(Stage::R2)),
+                                    Either::Right(_) => Err(ReadFail::ColdUnavailable(
+                                        Stage::R2,
+                                        Fault::named("ColdFillTimeout"),
+                                    )),
                                 }
                             }
                             None => fill.await,
@@ -2331,13 +2395,19 @@ where
                     crate::trace::cold_read(|| {
                         format!("extent-unrecoverable extent={}", extent.id)
                     });
-                    return Err(ReadFail::ColdUnavailable(Stage::Nntp));
+                    return Err(ReadFail::ColdUnavailable(
+                        Stage::Nntp,
+                        Fault::named("ColdUnrecoverable"),
+                    ));
                 }
                 Ok(ColdFetch::Unavailable) => {
                     return Err(if extent.article_count.is_none() {
-                        ReadFail::Unavailable(Stage::R2)
+                        ReadFail::Unavailable(Fault::named("ExtentMissing"))
                     } else {
-                        ReadFail::ColdUnavailable(Stage::Nntp)
+                        ReadFail::ColdUnavailable(
+                            Stage::Nntp,
+                            Fault::named("ColdProviderUnavailable"),
+                        )
                     });
                 }
                 Err(error) => return Err(ReadFail::cold_error(error)),
