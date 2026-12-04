@@ -643,6 +643,9 @@ jobs:
       - name: Test the production D1 migration guard and the recovery drill
         working-directory: workers/s3-bridge
         run: python3 -I tools/test_deploy_d1_guard.py && python3 -I tools/test_dr_drill.py
+      - name: Test the CX readback
+        working-directory: workers/s3-bridge
+        run: python3 -I tools/test_cx_readback.py
       - name: Install pinned wrangler (npm ci)
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
