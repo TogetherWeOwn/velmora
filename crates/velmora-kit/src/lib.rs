@@ -4,6 +4,7 @@
 mod builder;
 mod index;
 mod packs;
+pub mod shred;
 
 pub use builder::{
     build_entries, build_entries_with_stats, cross_check, eligible_record, BuildAnnotations,

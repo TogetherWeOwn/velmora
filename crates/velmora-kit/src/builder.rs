@@ -112,13 +112,13 @@ struct Winner {
     generation: Option<String>,
 }
 
-fn valid_extent(id: &str) -> bool {
+pub(crate) fn valid_extent(id: &str) -> bool {
     id.strip_prefix("x_").is_some_and(|s| {
         (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 
-fn valid_generation(id: &str) -> bool {
+pub(crate) fn valid_generation(id: &str) -> bool {
     id.strip_prefix("g_").is_some_and(|s| {
         s.len() == 29
             && s.bytes()

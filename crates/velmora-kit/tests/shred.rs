@@ -1,0 +1,281 @@
+use sha2::{Digest, Sha256};
+use velmora::rng::SystemRng;
+use velmora_bridge::{config::KekRing, crypto::seal_manifest, recovery, types::KekBytes};
+use velmora_kit::{
+    shred::{plan, Plan, Retirement, Scope, Version},
+    Error,
+};
+
+const SOURCE: &str = "g_00000000000010000000000000000";
+const COPY: &str = "g_00000000000020000000000000000";
+const SOURCE_DELETE: &str = "g_00000000000030000000000000000";
+const COPY_DELETE: &str = "g_00000000000040000000000000000";
+const KEEP: &str = "g_00000000000050000000000000000";
+const NOW: i64 = 32 * 24 * 60 * 60 * 1_000;
+
+struct Fixture {
+    kek: KekRing,
+    scope: Scope,
+    versions: Vec<Version>,
+    bytes: Vec<Vec<u8>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut f = Self {
+            kek: KekRing::from_keys(1, [(1, KekBytes::new([1; 32]))].into()).unwrap(),
+            scope: Scope {
+                bucket_id: "b_fixture".into(),
+                extent_ids: ["x_target".into()].into(),
+                retirements: [(SOURCE, SOURCE_DELETE), (COPY, COPY_DELETE)]
+                    .into_iter()
+                    .map(|(generation_id, tombstone_id)| Retirement {
+                        generation_id: generation_id.into(),
+                        tombstone_id: tombstone_id.into(),
+                        retired_at_ms: 4,
+                    })
+                    .collect(),
+            },
+            versions: Vec::new(),
+            bytes: Vec::new(),
+        };
+        let layout = recovery::Layout::default_tenant();
+        let source = generation(SOURCE, "source", "x_target");
+        let copy = generation(COPY, "copy", "x_target");
+        let name = format!("m/{SOURCE}");
+        f.add(name.clone(), Some("old"), false, &source);
+        f.add(name, Some("current"), true, &source);
+        let segment_name = layout.segment_key("s_fixture", 0);
+        let digest = f.add(
+            segment_name.clone(),
+            Some("segment"),
+            true,
+            &recovery::Segment {
+                v: 2,
+                set: "s_fixture".into(),
+                index: 0,
+                extents: copy.extents,
+            },
+        );
+        f.add(
+            format!("{}{COPY}", layout.root()),
+            None,
+            true,
+            &recovery::GenerationHead {
+                v: 2,
+                bucket: copy.bucket,
+                generation: copy.generation,
+                set: "s_fixture".into(),
+                segments: vec![recovery::SegmentEntry {
+                    seq: 0,
+                    count: 1,
+                    plain_offset: 0,
+                    plain_size: 1,
+                    sha256: digest.to_vec(),
+                }],
+            },
+        );
+        for (id, name) in [(SOURCE_DELETE, "source"), (COPY_DELETE, "copy")] {
+            f.add(
+                format!("m/del/{id}"),
+                None,
+                true,
+                &recovery::Tombstone {
+                    v: 1,
+                    id: id.into(),
+                    bucket_id: "b_fixture".into(),
+                    key: name.into(),
+                    deleted_at: 4,
+                },
+            );
+        }
+        f.add(
+            format!("m/{KEEP}"),
+            None,
+            true,
+            &generation(KEEP, "keep", "x_other"),
+        );
+        f
+    }
+
+    fn add(
+        &mut self,
+        name: String,
+        version: Option<&str>,
+        current: bool,
+        record: &impl serde::Serialize,
+    ) -> [u8; 32] {
+        let sealed = seal_manifest(
+            &self.kek,
+            &name,
+            &serde_json::to_vec(record).unwrap(),
+            &mut SystemRng,
+        )
+        .unwrap();
+        let sha = Sha256::digest(&sealed).into();
+        self.versions.push(Version {
+            name,
+            version_id: version.map(str::to_owned),
+            current,
+            marker: false,
+        });
+        self.bytes.push(sealed);
+        sha
+    }
+
+    fn plan(&self) -> Result<Plan, Error> {
+        plan(
+            &self.scope,
+            NOW,
+            &self.versions,
+            |i| Ok(self.bytes[i].clone()),
+            &self.kek,
+        )
+    }
+
+    fn remove(&mut self, positions: &[usize]) {
+        for i in positions.iter().rev() {
+            self.versions.remove(*i);
+            self.bytes.remove(*i);
+        }
+    }
+}
+
+fn generation(id: &str, key: &str, extent: &str) -> recovery::GenerationManifest {
+    recovery::GenerationManifest {
+        v: 1,
+        bucket: recovery::BucketRecord {
+            id: "b_fixture".into(),
+            name: "fixture".into(),
+            owner: "fixture".into(),
+            bdk_wrapped: vec![1; 73],
+            kek_version: 1,
+            disposable: true,
+            created_at: 1,
+        },
+        generation: recovery::GenerationRecord {
+            id: id.into(),
+            key: key.into(),
+            size: 1,
+            etag: "etag".into(),
+            checksum_json: None,
+            content_json: "{}".into(),
+            user_meta_json: "{}".into(),
+            created_at: 1,
+        },
+        extents: vec![recovery::ExtentRecord {
+            id: extent.into(),
+            seq: 0,
+            plain_offset: 0,
+            plain_size: 1,
+            cipher_size: 65,
+            media_header: vec![0; 48],
+            key_mode: 1,
+            wrapped_file_key: vec![1; 73],
+            plain_md5: vec![0; 16],
+            plain_sha256: vec![0; 32],
+            cipher_sha256: vec![0; 32],
+            created_at: 1,
+        }],
+    }
+}
+
+#[test]
+fn erases_source_copy_historical_version_and_segment_but_keeps_tombstones() {
+    let mut f = Fixture::new();
+    // The usual object listing would hide both source versions.
+    f.versions[1].current = false;
+    f.versions.push(Version {
+        name: format!("m/{SOURCE}"),
+        version_id: Some("marker".into()),
+        current: true,
+        marker: true,
+    });
+    f.bytes.push(Vec::new());
+    let plan = f.plan().unwrap();
+    assert_eq!(plan.wraps, 3);
+    assert_eq!(plan.heads, [0, 1, 3, 7]);
+    assert_eq!(plan.segments, [2]);
+    f.remove(&[0, 1, 2, 3, 7]);
+    let repeat = f.plan().unwrap();
+    assert_eq!(repeat.wraps, 0);
+    assert!(repeat.heads.is_empty() && repeat.segments.is_empty());
+    assert_eq!(
+        f.versions
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            format!("m/del/{SOURCE_DELETE}"),
+            format!("m/del/{COPY_DELETE}"),
+            format!("m/{KEEP}")
+        ],
+    );
+    let restored = velmora_kit::build_entries(
+        f.versions.iter().map(|version| version.name.clone()),
+        |name| {
+            Ok(f.versions
+                .iter()
+                .position(|v| v.name == name)
+                .map(|i| f.bytes[i].clone()))
+        },
+        &f.kek,
+        &Default::default(),
+    )
+    .unwrap();
+    let objects: Vec<_> = restored
+        .iter()
+        .filter_map(|entry| match entry {
+            velmora_kit::Entry::Object(object) => Some(object.generation_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(objects, [KEEP]);
+}
+
+#[test]
+fn refuses_to_erase_when_a_live_or_unpublished_generation_also_holds_the_wrap() {
+    let mut f = Fixture::new();
+    f.remove(&[6]);
+    f.add(
+        format!("m/{KEEP}"),
+        None,
+        true,
+        &generation(KEEP, "keep", "x_target"),
+    );
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+}
+
+#[test]
+fn refuses_orphan_target_segment_and_damaged_version() {
+    let mut f = Fixture::new();
+    f.remove(&[3]);
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+    f.bytes[0][0] ^= 1;
+    assert!(matches!(f.plan(), Err(Error::Authentication)));
+}
+
+#[test]
+fn refuses_wrong_or_young_tombstones() {
+    let mut f = Fixture::new();
+    f.scope.retirements[0].tombstone_id = COPY_DELETE.into();
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+    f.scope.retirements[0].tombstone_id = SOURCE_DELETE.into();
+    f.scope.retirements[0].retired_at_ms = NOW;
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+    f.scope.retirements[0].retired_at_ms = 4;
+    f.remove(&[4]);
+    f.add(
+        format!("m/del/{SOURCE_DELETE}"),
+        None,
+        true,
+        &recovery::Tombstone {
+            v: 1,
+            id: SOURCE_DELETE.into(),
+            bucket_id: "b_fixture".into(),
+            key: "source".into(),
+            deleted_at: NOW,
+        },
+    );
+    assert!(matches!(f.plan(), Err(Error::Coverage)));
+}
