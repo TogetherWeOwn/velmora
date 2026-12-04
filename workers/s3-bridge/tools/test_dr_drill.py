@@ -8,8 +8,11 @@ import hmac
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 WORKER = Path(__file__).resolve().parent.parent
@@ -200,6 +203,52 @@ class TeardownTest(unittest.TestCase):
                 dr_drill.isolate_catalogue({}, bad)
 
 
+def report(**fields):
+    """A whole ReplayReport as the Worker writes it (the fields it leaves
+    out when zero are left out here too)."""
+    whole = {k: 0 for k in dr_drill.REPLAY_SUMS if k not in dr_drill.REPLAY_OPTIONAL}
+    whole.update({k: [] for k in dr_drill.REPLAY_LISTS}, damaged_total=0, damaged=[])
+    whole.update(fields)
+    return whole
+
+
+def cursor(**fields):
+    """A ReplayCursor as the Worker writes it."""
+    return {"since_ms": 5, "phase": "manifests", "after": "", "extent": 0, **fields}
+
+
+def serve_once(reply):
+    """A one-connection local HTTP server: reads the request, then runs
+    `reply(conn)`. Returns its port."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def run():
+        conn, _ = srv.accept()
+        with conn:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(4096)
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(re.search(rb"(?i)content-length: (\d+)", head).group(1))
+            while len(rest) < length:
+                rest += conn.recv(4096)
+            try:
+                reply(conn)
+            except OSError:
+                pass
+        srv.close()
+    threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+def post_local(reply, seconds=5):
+    port = serve_once(reply)
+    return dr_drill.post_with_deadline("127.0.0.1", "/_admin/restore", {}, b"{}", seconds,
+                                       port=port, tls=False)
+
+
 class ReplayTest(unittest.TestCase):
     def run_replay(self, answers):
         with tempfile.TemporaryDirectory() as work:
@@ -208,7 +257,7 @@ class ReplayTest(unittest.TestCase):
             before = set(os.listdir(work))
             calls = iter(answers)
             result = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
-                                     step=lambda token, host, body: next(calls))
+                                     step=lambda token, host, body, deadline: next(calls))
             # Nothing but the state (counts only) is written.
             self.assertEqual(set(os.listdir(work)) - before, {"state.json"} - before)
             self.assertNotIn("secret-key", (Path(work) / "state.json").read_text())
@@ -216,17 +265,17 @@ class ReplayTest(unittest.TestCase):
 
     def test_sums_and_exit_status_follow_the_script(self):
         item = {"bucket": "b", "key": "secret-key"}
-        page = {"extents": 2, "held_checked": 1, "unreadable": [item], "next": {"phase": "x"}}
-        last = {"extents": 3, "unreadable": [item], "held_missing_total": 0, "next": None}
+        page = report(extents=2, held_checked=1, unreadable=[item], next=cursor())
+        last = report(extents=3, unreadable=[item], next=None)
         code, counts, lists = self.run_replay([(200, page, 0), (200, last, 0)])
         self.assertEqual((counts["extents"], counts["held_checked"]), (5, 1))
         self.assertEqual(lists["unreadable"], 1)  # unique, as in the script
         self.assertEqual(code, 2)
-        clean = {"extents": 1, "next": None}
+        clean = report(extents=1, next=None)
         self.assertEqual(self.run_replay([(200, clean, 0)])[0], 0)
         self.assertEqual(self.run_replay([(200, clean, 1)])[0], 3)  # a call was sent again
         self.assertEqual(self.run_replay([(409, {"unfinished_since_ms": 1}, 0)])[0], 1)
-        held = {"held_missing_total": 2, "held_missing": [item, item], "next": None}
+        held = report(held_missing_total=2, held_missing=[item, item], next=None)
         code, counts, lists = self.run_replay([(200, held, 0)])
         self.assertEqual((code, lists["held_missing"]), (2, 2))
 
@@ -245,12 +294,26 @@ class ReplayTest(unittest.TestCase):
             dr_drill.post_with_deadline = real
 
     def test_a_foreign_answer_is_refused_without_its_content(self):
-        for bad in ({"next": None, "extents": "secret-key"}, {"next": None, "unreadable": "secret-key"},
-                    {"next": "secret-key"}, {"next": None, "extents": True}, {"next": None, "extents": -1}):
+        for bad in (report(next=None, extents="secret-key"), report(next=None, unreadable="secret-key"),
+                    report(next="secret-key"), report(next=None, extents=True),
+                    report(next=None, extents=-1), {"next": None}):
             self.assertFalse(dr_drill.well_formed(bad))
             self.assertEqual(self.run_replay([(200, bad, 0)])[0], 1)  # and no content in state
-        page = {"extents": 1, "next": {"phase": "secret-key/with.dots"}}
-        last = {"extents": 1, "next": None}
+        # A cursor the Worker could not have written: its phase is no
+        # ReplayPhase, a field is unknown, missing or of another type.
+        for bad in (cursor(phase="secret"), cursor(phase="secret-key/with.dots"), cursor(key="k"),
+                    {k: v for k, v in cursor().items() if k != "after"}, cursor(extent="1"),
+                    cursor(extent=True)):
+            self.assertFalse(dr_drill.well_formed(report(next=bad)))
+            self.assertEqual(self.run_replay([(200, report(next=bad), 0)])[0], 1)
+        # A list longer than the total it lists the first ids of, or a count
+        # past 63 bits.
+        for bad in (report(next=None, damaged=["a"]), report(next=None, held_missing=["a"]),
+                    report(next=None, other_bucket_total=1, other_bucket=["a", "b"]),
+                    report(next=None, extents=1 << 63)):
+            self.assertFalse(dr_drill.well_formed(bad))
+        page = report(extents=1, next=cursor(phase="held", name="n", run_ms=1))
+        last = report(extents=1, next=None)
         self.assertEqual(self.run_replay([(200, page, 0), (200, last, 0)])[0], 0)
 
     def test_tls_keeps_checks_and_writes_no_key_log(self):
@@ -265,23 +328,108 @@ class ReplayTest(unittest.TestCase):
                     os.environ["SSLKEYLOGFILE"] = old
             self.assertIsNone(context.keylog_filename)
             self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, dr_drill.ssl.CERT_REQUIRED)
+            self.assertFalse((Path(work) / "keys").exists())  # not even opened
 
     def test_a_cut_off_answer_or_a_stuck_cursor_is_never_clean(self):
         self.assertEqual(self.run_replay([(200, {}, 0)])[0], 1)  # no `next`: not a whole report
-        page = {"extents": 1, "next": {"phase": "x", "after": 1}}
+        page = report(extents=1, next=cursor(after="a"))
         self.assertEqual(self.run_replay([(200, page, 0), (200, page, 0)])[0], 1)
+
+
+    def test_only_the_optional_fields_may_be_left_out(self):
+        whole = report(next=None)
+        self.assertTrue(dr_drill.well_formed(whole))
+        for k in dr_drill.REPLAY_OPTIONAL:
+            self.assertTrue(dr_drill.well_formed({f: v for f, v in whole.items() if f != k}))
+        for k in set(whole) - dr_drill.REPLAY_OPTIONAL - {"next"}:
+            self.assertFalse(dr_drill.well_formed({f: v for f, v in whole.items() if f != k}), k)
+
+    def test_a_bad_document_is_no_answer(self):
+        real = dr_drill.post_with_deadline
+        try:
+            for data in (b"{\xff\xfe", b"{" * 100000, b'{"next":'):
+                dr_drill.post_with_deadline = lambda *a, d=data, **k: (200, d)
+                self.assertEqual(dr_drill.replay_step("t", "h", {})[1], {})
+        finally:
+            dr_drill.post_with_deadline = real
+
+    def test_an_answer_after_the_replay_deadline_is_not_clean(self):
+        def slow(token, host, body, deadline):
+            time.sleep(0.2)
+            return 200, report(next=None), 0
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            (Path(work) / "admin.token").write_text("t\n")
+            code = dr_drill.replay(state, "h", Path(work) / "admin.token", 5, step=slow, limit_s=0.1)[0]
+        self.assertEqual(code, 1)
+
+    def test_no_resend_or_pause_past_the_replay_deadline(self):
+        real = dr_drill.post_with_deadline
+        sent = []
+        try:
+            dr_drill.post_with_deadline = lambda *a, **k: sent.append(a[4]) or (503, b"")
+            status, _, resent = dr_drill.replay_step("t", "h", {}, deadline=time.monotonic() + 20,
+                                                     pause=lambda s: None)
+        finally:
+            dr_drill.post_with_deadline = real
+        self.assertEqual((status, resent, len(sent)), (503, 0, 1))  # a 35 s pause would cross it
+        self.assertLessEqual(sent[0], 20)
+
+    def test_a_refusal_is_not_sent_again(self):
+        real = dr_drill.post_with_deadline
+        sent = []
+        try:
+            dr_drill.post_with_deadline = lambda *a, **k: sent.append(1) or (404, b"")
+            status, _, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
+        finally:
+            dr_drill.post_with_deadline = real
+        self.assertEqual((status, resent, len(sent)), (404, 0, 1))
+
+
+class TransportTest(unittest.TestCase):
+    def test_a_complete_answer_with_connection_close_is_read(self):
+        body = b'{"next":null}'
+        reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        self.assertEqual(post_local(lambda c: c.sendall(reply)), (200, body))
+
+    def test_a_chunked_answer_is_read(self):
+        reply = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{"a"\r\n3\r\n:1}\r\n0\r\n\r\n'
+        self.assertEqual(post_local(lambda c: c.sendall(reply)), (200, b'{"a":1}'))
+
+    def test_a_cut_off_or_unframed_answer_is_no_answer(self):
+        for reply in (b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"next":null}',
+                      b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"next":null}',
+                      b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{"next":null}'):
+            with self.assertRaises(dr_drill.NoAnswer):
+                post_local(lambda c, r=reply: c.sendall(r))
+
+    def test_trickling_headers_hit_the_deadline(self):
+        def trickle(conn):
+            for b in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 100:
+                conn.sendall(bytes([b]))
+                time.sleep(0.05)
+        start = time.monotonic()
+        with self.assertRaises(dr_drill.NoAnswer):
+            post_local(trickle, seconds=0.5)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_a_refusal_with_a_broken_body_keeps_its_status(self):
+        reply = b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n<html>"
+        self.assertEqual(post_local(lambda c: c.sendall(reply)), (404, b""))
 
 
 class BackupTest(unittest.TestCase):
     def test_only_automatic_backups_are_restore_points(self):
+        policy = {"id": "pol", "name": "Production daily"}
         ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
         ps.call = lambda method, path: {"data": [
             {"id": "manual", "state": "success", "completed_at": "2026-12-03T15:30:00Z",
-             "backup_policy": None},
+             "started_at": "2026-12-03T15:29:00Z", "backup_policy": None},
             {"id": "auto", "state": "success", "completed_at": "2026-12-03T13:00:00Z",
-             "backup_policy": {"name": "Production daily"}},
+             "started_at": "2026-12-03T12:59:00Z", "backup_policy": policy},
             {"id": "older", "state": "success", "completed_at": "2026-12-03T01:00:00Z",
-             "backup_policy": {"name": "Production daily"}}]}
+             "started_at": "2026-12-03T00:59:00Z", "backup_policy": policy}]}
         self.assertEqual(ps.latest_backup("main")["id"], "auto")
         ps.call = lambda method, path: {"data": [{"id": "manual", "state": "success",
                                                   "backup_policy": None}]}
@@ -291,9 +439,26 @@ class BackupTest(unittest.TestCase):
         pages = {"1": {"data": [{"id": "manual", "state": "success", "backup_policy": None}],
                        "next_page": 2},
                  "2": {"data": [{"id": "auto", "state": "success", "completed_at": "x",
-                                 "backup_policy": {"name": "Production daily"}}], "next_page": None}}
+                                 "started_at": "x", "backup_policy": policy}], "next_page": None}}
         ps.call = lambda method, path: pages[path.rsplit("page=", 1)[1]]
         self.assertEqual(ps.latest_backup("main")["id"], "auto")
+
+    def test_a_backup_without_an_id_policy_id_or_start_is_never_a_restore_point(self):
+        good = {"id": "auto", "state": "success", "completed_at": "x", "started_at": "x",
+                "backup_policy": {"id": "pol"}}
+        self.assertTrue(dr_drill.usable_backup(good))
+        for bad in ({**good, "id": None}, {**good, "id": ""}, {**good, "backup_policy": {"name": "p"}},
+                    {**good, "backup_policy": True}, {**good, "started_at": None},
+                    {**good, "deleted_at": "x"}, {**good, "state": "running"}):
+            self.assertFalse(dr_drill.usable_backup(bad))
+        ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+        ps.call = lambda method, path: {"data": [{**good, "id": ""}]}
+        with self.assertRaises(SystemExit):
+            ps.latest_backup("main")
+        # A branch is never created without a backup to restore from.
+        for none in (None, ""):
+            with self.assertRaises(SystemExit):
+                dr_drill.restore_branch(None, None, None, None, "drill-x", none, "main")
 
 
 class ArgsTest(unittest.TestCase):
