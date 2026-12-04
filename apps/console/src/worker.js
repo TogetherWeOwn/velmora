@@ -462,7 +462,8 @@ export async function handle(request, env, deps = {}) {
         const status = e.status >= 400 && e.status < 500 ? e.status : 502;
         return error(status, e.code, e.message);
       }
-      console.log(JSON.stringify({ event: "api-error", name: e?.name }));
+      // An upstream exception can carry request data in any of its fields.
+      console.log(JSON.stringify({ event: "api-error" }));
       return error(500, "InternalError", "The request failed.");
     }
   }

@@ -411,9 +411,13 @@ mod queue_export {
         ctx: worker_sys::Context,
     ) -> std::result::Result<JsValue, JsValue> {
         std::panic::AssertUnwindSafe(async move {
-            if let Err(e) = super::handle_queue(event, env, worker::Context::new(ctx)).await {
-                worker::console_log!("{}", &e);
-                panic!("{e}");
+            if super::handle_queue(event, env, worker::Context::new(ctx))
+                .await
+                .is_err()
+            {
+                // Failing the invocation still retries the batch. The runtime
+                // can retain the panic text, so keep binding errors out of it.
+                panic!("queue handler failed");
             }
             Ok(JsValue::UNDEFINED)
         })

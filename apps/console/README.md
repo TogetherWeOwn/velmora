@@ -76,8 +76,9 @@ the access away.
 4. Attach the hostname as a Workers custom domain, and put it behind
    Access.
 
-At idle it costs nothing beyond the Workers plan. It uses no KV, no
-Durable Objects and no Logs.
+At idle it costs nothing beyond the Workers plan. It uses no KV or
+Durable Objects. Keep native Workers Logs and Traces disabled. They can
+retain incoming paths and S3 subrequest paths, including object keys.
 
 ## Tests
 

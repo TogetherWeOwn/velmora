@@ -2426,6 +2426,14 @@ Each run logs one `scrub: checked=... ended=...` line. `refetched=` counts artic
 
 ## Usage counters and metrics
 
+Keep native Cloudflare Workers Logs and Traces disabled for the S3
+Worker. Cloudflare can attach URL paths to custom logs even with query
+redaction enabled and invocation logs disabled. Trace attributes can
+also include fetch URLs and R2 keys. Before enabling either signal,
+verify on isolated staging that a synthetic S3 request produces a
+retained event with no object key, presigned query, authorization
+header or body.
+
 The catalogue keeps running totals so that the status and dashboard
 routes read a handful of rows instead of counting tables: extents by
 state, outbox rows by stage, bytes not yet released and bytes pinned,
