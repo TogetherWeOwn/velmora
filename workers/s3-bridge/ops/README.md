@@ -3163,8 +3163,9 @@ The command reports the repo-local Wrangler version and the module digest.
 It needs `psql` on `PATH` and the lockfile dependencies installed with
 `npm ci` in the Worker directory. It takes no credentials and creates no
 cloud resources. Both `rehearse` and `drill` repeat the local checks before
-creating a run directory. Pass `--expect-digest` to those commands too so
-they verify the same archive immediately before provisioning.
+creating a run directory. `drill` requires `--expect-digest` and checks the
+archive again just before using it with the production escrow. Pass the
+same digest to `rehearse` to verify its archive as well.
 
 ### Staging rehearsal
 
@@ -3232,6 +3233,7 @@ settled. It needs `VELMORA_DRILL_PRODUCTION=yes`.
 ```
 VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
   --planetscale-env <file> --release <pre-merge release dir> \
+  --expect-digest <protected staging module digest> \
   --pg-app <file> --pg-migrate <file> --pg-ro <file> \
   --kek-file <escrow file> --safety-bucket <production SAFETY bucket> \
   --cache-bucket velmora-release-stage-cache

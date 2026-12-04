@@ -1125,14 +1125,20 @@ def preflight(args):
         raise DrillError(f"repo-local Wrangler {pinned} did not run at the pinned version; run npm ci")
 
     args.release = str(Path(args.release).resolve())
-    digest = subprocess.run([sys.executable, "-I", str(WORKER / "tools" / "release_digest.py"), args.release],
+    release_digest = verify_release(args.release, args.expect_digest)
+    log("preflight_ok", wrangler=pinned, release_digest=release_digest)
+
+
+def verify_release(release, expected):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    digest = subprocess.run([sys.executable, "-I", str(WORKER / "tools" / "release_digest.py"), release],
                             env=env, capture_output=True, text=True)
     if digest.returncode or not re.fullmatch(r"[0-9a-f]{64}\n", digest.stdout):
         raise DrillError("--release must hold the two archived Worker modules")
     release_digest = digest.stdout.strip()
-    if args.expect_digest is not None and release_digest != args.expect_digest:
+    if expected is not None and release_digest != expected:
         raise DrillError("archived Worker module digest does not match --expect-digest")
-    log("preflight_ok", wrangler=pinned, release_digest=release_digest)
+    return release_digest
 
 
 def prepare(args, state, ps):
@@ -1457,6 +1463,9 @@ def cmd_drill(args):
         drop_access_keys(migrate)
         migrate_and_arm(state, migrate, "rst")
         queues, worker, host = drill_resources(state, cf)
+        # A restore can take minutes. Verify the archive again before using
+        # it with the production escrow and the restored catalogue.
+        verify_release(args.release, args.expect_digest)
         token, kek_active = worker_secrets(state, args.kek_file)
         admin = Admin(host, token)
         # Production's SAFETY bucket, read by the replay. The drill Worker
@@ -1673,17 +1682,19 @@ def main(argv=None):
     common.add_argument("--keep", action="store_true", help="skip the teardown (debugging only)")
     archive = argparse.ArgumentParser(add_help=False)
     archive.add_argument("--release", required=True, help="directory of pre-merge Worker modules")
-    archive.add_argument("--expect-digest", help="expected SHA-256 from the protected stage")
-    sub.add_parser("preflight", parents=[archive], help="check local tools and Worker modules offline")
+    local = sub.add_parser("preflight", parents=[archive], help="check local tools and Worker modules offline")
     worker = argparse.ArgumentParser(add_help=False, parents=[archive])
     worker.add_argument("--pg-app", required=True, help="0600 production kofra_app connection file")
     worker.add_argument("--pg-migrate", required=True, help="0600 production kofra_migrate connection file")
     worker.add_argument("--cache-bucket", required=True, help="an existing staging R2 bucket for CACHE")
     rehearse = sub.add_parser("rehearse", parents=[common, worker])
+    drill = sub.add_parser("drill", parents=[common, worker])
+    for parser_mode in (local, rehearse, drill):
+        parser_mode.add_argument("--expect-digest", required=parser_mode is drill,
+                                 help="expected SHA-256 from the protected stage")
     rehearse.add_argument("--safety-bucket", required=True, help="an existing staging R2 bucket for SAFETY")
     rehearse.add_argument("--objects", type=int, default=20, choices=range(2, 201),
                           metavar="2..200")
-    drill = sub.add_parser("drill", parents=[common, worker])
     drill.add_argument("--pg-ro", required=True, help="0600 production kofra_ro connection file")
     drill.add_argument("--kek-file", required=True, help="0600 KEK escrow file")
     drill.add_argument("--safety-bucket", required=True, help="production SAFETY bucket (read by the replay)")

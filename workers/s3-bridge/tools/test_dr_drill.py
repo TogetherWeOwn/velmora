@@ -3,8 +3,10 @@
 No credential, no network."""
 
 import base64
+from contextlib import redirect_stderr
 import hashlib
 import hmac
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -542,6 +544,18 @@ class ArgsTest(unittest.TestCase):
                     dr_drill.main(base + ["--objects", bad])
                 finally:
                     sys.stderr = old
+
+    def test_production_drill_requires_expected_digest(self):
+        args = ["drill", "--work", "/nonexistent", "--planetscale-env", "p", "--release", "r",
+                "--pg-app", "a", "--pg-migrate", "m", "--pg-ro", "ro", "--kek-file", "k",
+                "--safety-bucket", "s", "--cache-bucket", "c"]
+        stderr = StringIO()
+        with patch.object(dr_drill, "cmd_drill") as command, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as failure:
+                dr_drill.main(args)
+            command.assert_not_called()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("--expect-digest", stderr.getvalue())
 
 
 class PreflightTest(unittest.TestCase):
