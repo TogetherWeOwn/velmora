@@ -1,5 +1,6 @@
 mod service_support;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 use service_support::*;
 use velmora_bridge::config::{GcMode, FULL_GC_GRACE_MS};
@@ -149,7 +150,8 @@ async fn an_unsettled_recovery_record_blocks_the_entire_page() {
     let blocked = report(&rig, REPORT, 409).await;
     assert_eq!(blocked["blocked"], "unsettled_recovery_records");
     assert_eq!(blocked["candidates"], serde_json::json!([]));
-    assert_ne!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
+    assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
+    assert!(rig.bridge.catalog.gc_full_cursor().await.unwrap().is_none());
     assert!(rig.bridge.safety.contains(&extent.id.safety_key()));
 
     rig.bridge
@@ -225,4 +227,97 @@ async fn every_copy_alias_needs_its_own_aged_tombstone() {
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn full_final_window_reaches_the_resting_cursor() {
+    let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
+    for _ in 0..9 {
+        put(&rig, &bucket, &signer, "overwritten").await;
+    }
+    rig.bridge.clock.advance_ms(FULL_GC_GRACE_MS);
+    let page = report(&rig, REPORT, 200).await;
+    assert_eq!(page["scanned"], 16);
+    assert_eq!(page["held"].as_array().unwrap().len(), 16);
+    let next = page["next"].as_str().unwrap();
+    let end = report(&rig, &format!("{REPORT}?after={next}"), 200).await;
+    assert_eq!(end["scanned"], 0);
+    assert!(end["next"].is_null());
+
+    assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
+    assert_eq!(
+        rig.bridge
+            .catalog
+            .gc_full_cursor()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(next)
+    );
+    assert!(rig.bridge.dispatch().await.unwrap().gc_enqueued);
+    assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
+    assert!(!rig.bridge.dispatch().await.unwrap().gc_enqueued);
+}
+
+#[tokio::test]
+async fn versioning_on_another_bucket_blocks_collection() {
+    let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
+    let extent = put(&rig, &bucket, &signer, "deleted").await;
+    remove(&rig, &signer, "deleted").await;
+    rig.bridge.clock.advance_ms(FULL_GC_GRACE_MS);
+    let other = rig.bucket("versions", false).await;
+    assert_eq!(
+        rig.bridge
+            .catalog
+            .set_bucket_versioning(&other, VersioningStatus::Enabled, rig.now())
+            .await
+            .unwrap(),
+        Guard::Applied(()),
+    );
+    let blocked = report(&rig, REPORT, 409).await;
+    assert_eq!(blocked["blocked"], "versioning_configured");
+    assert_eq!(blocked["candidates"], serde_json::json!([]));
+    assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
+    assert!(rig.bridge.safety.contains(&extent.id.safety_key()));
+}
+
+#[tokio::test]
+async fn bulk_delete_keeps_the_exact_postgres_tombstone_ids() {
+    let (rig, bucket, signer) = setup(GcMode::Off, Layout::flat()).await;
+    let mut xml = String::from("<Delete>");
+    for n in 0..6 {
+        let key = format!("bulk-{n}");
+        put(&rig, &bucket, &signer, &key).await;
+        xml.push_str(&format!("<Object><Key>{key}</Key></Object>"));
+    }
+    xml.push_str("</Delete>");
+    let md5 = STANDARD.encode(md5::compute(xml.as_bytes()).0);
+    let deleted = rig
+        .call(
+            &signer,
+            Method::Post,
+            &format!("/{BUCKET}"),
+            &[("delete", "")],
+            &[("content-md5", &md5)],
+            xml.as_bytes(),
+        )
+        .await;
+    deleted.expect(200);
+    assert_eq!(deleted.values("Deleted").len(), 6);
+    rig.bridge.clock.advance_ms(FULL_GC_GRACE_MS);
+
+    let db = &rig.bridge.catalog.sql;
+    if db.dialect() == Dialect::Postgres {
+        let proven = report(&rig, REPORT, 200).await;
+        assert_eq!(proven["candidates"].as_array().unwrap().len(), 12);
+        assert!(proven["held"].as_array().unwrap().is_empty());
+        db.inner
+            .fixture_script("UPDATE generations SET deleted_by = NULL")
+            .unwrap();
+    }
+    // Older rows can still prove retirement when their prefix yields a
+    // bounded verdict. This congested prefix leaves them held.
+    let historical = report(&rig, REPORT, 200).await;
+    assert!(historical["candidates"].as_array().unwrap().is_empty());
+    assert_eq!(historical["held"].as_array().unwrap().len(), 12);
 }

@@ -91,18 +91,18 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def gc_dry_run(host, admin_token):
+def gc_dry_run_route(host, admin_token):
     connection = http.client.HTTPSConnection(host, timeout=30)
     try:
-        connection.request("GET", "/_admin/gc-dry-run",
+        # The staging D1 fixture has no schema. This still exercises
+        # config parsing, bearer auth and the route before its first read.
+        connection.request("GET", "/_admin/gc-dry-run?after=invalid",
                            headers={"Authorization": f"Bearer {admin_token}"})
         response = connection.getresponse()
-        if response.status != 200 or response.getheader("Cache-Control") != "no-store":
-            raise SystemExit(f"Staging GC dry run refused (HTTP {response.status})")
-        report = json.load(response)
-        if (report["gc_mode"] != "full" or report["blocked"] is not None
-                or report["next"] is not None or report["candidates"] or report["held"]):
-            raise SystemExit("The staging GC dry run did not return a clean empty report")
+        if response.status != 400 or response.getheader("Cache-Control") != "no-store":
+            raise SystemExit(f"Staging GC dry run route check failed (HTTP {response.status})")
+        if json.load(response).get("message") != "Invalid GC cursor.":
+            raise SystemExit("Staging GC dry run route did not validate the cursor")
     finally:
         connection.close()
 
@@ -156,7 +156,7 @@ def main():
             clean_env = {key: value for key, value in os.environ.items()
                          if key not in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")}
             subprocess.run(["bash", "smoke/unsigned-get.sh", host], env=clean_env, check=True)
-            gc_dry_run(host, admin_token)
+            gc_dry_run_route(host, admin_token)
             print(f"Staging smoke passed for Worker version {versions[0]}")
         except subprocess.CalledProcessError as error:
             # Wrangler logs can contain account and fixture identifiers.

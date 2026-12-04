@@ -1408,22 +1408,27 @@ every generation retirement, and every tombstone must be at least 31 days
 old. Each tombstone must match the generation's bucket, key and retirement
 time and sort after the generation. The original generation and all its
 copy aliases must be deleted, with no open upload reference.
+PostgreSQL records the exact tombstone ID for new retirements. Older
+retirements rely on a bounded lookup in the recovery store.
 
 The report lists rows kept for missing proof in `held`. This includes
-superseded generations, buckets with versioning configured, and
-historical or heavily copied extents whose evidence the
+superseded generations and historical or heavily copied extents whose evidence the
 bounded lookup cannot prove. A blocked page returns HTTP 409, a `blocked`
 reason and no deletion candidates. Stop the preflight on that result or
 an error. A catalogue behind its rollback stamp, a replay in progress or
 finished inside the grace window, and unsettled recovery records that
-could publish another alias all stop collection.
+could publish another alias all stop collection. A versioning configuration
+on any bucket also blocks collection because replay can treat a tombstone
+as a versioned delete marker while retaining versions of a copy alias.
 
 `GC_MODE=full` uses that same planner and rechecks the whole page in the
 catalogue before issuing any R2 deletes. It handles ciphertext only.
 Wrapped keys, article metadata and recovery records remain subject to
 their own retention paths. `GC_ORPHANS` retains its independent rules.
-Keep full GC off across restores and for 31 days after any restore,
-including one undone before a replay recorded it.
+Keep full GC off when enabling bucket versioning, across restores and for
+31 days after any restore, including one undone before a replay recorded
+it. Server-side copy must have used a publication mark since it was
+first enabled, so failed copies can be ruled out from the catalogue.
 
 ## Upload parts that left their upload
 

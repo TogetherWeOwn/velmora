@@ -1158,10 +1158,13 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn gc_full_unpublished(&self) -> Result<bool> {
         gc_full::unpublished(self).await
     }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        gc_full::versioning(self).await
+    }
     async fn gc_full_cursor(&self) -> Result<Option<String>> {
         gc_full::cursor(self).await
     }
-    async fn gc_full_save_cursor(&self, previous: Option<&str>, next: &str) -> Result<()> {
+    async fn gc_full_save_cursor(&self, previous: Option<&str>, next: &str) -> Result<bool> {
         gc_full::save_cursor(self, previous, next).await
     }
     async fn gc_full_claim(

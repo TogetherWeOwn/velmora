@@ -7,13 +7,15 @@ use crate::config::{Maintenance, FULL_GC_GRACE_MS};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::recovery::{delete_blob, read_tombstone, tombstone_id, Layout};
 use crate::types::{
-    BridgeError, BucketId, GcAction, GcRow, GenerationId, GenerationState, Result, UnixMs,
+    BridgeError, BucketId, GcAction, GcRow, GenerationId, GenerationState, Job, Result, UnixMs,
+    JOB_VERSION,
 };
 
 pub(crate) const WINDOW: u32 = 16;
 pub(crate) const MAX_REFERENCES: u32 = 4;
 const MAX_TOMBSTONES_PER_PREFIX: u32 = 4;
 const REST_MS: i64 = 24 * 60 * 60 * 1000;
+const PAGE_DELAY_SECS: u32 = 15;
 
 /// A position in the open GC queue, ordered by due time and row id.
 pub type Position = (i64, i64);
@@ -61,9 +63,9 @@ pub struct Reference {
     pub bucket: BucketId,
     pub key: String,
     pub state: GenerationState,
-    pub versioning_configured: bool,
     pub created_at: UnixMs,
     pub retired_at: Option<UnixMs>,
+    pub deleted_by: Option<GenerationId>,
 }
 
 /// Catalogue evidence for a GC row's extent.
@@ -103,13 +105,23 @@ pub(crate) struct Held {
     reason: &'static str,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Block {
+    RestoreOrRollback,
+    VersioningConfigured,
+    UnsettledRecoveryRecords,
+    InvalidQueueCandidate,
+    MissingExtent,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Report {
     gc_mode: &'static str,
     cutoff_ms: i64,
     scanned: usize,
     next: Option<String>,
-    blocked: Option<&'static str>,
+    blocked: Option<Block>,
     candidates: Vec<Candidate>,
     held: Vec<Held>,
 }
@@ -137,6 +149,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         let Some(after) = scan(&saved)?.position(now) else {
             return Ok(false);
         };
+        // A full final window has a continuation even when the next
+        // window is empty. Run it once to put the pass to rest.
+        if after != START {
+            return Ok(true);
+        }
         let cutoff = now.plus_ms(-FULL_GC_GRACE_MS);
         Ok(!self
             .catalog
@@ -152,8 +169,18 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             return Ok(());
         };
         let plan = self.gc_full_plan(after, now).await?;
-        if plan.report.blocked() {
-            return Err(BridgeError::Invalid("full GC safety check failed"));
+        match plan.report.blocked {
+            // These are normal hold states. Leave the cursor in place
+            // so the next dispatcher pass can try again without DLQs.
+            Some(
+                Block::RestoreOrRollback
+                | Block::VersioningConfigured
+                | Block::UnsettledRecoveryRecords,
+            ) => return Ok(()),
+            Some(Block::InvalidQueueCandidate | Block::MissingExtent) => {
+                return Err(BridgeError::Invalid("full GC safety check failed"));
+            }
+            None => {}
         }
         if !plan.claims.is_empty() {
             // Validate the entire page on the write path before the
@@ -179,13 +206,21 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 self.catalog.gc_done(row.id, self.clock.now()).await?;
             }
         }
+        let more = plan.report.next.is_some();
         let next = match plan.report.next {
             Some(next) => next,
             None => Scan::RestUntil(now.plus_ms(REST_MS).0).encode(),
         };
-        self.catalog
+        let advanced = self
+            .catalog
             .gc_full_save_cursor(saved.as_deref(), &next)
-            .await
+            .await?;
+        if more && advanced {
+            self.jobs
+                .send(&Job::Gc { v: JOB_VERSION }, PAGE_DELAY_SECS)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn gc_full_plan(&self, after: Position, now: UnixMs) -> Result<Plan> {
@@ -206,7 +241,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             || self.stamp_read_checked().await?.is_none()
             || self.catalog.gc_full_replay_blocks(cutoff).await?
         {
-            plan.report.blocked = Some("restore_or_rollback");
+            plan.report.blocked = Some(Block::RestoreOrRollback);
             return Ok(plan);
         }
 
@@ -226,11 +261,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 || row.due_at > cutoff
                 || !valid_id(row.extent_id.as_str(), "x_", 26)
             {
-                plan.report.blocked = Some("invalid_queue_candidate");
+                plan.report.blocked = Some(Block::InvalidQueueCandidate);
                 break;
             }
             let Some(evidence) = self.catalog.gc_full_references(&row.extent_id).await? else {
-                plan.report.blocked = Some("missing_extent");
+                plan.report.blocked = Some(Block::MissingExtent);
                 break;
             };
             let tombstones = match self.gc_full_prove(&evidence, cutoff).await? {
@@ -244,12 +279,19 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 }
             };
             if !recovery_checked {
+                // Replay interprets a tombstone as a delete marker in a
+                // versioned bucket. A copy record on a different bucket
+                // could then retain a version despite a settled floor.
+                if self.catalog.gc_full_versioning().await? {
+                    plan.report.blocked = Some(Block::VersioningConfigured);
+                    break;
+                }
                 // A failed CopyObject can leave a recovery record on
                 // another key whose generation has no catalogue row.
                 // Until its floor is settled we cannot rule out a replay
                 // publishing a reference to any of these extents.
                 if self.catalog.gc_full_unpublished().await? {
-                    plan.report.blocked = Some("unsettled_recovery_records");
+                    plan.report.blocked = Some(Block::UnsettledRecoveryRecords);
                     break;
                 }
                 recovery_checked = true;
@@ -301,9 +343,6 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         }
         let mut proofs = Vec::with_capacity(evidence.references.len());
         for reference in &evidence.references {
-            if reference.versioning_configured {
-                return Ok(Err("versioning_configured"));
-            }
             let Some(retired_at) = reference.retired_at.filter(|at| {
                 reference.state == GenerationState::Deleted
                     && at.0 > 0
@@ -337,6 +376,21 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         if !valid_id(reference.generation.as_str(), "g_", 29) {
             return Ok(None);
         }
+        if let Some(id) = &reference.deleted_by {
+            if !valid_id(id.as_str(), "g_", 29) {
+                return Ok(None);
+            }
+            for layout in Layout::all() {
+                let name = layout.tombstone_key(id);
+                if let Some(proof) = self
+                    .gc_full_open_proof(&name, reference, retired_at, cutoff)
+                    .await?
+                {
+                    return Ok(Some(proof));
+                }
+            }
+            return Ok(None);
+        }
         let first = tombstone_id(retired_at, &reference.generation, [0; 8]);
         for layout in Layout::all() {
             let prefix = format!("{}{}", layout.tombstone_prefix(), &first.as_str()[2..15]);
@@ -348,25 +402,43 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 continue;
             }
             for name in names {
-                let Some(t) = read_tombstone(&self.safety, &self.kek, &name).await? else {
-                    continue;
-                };
-                if t.bucket_id == reference.bucket.as_str()
-                    && t.key == reference.key
-                    && t.id.as_str() > reference.generation.as_str()
-                    && t.deleted_at == retired_at.0
-                    && t.deleted_at <= cutoff.0
+                if let Some(proof) = self
+                    .gc_full_open_proof(&name, reference, retired_at, cutoff)
+                    .await?
                 {
-                    return Ok(Some(TombstoneProof {
-                        generation_id: reference.generation.as_str().to_owned(),
-                        retired_at_ms: retired_at.0,
-                        tombstone_id: t.id,
-                        tombstone_at_ms: t.deleted_at,
-                    }));
+                    return Ok(Some(proof));
                 }
             }
         }
         Ok(None)
+    }
+
+    async fn gc_full_open_proof(
+        &self,
+        name: &str,
+        reference: &Reference,
+        retired_at: UnixMs,
+        cutoff: UnixMs,
+    ) -> Result<Option<TombstoneProof>> {
+        let t = match read_tombstone(&self.safety, &self.kek, name).await {
+            Ok(Some(t)) => t,
+            Err(error @ BridgeError::Blob(_)) => return Err(error),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        if t.bucket_id != reference.bucket.as_str()
+            || t.key != reference.key
+            || t.id.as_str() <= reference.generation.as_str()
+            || t.deleted_at != retired_at.0
+            || t.deleted_at > cutoff.0
+        {
+            return Ok(None);
+        }
+        Ok(Some(TombstoneProof {
+            generation_id: reference.generation.as_str().to_owned(),
+            retired_at_ms: retired_at.0,
+            tombstone_id: t.id,
+            tombstone_at_ms: t.deleted_at,
+        }))
     }
 }
 

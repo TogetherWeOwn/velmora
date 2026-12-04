@@ -2056,10 +2056,13 @@ pub trait Catalog {
     async fn gc_full_unpublished(&self) -> Result<bool> {
         Err(BridgeError::NotImplemented("full GC unpublished check"))
     }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC versioning check"))
+    }
     async fn gc_full_cursor(&self) -> Result<Option<String>> {
         Err(BridgeError::NotImplemented("full GC cursor"))
     }
-    async fn gc_full_save_cursor(&self, _previous: Option<&str>, _next: &str) -> Result<()> {
+    async fn gc_full_save_cursor(&self, _previous: Option<&str>, _next: &str) -> Result<bool> {
         Err(BridgeError::NotImplemented("full GC cursor save"))
     }
     async fn gc_full_claim(

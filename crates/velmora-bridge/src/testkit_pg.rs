@@ -87,8 +87,12 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
         include_str!("../../../workers/s3-bridge/pg/0016_generations_versions_index.sql"),
     ),
     (
-        "0017_gc_unpublished_index.sql",
-        include_str!("../../../workers/s3-bridge/pg/0017_gc_unpublished_index.sql"),
+        "0017_gc_tombstone_proof.sql",
+        include_str!("../../../workers/s3-bridge/pg/0017_gc_tombstone_proof.sql"),
+    ),
+    (
+        "0018_gc_indexes.sql",
+        include_str!("../../../workers/s3-bridge/pg/0018_gc_indexes.sql"),
     ),
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";

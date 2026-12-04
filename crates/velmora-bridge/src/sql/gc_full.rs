@@ -51,14 +51,12 @@ pub(super) async fn references<S: Sql>(
     let mut r = Cols::new(row);
     let origin = r.opt_text()?.map(GenerationId::new);
     let open_upload = r.num::<i64>()? != 0;
-    let ref_sql = if c.sql.supports_bucket_versioning() {
-        REFERENCES_VERSIONING
-    } else {
-        REFERENCES
-    };
     let refs = c
         .sql
-        .query(ref_sql, &[params[0].clone(), ref_limit()])
+        .query(
+            c.sql.dialect().pick(REFERENCES, REFERENCES_PG),
+            &[params[0].clone(), ref_limit()],
+        )
         .await?;
     let references = refs
         .into_iter()
@@ -71,7 +69,7 @@ pub(super) async fn references<S: Sql>(
                 state: r.parsed(GenerationState::parse)?,
                 created_at: r.ms()?,
                 retired_at: r.opt_ms()?,
-                versioning_configured: r.num::<i64>()? != 0,
+                deleted_by: r.opt_text()?.map(GenerationId::new),
             })
         })
         .collect::<Result<_>>()?;
@@ -90,6 +88,10 @@ pub(super) async fn unpublished<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
     Ok(!c.sql.query(UNPUBLISHED, &[]).await?.is_empty())
 }
 
+pub(super) async fn versioning<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
+    Ok(c.sql.supports_bucket_versioning() && !c.sql.query(VERSIONING, &[]).await?.is_empty())
+}
+
 pub(super) async fn cursor<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<String>> {
     c.sql
         .query(CURSOR, &[])
@@ -104,10 +106,10 @@ pub(super) async fn save_cursor<S: Sql>(
     c: &SqlCatalog<S>,
     previous: Option<&str>,
     next: &str,
-) -> Result<()> {
+) -> Result<bool> {
     // Duplicate deliveries can finish out of order. An older delivery
     // must not move the cursor back over the newer one's progress.
-    match previous {
+    let updated = match previous {
         Some(prev) => {
             c.sql
                 .exec(ADVANCE_CURSOR, &[text(prev), text(next)])
@@ -115,7 +117,7 @@ pub(super) async fn save_cursor<S: Sql>(
         }
         None => c.sql.exec(INSERT_CURSOR, &[text(next)]).await?,
     };
-    Ok(())
+    Ok(updated != 0)
 }
 
 pub(super) async fn claim<S: Sql>(
@@ -128,11 +130,9 @@ pub(super) async fn claim<S: Sql>(
         (GUARD_REPLAY, vec![ms(cutoff), uint(stamp.unwrap_or(0))?]),
         (GUARD_UNPUBLISHED, vec![]),
     ];
-    let guard_reference = if c.sql.supports_bucket_versioning() {
-        GUARD_REFERENCE_VERSIONING
-    } else {
-        GUARD_REFERENCE
-    };
+    if c.sql.supports_bucket_versioning() {
+        statements.push((GUARD_VERSIONING, vec![]));
+    }
     for Claim { row, references } in claims {
         if references.is_empty() || references.len() > MAX_REFERENCES as usize {
             return Err(BridgeError::GuardFailed);
@@ -152,7 +152,7 @@ pub(super) async fn claim<S: Sql>(
         ));
         for (generation, retired_at) in references {
             statements.push((
-                guard_reference,
+                GUARD_REFERENCE,
                 vec![
                     extent(),
                     text(generation.as_str()),
@@ -175,6 +175,7 @@ fn ref_limit() -> SqlValue {
 
 const WINDOW_SQL: &str = "SELECT id, extent_id, action, due_at FROM gc \
     WHERE done_at IS NULL AND (due_at, id) > (?1, ?2) AND due_at <= ?3 \
+      AND (action = 'delete_cache' OR action = 'delete_safety') \
     ORDER BY due_at, id LIMIT ?4";
 
 const EXTENT: &str = concat!(
@@ -185,24 +186,19 @@ const EXTENT: &str = concat!(
 
 // Limit the number of extent references before joining generations, so
 // a heavily copied extent never turns a report page into an open scan.
-macro_rules! versioning {
-    () => {
-        "EXISTS (SELECT 1 FROM bucket_versioning bv WHERE bv.bucket_id = g.bucket_id)"
-    };
-}
 macro_rules! reference_rows {
-    ($versioning:expr) => {
+    ($tombstone:literal) => {
         concat!(
             "SELECT g.id, g.bucket_id, g.key, g.state, g.created_at, \
         g.retired_at, ",
-            $versioning,
+            $tombstone,
             " FROM (SELECT generation_id FROM generation_extents \
         WHERE extent_id = ?1 LIMIT ?2) AS refs JOIN generations g ON g.id = refs.generation_id"
         )
     };
 }
-const REFERENCES: &str = reference_rows!("0");
-const REFERENCES_VERSIONING: &str = reference_rows!(versioning!());
+const REFERENCES: &str = reference_rows!("NULL");
+const REFERENCES_PG: &str = reference_rows!("g.deleted_by");
 
 macro_rules! active_restore {
     () => {
@@ -230,6 +226,18 @@ const GUARD_UNPUBLISHED: &str = concat!(
     ")"
 );
 
+macro_rules! versioning_sql {
+    () => {
+        "SELECT 1 FROM bucket_versioning LIMIT 1"
+    };
+}
+const VERSIONING: &str = versioning_sql!();
+const GUARD_VERSIONING: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (",
+    versioning_sql!(),
+    ")"
+);
+
 const GUARD_CANDIDATE: &str = concat!(
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS ( \
        SELECT 1 FROM gc WHERE id = ?2 AND extent_id = ?1 AND action = ?3 \
@@ -242,21 +250,11 @@ const GUARD_CANDIDATE: &str = concat!(
                                 LIMIT ?6) AS refs) <> ?7"
 );
 
-macro_rules! guard_reference {
-    ($versioning:expr) => {
-        concat!(
-            "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS ( \
-        SELECT 1 FROM generations g JOIN generation_extents ge ON ge.generation_id = g.id \
-         WHERE g.id = ?2 AND ge.extent_id = ?1 AND g.state = 'deleted' \
-            AND g.retired_at = ?3 AND g.retired_at >= g.created_at \
-            AND g.retired_at > 0 AND g.retired_at <= ?4",
-            $versioning,
-            ")"
-        )
-    };
-}
-const GUARD_REFERENCE: &str = guard_reference!("");
-const GUARD_REFERENCE_VERSIONING: &str = guard_reference!(concat!(" AND NOT ", versioning!()));
+const GUARD_REFERENCE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS ( \
+    SELECT 1 FROM generations g JOIN generation_extents ge ON ge.generation_id = g.id \
+     WHERE g.id = ?2 AND ge.extent_id = ?1 AND g.state = 'deleted' \
+        AND g.retired_at = ?3 AND g.retired_at >= g.created_at \
+        AND g.retired_at > 0 AND g.retired_at <= ?4)";
 
 const CURSOR: &str = "SELECT v FROM scan_cursors WHERE k = 'gc-full'";
 const ADVANCE_CURSOR: &str = "UPDATE scan_cursors SET v = ?2 WHERE k = 'gc-full' AND v = ?1";
@@ -270,13 +268,15 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     [
         (WINDOW_SQL, vec![I, I, I, I]),
         (EXTENT, vec![T]),
-        (REFERENCES_VERSIONING, vec![T, I]),
+        (REFERENCES_PG, vec![T, I]),
         (REPLAY_BLOCKS, vec![I]),
         (GUARD_REPLAY, vec![I, I]),
         (UNPUBLISHED, vec![]),
         (GUARD_UNPUBLISHED, vec![]),
+        (VERSIONING, vec![]),
+        (GUARD_VERSIONING, vec![]),
         (GUARD_CANDIDATE, vec![T, I, T, I, I, I, I]),
-        (GUARD_REFERENCE_VERSIONING, vec![T, T, I, I]),
+        (GUARD_REFERENCE, vec![T, T, I, I]),
         (CURSOR, vec![]),
         (ADVANCE_CURSOR, vec![T, T]),
         (INSERT_CURSOR, vec![T]),

@@ -423,6 +423,55 @@ pub(super) fn retire_live_in(
     to: GenerationState,
     now: UnixMs,
 ) -> Vec<Stmt> {
+    retire_in(
+        dialect,
+        bucket,
+        key,
+        now,
+        (
+            RETIRE_GENERATION,
+            vec![text(bucket.as_str()), text(key), text(to.as_str()), ms(now)],
+        ),
+    )
+}
+
+/// A PostgreSQL owner delete records the exact tombstone in the same
+/// generation update, even when many deletes share one mint time.
+pub(super) fn retire_deleted_in(
+    dialect: Dialect,
+    bucket: &BucketId,
+    key: &str,
+    now: UnixMs,
+    tombstone: &GenerationId,
+) -> Vec<Stmt> {
+    if dialect == Dialect::Postgres {
+        retire_in(
+            dialect,
+            bucket,
+            key,
+            now,
+            (
+                RETIRE_GENERATION_DELETED_PG,
+                vec![
+                    text(bucket.as_str()),
+                    text(key),
+                    ms(now),
+                    text(tombstone.as_str()),
+                ],
+            ),
+        )
+    } else {
+        retire_live_in(dialect, bucket, key, GenerationState::Deleted, now)
+    }
+}
+
+fn retire_in(
+    dialect: Dialect,
+    bucket: &BucketId,
+    key: &str,
+    now: UnixMs,
+    retire: Stmt,
+) -> Vec<Stmt> {
     let b = || text(bucket.as_str());
     vec![
         (
@@ -430,10 +479,7 @@ pub(super) fn retire_live_in(
             vec![b(), text(key), ms(now), ms(now.plus_ms(SHRED_GRACE_MS))],
         ),
         (RETIRE_OUTBOX, vec![b(), text(key), ms(now)]),
-        (
-            RETIRE_GENERATION,
-            vec![b(), text(key), text(to.as_str()), ms(now)],
-        ),
+        retire,
     ]
 }
 
@@ -1288,6 +1334,10 @@ const LIVE_EXTENTS: &str =
 const RETIRE_GENERATION: &str = "UPDATE generations SET state = ?3, retired_at = ?4 WHERE id = \
                (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
 
+const RETIRE_GENERATION_DELETED_PG: &str = "UPDATE generations SET state = 'deleted', \
+    retired_at = ?3, deleted_by = ?4 WHERE id = \
+    (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
+
 const INSERT_GENERATION: &str =
     "INSERT INTO generations(id, bucket_id, key, state, size, etag, checksum_json, \
            content_json, user_meta_json, extent_count, created_at, retired_at) \
@@ -1619,6 +1669,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
     super::pg_manifest(&[
         (LIVE_EXTENTS, "T"),
         (RETIRE_GENERATION, "TTTI"),
+        (RETIRE_GENERATION_DELETED_PG, "TTIT"),
         (INSERT_GENERATION, "TTTTITTTTII"),
         (INSERT_GENERATION, "TTTTITNTTII"),
         (UPSERT_POINTER, "TTT"),
