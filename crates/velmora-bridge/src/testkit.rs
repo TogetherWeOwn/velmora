@@ -361,10 +361,6 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
 /// The listed-versions index: the twin of PostgreSQL stage 0016.
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
-const MIGRATION_GC_TOMBSTONE_PROOF: &str =
-    include_str!("../../../workers/s3-bridge/migrations-local/0017_gc_tombstone_proof.sql");
-const MIGRATION_GC_INDEXES: &str =
-    include_str!("../../../workers/s3-bridge/migrations-local/0018_gc_indexes.sql");
 
 /// Per-bucket S3 CORS configuration in the local SQLite schema.
 pub const MIGRATION_BUCKET_CORS: &str =
@@ -624,9 +620,7 @@ impl RusqliteSql {
         self.apply(MIGRATION_SMOKE_TENANTS)?;
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
-        self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_GC_TOMBSTONE_PROOF)?;
-        self.apply(MIGRATION_GC_INDEXES)
+        self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)
     }
 
     /// [`Self::with_schema`] after the next release's index drops: the
