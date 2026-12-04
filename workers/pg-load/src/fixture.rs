@@ -383,7 +383,7 @@ async fn publish<C: PgConnect>(
         PublishOutcome::Applied => Ok(()),
         PublishOutcome::FencedOverloaded(_) => Err(OpError::Overloaded),
         PublishOutcome::Refused(_)
-        | PublishOutcome::StorageQuota(_)
+        | PublishOutcome::QuotaRefused(_, _)
         | PublishOutcome::Fenced(_) => Err(OpError::Refused),
     }
 }

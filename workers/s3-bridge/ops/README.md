@@ -3008,8 +3008,11 @@ The management plane serves `/usage` and `/usage/days` with `usage:read`.
 `TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
 managed tenant. With `TENANT_QUOTAS=on`, the PostgreSQL catalogue enforces
 this allowance for published objects and retained object versions across
-the tenant's buckets. It also caps each managed customer tenant at 100
-buckets. Open multipart parts are outside the published storage total.
+the tenant's buckets. Managed customer bucket creation is capped at 100.
+If an operator assignment or a pre-existing tenant exceeds 100 buckets,
+publications return `403 BucketQuotaExceeded` until the bucket count is
+back within the limit. Open multipart parts are outside the published
+storage total.
 The legacy operator path and the dedicated ops canary tenant keep their
 existing policy.
 
@@ -3019,10 +3022,14 @@ request with a grant on its own bucket proceeds normally.
 
 Apply the customer-quota migration before enabling the switch. Rehearse
 over-quota PUT, COPY and multipart completion and a successful overwrite
-at capacity on staging. Before activating, verify that the published-byte
-counters are seeded and check existing customer usage against both limits.
-A scoped customer's deletes can still free space at the limit. Set the
-protected production variable `VELMORA_TENANT_QUOTAS=on` to activate.
+at capacity on staging with `TENANT_QUOTAS=on` and the isolated PostgreSQL
+catalogue and allocation configured. Before activating in production,
+verify `seeded: true` from `GET /_admin/ops-snapshot` and check existing customer
+usage against both limits. Confirm that readiness before every release with
+quotas enabled. Unseeded counters temporarily refuse publication with
+`503 ServiceUnavailable`. A scoped customer's deletes can still free
+space at the limit. Set the protected production variable
+`VELMORA_TENANT_QUOTAS=on` to activate.
 Rollback by setting it to `off` through the same release workflow.
 
 Billing plans and download allowances are owned by the caller. The

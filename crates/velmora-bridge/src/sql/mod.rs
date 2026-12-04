@@ -185,9 +185,10 @@ const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
     WHERE b.id = ?1 AND t.external_ref <> ?3
 ), refusal AS (
     SELECT CASE
-        WHEN ?2::bigint IS NULL THEN CASE WHEN buckets > 100 THEN 1 END
+        WHEN buckets > 100 THEN 1
+        WHEN ?2::bigint IS NULL THEN NULL
         WHEN NOT EXISTS (SELECT 1 FROM usage_global WHERE id = 1 AND all_g = 1) THEN 3
-        WHEN buckets > 100 OR stored > ?2 THEN 2
+        WHEN stored > ?2 THEN 2
     END AS reason FROM usage
 )
 INSERT INTO tx_customer_quota(reason) SELECT reason FROM refusal WHERE reason IS NOT NULL";

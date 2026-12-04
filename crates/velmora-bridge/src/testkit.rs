@@ -1181,7 +1181,9 @@ pub trait PublishUnrecorded: Catalog {
         Ok(match self.commit_generation(c, None, record).await? {
             PublishOutcome::Applied => Guard::Applied(()),
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
-            PublishOutcome::StorageQuota(_) => return Err(BridgeError::CustomerStorageLimit),
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1203,7 +1205,9 @@ pub trait PublishUnrecorded: Catalog {
                 Guard::Applied(())
             }
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
-            PublishOutcome::StorageQuota(_) => return Err(BridgeError::CustomerStorageLimit),
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1223,7 +1227,9 @@ pub trait PublishUnrecorded: Catalog {
         Ok(match self.copy_generation(c, condition, record).await? {
             PublishOutcome::Applied => Guard::Applied(()),
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
-            PublishOutcome::StorageQuota(_) => return Err(BridgeError::CustomerStorageLimit),
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1261,7 +1267,9 @@ pub trait PublishUnrecorded: Catalog {
                     Guard::Applied(())
                 }
                 PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
-                PublishOutcome::StorageQuota(_) => return Err(BridgeError::CustomerStorageLimit),
+                PublishOutcome::QuotaRefused(_, reason) => {
+                    return Err(BridgeError::CustomerQuota(reason))
+                }
                 PublishOutcome::FencedOverloaded(_) => {
                     return Err(BridgeError::Sql("pg: overloaded".into()))
                 }

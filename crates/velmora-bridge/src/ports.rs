@@ -778,9 +778,9 @@ pub enum PublishOutcome {
     Applied,
     /// The guard failed; the batch wrote nothing.
     Refused(Unpublished),
-    /// The storage quota rolled back the batch. The record must be discarded
+    /// The quota check rolled back the batch. The record must be discarded
     /// before the caller can acknowledge the refusal.
-    StorageQuota(Unpublished),
+    QuotaRefused(Unpublished, crate::types::CustomerQuotaRefusal),
     /// CompleteMultipartUpload only. The batch failed with an unknown
     /// outcome and the upload was then moved to its next revision: the
     /// batch had not applied, and its guard can never pass again.

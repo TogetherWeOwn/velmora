@@ -155,7 +155,7 @@ pub(super) async fn published_stamped<S: Sql>(
                 VersionStamp::Unversioned
             },
         )),
-        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerStorageLimit)) => {
+        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerQuota(_))) => {
             Ok(unpublished_outcome(error, record))
         }
         Err(e) => Err(e),
@@ -164,10 +164,9 @@ pub(super) async fn published_stamped<S: Sql>(
 
 fn unpublished_outcome(error: BridgeError, record: Recorded) -> (PublishOutcome, VersionStamp) {
     let unpublished = record.refused(super::GuardRefused(()));
-    let outcome = if matches!(error, BridgeError::CustomerStorageLimit) {
-        PublishOutcome::StorageQuota(unpublished)
-    } else {
-        PublishOutcome::Refused(unpublished)
+    let outcome = match error {
+        BridgeError::CustomerQuota(reason) => PublishOutcome::QuotaRefused(unpublished, reason),
+        _ => PublishOutcome::Refused(unpublished),
     };
     (outcome, VersionStamp::Unversioned)
 }
@@ -815,7 +814,7 @@ pub(super) async fn complete_upload<S: Sql>(
             };
             return Ok((PublishOutcome::Applied, stamp));
         }
-        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerStorageLimit)) => {
+        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerQuota(_))) => {
             return Ok(unpublished_outcome(error, record));
         }
         Err(e) => e,

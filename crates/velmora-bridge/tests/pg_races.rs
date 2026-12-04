@@ -131,8 +131,12 @@ async fn customer_quota_rolls_back_the_losing_publication_across_buckets() {
     )
     .await;
     let (winner, loser) = match results.as_slice() {
-        [Ok(PublishOutcome::Applied), Ok(PublishOutcome::StorageQuota(_))] => (0, 1),
-        [Ok(PublishOutcome::StorageQuota(_)), Ok(PublishOutcome::Applied)] => (1, 0),
+        [Ok(PublishOutcome::Applied), Ok(PublishOutcome::QuotaRefused(_, velmora_bridge::CustomerQuotaRefusal::StorageLimit))] => {
+            (0, 1)
+        }
+        [Ok(PublishOutcome::QuotaRefused(_, velmora_bridge::CustomerQuotaRefusal::StorageLimit)), Ok(PublishOutcome::Applied)] => {
+            (1, 0)
+        }
         other => panic!("expected exactly one write at the quota: {other:?}"),
     };
     assert!(c
@@ -208,7 +212,9 @@ async fn customer_bucket_quota_leaves_retries_and_other_tenants_independent() {
     let extra_request = request("fixture", &extra.name);
     assert!(matches!(
         c.bucket_create_once(&extra_request, &extra).await,
-        Err(BridgeError::CustomerBucketLimit)
+        Err(BridgeError::CustomerQuota(
+            velmora_bridge::CustomerQuotaRefusal::BucketLimit
+        ))
     ));
     assert!(matches!(
         c.bucket_create_once(&last_request, &last).await,

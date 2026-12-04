@@ -2165,9 +2165,9 @@ where
                 let outrun = newest.is_some_and(|n| n > generation.id);
                 lost_at = (!outrun).then_some(upload.revision);
             }
-            PublishOutcome::StorageQuota(record) => {
+            PublishOutcome::QuotaRefused(record, reason) => {
                 super::common::discard_quota_refusal(bridge, &generation, record, observed).await?;
-                return Err(super::common::storage_quota_exceeded().into());
+                return Err(super::common::quota_refused(reason).into());
             }
             PublishOutcome::Fenced(record) => {
                 // The catalogue failed, then showed that nothing was

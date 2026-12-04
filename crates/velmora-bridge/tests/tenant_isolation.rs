@@ -996,6 +996,72 @@ async fn customer_storage_quota_refuses_signed_publications_without_leaving_reco
     assert!(rig.live(&bucket, "discard-failed").await.is_none());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn customer_quota_unseeded_refuses_publications_without_leaving_records() {
+    if !velmora_bridge::testkit::TestSql::postgres_selected() {
+        return;
+    }
+    let mut rig = rig_selected();
+    let catalog = &mut std::rc::Rc::get_mut(&mut rig.bridge).unwrap().catalog;
+    catalog.enable_customer_quotas(5).unwrap();
+    let tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "unseeded-quota-fixture",
+        None,
+        T0,
+    )
+    .await
+    .unwrap()
+    .into_tenant();
+    let bucket = rig.bucket_owned(A_BUCKET, true, &tenant.id).await;
+    let key_id = "AKVLFIXTURE000000001";
+    let signer = rig
+        .key_of(key_id, secret(), KeyStatus::Active, &tenant.id)
+        .await;
+    rig.grant(key_id, &bucket, Perm::Rw).await;
+    rig.put(&signer, A_BUCKET, "source", b"x").await.expect(200);
+    let upload = create_upload(&rig, &signer, A_BUCKET, "multipart").await;
+    let part = upload_part(&rig, &signer, A_BUCKET, "multipart", &upload, 1, b"x").await;
+    part.expect(200);
+
+    rig.bridge.catalog.usage_off().await.unwrap();
+    let before = rig.bridge.safety.keys();
+    rig.put(&signer, A_BUCKET, "put", b"x")
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    rig.call(
+        &signer,
+        Method::Put,
+        &path(A_BUCKET, "copy"),
+        &[],
+        &[("x-amz-copy-source", &copy_source(A_BUCKET, "source"))],
+        b"",
+    )
+    .await
+    .expect_error(503, "ServiceUnavailable");
+    complete_upload(
+        &rig,
+        &signer,
+        A_BUCKET,
+        "multipart",
+        &upload,
+        &[part.header("etag").unwrap()],
+    )
+    .await
+    .expect_error(503, "ServiceUnavailable");
+    let records = |keys: Vec<String>| {
+        keys.into_iter()
+            .filter(|key| key.starts_with("m/"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(records(rig.bridge.safety.keys()), records(before));
+    for name in ["put", "copy", "multipart"] {
+        assert!(rig.live(&bucket, name).await.is_none());
+    }
+}
+
 /// Catalogue round trips of each measured request, pinned to what the
 /// same request cost on the source before the rule (#339's head, the
 /// same tests, measured with the same counter).

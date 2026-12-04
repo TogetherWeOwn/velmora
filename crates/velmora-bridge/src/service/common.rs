@@ -1313,19 +1313,37 @@ pub(super) async fn discard_quota_refusal<
         .map_err(|_| internal())?;
     discard_before_retry(bridge, generation, record, true, observed).await?;
     // Replay could have read the record before the delete and already
-    // finished. Confirm the run itself stayed the same before saying 403.
+    // finished. Confirm the run itself stayed the same before acknowledging the refusal.
     check()
         .await
         .inspect_err(observed.on_error(Stage::Commit))
         .map_err(|_| internal())
 }
 
-pub(super) fn storage_quota_exceeded() -> S3Response {
-    S3Response::error(
-        403,
-        "StorageQuotaExceeded",
-        "The account storage quota has been reached.",
-    )
+pub(super) fn quota_refused(reason: crate::types::CustomerQuotaRefusal) -> S3Response {
+    use crate::types::CustomerQuotaRefusal;
+
+    match reason {
+        CustomerQuotaRefusal::BucketLimit => S3Response::error(
+            403,
+            "BucketQuotaExceeded",
+            "The account bucket quota has been reached.",
+        ),
+        CustomerQuotaRefusal::StorageLimit => S3Response::error(
+            403,
+            "StorageQuotaExceeded",
+            "The account storage quota has been reached.",
+        ),
+        CustomerQuotaRefusal::UsageNotReady => {
+            let mut response = S3Response::error(
+                503,
+                "ServiceUnavailable",
+                "Writes are unavailable while storage usage is being verified. Please try again later.",
+            );
+            response.headers.push(("retry-after".into(), "30".into()));
+            response
+        }
+    }
 }
 
 const DISCARD_ATTEMPTS: usize = 3;

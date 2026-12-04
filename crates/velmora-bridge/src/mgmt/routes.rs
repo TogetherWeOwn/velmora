@@ -318,7 +318,12 @@ async fn create_bucket<C: Catalog, K: Kek>(
         answer,
     };
     let created = catalog.bucket_create_once(&once, &bucket).await;
-    if matches!(created, Err(BridgeError::CustomerBucketLimit)) {
+    if matches!(
+        created,
+        Err(BridgeError::CustomerQuota(
+            crate::types::CustomerQuotaRefusal::BucketLimit
+        ))
+    ) {
         return Err(Code::BucketLimitReached);
     }
     match from_store(created)? {
