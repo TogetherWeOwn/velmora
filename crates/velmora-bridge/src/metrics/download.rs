@@ -110,11 +110,11 @@ pub(crate) fn scoped<T>(
     mut activity: Option<Rc<ReadActivity>>,
     mut read: Pin<Box<impl Future<Output = T>>>,
 ) -> impl Future<Output = T> {
-    struct Scope<'a> {
+    struct RestoreActivity<'a> {
         saved: Option<Rc<ReadActivity>>,
         activity: &'a mut Option<Rc<ReadActivity>>,
     }
-    impl Drop for Scope<'_> {
+    impl Drop for RestoreActivity<'_> {
         fn drop(&mut self) {
             *self.activity = CURRENT.replace(self.saved.take());
         }
@@ -124,7 +124,7 @@ pub(crate) fn scoped<T>(
             return read.as_mut().poll(cx);
         }
         let saved = CURRENT.replace(activity.take());
-        let _scope = Scope {
+        let _restore = RestoreActivity {
             saved,
             activity: &mut activity,
         };

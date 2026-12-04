@@ -2599,17 +2599,21 @@ body totals in different days.
 
 For the object GET ratio, divide the weighted sum of doubles 1 and 2
 from `get.r2.v1` (parent and children, including misses and retries)
-by the weighted count of `get.body.v1` (external object responses).
-Use the same closed UTC window for both. The body count includes partial
-transfers and zero-length objects that returned 200. GET-method request
-counts mix listings with downloads. R2 bucket metrics include background
-traffic. Report those totals separately for the service bill.
+by the weighted count of `get.body.v1` (object bodies served to the
+client). The attempt count also includes GETs that failed before sending
+a body. The body count includes partial transfers and zero-length objects
+that returned 200. Use the same closed UTC window for both. A request
+spanning multiple extents can need one GET per R2 extent even when all of
+its metadata came from the catalogue. GET-method request counts mix
+listings with downloads. R2 bucket metrics include background traffic.
+Report those totals separately for the service bill.
 
-`metadata.r2.v1` records a point for each routed S3 HEAD or LIST,
-including requests that made zero R2 binding calls. It uses the same
-first eight counters as `get.r2.v1` and adds CACHE and SAFETY delete
-attempts as doubles 9 and 10. Normal catalogue reads are expected to
-show zero. The recovery-mode revocation checks can read SAFETY.
+`metadata.r2.v1` adds one Analytics Engine write for each routed S3 HEAD
+or LIST when `METRICS` is bound, independent of `METRICS_SAMPLE`. That
+includes requests that made zero R2 binding calls. It uses the same first
+eight counters as `get.r2.v1` and adds CACHE and SAFETY delete attempts
+as doubles 9 and 10. Normal catalogue reads are expected to show zero.
+The recovery-mode revocation checks can read SAFETY.
 
 ```sql
 SELECT blob2 AS operation, SUM(_sample_interval) AS requests,
@@ -2622,8 +2626,7 @@ GROUP BY operation
 
 A returned row with requests and zero calls establishes coverage for
 that operation in the window. An operation with no row has no observed
-traffic. A request spanning multiple extents can need one GET per R2
-extent even when all of its metadata came from the catalogue.
+traffic.
 
 ### Cold-read cache admission
 
