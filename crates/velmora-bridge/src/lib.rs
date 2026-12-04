@@ -48,6 +48,7 @@ pub mod stamp;
 pub mod tenancy;
 pub mod trace;
 pub mod types;
+pub mod unit_lease;
 pub mod verify;
 
 #[cfg(feature = "testkit")]
