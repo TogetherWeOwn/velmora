@@ -107,6 +107,8 @@ Use a separate synthetic-only S3 stack and a mode-0600 manifest with an `origin`
 other tenants with one key each. Verify in the staging catalogue that each bucket and
 its keys belong to the same tenant, with distinct owners across buckets. Use disposable
 buckets that have never been versioned, and restrict each key to its fixture bucket.
+For an isolated Workers.dev deployment, use an HTTPS origin such as
+`https://ts-velmora-fixture1-s3.example.workers.dev`.
 For a rehearsal, the fairness actions also accept an explicit `127.0.0.1` origin with
 a port and an isolated local Worker stack.
 

@@ -714,16 +714,17 @@ def execute_fairness(args, clients, accounts, groups, prefix):
         print(json.dumps(teardown, indent=2))
         return int(any("error" in row for row in teardown))
 
+    for account, *_ in groups:
+        client = clients[account.index]
+        require_unversioned(client, account)
+        require_empty_prefix(client, account, prefix)
+
     size = args.put_mib * MIB
     with args.receipt.open("x", buffering=1) as receipt:
         run = Run(receipt, len(accounts) * (FAIRNESS_BURSTS * size + SMALL_BYTES[0]))
         run.record(
             op="fairness_roster", tenants=[[a.index for a in group] for group in groups]
         )
-        for account, *_ in groups:
-            client = clients[account.index]
-            require_unversioned(client, account)
-            require_empty_prefix(client, account, prefix)
         try:
             for a in accounts:
                 if not small_put(

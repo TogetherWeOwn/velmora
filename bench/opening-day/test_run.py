@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from botocore.response import StreamingBody
@@ -14,6 +15,7 @@ from run import (
     Account,
     BudgetExhausted,
     Run,
+    execute_fairness,
     fairness_manifest,
     fairness_summary,
     fairness_teardown,
@@ -206,7 +208,15 @@ class OpeningDayTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 fairness_manifest(path, "http://127.0.0.1:8788")
+            origin = "https://ts-velmora-fixture1-s3.example.workers.dev"
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            self.assertEqual(fairness_manifest(path, origin), groups)
+            origin = "https://velmora-s3.example.workers.dev"
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            with self.assertRaises(ValueError):
+                fairness_manifest(path, origin)
             tenants[2]["keys"] = tenants[1]["keys"]
+            origin = "http://127.0.0.1:8787"
             path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
             with self.assertRaisesRegex(ValueError, "distinct access key"):
                 fairness_manifest(path, origin)
@@ -279,3 +289,16 @@ class OpeningDayTest(unittest.TestCase):
                 {"tenant": 2, "objects": 0, "multipart_uploads": 0},
             ],
         )
+
+    def test_fairness_preflight_leaves_no_receipt_or_writes_on_failure(self):
+        account = Account(0, None, "fixture", "key", "secret")
+        client = Mock()
+        client.get_bucket_versioning.return_value = {"Status": "Suspended"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.jsonl"
+            args = SimpleNamespace(action="fairness", receipt=path, put_mib=1)
+            with self.assertRaisesRegex(ValueError, "never been versioned"):
+                execute_fairness(args, [client], [account], [[account]], "fairness/")
+            self.assertFalse(path.exists())
+        client.put_object.assert_not_called()
+        client.delete_object.assert_not_called()
