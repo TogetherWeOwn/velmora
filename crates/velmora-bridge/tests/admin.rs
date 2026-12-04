@@ -558,6 +558,7 @@ fn plaintext() -> Vec<u8> {
 fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     vec![
         ("GET", "/_admin/status", None),
+        ("POST", "/_admin/ops-tenant", None),
         (
             "POST",
             "/_admin/buckets",
@@ -589,6 +590,39 @@ fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
 // ---------------------------------------------------------------------------
 // Authentication
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ops_tenant_bootstraps_only_the_fixed_active_tenant() {
+    let fx = Fx::new().await;
+    assert_eq!(fx.get("/ops-tenant").await.status, 405);
+    assert_eq!(fx.post("/ops-tenant?ref=customer").await.status, 400);
+    assert_eq!(
+        fx.admin(
+            "POST",
+            "/ops-tenant",
+            Some(json!({"external_ref": "customer"}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert!(fx.bridge.safety.keys().is_empty());
+
+    let created = fx.post("/ops-tenant").await;
+    assert_eq!(created.status, 201);
+    let id = created.json()["tenant"].as_str().unwrap().to_owned();
+    let tenant = fx.bridge.catalog.tenant_get(&id).await.unwrap().unwrap();
+    assert_eq!(tenant.external_ref, "ops-canary");
+    assert_eq!(tenant.display_name.as_deref(), Some("Kofra ops"));
+    assert_eq!(
+        fx.bridge.safety.keys(),
+        [velmora_bridge::tenancy::tenant_record_key(&id)]
+    );
+    let repeated = fx.post("/ops-tenant").await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.json(), created.json());
+    assert_eq!(fx.bridge.safety.keys().len(), 1);
+}
 
 #[tokio::test]
 async fn admin_without_or_with_a_wrong_bearer_is_refused() {
@@ -955,6 +989,7 @@ async fn restore_maintenance_refuses_mutations() {
     let refused = [
         fx.admin("POST", "/buckets", Some(create)).await,
         fx.admin("POST", "/keys", Some(key)).await,
+        fx.post("/ops-tenant").await,
         fx.post("/evict/scratch/k").await,
         fx.post("/drill/scratch/k").await,
     ];

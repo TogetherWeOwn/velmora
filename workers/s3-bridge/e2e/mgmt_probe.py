@@ -93,6 +93,17 @@ def main():
         check(f"readiness is not stored ({token_class})", headers.get("cache-control") == "no-store", status)
     s3_refusal("default binding cannot reach readiness", send("GET", readiness, via="default", token=std))
 
+    ops = "/_admin/ops-tenant"
+    status, _, _ = send("POST", ops)
+    check("ops tenant bootstrap requires the operator bearer", status == 401, status)
+    status, _, _ = send("POST", ops, token=conf)
+    check("management token cannot bootstrap the ops tenant", status == 403, status)
+    status, headers, body = send("POST", ops, bearer=admin)
+    check("ops tenant bootstrap creates one tenant", status == 201 and json.loads(body)["tenant"].startswith("t_"), status)
+    check("ops tenant bootstrap response is private", headers.get("cache-control") == "no-store", status)
+    repeat_status, _, repeat_body = send("POST", ops, bearer=admin)
+    check("ops tenant bootstrap is idempotent", repeat_status == 200 and repeat_body == body, repeat_status)
+
     t = f"/v1/tenants/{tenant}"
     write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}
 
