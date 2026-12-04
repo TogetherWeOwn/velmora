@@ -1790,8 +1790,9 @@ mod pg_manifest_tests {
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
         // Count every generated replay and hot-controller lookup arity,
-        // plus both wire signatures for the nullable hot-controller guard.
-        assert_eq!(statements.len(), 398, "background inventory entry count");
+        // both wire signatures for the nullable hot-controller guard, and
+        // all 14 full-GC statements.
+        assert_eq!(statements.len(), 412, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
