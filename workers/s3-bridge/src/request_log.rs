@@ -9,7 +9,7 @@
 //! refusal adds `stage`, `err` and `code`: names and numbers only.
 
 use velmora_bridge::ingress;
-use velmora_bridge::metrics::RequestObservation;
+use velmora_bridge::metrics::{RequestError, RequestObservation};
 
 /// What the line names of a request, whatever its answer.
 pub struct Answered<'a> {
@@ -18,6 +18,7 @@ pub struct Answered<'a> {
     pub target: &'a str,
     pub request_id: &'a str,
     pub admin: bool,
+    pub sub: bool,
     /// The data center, receipt to answer, bytes and the S3 error code.
     pub answer: ingress::Answer<'a>,
 }
@@ -37,6 +38,18 @@ impl Answered<'_> {
             observed,
         );
         write_line(&line);
+        if (500..600).contains(&wire) {
+            crate::metrics::write_request_error(&RequestError {
+                method: self.method,
+                operation: ingress::request_operation(self.method, self.target, self.answer.copy),
+                admin: self.admin,
+                sub: self.sub,
+                colo: self.answer.colo,
+                status: wire,
+                s3_code: self.answer.s3_code.filter(|_| intended == wire),
+                observed,
+            });
+        }
         counted
     }
 }
@@ -86,6 +99,7 @@ mod tests {
             target,
             request_id: "a634c543b84792ce",
             admin: false,
+            sub: false,
             answer: ingress::Answer {
                 colo: "CDG",
                 elapsed_ms: 12,

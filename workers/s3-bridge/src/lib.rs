@@ -250,6 +250,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 target: "-",
                 request_id: &request_id,
                 admin,
+                sub: false,
                 answer: ingress::Answer {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
@@ -292,6 +293,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 target: "-",
                 request_id: &request_id,
                 admin,
+                sub: false,
                 answer: ingress::Answer {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
@@ -371,6 +373,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         target: &target,
         request_id: &request_id,
         admin,
+        sub: internal.get(),
         answer: ingress::Answer {
             colo: &colo,
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),

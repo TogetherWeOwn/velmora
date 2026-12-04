@@ -207,6 +207,10 @@ impl Fault {
         self.variant
     }
 
+    pub(crate) fn with_variant(self, variant: &'static str) -> Self {
+        Self { variant, ..self }
+    }
+
     /// `-` when the provider said nothing that can be logged.
     pub fn code(&self) -> String {
         match self.code {
@@ -368,6 +372,17 @@ impl std::fmt::Debug for MeterTenant {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TenantScope {
+    #[default]
+    Unattributed,
+    Legacy,
+    #[cfg(feature = "tenancy-catalogue")]
+    Smoke,
+    #[cfg(feature = "tenancy-catalogue")]
+    Managed(MeterTenant),
+}
+
 /// Redacted per-request observations; not part of the S3 response.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestObservation {
@@ -376,7 +391,7 @@ pub struct RequestObservation {
     fault: Option<Fault>,
     size: SizeClass,
     complete_multipart: bool,
-    tenant: Option<MeterTenant>,
+    tenant: TenantScope,
     object_download: bool,
 }
 
@@ -388,14 +403,55 @@ impl RequestObservation {
     pub(crate) fn record_principal(&mut self, principal: &str) {
         #[cfg(feature = "tenancy-catalogue")]
         if velmora_mgmt_types::ids::valid_tenant_id(principal) {
-            self.tenant = principal.as_bytes().try_into().ok().map(MeterTenant);
+            if let Ok(bytes) = principal.as_bytes().try_into() {
+                self.tenant = TenantScope::Managed(MeterTenant(bytes));
+                return;
+            }
+        } else if velmora_mgmt_types::ids::valid_smoke_tenant_id(principal) {
+            self.tenant = TenantScope::Smoke;
+            return;
         }
         #[cfg(not(feature = "tenancy-catalogue"))]
         let _ = principal;
+        self.tenant = TenantScope::Legacy;
     }
 
     pub fn meter_tenant(&self) -> Option<MeterTenant> {
-        self.tenant
+        match self.tenant {
+            #[cfg(feature = "tenancy-catalogue")]
+            TenantScope::Managed(tenant) => Some(tenant),
+            _ => None,
+        }
+    }
+
+    fn tenant_bucket(&self) -> &'static str {
+        #[cfg(feature = "tenancy-catalogue")]
+        const MANAGED: [&str; 16] = [
+            "managed_0",
+            "managed_1",
+            "managed_2",
+            "managed_3",
+            "managed_4",
+            "managed_5",
+            "managed_6",
+            "managed_7",
+            "managed_8",
+            "managed_9",
+            "managed_a",
+            "managed_b",
+            "managed_c",
+            "managed_d",
+            "managed_e",
+            "managed_f",
+        ];
+        match self.tenant {
+            #[cfg(feature = "tenancy-catalogue")]
+            TenantScope::Managed(tenant) => MANAGED[usize::from(Sha256::digest(tenant.0)[0] >> 4)],
+            #[cfg(feature = "tenancy-catalogue")]
+            TenantScope::Smoke => "smoke",
+            TenantScope::Legacy => "legacy",
+            TenantScope::Unattributed => "unattributed",
+        }
     }
 
     pub(crate) fn mark_object_download(&mut self) {
@@ -560,6 +616,60 @@ fn colo(c: &str) -> String {
     }
 }
 
+/// A separate point for a handled S3 HTTP 5xx. Keep the existing request
+/// point and its SLO denominator independent of these diagnostic fields.
+pub const REQUEST_ERROR_INDEX: &str = "req.error.v1";
+
+pub struct RequestError<'a> {
+    pub method: &'a str,
+    pub operation: &'static str,
+    pub admin: bool,
+    pub sub: bool,
+    pub colo: &'a str,
+    pub status: u16,
+    pub s3_code: Option<&'a str>,
+    pub observed: &'a RequestObservation,
+}
+
+impl RequestError<'_> {
+    /// Only fixed labels, normalized colo and the existing redacted provider code.
+    pub fn blobs(&self) -> [String; 10] {
+        let fault = self.observed.fault();
+        let cause = fault.map_or("unknown", |f| f.variant());
+        let class = match self.s3_code {
+            Some("InternalError") => "InternalError",
+            Some("NotImplemented") => "NotImplemented",
+            Some("ServiceUnavailable") => "ServiceUnavailable",
+            Some("SlowDown") => "SlowDown",
+            _ => cause,
+        };
+        [
+            REQUEST_ERROR_INDEX.to_owned(),
+            method(self.method).to_owned(),
+            request_route(self.sub, self.admin).to_owned(),
+            self.operation.to_owned(),
+            colo(self.colo),
+            self.observed
+                .stage()
+                .unwrap_or(FailureStage::Other)
+                .code()
+                .to_owned(),
+            class.to_owned(),
+            cause.to_owned(),
+            fault.map_or_else(|| "-".to_owned(), |f| f.code()),
+            self.observed.tenant_bucket().to_owned(),
+        ]
+    }
+}
+
+fn request_route(sub: bool, admin: bool) -> &'static str {
+    match (sub, admin) {
+        (true, _) => "sub",
+        (false, true) => "admin",
+        (false, false) => "s3",
+    }
+}
+
 /// How many requests the point of this request stands for, or `None`
 /// when it gets no point. `request_id` only picks the one in `sample`:
 /// it is hashed and never stored. A 5xx is always kept, with weight 1.
@@ -585,11 +695,7 @@ pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
             "req",
             method(r.method),
             class(r.status),
-            match (r.sub, r.admin) {
-                (true, _) => "sub",
-                (false, true) => "admin",
-                (false, false) => "s3",
-            },
+            request_route(r.sub, r.admin),
         ],
         colo: colo(r.colo),
         failure: r
@@ -857,6 +963,69 @@ mod tests {
         }
         // A sample of 1 keeps everything.
         assert_eq!(weight(404, 1, "x"), Some(1));
+    }
+
+    #[test]
+    fn request_errors_export_only_redacted_fields() {
+        let mut observed = RequestObservation::default();
+        observed.record_principal("legacy-private-principal");
+        observed.mark_error(
+            FailureStage::R2,
+            &crate::types::BridgeError::Blob("r2: get failed: private/provider (10001)".into()),
+        );
+        let error = RequestError {
+            method: "DELETE",
+            operation: "Admin",
+            admin: true,
+            sub: false,
+            colo: "iad",
+            status: 503,
+            s3_code: Some("ServiceUnavailable"),
+            observed: &observed,
+        };
+        assert_eq!(
+            error.blobs(),
+            [
+                "req.error.v1",
+                "DELETE",
+                "admin",
+                "Admin",
+                "IAD",
+                "r2",
+                "ServiceUnavailable",
+                "Blob",
+                "r2_get_other_10001",
+                "legacy",
+            ]
+        );
+        let early = RequestObservation::default();
+        let error = RequestError {
+            s3_code: Some("SensitiveResponseCode"),
+            observed: &early,
+            ..error
+        };
+        assert_eq!(
+            &error.blobs()[5..],
+            ["other", "unknown", "unknown", "-", "unattributed"]
+        );
+    }
+
+    #[cfg(feature = "tenancy-catalogue")]
+    #[test]
+    fn verified_managed_tenants_share_bounded_buckets_and_smoke_has_its_own() {
+        let mut observed = RequestObservation::default();
+        let mut buckets = std::collections::BTreeSet::new();
+        for id in 1..=64 {
+            observed.record_principal(&format!("t_{id:016x}"));
+            let bucket = observed.tenant_bucket();
+            assert!(bucket.starts_with("managed_") && bucket.len() == 9);
+            assert_eq!(observed.tenant_bucket(), bucket);
+            buckets.insert(bucket);
+        }
+        assert!(buckets.len() > 1 && buckets.len() <= 16);
+        observed.record_principal("t_smoke_00000000000000000000000000");
+        assert_eq!(observed.tenant_bucket(), "smoke");
+        assert_eq!(observed.meter_tenant(), None);
     }
 
     #[test]

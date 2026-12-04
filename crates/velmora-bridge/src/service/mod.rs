@@ -227,6 +227,29 @@ pub(crate) fn query_names(query: &str) -> Option<Vec<Vec<u8>>> {
         .collect()
 }
 
+fn subresources(names: &[Vec<u8>]) -> impl Iterator<Item = &'static str> + '_ {
+    SUBRESOURCES
+        .iter()
+        .copied()
+        .filter(|s| names.iter().any(|n| n.as_slice() == s.as_bytes()))
+}
+
+fn unsupported_route(target: &str, versioning_disabled: bool) -> &'static str {
+    if versioning_disabled {
+        return "VersioningDisabled";
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let Some(names) = query_names(query) else {
+        return "MalformedQuery";
+    };
+    let mut matched = subresources(&names);
+    match (matched.next(), matched.next()) {
+        (Some(_), Some(_)) => "UnsupportedSubresourceCombination",
+        (Some(name), None) => name,
+        _ => "UnsupportedRoute",
+    }
+}
+
 /// Whether a listing target asks for V2 as the listing handler reads it:
 /// exactly one `list-type`, equal to `2`, both percent-decoded.
 pub fn lists_v2(raw_target: &str) -> bool {
@@ -254,11 +277,7 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     let Some(names) = query_names(query) else {
         return Route::NotImplemented;
     };
-    let mut sub: Vec<&str> = SUBRESOURCES
-        .iter()
-        .copied()
-        .filter(|s| names.iter().any(|n| n.as_slice() == s.as_bytes()))
-        .collect();
+    let mut sub: Vec<&str> = subresources(&names).collect();
     sub.sort_unstable();
     sub.dedup();
 
@@ -391,7 +410,9 @@ where
             None
         };
         let mut route = classify(&req.method, &target);
-        if !self.catalog.bucket_versioning_enabled() && uses_versioning(&route, &target) {
+        let versioning_disabled =
+            !self.catalog.bucket_versioning_enabled() && uses_versioning(&route, &target);
+        if versioning_disabled {
             route = Route::NotImplemented;
         }
         let mut response = match route {
@@ -466,7 +487,10 @@ where
                 .unwrap_or_else(|| {
                     observed.mark_fault(
                         crate::metrics::FailureStage::Other,
-                        crate::metrics::Fault::named("UnsupportedRoute"),
+                        crate::metrics::Fault::named(unsupported_route(
+                            &target,
+                            versioning_disabled,
+                        )),
                     );
                     S3Response::not_implemented()
                 }),
@@ -485,6 +509,25 @@ where
 mod tests {
     use super::{classify, Route};
     use crate::types::Method;
+
+    #[test]
+    fn unsupported_route_diagnostics_only_name_known_subresources() {
+        use super::unsupported_route;
+
+        assert_eq!(unsupported_route("/bucket/key?%61cl=private", false), "acl");
+        assert_eq!(
+            unsupported_route("/bucket/key?private=acl", false),
+            "UnsupportedRoute"
+        );
+        assert_eq!(
+            unsupported_route("/bucket/key?acl&versionId=private", false),
+            "UnsupportedSubresourceCombination"
+        );
+        assert_eq!(
+            unsupported_route("/bucket?versioning", true),
+            "VersioningDisabled"
+        );
+    }
 
     #[test]
     fn route_table() {

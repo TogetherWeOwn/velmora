@@ -1499,9 +1499,22 @@ async fn cold_get_with_a_refused_put_returns_503_before_headers() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
     rig.bridge.cache.fail_put.set(true);
-    get(rig, &cold.signer, "cold.bin", &[])
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "cold.bin"),
+        &[],
+        &[],
+        vec![],
+    );
+    let mut observed = GetObservation::default();
+    let raw = Rc::clone(&rig.bridge)
+        .handle_observed(req.into_request(), &mut observed)
+        .await;
+    Resp::collect(raw)
         .await
         .expect_error(503, "ServiceUnavailable");
+    assert_eq!(observed.log_fields(), "stage=r2 err=ColdFillWrite code=-");
     assert!(!cached(rig, &extent));
     assert_eq!(rig.bridge.budget.in_use(), 0);
     assert_eq!(rig.bridge.nntp.live(), 0);
@@ -1538,10 +1551,25 @@ async fn a_stalled_cold_put_times_out_without_retrying_the_write() {
         stalled.notify_one();
         Box::pin(std::future::pending())
     })));
-    let response = tokio::time::timeout(HOLD_TIMEOUT, get(rig, &cold.signer, "cold.bin", &[]))
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "cold.bin"),
+        &[],
+        &[],
+        vec![],
+    );
+    let mut observed = GetObservation::default();
+    let raw = tokio::time::timeout(
+        HOLD_TIMEOUT,
+        Rc::clone(&rig.bridge).handle_observed(req.into_request(), &mut observed),
+    )
+    .await
+    .expect("the fill deadline ends the GET");
+    Resp::collect(raw)
         .await
-        .expect("the fill deadline ends the GET");
-    response.expect_error(503, "ServiceUnavailable");
+        .expect_error(503, "ServiceUnavailable");
+    assert_eq!(observed.log_fields(), "stage=r2 err=ColdFillTimeout code=-");
     assert_eq!(cache.puts.borrow().len(), puts + 1);
     assert!(!cached(rig, &extent));
     assert_eq!(rig.bridge.budget.in_use(), 0);

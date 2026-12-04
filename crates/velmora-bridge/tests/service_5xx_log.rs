@@ -277,7 +277,7 @@ async fn a_head_bucket_and_an_unsupported_route_log_their_reason() {
     );
     let (resp, line) = logged(&rig, versions).await;
     resp.expect(501);
-    assert_eq!(fields(&line), "stage=other err=UnsupportedRoute code=-");
+    assert_eq!(fields(&line), "stage=other err=VersioningDisabled code=-");
 }
 
 /// An upload of one part, ready to complete: the Complete request.

@@ -707,9 +707,12 @@ where
     }
     let target = target?;
     let headers = headers?;
-    headers
-        .check_features()
-        .map_err(|refusal| header_refused(&refusal))?;
+    headers.check_features().map_err(|refusal| {
+        if refusal.code == ErrorCode::NotImplemented {
+            fault.set(Some(Fault::named("UnsupportedHeader")));
+        }
+        header_refused(&refusal)
+    })?;
 
     // The entry point admits one kind of key (`crate::entry`): a key of
     // the other kind is looked up as if it did not exist.

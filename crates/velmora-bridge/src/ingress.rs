@@ -2081,6 +2081,26 @@ pub fn settled_record(
 /// other first path segment, `_`-prefixed or not, is hashed.
 const RESERVED_BUCKETS: [&str; 2] = ["_fanout", "_admin"];
 
+/// A fixed operation label for telemetry. The request target is never exported.
+pub fn request_operation(method: &str, raw_target: &str, copy: bool) -> &'static str {
+    if !raw_target.starts_with('/') {
+        return "unrouted";
+    }
+    if method == "OPTIONS" {
+        return "PreflightRequest";
+    }
+    match classify(&Method::parse(method), raw_target) {
+        Route::PutObject { .. } if copy => "CopyObject",
+        Route::UploadPart { .. } if copy => "UploadPartCopy",
+        Route::ListObjects { bucket: "_fanout" }
+        | Route::GetObject {
+            bucket: "_fanout", ..
+        } => "FanoutSubrange",
+        Route::ListObjects { .. } if crate::service::lists_v2(raw_target) => "ListObjectsV2",
+        route => route.name(),
+    }
+}
+
 /// The record [`settled_record`] writes, for an already settled status.
 pub fn record(
     method: &str,
@@ -2097,23 +2117,7 @@ pub fn record(
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
-    let op = if raw_target == "-" || !raw_target.starts_with('/') {
-        "unrouted"
-    } else if method == "OPTIONS" {
-        "PreflightRequest"
-    } else {
-        match classify(&Method::parse(method), raw_target) {
-            Route::PutObject { .. } if answer.copy => "CopyObject",
-            Route::UploadPart { .. } if answer.copy => "UploadPartCopy",
-            // A sub-range read of a large GET: the parent is the GET.
-            Route::ListObjects { bucket: "_fanout" }
-            | Route::GetObject {
-                bucket: "_fanout", ..
-            } => "FanoutSubrange",
-            Route::ListObjects { .. } if crate::service::lists_v2(raw_target) => "ListObjectsV2",
-            route => route.name(),
-        }
-    };
+    let op = request_operation(method, raw_target, answer.copy);
     let bucket = path
         .strip_prefix('/')
         .unwrap_or("")
