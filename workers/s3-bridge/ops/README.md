@@ -3150,6 +3150,22 @@ inherited password and set a fresh one there: production passwords
 never change), the Cloudflare account and token in the environment, and
 for a production drill also `kofra_ro`'s file and the KEK escrow file.
 
+Before reserving a drill bucket or taking a release lock, run the local
+preflight from the same checkout that will run the drill. Use the module
+digest from the protected staging smoke for the archived release.
+
+```
+python3 ops/dr_drill.py preflight --release <pre-merge release dir> \
+  --expect-digest <protected staging module digest>
+```
+
+The command reports the repo-local Wrangler version and the module digest.
+It needs `psql` on `PATH` and the lockfile dependencies installed with
+`npm ci` in the Worker directory. It takes no credentials and creates no
+cloud resources. Both `rehearse` and `drill` repeat the local checks before
+creating a run directory. Pass `--expect-digest` to those commands too so
+they verify the same archive immediately before provisioning.
+
 ### Staging rehearsal
 
 ```
