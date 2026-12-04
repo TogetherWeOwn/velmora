@@ -1197,6 +1197,7 @@ jobs:
           VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
           VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
           VELMORA_MGMT_ENTRY: ${{ vars.VELMORA_MGMT_ENTRY }}
+          VELMORA_TENANT_QUOTAS: ${{ vars.VELMORA_TENANT_QUOTAS }}
           VELMORA_MGMT_OBJECTS_PRESIGN: ${{ vars.VELMORA_MGMT_OBJECTS_PRESIGN }}
         run: |
           set -euo pipefail
@@ -1292,6 +1293,9 @@ jobs:
           mgmt = os.environ.get("VELMORA_MGMT_ENTRY", "")
           if mgmt not in ("", "on", "off"):
               sys.exit("VELMORA_MGMT_ENTRY must be unset, on or off")
+          quotas = os.environ.get("VELMORA_TENANT_QUOTAS", "")
+          if quotas not in ("", "off", "on"):
+              sys.exit("VELMORA_TENANT_QUOTAS must be unset, on or off")
           presign = os.environ.get("VELMORA_MGMT_OBJECTS_PRESIGN", "")
           if presign not in ("", "false", "true"):
               sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN must be unset, false or true")
@@ -1320,6 +1324,8 @@ jobs:
           shipped_vars = shipped_prod.get("vars")
           if isinstance(shipped_vars, dict) and "MGMT_ENTRY" in shipped_vars:
               sys.exit("the prod section of the shipped file sets MGMT_ENTRY")
+          if isinstance(shipped_vars, dict) and "TENANT_QUOTAS" in shipped_vars:
+              sys.exit("the prod section of the shipped file sets TENANT_QUOTAS")
           if isinstance(shipped_vars, dict) and "MGMT_OBJECTS_PRESIGN" in shipped_vars:
               sys.exit("the prod section of the shipped file sets MGMT_OBJECTS_PRESIGN")
           entries = hosts.split(",") if hosts else []
@@ -1394,6 +1400,8 @@ jobs:
           shipped_release = 'RELEASE_AT_VERIFY = "off"'
           scrub_lines = "".join(f'\n{name} = "{value}"' for name, value in scrub_vars)
           mgmt_line = f'\nMGMT_ENTRY = "{mgmt}"' if mgmt else ""
+          if quotas:
+              mgmt_line += f'\nTENANT_QUOTAS = "{quotas}"'
           if presign == "true":
               mgmt_line += '\nMGMT_OBJECTS_PRESIGN = "true"'
           subs.append((shipped_release, f'RELEASE_AT_VERIFY = "{release}"' + scrub_lines + mgmt_line))
@@ -1451,6 +1459,14 @@ jobs:
               sys.exit("VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg")
           if prod_vars.get("MGMT_ENTRY") != (mgmt or None):
               sys.exit("the generated config does not carry the management entry setting that was asked for")
+          if prod_vars.get("TENANT_QUOTAS") != (quotas or None):
+              sys.exit("the generated config does not carry the tenant quota setting that was asked for")
+          if quotas == "on":
+              storage_limit = prod_vars.get("TENANT_STORAGE_LIMIT_BYTES")
+              if (catalog_backend != "pg" or mgmt != "on" or not isinstance(storage_limit, str)
+                      or not re.fullmatch(r"[0-9]{1,16}", storage_limit)
+                      or not 1 <= int(storage_limit) <= (1 << 53) - 1):
+                  sys.exit("tenant quotas require writable PostgreSQL, management entry and a valid storage limit")
           if prod_vars.get("MGMT_OBJECTS_PRESIGN") != ("true" if presign == "true" else None):
               sys.exit("the generated config does not carry the console download setting that was asked for")
           if found != ("tenant" if layout == "tenant" else None):
