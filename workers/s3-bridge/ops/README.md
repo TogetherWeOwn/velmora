@@ -2558,7 +2558,7 @@ SELECT double1 AS status, blob3 AS route, blob4 AS operation, blob6 AS stage,
        blob10 AS tenant_bucket, SUM(_sample_interval) AS requests
 FROM velmora_requests
 WHERE timestamp >= NOW() - INTERVAL '1' HOUR
-  AND index1 = 'req.error.v1' AND double1 IN (501, 503)
+  AND index1 = 'req.error.v1' AND (double1 = 501 OR double1 = 503)
 GROUP BY status, route, operation, stage, error_class, cause, provider_code, tenant_bucket
 ORDER BY requests DESC
 LIMIT 100
