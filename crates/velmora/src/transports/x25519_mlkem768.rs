@@ -18,6 +18,7 @@ use ml_kem::{ml_kem_768, Decapsulate, KeyExport};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The hybrid group, for `CryptoProvider::kx_groups`.
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
@@ -32,12 +33,20 @@ fn x25519() -> &'static dyn SupportedKxGroup {
     rustls::crypto::ring::kx_group::X25519
 }
 
-fn random<const N: usize>() -> Result<[u8; N], Error> {
-    let mut out = [0; N];
+/// Secret randomness (the ML-KEM seed or `m`), wiped when dropped.
+fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Error> {
+    let mut out = Zeroizing::new([0; N]);
     SystemRandom::new()
-        .fill(&mut out)
+        .fill(out.as_mut())
         .map_err(|_| Error::FailedToGetRandomBytes)?;
     Ok(out)
+}
+
+/// `ml-kem secret || x25519 secret`, wiping the ML-KEM half it consumes.
+fn combine(mut pq_secret: ml_kem::SharedKey, classical: &[u8]) -> SharedSecret {
+    let secret = SharedSecret::from([pq_secret.as_slice(), classical].concat());
+    pq_secret.as_mut_slice().zeroize();
+    secret
 }
 
 #[derive(Debug)]
@@ -46,7 +55,7 @@ struct X25519MlKem768;
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let classical = x25519().start()?;
-        let dk = ml_kem_768::DecapsulationKey::from_seed(Array::from(random::<64>()?));
+        let dk = ml_kem_768::DecapsulationKey::from_seed(Array::from(*random::<64>()?));
         let pub_key = [
             dk.encapsulation_key().to_bytes().as_slice(),
             classical.pub_key(),
@@ -69,13 +78,13 @@ impl SupportedKxGroup for X25519MlKem768 {
         let ek = Array::try_from(ek).map_err(|_| INVALID_KEY_SHARE)?;
         let ek = ml_kem_768::EncapsulationKey::new(&ek).map_err(|_| INVALID_KEY_SHARE)?;
         let classical = x25519().start_and_complete(classical_share)?;
-        let (ct, pq_secret) = ek.encapsulate_deterministic(&Array::from(random::<32>()?));
+        let mut m = Array::from(*random::<32>()?);
+        let (ct, pq_secret) = ek.encapsulate_deterministic(&m);
+        m.as_mut_slice().zeroize();
         Ok(CompletedKeyExchange {
             group: NamedGroup::X25519MLKEM768,
             pub_key: [ct.as_slice(), &classical.pub_key].concat(),
-            secret: SharedSecret::from(
-                [pq_secret.as_slice(), classical.secret.secret_bytes()].concat(),
-            ),
+            secret: combine(pq_secret, classical.secret.secret_bytes()),
         })
     }
 
@@ -101,11 +110,11 @@ impl ActiveKeyExchange for Active {
         }
         let (ct, classical_share) = server_share.split_at(CT_LEN);
         let ct = ml_kem_768::Ciphertext::try_from(ct).map_err(|_| INVALID_KEY_SHARE)?;
-        let pq_secret = self.dk.decapsulate(&ct);
-        let classical = self.classical.complete(classical_share)?;
-        Ok(SharedSecret::from(
-            [pq_secret.as_slice(), classical.secret_bytes()].concat(),
-        ))
+        // X25519 first: a bad classic share fails before any ML-KEM secret
+        // exists.
+        let Active { classical, dk, .. } = *self;
+        let classical = classical.complete(classical_share)?;
+        Ok(combine(dk.decapsulate(&ct), classical.secret_bytes()))
     }
 
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {

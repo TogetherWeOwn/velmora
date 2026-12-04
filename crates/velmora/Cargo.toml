@@ -41,7 +41,9 @@ zeroize = "1"
 # path); on native targets it selects the OS backend as usual.
 getrandom = { version = "0.2", features = ["js"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+# 0.23.20: first release with `ActiveKeyExchange::hybrid_component`, which
+# the X25519MLKEM768 group implements.
+rustls = { version = "0.23.20", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
 # ring backs rustls on every target; the hybrid key exchange group draws its
 # ML-KEM randomness from ring's SystemRandom too (wasm32 enables the js RNG
