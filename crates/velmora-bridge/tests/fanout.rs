@@ -67,6 +67,8 @@ struct Loopback<'a> {
     aborted: Cell<bool>,
     discarded: Cell<u32>,
     first_write: RefCell<Option<oneshot::Receiver<()>>>,
+    first_write_started: Cell<bool>,
+    second_open_overlapped: Cell<bool>,
 }
 
 impl<'a> Loopback<'a> {
@@ -82,6 +84,8 @@ impl<'a> Loopback<'a> {
             aborted: Cell::new(false),
             discarded: Cell::new(0),
             first_write: RefCell::new(None),
+            first_write_started: Cell::new(false),
+            second_open_overlapped: Cell::new(false),
         }
     }
 }
@@ -105,6 +109,10 @@ impl SubPipe for Loopback<'_> {
         sub: &SubRequest,
     ) -> std::result::Result<SubResponse<Self::Body>, FanoutError> {
         let n = self.sent.borrow().len() as u64;
+        if n == 1 {
+            self.second_open_overlapped
+                .set(self.first_write_started.get());
+        }
         if let Some(before) = self.faults.before.borrow().as_ref() {
             before(n);
         }
@@ -146,7 +154,10 @@ impl SubPipe for Loopback<'_> {
     async fn pipe(&self, (body, length): Self::Body) -> std::result::Result<(), FanoutError> {
         let wait = self.first_write.take();
         if let Some(wait) = wait {
-            wait.await.map_err(|_| FanoutError::Pipe)?;
+            self.first_write_started.set(true);
+            let resumed = wait.await;
+            self.first_write_started.set(false);
+            resumed.map_err(|_| FanoutError::Pipe)?;
         }
         let RespBody::Stream(mut stream) = body else {
             return Err(FanoutError::Pipe);
@@ -170,7 +181,7 @@ impl SubPipe for Loopback<'_> {
         }
     }
 
-    async fn discard(&self, _: Self::Body) {
+    fn discard(&self, _: Self::Body) {
         self.discarded.set(self.discarded.get() + 1);
     }
 
@@ -295,6 +306,7 @@ async fn a_stalled_client_allows_one_open_ahead_and_disconnect_discards_it() {
 
         assert!(transfer.as_mut().now_or_never().is_none());
         assert_eq!(pipe.sent.borrow().len(), 2);
+        assert!(pipe.second_open_overlapped.get());
         assert!(pipe.out.borrow().is_empty());
 
         if disconnect {

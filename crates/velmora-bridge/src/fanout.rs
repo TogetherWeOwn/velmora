@@ -475,9 +475,8 @@ pub trait SubPipe {
     async fn pipe(&self, body: Self::Body) -> Result<(), FanoutError>;
     /// At most `cap` bytes of a refusal's body. Best effort.
     async fn refusal(&self, body: Self::Body, cap: usize) -> Vec<u8>;
-    /// Cancels a body that will not be read, so the invocation that
-    /// makes it stops now and gives back what it holds.
-    async fn discard(&self, body: Self::Body);
+    /// Starts canceling an unread body without waiting for its producer.
+    fn discard(&self, body: Self::Body);
     async fn sleep(&self, ms: u32);
     /// Ends the client's stream as complete.
     async fn close(&self) -> Result<(), FanoutError>;
@@ -563,7 +562,7 @@ impl Fanout {
             match resp.status {
                 200 if resp.length == Some(sub.len) => return Ok(resp.body),
                 200 => {
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     return Err((FanoutError::Length, None));
                 }
                 503 if !resp.no_retry
@@ -572,7 +571,7 @@ impl Fanout {
                     && self.retries.get() > 0 =>
                 {
                     self.retries.set(self.retries.get() - 1);
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     pipe.sleep(RETRY_PAUSE_MS[attempt]).await;
                     attempt += 1;
                 }
@@ -616,7 +615,7 @@ impl Fanout {
             }
             Err((cause, body)) => {
                 if let Some(body) = body {
-                    pipe.discard(body).await;
+                    pipe.discard(body);
                 }
                 let stage = match cause {
                     FanoutError::Mint | FanoutError::Status(403) => Stage::Grant,
@@ -649,7 +648,7 @@ impl Fanout {
                     Either::Right((next, send)) => {
                         if let Err(error) = send.await {
                             if let Ok(body) | Err((_, Some(body))) = next {
-                                pipe.discard(body).await;
+                                pipe.discard(body);
                             }
                             return Err(error);
                         }
@@ -660,7 +659,7 @@ impl Fanout {
                     Ok(body) => body,
                     Err((e, body)) => {
                         if let Some(body) = body {
-                            pipe.discard(body).await;
+                            pipe.discard(body);
                         }
                         return Err(e);
                     }
