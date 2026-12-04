@@ -2789,8 +2789,12 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   sub-requests included) are also divided by the public requests, and
   each verdict uses the worse rate. If that query fails, no rate passes:
   a rate within target is `INCONCLUSIVE`.
-- Analytics Engine error diagnostics use coarse tenant buckets. For
-  per-tenant averages, pass `--tenant-labels FILE`, a private JSON object
+- The report shows up to 20 handled 5xx groups from `req.error.v1` for the
+  same UTC window, with the route, operation, stage, class, cause, provider
+  code and estimated request count. These groups omit tenant buckets.
+  Windows before the points went live can still show 5xx rates with empty
+  diagnostics. The diagnostic query has no effect on SLO verdicts.
+- For per-tenant averages, pass `--tenant-labels FILE`, a private JSON object
   mapping short report aliases to managed tenant IDs. In addition to the
   analytics credentials, set `VELMORA_CX_ADMIN_ORIGIN` to the HTTPS admin
   origin and `VELMORA_CX_ADMIN_TOKEN` to the operator bearer inside the process.

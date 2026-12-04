@@ -25,6 +25,8 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   Rust throw has no point, so the 5xx of all HTTP invocations in Workers
   Analytics are also divided by the public requests, and each verdict
   takes the worse rate; without Workers Analytics no rate passes.
+- Top handled 5xx groups from the separate `req.error.v1` series, with
+  redacted causes and provider codes. These groups are diagnostic only.
 - Downloaded MiB/s, fleet-wide, from `get.body.v1` streamed plaintext bytes.
   With --tenant-labels, also read the recorded tenant download totals
   for covered UTC days, including late bytes.
@@ -61,6 +63,7 @@ ATL BNA BOS BUF CHS CLE CLT CMH CVG DTW EWR IAD IND JAX MCI MCO MEM MIA MSP
 OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
+MAX_ERROR_GROUPS = 20
 # A cold run is recorded when its read ends, after the GET's own point.
 COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
@@ -172,6 +175,16 @@ def status_sql(start, end):
             f"MAX(_sample_interval * double5) AS w FROM {DATASET} "
             f"WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 's3' "
             f"AND blob6 NOT LIKE 'grant:%' GROUP BY status")
+
+
+def error_diagnostics_sql(start, end):
+    return (f"SELECT double1 AS status, blob3 AS route, blob4 AS operation, blob6 AS stage, "
+            f"blob7 AS error_class, blob8 AS cause, blob9 AS provider_code, SUM(_sample_interval) AS requests "
+            f"FROM {DATASET} WHERE {window_sql(start, end)} AND index1 = 'req.error.v1' "
+            f"AND double1 >= 500 AND double1 < 600 "
+            f"GROUP BY status, route, operation, stage, error_class, cause, provider_code "
+            f"ORDER BY requests DESC, status, route, operation, stage, error_class, cause, provider_code "
+            f"LIMIT {MAX_ERROR_GROUPS + 1}")
 
 
 def body_sql(start, end):
@@ -346,6 +359,14 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
                                          rep["errors"]["requests_low"])
     except Exception as e:  # noqa: BLE001 - reported, not fatal
         rep["runtime"] = {"error": type(e).__name__}
+    try:
+        groups = sql(tok, acct, error_diagnostics_sql(start, end))
+        rep["error_diagnostics"] = {
+            "groups": groups[:MAX_ERROR_GROUPS],
+            "truncated": len(groups) > MAX_ERROR_GROUPS,
+        }
+    except Exception as e:  # noqa: BLE001 - keep the SLO readback available
+        rep["error_diagnostics"] = {"error": type(e).__name__}
     rep["tenants"] = None
     rep["targets"] = TARGETS
     rep["verdict"] = judge(rep)
@@ -384,6 +405,19 @@ def markdown(rep, top=8):
                      f"(5xx by status {rt['http_5xx_by_status'] or 'none'}); verdicts take the worse rate")
         lines.append(f"- runtime outcomes other than success (all handlers): {rt.get('not_success') or 'none'} "
                      f"of {rt.get('invocations', 0)}")
+    diagnostics = rep["error_diagnostics"]
+    if "error" in diagnostics:
+        lines.append(f"- handled 5xx diagnostics: unavailable ({diagnostics['error']})")
+    elif diagnostics["groups"]:
+        suffix = f" (top {MAX_ERROR_GROUPS} groups)" if diagnostics["truncated"] else ""
+        lines.append(f"- handled 5xx diagnostics{suffix} (estimated requests per group):")
+        for row in diagnostics["groups"]:
+            code = row["provider_code"]
+            provider = f", provider code {code}" if code and code != "-" else ""
+            lines.append(f"  - {float(row['status']):.0f} {row['route']}/{row['operation']} — {row['stage']}, "
+                         f"{row['error_class']}, {row['cause']}{provider} — {float(row['requests']):.0f}")
+    else:
+        lines.append("- handled 5xx diagnostics: no retained groups in this window")
     t = rep["throughput"]
     lines.append(f"- downloaded (fleet): {t['bytes'] / MIB:.1f} MiB, avg {t['avg_mib_s']:.3f} MiB/s, "
                  f"peak hour {t['peak_hour_mib_s']:.3f} MiB/s")
