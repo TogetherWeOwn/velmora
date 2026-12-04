@@ -1,12 +1,14 @@
 //! Opt-in retry of generations held by the fresh publication gate.
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    generation, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget, Clock, Copied,
-    Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Read, ReadChunk, Span,
-    UnixMs, Walked, What, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS, WANT_KEY,
+    equal, generation, md5_hex, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget,
+    Clock, Copied, Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Plan, Read,
+    ReadChunk, Span, UnixMs, Walked, What, CONCURRENCY, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS,
+    WANT_KEY,
 };
 
 const PREFIX: &str = "h:";
@@ -110,6 +112,53 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known.changed = true;
     }
 
+    /// The walk can send an old generation while a plan is still absent.
+    /// Do that here only after checking every dependency, including plans
+    /// that arrived without a hint. A failed check is left to the walk.
+    async fn repair_expired(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        plans: &[String],
+        budget: &mut Budget<'_>,
+        counts: &mut CopyCounts,
+    ) -> Option<Copied> {
+        for batch in plans.chunks(CONCURRENCY) {
+            if self.spent(budget.started) {
+                return None;
+            }
+            budget.copies += batch.len();
+            budget.timing.plan_checks += batch.len() as u64;
+            let started = self.clock.now();
+            let results = stream::iter(batch)
+                .map(|plan| self.plan(plan))
+                .buffer_unordered(CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            budget.timing.plan_ms += self.elapsed_ms(started);
+            counts.copied += results.iter().filter(|&&plan| plan == Plan::Sent).count() as u64;
+            if results
+                .iter()
+                .any(|plan| !matches!(plan, Plan::There | Plan::Sent | Plan::Absent))
+            {
+                return None;
+            }
+        }
+        if self.spent(budget.started) {
+            return None;
+        }
+        let started = self.clock.now();
+        let existing = self.remote.head(self.clock, key).await.ok()?;
+        let result = if equal(existing.as_ref(), bytes.len() as u64, &md5_hex(bytes)) {
+            Copied::Same
+        } else {
+            budget.timing.generation_writes += 1;
+            self.send(key, bytes).await
+        };
+        budget.timing.generation_ms += self.elapsed_ms(started);
+        Some(result)
+    }
+
     pub(super) async fn retry_held(
         &self,
         pass: UnixMs,
@@ -152,23 +201,13 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             let first = budget.copies == 0;
             let remaining = QUOTA - budget.copies;
             budget.copies += 1;
-            if pass.0.saturating_sub(*written) >= MAX_AGE_MS {
-                if !self.ask_for_held_walk(known).await {
-                    // Leave the pointer before this handoff so the next pass
-                    // can retry it without waiting through a full rotation.
-                    break;
-                }
-                known.forget(key);
-                known.forget_hold(key);
-                last = Some(key);
-                continue;
-            }
+            let expired = pass.0.saturating_sub(*written) >= MAX_AGE_MS;
 
             // Not read again while the plan it waits for is not over
-            // there: that takes no request of the safety bucket.
-            let waiting = known.waiting(key).map(str::to_owned);
+            // there, until expiry makes a point repair due.
+            let waiting = known.waiting(key).filter(|_| !expired);
             if let Some(plan) = waiting {
-                if self.arrived(&plan).await == Some(false) {
+                if self.arrived(plan).await == Some(false) {
                     counts.records += 1;
                     counts.pending += 1;
                     counts.plan_blocked += 1;
@@ -185,6 +224,40 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             budget.timing.generation_reads += 1;
             budget.timing.generation_ms += self.elapsed_ms(started);
             if matches!(read, Read::Is(Copied::Gone)) {
+                known.forget(key);
+                known.forget_hold(key);
+                last = Some(key);
+                continue;
+            }
+            if expired {
+                let mut repaired = None;
+                if let Read::Generation {
+                    bytes,
+                    named: Named::Plans(plans),
+                } = &read
+                {
+                    if plans.len() < QUOTA {
+                        if plans.len() >= remaining {
+                            // Take this record first in the next slice.
+                            break;
+                        }
+                        repaired = self.repair_expired(key, bytes, plans, budget, counts).await;
+                        if matches!(repaired, Some(Copied::Done | Copied::Same)) {
+                            counts.records += 1;
+                            counts.bytes += bytes.len() as u64;
+                            counts.copied += u64::from(repaired == Some(Copied::Done));
+                            counts.same += u64::from(repaired == Some(Copied::Same));
+                            budget.timing.held_repaired += 1;
+                        }
+                    }
+                }
+                if !matches!(repaired, Some(Copied::Done | Copied::Same)) {
+                    if !self.ask_for_held_walk(known).await {
+                        // Keep the hold and leave the rotation before it.
+                        break;
+                    }
+                    budget.timing.held_walk_requested += 1;
+                }
                 known.forget(key);
                 known.forget_hold(key);
                 last = Some(key);
