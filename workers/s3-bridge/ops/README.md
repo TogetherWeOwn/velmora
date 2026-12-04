@@ -2191,9 +2191,12 @@ cache, with `exceededCpu`. A GET, whole or ranged, of more plaintext
 than `GET_FANOUT_BYTES` (shipped: 1 GiB) is therefore served in
 sub-ranges of that size. The invocation that answers the client checks
 the signature and the grant and sends the headers, the same as for any
-GET; it then asks this Worker for one sub-range after the other through
-the `SELF` service binding, and the runtime moves each answer into the
-client's response. Each sub-range is an invocation of its own, with its
+GET. While the runtime streams one sub-range into the client's response,
+the Worker can open the next one through the `SELF` service binding. It
+waits for the current sub-range to finish before reading the next
+response body. The window holds at most two sub-ranges. Canceling the
+download stops the active stream and cancels any in-flight request or
+unread response. Each sub-range is an invocation of its own, with its
 own `cpu_ms`. A smaller GET is served as before.
 
 - **The binding.** `[[services]] binding = "SELF"` must name this

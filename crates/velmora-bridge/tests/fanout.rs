@@ -9,8 +9,9 @@ mod service_support;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use service_support::*;
+use tokio::sync::oneshot;
 use velmora_bridge::fanout::{
     self, Fanout, FanoutError, Grant, Refused, SubPipe, SubRequest, SubResponse, INTERNAL_TARGET,
     MAX_SUBRANGES, TOKEN_HEADER, TOKEN_TTL_MS,
@@ -65,6 +66,7 @@ struct Loopback<'a> {
     closed: Cell<bool>,
     aborted: Cell<bool>,
     discarded: Cell<u32>,
+    first_write: RefCell<Option<oneshot::Receiver<()>>>,
 }
 
 impl<'a> Loopback<'a> {
@@ -79,6 +81,7 @@ impl<'a> Loopback<'a> {
             closed: Cell::new(false),
             aborted: Cell::new(false),
             discarded: Cell::new(0),
+            first_write: RefCell::new(None),
         }
     }
 }
@@ -141,6 +144,10 @@ impl SubPipe for Loopback<'_> {
 
     /// As the runtime does it: the body must run to its declared length.
     async fn pipe(&self, (body, length): Self::Body) -> std::result::Result<(), FanoutError> {
+        let wait = self.first_write.take();
+        if let Some(wait) = wait {
+            wait.await.map_err(|_| FanoutError::Pipe)?;
+        }
         let RespBody::Stream(mut stream) = body else {
             return Err(FanoutError::Pipe);
         };
@@ -274,6 +281,36 @@ async fn full_get_is_served_in_sub_ranges_with_the_same_headers() {
         )
     };
     assert_eq!(strip(headers), strip(one.headers));
+}
+
+#[tokio::test]
+async fn a_stalled_client_allows_one_open_ahead_and_disconnect_discards_it() {
+    let (rig, _, signer, data) = seeded(Some(CHUNK)).await;
+    for disconnect in [false, true] {
+        let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
+        let pipe = Loopback::new(&rig);
+        let (resume, wait) = oneshot::channel();
+        pipe.first_write.replace(Some(wait));
+        let mut transfer = std::pin::pin!(drive(&fan, &pipe));
+
+        assert!(transfer.as_mut().now_or_never().is_none());
+        assert_eq!(pipe.sent.borrow().len(), 2);
+        assert!(pipe.out.borrow().is_empty());
+
+        if disconnect {
+            drop(resume);
+            assert_eq!(transfer.await, Err(FanoutError::Pipe));
+            assert_eq!(pipe.sent.borrow().len(), 2);
+            assert_eq!(pipe.discarded.get(), 1);
+            assert!(pipe.aborted.get() && !pipe.closed.get());
+        } else {
+            resume.send(()).unwrap();
+            transfer.await.unwrap();
+            assert_eq!(*pipe.out.borrow(), data);
+            assert_eq!(pipe.sent.borrow().len(), 4);
+            assert!(pipe.closed.get() && !pipe.aborted.get());
+        }
+    }
 }
 
 async fn warm_and_freeze(rig: &Rig, bucket: &Bucket) -> Vec<ExtentRow> {
@@ -660,7 +697,7 @@ fn sub_range_arithmetic_at_the_boundaries() {
     for (start, len, chunk) in [
         (0u64, 4000u64, 1000u64),
         (301, 3499, 1000),
-        (7, 1 << 40, 1 << 30),
+        (7, 5 << 40, 1 << 30),
     ] {
         let f = fan(start, len, chunk).unwrap();
         let mut at = start;
@@ -674,9 +711,9 @@ fn sub_range_arithmetic_at_the_boundaries() {
         assert_eq!(f.span(f.count()), None);
         assert_eq!(f.span(u64::MAX), None);
     }
-    // 1 TiB at 1 GiB is 1,024 sub-ranges; the most one GET may have is a
+    // 5 TiB at 1 GiB is 5,120 sub-ranges; the most one GET may have is a
     // bound, and a range that would need more is refused whole.
-    assert_eq!(fan(0, 1 << 40, 1 << 30).unwrap().count(), 1024);
+    assert_eq!(fan(0, 5 << 40, 1 << 30).unwrap().count(), 5120);
     assert!(fan(0, MAX_SUBRANGES * 10, 10).is_some());
     assert!(fan(0, MAX_SUBRANGES * 10 + 1, 10).is_none());
     assert!(fan(u64::MAX - 5, 11, 10).is_none());
@@ -715,11 +752,11 @@ async fn a_failing_sub_range_aborts_the_download() {
     // broke while it was piped.
     assert_eq!(err, FanoutError::Pipe);
     assert!(pipe.aborted.get() && !pipe.closed.get());
-    // What was sent is a true prefix, and nothing was asked for after
-    // the failure.
+    // What was sent is a true prefix. At most one later sub-range could
+    // have been opened while the failing body was being sent.
     let out = pipe.out.borrow();
     assert!(out.len() < data.len() && data.starts_with(&out));
-    assert_eq!(pipe.sent.borrow().len(), 3);
+    assert!((3..=4).contains(&pipe.sent.borrow().len()));
 }
 
 #[tokio::test]
