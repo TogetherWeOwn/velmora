@@ -325,7 +325,7 @@ pub(super) async fn get_object<
     hit_flush: Option<Spawner>,
 ) -> S3Response {
     match download::observe(
-        false,
+        download::Scope::Front,
         Box::pin(read(bridge, req, false, observed, hit_flush)),
     )
     .await
@@ -841,7 +841,12 @@ pub(super) async fn fanout_piece<
             return s3_error(ErrorCode::AccessDenied);
         }
     };
-    match download::observe(true, Box::pin(granted(bridge, &grant, observed, hit_flush))).await {
+    match download::observe(
+        download::Scope::Part,
+        Box::pin(granted(bridge, &grant, observed, hit_flush)),
+    )
+    .await
+    {
         Ok(resp) | Err(resp) => resp,
     }
 }

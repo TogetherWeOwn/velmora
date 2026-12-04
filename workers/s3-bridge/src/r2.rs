@@ -596,10 +596,12 @@ impl BlobStore for R2Blobs {
         if is_protected_key(key) {
             return Err(ERR_RECORD_DELETE);
         }
+        record(self.tier, Operation::Delete);
         self.bucket.delete(key).await.map_err(blob_err("delete"))
     }
 
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
+        record(self.tier, Operation::Delete);
         self.bucket
             .delete(refused.key())
             .await

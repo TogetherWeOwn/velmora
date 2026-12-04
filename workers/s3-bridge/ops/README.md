@@ -2595,6 +2595,36 @@ fixed labels and counts. A hard isolate termination can drop a point,
 and completion timestamps can place a large transfer's R2 work and
 body totals in different days.
 
+### R2 operations per S3 request
+
+For the object GET ratio, divide the weighted sum of doubles 1 and 2
+from `get.r2.v1` (parent and children, including misses and retries)
+by the weighted count of `get.body.v1` (external object responses).
+Use the same closed UTC window for both. The body count includes partial
+transfers and zero-length objects that returned 200. GET-method request
+counts mix listings with downloads. R2 bucket metrics include background
+traffic. Report those totals separately for the service bill.
+
+`metadata.r2.v1` records a point for each routed S3 HEAD or LIST,
+including requests that made zero R2 binding calls. It uses the same
+first eight counters as `get.r2.v1` and adds CACHE and SAFETY delete
+attempts as doubles 9 and 10. Normal catalogue reads are expected to
+show zero. The recovery-mode revocation checks can read SAFETY.
+
+```sql
+SELECT blob2 AS operation, SUM(_sample_interval) AS requests,
+       SUM(_sample_interval * (double1 + double2 + double3 + double4 + double5 +
+           double6 + double7 + double8 + double9 + double10)) AS r2_ops
+FROM velmora_requests
+WHERE index1 = 'metadata.r2.v1' AND timestamp >= NOW() - INTERVAL '1' HOUR
+GROUP BY operation
+```
+
+A returned row with requests and zero calls establishes coverage for
+that operation in the window. An operation with no row has no observed
+traffic. A request spanning multiple extents can need one GET per R2
+extent even when all of its metadata came from the catalogue.
+
 ### Cold-read cache admission
 
 `COLD_FILL` decides when a GET that reads a released extent from Usenet
