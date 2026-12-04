@@ -879,7 +879,7 @@ async fn customer_storage_quota_refuses_signed_publications_without_leaving_reco
     }
     let mut rig = rig_selected();
     let catalog = &mut std::rc::Rc::get_mut(&mut rig.bridge).unwrap().catalog;
-    catalog.enable_customer_quotas(5).unwrap();
+    catalog.enable_customer_quotas(5, Some(T0)).unwrap();
     let tenant = velmora_bridge::tenancy::create_tenant(
         &rig.bridge.catalog,
         &rig.bridge.safety,
@@ -901,6 +901,27 @@ async fn customer_storage_quota_refuses_signed_publications_without_leaving_reco
         .await
         .expect(200);
     rig.put(&signer, A_BUCKET, "source", b"abcde")
+        .await
+        .expect(200);
+
+    let older_tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "older-quota-fixture",
+        None,
+        T0.plus_ms(-1),
+    )
+    .await
+    .unwrap()
+    .into_tenant();
+    let older_bucket = rig.bucket_owned(B_BUCKET, true, &older_tenant.id).await;
+    let older_key = "AKVLFIXTURE000000002";
+    let older_signer = rig
+        .key_of(older_key, secret(), KeyStatus::Active, &older_tenant.id)
+        .await;
+    rig.grant(older_key, &older_bucket, Perm::Rw).await;
+    rig.put(&older_signer, B_BUCKET, "over-limit", b"123456")
         .await
         .expect(200);
 
@@ -1003,7 +1024,7 @@ async fn customer_quota_unseeded_refuses_publications_without_leaving_records() 
     }
     let mut rig = rig_selected();
     let catalog = &mut std::rc::Rc::get_mut(&mut rig.bridge).unwrap().catalog;
-    catalog.enable_customer_quotas(5).unwrap();
+    catalog.enable_customer_quotas(5, None).unwrap();
     let tenant = velmora_bridge::tenancy::create_tenant(
         &rig.bridge.catalog,
         &rig.bridge.safety,

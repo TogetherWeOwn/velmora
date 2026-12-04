@@ -114,7 +114,7 @@ async fn rows(c: &SqlCatalog<TestSql>, query: &str, params: &[SqlValue]) -> Vec<
 #[tokio::test]
 async fn customer_quota_rolls_back_the_losing_publication_across_buckets() {
     let Some(mut c) = catalogue() else { return };
-    c.enable_customer_quotas(5).unwrap();
+    c.enable_customer_quotas(5, None).unwrap();
     c.sql
         .fixture_exec(
             "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
@@ -165,11 +165,11 @@ async fn customer_bucket_quota_leaves_retries_and_other_tenants_independent() {
     use velmora_bridge::idem::{Once, OnceOutcome, Rid, Scope, StoredAnswer};
     use velmora_mgmt_types::key_hash;
     let Some(mut c) = catalogue() else { return };
-    c.enable_customer_quotas(5).unwrap();
+    c.enable_customer_quotas(5, Some(UnixMs(2))).unwrap();
     c.sql
         .fixture_exec(
             "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
-             VALUES ('fixture', 'workspace-fixture', 1, 1), ('other', 'workspace-other', 1, 1)",
+             VALUES ('fixture', 'workspace-fixture', 2, 2), ('other', 'workspace-other', 1, 1)",
             &[],
         )
         .await
@@ -177,8 +177,8 @@ async fn customer_bucket_quota_leaves_retries_and_other_tenants_independent() {
     c.sql
         .fixture_exec(
             "INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
-             SELECT 'fixture-' || n, 'fixture-' || n, 'fixture', ?1, 1, 1 \
-             FROM generate_series(1, 99) n",
+             SELECT t.id || '-' || n, t.id || '-' || n, t.id, ?1, 1, 1 \
+             FROM tenants t CROSS JOIN generate_series(1, 99) n",
             &[SqlValue::Blob(vec![0])],
         )
         .await
@@ -232,6 +232,13 @@ async fn customer_bucket_quota_leaves_retries_and_other_tenants_independent() {
     let other = new_bucket(102, "other");
     assert_eq!(
         c.bucket_create_once(&request("other", &other.name), &other)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    let extra = new_bucket(103, "other");
+    assert_eq!(
+        c.bucket_create_once(&request("other", &extra.name), &extra)
             .await
             .unwrap(),
         OnceOutcome::Applied

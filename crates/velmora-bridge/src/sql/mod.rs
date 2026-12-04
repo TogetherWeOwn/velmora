@@ -183,6 +183,7 @@ const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
         FROM (SELECT id FROM buckets WHERE owner = t.id ORDER BY name LIMIT 101) owned
     ) totals
     WHERE b.id = ?1 AND t.external_ref <> ?3
+      AND (?4::bigint IS NULL OR t.created_at_ms >= ?4)
 ), refusal AS (
     SELECT CASE
         WHEN buckets > 100 THEN 1
@@ -192,6 +193,11 @@ const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
     END AS reason FROM usage
 )
 INSERT INTO tx_customer_quota(reason) SELECT reason FROM refusal WHERE reason IS NOT NULL";
+
+struct CustomerQuotas {
+    storage_limit: i64,
+    tenant_created_since: Option<UnixMs>,
+}
 
 /// The catalogue over any [`Sql`] backend.
 pub struct SqlCatalog<S: Sql> {
@@ -206,7 +212,7 @@ pub struct SqlCatalog<S: Sql> {
     cors_cache: cors::Cache,
     /// PutBucketVersioning is served ([`Self::enable_bucket_versioning`]).
     versioning_puts: bool,
-    customer_storage_limit: Option<i64>,
+    customer_quotas: Option<CustomerQuotas>,
 }
 
 impl<S: Sql> SqlCatalog<S> {
@@ -236,15 +242,24 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
-    /// Enable quotas with the same byte allocation served by the usage meter.
-    pub fn enable_customer_quotas(&mut self, storage_limit: u64) -> Result<()> {
-        let limit = i64::try_from(storage_limit).ok().filter(|limit| *limit > 0);
-        if self.sql.dialect() != crate::ports::Dialect::Postgres || limit.is_none() {
-            return Err(BridgeError::Invalid(
-                "customer quotas require PostgreSQL and a valid storage limit",
-            ));
+    /// Enable quotas with the usage meter's byte allocation, optionally for
+    /// tenants created at or after the given time.
+    pub fn enable_customer_quotas(
+        &mut self,
+        storage_limit: u64,
+        tenant_created_since: Option<UnixMs>,
+    ) -> Result<()> {
+        let Some(storage_limit) = i64::try_from(storage_limit).ok().filter(|limit| *limit > 0)
+        else {
+            return Err(BridgeError::Invalid("invalid customer storage limit"));
+        };
+        if self.sql.dialect() != crate::ports::Dialect::Postgres {
+            return Err(BridgeError::Invalid("customer quotas require PostgreSQL"));
         }
-        self.customer_storage_limit = limit;
+        self.customer_quotas = Some(CustomerQuotas {
+            storage_limit,
+            tenant_created_since,
+        });
         Ok(())
     }
 
@@ -253,11 +268,11 @@ impl<S: Sql> SqlCatalog<S> {
         bucket: &BucketId,
         create_bucket: bool,
     ) -> Option<objects::Stmt> {
-        self.customer_storage_limit.map(|limit| {
+        self.customer_quotas.as_ref().map(|quotas| {
             let allocation = if create_bucket {
                 SqlValue::Null
             } else {
-                SqlValue::Int(limit)
+                SqlValue::Int(quotas.storage_limit)
             };
             (
                 CHECK_CUSTOMER_QUOTA,
@@ -265,6 +280,9 @@ impl<S: Sql> SqlCatalog<S> {
                     SqlValue::Text(bucket.to_string()),
                     allocation,
                     SqlValue::Text(crate::types::OPS_TENANT_REF.into()),
+                    quotas
+                        .tenant_created_since
+                        .map_or(SqlValue::Null, |since| SqlValue::Int(since.0)),
                 ],
             )
         })
@@ -278,7 +296,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
-            customer_storage_limit: None,
+            customer_quotas: None,
         }
     }
 
@@ -292,7 +310,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
-            customer_storage_limit: None,
+            customer_quotas: None,
         }
     }
 
@@ -1277,7 +1295,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn capture_quota_replay_fence(
         &self,
     ) -> Result<Option<crate::recovery::QuotaReplayFence>> {
-        if self.customer_storage_limit.is_none() {
+        if self.customer_quotas.is_none() {
             return Ok(None);
         }
         replay::capture_quota_replay_fence(self).await.map(Some)

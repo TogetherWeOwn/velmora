@@ -3046,8 +3046,10 @@ If an operator assignment or a pre-existing tenant exceeds 100 buckets,
 publications return `403 BucketQuotaExceeded` until the bucket count is
 back within the limit. Open multipart parts are outside the published
 storage total.
-The legacy operator path and the dedicated ops canary tenant keep their
-existing policy.
+Set `TENANT_QUOTAS=from:<Unix milliseconds>` to enforce both limits for
+tenants created at or after the cutoff. Existing tenants created before
+the cutoff keep their current policy. The legacy operator path and the
+dedicated ops canary tenant are outside both rollout modes.
 
 For S3 keys issued to managed tenants, an absent bucket and a bucket
 outside the key's grants both return `403 AccessDenied`. A signed
@@ -3062,7 +3064,10 @@ usage against both limits. Confirm that readiness before every release with
 quotas enabled. Unseeded counters temporarily refuse publication with
 `503 ServiceUnavailable`. A scoped customer's deletes can still free
 space at the limit. Set the protected production variable
-`VELMORA_TENANT_QUOTAS=on` to activate.
+`VELMORA_TENANT_QUOTAS=on` only when every managed tenant is within both
+limits. If an existing tenant is above its allowance, pick a cutoff before
+creating the first tenant in the rollout, verify its creation time against
+that cutoff, and activate with `VELMORA_TENANT_QUOTAS=from:<Unix milliseconds>`.
 Rollback by setting it to `off` through the same release workflow.
 
 Billing plans and download allowances are owned by the caller. The
