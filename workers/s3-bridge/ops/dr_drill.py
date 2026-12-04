@@ -185,12 +185,25 @@ class PlanetScaleRefused(DrillError):
 
 def usable_backup(b):
     """A finished automatic backup: an id to restore from, the policy (with
-    its id) that took it, and the time it started (the restore point)."""
+    its id) that took it, and sound times (its start is the restore point)."""
     policy = b.get("backup_policy")
-    return bool(b.get("state") == "success" and not b.get("deleted_at")
+    return bool(isinstance(b, dict) and b.get("state") == "success" and not b.get("deleted_at")
                 and isinstance(b.get("id"), str) and b["id"]
                 and isinstance(policy, dict) and isinstance(policy.get("id"), str) and policy["id"]
-                and isinstance(b.get("started_at"), str) and b["started_at"])
+                and backup_times_ok(b))
+
+
+def backup_times_ok(b):
+    """Start and completion are zoned times, the start not after the
+    completion and neither after now: a start in the future would move the
+    replay window past real tombstones."""
+    try:
+        started, done = (datetime.datetime.fromisoformat(b[k]) for k in ("started_at", "completed_at"))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
+    if started.tzinfo is None or done.tzinfo is None:
+        return False
+    return started <= done <= datetime.datetime.now(datetime.UTC)
 
 
 class PlanetScale:
@@ -751,70 +764,157 @@ REPLAY_SUMS = ("disables", "tenants", "manifests", "published", "present", "supe
                "owner_changes")
 REPLAY_LISTS = ("unpublishable", "damaged_unpublished", "unreadable", "other_bucket", "twins",
                 "held_missing")
-# Left out of a ReplayReport when zero or empty (skip_serializing_if), and
-# `twins`, which ops/catalog-replay.sh reads as optional too.
-REPLAY_OPTIONAL = frozenset({"owner_changes", "held_dropped_total", "disables", "tenants", "twins"})
+# Left out of a ReplayReport when zero (skip_serializing_if).
+REPLAY_OPTIONAL = frozenset({"owner_changes", "held_dropped_total", "disables", "tenants"})
 
 
 class NoAnswer(Exception):
     """No whole answer: the call is sent again (or the replay ends)."""
 
 
-def post_with_deadline(host, path, headers, body, seconds, limit=32 << 20, port=443, tls=True):
-    """A POST whose whole exchange (connect, TLS, headers and body) must end
-    within `seconds`, as curl --max-time: a watchdog shuts the connection
-    down at the deadline, so neither a trickling body nor trickling headers
-    run on. The body must be framed (Content-Length or chunked), complete
-    and under `limit`. Returns (status, body); a status other than 200 or
-    5xx is returned once its headers are in, with whatever body arrived
-    (only diagnostics). Raises NoAnswer when no whole answer arrived."""
-    timed_out = threading.Event()
-    raw = socket.create_connection((host, port), timeout=seconds)
-    guard = raw.dup()  # shutdown() acts on the connection, so this ends any read on it
+LINE_MAX = 1024
+CHUNK_LINE = re.compile(rb"([0-9A-Fa-f]{1,8})(;[^\r\n]*)?\r\n")
 
-    def expire():
-        timed_out.set()
+
+def resolve(host, port, deadline):
+    """getaddrinfo in a helper thread, so a slow resolver counts against
+    the deadline instead of running before it."""
+    out = {}
+
+    def run():
         try:
-            guard.shutdown(socket.SHUT_RDWR)
+            out["addrs"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError:
             pass
+    helper = threading.Thread(target=run, daemon=True)
+    helper.start()
+    helper.join(max(deadline - time.monotonic(), 0))
+    if not out.get("addrs"):
+        raise NoAnswer("no address in time")
+    return out["addrs"]
 
-    timer = threading.Timer(seconds, expire)
-    timer.daemon = True
-    timer.start()
-    context = tls_context()
-    conn = http.client.HTTPSConnection(host, timeout=seconds, context=context)
+
+def connect(host, port, deadline):
+    """A TCP connection to the first address that answers, every attempt
+    within what is left of `deadline`."""
+    for family, kind, proto, _, addr in resolve(host, port, deadline):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(left)
+            sock.connect(addr)
+            return sock
+        except OSError:
+            sock.close()
+    raise NoAnswer("no connection in time")
+
+
+def read_exact(fp, n):
+    data = fp.read(n)
+    if len(data) != n:
+        raise NoAnswer("answer cut off")
+    return data
+
+
+def read_body(resp, limit):
+    """The body of `resp`, read straight from the connection with strict
+    framing: one Content-Length (every copy equal) or `chunked` alone, every
+    chunk ended by CRLF and the trailer by an empty line. Anything else, an
+    early end of the connection included, is NoAnswer."""
+    te = resp.headers.get_all("transfer-encoding") or []
+    cl = resp.headers.get_all("content-length") or []
+    fp = resp.fp
+    if te:
+        if cl or len(te) != 1 or te[0].strip().lower() != "chunked":
+            raise NoAnswer("answer framing")
+        chunks, size = [], 0
+        while True:
+            line = CHUNK_LINE.fullmatch(fp.readline(LINE_MAX + 1))
+            if not line:
+                raise NoAnswer("answer framing")
+            n = int(line.group(1), 16)
+            if n == 0:
+                break
+            size += n
+            if size > limit:
+                raise NoAnswer("answer too large")
+            chunks.append(read_exact(fp, n))
+            if read_exact(fp, 2) != b"\r\n":
+                raise NoAnswer("answer framing")
+        for _ in range(64):  # trailer fields, then the empty line
+            line = fp.readline(LINE_MAX + 1)
+            if line == b"\r\n":
+                return b"".join(chunks)
+            if not line.endswith(b"\r\n") or len(line) > LINE_MAX:
+                break
+        raise NoAnswer("answer framing")
+    if not cl or len({v.strip() for v in cl}) != 1 or not re.fullmatch(r"\d{1,12}", cl[0].strip()):
+        raise NoAnswer("answer framing")
+    n = int(cl[0])
+    if n > limit:
+        raise NoAnswer("answer too large")
+    return read_exact(fp, n)
+
+
+def post_with_deadline(host, path, headers, body, seconds, limit=32 << 20, port=443, tls=True):
+    """A POST whose whole exchange (DNS, connect, TLS, headers and body)
+    must end within `seconds`, as curl --max-time. DNS and connect are
+    bounded by the deadline; from the connection on, a watchdog shuts it
+    down at the deadline, so neither trickling headers nor a trickling body
+    run on. The body must be strictly framed, complete and under `limit`.
+    Returns (status, body); a status other than 200 or 5xx is returned once
+    its headers are in, with an empty body. Raises NoAnswer when no whole
+    answer arrived in time."""
+    deadline = time.monotonic() + seconds
+    timed_out = threading.Event()
     status = 0
+    guard = timer = conn = resp = raw = None
     try:
+        raw = connect(host, port, deadline)
+        guard = raw.dup()  # shutdown() acts on the connection, so this ends any read on it
+
+        def expire():
+            timed_out.set()
+            try:
+                guard.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(deadline - time.monotonic(), 0), expire)
+        timer.daemon = True
+        timer.start()
+        context = tls_context()
+        conn = http.client.HTTPSConnection(host, port, timeout=seconds, context=context)
         conn.sock = context.wrap_socket(raw, server_hostname=host) if tls else raw
         conn.request("POST", path, body=body, headers=headers)
         resp = conn.getresponse()
         status = resp.status
-        if not resp.chunked and resp.length is None:
-            raise NoAnswer("answer not framed")
-        chunks, size = [], 0
-        while not resp.isclosed():
-            chunk = resp.read1(1 << 16)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > limit:
-                raise NoAnswer("answer too large")
-            chunks.append(chunk)
-        if resp.length:  # the connection ended before Content-Length
-            raise NoAnswer("answer cut off")
-        if timed_out.is_set():
-            raise NoAnswer("answer not complete in time")
-        return status, b"".join(chunks)
-    except (OSError, http.client.HTTPException, NoAnswer):
-        if status and status != 200 and not 500 <= status < 600:
+        if status != 200 and not 500 <= status < 600:
             return status, b""  # a refusal is final once its status is in
+        data = read_body(resp, limit)
+        if timed_out.is_set() or time.monotonic() > deadline:
+            raise NoAnswer("answer not complete in time")
+        return status, data
+    except (OSError, http.client.HTTPException, NoAnswer):
         raise NoAnswer("no whole answer") from None
     finally:
-        timer.cancel()
-        guard.close()
-        conn.close()
-        raw.close()
+        if timer is not None:
+            timer.cancel()
+            timer.join()  # a started expire() ends before its socket is closed
+        for closable in (resp, conn, guard, raw):
+            if closable is not None:
+                closable.close()
+
+
+def unique_fields(pairs):
+    """A JSON object with each field once: a repeated field (whose last
+    copy json would keep) could hide a damage list."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated field")
+    return fields
 
 
 def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
@@ -845,7 +945,7 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
         resent += 1
         pause(wait)
     try:
-        answer = json.loads(data) if data.startswith(b"{") else {}
+        answer = json.loads(data, object_pairs_hook=unique_fields) if data.startswith(b"{") else {}
     except (ValueError, RecursionError):  # a bad document or bad UTF-8: never echoed
         answer = {}
     return status, answer, resent
@@ -857,7 +957,9 @@ REPLAY_PHASES = frozenset({"disables", "tenants", "manifests", "tombstones", "he
 # ReplayCursor fields (deny_unknown_fields there) and their JSON types.
 CURSOR_FIELDS = {"since_ms": int, "phase": str, "after": str, "extent": int, "name": str,
                  "run_ms": int}
-CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent"})
+CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent", "run_ms"})
+CURSOR_RANGE = {"since_ms": (-(1 << 63), 1 << 63), "run_ms": (-(1 << 63), 1 << 63),
+                "extent": (0, 1 << 32)}  # i64 and u32
 # Lists that hold the first ids of a total: never longer than it.
 REPLAY_FIRST_IDS = {"other_bucket": "other_bucket_total", "held_missing": "held_missing_total",
                     "damaged": "damaged_total"}
@@ -871,6 +973,8 @@ def well_formed_cursor(cursor):
     for k, v in cursor.items():
         if type(v) is not CURSOR_FIELDS[k]:
             return False
+        if k in CURSOR_RANGE and not CURSOR_RANGE[k][0] <= v < CURSOR_RANGE[k][1]:
+            return False
     return cursor["phase"] in REPLAY_PHASES
 
 
@@ -883,6 +987,8 @@ def well_formed(answer):
     foreign body) is refused with a fixed message, so no field
     of it reaches a log line or an exception."""
     if not isinstance(answer, dict) or "next" not in answer:
+        return False
+    if "tenant_conflicts" in answer:  # written only on a refusal: never part of a whole report
         return False
     if answer["next"] is not None and not well_formed_cursor(answer["next"]):
         return False
@@ -900,7 +1006,8 @@ def well_formed(answer):
     return all(len(answer.get(k, [])) <= answer.get(total, 0) for k, total in REPLAY_FIRST_IDS.items())
 
 
-def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, limit_s=6 * 3600):
+def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, limit_s=6 * 3600,
+           deadline=None):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
     same sums and exit status) driven from here. Its answers can name
     buckets and objects, so they are reduced to counts in memory and no
@@ -915,7 +1022,8 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     lengths = {k: 0 for k in REPLAY_LISTS}
     calls = resent = 0
     code = None
-    deadline = time.monotonic() + limit_s
+    if deadline is None:
+        deadline = time.monotonic() + limit_s
     while code is None:
         if time.monotonic() > deadline:
             log("replay_timeout", calls=calls)
@@ -986,12 +1094,13 @@ def replay_to_end(state, host, since_ms, margin_ms=None):
     replay again from 0. Any other damage, or a retried call (exit 3,
     whose diagnostics may be incomplete), fails the drill."""
     token = state.work / "admin.token"
-    code, counts, lists = replay(state, host, token, since_ms, margin_ms)
+    deadline = time.monotonic() + 6 * 3600  # one budget for both passes
+    code, counts, lists = replay(state, host, token, since_ms, margin_ms, deadline=deadline)
     others = sum(n for k, n in lists.items() if k != "held_missing")
     if (code == 2 and counts.get("held_missing_total", 0) > 0 and not others
             and not counts.get("damaged_total") and not counts.get("other_bucket_total")):
         log("replay_again_from_0", held_missing=counts["held_missing_total"])
-        code, counts, lists = replay(state, host, token, 0)
+        code, counts, lists = replay(state, host, token, 0, deadline=deadline)
     if code != 0:
         raise DrillError(f"replay exit status {code}")
 
