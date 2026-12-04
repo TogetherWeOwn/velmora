@@ -1759,8 +1759,10 @@ fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (SELFTEST_READ, "T"),
         (SELFTEST_CLEAN, "T"),
         (IMPORT_INCOMPLETE_PG, ""),
-        (CHECK_CUSTOMER_QUOTA, "TIT"),
-        (CHECK_CUSTOMER_QUOTA, "TNT"),
+        (CHECK_CUSTOMER_QUOTA, "TITI"),
+        (CHECK_CUSTOMER_QUOTA, "TITN"),
+        (CHECK_CUSTOMER_QUOTA, "TNTI"),
+        (CHECK_CUSTOMER_QUOTA, "TNTN"),
     ])
 }
 
