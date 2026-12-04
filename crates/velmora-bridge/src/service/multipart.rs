@@ -497,9 +497,11 @@ where
     )
     .map_err(|code| {
         if code == ErrorCode::AccessDenied && authority.no_bucket.get() {
-            // As `common::authenticate`: the signature verified, and to
-            // this key no bucket of this name exists.
-            Fail::S3(ErrorCode::NoSuchBucket)
+            // This flag can only be set by an authenticated key.
+            let refusal = authority.key.as_ref().map_or(code, |key| {
+                super::common::ungranted_bucket(entry, &key.access_key_id, &key.principal)
+            });
+            Fail::S3(refusal)
         } else {
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
@@ -2162,6 +2164,11 @@ where
                 // came: only a higher one outran it.
                 let outrun = newest.is_some_and(|n| n > generation.id);
                 lost_at = (!outrun).then_some(upload.revision);
+            }
+            PublishOutcome::StorageQuota(record) => {
+                super::common::discard_before_retry(bridge, &generation, record, true, observed)
+                    .await?;
+                return Err(super::common::storage_quota_exceeded().into());
             }
             PublishOutcome::Fenced(record) => {
                 // The catalogue failed, then showed that nothing was

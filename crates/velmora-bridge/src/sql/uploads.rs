@@ -155,12 +155,21 @@ pub(super) async fn published_stamped<S: Sql>(
                 VersionStamp::Unversioned
             },
         )),
-        Err(BridgeError::GuardFailed) => Ok((
-            PublishOutcome::Refused(record.refused(super::GuardRefused(()))),
-            VersionStamp::Unversioned,
-        )),
+        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerStorageLimit)) => {
+            Ok(unpublished_outcome(error, record))
+        }
         Err(e) => Err(e),
     }
+}
+
+fn unpublished_outcome(error: BridgeError, record: Recorded) -> (PublishOutcome, VersionStamp) {
+    let unpublished = record.refused(super::GuardRefused(()));
+    let outcome = if matches!(error, BridgeError::CustomerStorageLimit) {
+        PublishOutcome::StorageQuota(unpublished)
+    } else {
+        PublishOutcome::Refused(unpublished)
+    };
+    (outcome, VersionStamp::Unversioned)
 }
 
 // ---------------------------------------------------------------------------
@@ -788,6 +797,7 @@ pub(super) async fn complete_upload<S: Sql>(
         COMPLETE_RECEIPT_D1
     };
     stmts.push((receipt_stmt, receipt));
+    stmts.extend(c.customer_quota_guard(t.bucket, false));
     if versioning {
         stmts.extend(super::versioning::stamp_stmts(t.bucket, &g.id));
     }
@@ -805,11 +815,8 @@ pub(super) async fn complete_upload<S: Sql>(
             };
             return Ok((PublishOutcome::Applied, stamp));
         }
-        Err(BridgeError::GuardFailed) => {
-            return Ok((
-                PublishOutcome::Refused(record.refused(super::GuardRefused(()))),
-                VersionStamp::Unversioned,
-            ))
+        Err(error @ (BridgeError::GuardFailed | BridgeError::CustomerStorageLimit)) => {
+            return Ok(unpublished_outcome(error, record));
         }
         Err(e) => e,
     };

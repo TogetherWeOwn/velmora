@@ -306,19 +306,24 @@ pub struct UsageMeter<'a> {
     dev: bool,
 }
 
+pub(crate) fn configured_storage_limit(
+    env: &Env,
+) -> std::result::Result<Option<u64>, &'static str> {
+    env.var(STORAGE_LIMIT)
+        .ok()
+        .map(|var| {
+            var.to_string()
+                .parse::<u64>()
+                .ok()
+                .filter(|limit| (1..=MAX_SAFE_INTEGER).contains(limit))
+                .ok_or(STORAGE_LIMIT)
+        })
+        .transpose()
+}
+
 impl<'a> UsageMeter<'a> {
     pub fn from_env(env: &'a Env, dev: bool) -> std::result::Result<Self, &'static str> {
-        let limit = env
-            .var(STORAGE_LIMIT)
-            .ok()
-            .map(|var| {
-                var.to_string()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|limit| (1..=MAX_SAFE_INTEGER).contains(limit))
-                    .ok_or(STORAGE_LIMIT)
-            })
-            .transpose()?;
+        let limit = configured_storage_limit(env)?;
         Ok(Self { env, limit, dev })
     }
 }

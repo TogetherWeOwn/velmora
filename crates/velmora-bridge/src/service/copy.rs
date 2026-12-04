@@ -524,6 +524,10 @@ where
                 return Ok(response);
             }
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::StorageQuota(record), _) => {
+                discard_before_retry(bridge, &copy.generation, record, true, observed).await?;
+                return Err(super::common::storage_quota_exceeded());
+            }
             (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));

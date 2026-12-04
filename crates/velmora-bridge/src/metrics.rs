@@ -191,6 +191,8 @@ impl Fault {
         let (variant, code) = match error {
             BridgeError::GuardFailed => ("GuardFailed", ProviderCode::None),
             BridgeError::CatalogueClosed => ("CatalogueClosed", ProviderCode::None),
+            BridgeError::CustomerBucketLimit => ("CustomerBucketLimit", ProviderCode::None),
+            BridgeError::CustomerStorageLimit => ("CustomerStorageLimit", ProviderCode::None),
             BridgeError::NotImplemented(_) => ("NotImplemented", ProviderCode::None),
             BridgeError::Sql(class) => ("Sql", ProviderCode::Sql(sql_class(class))),
             BridgeError::Blob(text) => ("Blob", blob_code(text)),

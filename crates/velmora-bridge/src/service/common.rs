@@ -563,6 +563,20 @@ pub(super) fn owned_by(bucket: &Bucket, principal: &str) -> bool {
     bucket.owner == principal
 }
 
+/// Managed S3 credentials get the same access denial for an absent bucket
+/// and one outside their grants. Legacy credentials retain the 404.
+pub(super) fn ungranted_bucket(entry: Entry, access_key_id: &str, principal: &str) -> ErrorCode {
+    #[cfg(feature = "tenancy-catalogue")]
+    if entry == Entry::S3
+        && access_key_id.starts_with(crate::entry::S3_KEY_PREFIX)
+        && crate::tenancy::valid_tenant_id(principal)
+    {
+        return ErrorCode::AccessDenied;
+    }
+    let _ = (entry, access_key_id, principal);
+    ErrorCode::NoSuchBucket
+}
+
 /// The access key id the request claims, from the `Authorization` header
 /// or a presigned query. Only used to look the key up; the verifier
 /// parses the credential strictly.
@@ -588,10 +602,9 @@ fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
 /// A bucket that does not exist and one the key holds no grant on are
 /// indistinguishable, to everyone: a caller that did not authenticate
 /// gets the authentication error and learns nothing of the bucket, and
-/// one that did gets `NoSuchBucket` for both (S3 checks in that order
-/// too: signature, then bucket, then permission). To a key, a bucket it
-/// has no grant on does not exist, so no key can probe for the names of
-/// buckets that are not its own. A key that holds a grant too weak for
+/// one that did gets the same error for both (see [`ungranted_bucket`]).
+/// No key can probe for the names of buckets it has no grant on.
+/// A key that holds a grant too weak for
 /// the operation (read-only, on a write) is `AccessDenied`, and so is a
 /// key whose grant names a bucket of another owner ([`owned_by`]): only
 /// a stale or forged grant row gets there, and it gives no access.
@@ -870,7 +883,11 @@ where
         if code == ErrorCode::AccessDenied && authority.no_bucket.get() {
             // The signature verified; the key has no grant on a bucket
             // of this name, whether or not one exists.
-            s3_error(ErrorCode::NoSuchBucket)
+            s3_error(ungranted_bucket(
+                entry,
+                &authority.akid,
+                &authority.principal,
+            ))
         } else {
             auth_refused(code, &policy, &headers, &target)
         }
@@ -1273,6 +1290,14 @@ pub(super) fn discard_failure(error: &crate::types::BridgeError) -> Stage {
         crate::types::BridgeError::Sql(_) => Stage::Lookup,
         _ => Stage::storage(error),
     }
+}
+
+pub(super) fn storage_quota_exceeded() -> S3Response {
+    S3Response::error(
+        403,
+        "StorageQuotaExceeded",
+        "The account storage quota has been reached.",
+    )
 }
 
 const DISCARD_ATTEMPTS: usize = 3;

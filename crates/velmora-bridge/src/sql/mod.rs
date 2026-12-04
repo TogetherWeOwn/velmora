@@ -170,6 +170,28 @@ pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] 
     scrub::range_queries(dialect)
 }
 
+// W1 already serializes this batch with the previous catalogue writer.
+// The quota sees each bucket counter after this batch's net change.
+// Read at most 101 buckets, even for a tenant created before quotas.
+const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
+    SELECT totals.buckets, totals.stored
+    FROM buckets b JOIN tenants t ON t.id = b.owner
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS buckets, coalesce(sum(CASE WHEN ?2::bigint IS NOT NULL THEN
+            (SELECT u.live_bytes FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = owned.id)
+        END), 0) AS stored
+        FROM (SELECT id FROM buckets WHERE owner = t.id ORDER BY name LIMIT 101) owned
+    ) totals
+    WHERE b.id = ?1 AND t.external_ref <> ?3
+), refusal AS (
+    SELECT CASE
+        WHEN ?2::bigint IS NULL THEN CASE WHEN buckets > 100 THEN 1 END
+        WHEN NOT EXISTS (SELECT 1 FROM usage_global WHERE id = 1 AND all_g = 1) THEN 3
+        WHEN buckets > 100 OR stored > ?2 THEN 2
+    END AS reason FROM usage
+)
+INSERT INTO tx_customer_quota(reason) SELECT reason FROM refusal WHERE reason IS NOT NULL";
+
 /// The catalogue over any [`Sql`] backend.
 pub struct SqlCatalog<S: Sql> {
     pub sql: S,
@@ -183,6 +205,7 @@ pub struct SqlCatalog<S: Sql> {
     cors_cache: cors::Cache,
     /// PutBucketVersioning is served ([`Self::enable_bucket_versioning`]).
     versioning_puts: bool,
+    customer_storage_limit: Option<i64>,
 }
 
 impl<S: Sql> SqlCatalog<S> {
@@ -212,6 +235,40 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
+    /// Enable quotas with the same byte allocation served by the usage meter.
+    pub fn enable_customer_quotas(&mut self, storage_limit: u64) -> Result<()> {
+        let limit = i64::try_from(storage_limit).ok().filter(|limit| *limit > 0);
+        if self.sql.dialect() != crate::ports::Dialect::Postgres || limit.is_none() {
+            return Err(BridgeError::Invalid(
+                "customer quotas require PostgreSQL and a valid storage limit",
+            ));
+        }
+        self.customer_storage_limit = limit;
+        Ok(())
+    }
+
+    fn customer_quota_guard(
+        &self,
+        bucket: &BucketId,
+        create_bucket: bool,
+    ) -> Option<objects::Stmt> {
+        self.customer_storage_limit.map(|limit| {
+            let allocation = if create_bucket {
+                SqlValue::Null
+            } else {
+                SqlValue::Int(limit)
+            };
+            (
+                CHECK_CUSTOMER_QUOTA,
+                vec![
+                    SqlValue::Text(bucket.to_string()),
+                    allocation,
+                    SqlValue::Text(crate::types::OPS_TENANT_REF.into()),
+                ],
+            )
+        })
+    }
+
     pub fn new(sql: S) -> Self {
         SqlCatalog {
             sql,
@@ -220,6 +277,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_storage_limit: None,
         }
     }
 
@@ -233,6 +291,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_storage_limit: None,
         }
     }
 
@@ -1665,6 +1724,8 @@ fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (SELFTEST_READ, "T"),
         (SELFTEST_CLEAN, "T"),
         (IMPORT_INCOMPLETE_PG, ""),
+        (CHECK_CUSTOMER_QUOTA, "TIT"),
+        (CHECK_CUSTOMER_QUOTA, "TNT"),
     ])
 }
 

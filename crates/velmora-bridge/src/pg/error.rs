@@ -55,6 +55,10 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
     match code {
         "23514" if constraint == Some("tx_guard_ok") => BridgeError::GuardFailed,
         "23514" if constraint == Some("tx_closed_ok") => BridgeError::CatalogueClosed,
+        "23514" if constraint == Some("customer_bucket_limit") => BridgeError::CustomerBucketLimit,
+        "23514" if constraint == Some("customer_storage_limit") => {
+            BridgeError::CustomerStorageLimit
+        }
         "VL001" => BridgeError::Sql("pg: constraint violation".into()),
         c if c.starts_with("23") => BridgeError::Sql("pg: constraint violation".into()),
         "55P03" | "57014" | "53300" | "53400" | "40001" | "40P01" => overloaded(),
@@ -66,7 +70,10 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
 /// not at startup, while finishing, or on a lock-free query.
 pub(super) fn without_guard(error: BridgeError) -> BridgeError {
     match error {
-        BridgeError::GuardFailed | BridgeError::CatalogueClosed => statement_failed(),
+        BridgeError::GuardFailed
+        | BridgeError::CatalogueClosed
+        | BridgeError::CustomerBucketLimit
+        | BridgeError::CustomerStorageLimit => statement_failed(),
         other => other,
     }
 }

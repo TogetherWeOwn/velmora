@@ -3006,7 +3006,25 @@ health watch.
 
 The management plane serves `/usage` and `/usage/days` with `usage:read`.
 `TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
-managed tenant. It is set in bytes and does not impose a write-path limit.
+managed tenant. With `TENANT_QUOTAS=on`, the PostgreSQL catalogue enforces
+this allowance for published objects and retained object versions across
+the tenant's buckets. It also caps each managed customer tenant at 100
+buckets. Open multipart parts are outside the published storage total.
+The legacy operator path and the dedicated ops canary tenant keep their
+existing policy.
+
+For S3 keys issued to managed tenants, an absent bucket and a bucket
+outside the key's grants both return `403 AccessDenied`. A signed
+request with a grant on its own bucket proceeds normally.
+
+Apply the customer-quota migration before enabling the switch. Rehearse
+over-quota PUT, COPY and multipart completion and a successful overwrite
+at capacity on staging. Before activating, verify that the published-byte
+counters are seeded and check existing customer usage against both limits.
+A scoped customer's deletes can still free space at the limit. Set the
+protected production variable `VELMORA_TENANT_QUOTAS=on` to activate.
+Rollback by setting it to `off` through the same release workflow.
+
 Billing plans and download allowances are owned by the caller. The
 `downloads` snapshot shows bytes recorded since the start of the current UTC
 calendar month.

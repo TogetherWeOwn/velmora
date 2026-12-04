@@ -193,6 +193,17 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
             .map_err(|e| e.to_string())?,
         Some(_) => return Err("invalid BUCKET_VERSIONING".into()),
     }
+    match get("TENANT_QUOTAS").as_deref().map(str::trim) {
+        None | Some("") | Some("off") => {}
+        Some("on") => {
+            let limit = crate::usage::configured_storage_limit(env)?
+                .ok_or("TENANT_QUOTAS needs TENANT_STORAGE_LIMIT_BYTES")?;
+            catalog
+                .enable_customer_quotas(limit)
+                .map_err(|e| e.to_string())?;
+        }
+        Some(_) => return Err("invalid TENANT_QUOTAS".into()),
+    }
     Ok(Bridge {
         catalog,
         safety: R2Blobs::new(

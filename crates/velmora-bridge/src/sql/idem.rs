@@ -201,7 +201,9 @@ pub(super) fn bucket_effect<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Effect {
         crate::ports::Dialect::Sqlite => (GUARD_INSERTED, Vec::new()),
         crate::ports::Dialect::Postgres => (GUARD_INSERTED_PG, vec![text(b.id.as_str())]),
     };
-    Effect(vec![create_bucket_stmt(b), inserted])
+    let mut stmts = vec![create_bucket_stmt(b), inserted];
+    stmts.extend(c.customer_quota_guard(&b.id, true));
+    Effect(stmts)
 }
 
 pub(super) async fn idem_sweep<S: Sql>(c: &SqlCatalog<S>, limit: u32) -> Result<u64> {
