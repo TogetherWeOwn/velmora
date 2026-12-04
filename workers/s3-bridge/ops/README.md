@@ -2713,9 +2713,21 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   sub-requests included) are also divided by the public requests, and
   each verdict uses the worse rate. If that query fails, no rate passes:
   a rate within target is `INCONCLUSIVE`.
-- Analytics Engine carries no tenant, so per-tenant MiB/s is not
-  reported. The usage ledger's read calls can record state, so the
-  readback does not use them.
+- Analytics Engine carries no tenant. For per-tenant averages, pass
+  `--tenant-labels FILE`, a private JSON object mapping short report
+  aliases to managed tenant IDs. In addition to the analytics credentials,
+  set `VELMORA_CX_ADMIN_ORIGIN` to the HTTPS admin origin and
+  `VELMORA_CX_ADMIN_TOKEN` to the operator bearer inside the process.
+  The report contains aliases and totals. Days before metering coverage
+  or a tenant's first full day are excluded. The average divides recorded
+  bytes, including late arrivals, by all covered UTC seconds, including
+  idle days.
+- The tool uses `GET /_admin/usage/tenant-downloads?tenant=…&first=…&last=…`.
+  The range uses inclusive UTC day numbers since 1970-01-01 and allows up
+  to 90 closed days. The admin ingress restricts this route to the operator
+  bearer. It reads the established coverage date and the tenant's stored
+  byte counts using SQLite SELECTs. Billing cutoff publication stays in
+  the management usage handler.
 
 ## Looking up a request by its ID
 

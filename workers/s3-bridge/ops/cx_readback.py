@@ -26,18 +26,20 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   Analytics are also divided by the public requests, and each verdict
   takes the worse rate; without Workers Analytics no rate passes.
 - Downloaded MiB/s, fleet-wide, from `get.body.v1` streamed plaintext bytes.
-  Per tenant is not measured: Analytics Engine carries no tenant, and the
-  usage ledger's read call can record state, so it is not used here.
+  With --tenant-labels, also read the recorded tenant download totals
+  for covered UTC days, including late bytes.
 
 Nothing is written anywhere but stdout and `--json`. Every call is a
-read-only analytics query.
+read-only query.
 
 Env: CF_API_TOKEN, CF_ACCOUNT_ID (Account Analytics: Read).
+With --tenant-labels: VELMORA_CX_ADMIN_ORIGIN and VELMORA_CX_ADMIN_TOKEN.
 
-Usage: cx_readback.py [--day YYYY-MM-DD] [--days N] [--json PATH]
+Usage: cx_readback.py [--day YYYY-MM-DD] [--days N] [--json PATH] [--tenant-labels PATH]
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -46,6 +48,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlencode, urlsplit
 
 DATASET = "velmora_requests"
 SCRIPT = "velmora-s3"
@@ -61,6 +64,73 @@ MAX_ROWS = 10000
 # A cold run is recorded when its read ends, after the GET's own point.
 COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
+EPOCH = date(1970, 1, 1)
+DAY_SECONDS = 86400
+
+
+def tenant_downloads(origin, token, tenant, first, last):
+    endpoint = urlsplit(origin)
+    if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+            or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
+        raise ValueError("invalid admin origin")
+    if not re.fullmatch(r"[!-~]{32,512}", token):
+        raise ValueError("invalid admin token")
+    query = urlencode({"tenant": tenant, "first": first, "last": last})
+    connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=15)
+    try:
+        connection.request("GET", f"/_admin/usage/tenant-downloads?{query}",
+                           headers={"Authorization": f"Bearer {token}"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"tenant endpoint HTTP {response.status}")
+        body = response.read(64 * 1024 + 1)
+        if len(body) > 64 * 1024:
+            raise ValueError("oversized tenant report")
+        return json.loads(body)
+    finally:
+        connection.close()
+
+
+def summarize_tenant(result, first, last):
+    first_full = result["first_full_day"]
+    if first_full is not None and (type(first_full) is not int or first_full < 0):
+        raise ValueError("invalid coverage day")
+    start = max(first, first_full) if first_full is not None else last + 1
+    counts = result["days"]
+    if not isinstance(counts, list):
+        raise ValueError("invalid tenant totals")
+    total, previous = 0, start - 1
+    for row in counts:
+        day = row["day"]
+        if type(day) is not int or not previous < day <= last:
+            raise ValueError("invalid result day")
+        previous = day
+        for field in ("downloaded_bytes", "late_downloaded_bytes"):
+            value = row[field]
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,19}", value):
+                raise ValueError("invalid byte count")
+            total += int(value)
+    covered = max(0, last + 1 - start)
+    return {
+        "bytes": total if covered else None,
+        "covered_days": covered,
+        "covered_from": (EPOCH + timedelta(days=start)).isoformat() if covered else None,
+        "avg_mib_s": total / (covered * DAY_SECONDS * MIB) if covered else None,
+    }
+
+
+def read_tenant_reports(labels, origin, token, first, last):
+    if (not isinstance(labels, dict) or not 1 <= len(labels) <= 100
+            or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", label)
+                   or not isinstance(tenant, str) or not re.fullmatch(r"t_[0-9a-f]{16}", tenant)
+                   or tenant == "t_0000000000000000" for label, tenant in labels.items())
+            or len(set(labels.values())) != len(labels)):
+        raise ValueError("invalid tenant labels")
+    start, end = (first - EPOCH).days, (last - EPOCH).days
+    return {
+        label: summarize_tenant(tenant_downloads(origin, token, tenant, start, end), start, end)
+        for label, tenant in sorted(labels.items())
+    }
 
 
 def ae_sql(tok, acct, sql):
@@ -317,7 +387,17 @@ def markdown(rep, top=8):
     t = rep["throughput"]
     lines.append(f"- downloaded (fleet): {t['bytes'] / MIB:.1f} MiB, avg {t['avg_mib_s']:.3f} MiB/s, "
                  f"peak hour {t['peak_hour_mib_s']:.3f} MiB/s")
-    lines.append("- per tenant MiB/s: not measured (Analytics Engine carries no tenant)")
+    if rep["tenants"] is None:
+        lines.append("- per tenant MiB/s: not measured (no tenant ledger requested)")
+    else:
+        lines.append("- per tenant download average over covered UTC days, including late recorded bytes:")
+        for label, tenant in rep["tenants"].items():
+            rate = tenant["avg_mib_s"]
+            if rate is None:
+                lines.append(f"  - {label}: no covered days")
+            else:
+                lines.append(f"  - {label}: {rate:.6g} MiB/s ({tenant['bytes']} bytes over "
+                             f"{tenant['covered_days']} day(s) from {tenant['covered_from']})")
     if rep["latency_truncated"]:
         lines.append(f"- WARNING: latency points capped at {MAX_ROWS}; percentiles cover a subset, no latency verdict")
     lines += ["", "GET by colo (top by requests): colo n p50 p95"]
@@ -333,6 +413,7 @@ def main(argv=None):
     ap.add_argument("--day", help="last UTC day to include (default: yesterday)")
     ap.add_argument("--days", type=int, default=1, help="number of UTC days ending at --day")
     ap.add_argument("--json", help="also write the report as JSON here")
+    ap.add_argument("--tenant-labels", help="JSON mapping of report labels to tenant IDs")
     a = ap.parse_args(argv)
     last = date.fromisoformat(a.day) if a.day else datetime.now(timezone.utc).date() - timedelta(days=1)
     if a.days < 1 or a.days > 90:
@@ -351,6 +432,16 @@ def main(argv=None):
         sys.exit(f"cx_readback: HTTP {e.code} from the analytics API")
     except Exception as e:  # noqa: BLE001 - no message: it could quote a request
         sys.exit(f"cx_readback: {type(e).__name__}")
+    if a.tenant_labels:
+        try:
+            with open(a.tenant_labels, encoding="utf-8") as fh:
+                labels = json.load(fh)
+            rep["tenants"] = read_tenant_reports(
+                labels, os.environ.get("VELMORA_CX_ADMIN_ORIGIN", ""),
+                os.environ.get("VELMORA_CX_ADMIN_TOKEN", ""), first, last,
+            )
+        except Exception as e:  # The exception text may quote a request.
+            sys.exit(f"cx_readback: tenant ledger read failed ({type(e).__name__})")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(rep, fh, indent=1, sort_keys=True)

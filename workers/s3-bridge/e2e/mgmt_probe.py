@@ -129,6 +129,18 @@ def main():
           and json.loads(body)["downloads"]["used_bytes"] == 0, (status, body[:300]))
     # Choose a closed UTC day outside the midnight settlement interval.
     closed = datetime.now(timezone.utc).date() - timedelta(days=2)
+    closed_day = (closed - datetime(1970, 1, 1, tzinfo=timezone.utc).date()).days
+    readback = f"/_admin/usage/tenant-downloads?tenant={tenant}&first={closed_day}&last={closed_day}"
+    status, _, _ = send("GET", readback)
+    check("tenant download readback requires an admin bearer", status == 401, status)
+    status, _, _ = send("GET", readback, token=conf)
+    check("tenant download readback refuses a management token", status == 403, status)
+    status, _, _ = send("POST", readback, bearer=admin)
+    check("tenant download readback is GET only", status == 405, status)
+    status, headers, body = send("GET", readback, bearer=admin)
+    check("tenant download readback serves a private empty ledger",
+          status == 200 and headers.get("cache-control") == "no-store"
+          and json.loads(body)["days"] == [], status)
     after = closed - timedelta(days=1)
     status, _, body = send("GET", f"{t}/usage/days?after_day={after}&limit=1", via="mgmt", token=std)
     idle = json.loads(body)["items"][0] if status == 200 else {}
