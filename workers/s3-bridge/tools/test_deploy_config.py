@@ -1052,11 +1052,18 @@ class TenantQuotaConfigTest(GeneratorCase):
 
     def test_explicit_and_unset_values(self):
         env = {"VELMORA_MGMT_ENTRY": "on"}
-        for value in (None, "off", "on", "from:1764892800000"):
+        for value in (None, "off", "on", "from:1764892800000", "from:9007199254740991"):
             with self.subTest(value=value):
                 _, written = self.ok({**env, self.switch: value})
                 self.assertEqual(tomllib.loads(written.decode())["vars"].get("TENANT_QUOTAS"), value)
-        for invalid in ("true", "from:0", "from:01", "from:9007199254740992", 'from:2"'):
+        invalid_values = (
+            "true",
+            "from:1764892800",
+            "from:01764892800000",
+            "from:9007199254740992",
+            'from:1764892800000"',
+        )
+        for invalid in invalid_values:
             with self.subTest(invalid=invalid):
                 self.refused(
                     {self.switch: invalid},

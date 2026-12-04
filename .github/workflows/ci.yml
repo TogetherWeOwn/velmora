@@ -1294,7 +1294,9 @@ jobs:
           if mgmt not in ("", "on", "off"):
               sys.exit("VELMORA_MGMT_ENTRY must be unset, on or off")
           quotas = os.environ.get("VELMORA_TENANT_QUOTAS", "")
-          cohort = re.fullmatch(r"from:([1-9][0-9]{0,15})", quotas)
+          # A current Unix-seconds timestamp would match an early date in
+          # milliseconds and unintentionally enroll every existing tenant.
+          cohort = re.fullmatch(r"from:([1-9][0-9]{12,15})", quotas)
           if quotas not in ("", "off", "on") and (
               cohort is None or int(cohort[1]) > (1 << 53) - 1
           ):
