@@ -1,5 +1,5 @@
-//! Aggregate R2 binding activity for one object GET invocation. A large
-//! GET emits separate activity for the parent and each child invocation.
+//! Aggregate R2 binding activity for S3 object reads and metadata routes.
+//! A large GET emits separate activity for its parent and each child.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
@@ -22,6 +22,24 @@ pub enum Operation {
     Head,
     Put,
     List,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Front,
+    Part,
+    Metadata(&'static str),
+}
+
+impl Scope {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Part => "part",
+            Self::Metadata(operation) => operation,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,6 +48,7 @@ struct TierCounts {
     heads: u64,
     puts: u64,
     lists: u64,
+    deletes: u64,
     read_bytes: u64,
     range_bytes: u64,
     missing: u64,
@@ -46,7 +65,7 @@ struct Counts {
 
 pub(crate) struct ReadActivity {
     write: fn(&Point),
-    source: &'static str,
+    scope: Scope,
     counts: RefCell<Counts>,
 }
 
@@ -64,17 +83,24 @@ pub(crate) fn current() -> Option<Rc<ReadActivity>> {
 }
 
 pub(crate) fn observe<T>(
-    child: bool,
+    scope: Scope,
     read: Pin<Box<impl Future<Output = T>>>,
 ) -> impl Future<Output = T> {
     let activity = SINK.get().map(|write| {
         Rc::new(ReadActivity {
             write,
-            source: if child { "part" } else { "front" },
+            scope,
             counts: RefCell::default(),
         })
     });
     scoped(activity, read)
+}
+
+pub(crate) fn observe_metadata<T>(
+    operation: &'static str,
+    read: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    observe(Scope::Metadata(operation), Box::pin(read))
 }
 
 /// Put the observation on the stack only while polling this future.
@@ -84,11 +110,11 @@ pub(crate) fn scoped<T>(
     mut activity: Option<Rc<ReadActivity>>,
     mut read: Pin<Box<impl Future<Output = T>>>,
 ) -> impl Future<Output = T> {
-    struct Scope<'a> {
+    struct RestoreActivity<'a> {
         saved: Option<Rc<ReadActivity>>,
         activity: &'a mut Option<Rc<ReadActivity>>,
     }
-    impl Drop for Scope<'_> {
+    impl Drop for RestoreActivity<'_> {
         fn drop(&mut self) {
             *self.activity = CURRENT.replace(self.saved.take());
         }
@@ -98,7 +124,7 @@ pub(crate) fn scoped<T>(
             return read.as_mut().poll(cx);
         }
         let saved = CURRENT.replace(activity.take());
-        let _scope = Scope {
+        let _restore = RestoreActivity {
             saved,
             activity: &mut activity,
         };
@@ -127,6 +153,7 @@ pub fn record(tier: Tier, op: Operation) {
             Operation::Head => tier.heads += 1,
             Operation::Put => tier.puts += 1,
             Operation::List => tier.lists += 1,
+            Operation::Delete => tier.deletes += 1,
         }
     });
 }
@@ -155,19 +182,7 @@ impl Drop for ReadActivity {
             stalls,
             provider_retries,
         } = self.counts.get_mut();
-        if cache.gets
-            + safety.gets
-            + cache.heads
-            + safety.heads
-            + cache.puts
-            + safety.puts
-            + cache.lists
-            + safety.lists
-            == 0
-        {
-            return;
-        }
-        let values = [
+        let attempts = [
             cache.gets,
             safety.gets,
             cache.heads,
@@ -176,22 +191,47 @@ impl Drop for ReadActivity {
             safety.puts,
             cache.lists,
             safety.lists,
-            cache.read_bytes,
-            safety.read_bytes,
-            cache.range_bytes,
-            safety.range_bytes,
-            cache.missing,
-            safety.missing,
-            cache.read_errors,
-            safety.read_errors,
-            *stalls,
-            *provider_retries,
         ];
+        let (index, doubles) = if matches!(self.scope, Scope::Metadata(_)) {
+            // A point with no operations is the denominator and proves
+            // the request was observed.
+            (
+                "metadata.r2.v1",
+                attempts
+                    .into_iter()
+                    .chain([cache.deletes, safety.deletes])
+                    .map(|n| n as f64)
+                    .collect(),
+            )
+        } else {
+            if attempts.iter().all(|&count| count == 0) {
+                return;
+            }
+            (
+                "get.r2.v1",
+                attempts
+                    .into_iter()
+                    .chain([
+                        cache.read_bytes,
+                        safety.read_bytes,
+                        cache.range_bytes,
+                        safety.range_bytes,
+                        cache.missing,
+                        safety.missing,
+                        cache.read_errors,
+                        safety.read_errors,
+                        *stalls,
+                        *provider_retries,
+                    ])
+                    .map(|n| n as f64)
+                    .collect(),
+            )
+        };
         (self.write)(&Point {
-            index: "get.r2.v1",
-            blobs: vec!["get.r2.v1", self.source],
+            index,
+            blobs: vec![index, self.scope.source()],
             colo: "-".into(),
-            doubles: values.into_iter().map(|n| n as f64).collect(),
+            doubles,
             failure: None,
         });
     }
@@ -201,7 +241,7 @@ impl ReadActivity {
     pub(crate) fn body_error(&self, stage: FailureStage, kind: &'static str) {
         (self.write)(&Point {
             index: "get.body_error.v1",
-            blobs: vec!["get.body_error.v1", self.source, stage.code(), kind],
+            blobs: vec!["get.body_error.v1", self.scope.source(), stage.code(), kind],
             colo: "-".into(),
             doubles: vec![],
             failure: None,
@@ -229,13 +269,41 @@ mod tests {
     }
 
     #[test]
+    fn metadata_routes_report_zero_operations_and_count_attempts() {
+        set_sink(Some(|point| {
+            POINTS.with_borrow_mut(|points| points.push(point.clone()))
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut head = std::pin::pin!(observe_metadata("HeadObject", async {}));
+            let mut list = std::pin::pin!(observe_metadata("ListObjects", async {
+                record(Tier::Safety, Operation::Get { range_bytes: 0 });
+                record(Tier::Cache, Operation::List);
+                record(Tier::Cache, Operation::List);
+                record(Tier::Safety, Operation::Delete);
+            }));
+            assert!(head.as_mut().poll(&mut cx).is_ready());
+            assert!(list.as_mut().poll(&mut cx).is_ready());
+        }
+        assert!(current().is_none());
+        let mut points = POINTS.with_borrow_mut(std::mem::take);
+        points.sort_by_key(|point| point.blobs[1]);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].blobs, ["metadata.r2.v1", "HeadObject"]);
+        assert_eq!(points[0].doubles, [0.; 10]);
+        assert_eq!(points[1].blobs, ["metadata.r2.v1", "ListObjects"]);
+        assert_eq!(points[1].doubles, [0., 1., 0., 0., 0., 0., 2., 0., 0., 1.]);
+        set_sink(None);
+    }
+
+    #[test]
     fn interleaved_gets_keep_separate_counts_after_headers_and_on_cancel() {
         set_sink(Some(|point| {
             POINTS.with_borrow_mut(|points| points.push(point.clone()))
         }));
         let mut cx = Context::from_waker(Waker::noop());
         let mut front = Box::pin(observe(
-            false,
+            Scope::Front,
             Box::pin(async {
                 record(Tier::Cache, Operation::Get { range_bytes: 4096 });
                 std::future::pending::<()>().await;
@@ -243,7 +311,7 @@ mod tests {
         ));
         {
             let mut child = std::pin::pin!(observe(
-                true,
+                Scope::Part,
                 Box::pin(async {
                     record(Tier::Cache, Operation::Get { range_bytes: 2048 });
                     record(Tier::Cache, Operation::Missing);

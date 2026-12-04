@@ -26,6 +26,7 @@ mod versioning;
 
 use std::rc::Rc;
 
+use crate::metrics::download::observe_metadata;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{Method, S3Request, S3Response};
 
@@ -415,9 +416,12 @@ where
         if versioning_disabled {
             route = Route::NotImplemented;
         }
+        let operation = route.name();
         let mut response = match route {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
-            Route::ListBuckets => list::list_buckets(&self, req, observed).await,
+            Route::ListBuckets => {
+                observe_metadata(operation, list::list_buckets(&self, req, observed)).await
+            }
             Route::CreateBucket { bucket } => {
                 if bucket::is_sigv4(&req) {
                     bucket::create_bucket_signed(&self, req, observed).await
@@ -436,12 +440,22 @@ where
                 delete::delete_objects(&self, req, observed, bucket).await
             }
             Route::ListMultipartUploads { bucket } => {
-                multipart_list::list_uploads(&self, req, observed, bucket).await
+                observe_metadata(
+                    operation,
+                    multipart_list::list_uploads(&self, req, observed, bucket),
+                )
+                .await
             }
             Route::ListParts { bucket, key } => {
-                multipart_list::list_parts(&self, req, observed, bucket, key).await
+                observe_metadata(
+                    operation,
+                    multipart_list::list_parts(&self, req, observed, bucket, key),
+                )
+                .await
             }
-            Route::HeadBucket { .. } => bucket::head_bucket(&self, req, observed).await,
+            Route::HeadBucket { .. } => {
+                observe_metadata(operation, bucket::head_bucket(&self, req, observed)).await
+            }
             Route::GetBucketLocation { .. } => {
                 bucket::get_bucket_location(&self, req, observed).await
             }
@@ -450,9 +464,11 @@ where
             }
             Route::BucketVersioning { .. } => versioning::configuration(&self, req, observed).await,
             Route::ListObjectVersions { .. } => {
-                versioning::list_versions(&self, req, observed).await
+                observe_metadata(operation, versioning::list_versions(&self, req, observed)).await
             }
-            Route::ListObjects { bucket } => list::list_objects(&self, req, observed, bucket).await,
+            Route::ListObjects { bucket } => {
+                observe_metadata(operation, list::list_objects(&self, req, observed, bucket)).await
+            }
             Route::PutObject { .. } => put::put_object(&self, req, observed).await,
             Route::GetObject { .. } => {
                 let response = get::get_object(&self, req, observed, hit_flush).await;
@@ -461,7 +477,9 @@ where
                 }
                 response
             }
-            Route::HeadObject { .. } => get::head_object(&self, req, observed).await,
+            Route::HeadObject { .. } => {
+                observe_metadata(operation, get::head_object(&self, req, observed)).await
+            }
             Route::DeleteObject { bucket, key } => {
                 delete::delete_object(&self, req, observed, bucket, key).await
             }
