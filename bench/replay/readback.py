@@ -242,7 +242,9 @@ def replay_totals(ops_path, start, end, run_id=None):
                 row = json.loads(line)
             except ValueError:
                 continue
-            if run_id is not None and row.get("run_id", run_id) != run_id:
+            if row.get("run_id") is None:
+                c["untagged_rows"] += 1
+            elif run_id is not None and row["run_id"] != run_id:
                 sys.exit("the request receipt contains an outcome from another run")
             # Whole-run accounting: every scheduled request needs an outcome, sent or skipped.
             if "ev" in row:
@@ -369,6 +371,10 @@ def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
         why.append("no ledger: stored bytes cannot be averaged over the window")
     if not run.get("run_id"):
         why.append("the run has no recorded identity")
+    elif not summary.get("run_id"):
+        why.append("the summary has no run ID")
+    if r["untagged_rows"]:
+        why.append("the receipt contains outcomes without a run ID")
     if not summary.get("finished") or "finished" not in run:
         why.append("the replay has not finished")
     if summary.get("stopped"):
@@ -402,10 +408,9 @@ def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
         )
     if r["invalid_outcomes"]:
         why.append("the receipt contains duplicate or inconsistent scheduled outcomes")
-    if (
-        run.get("scheduled_by_kind") is not None
-        and r["events_by_kind"] != run["scheduled_by_kind"]
-    ):
+    if run.get("scheduled_by_kind") is None:
+        why.append("the run has no pinned request counts")
+    elif r["events_by_kind"] != run["scheduled_by_kind"]:
         why.append(
             "the receipt's request counts by type do not match the pinned schedule"
         )

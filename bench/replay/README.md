@@ -24,9 +24,11 @@ then reads the providers' own meters back and judges each floor target.
    snapshots), it also projects the floors to a planning load. A final
    report passes only for a finished run with no requests lost to an
    interruption and a full `verify` after the window; `--interim` judges the
-   targets without a verdict. Missing meters stop the report instead of
-   pricing as zero. `replay.py cleanup` deletes the run's prefix (every
-   version, in a versioned bucket).
+   targets without a verdict. Final verdicts also require a run ID on the
+   summary and every receipt row, and pinned request counts. Use `--interim`
+   to read metrics from older receipts without that evidence. Missing meters
+   stop the report instead of pricing as zero. `replay.py cleanup` deletes the
+   run's prefix (every version, in a versioned bucket).
 
 The endpoint must be an HTTPS origin whose first host label names
 `staging`, `drill` or `fp`. Every request is checked against it before it is

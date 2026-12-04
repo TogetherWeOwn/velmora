@@ -543,13 +543,16 @@ class ReadbackTest(unittest.TestCase):
         ledger_run_id="r1",
         scheduled_by_kind=None,
         finished="2026-01-03T23:59:00+00:00",
+        legacy_receipt=False,
+        legacy_schedule=False,
     ):
         ops = Path(d) / "ops.jsonl"
+        identity = {} if legacy_receipt else {"run_id": receipt_run_id}
         ops.write_text(
             json.dumps(
                 {
                     "ev": "put:0",
-                    "run_id": receipt_run_id,
+                    **identity,
                     "t": self.T0 + 10,
                     "kind": "put",
                     "status": "ok",
@@ -560,7 +563,7 @@ class ReadbackTest(unittest.TestCase):
             + json.dumps(
                 {
                     "ev": "get:0",
-                    "run_id": receipt_run_id,
+                    **identity,
                     "t": self.T0 + 11,
                     "kind": "get",
                     "status": "ok",
@@ -585,9 +588,10 @@ class ReadbackTest(unittest.TestCase):
         (Path(d) / "finished").write_text(f"{finished}\n")
         if scheduled_by_kind is None:
             scheduled_by_kind = {"put": 1, "get": 1}
-        (Path(d) / "meta.json").write_text(
-            json.dumps({"run_id": "r1", "scheduled_by_kind": scheduled_by_kind})
-        )
+        meta = {"run_id": "r1"}
+        if not legacy_schedule:
+            meta["scheduled_by_kind"] = scheduled_by_kind
+        (Path(d) / "meta.json").write_text(json.dumps(meta))
         for name, x in (("pg0.json", 100), ("pg1.json", 112)):
             (Path(d) / name).write_text(json.dumps({"xact": x, "stats_reset": None}))
         a = types.SimpleNamespace(
@@ -632,6 +636,7 @@ class ReadbackTest(unittest.TestCase):
         "workers": {"fetch": {"requests": 5, "cpu_ms": 1.0}},
     }
     DONE = {
+        "run_id": "r1",
         "errors": 0,
         "sha_mismatches": 0,
         "live_bytes": 10**9,
@@ -695,6 +700,22 @@ class ReadbackTest(unittest.TestCase):
                 self.report(d, self.DONE, self.GOOD, receipt_run_id="other")
             with self.assertRaisesRegex(SystemExit, "ledger.*another run"):
                 self.report(d, self.DONE, self.GOOD, ledger_run_id="other")
+
+    def test_foreign_legacy_receipt_cannot_pass_even_with_matching_event_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = self.report(d, self.DONE, self.GOOD, legacy_receipt=True)
+            self.assertFalse(out["pass"])
+            self.assertIn(
+                "the receipt contains outcomes without a run ID", out["incomplete"]
+            )
+            out = self.report(d, self.DONE, self.GOOD, legacy_schedule=True)
+            self.assertFalse(out["pass"])
+            self.assertIn("the run has no pinned request counts", out["incomplete"])
+            out = self.report(
+                d, self.DONE, self.GOOD, legacy_receipt=True, interim=True
+            )
+            self.assertEqual(out["replay"]["events"], 2)
+            self.assertFalse(out["pass"])
 
     def test_dead_letters_after_the_window_fail_the_run(self):
         with tempfile.TemporaryDirectory() as d:
