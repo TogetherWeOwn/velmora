@@ -3078,7 +3078,10 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    fresh credentials there, creates two Hyperdrive configs for it,
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
-   again and runs `catalog-replay.sh` from the restore point. The
+   again and replays from the restore point: the same calls, sums and
+   exit status as `catalog-replay.sh`, but the answers (which can name
+   buckets and objects) are reduced to counts in memory and never
+   written to a file. The
    restored branch has the source branch's (rotated) passwords, so the
    fresh ones are set with those. A replay whose only finding is
    `held_missing` runs again from 0, as step 4 of the Restore asks;
@@ -3114,7 +3117,8 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
 ```
 
 1. **t0:** the incident is declared. The newest successful automatic
-   backup of `main` is what a real recovery starts from; its start is
+   backup of `main` (one with a backup policy; manual backups taken
+   for a release are skipped) is what a real recovery starts from; its start is
    the restore point. The 50 newest generation ids are read from `main`
    with `kofra_ro` (primary-key order, read only).
 2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
@@ -3148,8 +3152,8 @@ The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
 and token, so a `PGSERVICE` or a Wrangler name override in the
 operator's shell cannot point it at production. Only counts leave the run:
-the replay's lists can name objects, so its JSON stays in the work
-directory and is deleted at teardown.
+the replay's answers can name buckets and objects, so they are reduced
+to counts and list lengths in memory and never written.
 
 Cost: one PS-10 branch per restore for about an hour, two for a
 rehearsal (plus the probe below). The drill copy is temporary under the
