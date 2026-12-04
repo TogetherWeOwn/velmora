@@ -199,13 +199,7 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
             let tenant_created_since = if mode == "on" {
                 None
             } else {
-                let millis = mode
-                    .strip_prefix("from:")
-                    .filter(|cutoff| matches!(cutoff.as_bytes().first(), Some(b'1'..=b'9')))
-                    .and_then(|cutoff| cutoff.parse::<i64>().ok())
-                    .filter(|value| *value < (1_i64 << 53))
-                    .ok_or("invalid TENANT_QUOTAS cutoff")?;
-                Some(UnixMs(millis))
+                Some(tenant_quota_cutoff(mode)?)
             };
             let limit = crate::usage::configured_storage_limit(env)?
                 .ok_or("TENANT_QUOTAS needs TENANT_STORAGE_LIMIT_BYTES")?;
@@ -241,6 +235,15 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
             .with_spawner(Rc::new(worker::wasm_bindgen_futures::spawn_local)),
         cfg,
     })
+}
+
+fn tenant_quota_cutoff(mode: &str) -> Result<UnixMs, &'static str> {
+    mode.strip_prefix("from:")
+        .filter(|cutoff| matches!(cutoff.as_bytes().first(), Some(b'1'..=b'9')))
+        .and_then(|cutoff| cutoff.parse::<i64>().ok())
+        .filter(|value| (1_000_000_000_000..(1_i64 << 53)).contains(value))
+        .map(UnixMs)
+        .ok_or("invalid TENANT_QUOTAS cutoff")
 }
 
 /// The recovery store, when `RECOVERY_COPY` is on. A refused
@@ -286,6 +289,25 @@ fn queues(env: &Env, first: &str) -> Result<Vec<worker::Queue>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tenant_quota_cutoff_requires_canonical_milliseconds() {
+        assert_eq!(
+            super::tenant_quota_cutoff("from:1764892800000"),
+            Ok(velmora_bridge::UnixMs(1_764_892_800_000))
+        );
+        assert!(super::tenant_quota_cutoff("from:9007199254740991").is_ok());
+        for invalid in [
+            "from:1764892800",
+            "from:01764892800000",
+            "from:9007199254740992",
+            "from:+1764892800000",
+            "from:1764892800000 ",
+            "on",
+        ] {
+            assert!(super::tenant_quota_cutoff(invalid).is_err(), "{invalid}");
+        }
+    }
+
     use super::*;
 
     #[test]

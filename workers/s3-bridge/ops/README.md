@@ -3066,8 +3066,10 @@ quotas enabled. Unseeded counters temporarily refuse publication with
 space at the limit. Set the protected production variable
 `VELMORA_TENANT_QUOTAS=on` only when every managed tenant is within both
 limits. If an existing tenant is above its allowance, pick a cutoff before
-creating the first tenant in the rollout, verify its creation time against
-that cutoff, and activate with `VELMORA_TENANT_QUOTAS=from:<Unix milliseconds>`.
+creating the first tenant in the rollout. Confirm the catalogue creation
+times place the existing tenant before the cutoff and the new tenant on
+or after it. After the Worker that accepts this mode is live, activate with
+`VELMORA_TENANT_QUOTAS=from:<Unix milliseconds>`.
 Rollback by setting it to `off` through the same release workflow.
 
 Billing plans and download allowances are owned by the caller. The
