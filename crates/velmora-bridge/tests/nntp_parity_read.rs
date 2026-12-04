@@ -17,7 +17,9 @@ use velmora_bridge::fetch::{
     COLD_WAIT_MS,
 };
 use velmora_bridge::ingress::{ByteBudget, Sleeper, Spawner, CHARGE_POLL_MS};
-use velmora_bridge::metrics::{GetFailureStage, GetObservation};
+use velmora_bridge::metrics::{
+    request_point, GetFailureStage, GetObservation, Request, RequestError,
+};
 use velmora_bridge::parity;
 use velmora_bridge::service::PIECE_WAIT_MS;
 use velmora_bridge::*;
@@ -153,6 +155,40 @@ struct ColdGet {
 
 fn body_requests(nntp: &TcpConnector) -> usize {
     nntp.calls().iter().filter(|call| call.0 == "body").count()
+}
+
+fn assert_cold_get_failure(observed: GetObservation, stage: GetFailureStage) {
+    let request = Request {
+        method: "GET",
+        admin: false,
+        sub: false,
+        status: 503,
+        latency_ms: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        colo: "IAD",
+        get: observed,
+    };
+    assert_eq!(
+        request_point(&request, 1)
+            .analytics_blobs()
+            .skip(5)
+            .collect::<Vec<_>>(),
+        [stage.code(), "le_1gib"],
+    );
+    let error = RequestError {
+        method: request.method,
+        operation: "GetObject",
+        admin: request.admin,
+        sub: request.sub,
+        colo: request.colo,
+        status: request.status,
+        s3_code: Some("SlowDown"),
+        observed: &observed,
+    };
+    assert_eq!(&error.blobs()[6..], ["SlowDown", "unknown", "-", "legacy"]);
+    assert!(!observed.is_object_download());
+    assert_eq!(observed.meter_tenant(), None);
 }
 
 impl ColdGet {
@@ -845,10 +881,7 @@ async fn cold_get_with_failed_fallback(failure: FallbackFailure) {
         (response.status, response.code().as_str()),
         (503, "SlowDown")
     );
-    let mut expected = GetObservation::default();
-    expected.record_size(body.len() as u64);
-    expected.mark_stage(stage);
-    assert_eq!(observation, expected);
+    assert_cold_get_failure(observation, stage);
     assert_eq!(p1_refusals(bridge), refusals);
     assert_eq!(p1_bodies.get(), expected_bodies);
     assert_eq!(bridge.nntp.dials_to("p1") - dials, expected_bodies);
@@ -1497,14 +1530,12 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
             (503, "SlowDown")
         );
         assert_eq!(body_requests(&bridge.nntp), 4);
-        let mut expected = GetObservation::default();
-        expected.record_size(body.len() as u64);
-        expected.mark_stage(if charge_at_deadline {
+        let stage = if charge_at_deadline {
             GetFailureStage::SlotWait
         } else {
             GetFailureStage::Budget
-        });
-        assert_eq!(observation, expected);
+        };
+        assert_cold_get_failure(observation, stage);
         drop(get_shortfall);
         drop(base);
         assert_eq!(bridge.budget.in_use(), 0);
