@@ -12,6 +12,7 @@
 //! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `409` `CrossOwnerGrantRefused` when the bucket's owner is not the key's principal; `404` unknown key or bucket; `400` bad `perm` |
 //! | `DELETE /_admin/keys/<access_key_id>` | `204` revoked; `404` unknown (so a second call is `404`) |
 //! | `DELETE /_admin/keys/<access_key_id>/grants` | `405`: grants are not removed one by one |
+//! | `POST /_admin/ops-tenant` (with the tenancy catalogue) | `201` to create the fixed monitoring tenant, `200` to return the same active tenant; `400` for a query or body, `405` for a different method, `409` for an inactive tenant, `503` during maintenance or an unfinished restore or if the catalogue is behind its rollback stamp |
 //! | `POST /_admin/tenants/<t>/assign` `{buckets, keys, drop_other_grants}` (with the tenancy catalogue) | `200` `{tenant, buckets, keys, drop_other_grants}`: the buckets and keys belong to `<t>` (a tenant id, or `admin`), and no grant crosses owners; the same answer, with no further change, when they already did. `404` `NoSuchTenant`, `NoSuchBucket`, `NoSuchAccessKey`; `409` `TenantNotActive`; `409` `CrossOwnerGrantRefused` (with the `grants`) when a key that moves holds a grant on a bucket of another owner that stays, unless `drop_other_grants` removes it; `400` bad body or bucket name; `503` `SlowDown` (send it again); `503` `ServiceUnavailable` while the catalogue is behind its rollback stamp |
 //! | `GET /_admin/objects/<bucket>/<key>` | `200` per-extent state |
 //! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
@@ -395,6 +396,10 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
 
     match rest {
         "/status" if get => status(bridge).await,
+        #[cfg(feature = "tenancy-catalogue")]
+        "/ops-tenant" if post => ops_tenant(bridge, req).await,
+        #[cfg(feature = "tenancy-catalogue")]
+        "/ops-tenant" => Err(wrong_method()),
         "/buckets" if post => {
             mutable(bridge).await?;
             let body: CreateBucketBody = read_json(bridge, req).await?;
@@ -1394,6 +1399,52 @@ async fn revoke_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
 // ---------------------------------------------------------------------------
 // Reassignment
 // ---------------------------------------------------------------------------
+
+/// Bootstrap the internal monitoring tenant using the operator credential.
+/// The request cannot name a tenant or create any bucket or grant.
+#[cfg(feature = "tenancy-catalogue")]
+async fn ops_tenant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: S3Request,
+) -> Admin<S3Response> {
+    let bad = || fail(400, "InvalidArgument", "Expected an empty request.");
+    if req.raw_target.contains('?') {
+        return Err(bad());
+    }
+    // Workerd can present an empty HTTP POST as a zero-length stream.
+    let charge = bridge.budget.charge(0).await.map_err(ingress)?;
+    if ingress::read_capped(req.body, 0, &charge).await.is_err() {
+        return Err(bad());
+    }
+    mutable(bridge).await?;
+    if bridge.stamp_checked().await.or_internal()?.is_none() {
+        return Err(fail(
+            503,
+            "ServiceUnavailable",
+            "The catalogue is behind its rollback stamp: replay the recovery records first.",
+        ));
+    }
+    let result = crate::tenancy::create_tenant(
+        &bridge.catalog,
+        &bridge.safety,
+        &bridge.kek,
+        crate::tenancy::OPS_TENANT_REF,
+        Some("Kofra ops"),
+        bridge.clock.now(),
+    )
+    .await
+    .or_internal()?;
+    let tenant = result.tenant();
+    if tenant.state != crate::types::TenantState::Active {
+        return Err(fail(
+            409,
+            "TenantNotActive",
+            "The monitoring tenant is inactive.",
+        ));
+    }
+    let status = if result.created() { 201 } else { 200 };
+    Ok(json_response(status, &json!({"tenant": tenant.id})))
+}
 
 #[cfg(feature = "tenancy-catalogue")]
 #[derive(Deserialize)]

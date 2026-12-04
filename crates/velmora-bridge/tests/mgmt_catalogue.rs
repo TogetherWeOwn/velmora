@@ -1119,6 +1119,37 @@ fn create_request(reference: &str, idem: &str) -> S3Request {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn operator_monitoring_tenant_is_hidden_from_management() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let reference = "ops-canary";
+    let refused =
+        send_with_safety(&cat, &safety, create_request(reference, "monitor-create")).await;
+    assert_eq!((refused.status, refused.code), (400, "bad_request"));
+    assert!(safety.keys().is_empty());
+
+    let tenant = tenancy::create_tenant(&cat, &safety, &TestKek::new(), reference, None, NOW)
+        .await
+        .unwrap()
+        .into_tenant();
+    for path in ["buckets", "keys"] {
+        let req = request(
+            "GET",
+            &format!("/v1/tenants/{}/{path}", tenant.id),
+            CONF,
+            None,
+            None,
+            None,
+        );
+        let refused = send_with_safety(&cat, &safety, req).await;
+        assert_eq!((refused.status, refused.code), (404, "tenant_not_found"));
+    }
+    let refused = send_with_safety(&cat, &safety, create_request(reference, "monitor-adopt")).await;
+    assert_eq!((refused.status, refused.code), (400, "bad_request"));
+    assert_eq!(safety.keys(), [tenancy::tenant_record_key(&tenant.id)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn concurrent_tenant_creates_return_one_created_and_one_existing() {
     let cat = fixture().await;
     let safety = MemBlobStore::new();
