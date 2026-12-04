@@ -359,6 +359,9 @@ fn commitment(prk: &Hkdf<Sha256>, mode: KeyMode, ctx: &Context) -> [u8; COMMITME
 }
 
 fn payload_cipher(prk: &Hkdf<Sha256>) -> Stream {
+    #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
+    let mut key = Zeroizing::new(Box::<[u8]>::from([0u8; KEY_SIZE]));
+    #[cfg(not(all(target_arch = "wasm32", feature = "worker-media-open")))]
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
     hkdf_expand(prk, PAYLOAD_INFO, key.as_mut());
     Stream {
@@ -378,7 +381,7 @@ fn payload_cipher(prk: &Hkdf<Sha256>) -> Stream {
 struct Stream {
     aead: ChaCha20Poly1305,
     #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
-    key: Zeroizing<[u8; KEY_SIZE]>,
+    key: Zeroizing<Box<[u8]>>,
 }
 
 #[cfg(test)]
@@ -438,14 +441,14 @@ impl Stream {
 
     fn open_for_read(&self, index: u64, last: bool, sealed: &mut [u8]) -> Result<()> {
         #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
-        match worker_open::open_chunk(&self.key[..], &chunk_nonce(index, last), sealed) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {} // Runtime has no native backend.
-            Err(_) => {
-                sealed.fill(0);
-                return Err(media_error("chunk authentication failed"));
-            }
+        if matches!(
+            worker_open::open_chunk(&self.key[..], &chunk_nonce(index, last), sealed),
+            Ok(true)
+        ) {
+            return Ok(());
         }
+        // The native adapter writes only after successful authentication.
+        // Rust can still authenticate the original bytes if the runtime fails.
         self.open(index, last, sealed).map(|_| ())
     }
 }

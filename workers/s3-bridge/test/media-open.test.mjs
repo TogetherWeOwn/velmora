@@ -22,3 +22,22 @@ test("native chunk open authenticates ciphertext and tag before writing plaintex
     assert.deepEqual(damaged, before);
   }
 });
+
+test("native backend stays disabled if it accepts an invalid tag", async (t) => {
+  const { openMediaChunk: open } = await import(
+    "../../../crates/velmora/src/media/worker_open.mjs?bad-tag-probe"
+  );
+  const lookup = t.mock.method(process, "getBuiltinModule", () => ({
+    getCiphers: () => ["chacha20-poly1305"],
+    createDecipheriv: () => ({
+      setAuthTag() {},
+      update: () => Buffer.from("authenticated chunk"),
+      final: () => Buffer.alloc(0),
+    }),
+  }));
+  const intact = Buffer.from(ciphertext);
+  assert.equal(open(key, nonce, intact), false);
+  assert.equal(open(key, nonce, intact), false);
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.deepEqual(intact, ciphertext);
+});
