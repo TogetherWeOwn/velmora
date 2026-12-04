@@ -74,6 +74,17 @@ fn parse_key_input(active: u32, input: &[u8]) -> Result<KekRing, Error> {
 
 fn run() -> Result<(), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [action, active, snapshot, scope, inventory, plan] = args.as_slice() {
+        if action == "shred-plan" {
+            return shred_plan(
+                active,
+                Path::new(snapshot),
+                scope,
+                inventory,
+                Path::new(plan),
+            );
+        }
+    }
     if let [action, full_id, sample_id, active, full_index, staging, evidence, listing, index] =
         args.as_slice()
     {
@@ -244,6 +255,53 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 
+fn shred_plan(
+    active: &std::ffi::OsStr,
+    snapshot: &Path,
+    scope: &std::ffi::OsStr,
+    inventory: &std::ffi::OsStr,
+    destination: &Path,
+) -> Result<(), Error> {
+    let active = active
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Format)?;
+    let kek = read_keys(active)?;
+    let scope: velmora_kit::shred::Scope =
+        serde_json::from_reader(BufReader::new(File::open(scope).map_err(|_| Error::Io)?))
+            .map_err(|_| Error::Format)?;
+    let versions: Vec<velmora_kit::shred::Version> = serde_json::from_reader(BufReader::new(
+        File::open(inventory).map_err(|_| Error::Io)?,
+    ))
+    .map_err(|_| Error::Format)?;
+    if snapshot.canonicalize().map_err(|_| Error::Io)? != snapshot || !snapshot.is_dir() {
+        return Err(Error::Format);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Io)?;
+    let plan = velmora_kit::shred::plan(
+        &scope,
+        now.as_millis().try_into().map_err(|_| Error::Format)?,
+        &versions,
+        |position| {
+            let path = snapshot.join(position.to_string());
+            if path.canonicalize().map_err(|_| Error::Io)? != path || !path.is_file() {
+                return Err(Error::Format);
+            }
+            fs::read(path).map_err(|_| Error::Io)
+        },
+        &kek,
+    )?;
+    let output = output::Staged::new(destination)?;
+    let mut buffer = BufWriter::new(&output.file);
+    serde_json::to_writer(&mut buffer, &plan).map_err(|_| Error::Io)?;
+    buffer.flush().map_err(|_| Error::Io)?;
+    output::publish(&[&output])?;
+    println!("{}", serde_json::json!({"wraps": plan.wraps}));
+    Ok(())
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("velmora-kit: {error}");
@@ -253,6 +311,7 @@ fn main() {
                 "  velmora-kit build <kit-id> <active-kek-version> <canonical-staging-dir> <record-list-json> <annotations-json> <new-index> [new-coverage-jsonl]\n",
                 "  velmora-kit sample <full-id> <sample-id> <active-kek-version> <full-index> <canonical-staging-dir> <evidence-json> <new-record-list-json> <new-index>\n",
                 "  velmora-kit verify-packs <kit-id> <active-kek-version> <index> [pack.tar.zst ...]",
+                "\n  velmora-kit shred-plan <active-kek-version> <canonical-version-dir> <scope-json> <inventory-json> <new-plan-json>",
             ));
         }
         std::process::exit(1);
