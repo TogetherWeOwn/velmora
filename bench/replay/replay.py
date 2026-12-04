@@ -354,6 +354,7 @@ class Replay:
         ev = getattr(self.local, "ev", None)
         row = {
             **({"ev": ev} if ev else {}),
+            "run_id": self.meta["run_id"],
             "t": round(time.time(), 3),
             "kind": kind,
             "status": status,
@@ -631,7 +632,7 @@ class Replay:
         )  # a crash never leaves half a summary
         return s
 
-    def pin(self, mix):
+    def pin(self, mix, events):
         """The schedule's inputs, fixed at the first session: a resume must replay the same schedule."""
         pinned = {
             "mix_sha256": hashlib.sha256(
@@ -642,26 +643,28 @@ class Replay:
         }
         p = self.state / "meta.json"
         meta = json.loads(p.read_text())
-        if "pinned" not in meta:
-            meta["pinned"] = pinned
-            p.write_text(json.dumps(meta) + "\n")
-        elif meta["pinned"] != pinned:
+        if meta.get("pinned", pinned) != pinned:
             raise ValueError(
                 "this run was scheduled with another mix, scale or duration"
             )
+        scheduled = dict(Counter(kind for _, kind, _ in events))
+        if meta.get("scheduled_by_kind", scheduled) != scheduled:
+            raise ValueError("this run's scheduled request counts changed")
+        if "scheduled_by_kind" not in meta:
+            meta.update(pinned=pinned, scheduled_by_kind=scheduled)
+            p.write_text(json.dumps(meta) + "\n")
 
     def run(self, mix):
-        self.pin(mix)
+        events = schedule(mix, self.a.hours, self.a.scale, self.seed)
+        self.pin(mix, events)
         if (self.state / "started").exists():
             start = float((self.state / "started").read_text())
-            events = schedule(mix, self.a.hours, self.a.scale, self.seed)
+            elapsed = time.time() - start
         else:
             self.seed_corpus(mix)
-            # The schedule first: the clock starts when the first request can be sent.
-            events = schedule(mix, self.a.hours, self.a.scale, self.seed)
             start = time.time()
             (self.state / "started").write_text(f"{start}\n")
-        elapsed = time.time() - start
+            elapsed = 0
         # Due before this session started and never recorded: lost to an interruption.
         skipped = sum(
             1 for t, k, n in events if t < elapsed and f"{k}:{n}" not in self.done

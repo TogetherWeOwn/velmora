@@ -5,6 +5,7 @@ import tempfile
 import types
 import unittest
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -390,6 +391,13 @@ class ReplayRunTest(unittest.TestCase):
         third = self.make(s3, hours=0.0005)
         self.assertEqual(third.run(MIX)["skipped_on_resume"], s["skipped_on_resume"])
 
+    def test_fresh_run_sends_the_first_due_event(self):
+        r = self.make(FakeS3())
+        with mock.patch.object(replay, "schedule", return_value=[(0, "list", 0)]):
+            summary = r.run(MIX)
+        self.assertEqual(summary["skipped_on_resume"], 0)
+        self.assertEqual(summary["counts"]["list:ok"], 1)
+
     def test_verify_refuses_an_unfinished_run(self):
         r = self.make(FakeS3())
         with self.assertRaises(SystemExit):
@@ -531,12 +539,17 @@ class ReadbackTest(unittest.TestCase):
         dlq=0,
         idle=None,
         start=None,
+        receipt_run_id="r1",
+        ledger_run_id="r1",
+        scheduled_by_kind=None,
+        finished="2026-01-03T23:59:00+00:00",
     ):
         ops = Path(d) / "ops.jsonl"
         ops.write_text(
             json.dumps(
                 {
                     "ev": "put:0",
+                    "run_id": receipt_run_id,
                     "t": self.T0 + 10,
                     "kind": "put",
                     "status": "ok",
@@ -547,6 +560,7 @@ class ReadbackTest(unittest.TestCase):
             + json.dumps(
                 {
                     "ev": "get:0",
+                    "run_id": receipt_run_id,
                     "t": self.T0 + 11,
                     "kind": "get",
                     "status": "ok",
@@ -561,14 +575,19 @@ class ReadbackTest(unittest.TestCase):
         if ledger:
             led = replay.Ledger(db)
             led.db.execute(
-                "INSERT INTO objects VALUES ('k', ?, 'x', ?, NULL, 0)", (10**9, self.T0)
+                "INSERT INTO objects VALUES (?, ?, 'x', ?, NULL, 0)",
+                (f"replay-{ledger_run_id}/k", 10**9, self.T0),
             )
             led.db.close()
         sp = Path(d) / "summary.json"
         sp.write_text(json.dumps(summary))
         (Path(d) / "started").write_text(f"{self.T0}\n")
-        (Path(d) / "finished").write_text("2026-01-03T23:59:00+00:00\n")
-        (Path(d) / "meta.json").write_text(json.dumps({"run_id": "r1"}))
+        (Path(d) / "finished").write_text(f"{finished}\n")
+        if scheduled_by_kind is None:
+            scheduled_by_kind = {"put": 1, "get": 1}
+        (Path(d) / "meta.json").write_text(
+            json.dumps({"run_id": "r1", "scheduled_by_kind": scheduled_by_kind})
+        )
         for name, x in (("pg0.json", 100), ("pg1.json", 112)):
             (Path(d) / name).write_text(json.dumps({"xact": x, "stats_reset": None}))
         a = types.SimpleNamespace(
@@ -664,11 +683,40 @@ class ReadbackTest(unittest.TestCase):
             )
             self.assertFalse(out["pass"])  # starts after the run's first request
 
+    def test_final_report_requires_the_pinned_mix_and_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = self.report(d, self.DONE, self.GOOD, scheduled_by_kind={"put": 2})
+            self.assertFalse(out["pass"])
+            self.assertIn(
+                "the receipt's request counts by type do not match the pinned schedule",
+                out["incomplete"],
+            )
+            with self.assertRaisesRegex(SystemExit, "receipt.*another run"):
+                self.report(d, self.DONE, self.GOOD, receipt_run_id="other")
+            with self.assertRaisesRegex(SystemExit, "ledger.*another run"):
+                self.report(d, self.DONE, self.GOOD, ledger_run_id="other")
+
     def test_dead_letters_after_the_window_fail_the_run(self):
         with tempfile.TemporaryDirectory() as d:
             out = self.report(d, self.DONE, self.GOOD, dlq=1)
             self.assertEqual(out["targets"]["errors"]["result"], "FAIL")
             self.assertFalse(out["pass"])
+
+    def test_dead_letter_grace_uses_the_actual_finish(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(readback, "datetime", wraps=datetime) as clock,
+        ):
+            clock.now.return_value = datetime.fromisoformat("2026-01-04T01:15:00+00:00")
+            out = self.report(
+                d,
+                self.DONE,
+                self.GOOD,
+                end="2026-01-04T01:00:00Z",
+                finished="2026-01-04T00:50:00Z",
+            )
+            self.assertEqual(len(out["incomplete"]), 1)
+            self.assertIn("dead letters are not final", out["incomplete"][0])
 
     def test_idle_window_must_be_idle(self):
         with tempfile.TemporaryDirectory() as d:

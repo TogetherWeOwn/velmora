@@ -232,7 +232,7 @@ def in_window(t, start, end):
     return s <= t < e
 
 
-def replay_totals(ops_path, start, end):
+def replay_totals(ops_path, start, end, run_id=None):
     """Bytes moved and customer requests in the window, from the replay receipt."""
     c = Counter()
     events = set()
@@ -242,8 +242,12 @@ def replay_totals(ops_path, start, end):
                 row = json.loads(line)
             except ValueError:
                 continue
+            if run_id is not None and row.get("run_id", run_id) != run_id:
+                sys.exit("the request receipt contains an outcome from another run")
             # Whole-run accounting: every scheduled request needs an outcome, sent or skipped.
             if "ev" in row:
+                if row["ev"] in events or row["ev"].partition(":")[0] != row["kind"]:
+                    c["invalid_outcomes"] += 1
                 events.add(row["ev"])
                 c["last_outcome"] = max(c["last_outcome"], row["t"])
                 if not in_window(row["t"], start, end):
@@ -268,6 +272,7 @@ def replay_totals(ops_path, start, end):
         per_kind[kind].add(int(n))
     # Each kind's ids are 0..k-1 when every scheduled request of the run left an outcome.
     c["ids_contiguous"] = all(ns == set(range(len(ns))) for ns in per_kind.values())
+    c["events_by_kind"] = {kind: len(ns) for kind, ns in per_kind.items()}
     return c
 
 
@@ -305,13 +310,20 @@ def ts(iso):
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
 
-def logical_bytes(ledger, start, end):
+def logical_bytes(ledger, start, end, run_id=None):
     """Live replay bytes averaged over the window: each object's size times its lifetime inside it."""
     import sqlite3
 
     s, e = ts(start), ts(end)
     db = sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)
     try:
+        if run_id is not None:
+            prefix = f"replay-{run_id}/"
+            if db.execute(
+                "SELECT 1 FROM objects WHERE substr(key, 1, ?) <> ? LIMIT 1",
+                (len(prefix), prefix),
+            ).fetchone():
+                sys.exit("the ledger contains an object from another run")
         total = db.execute(
             "SELECT coalesce(sum(size * (min(coalesce(deleted, :e), :e) - max(created, :s))), 0) FROM objects "
             "WHERE created < :e AND coalesce(deleted, :e) > :s",
@@ -341,7 +353,9 @@ def run_files(state):
     except (OSError, ValueError):
         pass
     try:
-        out["run_id"] = json.loads((state / "meta.json").read_text())["run_id"]
+        meta = json.loads((state / "meta.json").read_text())
+        out["run_id"] = meta["run_id"]
+        out["scheduled_by_kind"] = meta.get("scheduled_by_kind")
     except (OSError, ValueError, KeyError):
         pass
     return out
@@ -353,6 +367,8 @@ def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
     why = []
     if not ledger_ok:
         why.append("no ledger: stored bytes cannot be averaged over the window")
+    if not run.get("run_id"):
+        why.append("the run has no recorded identity")
     if not summary.get("finished") or "finished" not in run:
         why.append("the replay has not finished")
     if summary.get("stopped"):
@@ -384,6 +400,15 @@ def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
         why.append(
             f"the receipt records {r['events']} scheduled requests, not the run's {scheduled}"
         )
+    if r["invalid_outcomes"]:
+        why.append("the receipt contains duplicate or inconsistent scheduled outcomes")
+    if (
+        run.get("scheduled_by_kind") is not None
+        and r["events_by_kind"] != run["scheduled_by_kind"]
+    ):
+        why.append(
+            "the receipt's request counts by type do not match the pinned schedule"
+        )
     if r["skipped"] > scheduled // 1000:
         why.append(f"{r['skipped']} scheduled requests were skipped without being sent")
     if not summary.get("verify_started_at") or ts(summary["verify_started_at"]) < ts(
@@ -407,15 +432,22 @@ def judge(value, target):
 
 
 def report(a):
+    state = Path(a.ops).resolve().parent
+    if Path(a.summary).resolve().parent != state:
+        sys.exit("--ops and --summary must come from one run's state directory")
+    run = run_files(state)
+    run_id = run.get("run_id")
+    summary = json.loads(Path(a.summary).read_text())
+    if summary.get("run_id", run_id) != run_id:
+        sys.exit("the summary belongs to another run")
+    r = replay_totals(a.ops, a.start, a.end, run_id)
     prices = json.loads(Path(a.prices).read_text())
     buckets = [a.safety, a.cache]
     m = meters(a.start, a.end, a.worker, buckets, a.queue_prefix)
     h = hours(a.start, a.end)
     pg_txns = pg_delta(a.pg_before, a.pg_after)
     cost = usd(m, prices, pg_txns)
-    r = replay_totals(a.ops, a.start, a.end)
     up_tb, down_tb = r["bytes_up"] / 1e12, r["bytes_down"] / 1e12
-    summary = json.loads(Path(a.summary).read_text())
     # A bucket the build never touched (no CACHE fill, say) is legitimate; no operations at all is a gap.
     used = {bk for bk, _ in m["r2_ops"]}
     missing = [] if used & set(buckets) else buckets
@@ -437,9 +469,9 @@ def report(a):
             f"meters incomplete (buckets without operations: {missing}; Worker fetches {fetches} "
             f"< replay requests {customer}): check names, or wait for the analytics to catch up"
         )
-    ledger = Path(a.ops).with_name("ledger.sqlite")
+    ledger = state / "ledger.sqlite"
     stored_tb = (
-        logical_bytes(ledger, a.start, a.end)
+        logical_bytes(ledger, a.start, a.end, run_id)
         if ledger.exists()
         else summary["live_bytes"]
     ) / 1e12
@@ -546,18 +578,15 @@ def report(a):
         }
         for k, t in TARGETS.items()
     }
-    state = Path(a.ops).parent
-    if Path(a.summary).parent != state:
-        sys.exit("--ops and --summary must come from one run's state directory")
-    run = run_files(state)
-    if summary.get("run_id", run.get("run_id")) != run.get("run_id"):
-        sys.exit("the summary belongs to another run")
-    out["run_id"] = run.get("run_id")
+    out["run_id"] = run_id
     out["incomplete"] = completeness(
         summary, r, a.start, a.end, a.min_hours, ledger.exists(), run
     )
     if "start" in summary and "hours" in summary:
-        drained = ts(summary["start"]) + summary["hours"] * 3600 + DRAIN_SECS
+        nominal_end = ts(summary["start"]) + summary["hours"] * 3600
+        drained = (
+            max(nominal_end, run.get("finished", 0), r["last_outcome"]) + DRAIN_SECS
+        )
         if ts(dlq_end) < drained:
             out["incomplete"].append(
                 "dead letters are not final yet: report again 45 min after the run ends"
