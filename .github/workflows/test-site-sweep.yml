@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  pull-requests: read
+  contents: read # Check out the sweep script and tests.
+  pull-requests: read # Identify expired sites whose pull requests closed.
 
 concurrency:
   group: test-site-sweep
@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   sweep:
+    name: Remove expired test sites
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15

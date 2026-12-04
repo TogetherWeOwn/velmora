@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   test:
+    name: Test console
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -27,6 +28,7 @@ jobs:
       - run: npm --prefix apps/console test
 
   staging:
+    name: Deploy and remove isolated staging
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -45,14 +47,15 @@ jobs:
         run: exec python3 apps/console/tools/deploy.py staging
 
   production:
+    name: Promote authorized console release
     if: github.ref == 'refs/heads/main' && inputs.production_sha != ''
     needs: staging
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
     permissions:
-      actions: read
-      contents: read
+      actions: read # Verify CI and Gitleaks results for the staged SHA.
+      contents: read # Check out the staged commit.
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
