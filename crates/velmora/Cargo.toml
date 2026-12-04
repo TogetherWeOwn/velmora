@@ -12,6 +12,7 @@ default = ["native-tls"]
 archive-provider = []
 native-tls = ["dep:tokio", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:ml-kem", "dep:rustls-pki-types", "dep:velmora-ssrf-guard"]
 worker-transport = ["dep:worker", "dep:futures-util", "dep:tokio"]
+worker-media-open = ["dep:wasm-bindgen"]
 # A Workers socket through a SOCKS5 proxy, with TLS to the provider made
 # in the Worker (rustls) on the proxied connection.
 worker-socks5-tls = ["worker-transport", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:ml-kem", "dep:rustls-pki-types", "dep:velmora-ssrf-guard"]
@@ -64,6 +65,7 @@ libc = "0.2"
 tokio = { version = "1", features = ["io-util", "net", "time"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
 tokio = { version = "1", features = ["io-util"], optional = true }
 ring = { version = "0.17", optional = true, features = ["wasm32_unknown_unknown_js"] }
 rustls-pki-types = { version = "1", optional = true, features = ["web"] }

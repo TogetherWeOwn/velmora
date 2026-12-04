@@ -59,6 +59,9 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::rng::FillRandom;
 
+#[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
+mod worker_open;
+
 /// Record value for this format (`media_format = 1`).
 pub const FORMAT_ID: u8 = 1;
 /// Version label bound into every HKDF info string of this format.
@@ -361,6 +364,8 @@ fn payload_cipher(prk: &Hkdf<Sha256>) -> Stream {
     Stream {
         aead: ChaCha20Poly1305::new_from_slice(&key[..])
             .expect("ChaCha20-Poly1305 takes a 32-byte key"),
+        #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
+        key,
     }
 }
 
@@ -372,6 +377,8 @@ fn payload_cipher(prk: &Hkdf<Sha256>) -> Stream {
 /// only ways to obtain one are [`Sealer`] and [`VerifiedHeader::verify`].
 struct Stream {
     aead: ChaCha20Poly1305,
+    #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
+    key: Zeroizing<[u8; KEY_SIZE]>,
 }
 
 #[cfg(test)]
@@ -427,6 +434,19 @@ impl Stream {
             return Err(media_error("chunk authentication failed"));
         }
         Ok(&sealed[..ct_len])
+    }
+
+    fn open_for_read(&self, index: u64, last: bool, sealed: &mut [u8]) -> Result<()> {
+        #[cfg(all(target_arch = "wasm32", feature = "worker-media-open"))]
+        match worker_open::open_chunk(&self.key[..], &chunk_nonce(index, last), sealed) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {} // Runtime has no native backend.
+            Err(_) => {
+                sealed.fill(0);
+                return Err(media_error("chunk authentication failed"));
+            }
+        }
+        self.open(index, last, sealed).map(|_| ())
     }
 }
 
@@ -1066,12 +1086,13 @@ impl ChunkReader<'_> {
         Ok(sealed)
     }
 
-    /// Reads one sealed chunk and opens it; returns the verified plaintext.
+    /// Reads one sealed chunk and opens it; returns the verified length.
     fn open_chunk(
         &self,
         src: &(impl ReadAt + ?Sized),
         index: u64,
         buf: &mut Vec<u8>,
+        open: impl FnOnce(&Stream, u64, bool, &mut [u8]) -> Result<()>,
     ) -> Result<usize> {
         let out_of_range = || media_error("chunk range out of bounds");
         let plain_len = chunk_plain_len(self.plaintext_size, index).ok_or_else(out_of_range)?;
@@ -1084,8 +1105,8 @@ impl ChunkReader<'_> {
         buf.resize(sealed_len, 0);
         read_exact_at(src, buf, off).map_err(Error::Io)?;
         let last = index + 1 == chunk_count(self.plaintext_size);
-        let plain = self.verified.stream.open(index, last, buf)?;
-        Ok(plain.len())
+        open(&self.verified.stream, index, last, buf)?;
+        Ok(sealed_len - TAG_SIZE as usize)
     }
 
     /// Authenticates and decrypts the plaintext range `[off, off + dst.len())`
@@ -1106,8 +1127,17 @@ impl ChunkReader<'_> {
         let last = (range_end - 1) / PLAIN_CHUNK_SIZE;
         let mut buf = Zeroizing::new(Vec::new());
         let mut written = 0usize;
+        // The runtime boundary is worthwhile for long reads. A short
+        // range still authenticates its touched chunks entirely in Rust.
+        let open = |stream: &Stream, index, last, sealed: &mut [u8]| {
+            if keep >= 1024 * 1024 {
+                stream.open_for_read(index, last, sealed)
+            } else {
+                stream.open(index, last, sealed).map(|_| ())
+            }
+        };
         for index in first..=last {
-            let plain_len = self.open_chunk(src, index, &mut buf)?;
+            let plain_len = self.open_chunk(src, index, &mut buf, open)?;
             let chunk_start = index * PLAIN_CHUNK_SIZE;
             let from = (off.max(chunk_start) - chunk_start) as usize;
             let to = (range_end.min(chunk_start + plain_len as u64) - chunk_start) as usize;
@@ -1129,7 +1159,9 @@ impl ChunkReader<'_> {
         let mut hasher = Sha256::new();
         let mut buf = Zeroizing::new(Vec::new());
         for index in 0..chunk_count(self.plaintext_size) {
-            let n = self.open_chunk(src, index, &mut buf)?;
+            let n = self.open_chunk(src, index, &mut buf, |stream, index, last, sealed| {
+                stream.open(index, last, sealed).map(|_| ())
+            })?;
             hasher.update(&buf[..n]);
         }
         let mut probe = [0u8; 1];
