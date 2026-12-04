@@ -42,7 +42,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 apps/console/tools/deploy.py staging
+        run: exec python3 apps/console/tools/deploy.py staging
 
   production:
     if: github.ref == 'refs/heads/main' && inputs.production_sha != ''
@@ -89,4 +89,4 @@ jobs:
             echo "::error::The staged commit is no longer the tip of main."
             exit 1
           fi
-          python3 apps/console/tools/deploy.py production
+          exec python3 apps/console/tools/deploy.py production
