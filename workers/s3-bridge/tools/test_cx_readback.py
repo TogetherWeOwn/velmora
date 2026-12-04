@@ -96,8 +96,10 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(rep["throughput"]["avg_mib_s"], 1 / 24)
         self.assertEqual(rep["runtime"]["not_success"], {"scriptThrewException": 2})
         self.assertEqual(rep["runtime"]["http_requests"], 99992)
+        self.assertAlmostEqual(rep["runtime"]["non503_5xx_rate"], 0.0)
         cold_q = next(q for q in ae.sql if "'cold'" in q)
         self.assertIn("timestamp < toDateTime('2026-12-04 01:00:00')", cold_q)
+        self.assertIn("timestamp >= toDateTime('2026-12-02 23:00:00')", cold_q)
         status_q = next(q for q in ae.sql if "GROUP BY status" in q)
         self.assertIn("blob6 NOT LIKE 'grant:%'", status_q)
         self.assertIsNone(rep["tenants"])
@@ -107,12 +109,19 @@ class ReportTest(unittest.TestCase):
 
     def test_cold_runs_make_the_warm_range(self):
         lat = [point("GET", "EWR", 30)] * 9 + [point("GET", "EWR", 800)]
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=10)
+        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
         enam = rep["latency"]["GET"]["enam"]
         self.assertEqual((enam["warm_p95_low_ms"], enam["warm_p95_high_ms"], enam["p95_ms"]), (30, 800, 800))
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=0)
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
+
+    def test_a_sampled_cold_get_cannot_fail(self):
+        # One cold run behind a point of weight 10: every warm GET took 40 ms.
+        lat = [point("GET", "IAD", 40)] * 9 + [point("GET", "IAD", 800)]
+        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
+        self.assertEqual(rep["latency"]["GET"]["enam"]["warm_p95_low_ms"], 40)
+        self.assertNotEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
 
     def test_fast_cold_gets_cannot_pass(self):
         lat = [point("GET", "IAD", 40, 1)] * 95 + [point("GET", "IAD", 150, 1)] * 5
@@ -134,6 +143,26 @@ class ReportTest(unittest.TestCase):
             cx.MAX_ROWS = real
         self.assertTrue(rep["latency_truncated"])
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "TRUNCATED")
+
+    def test_internal_traffic_cannot_dilute_wrapper_500s(self):
+        rep, _ = self.report([], [{"status": 200, "requests": 10000}],
+                             groups=[("success", 200, 39998), ("success", 500, 2)])
+        self.assertAlmostEqual(rep["runtime"]["non503_5xx_rate"], 2e-4)
+        self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
+
+    def test_without_workers_analytics_no_rate_passes(self):
+        def down(*_a):
+            raise TimeoutError
+
+        ae = FakeAe([], [{"status": 200, "requests": 10000}], [], 0)
+        rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae, graphql=down)
+        self.assertEqual(rep["runtime"], {"error": "TimeoutError"})
+        self.assertEqual(rep["verdict"]["non503_5xx_rate"], "INCONCLUSIVE")
+        self.assertEqual(rep["verdict"]["rate_503"], "INCONCLUSIVE")
+        ae = FakeAe([], [{"status": 200, "requests": 100}, {"status": 503, "requests": 1}], [], 0)
+        rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae, graphql=down)
+        self.assertEqual(rep["verdict"]["rate_503"], "FAIL")
+        cx.markdown(rep)
 
     def test_wrapper_500_without_a_point_fails(self):
         # Two 500s answered by the JavaScript wrapper: in Workers Analytics only.

@@ -11,17 +11,20 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   of the public S3 route count. Points carry no S3 operation, so GET
   includes bucket listings as well as object reads.
 - Warm GET p95 as a range. Points carry no cache tier. Reads from Usenet
-  (`cold` points, never sampled, no colo) are counted over the window plus
-  COLD_MARGIN, since a run is recorded when its read ends. The low end drops
-  that many requests from the slow end, the high end from the fast end, so
+  (`cold` points, never sampled, no colo) are counted over the window
+  widened by COLD_MARGIN on both sides, since a run is recorded when its
+  read ends. A cold run can sit behind a sampled point, so each run trims
+  the heaviest point weight: the low end from the slow end, the high end
+  from the fast end, so
   the warm p95 lies within the range whichever GETs were cold. It passes
   only when the high end meets the target and fails only when the low end
   misses it; anything between is INCONCLUSIVE.
 - 5xx and 503 rates. Analytics Engine has a point for every 5xx the Rust
   Worker answers on the public S3 route; refused fan-out children are left
   out of the denominator. A 500 the JavaScript wrapper answers after a
-  Rust throw has no point, so Workers Analytics response statuses of all
-  HTTP invocations are read too, and each verdict takes the worse rate.
+  Rust throw has no point, so the 5xx of all HTTP invocations in Workers
+  Analytics are also divided by the public requests, and each verdict
+  takes the worse rate; without Workers Analytics no rate passes.
 - Downloaded MiB/s, fleet-wide, from `get.body.v1` streamed plaintext bytes.
   Per tenant is not measured: Analytics Engine carries no tenant, and the
   usage ledger's read call can record state, so it is not used here.
@@ -159,8 +162,11 @@ def latency_summary(rows, cold_runs):
         if method == "GET":
             for key, sel in (("all", mine), ("enam", enam)):
                 pts = [(r["ms"], r["w"]) for r in sel]
-                entry[key]["warm_p95_low_ms"] = quantile(pts, 0.95, cold_runs)
-                entry[key]["warm_p95_high_ms"] = quantile(pts, 0.95, cold_runs, low=True)
+                # A sampled point stands for `w` GETs; a cold run behind it
+                # can hide that many, so trim the heaviest weight per run.
+                trim = cold_runs * max((float(w) for _, w in pts), default=1.0)
+                entry[key]["warm_p95_low_ms"] = quantile(pts, 0.95, trim)
+                entry[key]["warm_p95_high_ms"] = quantile(pts, 0.95, trim, low=True)
         out[method] = entry
     return out
 
@@ -183,9 +189,11 @@ def throughput_summary(rows, seconds):
             "peak_hour_mib_s": max(hours) / 3600 / MIB if hours else 0.0}
 
 
-def runtime_summary(data):
+def runtime_summary(data, public_requests):
     """Workers Analytics for every invocation: runtime outcomes, and the
-    response status of HTTP ones (admin and sub-requests included)."""
+    5xx of HTTP ones (admin and sub-requests included). The rates divide
+    those by the public S3 requests, so internal traffic cannot dilute a
+    5xx the Rust Worker never recorded; the result can only overstate."""
     groups = data["viewer"]["accounts"][0]["workersInvocationsAdaptive"] if data["viewer"]["accounts"] else []
     by, http = {}, {}
     for g in groups:
@@ -198,14 +206,18 @@ def runtime_summary(data):
     s503 = http.get(503, 0)
     return {"invocations": sum(by.values()), "not_success": {k: v for k, v in sorted(by.items()) if k != "success"},
             "http_requests": total, "http_5xx_by_status": {str(c): n for c, n in sorted(http.items()) if 500 <= c < 600},
-            "non503_5xx_rate": (s5xx - s503) / total if total else None, "rate_503": s503 / total if total else None}
+            "non503_5xx_rate": (s5xx - s503) / public_requests if public_requests else None,
+            "rate_503": s503 / public_requests if public_requests else None}
 
 
-def rate_verdict(rates, target):
+def rate_verdict(rates, target, complete=True):
     known = [r for r in rates if r is not None]
     if not known:
         return "NO DATA"
-    return "PASS" if max(known) <= target else "FAIL"
+    if max(known) > target:
+        return "FAIL"
+    # Without Workers Analytics, wrapper 500s are unseen: no PASS.
+    return "PASS" if complete else "INCONCLUSIVE"
 
 
 def warm_verdict(stats, truncated, target):
@@ -223,12 +235,13 @@ def warm_verdict(stats, truncated, target):
 
 def judge(rep):
     err, rt = rep["errors"], rep.get("runtime") or {}
+    complete = "error" not in rt
     return {
         "warm_get_p95_ms_enam": warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"],
                                              TARGETS["warm_get_p95_ms_enam"]),
         "non503_5xx_rate": rate_verdict([err["non503_5xx_rate"], rt.get("non503_5xx_rate")],
-                                        TARGETS["non503_5xx_rate"]),
-        "rate_503": rate_verdict([err["rate_503"], rt.get("rate_503")], TARGETS["rate_503"]),
+                                        TARGETS["non503_5xx_rate"], complete),
+        "rate_503": rate_verdict([err["rate_503"], rt.get("rate_503")], TARGETS["rate_503"], complete),
     }
 
 
@@ -236,7 +249,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
     start = datetime.combine(first, datetime.min.time(), timezone.utc)
     end = datetime.combine(last + timedelta(days=1), datetime.min.time(), timezone.utc)
     lat = sql(tok, acct, latency_sql(start, end))
-    cold = sql(tok, acct, cold_sql(start, end + COLD_MARGIN))
+    cold = sql(tok, acct, cold_sql(start - COLD_MARGIN, end + COLD_MARGIN))
     cold_runs = float((cold[0] if cold else {}).get("runs") or 0)
     rep = {
         "window": {"from": start.isoformat(), "to": end.isoformat()},
@@ -248,7 +261,8 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
     }
     try:
         rep["runtime"] = runtime_summary(graphql(tok, RUNTIME_GQL, {"a": acct, "s": start.isoformat(),
-                                                                    "e": end.isoformat(), "n": SCRIPT}))
+                                                                    "e": end.isoformat(), "n": SCRIPT}),
+                                         rep["errors"]["requests"])
     except Exception as e:  # noqa: BLE001 - reported, not fatal
         rep["runtime"] = {"error": type(e).__name__}
     rep["tenants"] = None
@@ -284,8 +298,8 @@ def markdown(rep, top=8):
     if "error" in rt:
         lines.append(f"- Workers Analytics: unavailable ({rt['error']}); rates above are Analytics Engine only")
     else:
-        lines.append(f"- Workers Analytics, all HTTP invocations: non-503 5xx {fmt_pct(rt['non503_5xx_rate'])}, "
-                     f"503 {fmt_pct(rt['rate_503'])} of {rt['http_requests']} "
+        lines.append(f"- Workers Analytics 5xx of all HTTP invocations per public request: non-503 "
+                     f"{fmt_pct(rt['non503_5xx_rate'])}, 503 {fmt_pct(rt['rate_503'])} "
                      f"(5xx by status {rt['http_5xx_by_status'] or 'none'}); verdicts take the worse rate")
         lines.append(f"- runtime outcomes other than success (all handlers): {rt.get('not_success') or 'none'} "
                      f"of {rt.get('invocations', 0)}")
@@ -312,8 +326,9 @@ def main(argv=None):
     last = date.fromisoformat(a.day) if a.day else datetime.now(timezone.utc).date() - timedelta(days=1)
     if a.days < 1 or a.days > 90:
         sys.exit("--days must be 1..90")
-    if last >= datetime.now(timezone.utc).date():
-        sys.exit("--day must be a closed UTC day")
+    if datetime.combine(last + timedelta(days=1), datetime.min.time(), timezone.utc) + COLD_MARGIN \
+            > datetime.now(timezone.utc):
+        sys.exit("--day must be a closed UTC day, at least COLD_MARGIN ago")
     first = last - timedelta(days=a.days - 1)
     tok, acct = os.environ.get("CF_API_TOKEN", "").strip(), os.environ.get("CF_ACCOUNT_ID", "").strip()
     # Checked here so that no credential can reach a traceback below.

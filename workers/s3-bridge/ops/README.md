@@ -2693,10 +2693,12 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
   Points carry no S3 operation, so GET includes bucket listings.
-- Points carry no cache tier either. Warm GET p95 is a range: as many
-  requests as there were `cold` points (counted up to an hour past the
-  window, as a run is recorded when its read ends) are dropped from the
-  slow end for the low figure and from the fast end for the high one.
+- Points carry no cache tier either. Warm GET p95 is a range. `cold`
+  points are counted over the window widened by an hour on both sides,
+  as a run is recorded when its read ends, so a day can be read only
+  from 01:00 UTC the next day. Each cold run could sit behind a sampled
+  point, so it drops the heaviest point weight: from the slow end for
+  the low figure, from the fast end for the high one.
   Only a high figure within the target passes, only a low figure above
   it fails, and anything else is `INCONCLUSIVE`. A latency query that
   hits the row cap gets `TRUNCATED`, not a verdict.
@@ -2704,9 +2706,10 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   latency points; the report gives the count.
 - Error rates leave refused fan-out children out of the denominator.
   A 500 the JavaScript entry answers after a Rust throw has no point, so
-  the rates are also taken from Workers Analytics response statuses of
-  all HTTP invocations (admin and sub-requests included), and each
-  verdict uses the worse of the two.
+  the 5xx of all HTTP invocations in Workers Analytics (admin and
+  sub-requests included) are also divided by the public requests, and
+  each verdict uses the worse rate. If that query fails, no rate passes:
+  a rate within target is `INCONCLUSIVE`.
 - Analytics Engine carries no tenant, so per-tenant MiB/s is not
   reported. The usage ledger's read calls can record state, so the
   readback does not use them.
