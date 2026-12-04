@@ -661,6 +661,11 @@ async fn a_catalogue_without_versioning_does_not_serve_it() {
     assert_eq!(resp.status, 400, "{}", resp.text());
     // Everything else is as before.
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"x");
+    // A plain delete reads the newest generation or floor without versioning.
+    delete(&rig, &signer, "k", &[]).await.expect(204);
+    let gone = get(&rig, &signer, "k", &[]).await;
+    gone.expect(404);
+    assert_eq!(gone.code(), "NoSuchKey");
     assert_eq!(rig.count("bucket_versioning"), 0);
 }
 
