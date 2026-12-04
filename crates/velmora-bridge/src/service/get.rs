@@ -1335,7 +1335,12 @@ async fn relay<C, B, N, J, K, T>(
             let failed = item.is_err();
             // A warm retry of a previously cold piece is still the same miss.
             read_from_usenet |= from_usenet;
-            let hit_bytes = if measure && !failed && !read_from_usenet {
+            // A fill completed during a stall is still a miss for this body.
+            let hit_bytes = if measure
+                && !failed
+                && !read_from_usenet
+                && !matches!(cold.wrote(&piece.extent), FillWrite::Stored(_))
+            {
                 piece.extent.cipher_size
             } else {
                 0
@@ -1448,7 +1453,7 @@ where
         let send = out.send_within((Ok(held), 0), sleep(PIECE_WAIT_MS));
         Ok(Spent::time(&bridge.clock, &spent.send, send).await)
     });
-    let prepared = {
+    let (sent, prepared) = {
         let ahead = core::pin::pin!(async {
             // While the client is still busy with the previous piece, a
             // prefetched fill is already as far ahead as it may go.
@@ -1480,18 +1485,22 @@ where
             })
         });
         match select(current.as_mut(), ahead).await {
-            Either::Left((Ok(true), ahead)) if started.get() => {
-                return PairResult::Sent(ahead.await)
+            Either::Left((sent, ahead)) => {
+                // Finish any read already underway. Cancelling it here
+                // makes a resumed or recovered body fetch those bytes again.
+                let prepared = if started.get() { ahead.await } else { None };
+                (Some(sent), prepared)
             }
-            Either::Left((Ok(true), _)) => return PairResult::Sent(None),
-            Either::Left((Ok(false), _)) => return PairResult::Stalled,
-            Either::Left((Err(error), _)) => return PairResult::Failed(error, None),
-            Either::Right((prepared, _)) => prepared,
+            Either::Right((prepared, _)) => (None, prepared),
         }
     };
-    // The fetch already finished. Watch its open sessions while the
-    // preceding piece finishes its fill and waits for the client.
-    match cold.wait(current).await {
+    let sent = match sent {
+        Some(sent) => sent,
+        // The fetch finished first. Keep watching its open sessions while
+        // the current piece finishes its fill and waits for the client.
+        None => cold.wait(current).await,
+    };
+    match sent {
         Ok(true) => PairResult::Sent(prepared),
         Ok(false) => {
             cold.finish_prefetch(prepared).await;
