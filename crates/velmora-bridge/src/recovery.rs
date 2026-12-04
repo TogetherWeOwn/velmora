@@ -470,7 +470,13 @@ pub struct Recorded {
     generation: GenerationId,
     /// The name the record was stored under.
     key: String,
+    quota_fence: Option<QuotaReplayFence>,
 }
+
+/// The replay run before an object record was written. An empty mark
+/// means the catalogue has never run a replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaReplayFence(pub(crate) Option<UnixMs>);
 
 impl Recorded {
     /// The generation whose record is stored.
@@ -491,6 +497,7 @@ impl Recorded {
         Unpublished {
             generation: self.generation,
             key: self.key,
+            quota_fence: self.quota_fence,
         }
     }
 
@@ -501,6 +508,7 @@ impl Recorded {
         Recorded {
             generation: generation.clone(),
             key: generation_key(generation),
+            quota_fence: None,
         }
     }
 }
@@ -514,9 +522,14 @@ pub struct Unpublished {
     generation: GenerationId,
     /// The name the record was stored under.
     key: String,
+    quota_fence: Option<QuotaReplayFence>,
 }
 
 impl Unpublished {
+    pub(crate) fn quota_fence(&self) -> Option<QuotaReplayFence> {
+        self.quota_fence
+    }
+
     /// The generation that was not published.
     pub fn generation(&self) -> &GenerationId {
         &self.generation
@@ -1232,6 +1245,7 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     catalog
         .raise_floor(&bucket.id, &generation.key, &generation.id, true)
         .await?;
+    let quota_fence = catalog.capture_quota_replay_fence().await?;
     let name = layout.generation_key(&generation.id);
     write(
         safety,
@@ -1245,6 +1259,7 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     Ok(Recorded {
         generation: generation.id.clone(),
         key: name,
+        quota_fence,
     })
 }
 
@@ -1373,6 +1388,7 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
         catalog
             .raise_floor(&self.bucket.id, &generation.key, &generation.id, true)
             .await?;
+        let quota_fence = catalog.capture_quota_replay_fence().await?;
         let key = self.layout.generation_key(&generation.id);
         store_new_record(
             self.safety,
@@ -1387,6 +1403,7 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
         Ok(Recorded {
             generation: generation.id.clone(),
             key,
+            quota_fence,
         })
     }
 }

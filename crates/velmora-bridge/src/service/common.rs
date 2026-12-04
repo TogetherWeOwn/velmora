@@ -1292,6 +1292,34 @@ pub(super) fn discard_failure(error: &crate::types::BridgeError) -> Stage {
     }
 }
 
+pub(super) async fn discard_quota_refusal<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    generation: &GenerationRow,
+    record: Unpublished,
+    observed: &mut RequestObservation,
+) -> Result<(), S3Response> {
+    let fence = record.quota_fence().ok_or_else(internal)?;
+    let check = || bridge.catalog.check_quota_replay_fence(fence);
+    check()
+        .await
+        .inspect_err(observed.on_error(Stage::Commit))
+        .map_err(|_| internal())?;
+    discard_before_retry(bridge, generation, record, true, observed).await?;
+    // Replay could have read the record before the delete and already
+    // finished. Confirm the run itself stayed the same before saying 403.
+    check()
+        .await
+        .inspect_err(observed.on_error(Stage::Commit))
+        .map_err(|_| internal())
+}
+
 pub(super) fn storage_quota_exceeded() -> S3Response {
     S3Response::error(
         403,

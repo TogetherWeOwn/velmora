@@ -1670,6 +1670,7 @@ async fn ddl_applies_cleanly_with_fixed_times() {
             "smoke_tenants",
             "tenants",
             "tx_closed",
+            "tx_customer_quota",
             "tx_guard",
             "upload_part_extents",
             "upload_parts",

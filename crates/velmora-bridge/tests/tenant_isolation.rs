@@ -963,6 +963,32 @@ async fn customer_storage_quota_refuses_signed_publications_without_leaving_reco
     )
     .await
     .expect(200);
+    rig.put(&signer, A_BUCKET, "fill", b"abcd")
+        .await
+        .expect(200);
+    // At the cleanup read, replay has already finished and its cursor may
+    // have read the record. An idle restore gate alone would still pass.
+    let catalog = &rig.bridge.catalog;
+    catalog.sql.before_matching.replace(Some((
+        "SELECT (SELECT COUNT(*) FROM generations WHERE id =",
+        0,
+        "INSERT INTO restore_state (id, state, since_ms, started_at, finished_at)
+         VALUES (1, 'complete', 0, 1, 2)"
+            .into(),
+    )));
+    rig.call(
+        &signer,
+        Method::Put,
+        &path(A_BUCKET, "replay-during-discard"),
+        &[],
+        &[("x-amz-copy-source", &copy_source(A_BUCKET, "multipart"))],
+        b"",
+    )
+    .await
+    .expect_error(500, "InternalError");
+    assert!(catalog.sql.before_matching.borrow().is_none());
+    assert!(!catalog.restore_pending().await.unwrap());
+
     rig.bridge.safety.fail_deletes.set(u32::MAX);
     rig.put(&signer, A_BUCKET, "discard-failed", b"12345")
         .await

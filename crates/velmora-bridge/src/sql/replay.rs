@@ -668,6 +668,33 @@ pub(super) async fn restore_pending<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
     }
 }
 
+pub(super) async fn capture_quota_replay_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+) -> Result<crate::recovery::QuotaReplayFence> {
+    let rows = c.sql.query(REPLAY_STATE, &[]).await?;
+    match rows.first().map(Vec::as_slice) {
+        None => Ok(crate::recovery::QuotaReplayFence(None)),
+        Some([SqlValue::Int(mark), SqlValue::Int(1), _]) => {
+            Ok(crate::recovery::QuotaReplayFence(Some(UnixMs(*mark))))
+        }
+        Some([_, SqlValue::Int(0), _]) => Err(BridgeError::CatalogueClosed),
+        _ => Err(BridgeError::Sql("row decode: restore mark".into())),
+    }
+}
+
+pub(super) async fn check_quota_replay_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+    fence: crate::recovery::QuotaReplayFence,
+) -> Result<()> {
+    c.sql
+        .batch(vec![
+            (GUARD_REPLAY_RUN_PG, vec![opt(fence.0, ms)]),
+            guard_no_replay(),
+        ])
+        .await?;
+    Ok(())
+}
+
 /// Fails the batch it is in while a replay is under way, or while a
 /// rollback of the catalogue was found and not yet replayed. Every batch
 /// that publishes or deletes for a client carries it: the gate at the

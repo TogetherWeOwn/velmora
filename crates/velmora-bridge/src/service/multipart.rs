@@ -2166,8 +2166,7 @@ where
                 lost_at = (!outrun).then_some(upload.revision);
             }
             PublishOutcome::StorageQuota(record) => {
-                super::common::discard_before_retry(bridge, &generation, record, true, observed)
-                    .await?;
+                super::common::discard_quota_refusal(bridge, &generation, record, observed).await?;
                 return Err(super::common::storage_quota_exceeded().into());
             }
             PublishOutcome::Fenced(record) => {

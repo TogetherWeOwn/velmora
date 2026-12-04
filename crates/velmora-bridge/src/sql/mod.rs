@@ -1272,6 +1272,22 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+
+    async fn capture_quota_replay_fence(
+        &self,
+    ) -> Result<Option<crate::recovery::QuotaReplayFence>> {
+        if self.customer_storage_limit.is_none() {
+            return Ok(None);
+        }
+        replay::capture_quota_replay_fence(self).await.map(Some)
+    }
+
+    async fn check_quota_replay_fence(
+        &self,
+        fence: crate::recovery::QuotaReplayFence,
+    ) -> Result<()> {
+        replay::check_quota_replay_fence(self, fence).await
+    }
     async fn restore_import_incomplete(&self) -> Result<bool> {
         let rows = self
             .sql

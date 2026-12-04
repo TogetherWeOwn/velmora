@@ -525,7 +525,8 @@ where
             }
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
             (PublishOutcome::StorageQuota(record), _) => {
-                discard_before_retry(bridge, &copy.generation, record, true, observed).await?;
+                super::common::discard_quota_refusal(bridge, &copy.generation, record, observed)
+                    .await?;
                 return Err(super::common::storage_quota_exceeded());
             }
             (PublishOutcome::FencedOverloaded(_), _) => {

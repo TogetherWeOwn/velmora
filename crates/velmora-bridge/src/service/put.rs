@@ -31,9 +31,9 @@ use velmora_s3_proto::{ErrorCode, StoredChecksum, UploadValidator};
 
 use super::common::{
     authenticate_observed, catalog_error, check_precondition_observed, checksum_json,
-    conditional_gate, discard_before_retry, from_proto, hold_precondition, internal, local_error,
-    local_fault, metadata_json, restore_gate_observed, s3_error, send_post_jobs,
-    storage_quota_exceeded, store_streamed, writes_refused,
+    conditional_gate, discard_before_retry, discard_quota_refusal, from_proto, hold_precondition,
+    internal, local_error, local_fault, metadata_json, restore_gate_observed, s3_error,
+    send_post_jobs, storage_quota_exceeded, store_streamed, writes_refused,
 };
 use super::slices::{store_slices, SliceError, SliceSink};
 use crate::crypto::unwrap_bdk;
@@ -263,7 +263,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             (PublishOutcome::Applied, version) => break (commit.generation.id.clone(), version),
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
             (PublishOutcome::StorageQuota(record), _) => {
-                discard_before_retry(bridge, &commit.generation, record, true, observed).await?;
+                discard_quota_refusal(bridge, &commit.generation, record, observed).await?;
                 return Err(storage_quota_exceeded());
             }
             (PublishOutcome::FencedOverloaded(_), _) => {
@@ -604,7 +604,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             (PublishOutcome::Applied, stamp) => break stamp,
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
             (PublishOutcome::StorageQuota(record), _) => {
-                discard_before_retry(bridge, &commit.generation, record, true, observed).await?;
+                discard_quota_refusal(bridge, &commit.generation, record, observed).await?;
                 give_up(bridge, &write).await;
                 return Err(storage_quota_exceeded());
             }

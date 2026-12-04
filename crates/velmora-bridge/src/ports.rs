@@ -2134,6 +2134,21 @@ pub trait Catalog {
     /// has not ended, or a rollback of the catalogue was found and no
     /// replay has ended since.
     async fn restore_pending(&self) -> Result<bool>;
+    /// Remember the last replay before exposing a recovery record that
+    /// may need to be discarded on a quota refusal.
+    async fn capture_quota_replay_fence(
+        &self,
+    ) -> Result<Option<crate::recovery::QuotaReplayFence>> {
+        Ok(None)
+    }
+    /// Confirm under the writer lock that replay has stayed idle since
+    /// the record was written.
+    async fn check_quota_replay_fence(
+        &self,
+        _fence: crate::recovery::QuotaReplayFence,
+    ) -> Result<()> {
+        Err(BridgeError::GuardFailed)
+    }
     /// Whether an operator's batched catalogue import has not completed.
     async fn restore_import_incomplete(&self) -> Result<bool>;
     /// The rollback stamp row ([`crate::stamp`]). `catalogue` is the id
