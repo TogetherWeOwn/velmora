@@ -207,12 +207,18 @@ class PlanetScale:
         return branch
 
     def latest_backup(self, branch):
-        data = self.call("GET", f"branches/{branch}/backups?per_page=25")
         # Automatic backups only (they carry the backup policy that made
         # them): a manual one, taken for a release, say, is not what a real
         # recovery would start from and would shorten the window measured.
-        done = [b for b in data.get("data", []) if b.get("state") == "success"
-                and b.get("backup_policy") and not b.get("deleted_at")]
+        done = []
+        page = 1
+        for _ in range(40):  # newest first; stop at the first page holding one
+            data = self.call("GET", f"branches/{branch}/backups?per_page=25&page={page}")
+            done = [b for b in data.get("data", []) if b.get("state") == "success"
+                    and b.get("backup_policy") and not b.get("deleted_at")]
+            if done or not data.get("next_page"):
+                break
+            page = data["next_page"]
         if not done:
             raise DrillError(f"no successful automatic backup of {branch}")
         return max(done, key=lambda b: b.get("completed_at") or "")
@@ -719,9 +725,36 @@ def wait_http(host, deadline_s=300):
 
 REPLAY_SUMS = ("disables", "tenants", "manifests", "published", "present", "superseded", "extents",
                "article_plans", "safety_missing", "tombstones", "deleted", "duplicate",
-               "other_bucket_total", "held_checked", "held_missing_total", "held_dropped_total")
+               "other_bucket_total", "held_checked", "held_missing_total", "held_dropped_total",
+               "owner_changes")
 REPLAY_LISTS = ("unpublishable", "damaged_unpublished", "unreadable", "other_bucket", "twins",
                 "held_missing")
+
+
+def post_with_deadline(host, path, headers, body, seconds, limit=256 << 20):
+    """A POST whose whole answer must arrive within `seconds` (a socket
+    timeout alone lets a trickling answer run on) and stay under `limit`."""
+    deadline = time.monotonic() + seconds
+    conn = http.client.HTTPSConnection(host, timeout=seconds)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        sock = conn.sock  # getresponse() drops conn.sock when the server closes
+        resp = conn.getresponse()
+        chunks, size = [], 0
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("answer not complete in time")
+            sock.settimeout(max(deadline - time.monotonic(), 0.1))
+            chunk = resp.read1(1 << 16)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise http.client.HTTPException("answer too large")
+            chunks.append(chunk)
+        return resp.status, b"".join(chunks)
+    finally:
+        conn.close()
 
 
 def replay_step(token, host, body, retries=5, pause=time.sleep):
@@ -729,10 +762,13 @@ def replay_step(token, host, body, retries=5, pause=time.sleep):
     ops/catalog-replay.sh does. Returns (status, answer, times sent again)."""
     resent = 0
     while True:
+        # One send per attempt (no edge-404 retry: the fence check already
+        # reached this Worker, and a 404 ends the replay as in the script),
+        # and at most 300 s per call, as curl --max-time 300.
         try:
-            status, data, _ = worker_https(host, "POST", "/_admin/restore", {
+            status, data = post_with_deadline(host, "/_admin/restore", {
                 "authorization": f"Bearer {token}", "content-type": "application/json"},
-                json.dumps(body).encode(), timeout=300)
+                json.dumps(body).encode(), 300)
         except (OSError, http.client.HTTPException):
             status, data = 0, b""
         if not (status == 0 or 500 <= status < 600) or resent >= retries:
@@ -758,10 +794,21 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step):
     lengths = {k: 0 for k in REPLAY_LISTS}
     calls = resent = 0
     code = None
+    deadline = time.monotonic() + 6 * 3600
     while code is None:
+        if time.monotonic() > deadline:
+            log("replay_timeout", calls=calls)
+            code = 1
+            break
         calls += 1
         status, answer, again = step(token, host, body)
         resent += again
+        if status == 200 and "next" not in answer:
+            # Not a whole report (a cut-off or foreign body): its damage
+            # lists are unknown, so the replay cannot count as clean.
+            log("replay_unreadable_answer", call=calls)
+            code = 1
+            break
         if status != 200:
             log("replay_refused", call=calls, status=status,
                 unfinished=isinstance(answer.get("unfinished_since_ms"), int),
@@ -783,6 +830,9 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step):
             if isinstance(answer.get("next"), dict) else None)
         if answer.get("next") is None:
             code = 0
+        elif body.get("cursor") == answer["next"]:
+            log("replay_cursor_stuck", call=calls)  # the same page again: never ends
+            code = 1
         else:
             body = {"cursor": answer["next"]}
         del answer

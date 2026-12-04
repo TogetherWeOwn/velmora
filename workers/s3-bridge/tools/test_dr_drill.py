@@ -231,14 +231,23 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual((code, lists["held_missing"]), (2, 2))
 
     def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
-        answers = iter([(503, b"{}", {}), (200, b'{"next":null}', {})])
-        real = dr_drill.worker_https
-        dr_drill.worker_https = lambda *a, **k: next(answers)
+        real = dr_drill.post_with_deadline
         try:
+            answers = iter([(503, b"{}"), (200, b'{"next":null}')])
+            dr_drill.post_with_deadline = lambda *a, **k: next(answers)
             status, answer, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
+            self.assertEqual((status, answer, resent), (200, {"next": None}, 1))
+            # An edge 404 is an answer: not sent again, as in the script.
+            answers = iter([(404, b"<html>"), (200, b'{"next":null}')])
+            status, answer, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
+            self.assertEqual((status, resent), (404, 0))
         finally:
-            dr_drill.worker_https = real
-        self.assertEqual((status, answer, resent), (200, {"next": None}, 1))
+            dr_drill.post_with_deadline = real
+
+    def test_a_cut_off_answer_or_a_stuck_cursor_is_never_clean(self):
+        self.assertEqual(self.run_replay([(200, {}, 0)])[0], 1)  # no `next`: not a whole report
+        page = {"extents": 1, "next": {"phase": "x", "after": 1}}
+        self.assertEqual(self.run_replay([(200, page, 0), (200, page, 0)])[0], 1)
 
 
 class BackupTest(unittest.TestCase):
@@ -256,6 +265,13 @@ class BackupTest(unittest.TestCase):
                                                   "backup_policy": None}]}
         with self.assertRaises(SystemExit):
             ps.latest_backup("main")
+        # A first page of manual backups only: the next page is read.
+        pages = {"1": {"data": [{"id": "manual", "state": "success", "backup_policy": None}],
+                       "next_page": 2},
+                 "2": {"data": [{"id": "auto", "state": "success", "completed_at": "x",
+                                 "backup_policy": {"name": "Production daily"}}], "next_page": None}}
+        ps.call = lambda method, path: pages[path.rsplit("page=", 1)[1]]
+        self.assertEqual(ps.latest_backup("main")["id"], "auto")
 
 
 class ArgsTest(unittest.TestCase):

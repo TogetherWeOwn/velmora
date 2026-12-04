@@ -3152,8 +3152,8 @@ The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
 and token, so a `PGSERVICE` or a Wrangler name override in the
 operator's shell cannot point it at production. Only counts leave the run:
-the replay's lists can name objects, so its JSON stays in the work
-directory and is deleted at teardown.
+the replay's answers can name buckets and objects, so they are reduced
+to counts and list lengths in memory and never written.
 
 Cost: one PS-10 branch per restore for about an hour, two for a
 rehearsal (plus the probe below). The drill copy is temporary under the
