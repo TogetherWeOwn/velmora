@@ -3047,7 +3047,39 @@ health watch.
 
 The management plane serves `/usage` and `/usage/days` with `usage:read`.
 `TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
-managed tenant. It is set in bytes and does not impose a write-path limit.
+managed tenant. With `TENANT_QUOTAS=on`, the PostgreSQL catalogue enforces
+this allowance for published objects and retained object versions across
+the tenant's buckets. Managed customer bucket creation is capped at 100.
+If an operator assignment or a pre-existing tenant exceeds 100 buckets,
+publications return `403 BucketQuotaExceeded` until the bucket count is
+back within the limit. Open multipart parts are outside the published
+storage total.
+Set `TENANT_QUOTAS=from:<Unix milliseconds>` to enforce both limits for
+tenants created at or after the cutoff. Existing tenants created before
+the cutoff keep their current policy. The legacy operator path and the
+dedicated ops canary tenant are outside both rollout modes.
+
+For S3 keys issued to managed tenants, an absent bucket and a bucket
+outside the key's grants both return `403 AccessDenied`. A signed
+request with a grant on its own bucket proceeds normally.
+
+Apply the customer-quota migration before enabling the switch. Rehearse
+over-quota PUT, COPY and multipart completion and a successful overwrite
+at capacity on staging with `TENANT_QUOTAS=on` and the isolated PostgreSQL
+catalogue and allocation configured. Before activating in production,
+verify `seeded: true` from `GET /_admin/ops-snapshot` and check existing customer
+usage against both limits. Confirm that readiness before every release with
+quotas enabled. Unseeded counters temporarily refuse publication with
+`503 ServiceUnavailable`. A scoped customer's deletes can still free
+space at the limit. Set the protected production variable
+`VELMORA_TENANT_QUOTAS=on` only when every managed tenant is within both
+limits. If an existing tenant is above its allowance, pick a cutoff before
+creating the first tenant in the rollout. Confirm the catalogue creation
+times place the existing tenant before the cutoff and the new tenant on
+or after it. After the Worker that accepts this mode is live, activate with
+`VELMORA_TENANT_QUOTAS=from:<Unix milliseconds>`.
+Rollback by setting it to `off` through the same release workflow.
+
 Billing plans and download allowances are owned by the caller. The
 `downloads` snapshot shows bytes recorded since the start of the current UTC
 calendar month.

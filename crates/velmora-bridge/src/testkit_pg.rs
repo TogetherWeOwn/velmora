@@ -86,6 +86,10 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
         "0016_generations_versions_index.sql",
         include_str!("../../../workers/s3-bridge/pg/0016_generations_versions_index.sql"),
     ),
+    (
+        "0017_customer_quotas.sql",
+        include_str!("../../../workers/s3-bridge/pg/0017_customer_quotas.sql"),
+    ),
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";
 

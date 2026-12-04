@@ -524,6 +524,11 @@ where
                 return Ok(response);
             }
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::QuotaRefused(record, reason), _) => {
+                super::common::discard_quota_refusal(bridge, &copy.generation, record, observed)
+                    .await?;
+                return Err(super::common::quota_refused(reason));
+            }
             (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));

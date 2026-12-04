@@ -187,10 +187,18 @@ impl Fault {
 
     /// The fault of a port or core error.
     pub fn of(error: &crate::types::BridgeError) -> Fault {
-        use crate::types::BridgeError;
+        use crate::types::{BridgeError, CustomerQuotaRefusal};
         let (variant, code) = match error {
             BridgeError::GuardFailed => ("GuardFailed", ProviderCode::None),
             BridgeError::CatalogueClosed => ("CatalogueClosed", ProviderCode::None),
+            BridgeError::CustomerQuota(reason) => (
+                match reason {
+                    CustomerQuotaRefusal::BucketLimit => "CustomerBucketLimit",
+                    CustomerQuotaRefusal::StorageLimit => "CustomerStorageLimit",
+                    CustomerQuotaRefusal::UsageNotReady => "CustomerQuotaUsageNotReady",
+                },
+                ProviderCode::None,
+            ),
             BridgeError::NotImplemented(_) => ("NotImplemented", ProviderCode::None),
             BridgeError::Sql(class) => ("Sql", ProviderCode::Sql(sql_class(class))),
             BridgeError::Blob(text) => ("Blob", blob_code(text)),

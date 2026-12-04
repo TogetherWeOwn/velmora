@@ -22,6 +22,17 @@ use zeroize::Zeroize;
 /// Result type of every port and service call.
 pub type Result<T> = core::result::Result<T, BridgeError>;
 
+/// Reserved for the operator's release checks. It is not a managed workspace.
+pub(crate) const OPS_TENANT_REF: &str = "ops-canary";
+
+/// Why a managed customer's catalogue transaction rolled back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomerQuotaRefusal {
+    BucketLimit,
+    StorageLimit,
+    UsageNotReady,
+}
+
 /// Every failure a port or the service core reports. Messages are classes
 /// or SQL text only: never request secrets, key material or provider reply
 /// text with credentials.
@@ -35,6 +46,8 @@ pub enum BridgeError {
     /// records is under way, and the batch wrote nothing. A distinct
     /// failure, so the caller knows the reason without reading it again.
     CatalogueClosed,
+    /// The customer quota check rejected the transaction.
+    CustomerQuota(CustomerQuotaRefusal),
     /// A stub that a later lane implements.
     NotImplemented(&'static str),
     /// Catalogue failure (statement error, constraint, decode of a row).
@@ -68,6 +81,11 @@ impl fmt::Display for BridgeError {
             BridgeError::CatalogueClosed => {
                 f.write_str("the catalogue takes no create while a replay is under way")
             }
+            BridgeError::CustomerQuota(reason) => f.write_str(match reason {
+                CustomerQuotaRefusal::BucketLimit => "customer bucket limit reached",
+                CustomerQuotaRefusal::StorageLimit => "customer storage limit reached",
+                CustomerQuotaRefusal::UsageNotReady => "customer usage counters are not ready",
+            }),
             BridgeError::NotImplemented(what) => write!(f, "not implemented: {what}"),
             BridgeError::Sql(m) => write!(f, "sql: {m}"),
             BridgeError::Blob(m) => write!(f, "blob: {m}"),

@@ -3,7 +3,7 @@
 //!
 //! All four authenticate exactly like an object request. To a caller
 //! whose signature verified, a bucket that does not exist and one the key
-//! holds no grant on are indistinguishable (`NoSuchBucket`), so none of
+//! holds no grant on are indistinguishable, so none of
 //! them tells a caller which names exist; a caller that did not
 //! authenticate learns nothing about buckets at all.
 //! None of them changes state: buckets are created and deleted with the
@@ -117,7 +117,7 @@ pub(super) async fn create_bucket_signed<
 /// A key that may write the bucket learns `BucketNotEmpty` while the
 /// bucket could not be deleted anyway, as S3 clients expect of a bucket
 /// that still holds objects; an empty one is `AccessDenied`, and a bucket
-/// the key holds no grant on is `NoSuchBucket` like everywhere else.
+/// the key holds no grant on gets the same answer as an absent bucket.
 pub(super) async fn delete_bucket_signed<
     C: Catalog,
     B: BlobStore,

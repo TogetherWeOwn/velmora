@@ -819,6 +819,270 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
     assert_eq!(listed.values("Key"), ["big", "doc", "doc-copy"]);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn customer_s3_key_denies_ungranted_and_absent_buckets_the_same_way() {
+    let w = world().await;
+    let rig = &w.rig;
+    let key_id = "AKVLFIXTURE000000001";
+    let scoped = rig
+        .key_of(key_id, secret(), KeyStatus::Active, TENANT_A)
+        .await;
+    rig.grant(key_id, &w.a_bucket, Perm::Rw).await;
+    let sibling = "tenant-a-production";
+    rig.bucket_owned(sibling, true, TENANT_A).await;
+    rig.put(&scoped, A_BUCKET, "probe", b"allowed")
+        .await
+        .expect(200);
+    let list = [("list-type", "2")];
+    let uploads = [("uploads", "")];
+    for (method, key, query) in [
+        (Method::Get, "", list.as_slice()),
+        (Method::Get, "/probe", &[]),
+        (Method::Put, "/probe", &[]),
+        (Method::Delete, "/probe", &[]),
+        (Method::Post, "/probe", uploads.as_slice()),
+    ] {
+        let absent = rig
+            .call(
+                &scoped,
+                method.clone(),
+                &format!("/absent-bucket{key}"),
+                query,
+                &[],
+                b"",
+            )
+            .await;
+        absent.expect_error(403, "AccessDenied");
+        for bucket in [sibling, B_BUCKET] {
+            let denied = rig
+                .call(
+                    &scoped,
+                    method.clone(),
+                    &format!("/{bucket}{key}"),
+                    query,
+                    &[],
+                    b"",
+                )
+                .await;
+            assert_eq!(
+                (denied.status, &denied.headers, &denied.body),
+                (absent.status, &absent.headers, &absent.body)
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn customer_storage_quota_refuses_signed_publications_without_leaving_records() {
+    if !velmora_bridge::testkit::TestSql::postgres_selected() {
+        return;
+    }
+    let mut rig = rig_selected();
+    let catalog = &mut std::rc::Rc::get_mut(&mut rig.bridge).unwrap().catalog;
+    catalog.enable_customer_quotas(5, Some(T0)).unwrap();
+    let tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "quota-fixture",
+        None,
+        T0,
+    )
+    .await
+    .unwrap()
+    .into_tenant();
+    let bucket = rig.bucket_owned(A_BUCKET, true, &tenant.id).await;
+    let key_id = "AKVLFIXTURE000000001";
+    let signer = rig
+        .key_of(key_id, secret(), KeyStatus::Active, &tenant.id)
+        .await;
+    rig.grant(key_id, &bucket, Perm::Rw).await;
+    rig.put(&signer, A_BUCKET, "source", b"12345")
+        .await
+        .expect(200);
+    rig.put(&signer, A_BUCKET, "source", b"abcde")
+        .await
+        .expect(200);
+
+    let older_tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "older-quota-fixture",
+        None,
+        T0.plus_ms(-1),
+    )
+    .await
+    .unwrap()
+    .into_tenant();
+    let older_bucket = rig.bucket_owned(B_BUCKET, true, &older_tenant.id).await;
+    let older_key = "AKVLFIXTURE000000002";
+    let older_signer = rig
+        .key_of(older_key, secret(), KeyStatus::Active, &older_tenant.id)
+        .await;
+    rig.grant(older_key, &older_bucket, Perm::Rw).await;
+    rig.put(&older_signer, B_BUCKET, "over-limit", b"123456")
+        .await
+        .expect(200);
+
+    let upload = create_upload(&rig, &signer, A_BUCKET, "multipart").await;
+    let part = upload_part(&rig, &signer, A_BUCKET, "multipart", &upload, 1, b"x").await;
+    part.expect(200);
+    let records = || {
+        rig.bridge
+            .safety
+            .keys()
+            .into_iter()
+            .filter(|key| key.starts_with("m/"))
+            .collect::<Vec<_>>()
+    };
+    let before = records();
+    rig.put(&signer, A_BUCKET, "put", b"x")
+        .await
+        .expect_error(403, "StorageQuotaExceeded");
+    rig.call(
+        &signer,
+        Method::Put,
+        &path(A_BUCKET, "copy"),
+        &[],
+        &[("x-amz-copy-source", &copy_source(A_BUCKET, "source"))],
+        b"",
+    )
+    .await
+    .expect_error(403, "StorageQuotaExceeded");
+    complete_upload(
+        &rig,
+        &signer,
+        A_BUCKET,
+        "multipart",
+        &upload,
+        &[part.header("etag").unwrap()],
+    )
+    .await
+    .expect_error(403, "StorageQuotaExceeded");
+    assert_eq!(records(), before);
+    for name in ["put", "copy", "multipart"] {
+        assert!(rig.live(&bucket, name).await.is_none());
+    }
+    rig.call(
+        &signer,
+        Method::Delete,
+        &path(A_BUCKET, "source"),
+        &[],
+        &[],
+        b"",
+    )
+    .await
+    .expect(204);
+    complete_upload(
+        &rig,
+        &signer,
+        A_BUCKET,
+        "multipart",
+        &upload,
+        &[part.header("etag").unwrap()],
+    )
+    .await
+    .expect(200);
+    rig.put(&signer, A_BUCKET, "fill", b"abcd")
+        .await
+        .expect(200);
+    // At the cleanup read, replay has already finished and its cursor may
+    // have read the record. An idle restore gate alone would still pass.
+    let catalog = &rig.bridge.catalog;
+    catalog.sql.before_matching.replace(Some((
+        "SELECT (SELECT COUNT(*) FROM generations WHERE id =",
+        0,
+        "INSERT INTO restore_state (id, state, since_ms, started_at, finished_at)
+         VALUES (1, 'complete', 0, 1, 2)"
+            .into(),
+    )));
+    rig.call(
+        &signer,
+        Method::Put,
+        &path(A_BUCKET, "replay-during-discard"),
+        &[],
+        &[("x-amz-copy-source", &copy_source(A_BUCKET, "multipart"))],
+        b"",
+    )
+    .await
+    .expect_error(500, "InternalError");
+    assert!(catalog.sql.before_matching.borrow().is_none());
+    assert!(!catalog.restore_pending().await.unwrap());
+
+    rig.bridge.safety.fail_deletes.set(u32::MAX);
+    rig.put(&signer, A_BUCKET, "discard-failed", b"12345")
+        .await
+        .expect_error(500, "InternalError");
+    assert!(rig.live(&bucket, "discard-failed").await.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn customer_quota_unseeded_refuses_publications_without_leaving_records() {
+    if !velmora_bridge::testkit::TestSql::postgres_selected() {
+        return;
+    }
+    let mut rig = rig_selected();
+    let catalog = &mut std::rc::Rc::get_mut(&mut rig.bridge).unwrap().catalog;
+    catalog.enable_customer_quotas(5, None).unwrap();
+    let tenant = velmora_bridge::tenancy::create_tenant(
+        &rig.bridge.catalog,
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        "unseeded-quota-fixture",
+        None,
+        T0,
+    )
+    .await
+    .unwrap()
+    .into_tenant();
+    let bucket = rig.bucket_owned(A_BUCKET, true, &tenant.id).await;
+    let key_id = "AKVLFIXTURE000000001";
+    let signer = rig
+        .key_of(key_id, secret(), KeyStatus::Active, &tenant.id)
+        .await;
+    rig.grant(key_id, &bucket, Perm::Rw).await;
+    rig.put(&signer, A_BUCKET, "source", b"x").await.expect(200);
+    let upload = create_upload(&rig, &signer, A_BUCKET, "multipart").await;
+    let part = upload_part(&rig, &signer, A_BUCKET, "multipart", &upload, 1, b"x").await;
+    part.expect(200);
+
+    rig.bridge.catalog.usage_off().await.unwrap();
+    let before = rig.bridge.safety.keys();
+    rig.put(&signer, A_BUCKET, "put", b"x")
+        .await
+        .expect_error(503, "ServiceUnavailable");
+    rig.call(
+        &signer,
+        Method::Put,
+        &path(A_BUCKET, "copy"),
+        &[],
+        &[("x-amz-copy-source", &copy_source(A_BUCKET, "source"))],
+        b"",
+    )
+    .await
+    .expect_error(503, "ServiceUnavailable");
+    complete_upload(
+        &rig,
+        &signer,
+        A_BUCKET,
+        "multipart",
+        &upload,
+        &[part.header("etag").unwrap()],
+    )
+    .await
+    .expect_error(503, "ServiceUnavailable");
+    let records = |keys: Vec<String>| {
+        keys.into_iter()
+            .filter(|key| key.starts_with("m/"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(records(rig.bridge.safety.keys()), records(before));
+    for name in ["put", "copy", "multipart"] {
+        assert!(rig.live(&bucket, name).await.is_none());
+    }
+}
+
 /// Catalogue round trips of each measured request, pinned to what the
 /// same request cost on the source before the rule (#339's head, the
 /// same tests, measured with the same counter).
