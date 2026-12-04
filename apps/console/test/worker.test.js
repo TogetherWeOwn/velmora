@@ -70,6 +70,23 @@ test("ListBuckets is signed with the console key and parsed", async () => {
   await assertSigned(c, EMPTY_SHA256);
 });
 
+test("unexpected upstream failures log only a fixed event", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  const up = fakeUpstream(() => {
+    const failure = new Error("synthetic-body-marker");
+    failure.name = "synthetic-object-key-marker";
+    throw failure;
+  });
+  const res = await call(up, "/api/buckets?X-Amz-Signature=synthetic-signature", {
+    headers: { authorization: "Bearer synthetic-auth-marker" },
+  });
+
+  assert.equal(res.status, 500);
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+    [JSON.stringify({ event: "api-error" })],
+  ]);
+});
+
 test("ListObjectsV2 sends a signed, encoded query and decodes url-encoded keys", async () => {
   const up = fakeUpstream(
     () =>

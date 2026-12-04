@@ -24,6 +24,8 @@ run_worker_first = true
 binding = "S3"
 service = "<velmora-s3-worker-name>"
 
+# Native telemetry can retain both incoming paths and the S3 subrequest
+# paths, which can contain object keys.
 [observability]
 enabled = false
 
