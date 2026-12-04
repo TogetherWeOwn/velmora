@@ -209,6 +209,12 @@ impl DurableObject for PermitGate {
         match req.path().as_str() {
             crate::usage::PATH => return crate::usage::serve(&self.state, req).await,
             crate::usage::COVERAGE_PATH => return crate::usage::serve_coverage(&self.state, &req),
+            crate::usage::DOWNLOADS_PATH => {
+                return crate::usage::serve_downloads(&self.state, &req)
+            }
+            crate::usage::COVERAGE_READ_PATH => {
+                return crate::usage::serve_coverage_read(&self.state, &req)
+            }
             _ => {}
         }
         let gate = match self.ready(None).await {

@@ -319,6 +319,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let ctx = Rc::new(ctx);
     let resp =
         ingress::front_with_bucket_cors(incoming.req, &bridge, incoming.https, |req| async {
+            let (path, query) = req
+                .raw_target
+                .split_once('?')
+                .unwrap_or((&req.raw_target, ""));
+            if path == usage::ADMIN_DOWNLOADS_PATH {
+                return usage::admin_downloads(&env, &bridge.catalog, &req.method, query).await;
+            }
             let (resp, get) = handle_detached(Rc::clone(&ctx), Rc::clone(&bridge), req).await;
             got.set(Some(get));
             // A deferred document: buffered when it is done soon, else

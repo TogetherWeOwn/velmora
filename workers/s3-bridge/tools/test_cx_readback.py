@@ -68,6 +68,39 @@ class QuantileTest(unittest.TestCase):
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 40)
 
 
+class TenantReportTest(unittest.TestCase):
+    def test_tenant_rate_counts_covered_idle_days_and_late_bytes(self):
+        counts = {"first_full_day": 9, "days": [
+            {"day": 10, "downloaded_bytes": str(86400 * cx.MIB), "late_downloaded_bytes": "1"},
+        ]}
+        report = cx.summarize_tenant(counts, 8, 10)
+        self.assertEqual(report["bytes"], 86400 * cx.MIB + 1)
+        self.assertEqual(report["covered_days"], 2)
+        self.assertAlmostEqual(report["avg_mib_s"], 0.5)
+        idle = cx.summarize_tenant({"first_full_day": 9, "days": []}, 9, 10)
+        self.assertEqual(idle["avg_mib_s"], 0)
+        unknown = cx.summarize_tenant({"first_full_day": None, "days": []}, 9, 10)
+        self.assertIsNone(unknown["avg_mib_s"])
+
+    def test_tenant_readback_rejects_rows_outside_coverage_and_duplicates(self):
+        row = {"day": 9, "downloaded_bytes": "1", "late_downloaded_bytes": "0"}
+        with self.assertRaises(ValueError):
+            cx.summarize_tenant({"first_full_day": 10, "days": [row]}, 9, 10)
+        with self.assertRaises(ValueError):
+            cx.summarize_tenant({"first_full_day": 9, "days": [row, row]}, 9, 10)
+
+    def test_tenant_https_request_refuses_to_follow_a_redirect(self):
+        with mock.patch.object(cx.http.client, "HTTPSConnection") as https:
+            conn = https.return_value
+            conn.getresponse.return_value.status = 302
+            with self.assertRaises(RuntimeError):
+                cx.tenant_downloads("https://example.test", "a" * 32, "t_0000000000000001", 1, 2)
+            self.assertEqual(conn.request.call_count, 1)
+            self.assertEqual(conn.request.call_args.args,
+                             ("GET", "/_admin/usage/tenant-downloads?tenant=t_0000000000000001&first=1&last=2"))
+            conn.close.assert_called_once()
+
+
 class ReportTest(unittest.TestCase):
     def report(self, lat, status, cold=0, body=(), groups=None):
         ae = FakeAe(lat, status, list(body), cold)

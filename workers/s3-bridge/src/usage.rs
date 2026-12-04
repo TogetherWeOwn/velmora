@@ -13,9 +13,12 @@ use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_bridge::metrics::MeterTenant;
-use velmora_bridge::mgmt::contract::{ids::MAX_SAFE_INTEGER, Code};
-use velmora_bridge::mgmt::usage::{closed_before, utc_day, Meter, TrafficDay, TrafficRead};
-use velmora_bridge::{Clock, UnixMs};
+use velmora_bridge::mgmt::contract::{
+    ids::{valid_tenant_id, MAX_SAFE_INTEGER},
+    Code,
+};
+use velmora_bridge::mgmt::usage::{closed_before, utc_day, Meter, TrafficDay, TrafficRead, DAY_MS};
+use velmora_bridge::{Catalog, Clock, RespBody, S3Response, UnixMs};
 use worker::wasm_bindgen::JsValue;
 use worker::{Context, Env, Method, Request, RequestInit, Response, Result, State};
 
@@ -24,6 +27,9 @@ use crate::gate::GATE_BINDING;
 
 pub const PATH: &str = "/tenant-usage";
 pub const COVERAGE_PATH: &str = "/tenant-usage-coverage";
+pub const DOWNLOADS_PATH: &str = "/tenant-usage-downloads";
+pub const COVERAGE_READ_PATH: &str = "/tenant-usage-coverage-read";
+pub const ADMIN_DOWNLOADS_PATH: &str = "/_admin/usage/tenant-downloads";
 const URL: &str = "https://tenant-usage.invalid/tenant-usage";
 const FLUSH_MS: i64 = 1_000;
 /// Allow another request to replace a timer if its invocation stopped
@@ -32,6 +38,113 @@ const REPLACE_TIMER_MS: i64 = 5_000;
 const STORAGE_LIMIT: &str = "TENANT_STORAGE_LIMIT_BYTES";
 const COVERAGE_URL: &str = "https://tenant-usage.invalid/tenant-usage-coverage";
 const COVERAGE_OWNER: &str = "coverage";
+const DOWNLOAD_MAX_DAYS: i64 = 90;
+
+#[derive(Clone, Copy)]
+struct DayWindow {
+    first: i64,
+    last: i64,
+}
+
+fn download_query(query: &str, now: UnixMs) -> Option<(Option<String>, DayWindow)> {
+    if query.len() > 128 {
+        return None;
+    }
+    let (mut tenant, mut first, mut last) = (None, None, None);
+    for (name, value) in worker::url::form_urlencoded::parse(query.as_bytes()) {
+        match name.as_ref() {
+            "tenant" if tenant.is_none() && valid_tenant_id(&value) => {
+                tenant = Some(value.into_owned());
+            }
+            "first" if first.is_none() => first = Some(value.parse::<i64>().ok()?),
+            "last" if last.is_none() => last = Some(value.parse::<i64>().ok()?),
+            _ => return None,
+        }
+    }
+    let (first, last) = (first?, last?);
+    (first >= 0 && last >= first && last < closed_before(now) && last - first < DOWNLOAD_MAX_DAYS)
+        .then_some((tenant, DayWindow { first, last }))
+}
+
+#[derive(Deserialize, Serialize)]
+struct DownloadDay {
+    day: i64,
+    downloaded_bytes: String,
+    late_downloaded_bytes: String,
+}
+
+#[derive(Serialize)]
+struct DownloadReport {
+    first_full_day: Option<i64>,
+    days: Vec<DownloadDay>,
+}
+
+/// Called only after the normal admin ingress check. The dashboard's
+/// read token does not have access to individual tenant totals.
+pub async fn admin_downloads(
+    env: &Env,
+    catalog: &impl Catalog,
+    method: &velmora_bridge::Method,
+    query: &str,
+) -> S3Response {
+    use S3Response as S3;
+    let unavailable = || S3::error(503, "ServiceUnavailable", "Usage readback unavailable.");
+    if *method != velmora_bridge::Method::Get {
+        return S3::error(405, "MethodNotAllowed", "Wrong method for this route.");
+    }
+    let Some((Some(tenant), window)) = download_query(query, WorkerClock.now()) else {
+        return S3::error(
+            400,
+            "InvalidArgument",
+            "Supply a tenant and a closed UTC day range.",
+        );
+    };
+    let tenant = match catalog.tenant_get(&tenant).await {
+        Ok(Some(tenant)) => tenant,
+        Ok(None) => return S3::error(404, "NotFound", "Tenant not found."),
+        Err(_) => return unavailable(),
+    };
+    let response = async {
+        let url = format!("https://tenant-usage.invalid{COVERAGE_READ_PATH}");
+        let coverage: Option<i64> = readback_json(env, COVERAGE_OWNER, &url).await?;
+        let created = utc_day(tenant.created_at);
+        let first_full_day = coverage
+            .map(|day| day.max(created + i64::from(tenant.created_at.0.rem_euclid(DAY_MS) != 0)));
+        let mut days = Vec::new();
+        if let Some(first) = first_full_day
+            .map(|day| day.max(window.first))
+            .filter(|&day| day <= window.last)
+        {
+            let url = format!(
+                "https://tenant-usage.invalid{DOWNLOADS_PATH}?first={first}&last={}",
+                window.last
+            );
+            days = readback_json(env, &tenant.id, &url).await?;
+        }
+        let body = serde_json::to_vec(&DownloadReport {
+            first_full_day,
+            days,
+        })?;
+        Ok::<_, worker::Error>(S3 {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: RespBody::Bytes(body),
+        })
+    };
+    response.await.unwrap_or_else(|_| unavailable())
+}
+
+async fn readback_json<T: serde::de::DeserializeOwned>(
+    env: &Env,
+    owner: &str,
+    url: &str,
+) -> Result<T> {
+    let mut response = stub(env, owner)?.fetch_with_str(url).await?;
+    if response.status_code() != 200 {
+        return Err("usage readback".into());
+    }
+    response.json().await
+}
 
 #[derive(Default)]
 struct Traffic {
@@ -273,6 +386,62 @@ const SAVE_COVERAGE: &str =
     "INSERT INTO traffic_coverage (id, first_day) VALUES (1, ?1) ON CONFLICT(id) DO NOTHING";
 const READ_COVERAGE: &str = "SELECT first_day FROM traffic_coverage WHERE id = 1";
 
+const HAS_COVERAGE: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'traffic_coverage' AND type = 'table') AS present";
+const HAS_TRAFFIC: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'traffic_day' AND type = 'table') AS present";
+// SQLite integers can exceed the exact integer range of a JavaScript
+// number. Preserve the two byte counts as decimal strings.
+const READ_DOWNLOADS: &str = "SELECT day, CAST(downloaded_bytes AS TEXT) AS downloaded_bytes,
+    CAST(late_downloaded_bytes AS TEXT) AS late_downloaded_bytes
+    FROM traffic_day WHERE day BETWEEN ?1 AND ?2 ORDER BY day";
+
+#[derive(Deserialize)]
+struct TablePresent {
+    present: u32,
+}
+
+pub fn serve_coverage_read(state: &State, req: &Request) -> Result<Response> {
+    if req.method() != Method::Get {
+        return Response::error("usage method", 405);
+    }
+    let storage = state.storage().sql();
+    let present: TablePresent = storage.exec(HAS_COVERAGE, None)?.one()?;
+    let coverage = if present.present == 0 {
+        None
+    } else {
+        storage
+            .exec(READ_COVERAGE, None)?
+            .to_array::<Coverage>()?
+            .first()
+            .map(|row| row.first_day)
+    };
+    Response::from_json(&coverage)
+}
+
+pub fn serve_downloads(state: &State, req: &Request) -> Result<Response> {
+    if req.method() != Method::Get {
+        return Response::error("usage method", 405);
+    }
+    let url = worker::Url::parse(&req.inner().url())?;
+    let Some((None, window)) = download_query(url.query().unwrap_or(""), WorkerClock.now()) else {
+        return Response::error("usage bounds", 400);
+    };
+    let storage = state.storage().sql();
+    let present: TablePresent = storage.exec(HAS_TRAFFIC, None)?.one()?;
+    let days = if present.present == 0 {
+        Vec::new()
+    } else {
+        storage
+            .exec(
+                READ_DOWNLOADS,
+                vec![window.first.into(), window.last.into()],
+            )?
+            .to_array::<DownloadDay>()?
+    };
+    Response::from_json(&days)
+}
+
 #[derive(Deserialize)]
 struct Coverage {
     first_day: i64,
@@ -458,6 +627,77 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
 mod tests {
     use super::*;
     use rusqlite::{params, Connection};
+
+    #[test]
+    fn download_readback_queries_work_with_writes_disabled() {
+        let store = Connection::open_in_memory().unwrap();
+        let present = |sql| {
+            store
+                .query_row(sql, [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        };
+        assert!(!present(HAS_COVERAGE));
+        assert!(!present(HAS_TRAFFIC));
+        store.execute_batch(COVERAGE_SCHEMA).unwrap();
+        store.execute(SAVE_COVERAGE, [7]).unwrap();
+        store.execute_batch(SCHEMA).unwrap();
+        store.execute(SAVE_CLOSE, [8]).unwrap();
+        store
+            .execute(INSERT_BATCH, params![7, "on time", 23, 1, 0])
+            .unwrap();
+        store
+            .execute(INSERT_BATCH, params![7, "late", 13, 1, 1])
+            .unwrap();
+        store
+            .execute(
+                INSERT_BATCH,
+                params![8, "wide", 9_007_199_254_740_993_i64, 1, 0],
+            )
+            .unwrap();
+        store.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(present(HAS_COVERAGE));
+        assert!(present(HAS_TRAFFIC));
+        assert_eq!(
+            store
+                .query_row(READ_COVERAGE, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        let mut query = store.prepare(READ_DOWNLOADS).unwrap();
+        let counts = query
+            .query_map([7, 8], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            counts,
+            [
+                (7, "23".into(), "13".into()),
+                (8, "9007199254740993".into(), "0".into())
+            ]
+        );
+        assert_eq!(
+            store
+                .query_row(READ_CLOSE, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            8
+        );
+    }
+
+    #[test]
+    fn download_readback_bounds_closed_days_and_rejects_duplicate_parameters() {
+        let now = UnixMs(200 * DAY_MS + 60_000);
+        assert!(download_query("first=110&last=199", now).is_some());
+        assert!(download_query("first=109&last=199", now).is_none());
+        assert!(download_query("first=199&last=200", now).is_none());
+        assert!(download_query("first=190&first=191&last=199", now).is_none());
+    }
 
     #[test]
     fn later_deploys_keep_the_first_full_covered_day() {
