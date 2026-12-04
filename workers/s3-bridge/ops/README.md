@@ -3013,6 +3013,16 @@ these dedicated to staging. The database is bound read-only in the Worker.
 The queues have no consumers. The Worker has no cron, production service
 bindings or Usenet credentials.
 
+Run compatibility checks that deliberately elicit a 5xx on an isolated
+staging Worker with synthetic data. This includes capability probes that
+expect `501 NotImplemented` for disabled bucket versioning, Object Lock,
+or unsupported checksum options. For signed probes, use a disposable
+staging catalogue and scoped test key.
+
+Use production smoke to verify supported operations and expected access
+controls. A deliberate 501 on the public endpoint counts against the
+customer error target even when it comes from a disposable test bucket.
+
 ## Deferred part stamps
 
 `DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
