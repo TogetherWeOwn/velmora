@@ -2344,32 +2344,48 @@ async fn cold_body_waits_for_reader() {
 /// each cache write ends before the next extent is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_without_room_beside_the_cache_write_reads_one_extent_at_a_time() {
-    let cold = cold_rig().await;
-    let rig = &cold.rig;
-    let parts = [
-        pattern(80, 300_000),
-        pattern(81, 300_000),
-        pattern(82, 300_000),
-    ];
-    let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
-    let step = extents
-        .iter()
-        .map(|e| velmora_bridge::fetch::cold_step_bytes(e.cipher_size, rig.bridge.cfg.cold_sockets))
-        .max()
-        .unwrap();
-    let held = rig
-        .bridge
-        .budget
-        .try_charge(rig.bridge.cfg.inflight_budget_bytes - step)
-        .unwrap();
-
-    let resp = get(rig, &cold.signer, "multi", &[]).await;
-    resp.expect(200);
-    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
-    assert!(resp.body == parts.concat());
-    assert!(extents.iter().all(|e| cached(rig, e)));
-    drop(held);
-    assert_eq!(rig.bridge.budget.in_use(), 0);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(80, 300_000),
+                pattern(81, 300_000),
+                pattern(82, 300_000),
+                pattern(83, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+            let step = extents
+                .iter()
+                .map(|e| {
+                    velmora_bridge::fetch::cold_step_bytes(
+                        e.cipher_size,
+                        rig.bridge.cfg.cold_sockets,
+                    )
+                })
+                .max()
+                .unwrap();
+            let budget = &rig.bridge.budget;
+            let held = budget.try_charge(budget.capacity() - step).unwrap();
+            let third_requested = track_extent_reads(rig, &extents[2]).await;
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let mut body = open_cold_stream(&cold).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the second fill is held", || cache.held.get()).await;
+            assert_eq!(third_requested.get(), 0);
+            *cache.hold_put_prefix.borrow_mut() = None;
+            for part in &parts[1..] {
+                assert_eq!(&body.next().await.unwrap().unwrap(), part);
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(third_requested.get(), 1);
+            assert!(extents.iter().all(|e| cached(rig, e)));
+            drop(held);
+            assert_eq!(budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2388,45 +2404,33 @@ async fn a_prefetched_fill_overlaps_the_following_fetch_when_the_reader_is_ready
             for extent in &extents {
                 count_copies(rig, extent, false, false).await;
             }
-            let third = rig
-                .bridge
-                .catalog
-                .stored_plan(&extents[2].id)
-                .await
-                .unwrap()
-                .rows
-                .remove(0)
-                .message_id;
-            let third_requested = Rc::new(Cell::new(false));
-            nntp_support::before_body({
-                let requested = Rc::clone(&third_requested);
-                move |_, id| {
-                    if id.trim_matches(['<', '>']) == third.trim_matches(['<', '>']) {
-                        requested.set(true);
-                    }
-                    None
-                }
-            });
+            let third_requested = track_extent_reads(rig, &extents[2]).await;
             let cache = &rig.bridge.cache;
             *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
             let puts = cache.puts.borrow().len();
             let previous: Vec<_> = extents.iter().map(|extent| r2_ops(rig, extent)).collect();
 
+            let mut body = open_cold_stream(&cold).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the second fill is held", || cache.held.get()).await;
+            assert_eq!(third_requested.get(), 0, "the reader is still busy");
             let expect_overlap = async {
-                eventually("the second fill is held", || cache.held.get()).await;
                 eventually("the third extent is fetched beside the second fill", || {
-                    third_requested.get()
+                    third_requested.get() > 0
                 })
                 .await;
                 assert!(!cached(rig, &extents[1]));
                 assert!(!cached(rig, &extents[2]));
-                assert!(rig.bridge.budget.in_use() <= rig.bridge.budget.capacity());
                 *cache.hold_put_prefix.borrow_mut() = None;
             };
-            let (response, ()) =
-                futures_util::future::join(get(rig, &cold.signer, "multi", &[]), expect_overlap)
-                    .await;
-            assert!(response.expect(200).body == parts.concat());
+            let read_rest = async {
+                for part in &parts[1..] {
+                    assert_eq!(&body.next().await.unwrap().unwrap(), part);
+                }
+                assert!(body.next().await.is_none());
+            };
+            futures_util::future::join(read_rest, expect_overlap).await;
+            assert_eq!(third_requested.get(), 1);
             assert_eq!(cache.puts.borrow().len(), puts + extents.len());
             for (extent, (cache_before, safety_before, _)) in extents.iter().zip(previous) {
                 let (cache_after, safety_after, _) = r2_ops(rig, extent);
@@ -2436,6 +2440,174 @@ async fn a_prefetched_fill_overlaps_the_following_fetch_when_the_reader_is_ready
                 );
             }
             assert_eq!(rig.bridge.budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
+/// Count the BODYs for an extent small enough to occupy one article.
+async fn track_extent_reads(rig: &Rig<TcpConnector>, extent: &ExtentRow) -> Rc<Cell<u32>> {
+    let plan = rig.bridge.catalog.stored_plan(&extent.id).await.unwrap();
+    assert_eq!(plan.rows.len(), 1);
+    let message_id = plan.rows[0].message_id.trim_matches(['<', '>']).to_owned();
+    let reads = Rc::new(Cell::new(0));
+    nntp_support::before_body({
+        let reads = Rc::clone(&reads);
+        move |_, id| {
+            if id.trim_matches(['<', '>']) == message_id {
+                reads.set(reads.get() + 1);
+            }
+            None
+        }
+    });
+    reads
+}
+
+async fn open_cold_stream(
+    cold: &Cold,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>>> + Unpin {
+    let rig = &cold.rig;
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "multi"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let response = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+    assert_eq!(response.status, 200);
+    let RespBody::Stream(body) = response.body else {
+        panic!("a GET body is a stream");
+    };
+    body
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adjacent_pieces_of_the_same_extent_share_one_cold_fetch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(104, 300_000),
+                pattern(105, 300_000),
+                pattern(106, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[0], &[]).await;
+            count_copies(rig, &extents[0], false, true).await;
+            count_copies(rig, &extents[1], false, false).await;
+            // Both later pieces name the second extent at distinct offsets.
+            rig.bridge
+                .catalog
+                .sql
+                .inner
+                .fixture_exec(
+                    "UPDATE generation_extents SET extent_id = ?1 WHERE extent_id = ?2",
+                    &[
+                        SqlValue::Text(extents[1].id.as_str().into()),
+                        SqlValue::Text(extents[2].id.as_str().into()),
+                    ],
+                )
+                .await
+                .unwrap();
+            let reads = track_extent_reads(rig, &extents[1]).await;
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let mut body = open_cold_stream(&cold).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the shared extent is being filled", || cache.held.get()).await;
+            *cache.hold_put_prefix.borrow_mut() = None;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[1]);
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[1]);
+            assert!(body.next().await.is_none());
+            assert_eq!(reads.get(), 1);
+            assert_eq!(rig.bridge.budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_read_ahead_is_cached_on_a_client_stall() {
+    prefetch_survives_current_interruption(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_read_ahead_is_kept_when_the_current_fill_recovers() {
+    prefetch_survives_current_interruption(false).await;
+}
+
+async fn prefetch_survives_current_interruption(stall: bool) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let expire = Rc::new(tokio::sync::Notify::new());
+            let real = real_sleeper();
+            let sleeper: Sleeper = {
+                let expire = Rc::clone(&expire);
+                Rc::new(move |ms| {
+                    if ms == PIECE_WAIT_MS {
+                        let expire = Rc::clone(&expire);
+                        Box::pin(async move { expire.notified().await })
+                    } else {
+                        real(ms)
+                    }
+                })
+            };
+            let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(67, 300_000),
+                pattern(68, 300_000),
+                pattern(69, 300_000),
+                pattern(70, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[0, 1], &[]).await;
+            count_copies(rig, &extents[0], false, true).await;
+            for extent in &extents[1..] {
+                count_copies(rig, extent, false, false).await;
+            }
+            let third_reads = track_extent_reads(rig, &extents[2]).await;
+            let cache = &rig.bridge.cache;
+            let second_key = extents[1].id.cache_key();
+            let budget = &rig.bridge.budget;
+            // Hold the second PUT until the third has fetched its input.
+            *cache.hold_put_prefix.borrow_mut() = Some(second_key);
+            let mut body = open_cold_stream(&cold).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            let fill_bytes = 2 * (extents[1].cipher_size + extents[2].cipher_size);
+            eventually("two fills are charged and the third is unsent", || {
+                cache.held.get() && third_reads.get() == 1 && budget.in_use() == fill_bytes
+            })
+            .await;
+            assert!(!cached(rig, &extents[2]));
+            let (_, safety_before, _) = r2_ops(rig, &extents[1]);
+            if !stall {
+                // The second write succeeds, but its readback fails.
+                // The relay can still serve it from the skipped safety copy.
+                cache.fail_next_get.set(true);
+            }
+            *cache.hold_put_prefix.borrow_mut() = None;
+            if stall {
+                eventually("the second piece waits for the reader", || {
+                    budget.in_use() == parts[1].len() as u64 + 2 * extents[2].cipher_size
+                })
+                .await;
+                expire.notify_one();
+                eventually("the third fill settles and releases its charge", || {
+                    cached(rig, &extents[2]) && budget.in_use() == 0 && rig.bridge.nntp.live() == 0
+                })
+                .await;
+            }
+            for part in &parts[1..] {
+                assert_eq!(&body.next().await.unwrap().unwrap(), part);
+            }
+            assert!(body.next().await.is_none());
+            if !stall {
+                assert_eq!(r2_ops(rig, &extents[1]).1, safety_before + 1);
+            }
+            assert_eq!(third_reads.get(), 1);
+            assert_eq!(budget.in_use(), 0);
             assert_eq!(rig.bridge.nntp.live(), 0);
         })
         .await;

@@ -1033,7 +1033,7 @@ type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
-    /// Read from Usenet and ready to serve.
+    /// Read from Usenet and ready to serve, including after a settled fill.
     Cold((Vec<u8>, Charge)),
     Fill(LocalBoxFuture<'a, Item>),
 }
@@ -1290,6 +1290,7 @@ async fn relay<C, B, N, J, K, T>(
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
                 cold.prepare(&bucket, piece, first).await
             };
+            let mut following = None;
             let (item, from_usenet) = match prepared {
                 Ok(Prepared::Warm(held)) => (Ok(held), false),
                 Ok(Prepared::Cold(held)) => (Ok(held), true),
@@ -1320,7 +1321,8 @@ async fn relay<C, B, N, J, K, T>(
                                     eager = false;
                                     continue;
                                 }
-                                PairResult::Failed(error) => {
+                                PairResult::Failed(error, next) => {
+                                    following = next;
                                     (cold.after_fill(&bucket, piece, error).await, true)
                                 }
                             }
@@ -1341,6 +1343,9 @@ async fn relay<C, B, N, J, K, T>(
             let item = (item, hit_bytes);
             // Release the provider slots before the last item or an error.
             // The client may stop reading the body after either.
+            if failed {
+                drop(following.take());
+            }
             if at == last || failed {
                 cold.hang_up().await;
             }
@@ -1355,6 +1360,7 @@ async fn relay<C, B, N, J, K, T>(
                     let sent = out.send_within(item, sleep(PIECE_WAIT_MS));
                     let sent = Spent::time(&bridge.clock, &spent.send, sent);
                     if !cold.wait(sent).await {
+                        cold.finish_prefetch(following).await;
                         download::stalled_piece();
                         eager = false;
                         continue;
@@ -1392,6 +1398,7 @@ async fn relay<C, B, N, J, K, T>(
             if failed {
                 return;
             }
+            prefetched = following;
             break;
         }
     }
@@ -1405,7 +1412,7 @@ struct Prefetched<'a> {
 enum PairResult<'a> {
     Sent(Option<Prefetched<'a>>),
     Stalled,
-    Failed(ReadFail),
+    Failed(ReadFail, Option<Prefetched<'a>>),
 }
 
 struct ReadAhead<'a> {
@@ -1478,7 +1485,7 @@ where
             }
             Either::Left((Ok(true), _)) => return PairResult::Sent(None),
             Either::Left((Ok(false), _)) => return PairResult::Stalled,
-            Either::Left((Err(error), _)) => return PairResult::Failed(error),
+            Either::Left((Err(error), _)) => return PairResult::Failed(error, None),
             Either::Right((prepared, _)) => prepared,
         }
     };
@@ -1486,8 +1493,11 @@ where
     // preceding piece finishes its fill and waits for the client.
     match cold.wait(current).await {
         Ok(true) => PairResult::Sent(prepared),
-        Ok(false) => PairResult::Stalled,
-        Err(error) => PairResult::Failed(error),
+        Ok(false) => {
+            cold.finish_prefetch(prepared).await;
+            PairResult::Stalled
+        }
+        Err(error) => PairResult::Failed(error, prepared),
     }
 }
 
@@ -2059,6 +2069,19 @@ where
         match self.wait(fill).await {
             Err(fail) => self.after_fill(bucket, piece, fail).await,
             done => done,
+        }
+    }
+
+    /// Give an already fetched extent its normal cache fill before
+    /// releasing its charge. A stalled body can then resume from R2
+    /// without fetching those bytes from Usenet a second time.
+    async fn finish_prefetch(&mut self, prefetched: Option<Prefetched<'_>>) {
+        if let Some(Prefetched {
+            prepared: Ok(Prepared::Fill(fill)),
+            ..
+        }) = prefetched
+        {
+            drop(self.wait(fill).await);
         }
     }
 
