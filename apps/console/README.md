@@ -24,8 +24,8 @@ only on demand.
 - `public/`: the page. It is plain HTML, CSS and JavaScript, with no build
   step.
 
-The browser only ever talks to this Worker. The Worker calls velmora
-through a service binding. It signs S3 requests with its own access key
+The browser sends console operations to this Worker. The Worker calls
+velmora through a service binding. It signs S3 requests with its own access key
 and calls the admin API with the admin token. Both are Worker secrets and
 never reach the browser.
 
@@ -39,10 +39,17 @@ never reach the browser.
 - **Same origin only.** Mutations need an `Origin` equal to the page's own
   origin, and JSON routes need a JSON content type. There are no CORS
   headers at all.
-- **CSP.** The page gets a strict CSP (`default-src 'none'`, scripts and
-  styles from `'self'` only, `frame-ancestors 'none'`).
+- **CSP.** The page gets a strict CSP (`default-src 'none'` and
+  `frame-ancestors 'none'`). When Web Analytics is configured, authenticated
+  HTML allows the Cloudflare beacon script and its collector endpoint.
 - **Downloads.** Downloads are always attachments, with a sandbox CSP, so
   object bytes never run as this origin.
+
+The console links to the [Kofra analytics privacy notice](https://kofra.app/legal/privacy).
+The manual Cloudflare Web Analytics beacon measures page loads and performance.
+It uses a no-referrer policy and disables SPA tracking, so moving between folders
+does not count as a page view. The beacon strips query strings and fragments
+from reported page URLs.
 
 ## Buckets and the console key
 
@@ -92,7 +99,10 @@ paths and S3 subrequest paths, including object keys.
    protected staging evidence, the currently active version for rollback,
    and independent production release approval.
 2. Set `CONSOLE_RELEASE_SHA` in the protected, main-only `production`
-   GitHub environment to the approved current main SHA. Provision a
+   GitHub environment to the approved current main SHA. Store the manual
+   Cloudflare Web Analytics site token for the console hostname as
+   `VELMORA_WEB_ANALYTICS_TOKEN` in that environment. Keep automatic
+   injection disabled for the site so it serves one beacon. Provision a
    short-lived Access session for a console smoke identity in the
    environment secret `CONSOLE_SMOKE_ACCESS_JWT`, using that session's
    `CF_Authorization` cookie value. Dispatch
@@ -109,8 +119,9 @@ domain behind Access. Its Access settings, S3 host and credentials
 (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned
 on that Worker. Production promotion preserves those bindings. The smoke
 checks the anonymous Access redirect, an authenticated session response,
-and an authenticated static asset before and after deployment. It does
-not issue an S3 operation. Workers Logs and Traces are disabled in both
+and an authenticated static asset before and after deployment. After
+promotion it also checks the beacon binding, HTML and CSP. It does not
+issue an S3 operation. Workers Logs and Traces are disabled in both
 environments.
 
 ## Tests
