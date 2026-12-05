@@ -122,12 +122,13 @@ The first release that carries the service-token check runs while the active
 version cannot yet accept the token. Create the Access service token, its
 Service Auth rule and the Worker variable first, merge, then store the two
 secrets and run the `deploy-production` workflow manually on main with
-`bootstrap_smoke` on. That run skips the token path in the pre-upload and
-rollback smokes only; the promoted version is always smoked with the token.
+`bootstrap_smoke` on. That run leaves the pre-upload and rollback smoke at the
+unauthenticated Access redirect; the promoted version is always smoked with the
+token. Never use `bootstrap_smoke` again after that release.
 
 The smoke token is a machine identity with one exact-app Service Auth rule
 on the production console's Access application; the human policy is
-untouched. The console accepts its `common_name` (the client id) only when
+untouched. The Access app must carry no mTLS rule. The console accepts its `common_name` (the client id, with JWT `type` `app`) only when
 `SMOKE_ACCESS_CLIENT_ID` names it, and then only for `GET`/`HEAD` of the page,
 its static assets, `/api/session` and `/api/buckets`. Every other route,
 and every write, answers `403`. To retire it, delete the Service Auth rule and

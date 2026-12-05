@@ -4,7 +4,7 @@ from email.message import Message
 import unittest
 from unittest import mock
 
-from deploy import APP, access_cookie, staging_config
+from deploy import APP, SMOKE_SECRETS, access_cookie, child_environment, staging_config
 
 
 class StagingConfigTests(unittest.TestCase):
@@ -52,3 +52,11 @@ class SmokeCookieTests(unittest.TestCase):
         for result in (response(403), response(302), response(200), response(200, "other=1; Path=/"),
                        response(200, "CF_Authorization=not-a-jwt; Path=/")):
             self.assertIsNone(self.exchange(result)[0])
+
+
+class ChildEnvironmentTests(unittest.TestCase):
+    def test_the_smoke_service_token_never_reaches_a_child_process(self):
+        env = {name: "x" * 24 for name in SMOKE_SECRETS} | {"PATH": "/usr/bin", "CLOUDFLARE_API_TOKEN": "t"}
+        with mock.patch.dict("os.environ", env, clear=True):
+            child = child_environment()
+        self.assertEqual(sorted(child), ["CLOUDFLARE_API_TOKEN", "PATH"])

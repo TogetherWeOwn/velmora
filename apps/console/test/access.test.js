@@ -213,3 +213,9 @@ test("a service token still needs a valid signature, audience and expiry", async
   await denied(smokeVerifier()(await issuer.token({ ...claims, exp: NOW / 1000 - 120 })), "expired");
   await denied(smokeVerifier()(await (await makeIssuer("k1")).token(claims)), "signature");
 });
+
+test("an email-less token that is not an app service token is refused even with a matching common_name", async () => {
+  for (const type of [undefined, "mtls", "user"]) {
+    await denied(smokeVerifier()(await issuer.token({ email: undefined, common_name: SMOKE_ID, type })), "email");
+  }
+});
