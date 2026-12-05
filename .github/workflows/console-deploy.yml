@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 15
     environment: production
     permissions:
-      actions: read # Verify CI and Gitleaks results for the staged SHA.
+      actions: read # Verify the CI run and its Gitleaks job for the staged SHA.
       contents: read # Check out the staged commit.
     env:
       WRANGLER_SEND_METRICS: "false"
@@ -71,12 +71,13 @@ jobs:
             echo "::error::Production requires the dispatched and authorized SHAs to match the staged commit."
             exit 1
           fi
-          for workflow in ci.yml gitleaks.yml; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
-              -f branch=main -f event=push -f head_sha="$GITHUB_SHA" --method GET \
-              | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
-                  .head_sha == $sha and .conclusion == "success"' >/dev/null
-          done
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" --method GET \
+            | jq -er --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
+                select(.head_sha == $sha and .conclusion == "success") | .id')
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100&filter=latest" \
+            | jq -e --arg sha "$GITHUB_SHA" 'any(.[].jobs[];
+                .name == "gitleaks" and .head_sha == $sha and .conclusion == "success")' >/dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
