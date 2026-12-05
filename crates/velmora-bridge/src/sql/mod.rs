@@ -472,6 +472,13 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
         auth::authority(self, akid, bucket).await
     }
+    async fn write_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+    ) -> Result<(crate::ports::Authority, bool)> {
+        auth::write_authority(self, akid, bucket).await
+    }
     async fn read_lookup(
         &self,
         akid: &str,

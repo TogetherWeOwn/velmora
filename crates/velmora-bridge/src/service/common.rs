@@ -361,6 +361,10 @@ pub(super) struct Authed {
     pub verified: VerifiedRequest,
     /// The addressed bucket; `None` only for the service root.
     pub bucket: Option<Bucket>,
+    /// Whether a replay of the recovery records is under way, as read
+    /// with the authority of a write ([`authenticate_write_observed`]).
+    /// `None`: not read ([`restore_gate_authed`] then asks).
+    pub replaying: Option<bool>,
 }
 
 impl Authed {
@@ -617,6 +621,26 @@ where
     authenticate_read_observed(bridge, req, None, observed).await
 }
 
+/// [`authenticate_observed`] of a request that writes: the replay flag
+/// ([`Catalog::restore_pending`]) is read in the same catalogue statement
+/// as the authority and kept in [`Authed::replaying`], for
+/// [`restore_gate_authed`].
+pub(super) async fn authenticate_write_observed<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    observed: &mut RequestObservation,
+) -> Result<Authed, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    authenticate_ask(bridge, req, None, true, observed).await
+}
+
 /// What a GET or HEAD reads beside its authority ([`authenticate_read_observed`]).
 pub(super) struct ReadAsk {
     /// HEAD: no extents.
@@ -647,8 +671,27 @@ where
     K: Kek,
     T: Clock,
 {
+    authenticate_ask(bridge, req, read, false, observed).await
+}
+
+/// Authenticates `req`, with what `read` or `write` asks beside it.
+async fn authenticate_ask<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    read: Option<&mut ReadAsk>,
+    write: bool,
+    observed: &mut RequestObservation,
+) -> Result<Authed, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault, read).await;
+    let authed = authenticate_inner(bridge, req, &fault, read, write).await;
     match &authed {
         Ok(auth) => observed.record_principal(&auth.verified.principal),
         Err(_) => match fault.get() {
@@ -678,6 +721,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
     read: Option<&mut ReadAsk>,
+    write: bool,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -740,6 +784,7 @@ where
     };
     let mut bucket = None;
     let mut verified_row = None;
+    let mut replaying = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
@@ -824,6 +869,17 @@ where
                     read.found = found.live;
                     found.authority
                 }
+                // A write reads the replay flag with its authority. It is
+                // judged only once the request is ([`restore_gate_authed`]).
+                _ if write => {
+                    let (found, flag) = bridge
+                        .catalog
+                        .write_authority(&authority.akid, &target.bucket)
+                        .await
+                        .map_err(|e| noted(fault, e))?;
+                    replaying = Some(flag);
+                    found
+                }
                 _ => bridge
                     .catalog
                     .authority(&authority.akid, &target.bucket)
@@ -888,6 +944,7 @@ where
         headers,
         verified,
         bucket,
+        replaying,
     })
 }
 
@@ -1323,6 +1380,31 @@ pub(super) async fn restore_gate_observed<
             observed.mark_error(Stage::Lookup, &error);
             Err(catalog_error(error))
         }
+    }
+}
+
+/// [`restore_gate_observed`] for a request authenticated by
+/// [`authenticate_write_observed`]: the flag read with its authority
+/// answers, with no catalogue read of its own.
+pub(super) async fn restore_gate_authed<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    authed: &Authed,
+    observed: &mut RequestObservation,
+) -> Result<(), S3Response> {
+    match authed.replaying {
+        Some(false) => Ok(()),
+        Some(true) => {
+            observed.mark_fault(Stage::Other, Fault::named("RestorePending"));
+            Err(writes_refused())
+        }
+        None => restore_gate_observed(bridge, observed).await,
     }
 }
 
