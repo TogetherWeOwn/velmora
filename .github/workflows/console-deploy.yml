@@ -7,6 +7,10 @@ on:
         description: Reviewed and authorized main SHA for promotion. Leave empty for staging only.
         type: string
         required: false
+      bootstrap_smoke:
+        description: Only for the first release that carries the service-token check, while the active version cannot accept it. Skips the token path in the pre-upload and rollback smoke; the promoted version is always smoked with the token.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,7 +90,9 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CONSOLE_SMOKE_ACCESS_JWT: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT }}
+          CONSOLE_SMOKE_ACCESS_CLIENT_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_ID }}
+          CONSOLE_SMOKE_ACCESS_CLIENT_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_SECRET }}
+          CONSOLE_SMOKE_BOOTSTRAP: ${{ inputs.bootstrap_smoke && '1' || '' }}
         run: |
           set -euo pipefail
           tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)

@@ -6,7 +6,7 @@
 // calls the admin API itself, through the service binding `S3`; the S3
 // secret and the admin token never leave it.
 
-import { AccessDenied, createAccessVerifier, parseEmails } from "./access.js";
+import { AccessDenied, createAccessVerifier, parseClientIds, parseEmails } from "./access.js";
 import { UpstreamError, createClient } from "./s3.js";
 import { observeConsole } from "./telemetry.js";
 
@@ -431,16 +431,18 @@ function verifierFor(env, deps) {
       teamDomain: env.ACCESS_TEAM_DOMAIN,
       aud: env.ACCESS_AUD,
       allowedEmails: parseEmails(env.ALLOWED_EMAILS),
+      smokeClientIds: parseClientIds(env.SMOKE_ACCESS_CLIENT_ID),
       fetchCerts: deps.fetchCerts,
       now: deps.now,
     });
   }
-  const sig = `${env.ACCESS_TEAM_DOMAIN}|${env.ACCESS_AUD}|${env.ALLOWED_EMAILS}`;
+  const sig = `${env.ACCESS_TEAM_DOMAIN}|${env.ACCESS_AUD}|${env.ALLOWED_EMAILS}|${env.SMOKE_ACCESS_CLIENT_ID}`;
   if (!cachedVerifier || cachedFor !== sig) {
     cachedVerifier = createAccessVerifier({
       teamDomain: env.ACCESS_TEAM_DOMAIN,
       aud: env.ACCESS_AUD,
       allowedEmails: parseEmails(env.ALLOWED_EMAILS),
+      smokeClientIds: parseClientIds(env.SMOKE_ACCESS_CLIENT_ID),
     });
     cachedFor = sig;
   }
@@ -451,6 +453,12 @@ function configured(env) {
   return Boolean(
     env.S3 && env.S3_HOST && env.S3_ACCESS_KEY_ID && env.S3_SECRET_ACCESS_KEY && env.ADMIN_TOKEN && env.ASSETS,
   );
+}
+
+function smokeRouteAllowed(request, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  if (url.pathname === "/api/session" || url.pathname === "/api/buckets") return true;
+  return !url.pathname.startsWith("/api");
 }
 
 /** The whole request path; `deps` lets tests swap the clock and certs. */
@@ -470,6 +478,14 @@ export async function handle(request, env, deps = {}, observation) {
 
   const url = new URL(request.url);
   if (!sameOrigin(request)) return error(403, "CrossOrigin", "Cross-origin request refused.");
+
+  // A smoke service token reads the page, its static assets, the session
+  // probe and the bucket list. It never reaches any other API route, and
+  // never writes.
+  if (claims.smokeToken && !smokeRouteAllowed(request, url)) {
+    console.log(JSON.stringify({ event: "smoke-route-denied" }));
+    return forbidden();
+  }
 
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
     const s3 = createClient({
