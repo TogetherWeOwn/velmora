@@ -63,11 +63,12 @@ async fn a_put_that_fails_logs_its_stage_variant_and_code() {
     assert_eq!(fields(&line), "stage=auth err=Sql code=sql_other");
     sql.fail_matching.borrow_mut().take();
 
-    // The restore gate.
+    // The restore gate: its flag is read in the statement of the
+    // authority, so a failed read of it fails authentication.
     *sql.fail_matching.borrow_mut() = Some(("FROM restore_state", 0));
     let (resp, line) = logged(&rig, put()).await;
     resp.expect_error(500, "InternalError");
-    assert_eq!(fields(&line), "stage=lookup err=Sql code=sql_other");
+    assert_eq!(fields(&line), "stage=auth err=Sql code=sql_other");
     sql.fail_matching.borrow_mut().take();
 
     // The safety copy: the store failed, ...

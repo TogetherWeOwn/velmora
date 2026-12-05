@@ -64,8 +64,10 @@ async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
+    // The replay flag is read in the statement of the authority, so a
+    // failed read of it is a failure of authentication.
     *sql.fail_matching.borrow_mut() = Some(("FROM restore_state", 0));
-    observed(&rig, request(), "PUT", 500, &["lookup", "unknown"])
+    observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
