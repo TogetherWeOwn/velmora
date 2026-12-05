@@ -1,0 +1,40 @@
+name: cx-probe
+
+# A signed GET and HEAD of one small object every half hour from a
+# GitHub-hosted runner in the US East. Production S3 Worker points from
+# these carry route `probe`, which gives ops/cx_readback.py the ENAM
+# latency that tenant traffic does not. About 1,400 GETs a day (one in ten
+# gets a point). The probe only reads: nothing is created, so nothing is
+# cleaned up. See "Customer-experience probe" in workers/s3-bridge/ops/README.md.
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read # Check out the probe script.
+
+concurrency:
+  group: cx-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe production from the US East
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: workers/s3-bridge/tools/cx_probe.py
+          sparse-checkout-cone-mode: false
+      - name: Probe GET and HEAD
+        env:
+          VELMORA_S3_HOST: ${{ vars.VELMORA_S3_HOST }}
+          CX_PROBE_KEY_ID: ${{ secrets.VELMORA_CX_PROBE_KEY_ID }}
+          CX_PROBE_SECRET: ${{ secrets.VELMORA_CX_PROBE_SECRET }}
+        run: python3 -I workers/s3-bridge/tools/cx_probe.py
