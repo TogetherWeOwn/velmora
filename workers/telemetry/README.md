@@ -22,3 +22,5 @@ run in the background without retries. For a release, query retained logs
 and spans on the collector and verify that synthetic markers placed in
 request paths, headers, and payloads are absent, including in provider
 metadata. Use the previous S3 and console versions for rollback.
+The collector deploy verifies the active version before replacing it and
+restores that version if the new version fails readback while still active.
