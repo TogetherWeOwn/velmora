@@ -2904,6 +2904,30 @@ To look up an ID a member quotes:
    class. Other lines from the same invocation (`cold read:`, budget lines)
    share its ray ID.
 
+## Where a PutObject spends its time
+
+A signed PutObject (not a copy, and not a body above one extent) that
+carries the request header `x-kofra-timing: 1` is answered with a
+`Server-Timing` header of whole milliseconds. It is sent on success only,
+after the request was authenticated, and it holds durations and nothing
+else. The header is not part of the signature, and a request without it
+gets no `Server-Timing`.
+
+| Hop      | What it covers                                                                           |
+| -------- | ---------------------------------------------------------------------------------------- |
+| `auth`   | the signature, the key, the bucket, its grant and the replay flag (one catalogue read)   |
+| `gate`   | the restore gate and the other checks before the body is read                            |
+| `blob`   | reading the body, sealing it and storing it in `SAFETY` (the first R2 write)             |
+| `floor`  | raising the key's floor in the catalogue (a catalogue write)                             |
+| `record` | sealing and storing the generation's recovery record in `SAFETY` (the second R2 write)   |
+| `commit` | the catalogue transaction that publishes the generation                                  |
+| `jobs`   | handing the post job to its queue                                                        |
+| `total`  | the handler, from the first hop to the answer; the edge and the network are outside it  |
+
+A hop that does no I/O reads as 0 ms: the runtime clock only moves at I/O.
+Subtract `total` from the client's wall time to see what the network and the
+edge cost.
+
 ## KEK
 
 The escrow file holds one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line

@@ -36,6 +36,7 @@ use super::common::{
     send_post_jobs, store_streamed, writes_refused,
 };
 use super::slices::{store_slices, SliceError, SliceSink};
+use super::timing::{Hops, REQUEST_HEADER};
 use crate::crypto::unwrap_bdk;
 use crate::ingress::{upload_lengths, SealedUpload, UploadLengths, UploadReadError};
 use crate::intents::WRITER_MAX_AGE_MS;
@@ -44,7 +45,7 @@ use crate::ports::{
     BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector, PublishOutcome,
     StreamMeta,
 };
-use crate::recovery::{id_after, write_generation};
+use crate::recovery::{id_after, write_generation, write_generation_laps};
 use crate::types::{
     Body, Bucket, CommitGeneration, ExtentId, ExtentRow, ExtentState, GenerationId, GenerationRow,
     GenerationState, Precondition, S3Request, S3Response, SafetyState, WriteId,
@@ -84,12 +85,20 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
+    let mut hops = Hops::begin(
+        req.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(REQUEST_HEADER)),
+        bridge.clock.now(),
+    );
     let authed = authenticate_write_observed(bridge, &req, observed).await?;
+    hops.lap("auth", bridge.clock.now());
     let (bucket, key) = authed.object()?;
     // `If-None-Match: *` or `If-Match`, held to by the batch that
     // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
+    hops.lap("gate", bridge.clock.now());
     // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
@@ -167,6 +176,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     })?;
     // Nothing of the body is held any more.
     drop(charge);
+    hops.lap("blob", bridge.clock.now());
 
     let now = bridge.clock.now();
     let mut generation_rand = [0u8; 8];
@@ -239,7 +249,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             observed,
         )
         .await?;
-        let record = write_generation(
+        let record = write_generation_laps(
             &bridge.catalog,
             &bridge.safety,
             &bridge.kek,
@@ -247,6 +257,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             bucket,
             &commit.generation,
             &commit.extents,
+            &mut |name| hops.lap(name, bridge.clock.now()),
         )
         .await
         .map_err(|error| {
@@ -260,7 +271,10 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             .inspect_err(observed.on_error(Stage::Commit))
             .map_err(catalog_error)?
         {
-            (PublishOutcome::Applied, version) => break (commit.generation.id.clone(), version),
+            (PublishOutcome::Applied, version) => {
+                hops.lap("commit", bridge.clock.now());
+                break (commit.generation.id.clone(), version);
+            }
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
             (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
@@ -306,6 +320,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     };
 
     send_post_jobs(bridge, &generation_id, vec![extent_id], commit.now).await;
+    hops.lap("jobs", bridge.clock.now());
 
     let checksum = match checksum {
         Some((algorithm, value)) => Some(
@@ -325,6 +340,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         .put_response(),
     );
     super::versioning::with_version(&mut response, &version);
+    hops.answer(&mut response, bridge.clock.now());
     Ok(response)
 }
 
