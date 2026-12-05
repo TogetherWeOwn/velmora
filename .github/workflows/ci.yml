@@ -248,7 +248,7 @@ jobs:
           persist-credentials: false
       - name: Install Rust stable
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update --component clippy
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt,clippy
           rustup default stable
       # rust-cache policy: PR and merge-queue runs restore main's cache but
       # only main saves, so per-PR copies do not evict main's entries.
@@ -262,6 +262,7 @@ jobs:
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
       # Exercise the opt-in standalone CLI here without enabling it in deployment builds.
       - run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
       # Reference PAR2 binary for the creator interop test
