@@ -61,6 +61,13 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+// Render a validated two-digit field directly into the response timestamp.
+fn push_two_digits(out: &mut String, value: u32) {
+    debug_assert!(value < 100);
+    out.push(char::from(b'0' + (value / 10) as u8));
+    out.push(char::from(b'0' + (value % 10) as u8));
+}
+
 /// A broken-down UTC time. `second` is 60 only for a parsed leap second,
 /// which counts as second 59 of its minute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,20 +160,25 @@ impl Civil {
     /// `%a, %d %b %Y %H:%M:%S GMT` (RFC 9110 IMF-fixdate).
     fn imf_fixdate(&self) -> String {
         let mut out = String::with_capacity(29);
-        let _ = write!(
-            out,
-            "{}, {:02} {} ",
-            self.weekday(),
-            self.day,
-            self.month_name()
-        );
+        out.push_str(self.weekday());
+        out.push_str(", ");
+        push_two_digits(&mut out, self.day);
+        out.push(' ');
+        out.push_str(self.month_name());
+        out.push(' ');
         self.write_year(&mut out);
-        let _ = write!(
-            out,
-            " {:02}:{:02}:{:02} GMT",
-            self.hour, self.minute, self.second
-        );
+        out.push(' ');
+        self.push_hms(&mut out);
+        out.push_str(" GMT");
         out
+    }
+
+    fn push_hms(&self, out: &mut String) {
+        push_two_digits(out, self.hour);
+        out.push(':');
+        push_two_digits(out, self.minute);
+        out.push(':');
+        push_two_digits(out, self.second);
     }
 
     /// `%a %b %e %H:%M:%S %Y` (C asctime; the day is space-padded).
@@ -198,16 +210,17 @@ pub(crate) fn iso_ms(unix_ms: i64) -> Option<String> {
     let t = Civil::from_unix(unix_ms.div_euclid(1000))?;
     let mut out = String::with_capacity(24);
     t.write_year(&mut out);
-    let _ = write!(
-        out,
-        "-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        t.month,
-        t.day,
-        t.hour,
-        t.minute,
-        t.second,
-        unix_ms.rem_euclid(1000)
-    );
+    out.push('-');
+    push_two_digits(&mut out, t.month);
+    out.push('-');
+    push_two_digits(&mut out, t.day);
+    out.push('T');
+    t.push_hms(&mut out);
+    out.push('.');
+    let ms = unix_ms.rem_euclid(1000) as u32;
+    out.push(char::from(b'0' + (ms / 100) as u8));
+    push_two_digits(&mut out, ms % 100);
+    out.push('Z');
     Some(out)
 }
 
