@@ -38,13 +38,19 @@ env:
   NEXTEST_VERSION: "0.9.152"
   NEXTEST_SHA256: "521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
 
+# Test, lint and build jobs run on Boat when the org variable CI_HEAVY_RUNNER is
+# "boat", except for pull requests from forks; otherwise on GitHub-hosted
+# runners. Off GitHub, .github/scripts/runner-tools.sh first installs what
+# GitHub's image would provide. The deploy jobs, which build or hold production
+# artifacts and secrets, and the reusable public-pr-security workflow always
+# stay on GitHub.
 jobs:
   # Keep the required check name. Scan before releasing the build matrix.
   # Only PRs are narrowed. Shared build inputs, schema, CI and unclassified
   # paths run every area, as do non-PR events and unavailable base diffs.
   changes:
     name: gitleaks
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -61,6 +67,9 @@ jobs:
           # Scan committed history, including secrets removed by a later commit.
           fetch-depth: 0
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        run: bash .github/scripts/runner-tools.sh
       - name: Install gitleaks
         env:
           GITLEAKS_VERSION: 8.30.1
@@ -239,7 +248,7 @@ jobs:
     name: rust test (native)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     # 30, not 20: after a Cargo.lock change main restores only a partial
     # cache, so `cargo test --workspace` alone takes about 16 min, and
     # the job ran out at 20 min twice on main 7eff9bf.
@@ -248,6 +257,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --component rustfmt,clippy
@@ -305,12 +319,17 @@ jobs:
     name: rust test (native, engine feature sets)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --component clippy
@@ -337,12 +356,18 @@ jobs:
     name: rust check (wasm32)
     needs: changes
     if: needs.changes.outputs.wasm == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --component clippy --target wasm32-unknown-unknown
@@ -395,7 +420,7 @@ jobs:
     name: rust test (wasm32 post-quantum TLS key exchange)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     env:
       CC_wasm32_unknown_unknown: clang-18
@@ -408,6 +433,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       # The locked Worker SDK 0.8.7 requires Rust 1.91. Check its feature graph
       # at that minimum instead of raising the default/portable core MSRV.
       - name: Install Rust 1.91 (Worker SDK minimum)
@@ -459,12 +490,17 @@ jobs:
     name: rust check (msrv)
     needs: changes
     if: needs.changes.outputs.msrv == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust 1.89 (velmora rust-version)
         run: |
           rustup toolchain install 1.89 --profile minimal --no-self-update
@@ -497,12 +533,17 @@ jobs:
     name: cargo-deny
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -547,12 +588,17 @@ jobs:
     name: bridge native tests
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --component clippy
@@ -579,7 +625,7 @@ jobs:
     name: bridge PostgreSQL tests
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 90
     env:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -601,6 +647,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Check D1 baseline migration coverage
         run: workers/s3-bridge/ops/pg-migrate.sh --check-migrations
       - name: Install Rust stable
@@ -629,7 +680,7 @@ jobs:
     name: bridge PostgreSQL differential
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 90
     env:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -651,6 +702,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -689,7 +745,7 @@ jobs:
     name: bridge PostgreSQL migrations
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       postgres:
@@ -709,6 +765,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+        run: bash .github/scripts/runner-tools.sh
       # Fresh and import-mode migrations, the D1 parity gate (--verify) and
       # the shared SQLite/PostgreSQL trigger fixture (--test), each in a
       # disposable schema of the service database.
@@ -728,7 +789,7 @@ jobs:
     name: worker build (s3-bridge)
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -740,6 +801,12 @@ jobs:
           # the size report.
           fetch-depth: 2
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --component clippy --target wasm32-unknown-unknown
@@ -880,7 +947,7 @@ jobs:
     name: worker e2e (wrangler dev, ${{ matrix.leg }})
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -898,6 +965,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+          WANT_RUST: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
@@ -946,12 +1019,17 @@ jobs:
     name: console tests (node)
     needs: changes
     if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Node version
         run: node --version
       - name: Unit tests
@@ -964,7 +1042,7 @@ jobs:
     name: alerts worker tests (node)
     needs: changes
     if: needs.changes.outputs.alerts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
     services:
       postgres:
@@ -983,6 +1061,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tools missing from the runner image
+        if: runner.environment != 'github-hosted'
+        env:
+          WANT_NODE: "true"
+        run: bash .github/scripts/runner-tools.sh
       - name: Node version
         run: node --version
       - name: Install alerts dependencies
@@ -998,9 +1081,12 @@ jobs:
     name: ci-ok
     needs: [rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
+      - name: Install jq on a runner without it
+        if: runner.environment != 'github-hosted'
+        run: command -v jq >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends jq; }
       - run: |
           # Every job must report the result prescribed for this event and area.
           # An unset area, failed filter, unexpected skip or cancellation fails ci-ok.
