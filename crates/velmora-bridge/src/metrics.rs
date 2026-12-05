@@ -386,8 +386,9 @@ enum TenantScope {
 /// The bucket of the internal customer-experience probe (a scheduled
 /// signed GET and HEAD from a runner in eastern North America). Bucket
 /// names are unique, and a request counts as the probe only after its key
-/// verified and holds a grant on this bucket, so only the probe's own key
-/// can mark a point.
+/// verified (a request that fails authentication stays a tenant point), so
+/// a tenant cannot mark traffic of its own: the bucket is not theirs.
+/// Any verified method on this bucket is marked, not only GET and HEAD.
 pub const PROBE_BUCKET: &str = "velmora-cx-probe";
 
 /// Redacted per-request observations; not part of the S3 response.
@@ -703,7 +704,7 @@ pub fn weight(status: u16, sample: u32, request_id: &str) -> Option<u32> {
 ///
 /// blobs: kind (`req`), method, status class, route (`s3`, `admin`, `sub` for
 /// a failed sub-request of a large GET, or `probe` for the internal probe's
-/// own GET and HEAD, which tenant figures leave out),
+/// own requests on its bucket, which tenant figures leave out),
 /// colo. doubles: status, latency in ms, request bytes, response bytes,
 /// weight.
 pub fn request_point(r: &Request<'_>, weight: u32) -> Point {

@@ -75,6 +75,55 @@ async fn observed_get<N: NntpConnector + 'static>(
     Resp::collect(resp).await
 }
 
+/// The route of a GET's request point, by `blob4`.
+async fn route_of<N: NntpConnector + 'static>(rig: &Rig<N>, req: S3Request) -> String {
+    let mut get = GetObservation::default();
+    let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
+    let point = request_point(
+        &Request {
+            method: "GET",
+            admin: false,
+            sub: false,
+            status: resp.status,
+            latency_ms: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            colo: "IAD",
+            get,
+        },
+        1,
+    );
+    point.blobs[3].to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_verified_read_of_the_probe_bucket_gets_the_probe_route() {
+    let probe = velmora_bridge::metrics::PROBE_BUCKET;
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(probe).await;
+    let signed = |name: &str| {
+        signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(name, "fixture.txt"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+    };
+    // A verified key on the probe bucket (here the object is missing: the
+    // route is set by authentication, not by what the read finds).
+    assert_eq!(route_of(&rig, signed(probe).into_request()).await, "probe");
+    // The same key on a bucket it has no grant on stays a tenant request.
+    assert_eq!(route_of(&rig, signed("other-bkt").into_request()).await, "s3");
+    // A request without a signature never is.
+    let mut unsigned = signed(probe).into_request();
+    unsigned
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    assert_eq!(route_of(&rig, unsigned).await, "s3");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() {
     let rig = rig_selected();

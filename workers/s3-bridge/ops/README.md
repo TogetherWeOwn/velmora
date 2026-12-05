@@ -2809,9 +2809,10 @@ not change its HTTP status or that point.
 
 ### Customer-experience probe
 
-`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` every half hour
+`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` (both land in a
+follow-up change to the one that adds the route) every half hour
 on a GitHub-hosted runner in the US East, in the protected `production`
-environment. Each run signs 30 GETs and 6 HEADs of one 27-byte object
+environment. Each run signs 30 GETs and 6 HEADs of one 28-byte object
 (`velmora-cx-probe/fixture.txt`) with a read-only key on the primary S3
 host: about 1,440 GETs a day, so about 144 ENAM points a day at
 `METRICS_SAMPLE = 10`. It only reads. It has no state, creates nothing,
@@ -2819,8 +2820,13 @@ and has nothing to clean up.
 
 The Worker writes the route `probe` (`blob4`) for a verified request on the
 bucket `velmora-cx-probe` (`PROBE_BUCKET` in `crates/velmora-bridge/src/metrics.rs`).
-Only a key with a grant on that bucket can set it. The bucket holds the
-fixture and nothing else, and no member data.
+A request that fails authentication is never marked, and the bucket name
+is unique, so tenant traffic cannot take the route. Every verified
+method on that bucket is marked. The bucket holds the fixture and
+nothing else, and no member data. If the probe only partly runs in a
+window (fewer than 100 ENAM GET points a day), the verdict is
+`INCONCLUSIVE`; with no probe ENAM point at all in the window the
+readback falls back to tenant traffic.
 
 Set up once (operator, admin token on the primary host; the `ro` key is the
 only value stored, as the `production` environment secrets
@@ -2832,7 +2838,10 @@ only value stored, as the `production` environment secrets
    then revoke it (`DELETE /_admin/keys/<id>`).
 3. Make the `ro` key the same way and store it as the two secrets.
 
-To stop the probe, disable the workflow, and revoke the `ro` key.
+To stop the probe, disable the workflow first, then revoke the `ro` key
+(a revoked key under a running workflow fails the job every half hour).
+To roll the whole probe back, also delete the object (with a short-lived
+`rw` key), then the bucket, and remove the two secrets.
 
 ### CX readback
 

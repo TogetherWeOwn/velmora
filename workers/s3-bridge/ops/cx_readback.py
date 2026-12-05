@@ -264,12 +264,13 @@ def probe_summary(rows, days):
     """The probe's own points: latency of what it was served (as the
     tenant latency, with no cold trim: its object is read again and again),
     and the weight of every other answer by status."""
-    served = [r for r in rows if (r["method"] == "GET" and int(float(r["status"])) in (200, 206))
-              or (r["method"] == "HEAD" and int(float(r["status"])) == 200)]
-    failed = {}
+    served, failed = [], {}
     for r in rows:
-        if r not in served:
-            key = f"{r['method']} {int(float(r['status']))}"
+        status = int(float(r["status"]))
+        if (r["method"] == "GET" and status in (200, 206)) or (r["method"] == "HEAD" and status == 200):
+            served.append(r)
+        else:
+            key = f"{r['method']} {status}"
             failed[key] = failed.get(key, 0) + float(r["w"])
     return {"days": days, "points": len(rows), "truncated": len(rows) >= MAX_ROWS,
             "latency": latency_summary(served, 0.0),
