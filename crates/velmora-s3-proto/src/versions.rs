@@ -2,7 +2,7 @@
 //! delimiter fold over version rows the caller fetches in order, and the XML.
 //! Modelled on the ListObjects V1 page in `listing`. Pure: no I/O.
 
-use crate::listing::{url_encode, xml_character, NS};
+use crate::listing::{listing_field, xml_character, NS};
 use crate::{decimal, iso_date_ms, xml, xml_response, ErrorCode, Response, Result, Target};
 
 const MAX_KEYS: u32 = 1000;
@@ -198,18 +198,8 @@ impl ListObjectVersions {
             // Only delivered entries are consumed; the lookahead comes again.
             self.entries.pop();
         }
-        // XML 1.0 cannot represent every valid UTF-8 object key. Require URL
-        // encoding for those pages; do not replace/control-normalize key bytes.
         let url_encoding = self.url_encoding;
-        let field = |s: &str| -> Result<String> {
-            if url_encoding {
-                Ok(xml(&url_encode(s)))
-            } else if s.chars().all(xml_character) {
-                Ok(xml(s))
-            } else {
-                Err(ErrorCode::InvalidArgument)
-            }
-        };
+        let field = |s: &str| listing_field(s, url_encoding);
         let mut out = format!(
             "<ListVersionsResult xmlns=\"{NS}\"><Name>{}</Name><Prefix>{}</Prefix><KeyMarker>{}</KeyMarker><VersionIdMarker>{}</VersionIdMarker>",
             xml(&self.bucket),

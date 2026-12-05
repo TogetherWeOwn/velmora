@@ -6,7 +6,7 @@
 //! key by initiation time; the markers a client sends back work the same
 //! either way, because they only name the last entry it was given.
 
-use crate::listing::{url_encode, xml_character, NS};
+use crate::listing::{listing_field, NS};
 use crate::{decimal, iso_date_ms, xml, xml_response, ErrorCode, Response, Result, Target};
 
 /// S3's page cap for both listings.
@@ -25,17 +25,6 @@ fn url_encoding(target: &Target) -> Result<bool> {
         None => Ok(false),
         Some("url") => Ok(true),
         Some(_) => Err(ErrorCode::InvalidArgument),
-    }
-}
-
-/// XML 1.0 cannot carry every key; such a page needs `encoding-type=url`.
-fn field(value: &str, url_encoding: bool) -> Result<String> {
-    if url_encoding {
-        Ok(xml(&url_encode(value)))
-    } else if value.chars().all(xml_character) {
-        Ok(xml(value))
-    } else {
-        Err(ErrorCode::InvalidArgument)
     }
 }
 
@@ -226,7 +215,7 @@ impl ListUploads {
         let mut out = format!(
             "<ListMultipartUploadsResult xmlns=\"{NS}\"><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker>",
             xml(&self.bucket),
-            field(self.key_marker.as_deref().unwrap_or(""), enc)?,
+            listing_field(self.key_marker.as_deref().unwrap_or(""), enc)?,
             xml(self.upload_id_marker.as_deref().unwrap_or(""))
         );
         if truncated {
@@ -250,15 +239,18 @@ impl ListUploads {
             }
             out.push_str(&format!(
                 "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>",
-                field(key, enc)?,
+                listing_field(key, enc)?,
                 xml(upload_id)
             ));
         }
-        out.push_str(&format!("<Prefix>{}</Prefix>", field(&self.prefix, enc)?));
+        out.push_str(&format!(
+            "<Prefix>{}</Prefix>",
+            listing_field(&self.prefix, enc)?
+        ));
         if !self.delimiter.is_empty() {
             out.push_str(&format!(
                 "<Delimiter>{}</Delimiter>",
-                field(&self.delimiter, enc)?
+                listing_field(&self.delimiter, enc)?
             ));
         }
         if enc {
@@ -271,13 +263,13 @@ impl ListUploads {
             match entry {
                 Entry::Upload(u) => out.push_str(&format!(
                     "<Upload><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated></Upload>",
-                    field(&u.key, enc)?,
+                    listing_field(&u.key, enc)?,
                     xml(&u.upload_id),
                     iso_date_ms(u.initiated_ms)?
                 )),
                 Entry::CommonPrefix(p) => out.push_str(&format!(
                     "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-                    field(p, enc)?
+                    listing_field(p, enc)?
                 )),
             }
         }
@@ -345,7 +337,7 @@ impl ListParts {
         let mut out = format!(
             "<ListPartsResult xmlns=\"{NS}\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId><PartNumberMarker>{}</PartNumberMarker>",
             xml(bucket),
-            field(key, false)?,
+            listing_field(key, false)?,
             xml(upload_id),
             self.part_number_marker
         );
