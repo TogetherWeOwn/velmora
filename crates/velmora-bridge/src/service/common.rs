@@ -693,7 +693,10 @@ where
     let fault = Cell::new(None);
     let authed = authenticate_inner(bridge, req, &fault, read, write).await;
     match &authed {
-        Ok(auth) => observed.record_principal(&auth.verified.principal),
+        Ok(auth) => {
+            observed.record_principal(&auth.verified.principal);
+            observed.record_bucket(&auth.target.bucket);
+        }
         Err(_) => match fault.get() {
             Some(fault) => observed.mark_fault(Stage::Auth, fault),
             None => observed.mark_stage(Stage::Auth),
