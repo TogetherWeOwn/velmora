@@ -205,7 +205,14 @@ def check_other(changed, head):
     for test in sorted(selected):
         # Recovery shred's tests import the script from their own directory.
         mode = ("-E", "-B") if test.startswith(WORKER + "ops/") else ("-I",)
-        check(sys.executable, *mode, test)
+        # The full export matrix takes close to two minutes on its own.
+        cases = (
+            "CatalogueScripts.test_export",
+            "CatalogueScripts.test_invalid_export_settings",
+            "CatalogueScripts.test_export_rejects_dump_without_schema_before_any_upload",
+            "CatalogueScripts.test_import_round_trip",
+        ) if test.endswith("/test_catalog_export.py") else ()
+        check(sys.executable, *mode, test, *cases)
 
 
 def node_tests(head, directory, suffix):
