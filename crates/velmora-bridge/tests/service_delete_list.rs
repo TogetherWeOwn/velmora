@@ -1271,3 +1271,25 @@ async fn a_rollback_to_before_a_bucket_deletion_is_repaired_by_deleting_it_again
     let resp = get(&rig, &signer, "k").await;
     assert_eq!((resp.status, resp.body.as_slice()), (200, &b"payload"[..]));
 }
+
+/// A DeleteObject reads the bucket's versioning status, the replay flag
+/// and the ids of its key in one statement after its authority. A live
+/// key then takes the floor raised and settled for its tombstone and the
+/// batch that deletes; a key with nothing live and nothing on record
+/// takes only that read.
+#[tokio::test(flavor = "current_thread")]
+async fn delete_object_reads_its_key_in_one_statement() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"one").await.expect(200);
+    let before = rig.round_trips();
+    delete_object(&rig, &signer, "k").await.expect(204);
+    assert_eq!(rig.round_trips() - before, 5, "live key");
+    get(&rig, &signer, "k").await.expect_error(404, "NoSuchKey");
+    let before = rig.round_trips();
+    delete_object(&rig, &signer, "k").await.expect(204);
+    assert_eq!(rig.round_trips() - before, 2, "deleted key");
+    let before = rig.round_trips();
+    delete_object(&rig, &signer, "never").await.expect(204);
+    assert_eq!(rig.round_trips() - before, 2, "absent key");
+}
