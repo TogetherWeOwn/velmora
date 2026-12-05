@@ -96,17 +96,28 @@ disable export.
    protected staging evidence, the currently active version for rollback,
    and independent production release approval.
 2. Set `CONSOLE_RELEASE_SHA` in the protected, main-only `production`
-   GitHub environment to the approved current main SHA. Provision a
-   short-lived Access session for a console smoke identity in the
-   environment secret `CONSOLE_SMOKE_ACCESS_JWT`, using that session's
-   `CF_Authorization` cookie value. Dispatch
-   `console-deploy` on main with that same SHA as `production_sha`.
-   The workflow reruns staging and checks exact-main CI and Gitleaks
-   before promoting. Clear the authorization and smoke secret after the attempt.
+   GitHub environment to the approved current main SHA. The smoke runs as a
+   dedicated Cloudflare Access service token, never a human session. Keep its
+   client id and secret in the protected `production` environment secrets
+   `CONSOLE_SMOKE_ACCESS_CLIENT_ID` and `CONSOLE_SMOKE_ACCESS_CLIENT_SECRET`,
+   and set the plain-text Worker variable `SMOKE_ACCESS_CLIENT_ID` to the
+   same client id. Dispatch `console-deploy` on main with that same SHA as
+   `production_sha`. The workflow reruns staging and checks exact-main CI and
+   Gitleaks before promoting, then exchanges the token for a
+   `CF_Authorization` cookie for each smoke attempt. Clear the authorization
+   after the attempt.
 3. Check the workflow's version and Access smoke readback. Watch production
    errors and health for at least 30 minutes. Use the previous version for
    rollback on regression. The workflow automatically rolls it back if
    immediate verification of the new version fails.
+
+The smoke token is a machine identity with one exact-app Service Auth rule
+on the production console's Access application; the human policy is
+untouched. The console accepts its `common_name` (the client id) only when
+`SMOKE_ACCESS_CLIENT_ID` names it, and then only for `GET`/`HEAD` of the page,
+its static assets, `/api/session` and `/api/buckets`. Every other route,
+and every write, answers `403`. To retire it, delete the Service Auth rule and
+the token, clear the two secrets and the Worker variable.
 
 Production expects an existing `velmora-console` Worker on its custom
 domain behind Access. Its Access settings, S3 host and credentials

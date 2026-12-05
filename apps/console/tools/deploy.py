@@ -23,6 +23,7 @@ WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
 COLLECTOR = "velmora-telemetry"
 COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
 PRODUCTION = "velmora-console"
+SMOKE_SECRETS = ("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET")
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
 
 
@@ -69,7 +70,8 @@ def wrangler(*args, output_type=None, config=APP / "wrangler.toml"):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
         environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
-        environment.pop("CONSOLE_SMOKE_ACCESS_JWT", None)
+        for name in SMOKE_SECRETS:
+            environment.pop(name, None)
         result = subprocess.run(
             [str(WRANGLER), *args, "--config", str(config)],
             env=environment,
@@ -110,6 +112,20 @@ def probe(hostname, path, headers=None):
         connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
         return response.status, response.headers, response.read(32)
+
+
+def access_cookie(hostname, client_id, client_secret):
+    """Exchanges the smoke service token for a CF_Authorization cookie, or None."""
+    status, headers, _ = probe(
+        hostname, "/api/session", {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
+    )
+    if status != 200:
+        return None
+    for value in headers.get_all("Set-Cookie") or []:
+        match = re.match(r"CF_Authorization=([\w-]+\.[\w-]+\.[\w-]+)(?:;|$)", value, re.ASCII)
+        if match and len(match.group(1)) <= 16384:
+            return {"Cookie": f"CF_Authorization={match.group(1)}"}
+    return None
 
 
 def wait_for_smoke(check):
@@ -212,16 +228,20 @@ def production():
     require(len(domains) == 1, "Expected one existing production custom domain.")
     access_team = bindings["ACCESS_TEAM_DOMAIN"]["text"]
     require(re.fullmatch(r"[a-z0-9-]+\.cloudflareaccess\.com", access_team), "Invalid Access team domain.")
-    jwt = os.environ.get("CONSOLE_SMOKE_ACCESS_JWT", "")
-    require(len(jwt) <= 16384 and re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", jwt, re.ASCII),
-            "A current Access session for the console smoke is required.")
-    cookie = {"Cookie": f"CF_Authorization={jwt}"}
+    client_id = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "")
+    client_secret = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_SECRET", "")
+    require(re.fullmatch(r"[\w.-]{8,128}", client_id, re.ASCII) and re.fullmatch(r"[\w.-]{16,256}", client_secret, re.ASCII),
+            "The console smoke service token is required.")
 
     def production_smoke():
         hostname = domains[0]
         status, headers, _ = probe(hostname, "/")
         redirect = urlsplit(headers.get("Location", ""))
         if status != 302 or redirect.scheme != "https" or redirect.hostname != access_team:
+            return False
+        # Mint the Access session from the service token for each attempt.
+        cookie = access_cookie(hostname, client_id, client_secret)
+        if cookie is None:
             return False
         for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript"),
                                    ("/api/buckets", "application/json")):
