@@ -34,8 +34,8 @@ pub use versioning::{
 use std::collections::BTreeMap;
 
 use crate::{
-    iso_date_ms, xml, xml_response, ChecksumAlgorithm, ErrorCode, Headers, ObjectMetadata, Policy,
-    Response, Result, StoredChecksum, Target,
+    iso_date_ms, read::validate_content_headers, xml, xml_response, ChecksumAlgorithm, ErrorCode,
+    Headers, ObjectMetadata, Policy, Response, Result, StoredChecksum, Target,
 };
 
 /// Mutation predicates are deliberately limited to strong If-Match or
@@ -126,14 +126,7 @@ impl UploadMetadata {
                 })
                 .collect(),
         };
-        ObjectMetadata::new(
-            "validation".into(),
-            0,
-            "\"validation\"".into(),
-            0,
-            value.headers.clone().into_iter().collect(),
-            None,
-        )?;
+        validate_content_headers(value.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
         Ok(value)
     }
 }

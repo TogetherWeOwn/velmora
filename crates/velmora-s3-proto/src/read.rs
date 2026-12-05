@@ -113,6 +113,20 @@ pub struct ObjectMetadata {
     checksum: Option<StoredChecksum>,
 }
 
+pub(crate) fn validate_content_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if headers.into_iter().any(|(name, value)| {
+        !super::wire::persistent_metadata(name)
+            || !super::wire::valid_header_name(name)
+            || name.bytes().any(|c| c.is_ascii_uppercase())
+            || !super::wire::valid_header_value(value)
+    }) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 impl ObjectMetadata {
     pub fn new(
         generation: String,
@@ -122,18 +136,14 @@ impl ObjectMetadata {
         content_headers: Vec<(String, String)>,
         checksum: Option<StoredChecksum>,
     ) -> Result<Self> {
-        if generation.is_empty()
-            || !valid_tag(&etag)
-            || !crate::civil::in_range(modified)
-            || content_headers.iter().any(|(k, v)| {
-                !super::wire::persistent_metadata(k)
-                    || !super::wire::valid_header_name(k)
-                    || k.bytes().any(|c| c.is_ascii_uppercase())
-                    || !super::wire::valid_header_value(v)
-            })
-        {
+        if generation.is_empty() || !valid_tag(&etag) || !crate::civil::in_range(modified) {
             return Err(ErrorCode::InvalidArgument);
         }
+        validate_content_headers(
+            content_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
         Ok(Self {
             generation,
             length,
