@@ -115,7 +115,10 @@ async fn only_a_verified_read_of_the_probe_bucket_gets_the_probe_route() {
     // route is set by authentication, not by what the read finds).
     assert_eq!(route_of(&rig, signed(probe).into_request()).await, "probe");
     // The same key on a bucket it has no grant on stays a tenant request.
-    assert_eq!(route_of(&rig, signed("other-bkt").into_request()).await, "s3");
+    assert_eq!(
+        route_of(&rig, signed("other-bkt").into_request()).await,
+        "s3"
+    );
     // A request without a signature never is.
     let mut unsigned = signed(probe).into_request();
     unsigned
