@@ -20,8 +20,9 @@ def point(method, colo, ms, w=10):
 class FakeAe:
     """Answers each query by which kind of point it reads."""
 
-    def __init__(self, lat, status, body, cold):
+    def __init__(self, lat, status, body, cold, diagnostics=()):
         self.lat, self.status, self.body, self.cold = lat, status, body, cold
+        self.diagnostics = diagnostics
         self.sql = []
 
     def __call__(self, tok, acct, sql):
@@ -30,6 +31,8 @@ class FakeAe:
             return [{"runs": self.cold}]
         if "get.body.v1" in sql:
             return self.body
+        if "req.error.v1" in sql:
+            return self.diagnostics
         if "GROUP BY status" in sql:
             return self.status
         return self.lat
@@ -102,8 +105,8 @@ class TenantReportTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def report(self, lat, status, cold=0, body=(), groups=None):
-        ae = FakeAe(lat, status, list(body), cold)
+    def report(self, lat, status, cold=0, body=(), groups=None, diagnostics=()):
+        ae = FakeAe(lat, status, list(body), cold, list(diagnostics))
         rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae,
                          graphql=lambda t, q, v: runtime(t, q, v, groups))
         return rep, ae
@@ -138,7 +141,54 @@ class ReportTest(unittest.TestCase):
         self.assertIsNone(rep["tenants"])
         text = cx.markdown(rep)
         self.assertIn("not measured", text)
+        self.assertIn("no retained groups in this window", text)
         self.assertIn("IAD 20 20 50 (ENAM)", text)
+
+    def test_error_diagnostics_use_the_closed_window_and_keep_slo_counts_separate(self):
+        examples = [
+            {"status": 503, "route": "s3", "operation": "GetObject", "stage": "r2",
+             "error_class": "SlowDown", "cause": "ColdFillTimeout", "provider_code": "-", "requests": 3},
+            {"status": 501, "route": "s3", "operation": "GetObject", "stage": "other",
+             "error_class": "NotImplemented", "cause": "UnsupportedSubresourceCombination",
+             "provider_code": "-", "requests": 1},
+            {"status": 500, "route": "unrouted", "operation": "unrouted", "stage": "other",
+             "error_class": "InternalError", "cause": "Thrown", "provider_code": "-", "requests": 1},
+        ]
+        rep, ae = self.report([], [{"status": 200, "requests": 99996}, {"status": 503, "requests": 3},
+                                   {"status": 501, "requests": 1}], diagnostics=examples)
+        query = next(q for q in ae.sql if "req.error.v1" in q)
+        self.assertIn("timestamp >= toDateTime('2026-12-03 00:00:00')", query)
+        self.assertIn("timestamp < toDateTime('2026-12-04 00:00:00')", query)
+        self.assertIn("SUM(_sample_interval)", query)
+        self.assertNotIn("blob10", query)
+        self.assertEqual(rep["error_diagnostics"], {"groups": examples, "truncated": False})
+        self.assertEqual(rep["errors"]["5xx_by_status"], {"501": 1, "503": 3})
+        self.assertIn("503 s3/GetObject — r2, SlowDown, ColdFillTimeout — 3", cx.markdown(rep))
+        self.assertIn("500 unrouted/unrouted", cx.markdown(rep))
+
+    def test_error_diagnostics_note_when_groups_are_capped(self):
+        groups = [{"status": 503, "route": "s3", "operation": "GetObject", "stage": "r2",
+                   "error_class": "SlowDown", "cause": "R2Read", "provider_code": f"r2_get_{10000 + n}",
+                   "requests": n} for n in range(cx.MAX_ERROR_GROUPS + 1, 0, -1)]
+        rep, ae = self.report([], [], diagnostics=groups)
+        self.assertIn(f"LIMIT {cx.MAX_ERROR_GROUPS + 1}", ae.sql[-1])
+        self.assertEqual(rep["error_diagnostics"], {"groups": groups[:-1], "truncated": True})
+        self.assertIn(f"top {cx.MAX_ERROR_GROUPS} groups", cx.markdown(rep))
+        self.assertIn("provider code r2_get_10002", cx.markdown(rep))
+
+    def test_error_diagnostics_outage_does_not_hide_slo_results(self):
+        ae = FakeAe([], [{"status": 200, "requests": 100}, {"status": 503, "requests": 1}], [], 0)
+
+        def sql(tok, acct, query):
+            if "req.error.v1" in query:
+                raise TimeoutError("private provider details")
+            return ae(tok, acct, query)
+
+        rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=sql, graphql=runtime)
+        self.assertEqual(rep["verdict"]["rate_503"], "FAIL")
+        rendered = cx.markdown(rep)
+        self.assertIn("handled 5xx diagnostics: unavailable (TimeoutError)", rendered)
+        self.assertNotIn("private provider details", rendered)
 
     def test_cold_runs_make_the_warm_range(self):
         lat = [point("GET", "EWR", 30)] * 9 + [point("GET", "EWR", 800)]
