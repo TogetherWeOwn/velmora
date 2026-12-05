@@ -77,6 +77,20 @@ async fn a_pending_replay_refuses_put_and_upload_part() {
     let id = create_upload(&rig, &signer, "parted").await;
     arm_restore_fixture(&rig);
 
+    // The flag comes with the authority, but a request whose signature
+    // does not verify learns nothing of the replay: it is refused as
+    // before, by its signature.
+    let forged = Signer {
+        secret: format!("{}x", signer.secret),
+        ..signer.clone()
+    };
+    rig.put(&forged, BUCKET, "forged", b"no")
+        .await
+        .expect_error(403, "SignatureDoesNotMatch");
+    upload_part(&rig, &forged, "parted", &id)
+        .await
+        .expect_error(403, "SignatureDoesNotMatch");
+
     let put = rig.put(&signer, BUCKET, "refused", b"no").await;
     put.expect_error(503, "ServiceUnavailable");
     assert!(rig.live(&bucket, "refused").await.is_none());
