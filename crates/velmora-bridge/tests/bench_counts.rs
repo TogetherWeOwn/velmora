@@ -658,7 +658,7 @@ fn overrides(server: &TestNntpServer) -> Vec<(&'static str, String)> {
         ("MAINTENANCE", "off".into()),
         // Production runs light verification (a deployment variable).
         ("VERIFY_MODE", "light".into()),
-        // Production has GC off; the sweep stage is measured on a
+        // Production collects through the full planner, which this bench does not model; the sweep stage is measured on a
         // disposable bucket, the only kind GC may touch here.
         ("GC_MODE", "disposable".into()),
         ("NNTP_PROVIDERS", providers.to_string()),
