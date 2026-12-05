@@ -88,7 +88,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     let mut hops = Hops::begin(
         req.headers
             .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(REQUEST_HEADER)),
+            .any(|(n, v)| n.eq_ignore_ascii_case(REQUEST_HEADER) && v.trim() == "1"),
         bridge.clock.now(),
     );
     let authed = authenticate_write_observed(bridge, &req, observed).await?;
@@ -98,7 +98,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
-    hops.lap("gate", bridge.clock.now());
     // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
@@ -111,6 +110,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     if let Some(condition) = &condition {
         check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
     }
+    hops.lap("gate", bridge.clock.now());
     let metadata = UploadMetadata::from_headers(&authed.headers).map_err(s3_error)?;
     // For aws-chunked bodies every length below is the decoded one.
     let lengths =
@@ -156,6 +156,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         .await
         .inspect_err(observed.on_error(Stage::Budget))
         .map_err(|e| e.response())?;
+    hops.lap("budget", bridge.clock.now());
     let SealedUpload { decoded, sealed } = store_streamed(
         &bridge.safety,
         req.body,
@@ -249,6 +250,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             observed,
         )
         .await?;
+        hops.lap("hold", bridge.clock.now());
         let record = write_generation_laps(
             &bridge.catalog,
             &bridge.safety,
@@ -288,6 +290,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         // no longer held. Nothing was published, so the record goes, and
         // the PUT is tried again under an id that sorts after everything
         // on the key; its condition is judged again first.
+        hops.lap("refused", bridge.clock.now());
         discard_before_retry(
             bridge,
             &commit.generation,
@@ -317,6 +320,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             e.generation_id = Some(id.clone());
         }
         commit.generation.id = id;
+        hops.lap("retry", bridge.clock.now());
     };
 
     send_post_jobs(bridge, &generation_id, vec![extent_id], commit.now).await;
