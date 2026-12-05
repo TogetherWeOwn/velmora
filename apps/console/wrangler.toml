@@ -1,0 +1,42 @@
+name = "velmora-console"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# The existing custom domain and Access application are managed separately.
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[services]]
+binding = "S3"
+service = "velmora-s3"
+
+[observability]
+enabled = false
+[observability.logs]
+enabled = false
+[observability.traces]
+enabled = false
+
+[env.staging]
+name = "ts-velmora-console-console"
+workers_dev = true
+preview_urls = false
+routes = []
+services = []
+
+[env.staging.assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = true
+
+[env.staging.observability]
+enabled = false
+[env.staging.observability.logs]
+enabled = false
+[env.staging.observability.traces]
+enabled = false

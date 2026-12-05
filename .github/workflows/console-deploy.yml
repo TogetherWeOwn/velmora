@@ -1,0 +1,95 @@
+name: console-deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      production_sha:
+        description: Reviewed and authorized main SHA for promotion. Leave empty for staging only.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: console-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test console
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm --prefix apps/console test
+
+  staging:
+    name: Deploy and remove isolated staging
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: console-staging
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
+      - name: Deploy, smoke-test and remove the isolated console
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: exec python3 apps/console/tools/deploy.py staging
+
+  production:
+    name: Promote authorized console release
+    if: github.ref == 'refs/heads/main' && inputs.production_sha != ''
+    needs: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      actions: read # Verify CI and Gitleaks results for the staged SHA.
+      contents: read # Check out the staged commit.
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Require authorized exact-main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SHA: ${{ inputs.production_sha }}
+          AUTHORIZED_SHA: ${{ vars.CONSOLE_RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED_SHA" != "$GITHUB_SHA" || "$AUTHORIZED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Production requires the dispatched and authorized SHAs to match the staged commit."
+            exit 1
+          fi
+          for workflow in ci.yml gitleaks.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch=main -f event=push -f head_sha="$GITHUB_SHA" --method GET \
+              | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
+                  .head_sha == $sha and .conclusion == "success"' >/dev/null
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
+      - name: Promote the staged console
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CONSOLE_SMOKE_ACCESS_JWT: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT }}
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "::error::The staged commit is no longer the tip of main."
+            exit 1
+          fi
+          exec python3 apps/console/tools/deploy.py production

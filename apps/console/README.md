@@ -69,16 +69,49 @@ the access away.
 
 ## Deploy
 
-1. Copy `wrangler.example.toml` outside the repo and fill it in.
-2. Set the three secrets with `npx wrangler secret put <NAME> -c <copy>`,
-   value on stdin.
-3. Run `npx wrangler deploy -c <copy>`.
-4. Attach the hostname as a Workers custom domain, and put it behind
-   Access.
+Use the repository's `console-deploy` Actions workflow on `main`. Leave
+`production_sha` empty to run the staging proof. The workflow tests the
+console, deploys the checked-out revision to an isolated `*.workers.dev`
+Worker and checks that unauthenticated requests are denied, including the
+static files and API. Staging uses no credentials or storage bindings.
+The job deletes the Worker and verifies deletion. The hourly
+`test-site-sweep` workflow cleans up any site left after an interrupted run.
+
+Both jobs use the same lockfile-pinned Wrangler and the same Worker source
+and assets. Configure a main-only `console-staging` GitHub environment with
+`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` secrets. The token must
+allow Worker deployment, inventory and cleanup of tagged test sites.
 
 At idle it costs nothing beyond the Workers plan. It uses no KV or
-Durable Objects. Keep native Workers Logs and Traces disabled. They can
-retain incoming paths and S3 subrequest paths, including object keys.
+Durable Objects. Native Workers Logs and Traces can retain incoming
+paths and S3 subrequest paths, including object keys.
+
+### Promote to production
+
+1. Record required CI and reviews for the exact release, successful
+   protected staging evidence, the currently active version for rollback,
+   and independent production release approval.
+2. Set `CONSOLE_RELEASE_SHA` in the protected, main-only `production`
+   GitHub environment to the approved current main SHA. Provision a
+   short-lived Access session for a console smoke identity in the
+   environment secret `CONSOLE_SMOKE_ACCESS_JWT`, using that session's
+   `CF_Authorization` cookie value. Dispatch
+   `console-deploy` on main with that same SHA as `production_sha`.
+   The workflow reruns staging and checks exact-main CI and Gitleaks
+   before promoting. Clear the authorization and smoke secret after the attempt.
+3. Check the workflow's version and Access smoke readback. Watch production
+   errors and health for at least 30 minutes. Use the previous version for
+   rollback on regression. The workflow automatically rolls it back if
+   immediate verification of the new version fails.
+
+Production expects an existing `velmora-console` Worker on its custom
+domain behind Access. Its Access settings, S3 host and credentials
+(`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned
+on that Worker. Production promotion preserves those bindings. The smoke
+checks the anonymous Access redirect, an authenticated session response,
+and an authenticated static asset before and after deployment. It does
+not issue an S3 operation. Workers Logs and Traces are disabled in both
+environments.
 
 ## Tests
 
