@@ -270,13 +270,13 @@ jobs:
       # only main saves, so per-PR copies do not evict main's entries.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v1-rust' || 'v1-rust-boat' }}
           # `v1`: a new cache, begun when `cargo test` started to build the
           # dependencies optimized (`[profile.test.package."*"]` in the root
           # manifest). The cache key covers Cargo.lock and the manifests of
           # the members, not the root manifest, so the old cache matched in
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
-          prefix-key: v1-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       # Exercise the opt-in standalone CLI here without enabling it in deployment builds.
@@ -336,7 +336,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: v1-rust
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v1-rust' || 'v1-rust-boat' }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # As in rust-test: these runs had the binary too.
       - name: Install reference par2 binary for creator interop test
@@ -374,6 +374,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v0-rust' || 'v0-rust-boat' }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # Scalar core (no transport features) and the Workers transport build.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features
@@ -507,6 +508,7 @@ jobs:
           rustup default 1.89
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v0-rust' || 'v0-rust-boat' }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p velmora
       - run: cargo check --locked -p velmora --no-default-features
@@ -605,13 +607,13 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v1-rust' || 'v1-rust-boat' }}
           # `v1`: a new cache, begun when `cargo test` started to build the
           # dependencies optimized (`[profile.test.package."*"]` in the root
           # manifest). The cache key covers Cargo.lock and the manifests of
           # the members, not the root manifest, so the old cache matched in
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
-          prefix-key: v1-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - *restore-nextest
       - *install-nextest
@@ -660,7 +662,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: v1-bridge-postgres
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v1-bridge-postgres' || 'v1-bridge-postgres-boat' }}
           shared-key: bridge-postgres
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Exercise the PostgreSQL catalogue and check SQL coverage
@@ -713,7 +715,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: v1-bridge-postgres
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v1-bridge-postgres' || 'v1-bridge-postgres-boat' }}
           shared-key: bridge-postgres
           save-if: false
       - name: Compare PostgreSQL write transports
@@ -767,8 +769,6 @@ jobs:
           persist-credentials: false
       - name: Install tools missing from the runner image
         if: runner.environment != 'github-hosted'
-        env:
-          WANT_NODE: "true"
         run: bash .github/scripts/runner-tools.sh
       # Fresh and import-mode migrations, the D1 parity gate (--verify) and
       # the shared SQLite/PostgreSQL trigger fixture (--test), each in a
@@ -813,6 +813,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v0-rust' || 'v0-rust-boat' }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
       - name: Test the wasm section stripper
@@ -977,6 +978,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ runner.environment == 'github-hosted' && 'v0-rust' || 'v0-rust-boat' }}
           # Both legs use the same Rust build inputs.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.leg == 'http' }}
       - name: Install pinned aws-cli 2.31.23

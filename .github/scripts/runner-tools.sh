@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Installs what CI jobs take from GitHub's hosted Ubuntu image, on a runner
-# without it (Boat runners are clean Ubuntu 24.04 sandboxes). ci.yml runs it
-# only off GitHub-hosted runners. WANT_RUST=true adds rustup (the job's own
-# step picks the toolchain); WANT_NODE=true adds Node.js with npm. Each
-# download is pinned to its published SHA-256 digest; a replaced artifact
-# fails closed.
+# without it (Boat runners are Ubuntu 24.04 sandboxes). ci.yml runs it only
+# off GitHub-hosted runners. WANT_RUST=true adds rustup in the runner user's
+# home (the job's own step picks the toolchain); WANT_NODE=true adds Node.js
+# with npm. Both always install and go first on PATH, so a Rust or Node the
+# image already has (Boat ships nvm Node, apt Node 20 and a rustup) is never
+# used instead. Each download is pinned to its published SHA-256 digest; a
+# replaced artifact fails closed.
 set -euo pipefail
 
 RUSTUP_VERSION="1.29.3"
@@ -22,17 +24,22 @@ sudo apt-get install -y --no-install-recommends \
   openssl pkg-config postgresql-client python3 python3-venv sqlite3 unzip \
   xz-utils zip
 
-if [ "${WANT_RUST:-false}" = "true" ] && ! command -v rustup >/dev/null; then
+if [ "${WANT_RUST:-false}" = "true" ]; then
+  export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
   curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 -o "$work/rustup-init" \
     "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
   echo "${RUSTUP_SHA256}  $work/rustup-init" | sha256sum -c -
   chmod +x "$work/rustup-init"
   "$work/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
-  echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-  "$HOME/.cargo/bin/rustup" --version
+  {
+    echo "RUSTUP_HOME=$RUSTUP_HOME"
+    echo "CARGO_HOME=$CARGO_HOME"
+  } >> "$GITHUB_ENV"
+  echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+  "$CARGO_HOME/bin/rustup" --version
 fi
 
-if [ "${WANT_NODE:-false}" = "true" ] && ! command -v node >/dev/null; then
+if [ "${WANT_NODE:-false}" = "true" ]; then
   archive="node-v${NODE_VERSION}-linux-x64.tar.xz"
   curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 -o "$work/$archive" \
     "https://nodejs.org/dist/v${NODE_VERSION}/${archive}"
