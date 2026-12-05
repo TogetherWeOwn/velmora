@@ -188,6 +188,9 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
     // on is the versioning rollback floor (ops/README.md, Bucket versioning).
     match get("BUCKET_VERSIONING").as_deref().map(str::trim) {
         None | Some("") | Some("off") => {}
+        Some("on") if cfg.gc_mode == velmora_bridge::config::GcMode::Full => {
+            return Err("BUCKET_VERSIONING=on with GC_MODE=full".into());
+        }
         Some("on") => catalog
             .enable_bucket_versioning()
             .map_err(|e| e.to_string())?,

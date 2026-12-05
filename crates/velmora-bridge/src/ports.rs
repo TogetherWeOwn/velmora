@@ -2035,6 +2035,45 @@ pub trait Catalog {
     /// After the blob delete that `GcStep::DeleteBlob` asked for.
     async fn gc_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
+    // Full GC. The report calls only the reads here.
+    async fn gc_full_window(
+        &self,
+        _after: crate::gc_full::Position,
+        _cutoff: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        Err(BridgeError::NotImplemented("full GC window"))
+    }
+    async fn gc_full_references(
+        &self,
+        _extent: &ExtentId,
+    ) -> Result<Option<crate::gc_full::ExtentEvidence>> {
+        Err(BridgeError::NotImplemented("full GC references"))
+    }
+    async fn gc_full_replay_blocks(&self, _cutoff: UnixMs) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC replay guard"))
+    }
+    async fn gc_full_unpublished(&self) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC unpublished check"))
+    }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC versioning check"))
+    }
+    async fn gc_full_cursor(&self) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("full GC cursor"))
+    }
+    async fn gc_full_save_cursor(&self, _previous: Option<&str>, _next: &str) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC cursor save"))
+    }
+    async fn gc_full_claim(
+        &self,
+        _claims: &[crate::gc_full::Claim],
+        _cutoff: UnixMs,
+        _stamp: Option<u64>,
+    ) -> Result<()> {
+        Err(BridgeError::NotImplemented("full GC claim"))
+    }
+
     // orphaned upload parts (`GC_ORPHANS`)
     /// False while the scan for orphaned parts rests after a full pass:
     /// the dispatcher sends no job for it.

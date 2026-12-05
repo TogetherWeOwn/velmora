@@ -831,7 +831,7 @@ const MARK_KEY_GC_DONE: &str = "UPDATE gc SET done_at = ?2 WHERE id = ?1 AND don
 
 const GC_OPEN_QUERY: &str = concat!("SELECT ", open_row!(), " AND NOT ", in_use!());
 
-const CLEAR_DELETED_CACHE: &str =
+pub(super) const CLEAR_DELETED_CACHE: &str =
     "UPDATE extents SET hot_cache_bytes = 0, evict_seq = evict_seq + 1 \
                          WHERE id = ?1 AND hot_cache_bytes > 0";
 
