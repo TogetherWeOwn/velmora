@@ -39,6 +39,91 @@ env:
   NEXTEST_SHA256: "521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
 
 jobs:
+  # Only PRs are narrowed. Shared build inputs, schema, CI and unclassified
+  # paths run every area, as do non-PR events and unavailable base diffs.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      engine: ${{ steps.filter.outputs.engine }}
+      wasm: ${{ steps.filter.outputs.wasm }}
+      msrv: ${{ steps.filter.outputs.msrv }}
+      bridge: ${{ steps.filter.outputs.bridge }}
+      console: ${{ steps.filter.outputs.console }}
+      alerts: ${{ steps.filter.outputs.alerts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR merge commit and its first parent (the base tip).
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check protected deploy dependency conditions
+        run: python3 -I .github/scripts/check-deploy-dependencies.py
+      - id: filter
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          areas=(rust engine wasm msrv bridge console alerts)
+          declare -A affected=()
+          all=true
+          paths="$RUNNER_TEMP/ci-changed-paths"
+          # Include both sides of renames. NUL delimiters preserve any filename.
+          if [[ $CI_EVENT_NAME == pull_request ]] &&
+            git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$paths"; then
+            all=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/*|.cargo/*|vendor/*|AGENTS.md|\
+                */Cargo.toml|*.lock|*/package-lock.json|*/npm-shrinkwrap.json|*/pnpm-lock.yaml|*/bun.lockb|\
+                */migrations/*|*/migrations-*/*|workers/s3-bridge/pg/*.sql|\
+                workers/s3-bridge/src/recovery_log_prune*.sql)
+                  all=true
+                  break
+                  ;;
+                docs/*|*.md)
+                  ;;
+                apps/console/*)
+                  affected[console]=true
+                  ;;
+                workers/alerts/*)
+                  affected[alerts]=true
+                  ;;
+                workers/s3-bridge/*)
+                  affected[rust]=true
+                  affected[msrv]=true
+                  affected[bridge]=true
+                  ;;
+                workers/pg-load/*)
+                  affected[rust]=true
+                  affected[wasm]=true
+                  ;;
+                crates/velmora-cpu-bench/*|crates/velmora-parity-bench/*)
+                  affected[rust]=true
+                  affected[wasm]=true
+                  affected[msrv]=true
+                  ;;
+                bench/*|crates/velmora-recover/*)
+                  affected[rust]=true
+                  ;;
+                *)
+                  # Root config, shared crates and new areas take the full suite.
+                  all=true
+                  break
+                  ;;
+              esac
+            done < "$paths"
+          fi
+          for area in "${areas[@]}"; do
+            result=true
+            if [[ $all == false ]]; then
+              result=${affected[$area]:-false}
+            fi
+            printf '%s=%s\n' "$area" "$result" >> "$GITHUB_OUTPUT"
+          done
+
   public-pr-security:
     if: github.event_name == 'pull_request' && github.event.repository.private == false
     # The nested OSV reusable requires this exact permission ceiling: actions
@@ -52,6 +137,8 @@ jobs:
 
   rust-test:
     name: rust test (native)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     # 30, not 20: after a Cargo.lock change main restores only a partial
     # cache, so `cargo test --workspace` alone takes about 16 min, and
@@ -115,6 +202,8 @@ jobs:
   # beside the workspace tests instead of after them.
   rust-test-features:
     name: rust test (native, engine feature sets)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -145,6 +234,8 @@ jobs:
 
   rust-wasm:
     name: rust check (wasm32)
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -203,6 +294,8 @@ jobs:
   # Compilation is not Worker entropy/clock, dialing or physical-close evidence.
   rust-worker-pinned-tls:
     name: rust check (Worker pinned TLS, compile only)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -245,6 +338,8 @@ jobs:
   # x25519_mlkem768). Keep this job id in ci-ok's needs.
   rust-tls-pq-wasm:
     name: rust test (wasm32 post-quantum TLS key exchange)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -293,6 +388,8 @@ jobs:
   # newer toolchain.
   rust-msrv:
     name: rust check (msrv)
+    needs: changes
+    if: needs.changes.outputs.msrv == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -329,6 +426,8 @@ jobs:
   # described in deny.toml's header. Keep this job id in ci-ok's needs.
   cargo-deny:
     name: cargo-deny
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -372,47 +471,6 @@ jobs:
       # fetched for the vendored version.
       - name: RustSec advisories for the vendored tokio-postgres
         run: python3 -I vendor/check-advisories.py
-
-  # Path filter for the S3 bridge jobs below. Pull requests that touch only
-  # files outside the Rust workspace (docs, READMEs, other workflows) skip
-  # them; every other event runs them. Plain git, no third-party action. A
-  # failure here fails ci-ok, so a broken filter can never skip a job.
-  changes:
-    name: changes (bridge paths)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      bridge: ${{ steps.filter.outputs.bridge }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The PR merge commit and its first parent (the base tip).
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Check protected deploy dependency conditions
-        run: python3 -I .github/scripts/check-deploy-dependencies.py
-      - id: filter
-        env:
-          CI_EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ "$CI_EVENT_NAME" != "pull_request" ]; then
-            echo "bridge=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Treat renames as delete/add and read unquoted paths one at a time.
-          bridge_paths='^(Cargo\.toml|Cargo\.lock|deny\.toml|\.github/workflows/ci\.yml|crates/|workers/s3-bridge/|vendor/)'
-          bridge=$(git diff --no-renames --name-only -z HEAD^1 HEAD | {
-            matched=false
-            # Read bytes so malformed UTF-8 cannot swallow a NUL delimiter.
-            while LC_ALL=C IFS= read -r -d '' path; do
-              if [[ $path =~ $bridge_paths ]]; then
-                matched=true
-              fi
-            done
-            echo "$matched"
-          })
-          echo "bridge=$bridge" >> "$GITHUB_OUTPUT"
 
   # S3 bridge core: contract tests (rusqlite Sql, in-memory blobs, fakes)
   # and, as lanes land, NntpClient against the in-process test server.
@@ -828,9 +886,11 @@ jobs:
           bash e2e/slice.sh "$SLICE_URL"
 
   # The console Worker (apps/console): plain JavaScript, no dependencies,
-  # tested with the Node test runner. Cheap, so it runs on every event.
+  # tested with the Node test runner.
   console-test:
     name: console tests (node)
+    needs: changes
+    if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -847,6 +907,8 @@ jobs:
   # its own state. Exercise the real SQL with both engines.
   alerts-test:
     name: alerts worker tests (node)
+    needs: changes
+    if: needs.changes.outputs.alerts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -874,7 +936,7 @@ jobs:
       - name: Unit tests
         working-directory: workers/alerts
         env:
-          ALERTS_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/velmora_test
+          ALERTS_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test
         run: node --test test/*.test.js
 
   ci-ok:
@@ -885,29 +947,41 @@ jobs:
     timeout-minutes: 5
     steps:
       - run: |
-          # Only the PR-only caller may skip, and only outside pull_request.
-          # A private PR skips the caller but fails ci-ok without scanning.
-          # The path-filtered bridge jobs must succeed when the filter says
-          # bridge=true and must be skipped (not failed or cancelled) when it
-          # says bridge=false; the filter job itself must succeed.
-          if ! jq -e --arg event "$CI_EVENT_NAME" --arg bridge "$BRIDGE" '
-            . as $n |
-            ["bridge-native", "bridge-postgres", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build", "worker-e2e"] as $filtered |
-            ($n | length) > 1 and
-            $n["public-pr-security"].result == (if $event == "pull_request" then "success" else "skipped" end) and
-            $n.changes.result == "success" and
-            ($bridge == "true" or $bridge == "false") and
-            all($filtered[]; $n[.].result == (if $bridge == "true" then "success" else "skipped" end)) and
-            ($n | del(.["public-pr-security"]) | del(.[$filtered[]]) | all(.[]; .result == "success"))
-          ' <<< "$NEEDS_JSON" > /dev/null; then
-            echo "ci-ok: a required job did not succeed"
+          # Every job must report the result prescribed for this event and area.
+          # An unset area, failed filter, unexpected skip or cancellation fails ci-ok.
+          if ! jq -en --arg event "$CI_EVENT_NAME" --argjson areas "$AREA_FLAGS" --argjson needs "$NEEDS_JSON" '
+            {
+              rust: ["rust-test", "cargo-deny"],
+              engine: ["rust-test-features", "rust-worker-pinned-tls", "rust-tls-pq-wasm"],
+              wasm: ["rust-wasm"],
+              msrv: ["rust-msrv"],
+              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build", "worker-e2e"],
+              console: ["console-test"],
+              alerts: ["alerts-test"]
+            } | to_entries as $groups |
+            ($groups | all(
+              $areas[.key] == "true" or ($event == "pull_request" and $areas[.key] == "false")
+            )) and
+            ($needs | map_values(.result)) == (
+              reduce $groups[] as $group (
+                {
+                  changes: "success",
+                  "public-pr-security": (if $event == "pull_request" then "success" else "skipped" end)
+                };
+                reduce $group.value[] as $job (.;
+                  .[$job] = (if $areas[$group.key] == "true" then "success" else "skipped" end)
+                )
+              )
+            )
+          ' > /dev/null; then
+            echo "ci-ok: a required job did not report the expected result"
             exit 1
           fi
           echo "ci-ok: all required jobs passed"
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           CI_EVENT_NAME: ${{ github.event_name }}
-          BRIDGE: ${{ needs.changes.outputs.bridge }}
+          AREA_FLAGS: ${{ toJSON(needs.changes.outputs) }}
 
   # Production deploy of the S3 Worker after ci-ok on a push to main, in two
   # jobs. They are not part of ci-ok, and ci-ok never depends on them.
