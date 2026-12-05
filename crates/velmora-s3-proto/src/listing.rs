@@ -1,5 +1,5 @@
-// Provenance: the delimiter fold, lookahead, XML field rules and `url_encode` /
-// `xml_character` are carved from TogetherWeOwn/qerith at commit fc09396c,
+// Provenance: the delimiter fold, lookahead and listing field rules are carved
+// from TogetherWeOwn/qerith at commit fc09396c,
 // crates/qerith-core/src/s3/archive/listing.rs (the `Cursor` type, the body of
 // `Adapter::list` and the two helpers), and the ListBuckets XML from
 // crates/qerith-core/src/s3/archive/mod.rs lines 231-243. License: MIT.
