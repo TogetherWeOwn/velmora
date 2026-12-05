@@ -20,9 +20,10 @@ use velmora_bridge::fanout::{
 use velmora_bridge::ingress::IngressError;
 use velmora_bridge::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use velmora_bridge::{RespBody, S3Response};
-use worker::js_sys::{BigInt, Function, Object, Promise, Reflect, Uint8Array};
+use worker::js_sys::{BigInt, Object, Promise, Reflect, Uint8Array};
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
+use worker::web_sys::AbortSignal;
 use worker::{console_error, Context, EncodeBody, Env, Headers, Response, ResponseBody};
 
 /// The binding of this Worker to itself.
@@ -35,25 +36,10 @@ fn key(name: &str) -> JsValue {
     JsValue::from_str(name)
 }
 
-/// `target.name(args...)`, awaited if it returns a promise.
-async fn call(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue, JsValue> {
-    let f: Function = Reflect::get(target, &key(name))?.dyn_into()?;
-    let out = match args {
-        [] => f.call0(target)?,
-        [a] => f.call1(target, a)?,
-        [a, b] => f.call2(target, a, b)?,
-        _ => return Err(JsValue::NULL),
-    };
-    match out.dyn_into::<Promise>() {
-        Ok(promise) => JsFuture::from(promise).await,
-        Err(value) => Ok(value),
-    }
-}
-
 /// The service binding and the client's stream.
 pub struct SelfPipe {
     binding: JsValue,
-    writable: JsValue,
+    output: FanoutOutput,
     download: Option<crate::metrics::Download>,
     last_part: std::cell::Cell<Option<u64>>,
 }
@@ -65,6 +51,7 @@ impl SelfPipe {
     fn new(
         env: &Env,
         len: u64,
+        client_signal: &AbortSignal,
         download: Option<crate::metrics::Download>,
     ) -> Result<(SelfPipe, worker::web_sys::ReadableStream), &'static str> {
         let binding = Reflect::get(env.as_ref(), &key(BINDING)).map_err(|_| "NoBinding")?;
@@ -74,11 +61,12 @@ impl SelfPipe {
         }
         let fixed = worker::worker_sys::FixedLengthStream::new_big_int(BigInt::from(len))
             .map_err(|_| "PipeSetup")?;
-        let writable = fixed.writable().into();
+        let output =
+            FanoutOutput::new(fixed.writable().as_ref(), client_signal).map_err(|_| "PipeSetup")?;
         Ok((
             SelfPipe {
                 binding,
-                writable,
+                output,
                 download,
                 last_part: std::cell::Cell::new(None),
             },
@@ -89,53 +77,44 @@ impl SelfPipe {
 
 #[worker::wasm_bindgen::prelude::wasm_bindgen(
     wasm_bindgen = worker::wasm_bindgen,
-    inline_js = "export async function pipeMetered(body, writable, record, perChunk) {
-  const reader = body.getReader({mode: 'byob'});
-  let writer;
-  let total = 0;
-  try {
-    writer = writable.getWriter();
-    const cap = 64 * 1024;
-    let view = new Uint8Array(cap);
-    for (;;) {
-      const {value, done} = await reader.readAtLeast(cap, view);
-      if (value?.byteLength) {
-        const bytes = value.byteLength;
-        await writer.write(value);
-        if (perChunk) record(bytes);
-        else total += bytes;
-      }
-      if (done) return;
-      view = new Uint8Array(value.buffer);
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-    writer?.releaseLock();
-    if (!perChunk && total) record(total);
-  }
-}"
+    module = "/src/fanout.mjs"
 )]
 extern "C" {
-    /// Forward bounded runtime-owned buffers and count only accepted writes.
-    /// Tenant usage retains its per-chunk accounting clock. Analytics-only
-    /// bytes are reported once per child, including accepted partial bytes.
-    #[wasm_bindgen(catch, js_name = pipeMetered)]
-    fn pipe_metered(
+    type FanoutOutput;
+
+    #[wasm_bindgen(constructor, catch)]
+    fn new(writable: &JsValue, client_signal: &AbortSignal) -> Result<FanoutOutput, JsValue>;
+
+    #[wasm_bindgen(method)]
+    fn fetch(this: &FanoutOutput, binding: &JsValue, url: &JsValue, init: &Object) -> Promise;
+
+    #[wasm_bindgen(method, js_name = pipe)]
+    fn pipe_body(
+        this: &FanoutOutput,
         body: &JsValue,
-        writable: &JsValue,
-        record: &Function,
+        length: u32,
+        record: &JsValue,
         per_chunk: bool,
-    ) -> Result<Promise, JsValue>;
+    ) -> Promise;
+
+    #[wasm_bindgen(method)]
+    fn discard(this: &FanoutOutput, body: &JsValue);
+
+    #[wasm_bindgen(method)]
+    fn refusal(this: &FanoutOutput, body: &JsValue, cap: usize) -> Promise;
+
+    #[wasm_bindgen(method)]
+    fn close(this: &FanoutOutput) -> Promise;
+
+    #[wasm_bindgen(method)]
+    fn abort(this: &FanoutOutput) -> Promise;
 }
 
 impl SubPipe for SelfPipe {
-    /// The sub-response's `ReadableStream`, or `null`.
-    type Body = JsValue;
+    /// The sub-response's stream and its declared length.
+    type Body = (JsValue, Option<u64>);
 
-    async fn open(&self, sub: &SubRequest) -> Result<SubResponse<JsValue>, FanoutError> {
+    async fn open(&self, sub: &SubRequest) -> Result<SubResponse<Self::Body>, FanoutError> {
         let transport = |_| FanoutError::Transport;
         let headers = Object::new();
         Reflect::set(&headers, &key(TOKEN_HEADER), &key(&sub.token)).map_err(transport)?;
@@ -148,99 +127,65 @@ impl SubPipe for SelfPipe {
                 download.retry_part();
             }
         }
-        let resp = call(&self.binding, "fetch", &[&url, &init])
+        let resp = JsFuture::from(self.output.fetch(&self.binding, &url, &init))
             .await
+            .and_then(|value| value.dyn_into::<worker::web_sys::Response>())
             .map_err(transport)?;
-        let status = Reflect::get(&resp, &key("status"))
+        let status = resp.status();
+        let headers = resp.headers();
+        let length = headers
+            .get("content-length")
             .ok()
-            .and_then(|s| s.as_f64())
-            .filter(|s| (100.0..1000.0).contains(s))
-            .ok_or(FanoutError::Transport)? as u16;
-        let headers = Reflect::get(&resp, &key("headers")).map_err(transport)?;
-        let length = call(&headers, "get", &[&key("content-length")])
-            .await
-            .ok()
-            .and_then(|v| v.as_string())
+            .flatten()
             .and_then(|v| v.parse::<u64>().ok());
-        let body = Reflect::get(&resp, &key("body")).map_err(transport)?;
         let no_retry = status == 503
-            && call(
-                &headers,
-                "get",
-                &[&key(velmora_bridge::fanout::NO_RETRY_HEADER)],
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_string())
-            .as_deref()
+            && headers
+                .get(velmora_bridge::fanout::NO_RETRY_HEADER)
+                .ok()
+                .flatten()
+                .as_deref()
                 == Some("1");
         Ok(SubResponse {
             status,
             length,
             no_retry,
-            body,
+            body: (resp.body().map_or(JsValue::NULL, Into::into), length),
         })
     }
 
-    /// The runtime moves the bytes. The sub-response has a declared
-    /// length, so a body that ends early is an error here, and an error
-    /// aborts the client's stream.
-    async fn pipe(&self, body: JsValue) -> Result<(), FanoutError> {
-        if let Some(download) = &self.download {
-            let count = |bytes: u32| download.bytes(u64::from(bytes));
-            let record = worker::wasm_bindgen::closure::ScopedClosure::borrow(&count);
-            let done = pipe_metered(
-                &body,
-                &self.writable,
-                record.as_ref().unchecked_ref(),
-                download.meters_tenant(),
-            )
-            .map_err(|_| FanoutError::Pipe)?;
-            return JsFuture::from(done)
-                .await
-                .map(|_| ())
-                .map_err(|_| FanoutError::Pipe);
-        }
-        let options = Object::new();
-        Reflect::set(&options, &key("preventClose"), &JsValue::TRUE)
-            .map_err(|_| FanoutError::Pipe)?;
-        call(&body, "pipeTo", &[&self.writable, &options])
+    /// Forward bounded runtime-owned buffers. Count only accepted
+    /// writes, with per-chunk accounting for tenant usage.
+    async fn pipe(&self, (body, length): Self::Body) -> Result<(), FanoutError> {
+        let length = length
+            .and_then(|length| u32::try_from(length).ok())
+            .ok_or(FanoutError::Length)?;
+        let count = |bytes: u32| {
+            if let Some(download) = &self.download {
+                download.bytes(u64::from(bytes));
+            }
+        };
+        let record = worker::wasm_bindgen::closure::ScopedClosure::borrow(&count);
+        let done = self.output.pipe_body(
+            &body,
+            length,
+            record.as_ref(),
+            self.download.as_ref().is_some_and(|d| d.meters_tenant()),
+        );
+        JsFuture::from(done)
             .await
             .map(|_| ())
             .map_err(|_| FanoutError::Pipe)
     }
 
-    async fn refusal(&self, body: JsValue, cap: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let Ok(reader) = call(&body, "getReader", &[]).await else {
-            return out;
-        };
-        while out.len() < cap {
-            let Ok(step) = call(&reader, "read", &[]).await else {
-                break;
-            };
-            let done = Reflect::get(&step, &key("done"))
-                .map(|d| d.is_truthy())
-                .unwrap_or(true);
-            let Ok(chunk) =
-                Reflect::get(&step, &key("value")).and_then(|v| v.dyn_into::<Uint8Array>())
-            else {
-                break;
-            };
-            let take = (cap - out.len()).min(chunk.length() as usize);
-            out.extend_from_slice(&chunk.subarray(0, take as u32).to_vec());
-            if done {
-                break;
-            }
-        }
-        let _ = call(&reader, "cancel", &[]).await;
-        out
+    async fn refusal(&self, (body, _): Self::Body, cap: usize) -> Vec<u8> {
+        JsFuture::from(self.output.refusal(&body, cap))
+            .await
+            .map(|bytes| Uint8Array::from(bytes).to_vec())
+            .unwrap_or_default()
     }
 
-    async fn discard(&self, body: JsValue) {
-        if !body.is_null() && !body.is_undefined() {
-            let _ = call(&body, "cancel", &[]).await;
-        }
+    fn discard(&self, (body, _): Self::Body) {
+        self.output.discard(&body);
     }
 
     async fn sleep(&self, ms: u32) {
@@ -249,14 +194,14 @@ impl SubPipe for SelfPipe {
 
     /// Fails if fewer bytes were written than the response declared.
     async fn close(&self) -> Result<(), FanoutError> {
-        call(&self.writable, "close", &[])
+        JsFuture::from(self.output.close())
             .await
             .map(|_| ())
             .map_err(|_| FanoutError::Pipe)
     }
 
     async fn abort(&self) {
-        let _ = call(&self.writable, "abort", &[&key("sub-range failed")]).await;
+        let _ = JsFuture::from(self.output.abort()).await;
     }
 }
 
@@ -305,6 +250,7 @@ fn carry_cors_on_error(
 /// that cannot be read is an error response, not a `200` that breaks.
 /// The rest is piped under `waitUntil`, in order; a failure aborts the
 /// stream.
+#[allow(clippy::too_many_arguments)]
 pub async fn respond(
     env: &Env,
     ctx: &Context,
@@ -312,6 +258,7 @@ pub async fn respond(
     request_id: &str,
     observed: &mut GetObservation,
     bucket_cors_enabled: bool,
+    client_signal: &AbortSignal,
     download: Option<crate::metrics::Download>,
 ) -> (u16, Response, Option<String>) {
     let (status, headers) = (resp.status, resp.headers);
@@ -341,7 +288,7 @@ pub async fn respond(
             code,
         )
     };
-    let (pipe, readable) = match SelfPipe::new(env, fan.len(), download) {
+    let (pipe, readable) = match SelfPipe::new(env, fan.len(), client_signal, download) {
         Ok(made) => made,
         Err(cause) => {
             observed.mark_fault(Stage::SubrangeTransport, Fault::named(cause));
@@ -356,6 +303,7 @@ pub async fn respond(
         Ok(first) => first,
         Err(resp) => {
             console_error!("fanout: first sub-range refused, status {}", resp.status);
+            pipe.abort().await;
             return refuse(resp);
         }
     };
@@ -374,7 +322,7 @@ pub async fn respond(
     })();
     let Ok(resp) = built else {
         observed.mark_fault(Stage::Other, Fault::named("ResponseBuild"));
-        pipe.discard(first).await;
+        pipe.discard(first);
         pipe.abort().await;
         return refuse(IngressError::Internal.response());
     };

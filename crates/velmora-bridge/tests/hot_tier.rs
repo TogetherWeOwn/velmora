@@ -1838,14 +1838,18 @@ async fn last_read_is_written_at_most_once_an_hour() {
 
     minutes(10);
     hot.get_ok("read").await;
+    let first = hot.rig.now().0;
+    assert_eq!(stamp(&hot), first);
+
+    minutes(10);
+    hot.get_ok("read").await;
     minutes(49);
     hot.get_ok("read").await;
-    assert_eq!(stamp(&hot), uploaded, "stamped twice within the hour");
+    assert_eq!(stamp(&hot), first, "stamped twice within the hour");
 
     minutes(1);
     hot.get_ok("read").await;
-    let first = hot.rig.now().0;
-    assert_eq!(first - uploaded, READ_STAMP_MS);
+    let first = first + READ_STAMP_MS;
     assert_eq!(stamp(&hot), first);
 
     for _ in 0..5 {
@@ -2732,6 +2736,28 @@ async fn a_never_read_cold_extent_is_not_cached_on_its_first_read() {
     assert_eq!(hot.bridge().nntp.connects(), connects + 1);
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_cold_extent_needs_a_real_read_before_promotion() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let extent = hot.released("small-released").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge().clock.advance_secs(1);
+    assert!(hot.rig.now().0 - extent.created_at.0 < READ_STAMP_MS);
+    assert_eq!(hot.num(&extent, "last_read_at"), Some(extent.created_at.0));
+
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&extent) && !hot.has_safety(&extent));
+    assert_eq!(hot.num(&extent, "last_read_at"), Some(hot.rig.now().0));
+
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+    assert!(hot.has_cache(&extent));
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
 }
 
 /// Under `COLD_FILL=reread`, a released extent last read long ago is read

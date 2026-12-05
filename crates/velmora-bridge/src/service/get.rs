@@ -2,8 +2,8 @@
 //!
 //! HEAD answers from the catalogue alone. GET serves each extent from the
 //! R2 cache or safety copy. On a miss, it verifies the Usenet ciphertext,
-//! waits for a confirmed R2 write, then reads the requested span from
-//! R2. Only plaintext whose sealed chunks authenticated is returned.
+//! then serves it directly or fills R2 and reads back the requested span.
+//! Only plaintext whose sealed chunks authenticated is returned.
 //! A read stamps the extent's
 //! `last_read_at`, at most once an hour: the hot-tier eviction order.
 
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures_util::future::{maybe_done, poll_fn, select, Either, FutureExt, LocalBoxFuture};
+use futures_util::future::{poll_fn, select, Either, FutureExt, LocalBoxFuture};
 use futures_util::stream::{self, Stream, StreamExt};
 use velmora_s3_proto::{plan_read, Conditions, ErrorCode, ObjectMetadata};
 
@@ -42,6 +42,9 @@ use crate::types::{
 /// Least time between two `last_read_at` writes for one extent. The
 /// eviction order only needs to be this fine.
 pub const READ_STAMP_MS: i64 = 3_600_000;
+/// A second provider fetch is bounded to one small extent when the first
+/// cold read skips promotion based on a creation-only stamp.
+const SMALL_EXTENT_BYTES: u64 = 1024 * 1024;
 const HIT_FLUSH_MS: i64 = 15 * 60 * 1_000;
 // Bound the unflushed traffic when a busy isolate is retired before the
 // time gate. Sparse traffic can still lose its last best-effort batch.
@@ -144,7 +147,7 @@ fn remembered(now: UnixMs, extent: &ExtentId, from_cache: bool, copies: Option<R
 /// whatever this isolate remembers, since only the stamp counts it.
 async fn stamp_read<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
-    extent: &ExtentId,
+    extent: &ExtentRow,
     from_cache: bool,
     copies: Option<R2Copies>,
 ) where
@@ -159,13 +162,23 @@ async fn stamp_read<C, B, N, J, K, T>(
         return;
     }
     let now = bridge.clock.now();
-    if remembered(now, extent, from_cache, copies) {
+    if remembered(now, &extent.id, from_cache, copies) {
         return;
     }
+    // Let a small extent's first read replace the creation seed even
+    // within the first hour. A concurrent read's newer stamp still wins.
+    let min_gap_ms = if extent.plain_size < SMALL_EXTENT_BYTES {
+        READ_STAMP_MS.min(now.0.saturating_sub(extent.created_at.0).max(0))
+    } else {
+        READ_STAMP_MS
+    };
     let stamped = bridge
         .catalog
-        .touch_read(extent, now, READ_STAMP_MS, from_cache);
+        .touch_read(&extent.id, now, min_gap_ms, from_cache);
     if let Ok(at) = stamped.await {
+        if small_creation_seed(extent, at) {
+            return;
+        }
         // Another isolate may have stamped it: remember the stamp the
         // catalogue holds, not the time of this read.
         STAMPED.with(|memo| {
@@ -173,17 +186,22 @@ async fn stamp_read<C, B, N, J, K, T>(
             if memo.len() >= STAMP_MEMO {
                 memo.clear();
             }
-            memo.insert(extent.as_str().to_owned(), at.0);
+            memo.insert(extent.id.as_str().to_owned(), at.0);
         });
     }
 }
 
+fn small_creation_seed(extent: &ExtentRow, at: UnixMs) -> bool {
+    extent.plain_size < SMALL_EXTENT_BYTES && at == extent.created_at
+}
+
 /// Whether a verified cold read of `extent` is written to R2. Under
 /// [`ColdFill::Reread`] a released extent is cached only if it was read
-/// within [`COLD_FILL_REREAD_MS`] (release seeds the stamp from creation),
-/// so a one-time read costs no R2 write and readback. An extent that is
-/// not released, or is no longer releasable (the fill is its safety
-/// copy), always fills, as does one whose stamp cannot be read.
+/// within [`COLD_FILL_REREAD_MS`]. For small extents the creation time
+/// seeded at release only sets eviction order and does not count as a
+/// read. An extent that is not released, or is no longer releasable (the
+/// fill is its safety copy), always fills, as does one whose stamp cannot
+/// be read.
 async fn admit_fill<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
 where
     C: Catalog,
@@ -205,7 +223,9 @@ where
         bridge.catalog.last_read_at(&extent.id),
     );
     match stamp.await {
-        Some(Ok(Some(at))) => bridge.clock.now().within(at, COLD_FILL_REREAD_MS),
+        Some(Ok(Some(at))) => {
+            !small_creation_seed(extent, at) && bridge.clock.now().within(at, COLD_FILL_REREAD_MS)
+        }
         Some(Ok(None)) => false,
         Some(Err(_)) | None => true,
     }
@@ -698,7 +718,7 @@ fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copi
             let Some(at) = extent.last_read_at else {
                 continue;
             };
-            if !stamped_recently(now, at.0) {
+            if small_creation_seed(&extent.row, at) || !stamped_recently(now, at.0) {
                 continue;
             }
             if memo.len() >= STAMP_MEMO {
@@ -1038,7 +1058,7 @@ type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
-    /// Read from Usenet and served without an R2 fill.
+    /// Read from Usenet and ready to serve, including after a settled fill.
     Cold((Vec<u8>, Charge)),
     Fill(LocalBoxFuture<'a, Item>),
 }
@@ -1274,7 +1294,7 @@ async fn relay<C, B, N, J, K, T>(
     // again when the reader asks, and the body runs ahead again once
     // the reader asks for a piece soon after it took the one before.
     let mut eager = can_run_ahead;
-    let mut prefetched: Option<Prefetched> = None;
+    let mut prefetched: Option<Prefetched<'_>> = None;
     for (at, piece) in todo.iter().enumerate() {
         // A piece taken back after a client stall is still the same read.
         let mut first_eligible_at = None;
@@ -1287,50 +1307,65 @@ async fn relay<C, B, N, J, K, T>(
                 out.wanted().await;
             }
             cold.mid = at > 0;
-            let (item, from_usenet) = if let Some(prefetched) = prefetched.take() {
+            let was_prefetched = prefetched.is_some();
+            let prepared = if let Some(prefetched) = prefetched.take() {
                 first_eligible_at = Some(prefetched.first_eligible_at);
-                (prefetched.item, prefetched.from_usenet)
+                prefetched.prepared
             } else {
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
-                match cold.prepare(&bucket, piece, first).await {
-                    Ok(Prepared::Warm(held)) => (Ok(held), false),
-                    Ok(Prepared::Cold(held)) => {
-                        read_from_usenet = true;
-                        (Ok(held), true)
-                    }
-                    Ok(Prepared::Fill(fill)) => {
-                        read_from_usenet = true;
-                        match (timer, todo.get(at + 1)) {
-                            (Some(sleep), Some(next)) if eager && cold.can_prefetch(next) => {
-                                match Box::pin(send_cold_with_prefetch(
-                                    &mut cold, &bucket, &out, fill, next, sleep,
-                                ))
-                                .await
-                                {
-                                    PairResult::Sent(next) => {
-                                        prefetched = Some(next);
-                                        break;
-                                    }
-                                    PairResult::Stalled => {
-                                        download::stalled_piece();
-                                        eager = false;
-                                        continue;
-                                    }
-                                    PairResult::Failed(error) => {
-                                        (cold.after_fill(&bucket, piece, error).await, true)
-                                    }
+                cold.prepare(&bucket, piece, first).await
+            };
+            let mut following = None;
+            let (item, from_usenet) = match prepared {
+                Ok(Prepared::Warm(held)) => (Ok(held), false),
+                Ok(Prepared::Cold(held)) => (Ok(held), true),
+                Ok(Prepared::Fill(fill)) => {
+                    read_from_usenet = true;
+                    match (timer, &todo[at + 1..]) {
+                        (Some(sleep), [next, rest @ ..])
+                            if eager
+                                && piece.extent.id != next.extent.id
+                                && cold.can_prefetch(next) =>
+                        {
+                            let next = ReadAhead {
+                                piece: next,
+                                last: rest.is_empty(),
+                                wait_for_reader: was_prefetched,
+                            };
+                            match Box::pin(send_cold_with_prefetch(
+                                &mut cold, &bucket, &out, fill, next, sleep,
+                            ))
+                            .await
+                            {
+                                PairResult::Sent(next) => {
+                                    prefetched = next;
+                                    break;
+                                }
+                                PairResult::Stalled => {
+                                    download::stalled_piece();
+                                    eager = false;
+                                    continue;
+                                }
+                                PairResult::Failed(error, next) => {
+                                    following = next;
+                                    (cold.after_fill(&bucket, piece, error).await, true)
                                 }
                             }
-                            _ => (cold.settle(&bucket, piece, fill).await, true),
                         }
+                        _ => (cold.settle(&bucket, piece, fill).await, true),
                     }
-                    Err(error) => (Err(error), false),
                 }
+                Err(error) => (Err(error), false),
             };
             let failed = item.is_err();
             // A warm retry of a previously cold piece is still the same miss.
             read_from_usenet |= from_usenet;
-            let hit_bytes = if measure && !failed && !read_from_usenet {
+            // A fill completed during a stall is still a miss for this body.
+            let hit_bytes = if measure
+                && !failed
+                && !read_from_usenet
+                && !matches!(cold.wrote(&piece.extent), FillWrite::Stored(_))
+            {
                 piece.extent.cipher_size
             } else {
                 0
@@ -1338,6 +1373,9 @@ async fn relay<C, B, N, J, K, T>(
             let item = (item, hit_bytes);
             // Release the provider slots before the last item or an error.
             // The client may stop reading the body after either.
+            if failed {
+                drop(following.take());
+            }
             if at == last || failed {
                 cold.hang_up().await;
             }
@@ -1352,6 +1390,7 @@ async fn relay<C, B, N, J, K, T>(
                     let sent = out.send_within(item, sleep(PIECE_WAIT_MS));
                     let sent = Spent::time(&bridge.clock, &spent.send, sent);
                     if !cold.wait(sent).await {
+                        cold.finish_prefetch(following).await;
                         download::stalled_piece();
                         eager = false;
                         continue;
@@ -1389,34 +1428,41 @@ async fn relay<C, B, N, J, K, T>(
             if failed {
                 return;
             }
+            prefetched = following;
             break;
         }
     }
 }
 
-struct Prefetched {
-    item: Item,
-    from_usenet: bool,
+struct Prefetched<'a> {
+    prepared: core::result::Result<Prepared<'a>, ReadFail>,
     first_eligible_at: UnixMs,
 }
 
-enum PairResult {
-    Sent(Prefetched),
+enum PairResult<'a> {
+    Sent(Option<Prefetched<'a>>),
     Stalled,
-    Failed(ReadFail),
+    Failed(ReadFail, Option<Prefetched<'a>>),
 }
 
-/// Overlaps the first fill and readback with one following piece. Only
-/// the first result is allowed into the body until its client takes it.
-async fn send_cold_with_prefetch<'b, C, B, N, J, K, T>(
+struct ReadAhead<'a> {
+    piece: &'a Piece,
+    last: bool,
+    wait_for_reader: bool,
+}
+
+/// Overlaps the fill and readback with preparing the next piece. Return
+/// its fill to the relay if there is another fetch to overlap with it.
+async fn send_cold_with_prefetch<'b, 'p, C, B, N, J, K, T>(
     cold: &mut Cold<'b, C, B, N, J, K, T>,
-    bucket: &Bucket,
+    bucket: &'p Bucket,
     out: &Out<(Item, u64)>,
     fill: LocalBoxFuture<'_, Item>,
-    next_piece: &Piece,
+    next: ReadAhead<'p>,
     sleep: &Sleeper,
-) -> PairResult
+) -> PairResult<'p>
 where
+    'b: 'p,
     C: Catalog,
     B: BlobStore,
     N: NntpConnector,
@@ -1426,51 +1472,67 @@ where
 {
     let bridge = cold.bridge;
     let spent = Rc::clone(&cold.spent);
-    let first_eligible_at = bridge.clock.now();
-    let mut ahead = core::pin::pin!(maybe_done(async {
-        cold.mid = true;
-        let prepared = cold.prepare(bucket, next_piece, first_eligible_at).await;
-        // Only a fill keeps its connections watched (`settle`), and leaves
-        // them for the next extent. A read served without one, or one that
-        // failed, has nothing watching them while the piece before is
-        // filled and sent: they end now, before they outlive their permits.
-        let (item, from_usenet) = match prepared {
-            Ok(Prepared::Warm(held)) => (Ok(held), false),
-            Ok(Prepared::Fill(fill)) => (cold.settle(bucket, next_piece, fill).await, true),
-            Ok(Prepared::Cold(held)) => {
-                cold.hang_up().await;
-                (Ok(held), true)
+    let started = Cell::new(false);
+    let mut current = core::pin::pin!(async {
+        let held = fill.await?;
+        let send = out.send_within((Ok(held), 0), sleep(PIECE_WAIT_MS));
+        Ok(Spent::time(&bridge.clock, &spent.send, send).await)
+    });
+    let (sent, prepared) = {
+        let ahead = core::pin::pin!(async {
+            // While the client is still busy with the previous piece, a
+            // prefetched fill is already as far ahead as it may go.
+            if next.wait_for_reader && !out.is_wanted() {
+                cold.wait(out.wanted()).await;
+                if !cold.can_prefetch(next.piece) {
+                    return None;
+                }
             }
-            Err(error) => {
+            started.set(true);
+            let first_eligible_at = bridge.clock.now();
+            cold.mid = true;
+            let prepared = cold.prepare(bucket, next.piece, first_eligible_at).await;
+            let prepared = match prepared {
+                // There is no following fetch to start beside the last
+                // fill, so it can run beside the preceding one.
+                Ok(Prepared::Fill(fill)) if next.last => cold
+                    .settle(bucket, next.piece, fill)
+                    .await
+                    .map(Prepared::Cold),
+                other => other,
+            };
+            if matches!(prepared, Ok(Prepared::Cold(_)) | Err(_)) {
                 cold.hang_up().await;
-                (Err(error), false)
             }
-        };
-        Prefetched {
-            item,
-            from_usenet,
-            first_eligible_at,
+            Some(Prefetched {
+                prepared,
+                first_eligible_at,
+            })
+        });
+        match select(current.as_mut(), ahead).await {
+            Either::Left((sent, ahead)) => {
+                // Finish any read already underway. Cancelling it here
+                // makes a resumed or recovered body fetch those bytes again.
+                let prepared = if started.get() { ahead.await } else { None };
+                (Some(sent), prepared)
+            }
+            Either::Right((prepared, _)) => (None, prepared),
         }
-    }));
-    let item = match select(fill, ahead.as_mut()).await {
-        Either::Left((item, _)) => item,
-        Either::Right(((), fill)) => fill.await,
     };
-    let held = match item {
-        Ok(held) => held,
-        Err(error) => return PairResult::Failed(error),
+    let sent = match sent {
+        Some(sent) => sent,
+        // The fetch finished first. Keep watching its open sessions while
+        // the current piece finishes its fill and waits for the client.
+        None => cold.wait(current).await,
     };
-    let send = out.send_within((Ok(held), 0), sleep(PIECE_WAIT_MS));
-    let send = core::pin::pin!(Spent::time(&bridge.clock, &spent.send, send));
-    let sent = match select(send, ahead.as_mut()).await {
-        Either::Left((sent, _)) => sent,
-        Either::Right(((), send)) => send.await,
-    };
-    if !sent {
-        return PairResult::Stalled;
+    match sent {
+        Ok(true) => PairResult::Sent(prepared),
+        Ok(false) => {
+            cold.finish_prefetch(prepared).await;
+            PairResult::Stalled
+        }
+        Err(error) => PairResult::Failed(error, prepared),
     }
-    ahead.as_mut().await;
-    PairResult::Sent(ahead.take_output().expect("prefetch completed"))
 }
 
 /// How long a piece that was produced ahead waits for the reader of the
@@ -1893,7 +1955,6 @@ where
             return Err(ReadFail::Unavailable(Fault::named("ExtentMissing")));
         }
         let bridge = self.bridge;
-        let extent = &piece.extent;
         let spent = Rc::clone(&self.spent);
         let all = span.len + piece.len;
         let room = Rc::clone(&self.room);
@@ -1905,7 +1966,7 @@ where
         let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
         if !self.no_cold_fill {
-            self.wait(stamp_read(bridge, &extent.id, from_cache, piece.copies))
+            self.wait(stamp_read(bridge, &piece.extent, from_cache, piece.copies))
                 .await;
         }
         Ok(held)
@@ -2044,6 +2105,19 @@ where
         }
     }
 
+    /// Give an already fetched extent its normal cache fill before
+    /// releasing its charge. A stalled body can then resume from R2
+    /// without fetching those bytes from Usenet a second time.
+    async fn finish_prefetch(&mut self, prefetched: Option<Prefetched<'_>>) {
+        if let Some(Prefetched {
+            prepared: Ok(Prepared::Fill(fill)),
+            ..
+        }) = prefetched
+        {
+            drop(self.wait(fill).await);
+        }
+    }
+
     /// After a failed fill: the piece from any store [`Cold::plan`] allows,
     /// so one the fill confirmed before its counts failed as well as the
     /// skipped ones, but never one it may have written unconfirmed. Else
@@ -2120,7 +2194,7 @@ where
         let stamp = bounded(
             bridge.budget.sleeper(),
             ADMIT_WAIT_MS,
-            stamp_read(bridge, &extent.id, false, piece.copies),
+            stamp_read(bridge, extent, false, piece.copies),
         );
         self.wait(stamp).await;
         Ok(Prepared::Cold(held))
@@ -2258,7 +2332,7 @@ where
                             let item = retain(&room, work, plain)
                                 .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                             self.read_turn = None;
-                            stamp_read(bridge, &extent.id, true, piece.copies).await;
+                            stamp_read(bridge, extent, true, piece.copies).await;
                             return Ok(Prepared::Warm(item));
                         }
                         work

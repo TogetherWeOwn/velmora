@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import subprocess
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -18,7 +19,7 @@ LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
-def cloudflare(path, method="GET"):
+def cloudflare(path, method="GET", missing_ok=False):
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
     token = os.environ["CLOUDFLARE_API_TOKEN"]
     if not re.fullmatch(r"[0-9a-f]{32}", account):
@@ -28,7 +29,7 @@ def cloudflare(path, method="GET"):
         connection.request(method, f"/client/v4/accounts/{account}/{path}",
                            headers={"Authorization": f"Bearer {token}"})
         response = connection.getresponse()
-        if method == "DELETE" and response.status == 404:
+        if (method == "DELETE" or missing_ok) and response.status == 404:
             return None
         if not 200 <= response.status < 300:
             raise SystemExit(f"Cloudflare staging {method} failed (HTTP {response.status})")
@@ -40,7 +41,7 @@ def cloudflare(path, method="GET"):
     return data.get("result")
 
 
-def staging_config(name, host, database_id):
+def staging_config(name, host, database_id, collector):
     with open("wrangler.toml", "rb") as file:
         production = tomllib.load(file)
     return {
@@ -51,7 +52,11 @@ def staging_config(name, host, database_id):
         "workers_dev": True,
         "preview_urls": False,
         "no_bundle": True,
+        "logpush": False,
+        "observability": {"enabled": False, "logs": {"enabled": False}, "traces": {"enabled": False}},
+        "services": [{"binding": "TELEMETRY", "service": collector, "entrypoint": "S3Observation"}],
         "vars": {
+            "TELEMETRY_SAMPLE_PERCENT": "100",
             "ENVIRONMENT": "prod",
             "S3_HOST": host,
             "S3_REGION": "auto",
@@ -115,6 +120,10 @@ def main():
     if not all(re.fullmatch(r"[1-9][0-9]{0,15}", part) for part in (run_id, attempt)):
         raise SystemExit("Invalid staging run identity")
     name = f"{FIXTURE}-{run_id}-{attempt}"
+    collector = f"ts-velmora-s3{run_id}r{attempt}-telemetry"
+    collector_command = [sys.executable, "-I", "../telemetry/deploy.py"]
+    if cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is not None:
+        raise SystemExit("Staging collector already exists")
     subdomain = cloudflare("workers/subdomain")["subdomain"]
     if not re.fullmatch(LABEL, subdomain):
         raise SystemExit("Invalid Workers account subdomain")
@@ -128,7 +137,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as work:
         config = Path(work) / "wrangler.json"
-        config.write_text(json.dumps(staging_config(name, host, ids[0])))
+        config.write_text(json.dumps(staging_config(name, host, ids[0], collector)))
         secret_file = Path(work) / "secrets.json"
         admin_token = secrets.token_hex(32)
         secret_file.write_text(json.dumps({
@@ -138,6 +147,7 @@ def main():
         output = Path(work) / "wrangler.ndjson"
         log = Path(work) / "wrangler.log"
         try:
+            subprocess.run([*collector_command, "deploy", collector], check=True, timeout=240)
             with log.open("wb") as stream:
                 subprocess.run(
                     ["./node_modules/.bin/wrangler", "deploy", "-c", str(config),
@@ -166,7 +176,10 @@ def main():
                 raise SystemExit(f"Staging deploy failed (Cloudflare codes: {', '.join(codes) or 'none'})") from None
             raise SystemExit("Staging HTTP smoke failed") from None
         finally:
-            cloudflare(f"workers/scripts/{name}", method="DELETE")
+            try:
+                cloudflare(f"workers/scripts/{name}", method="DELETE")
+            finally:
+                subprocess.run([*collector_command, "delete", collector], check=True, timeout=120)
 
 
 if __name__ == "__main__":

@@ -638,13 +638,13 @@ fn record_layout_is_flat_unless_tenant_is_asked_for() {
 
 #[test]
 fn missing_secret_fails_closed() {
-    // Worker-only optional variables, validated by the catalogue selector
-    // or management adapter. BridgeConfig must never read these.
-    const WORKER_ONLY_OPTIONAL: [&str; 4] = [
+    // Worker-only optional variables. BridgeConfig must never read these.
+    const WORKER_ONLY_OPTIONAL: [&str; 5] = [
         "CATALOG_BACKEND",
         "PG_WRITE_TX",
         "D1_ROLLBACK_RETIRED",
         "TENANT_STORAGE_LIMIT_BYTES",
+        "TELEMETRY_SAMPLE_PERCENT",
     ];
     let (prod, dev) = wrangler_vars();
     let full = with_secrets(prod, &prod_providers());

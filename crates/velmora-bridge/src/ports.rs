@@ -1355,6 +1355,16 @@ pub trait Catalog {
         };
         Ok(Authority { key, bucket, perm })
     }
+    /// [`Self::authority`] for a request that writes, with
+    /// [`Self::restore_pending`]. The flag is read whatever the authority
+    /// says; the caller uses it only once the request is judged.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn write_authority(&self, akid: &str, bucket: &str) -> Result<(Authority, bool)> {
+        let authority = self.authority(akid, bucket).await?;
+        Ok((authority, self.restore_pending().await?))
+    }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents
     /// ([`Self::extents_to_serve`]) of `q.window`, cut at the size of

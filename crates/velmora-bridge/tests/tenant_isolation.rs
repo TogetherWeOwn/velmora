@@ -31,9 +31,10 @@ const SECRET_BODY: &[u8] = b"tenant b only";
 const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
 /// Catalogue round trips of a CopyObject refused for a source in another
 /// bucket, and of such an UploadPartCopy: what the request costs before
-/// the source is looked at (measured on the source before the rule).
-const COPY_REFUSAL_TRIPS: u32 = 2;
-const PART_COPY_REFUSAL_TRIPS: u32 = 3;
+/// the source is looked at (measured on the source before the rule). The
+/// replay flag comes with the authority of a write (one trip each before).
+const COPY_REFUSAL_TRIPS: u32 = 1;
+const PART_COPY_REFUSAL_TRIPS: u32 = 2;
 
 struct World {
     rig: Rig,
@@ -830,10 +831,13 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
 /// GetObject reads its authority, the live generation and the extents of
 /// the body in one statement too (three before), then stamps the extent
 /// it served.
+///
+/// CreateMultipartUpload reads the replay flag with its authority too
+/// (one trip of its own before).
 const AUTH_TRIPS: u32 = 1;
 const HEAD_BUCKET_TRIPS: u32 = 1;
 const GET_TRIPS: u32 = 2;
-const CREATE_UPLOAD_TRIPS: u32 = 3;
+const CREATE_UPLOAD_TRIPS: u32 = 2;
 const LIST_BUCKETS_TRIPS: u32 = 2;
 
 /// The rule reads only what every request already reads: each measured

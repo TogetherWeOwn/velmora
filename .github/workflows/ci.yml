@@ -144,6 +144,8 @@ jobs:
           fi
       - name: Check protected deploy dependency conditions
         run: python3 -I .github/scripts/check-deploy-dependencies.py
+      - name: Verify the pre-push hook and installer
+        run: python3 -I .github/scripts/test-pre-push.py
       - id: filter
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
@@ -954,7 +956,10 @@ jobs:
         run: node --version
       - name: Unit tests
         working-directory: apps/console
-        run: node --test test/*.test.js
+        run: |
+          node --test test/*.test.js
+          python3 -m unittest discover -s tools -p test_deploy.py
+          python3 -m unittest discover -s ../../workers/telemetry -p test_deploy.py
 
   # The alerts Worker uses PostgreSQL for catalogue reads and SQLite for
   # its own state. Exercise the real SQL with both engines.
@@ -1677,6 +1682,12 @@ jobs:
           set -euo pipefail
           apply=$(python3 -I tools/deploy_d1_guard.py wrangler.deploy.toml "$D1_FROZEN_AT" "$D1_FROZEN_MANIFEST_SHA256")
           echo "apply=${apply}" >> "$GITHUB_OUTPUT"
+      - name: Deploy and verify the private telemetry receiver
+        if: steps.fresh.outputs.fresh == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 -I workers/telemetry/deploy.py deploy velmora-telemetry
       # The version serving 100% of traffic now, the rollback target. A
       # Worker that does not exist yet (first deploy) has none; any other
       # failure, or a split (gradual) deployment, stops the deploy.

@@ -4,7 +4,7 @@
 //! one that does not exist. It has no row, no grant and no buckets.
 
 use super::objects::{ms, text, Cols};
-use super::replay::guard_no_replay;
+use super::replay::{guard_no_replay, replay_active};
 use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue};
@@ -308,6 +308,28 @@ pub(super) async fn authority<S: Sql>(
     authority_row(row)
 }
 
+/// See [`crate::ports::Catalog::write_authority`]: [`authority`] and the
+/// replay flag of [`super::replay::restore_pending`] in one statement.
+pub(super) async fn write_authority<S: Sql>(
+    c: &SqlCatalog<S>,
+    akid: &str,
+    bucket: &str,
+) -> Result<(Authority, bool)> {
+    let rows = c
+        .sql
+        .query(WRITE_AUTHORITY, &[text(akid), text(bucket)])
+        .await?;
+    let mut rows = rows.into_iter();
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+        return Err(BridgeError::Sql("write authority: row count".into()));
+    };
+    let replaying = match row.pop() {
+        Some(SqlValue::Int(n)) if row.len() == AUTHORITY_WIDTH => n != 0,
+        _ => return Err(BridgeError::Sql("write authority: width".into())),
+    };
+    Ok((authority_row(row)?, replaying))
+}
+
 /// The columns of `authority_cols!`, decoded as the single lookups
 /// decode them.
 pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
@@ -599,6 +621,16 @@ macro_rules! authority_from {
 pub(super) use authority_cols;
 pub(super) use authority_from;
 const AUTHORITY: &str = concat!("SELECT ", authority_cols!(), " FROM ", authority_from!());
+/// [`AUTHORITY`] with the replay flag (`replay_active!`) as its last
+/// column, for a request that writes.
+const WRITE_AUTHORITY: &str = concat!(
+    "SELECT ",
+    authority_cols!(),
+    ", ",
+    replay_active!(),
+    " FROM ",
+    authority_from!()
+);
 
 /// Columns of the key row, then of the key, bucket and permission.
 const KEY_WIDTH: usize = 6;
@@ -693,6 +725,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (GUARD_NO_ACTIVE_INTERNAL_KEY, "TT"),
         (ACTIVE_GRANT, "TT"),
         (AUTHORITY, "TT"),
+        (WRITE_AUTHORITY, "TT"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
         (MARK_REVOKED_PG, "TI"),

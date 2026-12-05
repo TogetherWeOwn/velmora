@@ -30,6 +30,7 @@ mod r2;
 mod recovery_audit;
 mod recovery_log;
 mod request_log;
+mod telemetry;
 mod usage;
 
 use std::cell::RefCell;
@@ -245,7 +246,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             let out = early(resp);
             let mut observed = initial();
             observed.mark_fault(Stage::Other, Fault::named("Config"));
-            let status = request_log::Answered {
+            let answered = request_log::Answered {
                 method: &method,
                 target: "-",
                 request_id: &request_id,
@@ -259,13 +260,15 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
-            }
-            .finish(intended, out.status_code(), &mut observed);
+            };
+            let status = answered.finish(intended, out.status_code(), &mut observed);
+            telemetry::emit(&env, &ctx, &answered, out.status_code());
             count(status, 1, 0, observed);
             return Ok(out);
         }
     };
     let cors_enabled = bridge.catalog.bucket_cors_enabled();
+    let client_signal = req.inner().signal();
     let converted = match dispatch {
         // `Mgmt` was answered above; were it ever here, it is refused,
         // never routed.
@@ -288,7 +291,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 _ => "RequestConversion",
             };
             observed.mark_fault(Stage::Other, Fault::named(fault));
-            let status = request_log::Answered {
+            let answered = request_log::Answered {
                 method: &method,
                 target: "-",
                 request_id: &request_id,
@@ -302,8 +305,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
-            }
-            .finish(e.status(), out.status_code(), &mut observed);
+            };
+            let status = answered.finish(e.status(), out.status_code(), &mut observed);
+            telemetry::emit(&env, &ctx, &answered, out.status_code());
             count(status, bridge.cfg.metrics_sample, 0, observed);
             return Ok(out);
         }
@@ -362,13 +366,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         &request_id,
         &mut get,
         cors_enabled,
+        &client_signal,
         download,
     )
     .await;
     // HTTP conversion can itself turn a response into a 500: the line has
     // the status the client got and, for a 5xx, what the handler observed
     // of it (stage, error variant, provider code; names and numbers only).
-    let metrics_status = request_log::Answered {
+    let answered = request_log::Answered {
         method: &method,
         target: &target,
         request_id: &request_id,
@@ -384,8 +389,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
             copy,
         },
-    }
-    .finish(status, out.status_code(), &mut get);
+    };
+    let metrics_status = answered.finish(status, out.status_code(), &mut get);
+    telemetry::emit(&env, &ctx, &answered, out.status_code());
     if let Some(line) = env::memory_line(&bridge) {
         console_log!("{line}");
     }
@@ -896,7 +902,10 @@ mod request_log_wiring {
         let calls: Vec<&str> = code
             .split("request_log::Answered {")
             .skip(1)
-            .map(|call| call.split(";").next().unwrap())
+            .map(|call| {
+                let (_, rest) = call.split_once("};").unwrap();
+                rest.lines().find(|line| !line.trim().is_empty()).unwrap()
+            })
             .collect();
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(calls

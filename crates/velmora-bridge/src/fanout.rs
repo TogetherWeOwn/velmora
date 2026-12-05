@@ -5,9 +5,9 @@
 //! GET whose body is larger than `GET_FANOUT_BYTES` is therefore split:
 //! the invocation that received it (the *front*) authenticates it, plans
 //! the response and its headers as for any GET, and then asks for the body
-//! in consecutive sub-ranges, one at a time, each from an invocation of
-//! its own. The front never reads those bytes: the runtime pipes each
-//! sub-response into the response of the client ([`SubPipe`]).
+//! in consecutive sub-ranges, each from an invocation of its own. The
+//! front opens one sub-range ahead while the runtime pipes the current
+//! one into the client's response ([`SubPipe`]).
 //!
 //! # The sub-request
 //!
@@ -46,8 +46,10 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::pin::pin;
 use std::rc::Rc;
 
+use futures_util::future::{select, Either};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -77,9 +79,8 @@ pub const MIN_FANOUT_BYTES: u64 = 1024 * 1024;
 pub const MAX_FANOUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Most sub-ranges one GET may have. With [`MAX_RETRIES`] and the
 /// catalogue round trips of the front it stays under the subrequest
-/// limit of an invocation (10,000). Calls through a service binding one
-/// after the other count against that limit and no other: one request
-/// to a deployed Worker made 9,000 of them.
+/// limit of an invocation (10,000). One request to a deployed Worker
+/// made 9,000 calls through a service binding.
 pub const MAX_SUBRANGES: u64 = 8192;
 /// Most retries in one download, over all its sub-ranges.
 pub const MAX_RETRIES: u32 = 1024;
@@ -474,13 +475,13 @@ pub trait SubPipe {
     async fn pipe(&self, body: Self::Body) -> Result<(), FanoutError>;
     /// At most `cap` bytes of a refusal's body. Best effort.
     async fn refusal(&self, body: Self::Body, cap: usize) -> Vec<u8>;
-    /// Cancels a body that will not be read, so the invocation that
-    /// makes it stops now and gives back what it holds.
-    async fn discard(&self, body: Self::Body);
+    /// Starts canceling an unread body without waiting for its producer.
+    fn discard(&self, body: Self::Body);
     async fn sleep(&self, ms: u32);
     /// Ends the client's stream as complete.
     async fn close(&self) -> Result<(), FanoutError>;
-    /// Ends the client's stream as failed.
+    /// Ends the client's stream as failed and cancels any in-flight
+    /// requests and unread responses left by a dropped `open` future.
     async fn abort(&self);
 }
 
@@ -561,7 +562,7 @@ impl Fanout {
             match resp.status {
                 200 if resp.length == Some(sub.len) => return Ok(resp.body),
                 200 => {
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     return Err((FanoutError::Length, None));
                 }
                 503 if !resp.no_retry
@@ -570,7 +571,7 @@ impl Fanout {
                     && self.retries.get() > 0 =>
                 {
                     self.retries.set(self.retries.get() - 1);
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     pipe.sleep(RETRY_PAUSE_MS[attempt]).await;
                     attempt += 1;
                 }
@@ -614,7 +615,7 @@ impl Fanout {
             }
             Err((cause, body)) => {
                 if let Some(body) = body {
-                    pipe.discard(body).await;
+                    pipe.discard(body);
                 }
                 let stage = match cause {
                     FanoutError::Mint | FanoutError::Status(403) => Stage::Grant,
@@ -629,23 +630,42 @@ impl Fanout {
         }
     }
 
-    /// Pipes `first` and then every further sub-range, in order, into the
-    /// client's stream, and closes it. On the first failure the stream is
-    /// aborted and nothing more is asked for.
+    /// Pipes the response in order, opening at most one sub-range
+    /// ahead. The next open can run while the current pipe is waiting
+    /// for the client, but we do not read from the next response until
+    /// the current one is done.
     pub async fn pump<P: SubPipe>(&self, pipe: &P, first: P::Body) -> Result<(), FanoutError> {
         let run = async {
-            pipe.pipe(first).await?;
+            let mut current = first;
             for index in 1..self.count() {
-                match self.open(pipe, index).await {
-                    Ok(body) => pipe.pipe(body).await?,
+                let send = pin!(pipe.pipe(current));
+                let open = pin!(self.open(pipe, index));
+                let next = match select(send, open).await {
+                    Either::Left((sent, open)) => {
+                        sent?;
+                        open.await
+                    }
+                    Either::Right((next, send)) => {
+                        if let Err(error) = send.await {
+                            if let Ok(body) | Err((_, Some(body))) = next {
+                                pipe.discard(body);
+                            }
+                            return Err(error);
+                        }
+                        next
+                    }
+                };
+                current = match next {
+                    Ok(body) => body,
                     Err((e, body)) => {
                         if let Some(body) = body {
-                            pipe.discard(body).await;
+                            pipe.discard(body);
                         }
                         return Err(e);
                     }
-                }
+                };
             }
+            pipe.pipe(current).await?;
             pipe.close().await
         };
         let done = run.await;

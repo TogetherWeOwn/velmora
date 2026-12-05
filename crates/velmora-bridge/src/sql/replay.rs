@@ -1348,10 +1348,17 @@ const SEED_ROLLBACK_MARK: &str =
 const MARK_ROLLBACK: &str = "UPDATE rollback_stamp SET rolled_back_at = ?1 \
                      WHERE id = 1 AND counter = ?2 AND rolled_back_at IS NULL";
 
-const REPLAY_ACTIVE: &str =
-    "SELECT (SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
+/// Nonzero while a replay is under way or a rollback awaits one: what
+/// [`REPLAY_ACTIVE`] reads, and a column of the authority of a write.
+macro_rules! replay_active {
+    () => {
+        "(SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
                   + (SELECT COUNT(*) FROM rollback_stamp \
-                     WHERE id = 1 AND rolled_back_at IS NOT NULL)";
+                     WHERE id = 1 AND rolled_back_at IS NOT NULL)"
+    };
+}
+pub(super) use replay_active;
+const REPLAY_ACTIVE: &str = concat!("SELECT ", replay_active!());
 
 const GUARD_NO_REPLAY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \

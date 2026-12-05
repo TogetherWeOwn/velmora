@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -18,6 +20,8 @@ from uuid import UUID
 
 APP = Path(__file__).resolve().parents[1]
 WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
+COLLECTOR = "velmora-telemetry"
+COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
 PRODUCTION = "velmora-console"
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
 ANALYTICS_BINDING = "VELMORA_WEB_ANALYTICS_TOKEN"
@@ -64,7 +68,7 @@ def cloudflare(path, method="GET", missing_ok=False):
     return payload["result"]
 
 
-def wrangler(*args, output_type=None, analytics_token=None):
+def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
         environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
@@ -75,7 +79,7 @@ def wrangler(*args, output_type=None, analytics_token=None):
             secrets.write_text(json.dumps({ANALYTICS_BINDING: analytics_token}))
             args = (*args, "--secrets-file", str(secrets))
         result = subprocess.run(
-            [str(WRANGLER), *args, "--config", str(APP / "wrangler.toml")],
+            [str(WRANGLER), *args, "--config", str(config)],
             env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -95,7 +99,8 @@ def wrangler(*args, output_type=None, analytics_token=None):
 def verify_observability(settings):
     observability = settings.get("observability") or {}
     require(
-        not observability.get("enabled")
+        not settings.get("logpush")
+        and not observability.get("enabled")
         and not (observability.get("logs") or {}).get("enabled")
         and not (observability.get("traces") or {}).get("enabled"),
         "Workers Logs or Traces are enabled.",
@@ -127,12 +132,29 @@ def wait_for_smoke(check):
     raise DeployError("Console HTTP smoke failed.")
 
 
+def staging_config(name, collector):
+    source = tomllib.loads((APP / "wrangler.toml").read_text())
+    config = {
+        **source["env"]["staging"],
+        "name": name,
+        "main": str(APP / source["main"]),
+        "compatibility_date": source["compatibility_date"],
+        "services": [{"binding": "TELEMETRY", "service": collector}],
+        "logpush": False,
+    }
+    config["assets"]["directory"] = str(APP / config["assets"]["directory"])
+    return config
+
+
 def stage():
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(re.fullmatch(r"[0-9]{1,20}", run_id) and re.fullmatch(r"[0-9]{1,4}", attempt), "Invalid run identifier.")
     name = f"ts-velmora-console{run_id}r{attempt}-console"
+    collector = f"ts-velmora-console{run_id}r{attempt}-telemetry"
     script = f"workers/scripts/{name}"
+    require(cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is None,
+            "Staging collector already exists.")
     require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker already exists.")
     subdomain = cloudflare("workers/subdomain")["subdomain"]
     require(re.fullmatch(r"[a-z0-9-]{1,63}", subdomain), "Invalid workers.dev subdomain.")
@@ -147,22 +169,30 @@ def stage():
         return True
 
     try:
-        version = wrangler("deploy", "--env", "staging", "--name", name, output_type="deploy")
+        subprocess.run([*COLLECTOR_COMMAND, "deploy", collector], check=True, timeout=240)
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory) / "wrangler.json"
+            generated.write_text(json.dumps(staging_config(name, collector)))
+            version = wrangler("deploy", output_type="deploy", config=generated)
         settings = cloudflare(f"{script}/settings")
         verify_observability(settings)
         require(
-            {(b["name"], b["type"]) for b in settings["bindings"]} == {("ASSETS", "assets")},
-            "Stage must have only the static asset binding.",
+            {(b["name"], b["type"]) for b in settings["bindings"]} == {("ASSETS", "assets"), ("TELEMETRY", "service")}
+            and next(b for b in settings["bindings"] if b["name"] == "TELEMETRY")["service"] == collector,
+            "Stage must have only static assets and the isolated collector.",
         )
         public = cloudflare(f"{script}/subdomain")
         require(public["enabled"] and not public["previews_enabled"], "Unexpected staging endpoint settings.")
         require(active_version(script) == version, "The staged version is not active.")
         wait_for_smoke(denied)
     finally:
-        if cloudflare(f"{script}/settings", missing_ok=True) is not None:
-            cloudflare(script, "DELETE", missing_ok=True)
-        require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
-        print(f"Cleanup verified for {name}.", flush=True)
+        try:
+            if cloudflare(f"{script}/settings", missing_ok=True) is not None:
+                cloudflare(script, "DELETE", missing_ok=True)
+            require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
+            print(f"Cleanup verified for {name}.", flush=True)
+        finally:
+            subprocess.run([*COLLECTOR_COMMAND, "delete", collector], check=True, timeout=120)
 
     print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} on {name} (workers.dev).")
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
@@ -175,6 +205,7 @@ def production():
     previous = active_version(script)
     before = cloudflare(f"{script}/settings")
     verify_observability(before)
+    subprocess.run([*COLLECTOR_COMMAND, "verify", COLLECTOR], check=True, timeout=120)
     bindings = {binding["name"]: binding for binding in before["bindings"]}
     required = {
         "ACCESS_AUD": "plain_text", "ACCESS_TEAM_DOMAIN": "plain_text", "ALLOWED_EMAILS": "plain_text",
@@ -202,7 +233,8 @@ def production():
         redirect = urlsplit(headers.get("Location", ""))
         if status != 302 or redirect.scheme != "https" or redirect.hostname != access_team:
             return False
-        for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript")):
+        for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript"),
+                                   ("/api/buckets", "application/json")):
             status, headers, body = probe(hostname, path, cookie)
             if status != 200 or content_type not in headers.get("Content-Type", "") or not body:
                 return False
@@ -223,6 +255,9 @@ def production():
             )
         return True
 
+    if "TELEMETRY" in bindings:
+        require(bindings["TELEMETRY"]["type"] == "service" and bindings["TELEMETRY"]["service"] == COLLECTOR,
+                "The production console points to an unexpected collector.")
     wait_for_smoke(production_smoke)
     print(f"Previous production version: {previous}.", flush=True)
     version = wrangler(
@@ -236,14 +271,17 @@ def production():
         after = cloudflare(f"{script}/settings")
         verify_observability(after)
         promoted_bindings = {b["name"]: b for b in after["bindings"]}
+        relay = promoted_bindings.get("TELEMETRY") or {}
         require(
             promoted_bindings.pop(ANALYTICS_BINDING, {}).get("type") == "secret_text",
             "The promoted console is missing its Web Analytics binding.",
         )
         bindings.pop(ANALYTICS_BINDING, None)
         require(
-            promoted_bindings == bindings,
-            "Production bindings changed during promotion.",
+            relay.get("type") == "service" and relay.get("service") == COLLECTOR
+            and {k: v for k, v in promoted_bindings.items() if k != "TELEMETRY"}
+            == {k: v for k, v in bindings.items() if k != "TELEMETRY"},
+            "Production bindings did not match the previous configuration plus the private collector and analytics token.",
         )
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
         wait_for_smoke(lambda: production_smoke(analytics_token))
@@ -262,7 +300,7 @@ def production():
         elif current != previous:
             raise DeployError("A different production version is active. Automatic rollback stopped.") from error
         raise
-    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated smoke and Web Analytics tag passed.")
+    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated console and S3 smoke and Web Analytics tag passed, native telemetry is off.")
 
 
 if __name__ == "__main__":

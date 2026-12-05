@@ -6,6 +6,8 @@ name = "velmora-s3"
 # and crates/velmora-bridge/src/entry.rs.
 main = "entry.mjs"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["enable_request_signal"]
+logpush = false
 
 # The account id comes from the deploy environment (CLOUDFLARE_ACCOUNT_ID),
 # never from this file. Binding ids below are placeholders until the
@@ -31,7 +33,16 @@ cpu_ms = 300000              # crypto-heavy fetch + queue handlers; measure, the
 mode = "targeted"
 region = "aws:us-east-1"
 
+# Only the private collector may retain telemetry from S3.
+[observability]
+enabled = false
+[observability.logs]
+enabled = false
+[observability.traces]
+enabled = false
+
 [vars]
+TELEMETRY_SAMPLE_PERCENT = "5"
 # PostgreSQL bindings are activated only during the catalogue cutover.
 CATALOG_BACKEND = "pg"
 # Write transactions: "single-sync" (one Sync each) or "pipeline" (one per statement).
@@ -283,8 +294,8 @@ SERVER_SIDE_COPY = "on"
 # it ("Rollback floor" in ops/README.md).
 PACKED_PLANS = "on"
 # A GET (or ranged GET) of more plaintext bytes than this is served in
-# sub-ranges of this size: the invocation that answers the client asks
-# this Worker for each sub-range in turn through the SELF binding below,
+# sub-ranges of this size: the invocation that answers the client opens
+# at most one sub-range ahead through the SELF binding below,
 # and each of those runs under its own CPU limit. One invocation reads
 # about 9 GiB from the cache within cpu_ms, and 4 to 7 GiB from Usenet,
 # so 1 GiB leaves a wide margin. From 1 MiB to 2 GiB; unset or "0"
@@ -312,6 +323,11 @@ dataset = "velmora_requests"
 [[services]]
 binding = "SELF"
 service = "velmora-s3"
+
+[[services]]
+binding = "TELEMETRY"
+service = "velmora-telemetry"
+entrypoint = "S3Observation"
 
 # The production deploy fills these IDs from the production environment.
 # Binding the pools does not select PostgreSQL; CATALOG_BACKEND stays d1.

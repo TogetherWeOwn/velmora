@@ -2230,9 +2230,12 @@ cache, with `exceededCpu`. A GET, whole or ranged, of more plaintext
 than `GET_FANOUT_BYTES` (shipped: 1 GiB) is therefore served in
 sub-ranges of that size. The invocation that answers the client checks
 the signature and the grant and sends the headers, the same as for any
-GET; it then asks this Worker for one sub-range after the other through
-the `SELF` service binding, and the runtime moves each answer into the
-client's response. Each sub-range is an invocation of its own, with its
+GET. While the runtime streams one sub-range into the client's response,
+the Worker can open the next one through the `SELF` service binding. It
+waits for the current sub-range to finish before reading the next
+response body. The window holds at most two sub-ranges. Canceling the
+download stops the active stream and cancels any in-flight request or
+unread response. Each sub-range is an invocation of its own, with its
 own `cpu_ms`. A smaller GET is served as before.
 
 - **The binding.** `[[services]] binding = "SELF"` must name this
@@ -2680,9 +2683,12 @@ traffic.
 `COLD_FILL` decides when a GET that reads a released extent from Usenet
 writes it to CACHE. Unset or `reread` caches it only if the extent's
 `last_read_at` is under 24 hours old. Release seeds that stamp from the
-creation time. Otherwise the GET serves the ciphertext the cold reader
-already checked against the extent's SHA-256, authenticates every chunk
-it serves, and stamps the read, so a re-read within 24 hours fills.
+creation time for eviction order. For extents under 1 MiB, the first
+actual read replaces that creation stamp and a subsequent cold read can
+promote the extent. When the read skips promotion, the GET serves from
+the ciphertext the cold reader checked against the extent's SHA-256,
+authenticates every chunk it serves, and stamps the read, so a re-read
+within 24 hours fills.
 Such a read skips the fill PUT and its readback GET. Any CACHE probes
 the GET made before reading Usenet are charged as for any cold read.
 `always` restores
