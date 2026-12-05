@@ -53,9 +53,10 @@ that toolchain; CI checks the pinned-TLS feature on native and wasm32 at 1.91.
 
 CI (`.github/workflows/ci.yml`, aggregated as `ci-ok`) runs `cargo fmt`,
 `cargo clippy -D warnings`, the native test suite with and without default
-features, `cargo check --target wasm32-unknown-unknown` (scalar,
-`worker-transport` and simd128), and `cargo-deny` against `deny.toml`.
-`gitleaks` scans the full history.
+features, wasm32 compile checks for scalar, Worker transport and simd128
+builds, and `cargo-deny` against `deny.toml`.
+`gitleaks` scans the full history before the affected-area jobs start.
+Both Worker end-to-end legs gate the main deploy and run on manual dispatch.
 
 ## License
 

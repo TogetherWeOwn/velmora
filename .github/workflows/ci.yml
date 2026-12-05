@@ -19,9 +19,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # merge_group refs are per-queue-entry and must run to completion.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Keep merge queue and main push runs separate from manual runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -39,12 +39,13 @@ env:
   NEXTEST_SHA256: "521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
 
 jobs:
+  # Keep the required check name. Scan before releasing the build matrix.
   # Only PRs are narrowed. Shared build inputs, schema, CI and unclassified
   # paths run every area, as do non-PR events and unavailable base diffs.
   changes:
-    name: changes (PR areas)
+    name: gitleaks
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       engine: ${{ steps.filter.outputs.engine }}
@@ -53,12 +54,94 @@ jobs:
       bridge: ${{ steps.filter.outputs.bridge }}
       console: ${{ steps.filter.outputs.console }}
       alerts: ${{ steps.filter.outputs.alerts }}
+      bench: ${{ steps.filter.outputs.bench }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The PR merge commit and its first parent (the base tip).
-          fetch-depth: 2
+          # Scan committed history, including secrets removed by a later commit.
+          fetch-depth: 0
           persist-credentials: false
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          # SHA-256 of gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz, copied
+          # from the release's gitleaks_${GITLEAKS_VERSION}_checksums.txt.
+          # Bump together with GITLEAKS_VERSION, never on its own.
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL --connect-timeout 10 --max-time 30 --retry 3 -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          chmod 0755 "$RUNNER_TEMP/gitleaks"
+          "$RUNNER_TEMP/gitleaks" version
+
+      # --text: a PR-added `.gitattributes` entry such as `creds.env -diff`
+      # would otherwise turn a text patch into "Binary files differ", which
+      # gitleaks skips. --diff-merges=first-parent: `git log -p` prints no
+      # patch for merge commits by default, so a secret added only while
+      # resolving a merge conflict would be missed. Both bypasses were
+      # reproduced with gitleaks 8.30.1 (exit 0 before, exit 1 after).
+      # .github/scripts/gitleaks-log-opts-test.sh re-proves both on every
+      # run, with the same options and the same policy file as the scan.
+      # It runs AFTER the scan: on pull_request it is the PR's copy, so it
+      # must not get a chance to touch the pinned policy or the binary
+      # before the scan has already passed or failed under `set -e`.
+      # Side effect: a finding merged in from another branch is reported
+      # again under the merge commit's SHA, so a `.gitleaksignore` entry for
+      # it does not cover a branch that merges main into itself. Rebase
+      # instead, or allowlist by rule/path in .gitleaks.toml.
+      - name: Scan the full history
+        env:
+          GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
+          GITLEAKS_LOG_OPTS: --text --diff-merges=first-parent HEAD
+        run: |
+          set -euo pipefail
+          # On pull_request use the base branch's policy AND the base
+          # branch's ignore file. Gitleaks reads <source>/.gitleaksignore
+          # from the scanned checkout (the PR branch) IN ADDITION to
+          # --gitleaks-ignore-path, so pinning the flag alone still lets a
+          # PR-added ignore silence its own scan (reproduced with 8.30.1:
+          # key commit + root-ignore commit exits 0 with the flag pinned
+          # to an empty file). Both layers below come from the base ref:
+          # the flag AND the working-tree file are forced to the base
+          # policy. The history scan reads git objects, so replacing the
+          # working copy hides nothing; a PR-added ignore takes effect
+          # only after merge — and the merge itself required this scan to
+          # pass first.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="refs/remotes/origin/${GITHUB_BASE_REF}"
+            scratch="$(mktemp -d "$RUNNER_TEMP/gitleaks-base-policy.XXXXXX")"
+            if git cat-file -e "${base}:.gitleaks.toml" 2>/dev/null; then
+              git show "${base}:.gitleaks.toml" > "${scratch}/gitleaks.toml"
+            else
+              printf '[extend]\nuseDefault = true\n' > "${scratch}/gitleaks.toml"
+            fi
+            if git cat-file -e "${base}:.gitleaksignore" 2>/dev/null; then
+              git show "${base}:.gitleaksignore" > "${scratch}/.gitleaksignore"
+              git show "${base}:.gitleaksignore" > .gitleaksignore
+            else
+              : > "${scratch}/.gitleaksignore"
+              rm -f .gitleaksignore
+            fi
+            if git diff --name-only "${base}...HEAD" -- .gitleaksignore | grep -q .; then
+              echo "::warning::PR touches .gitleaksignore; it is NOT in effect for this scan (base ignore pinned). Review the ignore change itself before merge."
+            fi
+            "$GITLEAKS_BIN" git . --redact --verbose --exit-code 1 \
+              --log-opts="$GITLEAKS_LOG_OPTS" --ignore-gitleaks-allow \
+              --config "${scratch}/gitleaks.toml" \
+              --gitleaks-ignore-path "${scratch}/.gitleaksignore"
+            bash .github/scripts/gitleaks-log-opts-test.sh \
+              "$GITLEAKS_BIN" "${scratch}/gitleaks.toml" "$GITLEAKS_LOG_OPTS"
+          else
+            "$GITLEAKS_BIN" git . --redact --verbose --exit-code 1 \
+              --log-opts="$GITLEAKS_LOG_OPTS" --ignore-gitleaks-allow \
+              --config .gitleaks.toml
+            bash .github/scripts/gitleaks-log-opts-test.sh \
+              "$GITLEAKS_BIN" .gitleaks.toml "$GITLEAKS_LOG_OPTS"
+          fi
       - name: Check protected deploy dependency conditions
         run: python3 -I .github/scripts/check-deploy-dependencies.py
       - id: filter
@@ -67,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
-          areas=(rust engine wasm msrv bridge console alerts)
+          areas=(rust engine wasm msrv bridge console alerts bench)
           declare -A affected=()
           all=true
           paths="$RUNNER_TEMP/ci-changed-paths"
@@ -92,9 +175,7 @@ jobs:
                 workers/alerts/*)
                   affected[alerts]=true
                   ;;
-                workers/s3-bridge/*)
-                  affected[rust]=true
-                  affected[msrv]=true
+                workers/s3-bridge/ops/*|workers/s3-bridge/tools/*|workers/s3-bridge/e2e/*|workers/s3-bridge/smoke/*|workers/s3-bridge/test/*)
                   affected[bridge]=true
                   # Alerts recognizes the catalogue exporter's R2 keys.
                   case "$path" in
@@ -102,6 +183,11 @@ jobs:
                       affected[alerts]=true
                       ;;
                   esac
+                  ;;
+                workers/s3-bridge/*)
+                  affected[rust]=true
+                  affected[msrv]=true
+                  affected[bridge]=true
                   ;;
                 workers/pg-load/*)
                   affected[rust]=true
@@ -112,7 +198,11 @@ jobs:
                   affected[wasm]=true
                   affected[msrv]=true
                   ;;
-                bench/*|crates/velmora-recover/*)
+                bench/*)
+                  affected[rust]=true
+                  affected[bench]=true
+                  ;;
+                crates/velmora-recover/*)
                   affected[rust]=true
                   ;;
                 *)
@@ -132,6 +222,7 @@ jobs:
           done
 
   public-pr-security:
+    needs: changes
     if: github.event_name == 'pull_request' && github.event.repository.private == false
     # The nested OSV reusable requires this exact permission ceiling: actions
     # reads same-run comparison artifacts, contents reads the PR tree/history,
@@ -170,7 +261,7 @@ jobs:
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       # Exercise the opt-in standalone CLI here without enabling it in deployment builds.
       - run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
@@ -202,8 +293,9 @@ jobs:
       # finds no test fails.
       - run: cargo nextest run --locked --workspace --features velmora-recover/recovery-cli --no-fail-fast --no-tests=fail
       - run: cargo test --locked --workspace --features velmora-recover/recovery-cli --doc
-      # Benchmark report and opening-day drill fixtures.
-      - run: bash bench/test-ci.sh
+      - name: Test benchmark and drill fixtures
+        if: needs.changes.outputs.bench == 'true'
+        run: bash bench/test-ci.sh
 
   # The same native runner with other feature sets of the engine crate,
   # beside the workspace tests instead of after them.
@@ -224,7 +316,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # As in rust-test: these runs had the binary too.
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
@@ -255,10 +347,9 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # Scalar core (no transport features) and the Workers transport build.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features
-      - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-transport
       - run: cargo check --locked -p velmora-pg-load --target wasm32-unknown-unknown
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-transport -- -D warnings
       # The simd128 yEnc fast path must keep compiling (Workers run V8 with
@@ -294,20 +385,23 @@ jobs:
           node crates/velmora-cpu-bench/run.mjs "$wasm" --expect-simd on --mib 2 --reps 1
       # S3 bridge core and protocol crates are runtime-agnostic and must
       # build for the Worker target without engine transport features.
-      - run: cargo check --locked -p velmora-bridge -p velmora-s3-proto --target wasm32-unknown-unknown
       - run: cargo clippy --locked -p velmora-bridge -p velmora-s3-proto --target wasm32-unknown-unknown -- -D warnings
 
-  # Clean, uncached compile of the preserved qualification-only Worker slice.
-  # Compilation is not Worker entropy/clock, dialing or physical-close evidence.
-  rust-worker-pinned-tls:
-    name: rust check (Worker pinned TLS, compile only)
+  # Compile the Worker TLS feature sets at the SDK minimum and test
+  # both transports against the same wasm key-exchange checks.
+  rust-tls-pq-wasm:
+    name: rust test (wasm32 post-quantum TLS key exchange)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       CC_wasm32_unknown_unknown: clang-18
       AR_wasm32_unknown_unknown: llvm-ar-18
+      # Must equal the locked wasm-bindgen; the runner refuses another schema.
+      WASM_BINDGEN_VERSION: "0.2.129"
+      # The release's published .sha256sum for the x86_64 musl archive.
+      WASM_BINDGEN_SHA256: 82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -330,44 +424,11 @@ jobs:
       # Check default native-tls alone before Worker features can mask missing
       # Wasm backend wiring through Cargo feature unification.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown
-      - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-pinned-tls
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-pinned-tls -- -D warnings
       # The proxied connector (SOCKS5, then TLS made in the Worker), alone.
-      - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-socks5-tls
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-socks5-tls -- -D warnings
       # Retain compatibility when consumers leave native-tls enabled on wasm.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --all-features
-
-  # Post-quantum key exchange in the Worker build of the NNTP TLS client:
-  # the provider offers X25519MLKEM768 (0x11EC) first and the hybrid
-  # exchange agrees under wasm32 with the Worker's RNG. Native handshake,
-  # ClientHello and fallback tests run in rust-test (peer_tls,
-  # x25519_mlkem768). Keep this job id in ci-ok's needs.
-  rust-tls-pq-wasm:
-    name: rust test (wasm32 post-quantum TLS key exchange)
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CC_wasm32_unknown_unknown: clang-18
-      AR_wasm32_unknown_unknown: llvm-ar-18
-      # Must equal the locked wasm-bindgen; the runner refuses another schema.
-      WASM_BINDGEN_VERSION: "0.2.129"
-      # The release's published .sha256sum for the x86_64 musl archive.
-      WASM_BINDGEN_SHA256: 82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.91 (Worker SDK minimum)
-        run: |
-          rustup toolchain install 1.91 --profile minimal --no-self-update --target wasm32-unknown-unknown
-          rustup default 1.91
-      - name: Install pinned Wasm C toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18
       - name: Install pinned wasm-bindgen-test-runner
         run: |
           set -euo pipefail
@@ -385,7 +446,6 @@ jobs:
           printf '%s  %s\n' "$WASM_BINDGEN_SHA256" "$archive" | sha256sum --strict -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER_TEMP/${asset}/wasm-bindgen-test-runner" >> "$GITHUB_ENV"
-      - run: cargo fetch --locked
       # Both Worker TLS paths build the same provider; run the test under each.
       - run: cargo test --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-socks5-tls --test pq_kx_wasm
       - run: cargo test --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-pinned-tls --test pq_kx_wasm
@@ -409,7 +469,7 @@ jobs:
           rustup default 1.89
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p velmora
       - run: cargo check --locked -p velmora --no-default-features
       - run: cargo check --locked -p velmora-ssrf-guard
@@ -504,7 +564,7 @@ jobs:
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - *restore-nextest
       - *install-nextest
       - *save-nextest
@@ -512,7 +572,6 @@ jobs:
       - run: cargo nextest run --locked -p velmora-bridge --features pg-test-record --lib --no-tests=fail -E 'test(pg_manifest_tests)'
       - run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
       - run: cargo clippy --locked -p velmora-s3-proto -p velmora-bridge --all-targets --features velmora-bridge/testkit -- -D warnings
-      - run: cargo build --locked -p velmora-test-nntp --bin fakesrv
 
   bridge-postgres:
     name: bridge PostgreSQL tests
@@ -550,7 +609,7 @@ jobs:
         with:
           prefix-key: v1-bridge-postgres
           shared-key: bridge-postgres
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Exercise the PostgreSQL catalogue and check SQL coverage
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
@@ -685,7 +744,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
       - name: Test the wasm section stripper
         working-directory: workers/s3-bridge
@@ -803,8 +862,8 @@ jobs:
           retention-days: 90
 
   # Local end-to-end slice under `wrangler dev` with the fake NNTP server.
-  # Passes with "skipped: no script" until workers/s3-bridge/e2e/slice.sh
-  # exists. The script runs from workers/s3-bridge as
+  # Run on main before the protected deploy, and on queue or manual runs.
+  # The script runs from workers/s3-bridge as
   # `bash e2e/slice.sh http://127.0.0.1:8787`; it starts fakesrv
   # ($FAKESRV_BIN), applies migrations --local (dev database
   # `velmora-catalog-dev`) and starts `wrangler dev` with the binary
@@ -818,7 +877,7 @@ jobs:
   worker-e2e:
     name: worker e2e (wrangler dev, ${{ matrix.leg }})
     needs: changes
-    if: needs.changes.outputs.bridge == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -837,25 +896,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: script
-        run: |
-          if [ -f workers/s3-bridge/e2e/slice.sh ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "skipped: no script"
-          fi
       - name: Install Rust stable
-        if: steps.script.outputs.present == 'true'
         run: |
           rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.script.outputs.present == 'true'
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Both legs use the same Rust build inputs.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.leg == 'http' }}
       - name: Install pinned aws-cli 2.31.23
-        if: steps.script.outputs.present == 'true'
         run: |
           set -euo pipefail
           zip="awscli-exe-linux-x86_64-2.31.23.zip"
@@ -870,14 +919,11 @@ jobs:
           sudo /tmp/awscli/aws/install --update
           aws --version
       - name: Build fakesrv
-        if: steps.script.outputs.present == 'true'
         run: cargo build --locked -p velmora-test-nntp --bin fakesrv
       - name: Install pinned wrangler (npm ci)
-        if: steps.script.outputs.present == 'true'
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run the local slice (${{ matrix.leg }})
-        if: steps.script.outputs.present == 'true'
         working-directory: workers/s3-bridge
         env:
           FAKESRV_BIN: ${{ github.workspace }}/target/debug/fakesrv
@@ -948,7 +994,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [rust-test, rust-test-features, rust-wasm, rust-worker-pinned-tls, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test]
+    needs: [rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -959,12 +1005,13 @@ jobs:
           if ! jq -en --arg event "$CI_EVENT_NAME" --argjson areas "$AREA_FLAGS" --argjson needs "$NEEDS_JSON" '
             {
               rust: ["rust-test", "cargo-deny"],
-              engine: ["rust-test-features", "rust-worker-pinned-tls", "rust-tls-pq-wasm"],
+              engine: ["rust-test-features", "rust-tls-pq-wasm"],
               wasm: ["rust-wasm"],
               msrv: ["rust-msrv"],
-              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build", "worker-e2e"],
+              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build"],
               console: ["console-test"],
-              alerts: ["alerts-test"]
+              alerts: ["alerts-test"],
+              bench: []
             } | to_entries as $groups |
             ($groups | all(
               $areas[.key] == "true" or ($event == "pull_request" and $areas[.key] == "false")
@@ -973,6 +1020,7 @@ jobs:
               reduce $groups[] as $group (
                 {
                   changes: "success",
+                  "worker-e2e": (if $event == "pull_request" then "skipped" else "success" end),
                   "public-pr-security": (if $event == "pull_request" then "success" else "skipped" end)
                 };
                 reduce $group.value[] as $job (.;
