@@ -70,12 +70,11 @@ jobs:
             echo "::error::Production requires the dispatched and authorized SHAs to match the staged commit."
             exit 1
           fi
-          for workflow in ci.yml gitleaks.yml; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
-              -f branch=main -f event=push -f head_sha="$GITHUB_SHA" --method GET \
-              | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
-                  .head_sha == $sha and .conclusion == "success"' >/dev/null
-          done
+          # The CI workflow includes the required Gitleaks job.
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" --method GET \
+            | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
+                .head_sha == $sha and .conclusion == "success"' >/dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
