@@ -14,9 +14,14 @@ export const PART_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_DELETE_KEYS = 1000;
 
+const BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js";
+const BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum";
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
   "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+const ANALYTICS_CSP = CSP
+  .replace("script-src 'self'", `script-src 'self' ${BEACON_SCRIPT}`)
+  .replace("connect-src 'self'", `connect-src 'self' ${BEACON_COLLECTOR}`);
 
 function secure(headers, csp = CSP) {
   headers.set("content-security-policy", csp);
@@ -453,6 +458,38 @@ function configured(env) {
   );
 }
 
+function isPage(asset) {
+  return asset.status === 200 && /^text\/html(?:;|$)/i.test(asset.headers.get("content-type") ?? "");
+}
+
+async function serveAsset(request, env) {
+  let asset = await env.ASSETS.fetch(request);
+  const token = env.VELMORA_WEB_ANALYTICS_TOKEN;
+  const analytics = typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
+  if (analytics && request.method === "GET" && asset.status === 304) {
+    // The browser may have cached the original HTML and sent its asset ETag.
+    const fresh = new Request(request);
+    fresh.headers.delete("if-none-match");
+    fresh.headers.delete("if-modified-since");
+    const candidate = await env.ASSETS.fetch(fresh);
+    if (isPage(candidate)) asset = candidate;
+  }
+  const instrumented = analytics && isPage(asset);
+  const headers = secure(new Headers(asset.headers), instrumented ? ANALYTICS_CSP : CSP);
+  headers.set("cache-control", "no-store");
+  let body = asset.body;
+  if (instrumented) {
+    headers.delete("etag");
+    headers.delete("content-length");
+    if (body) {
+      // The console serves a small, bundled HTML shell. Folder changes use fragments.
+      const beacon = `<script type="module" src="${BEACON_SCRIPT}" data-cf-beacon='{"token":"${token}","spa":false}'></script>`;
+      body = (await asset.text()).replace("</head>", `${beacon}</head>`);
+    }
+  }
+  return new Response(body, { status: asset.status, headers });
+}
+
 /** The whole request path; `deps` lets tests swap the clock and certs. */
 export async function handle(request, env, deps = {}, observation) {
   let claims;
@@ -500,10 +537,7 @@ export async function handle(request, env, deps = {}, observation) {
   observation?.route("unmatched");
   if (request.method !== "GET" && request.method !== "HEAD") return error(405, "MethodNotAllowed", "");
   observation?.route("asset");
-  const asset = await env.ASSETS.fetch(request);
-  const h = secure(new Headers(asset.headers));
-  h.set("cache-control", "no-store");
-  return new Response(asset.body, { status: asset.status, headers: h });
+  return serveAsset(request, env);
 }
 
 /** Keeps a declared length on a stream body (Workers runtime only). */
