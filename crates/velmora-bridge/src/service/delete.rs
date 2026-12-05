@@ -41,7 +41,7 @@ use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::keepalive::Deferred;
 use crate::metrics::RequestObservation;
 use crate::ports::Guard;
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{BlobStore, Bridge, Catalog, Clock, DeleteView, JobSink, Kek, NntpConnector};
 use crate::recovery::id_after;
 use crate::recovery::{tombstone_id, write_tombstone, write_tombstones, NewTombstone};
 use crate::types::{
@@ -152,15 +152,14 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     } else {
         None
     };
-    let status = if versions {
-        bridge
-            .catalog
-            .bucket_versioning(&bucket.id)
-            .await
-            .map_err(catalog_error)?
-    } else {
-        None
-    };
+    // One read for the versioning status and what the first attempt of a
+    // plain delete decides on.
+    let view = bridge
+        .catalog
+        .delete_view(&bucket.id, key)
+        .await
+        .map_err(catalog_error)?;
+    let status = view.versioning;
     if status.is_some() || version.is_some() {
         let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
         if condition.is_some() {
@@ -185,7 +184,7 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         return Ok(response);
     }
     match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
-        None => delete_key(bridge, bucket, key)
+        None => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, Some(view))
             .await
             .map_err(|e| e.response())?,
         // A delete is conditional on the object it deletes only.
@@ -383,26 +382,29 @@ async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     bucket: &Bucket,
     key: &str,
 ) -> Result<(), DeleteError> {
-    delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS).await
+    delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, None).await
 }
 
-/// [`delete_key`] with `attempts` attempts left.
+/// [`delete_key`] with `attempts` attempts left. `first`: what the first
+/// attempt decides on, when the caller read it already.
 async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
     attempts: usize,
+    mut first: Option<DeleteView>,
 ) -> Result<(), DeleteError> {
     for _ in 0..attempts {
-        if delete_key_once(bridge, bucket, key).await? {
+        if delete_key_once(bridge, bucket, key, first.take()).await? {
             return Ok(());
         }
     }
     Err(DeleteError::Busy)
 }
 
-/// One attempt of [`delete_key`]. `false` = the key took a newer id
-/// than the tombstone of this attempt, and nothing was changed.
+/// One attempt of [`delete_key`], on `view` when the caller read it.
+/// `false` = the key took a newer id than the tombstone of this attempt,
+/// and nothing was changed.
 async fn delete_key_once<
     C: Catalog,
     B: BlobStore,
@@ -414,32 +416,32 @@ async fn delete_key_once<
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
+    view: Option<DeleteView>,
 ) -> Result<bool, DeleteError> {
     let failed = DeleteError::from;
-    if bridge.catalog.restore_pending().await.map_err(failed)? {
+    // The gate, the live generation's id (not its extents: those of a
+    // large object are many rows), the floor and the newest id, in one
+    // read.
+    let view = match view {
+        Some(view) => view,
+        None => bridge
+            .catalog
+            .delete_view(&bucket.id, key)
+            .await
+            .map_err(failed)?,
+    };
+    if view.replaying {
         return Err(DeleteError::Refused);
     }
-    // The generation row alone: a delete needs the id, and the extents
-    // of a large object are many rows.
-    let live = bridge
-        .catalog
-        .live_generation(&bucket.id, key)
-        .await
-        .map_err(failed)?;
-    let seen = match live {
-        Some(live) => live.id,
+    let seen = match view.live {
+        Some(live) => live,
         // Nothing live. A write that was not published may still have
         // its record (its batch failed, or the record could not be
         // removed): a replay would publish it, over this delete. The
         // floor of the key says so, and then the delete leaves a
         // tombstone as if the object were live. Otherwise there is
         // nothing to delete and nothing to record.
-        None => match bridge
-            .catalog
-            .unpublished_floor(&bucket.id, key)
-            .await
-            .map_err(failed)?
-        {
+        None => match view.unpublished_floor {
             Some(floor) => floor,
             None => return Ok(true),
         },
@@ -448,12 +450,7 @@ async fn delete_key_once<
     // it, left by the record of a write or a delete that did not commit.
     // The tombstone sorts after that record too, so a replay cannot
     // apply it over this delete.
-    let newest = bridge
-        .catalog
-        .newest_id(&bucket.id, key)
-        .await
-        .map_err(failed)?
-        .map_or(seen.clone(), |n| n.max(seen.clone()));
+    let newest = view.newest.map_or(seen.clone(), |n| n.max(seen.clone()));
     let now = bridge.clock.now();
     let mut rand = [0u8; 8];
     SystemRng
@@ -672,13 +669,14 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     let alone: Vec<(usize, Result<(), DeleteError>)> = stream::iter(alone)
         .map(|(place, tombstone, unanswered)| async move {
             let key = tombstone.key;
-            let result =
-                match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now).await {
-                    Ok(true) => Ok(()),
-                    Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
-                    Ok(false) => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS - 1).await,
-                    Err(e) => Err(e),
-                };
+            let result = match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now)
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
+                Ok(false) => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS - 1, None).await,
+                Err(e) => Err(e),
+            };
             (place, result)
         })
         .buffered(DELETE_CONCURRENCY)

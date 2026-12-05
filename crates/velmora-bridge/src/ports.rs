@@ -803,6 +803,22 @@ pub struct KeyHead {
     pub unpublished: bool,
 }
 
+/// What a DeleteObject reads of one key before it records its tombstone
+/// ([`Catalog::delete_view`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeleteView {
+    /// [`Catalog::bucket_versioning`] of the bucket.
+    pub versioning: Option<VersioningStatus>,
+    /// [`Catalog::restore_pending`].
+    pub replaying: bool,
+    /// The id of the live generation ([`Catalog::live_generation`]).
+    pub live: Option<GenerationId>,
+    /// [`Catalog::unpublished_floor`] of the key.
+    pub unpublished_floor: Option<GenerationId>,
+    /// [`Catalog::newest_id`] of the key.
+    pub newest: Option<GenerationId>,
+}
+
 /// A key's owner and grants, as a reassignment checks them
 /// ([`Catalog::access_key_owner`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1597,6 +1613,28 @@ pub trait Catalog {
     /// The newest id on `(bucket, key)`: its live generation or its
     /// floor. A publication or a tombstone must sort after it.
     async fn newest_id(&self, bucket: &BucketId, key: &str) -> Result<Option<GenerationId>>;
+    /// The bucket's versioning status, the replay flag and the ids of
+    /// `key` that a DeleteObject decides on. By default these are read
+    /// in turn; a catalogue may read them with one statement.
+    async fn delete_view(&self, bucket: &BucketId, key: &str) -> Result<DeleteView> {
+        let versioning = if self.bucket_versioning_enabled() {
+            self.bucket_versioning(bucket).await?
+        } else {
+            None
+        };
+        let live = self.live_generation(bucket, key).await?.map(|g| g.id);
+        let unpublished_floor = match live {
+            Some(_) => None,
+            None => self.unpublished_floor(bucket, key).await?,
+        };
+        Ok(DeleteView {
+            versioning,
+            replaying: self.restore_pending().await?,
+            live,
+            unpublished_floor,
+            newest: self.newest_id(bucket, key).await?,
+        })
+    }
     /// Raises the floor of `(bucket, key)` to `id`, if it is lower: the
     /// highest id a recovery record of the key may be stored under. The
     /// record writers call it before they store anything

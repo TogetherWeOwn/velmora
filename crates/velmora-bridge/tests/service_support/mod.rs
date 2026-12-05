@@ -722,9 +722,10 @@ pub struct FailSql {
     /// then answers it with an error: a commit whose reply was lost.
     pub lose_batch_matching: Cell<Option<&'static str>>,
     pub selected_batch: Tripwire,
-    /// Runs the given SQL once, just before a read whose text contains
-    /// the string, after letting the given number of such reads through:
-    /// what another request commits between two reads of this one.
+    /// Runs the given SQL once, just before a read or a single write
+    /// (`exec`) whose text contains the string, after letting the given
+    /// number of such statements through: what another request commits
+    /// between two statements of this one.
     pub before_matching: RefCell<Option<(&'static str, u32, String)>>,
     /// Fails this many batches, the next ones: a commit that does not
     /// go through while single statements still do.
@@ -777,7 +778,8 @@ impl FailSql {
         }
     }
 
-    /// Commits what was set to happen before this read, if it is the one.
+    /// Commits what was set to happen before this statement, if it is the
+    /// one.
     fn interleave(&self, sql: &str) {
         let mut rule = self.before_matching.borrow_mut();
         let due = match rule.as_mut() {
@@ -890,6 +892,7 @@ impl Sql for FailSql {
         if self.fail_writes.get() || self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
         }
+        self.interleave(sql);
         let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
         if self
             .stall_exec_matching

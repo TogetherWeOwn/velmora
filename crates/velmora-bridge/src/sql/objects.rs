@@ -11,7 +11,7 @@ use super::intents::publish_intents;
 use super::replay::guard_no_replay;
 use super::uploads::published_stamped;
 use super::SqlCatalog;
-use crate::ports::{Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
+use crate::ports::{DeleteView, Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
 use crate::recovery::Recorded;
 use crate::types::{
     BackboneStatus, BridgeError, BucketId, CommitGeneration, CopyGeneration, ExtentId, ExtentRow,
@@ -689,6 +689,57 @@ pub(super) async fn key_heads<S: Sql>(
 /// published and was not removed. While the key has a live generation,
 /// that one is on top of such a record; without one, a replay would
 /// publish the record, so a delete of the key must leave a tombstone.
+/// See [`crate::ports::Catalog::delete_view`]: [`DELETE_VIEW`], or
+/// [`DELETE_VIEW_VERSIONS`] where the catalogue has versioning.
+pub(super) async fn delete_view<S: Sql>(
+    c: &SqlCatalog<S>,
+    bucket: &BucketId,
+    key: &str,
+) -> Result<DeleteView> {
+    let versions = c.sql.supports_bucket_versioning();
+    let rows = c
+        .sql
+        .query(
+            if versions {
+                DELETE_VIEW_VERSIONS
+            } else {
+                DELETE_VIEW
+            },
+            &[text(bucket.as_str()), text(key)],
+        )
+        .await?;
+    let bad = || BridgeError::Sql("row decode: delete view".into());
+    let mut rows = rows.into_iter();
+    let (Some(row), None) = (rows.next(), rows.next()) else {
+        return Err(bad());
+    };
+    let [status, replaying, live, floor, newest]: [SqlValue; 5] =
+        row.try_into().map_err(|_| bad())?;
+    let id = |value: SqlValue| match value {
+        SqlValue::Text(id) => Ok(Some(GenerationId::new(id))),
+        SqlValue::Null => Ok(None),
+        _ => Err(bad()),
+    };
+    let versioning = match status {
+        SqlValue::Text(status) => super::versioning::status_text(Some(status))?,
+        SqlValue::Null => None,
+        _ => return Err(bad()),
+    };
+    let SqlValue::Int(replaying) = replaying else {
+        return Err(bad());
+    };
+    let live = id(live)?;
+    let floor = id(floor)?;
+    Ok(DeleteView {
+        versioning,
+        replaying: replaying != 0,
+        // As the default reads it: the floor only when nothing is live.
+        unpublished_floor: if live.is_some() { None } else { floor },
+        live,
+        newest: id(newest)?,
+    })
+}
+
 pub(super) async fn unpublished_floor<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -1413,19 +1464,61 @@ const GUARD_ETAG: &str =
 const CLEAR_FLOOR: &str =
     "DELETE FROM key_floors WHERE bucket_id = ?1 AND key = ?2 AND floor_id <= ?3";
 
-const NEWEST_ID: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
+macro_rules! newest_id {
+    () => {
+        "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
-               WHERE bucket_id = ?1 AND key = ?2)";
+               WHERE bucket_id = ?1 AND key = ?2)"
+    };
+}
+const NEWEST_ID: &str = newest_id!();
 
 /// [`NEWEST_ID`] with the newest version or marker of the key, read from
 /// `generations_versions`.
-const NEWEST_ID_VERSIONS: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
+macro_rules! newest_id_versions {
+    () => {
+        "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT max(id) FROM generations \
-               WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1))";
+               WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1))"
+    };
+}
+const NEWEST_ID_VERSIONS: &str = newest_id_versions!();
+
+/// [`delete_view`] in one statement: the bucket's versioning status
+/// (`$status`), the replay flag (`REPLAY_ACTIVE` of `super::replay`),
+/// the live generation's id ([`LIVE_GENERATION`]), the unpublished floor
+/// ([`UNPUBLISHED_FLOOR`]) and the newest id (`$newest`).
+macro_rules! delete_view {
+    ($status:expr, $newest:expr) => {
+        concat!(
+            "SELECT ",
+            $status,
+            ", (SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
+                  + (SELECT COUNT(*) FROM rollback_stamp \
+                     WHERE id = 1 AND rolled_back_at IS NOT NULL), \
+             (SELECT o.generation_id FROM objects o JOIN generations g \
+               ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
+               WHERE o.bucket_id = ?1 AND o.key = ?2), \
+             (SELECT floor_id FROM key_floors \
+               WHERE bucket_id = ?1 AND key = ?2 AND unpublished <> 0), (",
+            $newest,
+            ")"
+        )
+    };
+}
+
+/// [`delete_view`] where the catalogue has no versioning.
+pub(super) const DELETE_VIEW: &str = delete_view!("NULL", newest_id!());
+
+/// [`delete_view`] where the catalogue has versioning.
+pub(super) const DELETE_VIEW_VERSIONS: &str = delete_view!(
+    "(SELECT status FROM bucket_versioning WHERE bucket_id = ?1)",
+    newest_id_versions!()
+);
 
 const INSERT_EXTENT_REFERENCE_PG: &str =
     "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
@@ -1689,6 +1782,8 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         // Run on PostgreSQL by a catalogue without versioning (tests).
         (NEWEST_ID, "TT"),
         (NEWEST_ID_VERSIONS, "TT"),
+        (DELETE_VIEW, "TT"),
+        (DELETE_VIEW_VERSIONS, "TT"),
         (INSERT_EXTENT_REFERENCE_PG, "T"),
         (ENQUEUE_POST, "TTI"),
         (GUARD_COPY_SOURCE, "TTTITI"),

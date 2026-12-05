@@ -1508,3 +1508,20 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     }));
     statements
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::objects::{DELETE_VIEW, DELETE_VIEW_VERSIONS};
+    use super::REPLAY_ACTIVE;
+
+    /// The delete view reads the replay flag as [`REPLAY_ACTIVE`] does.
+    #[test]
+    fn delete_view_reads_the_replay_flag_of_replay_active() {
+        let flag = REPLAY_ACTIVE.strip_prefix("SELECT ").unwrap();
+        assert!(DELETE_VIEW.contains(flag), "{DELETE_VIEW}");
+        assert!(
+            DELETE_VIEW_VERSIONS.contains(flag),
+            "{DELETE_VIEW_VERSIONS}"
+        );
+    }
+}
