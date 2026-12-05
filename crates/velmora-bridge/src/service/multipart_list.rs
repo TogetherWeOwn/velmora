@@ -20,8 +20,8 @@ use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, UploadTarget};
 use crate::types::{S3Request, S3Response, UploadId, UploadListQuery, UploadState};
 
-/// Rows asked of the catalogue per query.
-const BATCH: u32 = 1000;
+/// Rows asked of the catalogue per query when folding common prefixes.
+const GROUPED_BATCH: u32 = 1000;
 /// Catalogue queries one page may spend. A listing that needs more ends
 /// as a valid truncated page.
 const QUERY_BUDGET: u32 = 20;
@@ -54,6 +54,7 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
     let mut page = ListUploads::parse(&authed.target).map_err(s3_error)?;
+    let limit = page.scan_limit(GROUPED_BATCH);
 
     let mut exhausted = false;
     let mut queries = 0;
@@ -69,12 +70,12 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                         .after()
                         .map(|(key, id)| (key.to_owned(), id.map(str::to_owned))),
                     skip_prefix: page.skip_prefix().map(str::to_owned),
-                    limit: BATCH,
+                    limit,
                 },
             )
             .await
             .map_err(|_| internal())?;
-        let last_batch = rows.len() < BATCH as usize;
+        let last_batch = rows.len() < limit as usize;
         for row in rows {
             if !page.wants_more() {
                 break;
