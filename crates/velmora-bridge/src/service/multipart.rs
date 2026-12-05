@@ -442,17 +442,20 @@ where
 
     let mut authority = OneKey::default();
     let mut bucket = None;
+    let mut replaying = None;
     // The entry point admits one kind of key (`crate::entry`): a key of
     // the other kind is looked up as if it did not exist.
     let entry = crate::entry::Entry::of(&req.headers);
     if let Some(akid) = presented_access_key(&target, &headers).filter(|akid| entry.admits(akid)) {
         // Unknown and disabled keys look the same: no credential. The key,
-        // the bucket and the grant are one catalogue read.
-        let found = bridge
+        // the bucket, the grant and the replay flag are one catalogue
+        // read; the flag is judged once the request is.
+        let (found, flag) = bridge
             .catalog
-            .authority(&akid, &target.bucket)
+            .write_authority(&akid, &target.bucket)
             .await
             .inspect_err(observed.on_error(Stage::Auth))?;
+        replaying = Some(flag);
         if let Some(row) = found
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
@@ -508,13 +511,10 @@ where
     // `authorize` passed, so the bucket exists and the grant is `rw`.
     let bucket = bucket.ok_or(ErrorCode::NoSuchBucket)?;
     // A replay that was started and did not end: see `restore_gate`.
+    // A verified signature means a key was found, so the flag was read
+    // with it.
     observed.mark_stage(Stage::Other);
-    if bridge
-        .catalog
-        .restore_pending()
-        .await
-        .inspect_err(observed.on_error(Stage::Lookup))?
-    {
+    if replaying.ok_or(ErrorCode::InternalError)? {
         return Err(ErrorCode::SlowDown.into());
     }
     let key = target

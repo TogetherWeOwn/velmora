@@ -30,10 +30,10 @@ use velmora_s3_proto::mutation::{CommitResult, UploadMetadata};
 use velmora_s3_proto::{ErrorCode, StoredChecksum, UploadValidator};
 
 use super::common::{
-    authenticate_observed, catalog_error, check_precondition_observed, checksum_json,
+    authenticate_write_observed, catalog_error, check_precondition_observed, checksum_json,
     conditional_gate, discard_before_retry, from_proto, hold_precondition, internal, local_error,
-    local_fault, metadata_json, restore_gate_observed, s3_error, send_post_jobs, store_streamed,
-    writes_refused,
+    local_fault, metadata_json, restore_gate_authed, restore_gate_observed, s3_error,
+    send_post_jobs, store_streamed, writes_refused,
 };
 use super::slices::{store_slices, SliceError, SliceSink};
 use crate::crypto::unwrap_bdk;
@@ -84,12 +84,12 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate_observed(bridge, &req, observed).await?;
+    let authed = authenticate_write_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
     // `If-None-Match: *` or `If-Match`, held to by the batch that
     // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
-    restore_gate_observed(bridge, observed).await?;
+    restore_gate_authed(bridge, &authed, observed).await?;
     // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
