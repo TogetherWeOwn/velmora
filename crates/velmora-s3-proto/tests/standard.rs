@@ -990,6 +990,29 @@ fn v1_listing_xml_fields() {
     }
 }
 
+#[test]
+fn url_encoded_listing_preserves_key_bytes() {
+    let xml = page(
+        &["a %/group/one", "a %/~_-.é+<&>\"'\r\u{1}"],
+        "&encoding-type=url&prefix=a%20%25%2F&start-after=a%20%25%2F0&delimiter=%2F",
+        1000,
+        1,
+    );
+    assert_eq!(
+        between(&xml, "<Prefix>", "</Prefix>"),
+        ["a%20%25%2F", "a%20%25%2Fgroup%2F"]
+    );
+    assert_eq!(between(&xml, "<Delimiter>", "</Delimiter>"), ["%2F"]);
+    assert_eq!(
+        between(&xml, "<StartAfter>", "</StartAfter>"),
+        ["a%20%25%2F0"]
+    );
+    assert_eq!(
+        between(&xml, "<Key>", "</Key>"),
+        ["a%20%25%2F~_-.%C3%A9%2B%3C%26%3E%22%27%0D%01"]
+    );
+}
+
 /// restic (minio-go) lists with `fetch-owner=true&encoding-type=url`.
 #[test]
 fn fetch_owner_is_accepted_and_changes_nothing() {
