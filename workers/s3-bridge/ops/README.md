@@ -1430,6 +1430,18 @@ Keep full GC off when enabling bucket versioning, across restores and for
 it. Server-side copy must have used a publication mark since it was
 first enabled, so failed copies can be ruled out from the catalogue.
 
+**Production is `full`.** The shipped production configuration sets
+`GC_MODE = "full"`. The 31-day rule is the planner's, not the switch's: a
+queue row, a generation retirement and its tombstone must all be 31 days
+old, so a catalogue whose oldest open row is younger than that deletes
+nothing. Before a production restore, or before enabling bucket
+versioning (the Worker refuses to start with both on), ship
+`GC_MODE = "off"` in a deploy of its own, as for `GC_ORPHANS` below. To
+undo the switch, ship `off`: the rows stay open for a later run. A
+deletion that already happened is not undone by it. Read the report above
+with the mode on, through its last page, before the first row can come
+due, and again after the first deletes.
+
 ## Upload parts that left their upload
 
 Three things take a part out of a multipart upload for good: the part
