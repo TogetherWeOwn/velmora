@@ -8,6 +8,18 @@ import subprocess
 import sys
 import tempfile
 
+WORKER = "workers/s3-bridge/"
+ENTRY_INPUTS = {WORKER + name for name in ("entry.mjs", "entry-marker.mjs", "wrangler.toml")}
+OPS_TESTS = {
+    "catalog-export.sh": "tools/test_catalog_export.py",
+    "cx_readback.py": "tools/test_cx_readback.py",
+    "dr_drill.py": "tools/test_dr_drill.py",
+    "pg-copy.py": "tools/test_pg_copy.py",
+    "pg-migrate.sh": "tools/test_pg_migrate.py",
+    "recovery_shred.py": "ops/test_recovery_shred.py",
+    "test_recovery_shred.py": "ops/test_recovery_shred.py",
+}
+
 
 def git(*args):
     return subprocess.check_output(("git", *args))
@@ -18,11 +30,11 @@ def paths(*args):
 
 
 def check(*args, **kwargs):
-    print("pre-push:", *args, flush=True)
+    print("pre-push:", *(arg if arg.isprintable() else repr(arg) for arg in args), flush=True)
     subprocess.run(args, check=True, **kwargs)
 
 
-def scan_commits(base, head):
+def scan_commits(base, revision):
     # Use the base policy, as CI does. Scan patches per commit so a secret
     # introduced and then deleted in the same push still fails.
     with tempfile.TemporaryDirectory(prefix="velmora-pre-push-") as directory:
@@ -36,11 +48,17 @@ def scan_commits(base, head):
         # Point it at the Git directory so it cannot load the branch's file.
         source = os.fsdecode(git("rev-parse", "--absolute-git-dir").strip())
         check(
-            "gitleaks", "git", source, "--redact", "--no-banner",
+            "gitleaks", "git", source, "--redact", "--no-banner", "--verbose",
             "--ignore-gitleaks-allow", f"--config={policy / '.gitleaks.toml'}",
             f"--gitleaks-ignore-path={policy / '.gitleaksignore'}",
-            f"--log-opts=--text --diff-merges=first-parent {base}..{head}",
+            f"--log-opts=--text --diff-merges=first-parent {revision}",
         )
+
+
+def rust_input(path):
+    return Path(path).suffix in {".rs", ".toml", ".lock", ".sql"} or any(
+        folder in path for folder in ("/tests/fixtures/", "/testdata/")
+    ) or path.startswith("crates/velmora-bridge/tests/pg-") and path.endswith(".txt")
 
 
 def check_rust(changed):
@@ -51,9 +69,12 @@ def check_rust(changed):
     shared = any(path in {"Cargo.toml", "Cargo.lock"} or path.startswith(
         (".cargo/", "vendor/")
     ) for path in changed)
+    if changed & ENTRY_INPUTS:
+        check("cargo", "test", *flags, "-p", bridge, "--features", "testkit",
+              "--lib", "the_entry_module_agrees")
     if not shared and not any(
         path.startswith(("crates/", "workers/s3-bridge/", "workers/pg-load/", "workers/nntp-probe/"))
-        and Path(path).suffix in {".rs", ".toml", ".lock", ".sql"}
+        and rust_input(path)
         for path in changed
     ):
         return
@@ -67,8 +88,7 @@ def check_rust(changed):
     }
     selected = {
         pkg["name"]: (directory, pkg) for directory, pkg in members.items()
-        if shared or any(path.startswith(directory + "/") and
-                         Path(path).suffix in {".rs", ".toml", ".sql"}
+        if shared or any(path.startswith(directory + "/") and rust_input(path)
                          for path in changed)
     }
     probe = "workers/nntp-probe/Cargo.toml"
@@ -76,7 +96,15 @@ def check_rust(changed):
         check("cargo", "fmt", "--manifest-path", probe, "--", "--check")
         check("cargo", "clippy", *flags, "--manifest-path", probe,
               "--target", "wasm32-unknown-unknown", "--", "-D", "warnings")
-    native = sorted(selected.keys() - {pg_load, worker})
+    affected = set(selected)
+    # A library edit can also break callers whose own files did not change.
+    while True:
+        dependents = {pkg["name"] for pkg in members.values() if
+                      any(dep["name"] in affected for dep in pkg["dependencies"])}
+        if dependents <= affected:
+            break
+        affected.update(dependents)
+    native = sorted(affected - {pg_load, worker})
     if native:
         packages = [arg for package in native for arg in ("-p", package)]
         features = []
@@ -85,7 +113,7 @@ def check_rust(changed):
         if "velmora-recover" in native:
             features += ["--features", "velmora-recover/recovery-cli"]
         check("cargo", "clippy", *flags, *packages, *features, "--all-targets", "--", "-D", "warnings")
-    wasm = selected.keys() & {worker, pg_load}
+    wasm = affected & {worker, pg_load}
     if native:
         # Worker compilation catches API and feature changes in library crates.
         wasm = wasm | {worker}
@@ -94,19 +122,26 @@ def check_rust(changed):
               "--target", "wasm32-unknown-unknown", "--", "-D", "warnings")
     if bridge in selected or worker in selected:
         # These tests cover SQL bind arity and SQLite DDL without a PG service.
+        # A Worker-only change only needs the SQL tests that cross that boundary.
+        unit_filter = [] if any(path.startswith(f"crates/{bridge}/src/") for path in changed) else [
+            "pg_manifest_tests"
+        ]
         check("cargo", "test", *flags, "-p", bridge, "--features", "testkit,pg-test-record",
-              "--lib", "pg_manifest_tests")
+              "--lib", *unit_filter)
         check("cargo", "test", *flags, "-p", bridge, "--features", "testkit",
               "--test", "contract", "ddl_applies_cleanly_with_fixed_times")
-    for package in native:
+    for package in sorted(selected.keys() - {pg_load, worker}):
         directory, pkg = selected[package]
+        fixtures = any(path.startswith(directory + "/tests/fixtures/") for path in changed)
         for target in pkg["targets"]:
             path = Path(target["src_path"]).relative_to(Path.cwd()).as_posix()
-            if "test" in target["kind"] and path in changed:
+            if "test" in target["kind"] and (path in changed or fixtures):
                 check("cargo", "test", *flags, "-p", package,
                       "--test", target["name"], *features_for_test(package, target))
+        # Bridge runs its library tests with the catalogue features above.
         if package != bridge and any(
-            path.startswith(directory + "/src/") and path.endswith(".rs") for path in changed
+            path.startswith((directory + "/src/", directory + "/testdata/"))
+            and rust_input(path) for path in changed
         ) and any("lib" in target["kind"] and target["test"] for target in pkg["targets"]):
             check("cargo", "test", *flags, "-p", package, "--lib")
 
@@ -138,21 +173,39 @@ def check_other(changed, head):
     if any(path.startswith(("apps/console/src/", "apps/console/public/", "apps/console/test/"))
            or path == "apps/console/package.json" for path in changed):
         node_tests(head, "apps/console/test/", ".test.js")
-    worker = "workers/s3-bridge/"
-    if any(path.startswith(worker + "test/") or path == worker + "entry.mjs" for path in changed):
-        node_tests(head, worker + "test/", ".test.mjs")
-    tools = Path(worker) / "tools"
-    if any(path.startswith(worker) and path.endswith(".sql") for path in changed):
+    if any(path.startswith(WORKER + "test/") for path in changed) or changed & ENTRY_INPUTS:
+        node_tests(head, WORKER + "test/", ".test.mjs")
+    if any(path.startswith(("workers/alerts/src/", "workers/alerts/test/", "workers/alerts/package"))
+           for path in changed):
+        alerts = Path("workers/alerts")
+        check("npm", "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", cwd=alerts)
+        # The other alerts tests create PostgreSQL schemas. Use the fake
+        # bindings locally and leave the service-backed suite to CI.
+        check("node", "--test", "test/mail-alerts.test.js", "test/queue-lag.test.js", cwd=alerts)
+    if any(path.startswith(".githooks/") or path in {
+        ".github/scripts/potato.py", ".github/scripts/test-pre-push.py"
+    } for path in changed):
+        check(sys.executable, "-I", ".github/scripts/test-pre-push.py")
+    tools = Path(WORKER) / "tools"
+    if any(path.startswith(WORKER) and path.endswith(".sql") for path in changed):
         check(sys.executable, "-I", str(tools / "test_dr_drill.py"),
               "FormatTest.test_every_catalogue_table_is_classified")
-    if changed.intersection({worker + "bundle.sh", worker + "wrangler.toml",
+    if changed.intersection({WORKER + "bundle.sh", WORKER + "wrangler.toml",
                              str(tools / "size_check.sh")}):
         changed = changed | {str(tools / "test_bundle_size.py")}
+    if ".github/workflows/ci.yml" in changed:
+        changed = changed | {str(tools / "test_deploy_config.py")}
+    selected = {WORKER + test for source, test in OPS_TESTS.items()
+                if WORKER + "ops/" + source in changed}
     # Run the existing tool test whose implementation or test was edited.
     for test in sorted(tools.glob("test_*.py")):
         implementation = tools / test.name.removeprefix("test_")
         if str(test) in changed or str(implementation) in changed:
-            check(sys.executable, "-I", str(test))
+            selected.add(str(test))
+    for test in sorted(selected):
+        # Recovery shred's tests import the script from their own directory.
+        mode = ("-E", "-B") if test.startswith(WORKER + "ops/") else ("-I",)
+        check(sys.executable, *mode, test)
 
 
 def node_tests(head, directory, suffix):
@@ -163,10 +216,10 @@ def node_tests(head, directory, suffix):
     check("node", "--test", *tests)
 
 
-def check_size(base, head):
+def check_size(revision):
     # GitHub rejects files over 100 MiB. Check all blobs introduced by the
     # update, including a large file added and removed before the final tree.
-    objects = git("rev-list", "--objects", "--no-object-names", f"{base}..{head}")
+    objects = git("rev-list", "--objects", "--no-object-names", revision)
     sizes = subprocess.check_output(
         ("git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"),
         input=objects,
@@ -178,7 +231,7 @@ def check_size(base, head):
 
 
 def main():
-    remote, _url = sys.argv[1:]
+    remote, url = sys.argv[1:]
     updates = [line.split() for line in sys.stdin if line.strip()]
     tips = {local for _, local, _, _ in updates if local.strip("0")}
     if not tips:
@@ -199,10 +252,29 @@ def main():
     for start in sorted(ranges):
         check("git", "diff", "--check", start, head)
         changed.update(paths("diff", "--no-renames", "--name-only", "-z", start, head))
-        check_size(start, head)
-        scan_commits(start, head)
+    origin = os.fsdecode(git("remote", "get-url", "origin").strip())
+    revisions = {f"{start}..{head}" for start in ranges}
+    if url != origin:
+        # Cached origin refs say nothing about a mirror or other push URL.
+        # Use the advertised old commit when known. A new endpoint can receive
+        # the entire reachable history, so scan it when no old tip is known.
+        revisions = set()
+        for _, local, _, previous in updates:
+            if not local.strip("0"):
+                continue
+            known = previous.strip("0") and subprocess.run(
+                ("git", "cat-file", "-e", previous + "^{commit}"), check=False
+            ).returncode == 0
+            revisions.add(f"{previous}..{head}" if known else head)
+        if head in revisions:
+            revisions = {head}
+    for revision in sorted(revisions):
+        check_size(revision)
+        scan_commits(base, revision)
     check_other(changed, head)
     check_rust(changed)
+    if git("rev-parse", "HEAD").decode().strip() != head or git("status", "--porcelain"):
+        raise ValueError("The worktree changed during checks. Retry the push from the original clean tree.")
     print(f"pre-push: passed for {remote} at {head[:12]}", flush=True)
 
 

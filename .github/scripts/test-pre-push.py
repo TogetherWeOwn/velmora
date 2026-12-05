@@ -34,6 +34,11 @@ def test_push():
     with tempfile.TemporaryDirectory(prefix="velmora-hook-test-") as directory:
         root = Path(directory)
         env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        # A Git hook exports repository-local variables. Clear them before
+        # initializing fixtures so their Git commands use the fixture's cwd.
+        local_vars = subprocess.check_output(("git", "rev-parse", "--local-env-vars"), text=True)
+        for name in local_vars.splitlines():
+            env.pop(name, None)
         env["PATH"] = str(root) + os.pathsep + env["PATH"]
 
         def run(*cmd, cwd=root, succeeds=True):
@@ -57,7 +62,8 @@ def test_push():
         run("git", "remote", "add", "origin", str(remote), cwd=clone)
         run("git", "add", ".", cwd=clone)
         run("git", "commit", "-qm", "base", cwd=clone)
-        run("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=clone)
+        base = run("git", "rev-parse", "HEAD", cwd=clone).strip()
+        run("git", "update-ref", "refs/remotes/origin/main", base, cwd=clone)
         run("./.githooks/install", cwd=clone)
         assert run("git", "config", "--get", "core.hooksPath", cwd=clone).strip() == ".githooks"
         run("git", "worktree", "add", "-qb", "candidate", str(linked), cwd=clone)
@@ -79,6 +85,38 @@ def test_push():
         assert "Commit or stash" in run(*push, cwd=linked, succeeds=False)
         run("git", "restore", "README.md", cwd=linked)
         assert "pre-push: passed" in run(*push, cwd=linked)
+
+        shared = root / "shared-hooks"
+        shared.mkdir()
+        dispatcher = shared / "pre-push"
+        dispatcher.write_text("#!/bin/sh\n"
+                              "# Dispatches to the tracked .githooks/pre-push hook.\n"
+                              'exec .githooks/pre-push "$@"\n')
+        dispatcher.chmod(0o755)
+        run("git", "config", "core.hooksPath", str(shared), cwd=clone)
+        run("./.githooks/install", cwd=linked)
+        assert run("git", "config", "--get", "core.hooksPath", cwd=linked).strip() == str(shared)
+
+        # A direct push must include the advertised old main tip even when
+        # the configured PR base already contains the commit being sent.
+        run("git", "update-ref", "refs/heads/main", base, cwd=remote)
+        run("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=linked)
+        scanner.write_text("#!/bin/sh\n"
+                           'for arg do range=${arg##* }; done\n'
+                           'if [ "$(git rev-list --count "$range")" -gt 0 ]; then\n'
+                           "  echo 'fixture found outgoing changes' >&2\n"
+                           "  exit 1\n"
+                           "fi\n")
+        result = run("git", "push", "origin", "HEAD:refs/heads/main", cwd=linked, succeeds=False)
+        assert "fixture found outgoing changes" in result
+        assert run("git", "rev-parse", "main", cwd=remote).strip() == base
+
+        mirror = root / "mirror"
+        run("git", "init", "-q", "--bare", str(mirror))
+        run("git", "remote", "add", "mirror", str(mirror), cwd=linked)
+        result = run("git", "push", "mirror", "HEAD:refs/heads/candidate", cwd=linked, succeeds=False)
+        assert "fixture found outgoing changes" in result
+        run("git", "show-ref", "--verify", "refs/heads/candidate", cwd=mirror, succeeds=False)
 
 
 if __name__ == "__main__":
