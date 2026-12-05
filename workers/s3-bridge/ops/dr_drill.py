@@ -10,6 +10,7 @@ never changed.
 
   dr_drill.py rehearse  --work DIR ...   staging: synthetic data, own buckets
   dr_drill.py drill     --work DIR ...   production backup, read-only replay
+  dr_drill.py preflight --release DIR   check local tools and archived modules
   dr_drill.py probe     --work DIR ...   PITR branch login probe
   dr_drill.py teardown  --work DIR       delete everything a run created
 
@@ -37,6 +38,7 @@ import ssl
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import threading
 import tomllib
@@ -1107,6 +1109,38 @@ def replay_to_end(state, host, since_ms, margin_ms=None):
 
 # Shared steps -----------------------------------------------------------------
 
+def preflight(args):
+    """Check the local deployment inputs before the drill can provision resources."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+           "HOME": os.environ.get("HOME", "/"), "WRANGLER_SEND_METRICS": "false"}
+    if not shutil.which("psql", path=env["PATH"]):
+        raise DrillError("psql is required for the drill")
+    pinned = json.loads((WORKER / "package.json").read_text())["devDependencies"]["wrangler"]
+    try:
+        version = subprocess.run([str(WRANGLER), "--version", "--env-file", os.devnull],
+                                 cwd=WORKER, env=env, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        raise DrillError(f"repo-local Wrangler {pinned} is required; run npm ci in the Worker directory") from None
+    if version.returncode or version.stdout.strip() != pinned:
+        raise DrillError(f"repo-local Wrangler {pinned} did not run at the pinned version; run npm ci")
+
+    args.release = str(Path(args.release).resolve())
+    release_digest = verify_release(args.release, args.expect_digest)
+    log("preflight_ok", wrangler=pinned, release_digest=release_digest)
+
+
+def verify_release(release, expected):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    digest = subprocess.run([sys.executable, "-I", str(WORKER / "tools" / "release_digest.py"), release],
+                            env=env, capture_output=True, text=True)
+    if digest.returncode or not re.fullmatch(r"[0-9a-f]{64}\n", digest.stdout):
+        raise DrillError("--release must hold the two archived Worker modules")
+    release_digest = digest.stdout.strip()
+    if expected is not None and release_digest != expected:
+        raise DrillError("archived Worker module digest does not match --expect-digest")
+    return release_digest
+
+
 def prepare(args, state, ps):
     """Inputs every mode needs; refuses anything that would touch production."""
     prod = ps.production_branch(args.production_branch)
@@ -1114,8 +1148,6 @@ def prepare(args, state, ps):
         pg = read_secret_file(f)
         if pg["PGUSER"].rpartition(".")[2] != prod["id"]:
             raise DrillError(f"{Path(f).name} is not a production role file")
-    if not (Path(args.release) / "entry.js").is_file():
-        raise DrillError("--release must hold the release modules (entry.js)")
     state.fact(production_branch_id=prod["id"], production_branch=args.production_branch,
                database=args.database)
     return prod
@@ -1255,6 +1287,7 @@ def production_buckets():
 def cmd_rehearse(args):
     if {args.safety_bucket, args.cache_bucket} & production_buckets():
         raise DrillError("a rehearsal never binds a production bucket")
+    preflight(args)
     state, ps, cf = start(args)
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
@@ -1394,6 +1427,7 @@ def cmd_drill(args):
         raise DrillError("the production drill needs VELMORA_DRILL_PRODUCTION=yes")
     if args.cache_bucket in production_buckets():
         raise DrillError("the drill's CACHE is never a production bucket")
+    preflight(args)
     state, ps, cf = start(args)
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
@@ -1429,6 +1463,9 @@ def cmd_drill(args):
         drop_access_keys(migrate)
         migrate_and_arm(state, migrate, "rst")
         queues, worker, host = drill_resources(state, cf)
+        # A restore can take minutes. Verify the archive again before using
+        # it with the production escrow and the restored catalogue.
+        verify_release(args.release, args.expect_digest)
         token, kek_active = worker_secrets(state, args.kek_file)
         admin = Admin(host, token)
         # Production's SAFETY bucket, read by the replay. The drill Worker
@@ -1643,16 +1680,21 @@ def main(argv=None):
     common.add_argument("--production-branch", default="main")
     common.add_argument("--cluster-size", default="PS_10_AWS_ARM")
     common.add_argument("--keep", action="store_true", help="skip the teardown (debugging only)")
-    worker = argparse.ArgumentParser(add_help=False)
-    worker.add_argument("--release", required=True, help="pre-merge release modules (entry.js)")
+    archive = argparse.ArgumentParser(add_help=False)
+    archive.add_argument("--release", required=True, help="directory of pre-merge Worker modules")
+    local = sub.add_parser("preflight", parents=[archive], help="check local tools and Worker modules offline")
+    worker = argparse.ArgumentParser(add_help=False, parents=[archive])
     worker.add_argument("--pg-app", required=True, help="0600 production kofra_app connection file")
     worker.add_argument("--pg-migrate", required=True, help="0600 production kofra_migrate connection file")
     worker.add_argument("--cache-bucket", required=True, help="an existing staging R2 bucket for CACHE")
     rehearse = sub.add_parser("rehearse", parents=[common, worker])
+    drill = sub.add_parser("drill", parents=[common, worker])
+    for parser_mode in (local, rehearse, drill):
+        parser_mode.add_argument("--expect-digest", required=parser_mode is drill,
+                                 help="expected SHA-256 from the protected stage")
     rehearse.add_argument("--safety-bucket", required=True, help="an existing staging R2 bucket for SAFETY")
     rehearse.add_argument("--objects", type=int, default=20, choices=range(2, 201),
                           metavar="2..200")
-    drill = sub.add_parser("drill", parents=[common, worker])
     drill.add_argument("--pg-ro", required=True, help="0600 production kofra_ro connection file")
     drill.add_argument("--kek-file", required=True, help="0600 KEK escrow file")
     drill.add_argument("--safety-bucket", required=True, help="production SAFETY bucket (read by the replay)")
@@ -1669,6 +1711,9 @@ def main(argv=None):
     teardown_cmd.add_argument("--database", default="kofra-catalogue")
     teardown_cmd.add_argument("--production-branch", default="main")
     args = parser.parse_args(argv)
+    if args.cmd == "preflight":
+        preflight(args)
+        return
     # Absolute: Wrangler runs in the Worker directory and must read the
     # run's own config, never a file a relative path finds there.
     args.work = str(Path(args.work).resolve())

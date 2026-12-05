@@ -3,8 +3,10 @@
 No credential, no network."""
 
 import base64
+from contextlib import redirect_stderr
 import hashlib
 import hmac
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 WORKER = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKER / "ops"))
@@ -540,6 +544,64 @@ class ArgsTest(unittest.TestCase):
                     dr_drill.main(base + ["--objects", bad])
                 finally:
                     sys.stderr = old
+
+    def test_production_drill_requires_expected_digest(self):
+        args = ["drill", "--work", "/nonexistent", "--planetscale-env", "p", "--release", "r",
+                "--pg-app", "a", "--pg-migrate", "m", "--pg-ro", "ro", "--kek-file", "k",
+                "--safety-bucket", "s", "--cache-bucket", "c"]
+        stderr = StringIO()
+        with patch.object(dr_drill, "cmd_drill") as command, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as failure:
+                dr_drill.main(args)
+            command.assert_not_called()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("--expect-digest", stderr.getvalue())
+
+
+class PreflightTest(unittest.TestCase):
+    def test_missing_wrangler_stops_both_drill_modes_before_start(self):
+        args = SimpleNamespace(safety_bucket="drill-safety", cache_bucket="drill-cache")
+        with patch.dict(os.environ, {"VELMORA_DRILL_PRODUCTION": "yes"}), \
+             patch.object(dr_drill.shutil, "which", return_value="/usr/bin/psql"), \
+             patch.object(dr_drill, "WRANGLER", "/nonexistent/drill-wrangler"), \
+             patch.object(dr_drill, "start") as start:
+            for command in (dr_drill.cmd_rehearse, dr_drill.cmd_drill):
+                with self.subTest(command=command.__name__), \
+                     self.assertRaisesRegex(dr_drill.DrillError, "repo-local Wrangler"):
+                    command(args)
+            start.assert_not_called()
+
+    def test_preflight_validates_archive_and_expected_digest_without_starting_run(self):
+        with tempfile.TemporaryDirectory() as work, \
+             patch.object(dr_drill.shutil, "which", return_value="/usr/bin/psql"), \
+             patch.object(dr_drill, "start") as start, \
+             patch.object(dr_drill, "log") as log:
+            archive = Path(work)
+            (archive / "entry.js").write_bytes(b"entry")
+            wasm_name = "a" * 40 + "-index_bg.wasm"
+            (archive / wasm_name).write_bytes(b"wasm")
+            manifest = (f"{hashlib.sha256(b'wasm').hexdigest()}  {wasm_name}\n"
+                        f"{hashlib.sha256(b'entry').hexdigest()}  entry.js\n")
+            expected = hashlib.sha256(manifest.encode("ascii")).hexdigest()
+            pinned = json.loads((WORKER / "package.json").read_text())["devDependencies"]["wrangler"]
+            run = dr_drill.subprocess.run
+
+            def local_run(argv, **kwargs):
+                if argv[0] == str(dr_drill.WRANGLER):
+                    return dr_drill.subprocess.CompletedProcess(argv, 0, stdout=pinned + "\n")
+                return run(argv, **kwargs)
+
+            args = ["preflight", "--release", work, "--expect-digest", expected]
+            with patch.object(dr_drill.subprocess, "run", side_effect=local_run):
+                dr_drill.main(args)
+                log.assert_called_once_with("preflight_ok", wrangler=pinned, release_digest=expected)
+                (archive / wasm_name).write_bytes(b"changed")
+                with self.assertRaisesRegex(dr_drill.DrillError, "digest does not match"):
+                    dr_drill.main(args)
+                (archive / wasm_name).unlink()
+                with self.assertRaisesRegex(dr_drill.DrillError, "two archived Worker modules"):
+                    dr_drill.main(args)
+            start.assert_not_called()
 
 
 class ConfigTest(unittest.TestCase):
