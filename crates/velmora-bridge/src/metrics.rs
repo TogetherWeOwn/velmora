@@ -331,8 +331,16 @@ enum TenantScope {
     Managed(MeterTenant),
 }
 
+/// The bucket of the internal customer-experience probe (a scheduled
+/// signed GET and HEAD from a runner in eastern North America). Bucket
+/// names are unique, and a request counts as the probe only after its key
+/// verified and holds a grant on this bucket, so only the probe's own key
+/// can mark a point.
+pub const PROBE_BUCKET: &str = "velmora-cx-probe";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestObservation {
+    probe: bool,
     stage: Option<FailureStage>,
     fault: Option<Fault>,
     size: SizeClass,
@@ -359,6 +367,12 @@ impl RequestObservation {
         #[cfg(not(feature = "tenancy-catalogue"))]
         let _ = principal;
         self.tenant = TenantScope::Legacy;
+    }
+
+    /// Mark the request as the internal probe's. Call it only for a verified
+    /// request whose key was granted `bucket`.
+    pub(crate) fn record_bucket(&mut self, bucket: &str) {
+        self.probe = bucket == PROBE_BUCKET;
     }
 
     pub fn meter_tenant(&self) -> Option<MeterTenant> {
@@ -389,6 +403,9 @@ impl RequestObservation {
             "managed_e",
             "managed_f",
         ];
+        if self.probe {
+            return "probe";
+        }
         match self.tenant {
             #[cfg(feature = "tenancy-catalogue")]
             TenantScope::Managed(tenant) => MANAGED[usize::from(Sha256::digest(tenant.0)[0] >> 4)],
@@ -607,7 +624,11 @@ pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
             "req",
             method(r.method),
             class(r.status),
-            request_route(r.sub, r.admin),
+            if r.get.probe && !r.admin && !r.sub {
+                "probe"
+            } else {
+                request_route(r.sub, r.admin)
+            },
         ],
         colo: colo(r.colo),
         failure: r
@@ -946,6 +967,62 @@ mod tests {
         assert_eq!(request_point(&admin, 10).blobs[3], "admin");
         let sub = Request { sub: true, ..admin };
         assert_eq!(request_point(&sub, 1).blobs[3], "sub");
+    }
+
+    #[test]
+    fn only_the_probe_bucket_marks_a_point() {
+        let mut observed = RequestObservation::default();
+        observed.record_principal("legacy-private-principal");
+        observed.record_bucket("customer-bucket");
+        assert_eq!(
+            request_point(
+                &Request {
+                    get: observed,
+                    ..req("GET", 200, "IAD")
+                },
+                10
+            )
+            .blobs[3],
+            "s3"
+        );
+        assert_eq!(observed.tenant_bucket(), "legacy");
+
+        observed.record_bucket(PROBE_BUCKET);
+        let probe = Request {
+            get: observed,
+            ..req("GET", 200, "IAD")
+        };
+        assert_eq!(request_point(&probe, 10).blobs[3], "probe");
+        assert_eq!(observed.tenant_bucket(), "probe");
+        // A failed sub-request and an admin call keep their own route.
+        assert_eq!(
+            request_point(&Request { sub: true, ..probe }, 1).blobs[3],
+            "sub"
+        );
+        assert_eq!(
+            request_point(
+                &Request {
+                    admin: true,
+                    ..probe
+                },
+                1
+            )
+            .blobs[3],
+            "admin"
+        );
+        // The next request's bucket replaces the mark.
+        observed.record_bucket("customer-bucket");
+        assert_eq!(
+            request_point(
+                &Request {
+                    get: observed,
+                    ..req("GET", 200, "IAD")
+                },
+                10
+            )
+            .blobs[3],
+            "s3"
+        );
     }
 
     #[test]

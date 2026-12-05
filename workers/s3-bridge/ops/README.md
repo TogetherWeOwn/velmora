@@ -2562,7 +2562,8 @@ answers itself. A request the runtime ends (an exception, error 1101,
 or a limit) gets no point: those are in the Worker's own invocation
 figures, not here. A point has
 the method, the status class, `s3` or `admin` (or `sub`: a failed
-sub-request of a large GET), and the colo as text,
+sub-request of a large GET; or `probe`: the internal probe's own reads,
+see "Customer-experience probe"), and the colo as text,
 and the status, latency in ms, request bytes, response bytes and the
 sampling weight as numbers; sum the weight to estimate request counts.
 A run of reads from Usenet (cache misses) is a point of kind `cold`,
@@ -2806,6 +2807,33 @@ not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
 
+### Customer-experience probe
+
+`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` every half hour
+on a GitHub-hosted runner in the US East, in the protected `production`
+environment. Each run signs 30 GETs and 6 HEADs of one 27-byte object
+(`velmora-cx-probe/fixture.txt`) with a read-only key on the primary S3
+host: about 1,440 GETs a day, so about 144 ENAM points a day at
+`METRICS_SAMPLE = 10`. It only reads. It has no state, creates nothing,
+and has nothing to clean up.
+
+The Worker writes the route `probe` (`blob4`) for a verified request on the
+bucket `velmora-cx-probe` (`PROBE_BUCKET` in `crates/velmora-bridge/src/metrics.rs`).
+Only a key with a grant on that bucket can set it. The bucket holds the
+fixture and nothing else, and no member data.
+
+Set up once (operator, admin token on the primary host; the `ro` key is the
+only value stored, as the `production` environment secrets
+`VELMORA_CX_PROBE_KEY_ID` and `VELMORA_CX_PROBE_SECRET`):
+
+1. `PUT /velmora-cx-probe` with the bearer, then a short-lived `rw` key
+   (`POST /_admin/keys`, `{"buckets":["velmora-cx-probe"],"perm":"rw"}`).
+2. Put `fixture.txt` (the exact bytes `cx_probe.BODY`) with that key,
+   then revoke it (`DELETE /_admin/keys/<id>`).
+3. Make the `ro` key the same way and store it as the two secrets.
+
+To stop the probe, disable the workflow, and revoke the `ro` key.
+
 ### CX readback
 
 `ops/cx_readback.py` reads the points above for closed UTC days and
@@ -2818,6 +2846,14 @@ Analytics query.
 CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
 ```
 
+- The internal probe (below) has its own route, `probe` in `blob4`, so
+  every figure on the `s3` route leaves it out. Its ENAM GET p95 becomes
+  the ENAM verdict once the window holds 100 ENAM GET points a day (fewer
+  is `INCONCLUSIVE`); with no probe point the verdict is from tenant
+  traffic as before. The probe's object is read again and again, so its
+  p95 is a warm p95. Its failures are listed in the report, and its 5xx
+  are not in the customer error rates. Its `req.error.v1` points carry
+  `blob10 = probe`.
 - Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
