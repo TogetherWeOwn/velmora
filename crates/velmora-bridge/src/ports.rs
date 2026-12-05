@@ -1617,23 +1617,29 @@ pub trait Catalog {
     /// `key` that a DeleteObject decides on. By default these are read
     /// in turn; a catalogue may read them with one statement.
     async fn delete_view(&self, bucket: &BucketId, key: &str) -> Result<DeleteView> {
-        let versioning = if self.bucket_versioning_enabled() {
-            self.bucket_versioning(bucket).await?
-        } else {
-            None
-        };
-        let live = self.live_generation(bucket, key).await?.map(|g| g.id);
-        let unpublished_floor = match live {
-            Some(_) => None,
-            None => self.unpublished_floor(bucket, key).await?,
-        };
-        Ok(DeleteView {
-            versioning,
+        let mut view = DeleteView {
+            versioning: if self.bucket_versioning_enabled() {
+                self.bucket_versioning(bucket).await?
+            } else {
+                None
+            },
             replaying: self.restore_pending().await?,
-            live,
-            unpublished_floor,
-            newest: self.newest_id(bucket, key).await?,
-        })
+            ..DeleteView::default()
+        };
+        // In the order a delete decides: nothing more under a replay, and
+        // no newest id for a key with nothing live and nothing on record.
+        if view.replaying {
+            return Ok(view);
+        }
+        view.live = self.live_generation(bucket, key).await?.map(|g| g.id);
+        if view.live.is_none() {
+            view.unpublished_floor = self.unpublished_floor(bucket, key).await?;
+            if view.unpublished_floor.is_none() {
+                return Ok(view);
+            }
+        }
+        view.newest = self.newest_id(bucket, key).await?;
+        Ok(view)
     }
     /// Raises the floor of `(bucket, key)` to `id`, if it is lower: the
     /// highest id a recovery record of the key may be stored under. The
