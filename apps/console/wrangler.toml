@@ -5,6 +5,7 @@ compatibility_date = "2026-11-01"
 # The existing custom domain and Access application are managed separately.
 workers_dev = false
 preview_urls = false
+logpush = false
 
 [assets]
 directory = "public"
@@ -14,6 +15,10 @@ run_worker_first = true
 [[services]]
 binding = "S3"
 service = "velmora-s3"
+
+[[services]]
+binding = "TELEMETRY"
+service = "velmora-telemetry"
 
 [observability]
 enabled = false

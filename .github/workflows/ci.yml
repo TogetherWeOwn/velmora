@@ -1679,6 +1679,12 @@ jobs:
           set -euo pipefail
           apply=$(python3 -I tools/deploy_d1_guard.py wrangler.deploy.toml "$D1_FROZEN_AT" "$D1_FROZEN_MANIFEST_SHA256")
           echo "apply=${apply}" >> "$GITHUB_OUTPUT"
+      - name: Deploy and verify the private telemetry receiver
+        if: steps.fresh.outputs.fresh == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 -I workers/telemetry/deploy.py deploy velmora-telemetry
       # The version serving 100% of traffic now, the rollback target. A
       # Worker that does not exist yet (first deploy) has none; any other
       # failure, or a split (gradual) deployment, stops the deploy.
