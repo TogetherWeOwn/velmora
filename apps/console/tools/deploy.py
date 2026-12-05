@@ -66,12 +66,15 @@ def cloudflare(path, method="GET", missing_ok=False):
     return payload["result"]
 
 
+def child_environment():
+    """The environment for a child process: the smoke token never leaves this process."""
+    return {k: v for k, v in os.environ.items() if k not in SMOKE_SECRETS}
+
+
 def wrangler(*args, output_type=None, config=APP / "wrangler.toml"):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
-        environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
-        for name in SMOKE_SECRETS:
-            environment.pop(name, None)
+        environment = {**child_environment(), "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
         result = subprocess.run(
             [str(WRANGLER), *args, "--config", str(config)],
             env=environment,
@@ -177,7 +180,7 @@ def stage():
         return True
 
     try:
-        subprocess.run([*COLLECTOR_COMMAND, "deploy", collector], check=True, timeout=240)
+        subprocess.run([*COLLECTOR_COMMAND, "deploy", collector], check=True, timeout=240, env=child_environment())
         with tempfile.TemporaryDirectory() as directory:
             generated = Path(directory) / "wrangler.json"
             generated.write_text(json.dumps(staging_config(name, collector)))
@@ -200,7 +203,7 @@ def stage():
             require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
             print(f"Cleanup verified for {name}.", flush=True)
         finally:
-            subprocess.run([*COLLECTOR_COMMAND, "delete", collector], check=True, timeout=120)
+            subprocess.run([*COLLECTOR_COMMAND, "delete", collector], check=True, timeout=120, env=child_environment())
 
     print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} on {name} (workers.dev).")
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
@@ -211,7 +214,7 @@ def production():
     previous = active_version(script)
     before = cloudflare(f"{script}/settings")
     verify_observability(before)
-    subprocess.run([*COLLECTOR_COMMAND, "verify", COLLECTOR], check=True, timeout=120)
+    subprocess.run([*COLLECTOR_COMMAND, "verify", COLLECTOR], check=True, timeout=120, env=child_environment())
     bindings = {binding["name"]: binding for binding in before["bindings"]}
     required = {
         "ACCESS_AUD": "plain_text", "ACCESS_TEAM_DOMAIN": "plain_text", "ALLOWED_EMAILS": "plain_text",
@@ -233,12 +236,20 @@ def production():
     require(re.fullmatch(r"[\w.-]{8,128}", client_id, re.ASCII) and re.fullmatch(r"[\w.-]{16,256}", client_secret, re.ASCII),
             "The console smoke service token is required.")
 
-    def production_smoke():
+    # One release, the first that carries the service-token check, runs while the
+    # active version cannot yet accept the token. The pre-upload and rollback
+    # smokes of that release fall back to the unauthenticated Access redirect;
+    # the smoke of the promoted version always takes the full token path.
+    bootstrap = os.environ.get("CONSOLE_SMOKE_BOOTSTRAP") == "1"
+
+    def production_smoke(strict=True):
         hostname = domains[0]
         status, headers, _ = probe(hostname, "/")
         redirect = urlsplit(headers.get("Location", ""))
         if status != 302 or redirect.scheme != "https" or redirect.hostname != access_team:
             return False
+        if bootstrap and not strict:
+            return True
         # Mint the Access session from the service token for each attempt.
         cookie = access_cookie(hostname, client_id, client_secret)
         if cookie is None:
@@ -253,7 +264,7 @@ def production():
     if "TELEMETRY" in bindings:
         require(bindings["TELEMETRY"]["type"] == "service" and bindings["TELEMETRY"]["service"] == COLLECTOR,
                 "The production console points to an unexpected collector.")
-    wait_for_smoke(production_smoke)
+    wait_for_smoke(lambda: production_smoke(strict=not bootstrap))
     print(f"Previous production version: {previous}.", flush=True)
     version = wrangler("versions", "upload", "--env", "", "--keep-vars", output_type="version-upload")
     require(active_version(script) == previous, "Production changed while uploading the release.")
@@ -283,7 +294,7 @@ def production():
             wrangler("rollback", previous, "--env", "", "--yes", "--message", "Protected console deploy failed verification")
             require(active_version(script) == previous, "Automatic rollback did not restore the previous version.")
             print(f"Restored production version {previous}.", flush=True)
-            wait_for_smoke(production_smoke)
+            wait_for_smoke(lambda: production_smoke(strict=not bootstrap))
         elif current != previous:
             raise DeployError("A different production version is active. Automatic rollback stopped.") from error
         raise

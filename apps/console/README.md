@@ -105,7 +105,11 @@ disable export.
    `production_sha`. The workflow reruns staging and checks exact-main CI and
    Gitleaks before promoting, then exchanges the token for a
    `CF_Authorization` cookie for each smoke attempt. Clear the authorization
-   after the attempt.
+   after the attempt. The first release that carries the service-token check
+   runs while the active version cannot yet accept the token: dispatch it
+   with `bootstrap_smoke` on, which leaves the pre-upload and rollback smoke at
+   the unauthenticated Access redirect. The promoted version is always smoked
+   with the token. Never use `bootstrap_smoke` again after that release.
 3. Check the workflow's version and Access smoke readback. Watch production
    errors and health for at least 30 minutes. Use the previous version for
    rollback on regression. The workflow automatically rolls it back if
@@ -113,7 +117,7 @@ disable export.
 
 The smoke token is a machine identity with one exact-app Service Auth rule
 on the production console's Access application; the human policy is
-untouched. The console accepts its `common_name` (the client id) only when
+untouched. The Access app must carry no mTLS rule. The console accepts its `common_name` (the client id, with JWT `type` `app`) only when
 `SMOKE_ACCESS_CLIENT_ID` names it, and then only for `GET`/`HEAD` of the page,
 its static assets, `/api/session` and `/api/buckets`. Every other route,
 and every write, answers `403`. To retire it, delete the Service Auth rule and

@@ -217,7 +217,9 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
       return { ...claims, smokeToken: false };
     }
     // No email: only a configured service token may pass, and only as a smoke caller.
-    if (typeof claims.common_name !== "string" || !smoke.has(claims.common_name)) deny("email");
+    // `type: "app"` is what Access sets for a service token; an mTLS certificate
+    // JWT also has a `common_name` but another type.
+    if (claims.type !== "app" || typeof claims.common_name !== "string" || !smoke.has(claims.common_name)) deny("email");
     return { ...claims, smokeToken: true };
   };
 }

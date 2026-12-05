@@ -588,3 +588,15 @@ test("a human session is not confined to the smoke routes", async () => {
   const res = await call(up, "/api/list?bucket=files", {}, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID });
   assert.notEqual(res.status, 403);
 });
+
+test("a smoke service token cannot slip past the route check with odd paths or methods", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  for (const path of ["//api/list?bucket=files", "/api//list", "/api/%6cist?bucket=files", "/api/%62uckets", "/api/session/x", "/api/buckets/x", "/apix", "/API/buckets"]) {
+    const res = await smokeCall(up, path);
+    assert.ok(res.status === 403 || res.status === 200, path);
+    assert.equal(up.calls.length, 0, path);
+  }
+  assert.equal((await smokeCall(up, "/api/download?bucket=files&key=a", { method: "HEAD" })).status, 403);
+  assert.equal((await smokeCall(up, "/api/buckets", { method: "OPTIONS" })).status, 403);
+  assert.equal(up.calls.length, 0);
+});
