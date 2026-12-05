@@ -32,7 +32,7 @@
 //! all of them have SHA-256 evidence, and saves it in the retry receipt.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -68,8 +68,8 @@ use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS
 use crate::service::common::{
     auth_refused, check_precondition_observed, discard_failure, discard_refused,
     discard_unless_present, header_refused, hold_precondition, host_refused, parse_stored_checksum,
-    precondition, restore_gate_observed, send_post_jobs, signed_host, store_streamed,
-    writes_refused, REGION_ALIASES,
+    precondition, restore_gate_observed, send_post_jobs, serialize_metadata, signed_host,
+    store_streamed, writes_refused, REGION_ALIASES,
 };
 use crate::service::slices::{SliceError, SliceSink};
 use crate::service::streamed_parts::{store_part_slices, StoredPartSlices};
@@ -669,13 +669,11 @@ where
         (None, _) | (Some("COMPOSITE"), true) | (Some("FULL_OBJECT"), false) => {}
         _ => return Err(ErrorCode::NotImplemented.into()),
     }
-    let metadata = UploadMetadata::from_headers(&a.headers)?;
-    let (user, content): (BTreeMap<String, String>, BTreeMap<String, String>) = metadata
-        .headers
-        .into_iter()
-        .partition(|(name, _)| name.starts_with("x-amz-meta-"));
-    let json = |m: &BTreeMap<String, String>| serde_json::to_string(m).map_err(|_| Fail::Internal);
-
+    let (content_json, user_meta_json) = {
+        let metadata = UploadMetadata::from_headers(&a.headers)?;
+        let json = |user| serialize_metadata(&metadata, user).map_err(|_| Fail::Internal);
+        (json(false)?, json(true)?)
+    };
     let id = UploadId::mint(random()?);
     bridge
         .catalog
@@ -683,8 +681,8 @@ where
             id: id.clone(),
             bucket_id: a.bucket.id.clone(),
             key: a.key.clone(),
-            content_json: json(&content)?,
-            user_meta_json: json(&user)?,
+            content_json,
+            user_meta_json,
             state: UploadState::Open,
             revision: 0,
             completed_generation_id: None,

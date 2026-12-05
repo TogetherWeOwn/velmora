@@ -918,6 +918,8 @@ async fn create_stores_metadata_for_the_object() {
             &[
                 ("content-type", "text/plain"),
                 ("x-amz-meta-colour", "blue"),
+                ("cache-control", "max-age=120"),
+                ("x-amz-meta-comment", "a \"quoted\" value"),
             ],
         ))
         .await;
@@ -928,15 +930,13 @@ async fn create_stores_metadata_for_the_object() {
     assert_eq!(r.outcome(), "200", "{}", r.body);
     let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
     assert_eq!(plain, b"hello");
-    let content: BTreeMap<String, String> = serde_json::from_str(&generation.content_json).unwrap();
-    let user: BTreeMap<String, String> = serde_json::from_str(&generation.user_meta_json).unwrap();
     assert_eq!(
-        content.get("content-type").map(String::as_str),
-        Some("text/plain")
+        generation.content_json,
+        r#"{"cache-control":"max-age=120","content-type":"text/plain"}"#
     );
     assert_eq!(
-        user.get("x-amz-meta-colour").map(String::as_str),
-        Some("blue")
+        generation.user_meta_json,
+        r#"{"x-amz-meta-colour":"blue","x-amz-meta-comment":"a \"quoted\" value"}"#
     );
 }
 
