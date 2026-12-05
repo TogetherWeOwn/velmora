@@ -201,6 +201,9 @@ Limits to know:
   counts it in `held_dropped_total` instead, and it does not stop the
   restore. The collector closes its row once it runs again, 31 days
   after the replay ended ("After a restore" below).
+- An extent that full GC (`GC_MODE=full`) deleted after the restore point
+  counts in `held_missing_total` the same way. Ship `GC_MODE = "off"`
+  before the restore so none is deleted while it runs.
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
@@ -496,6 +499,11 @@ requires an explicit `CATALOG_BACKEND` and only applies D1 migrations for
 writable `d1`. For a PostgreSQL catalogue, follow the point-in-time
 restore in step 2; its roles, connection file and migrations are in
 [the PostgreSQL catalogue schema guide](../pg/README.md).
+
+Before a production restore, ship `GC_MODE = "off"` and
+`GC_ORPHANS = "off"` through the protected deploy workflow, verify the
+live settings, and keep both off in `main` for 31 days after the last
+restore ("Full R2 garbage collection" and "After a restore" below).
 
 Deploy a Worker revision with the incomplete-import replay guard before
 using the batched importer. The arming SQL also checks the marker, but an
@@ -1431,16 +1439,24 @@ it. Server-side copy must have used a publication mark since it was
 first enabled, so failed copies can be ruled out from the catalogue.
 
 **Production is `full`.** The shipped production configuration sets
-`GC_MODE = "full"`. The 31-day rule is the planner's, not the switch's: a
-queue row, a generation retirement and its tombstone must all be 31 days
-old, so a catalogue whose oldest open row is younger than that deletes
-nothing. Before a production restore, or before enabling bucket
-versioning (the Worker refuses to start with both on), ship
-`GC_MODE = "off"` in a deploy of its own, as for `GC_ORPHANS` below. To
-undo the switch, ship `off`: the rows stay open for a later run. A
-deletion that already happened is not undone by it. Read the report above
-with the mode on, through its last page, before the first row can come
-due, and again after the first deletes.
+`GC_MODE = "full"`. The report and the collector share one cutoff (31 days
+before now), so the report lists only rows the collector may delete on
+its next run. It is empty until the oldest open row is 31 days old and
+says nothing about rows that come due later. So `full` is shipped only
+after the report shows candidates and they were reviewed: page it
+through its last page with the mode off, check each candidate against
+the catalogue by an independent bounded read, and ship `full` in a
+release whose 30-minute watch covers the first deletes. Then read the
+report again with the mode on, and compare the R2 delete requests of
+the watch with the candidates that were reviewed.
+
+Before a production restore, or before enabling bucket versioning (the
+Worker refuses to start with both on), ship `GC_MODE = "off"` in a
+deploy of its own, as for `GC_ORPHANS` below, and keep it off for 31
+days after the last restore. To undo the switch, ship `off`: the rows
+stay open for a later run. A deletion that already happened is not
+undone by it. A restore that takes back a deleted extent counts it in
+`held_missing_total` (see Restore); a replay from `0` sets it right.
 
 ## Upload parts that left their upload
 
@@ -1615,7 +1631,7 @@ Time Travel restore, also one that undoes another, and also one that
 the rollback check did not report:
 
 1. Before starting a production restore, ship `GC_ORPHANS = "off"`
-   through the protected deploy workflow and verify the live setting.
+   (and `GC_MODE = "off"`) through the protected deploy workflow and verify the live setting.
    Keep the setting off in `main` across deployments for 31 days
    after the last restore. A dashboard override alone is lost on a
    deploy from checked-in configuration.

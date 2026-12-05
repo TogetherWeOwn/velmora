@@ -17,7 +17,7 @@
 //! made fail when the answer was given, and expects the claims of that
 //! day to go by it, also under a record stored since.
 //!
-//! Everything runs as production does: `GC_MODE=off`, a bucket that is
+//! Everything runs with collection off, a bucket that is
 //! not disposable. One test turns both collectors on in a disposable
 //! bucket.
 
