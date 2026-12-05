@@ -42,6 +42,7 @@ jobs:
   # Only PRs are narrowed. Shared build inputs, schema, CI and unclassified
   # paths run every area, as do non-PR events and unavailable base diffs.
   changes:
+    name: changes (PR areas)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
