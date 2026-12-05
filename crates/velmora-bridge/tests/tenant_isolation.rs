@@ -32,9 +32,11 @@ const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
 /// Catalogue round trips of a CopyObject refused for a source in another
 /// bucket, and of such an UploadPartCopy: what the request costs before
 /// the source is looked at (measured on the source before the rule). The
-/// replay flag comes with the authority of a write (one trip each before).
+/// replay flag comes with the authority of a write (one trip each before),
+/// and the state of the upload with that of an UploadPart (one more trip
+/// before).
 const COPY_REFUSAL_TRIPS: u32 = 1;
-const PART_COPY_REFUSAL_TRIPS: u32 = 2;
+const PART_COPY_REFUSAL_TRIPS: u32 = 1;
 
 struct World {
     rig: Rig,

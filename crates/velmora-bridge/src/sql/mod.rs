@@ -479,6 +479,19 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<(crate::ports::Authority, bool)> {
         auth::write_authority(self, akid, bucket).await
     }
+    async fn part_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+        key: &str,
+        id: &crate::types::UploadId,
+    ) -> Result<(
+        crate::ports::Authority,
+        bool,
+        Option<(crate::types::UploadState, bool)>,
+    )> {
+        auth::part_authority(self, akid, bucket, key, id).await
+    }
     async fn read_lookup(
         &self,
         akid: &str,
