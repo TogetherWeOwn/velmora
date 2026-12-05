@@ -73,18 +73,22 @@ Use the repository's `console-deploy` Actions workflow on `main`. Leave
 `production_sha` empty to run the staging proof. The workflow tests the
 console, deploys the checked-out revision to an isolated `*.workers.dev`
 Worker and checks that unauthenticated requests are denied, including the
-static files and API. Staging uses no credentials or storage bindings.
-The job deletes the Worker and verifies deletion. The hourly
-`test-site-sweep` workflow cleans up any site left after an interrupted run.
+static files and API. Staging uses an isolated private collector and no
+credentials or storage bindings. The job deletes both Workers and verifies
+deletion. The hourly `test-site-sweep` workflow cleans up any site left after
+an interrupted run.
 
 Both jobs use the same lockfile-pinned Wrangler and the same Worker source
 and assets. Configure a main-only `console-staging` GitHub environment with
 `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` secrets. The token must
 allow Worker deployment, inventory and cleanup of tagged test sites.
 
-At idle it costs nothing beyond the Workers plan. It uses no KV or
-Durable Objects. Native Workers Logs and Traces can retain incoming
-paths and S3 subrequest paths, including object keys.
+Native Workers Logs, Traces and Logpush stay off on the console. The
+private collector retains fixed route and S3 operation labels, status
+classes, outcomes, and durations rounded to 10 ms. A random ID joins
+the request and its S3 calls. The console sends one bounded record per
+request after it completes. Set `TELEMETRY_DISABLED=1` on a release to
+disable export.
 
 ### Promote to production
 
@@ -109,9 +113,10 @@ domain behind Access. Its Access settings, S3 host and credentials
 (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned
 on that Worker. Production promotion preserves those bindings. The smoke
 checks the anonymous Access redirect, an authenticated session response,
-and an authenticated static asset before and after deployment. It does
-not issue an S3 operation. Workers Logs and Traces are disabled in both
-environments.
+an authenticated static asset, and an authenticated read-only bucket
+listing before and after deployment. Check that the retained collector
+records include the console request and its S3 call. The S3 release
+workflow deploys the private collector before console promotion.
 
 ## Tests
 
