@@ -1365,6 +1365,34 @@ pub trait Catalog {
         let authority = self.authority(akid, bucket).await?;
         Ok((authority, self.restore_pending().await?))
     }
+    /// [`Self::write_authority`] for an UploadPart of the upload `id` of
+    /// `key`, with [`Self::upload_status`] of that upload in the bucket
+    /// the authority found (`None` when there is no such bucket or upload).
+    /// Like the flag, the status is only used once the request is judged.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn part_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+        key: &str,
+        id: &UploadId,
+    ) -> Result<(Authority, bool, Option<(UploadState, bool)>)> {
+        let (authority, replaying) = self.write_authority(akid, bucket).await?;
+        let status = match &authority.bucket {
+            Some(b) => {
+                let target = UploadTarget {
+                    bucket: &b.id,
+                    key,
+                    id,
+                };
+                self.upload_status(&target).await?
+            }
+            None => None,
+        };
+        Ok((authority, replaying, status))
+    }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents
     /// ([`Self::extents_to_serve`]) of `q.window`, cut at the size of
