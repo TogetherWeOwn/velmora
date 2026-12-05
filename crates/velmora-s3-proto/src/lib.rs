@@ -124,20 +124,41 @@ pub struct Response {
 }
 
 fn xml(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '&' => "&amp;".into(),
-            '<' => "&lt;".into(),
-            '>' => "&gt;".into(),
-            '"' => "&quot;".into(),
-            '\'' => "&apos;".into(),
-            '\r' => "&#13;".into(),
-            '\u{fffe}' | '\u{ffff}' => "\u{fffd}".into(),
-            c if c == '\t' || c == '\n' || c >= ' ' => c.to_string(),
-            _ => "\u{fffd}".into(),
-        })
-        .collect()
+    let mut out = String::with_capacity(value.len());
+    let mut start = 0;
+    for (index, c) in value.char_indices() {
+        let replacement = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\r' => "&#13;",
+            '\u{fffe}' | '\u{ffff}' => "\u{fffd}",
+            c if c == '\t' || c == '\n' || c >= ' ' => continue,
+            _ => "\u{fffd}",
+        };
+        out.push_str(&value[start..index]);
+        out.push_str(replacement);
+        start = index + c.len_utf8();
+    }
+    out.push_str(&value[start..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml;
+
+    #[test]
+    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
+        assert_eq!(xml(""), "");
+        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
+        assert_eq!(
+            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
+            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
+        );
+    }
 }
 
 pub(crate) fn xml_response(body: String) -> Response {
