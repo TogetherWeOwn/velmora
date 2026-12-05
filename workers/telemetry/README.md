@@ -4,7 +4,8 @@ The private Worker receives four allowlisted fields from answered S3
 requests by RPC and bounded batches from the console at a fixed internal
 HTTP endpoint. It writes one structured log and one custom span per
 observation. Cloudflare's own invocation spans describe the collector
-call. The `latencyMs` attribute measures the caller's work through
+call. Cloudflare retains its own Ray ID and data-center fields on
+those records. The `latencyMs` attribute measures the caller's work through
 response headers or failure. Streaming body completion is outside that
 measurement.
 

@@ -124,6 +124,20 @@ def wait_for_smoke(check):
     raise DeployError("Console HTTP smoke failed.")
 
 
+def staging_config(name, collector):
+    source = tomllib.loads((APP / "wrangler.toml").read_text())
+    config = {
+        **source["env"]["staging"],
+        "name": name,
+        "main": str(APP / source["main"]),
+        "compatibility_date": source["compatibility_date"],
+        "services": [{"binding": "TELEMETRY", "service": collector}],
+        "logpush": False,
+    }
+    config["assets"]["directory"] = str(APP / config["assets"]["directory"])
+    return config
+
+
 def stage():
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
@@ -148,18 +162,9 @@ def stage():
 
     try:
         subprocess.run([*COLLECTOR_COMMAND, "deploy", collector], check=True, timeout=240)
-        source = tomllib.loads((APP / "wrangler.toml").read_text())
-        config = {
-            **source["env"]["staging"],
-            "main": str(APP / source["main"]),
-            "compatibility_date": source["compatibility_date"],
-            "services": [{"binding": "TELEMETRY", "service": collector}],
-            "logpush": False,
-        }
-        config["assets"]["directory"] = str(APP / config["assets"]["directory"])
         with tempfile.TemporaryDirectory() as directory:
             generated = Path(directory) / "wrangler.json"
-            generated.write_text(json.dumps(config))
+            generated.write_text(json.dumps(staging_config(name, collector)))
             version = wrangler("deploy", output_type="deploy", config=generated)
         settings = cloudflare(f"{script}/settings")
         verify_observability(settings)

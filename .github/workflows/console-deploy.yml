@@ -26,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - run: npm --prefix apps/console test
+      - run: python3 -m unittest discover -s apps/console/tools -p test_deploy.py
 
   staging:
     name: Deploy and remove isolated staging

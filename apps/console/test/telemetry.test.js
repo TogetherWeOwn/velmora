@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { fetchConsole } from "../src/worker.js";
@@ -37,6 +38,20 @@ test("the receiver accepts only the versioned shapes and closed field values", (
     { ...s3Record, latencyMs: 300_001 },
     { ...s3Record, latencyMs: Infinity },
   ]) assert.equal(s3Observation(bad), null);
+});
+
+test("the S3 receiver allows every fixed label emitted by the Rust router", () => {
+  const bridge = new URL("../../../crates/velmora-bridge/src/", import.meta.url);
+  const routes = readFileSync(new URL("service/mod.rs", bridge), "utf8")
+    .split("pub fn name(&self) -> &'static str {")[1].split("\n    }")[0];
+  const ingress = readFileSync(new URL("ingress.rs", bridge), "utf8")
+    .split("pub fn request_operation(")[1].split("\n}")[0];
+  const labels = [...(routes + ingress).matchAll(/(?:=>\s+|return )"([A-Za-z0-9]+)"/g)]
+    .map(([, label]) => label);
+  assert.ok(labels.includes("GetObject") && labels.includes("unrouted"));
+  for (const operation of labels) {
+    assert.ok(s3Observation({ correlationId, operation, status: 200, latencyMs: 0 }), operation);
+  }
 });
 
 test("one console completion correlates three actual S3 binding calls", async () => {
