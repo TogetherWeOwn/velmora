@@ -1,7 +1,8 @@
 """SigV4 GET with a signed Accept-Encoding (what rclone sends by default).
 
 aws-cli never signs Accept-Encoding, so slice.sh uses this for the one case.
-Usage: sigv4_get.py <base-url> <bucket/key> <signed-ae> <sent-ae> <out-file>
+Usage: sigv4_get.py <base-url> <bucket/key> <signed-ae> <sent-ae> <out-file> [read-limit]
+With a read limit, close the connection after reading those bytes.
 Credentials: the [default] profile of AWS_SHARED_CREDENTIALS_FILE, read here
 and never printed. TLS trust: AWS_CA_BUNDLE when set. Prints only
 "<status> <error code or ->"; the body goes to <out-file>.
@@ -21,6 +22,7 @@ import urllib.parse
 
 def main():
     base, path, signed_ae, sent_ae, out = sys.argv[1:6]
+    read_limit = int(sys.argv[6]) if len(sys.argv) > 6 else None
     # No interpolation (a `%` in a secret is literal), and no exception text:
     # a parse error could quote part of the file, and slice.sh prints stderr.
     try:
@@ -72,14 +74,16 @@ def main():
         f"AWS4-HMAC-SHA256 Credential={akid}/{scope}, SignedHeaders={';'.join(names)}, Signature={signature}",
     )
     conn.endheaders()
-    resp = conn.getresponse()
-    body = resp.read()
+    with conn.getresponse() as resp:
+        body = resp.read(read_limit)
+        status = resp.status
+    conn.close()
     with open(out, "wb") as f:
         f.write(body)
     code = "-"
     if b"<Code>" in body:
         code = body.split(b"<Code>", 1)[1].split(b"</Code>", 1)[0].decode("ascii", "replace")
-    print(f"{resp.status} {code}")
+    print(f"{status} {code}")
 
 
 main()

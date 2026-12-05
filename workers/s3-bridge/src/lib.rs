@@ -266,6 +266,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
     };
     let cors_enabled = bridge.catalog.bucket_cors_enabled();
+    let client_signal = req.inner().signal();
     let converted = match dispatch {
         // `Mgmt` was answered above; were it ever here, it is refused,
         // never routed.
@@ -362,6 +363,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         &request_id,
         &mut get,
         cors_enabled,
+        &client_signal,
         download,
     )
     .await;

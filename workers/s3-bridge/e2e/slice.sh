@@ -700,6 +700,18 @@ if [[ $MODE == local ]]; then
   same_bytes "suffix range body equals the last 8,388,609 bytes" "$T/fan-want.bin" "$T/got-fan.bin"
   ((($(sub_requests)) - after == 2)) ||
     fail "GET a/big.bin bytes=-8388609" "2 sub-requests" "$(($(sub_requests) - after))"
+  # Close a real HTTP connection mid-body. The parent releases its
+  # sub-range window even though the client never reads the full response.
+  aborted_downloads() { awk '/fanout: download aborted/ { n++ } END { print n + 0 }' "$T/wrangler.log"; }
+  before_abort=$(aborted_downloads)
+  got=$(python3 -I "$HERE/sigv4_get.py" "$BASE" "$SB/a/big.bin" identity identity "$T/fan-prefix.bin" 65536)
+  [[ $got == '200 -' ]] || fail "disconnect from a fan-out GET" "200 -" "$got"
+  head -c 65536 "$T/big.bin" >"$T/fan-want.bin"
+  same_bytes "bytes sent before disconnect are the object's prefix" "$T/fan-want.bin" "$T/fan-prefix.bin"
+  fanout_aborted() { (($(aborted_downloads) > before_abort)); }
+  poll 15 0.2 fanout_aborted ||
+    fail "fan-out GET disconnect" "parent abort within 15 seconds" "no abort logged"
+  rm -- "$T/fan-prefix.bin"
   rm -f "$T/got-fan.bin" "$T/fan-want.bin"
 fi
 rm -f "$T/fan.out"
