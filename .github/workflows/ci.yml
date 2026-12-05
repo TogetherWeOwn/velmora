@@ -95,6 +95,12 @@ jobs:
                   affected[rust]=true
                   affected[msrv]=true
                   affected[bridge]=true
+                  # Alerts recognizes the catalogue exporter's R2 keys.
+                  case "$path" in
+                    workers/s3-bridge/ops/catalog-export.sh|workers/s3-bridge/ops/catalog-common.sh)
+                      affected[alerts]=true
+                      ;;
+                  esac
                   ;;
                 workers/pg-load/*)
                   affected[rust]=true
