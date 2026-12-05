@@ -1,5 +1,5 @@
-// Provenance: the delimiter fold, lookahead, XML field rules and `url_encode` /
-// `xml_character` are carved from TogetherWeOwn/qerith at commit fc09396c,
+// Provenance: the delimiter fold, lookahead and listing field rules are carved
+// from TogetherWeOwn/qerith at commit fc09396c,
 // crates/qerith-core/src/s3/archive/listing.rs (the `Cursor` type, the body of
 // `Adapter::list` and the two helpers), and the ListBuckets XML from
 // crates/qerith-core/src/s3/archive/mod.rs lines 231-243. License: MIT.
@@ -8,7 +8,7 @@
 // by a self-contained HMAC-tagged token whose key the caller supplies, and objects
 // render with StorageClass STANDARD. `max-keys` above 1000 is capped (as S3 does)
 // instead of rejected. ListObjects V1 (`marker`) is added on the same fold.
-// `NS`, `xml_character` and `url_encode` are crate-visible for `multipart_listing`.
+// The other listing renderers share the XML namespace and field rules.
 
 //! ListObjectsV2, ListObjects (V1) and ListBuckets: request parsing, the delimiter fold over rows
 //! the caller fetches in key order, continuation tokens, and the XML renderers.
@@ -372,17 +372,7 @@ impl ListObjectsV2 {
                 .clone();
         }
         let scope = &self.scope;
-        // XML 1.0 cannot represent every valid UTF-8 object key. Require URL
-        // encoding for those pages; do not replace/control-normalize key bytes.
-        let field = |s: &str| -> Result<String> {
-            if scope.url_encoding {
-                Ok(xml(&url_encode(s)))
-            } else if s.chars().all(xml_character) {
-                Ok(xml(s))
-            } else {
-                Err(ErrorCode::InvalidArgument)
-            }
-        };
+        let field = |s: &str| listing_field(s, scope.url_encoding);
         let mut out = if self.v1 {
             let mut head = format!(
                 "<ListBucketResult xmlns=\"{NS}\"><Name>{}</Name><Prefix>{}</Prefix><Marker>{}</Marker>",
@@ -500,15 +490,25 @@ pub(crate) fn xml_character(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
-pub(crate) fn url_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
+/// Render a key, prefix or marker. XML 1.0 needs URL encoding to carry some keys.
+pub(crate) fn listing_field(value: &str, url_encoding: bool) -> Result<String> {
+    if url_encoding {
+        // Unreserved ASCII and %HH escapes are already safe as XML text.
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                encoded.push(char::from(byte));
             } else {
-                format!("%{b:02X}")
+                encoded.push('%');
+                encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
             }
-        })
-        .collect()
+        }
+        Ok(encoded)
+    } else if value.chars().all(xml_character) {
+        Ok(xml(value))
+    } else {
+        Err(ErrorCode::InvalidArgument)
+    }
 }
