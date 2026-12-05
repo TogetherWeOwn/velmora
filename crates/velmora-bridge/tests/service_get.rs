@@ -1899,6 +1899,7 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
         let rig = &cold.rig;
         let parts = [pattern(141, 300_000), pattern(142, 300_000)];
         let extents = cold_parts(&cold, "ahead", &parts, &[], &[]).await;
+        rig.bridge.clock.advance_secs(1);
         // The first was read just now and fills; the second was never
         // read again and is served without a fill.
         for (n, (extent, read_at)) in extents.iter().zip([rig.now().0, 0]).enumerate() {
