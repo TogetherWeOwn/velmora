@@ -582,3 +582,48 @@ test("the session says whether adopt is enabled at all", async () => {
   assert.equal(adoptEnabled({ ALLOW_ADOPT: "yes" }), false);
   assert.equal(up.calls.length, 0);
 });
+
+const SMOKE_ID = "0123456789abcdef.access";
+
+async function smokeCall(up, path, { method = "GET", origin } = {}, extraEnv = {}) {
+  const token = await issuer.token({ email: undefined, common_name: SMOKE_ID, type: "app" });
+  const headers = { "cf-access-jwt-assertion": token };
+  if (origin) headers.origin = origin;
+  const req = new Request(ORIGIN + path, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : "{}" });
+  return handle(req, env(up, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID, ...extraEnv }), { fetchCerts: issuer.fetchCerts, now: () => NOW });
+}
+
+test("a smoke service token reads the page, assets, session and bucket list", async () => {
+  const up = fakeUpstream(() => new Response("<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"));
+  for (const path of ["/", "/app.js", "/api/session", "/api/buckets"]) {
+    const res = await smokeCall(up, path);
+    assert.equal(res.status, 200, path);
+  }
+  assert.equal((await (await smokeCall(up, "/api/session")).json()).email, undefined);
+});
+
+test("a smoke service token cannot reach any other API route or write", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  for (const path of ["/api/list?bucket=files", "/api/download?bucket=files&key=a", "/api/head?bucket=files&key=a", "/api", "/api/", "/api/unknown", "/api/admin"]) {
+    assert.equal((await smokeCall(up, path)).status, 403, path);
+  }
+  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+    for (const path of ["/api/buckets", "/api/session", "/api/keys", "/"]) {
+      const res = await smokeCall(up, path, { method, origin: ORIGIN });
+      assert.equal(res.status, 403, `${method} ${path}`);
+    }
+  }
+  assert.equal(up.calls.length, 0);
+});
+
+test("a smoke service token is refused when the deploy configures no client id", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  const res = await smokeCall(up, "/api/session", {}, { SMOKE_ACCESS_CLIENT_ID: undefined });
+  assert.equal(res.status, 403);
+});
+
+test("a human session is not confined to the smoke routes", async () => {
+  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const res = await call(up, "/api/list?bucket=files", {}, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID });
+  assert.notEqual(res.status, 403);
+});
