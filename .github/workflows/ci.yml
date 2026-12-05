@@ -144,6 +144,8 @@ jobs:
           fi
       - name: Check protected deploy dependency conditions
         run: python3 -I .github/scripts/check-deploy-dependencies.py
+      - name: Verify the pre-push hook and installer
+        run: python3 -I .github/scripts/test-pre-push.py
       - id: filter
         env:
           CI_EVENT_NAME: ${{ github.event_name }}

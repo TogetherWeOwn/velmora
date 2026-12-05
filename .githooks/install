@@ -1,0 +1,28 @@
+#!/bin/sh
+# Git does not apply repository config from a clone. Run once per clone.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+test -x .githooks/pre-push
+test -f .github/scripts/potato.py
+hooks=$(git config --path --get core.hooksPath || :)
+case "$hooks" in
+    .githooks) ;;
+    "")
+        for hook in "$(git rev-parse --git-path hooks)"/*; do
+            case "$hook" in *.sample) continue ;; esac
+            if [ -f "$hook" ] && [ -x "$hook" ]; then
+                echo "Chain .githooks/pre-push from your existing hooks before installing." >&2
+                exit 1
+            fi
+        done
+        git config --local core.hooksPath .githooks
+        ;;
+    *)
+        # Hosts can dispatch to the tracked hook without replacing shared hooks.
+        if ! [ -x "$hooks/pre-push" ] ||
+           ! grep -Fxq '# Dispatches to the tracked .githooks/pre-push hook.' "$hooks/pre-push"; then
+            echo "Configure $hooks/pre-push to dispatch .githooks/pre-push before installing." >&2
+            exit 1
+        fi
+        ;;
+esac
