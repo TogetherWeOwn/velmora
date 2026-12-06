@@ -7,12 +7,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: stale-needs-more-info
+  cancel-in-progress: false
+
 jobs:
   stale:
+    name: Close stale issues
     runs-on: ubuntu-latest
     permissions:
-      actions: write
-      issues: write
+      actions: write # the stale action saves its progress in the actions cache
+      issues: write # comment on and close stale issues
     steps:
       - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9.1.0
         with:

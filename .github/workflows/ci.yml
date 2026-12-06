@@ -247,7 +247,7 @@ jobs:
         run: node --test .github/scripts/*.test.cjs
 
       - name: Setup Rust
-        uses: ./.github/actions/setup-ci-deps
+        uses: $/.github/actions/setup-ci-deps
 
       - name: Check formatting
         run: cargo fmt --all -- --check

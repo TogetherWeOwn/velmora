@@ -60,13 +60,6 @@ const RECHECK_QUERY = `
     }
   }`;
 
-const AUTHOR_OPEN_PRS_QUERY = `
-  query ($q: String!) {
-    search(query: $q, type: ISSUE, first: 50) {
-      nodes { ... on PullRequest { number } }
-    }
-  }`;
-
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // GitHub answers a heavy list request with a 502 now and then, and one of those must not end the
@@ -279,66 +272,137 @@ async function sweep({ github, context, core, dryRun }) {
   return count;
 }
 
+// Only PRs opened or reopened this recently are checked, as if the check ran when they opened:
+// a PR that was under the limit then is not closed later. The window covers a private
+// repository's daily run with room for a missed one.
+const OPEN_LIMIT_WINDOW_MS = 48 * HOUR_MS;
+
+// How a PR came to be open: its last reopen, or its creation.
+function openedBy(pr) {
+  const reopen = pr.timelineItems.nodes.at(-1);
+  return reopen
+    ? { at: Date.parse(reopen.createdAt), by: reopen.actor?.login ?? "", reopened: true }
+    : { at: Date.parse(pr.createdAt), by: pr.author?.login ?? "", reopened: false };
+}
+
+// The whole open PR limit. `statusOf` maps a lowercased login to "trusted", "denounced" or
+// "subject". Returns the PRs to close, oldest number first.
+function decideOpenLimit(prs, statusOf, now) {
+  const login = (pr) => (pr.author?.login ?? "").toLowerCase();
+  const open = new Map();
+  for (const pr of prs) {
+    if (!open.has(login(pr))) open.set(login(pr), new Set());
+    open.get(login(pr)).add(pr.number);
+  }
+  const closes = [];
+  for (const pr of [...prs].sort((a, b) => a.number - b.number)) {
+    if (!pr.author || pr.author.__typename === "Bot") continue;
+    const author = login(pr);
+    const status = statusOf.get(author);
+    if (status !== "denounced" && status !== "subject") continue;
+    const event = openedBy(pr);
+    if (now - event.at > OPEN_LIMIT_WINDOW_MS) continue;
+    if (pr.labels.nodes.some((label) => label.name === KEEP_OPEN_LABEL)) continue;
+    // Someone else reopening a PR is a maintainer overriding the limit.
+    if (event.reopened && event.by.toLowerCase() !== author) continue;
+    const mine = open.get(author);
+    if (status === "denounced") {
+      closes.push({ number: pr.number, author: pr.author.login, reason: "denounced" });
+      mine.delete(pr.number);
+      continue;
+    }
+    // A new PR counts only the older ones, so two opened together cannot close each other.
+    const others = [...mine].filter(
+      (number) => number !== pr.number && (event.reopened || number < pr.number),
+    ).length;
+    if (others < OPEN_LIMIT) continue;
+    closes.push({ number: pr.number, author: pr.author.login, reason: "limit", others });
+    mine.delete(pr.number);
+  }
+  return closes;
+}
+
+const OPEN_PRS_QUERY = `
+  query ($owner: String!, $repo: String!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+      pullRequests(states: OPEN, first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          number
+          createdAt
+          author { __typename login }
+          labels(first: 100) { nodes { name } }
+          timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
+            nodes { ... on ReopenedEvent { createdAt actor { login } } }
+          }
+        }
+      }
+    }
+  }`;
+
 async function enforceOpenLimit({ github, context, core, dryRun }) {
-  const pr = context.payload.pull_request;
-  const author = pr.user.login;
   // Who is trusted is decided here rather than by the vouch action, which reports its own failed
   // lookups as "not vouched". Every read below throws on failure, and a throw closes nothing.
-  if (pr.user.type === "Bot") return;
-  if (parseExemptions(fs.readFileSync(EXEMPTIONS_PATH, "utf8")).has(author.toLowerCase())) return;
+  const exemptions = parseExemptions(fs.readFileSync(EXEMPTIONS_PATH, "utf8"));
   const { vouched, denounced } = parseVouchList(fs.readFileSync(VOUCHED_PATH, "utf8"));
-  if (vouched.has(author.toLowerCase())) return;
-  const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
-    ...context.repo,
-    username: author,
-  });
-  if (WRITE_PERMISSIONS.has(access.permission)) return;
-  if (pr.labels.some((label) => label.name === KEEP_OPEN_LABEL)) return;
-  // Someone else reopening a PR is a maintainer overriding the limit.
-  const reopened = context.payload.action === "reopened";
-  if (reopened && context.payload.sender.login.toLowerCase() !== author.toLowerCase()) return;
+  const repo = { owner: context.repo.owner, repo: context.repo.repo };
 
-  if (denounced.has(author.toLowerCase())) {
+  const prs = [];
+  for (let cursor = null; ;) {
+    const page = (await read(github, OPEN_PRS_QUERY, { ...repo, cursor })).repository.pullRequests;
+    prs.push(...page.nodes);
+    if (!page.pageInfo.hasNextPage) break;
+    cursor = page.pageInfo.endCursor;
+  }
+
+  const now = Date.now();
+  const statusOf = new Map();
+  for (const pr of prs) {
+    if (!pr.author || pr.author.__typename === "Bot") continue;
+    if (now - openedBy(pr).at > OPEN_LIMIT_WINDOW_MS) continue;
+    const author = pr.author.login.toLowerCase();
+    if (statusOf.has(author)) continue;
+    let status = "subject";
+    if (exemptions.has(author) || vouched.has(author)) {
+      status = "trusted";
+    } else {
+      const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+        ...context.repo,
+        username: pr.author.login,
+      });
+      if (WRITE_PERMISSIONS.has(access.permission)) status = "trusted";
+      else if (denounced.has(author)) status = "denounced";
+    }
+    statusOf.set(author, status);
+  }
+
+  const closes = decideOpenLimit(prs, statusOf, now).slice(0, MAX_CLOSES_PER_RUN);
+  for (const { number, author, reason, others } of closes) {
+    const why =
+      reason === "denounced" ? `${author} is denounced` : `${author} has ${others} other open PRs`;
     if (dryRun) {
-      core.notice(`Dry run. PR #${pr.number} would close: ${author} is denounced.`);
-      return;
+      core.notice(`Dry run. PR #${number} would close: ${why}.`);
+      continue;
     }
     await closeWithComment(
       github,
       context,
-      pr.number,
-      `Closing: ${author} is banned from contributing here, so this PR will not be reviewed. See [bans](${guideLink(context, "bans")}).`,
+      number,
+      reason === "denounced"
+        ? `Closing: ${author} is banned from contributing here, so this PR will not be reviewed. See [bans](${guideLink(context, "bans")}).`
+        : [
+            `Closing: ${author} already has ${OPEN_LIMIT} or more open PRs here, which is the limit for contributors who are not vouched.`,
+            "",
+            `Once one of them is merged or closed, open this again. See the [open PR limit](${guideLink(context, "open-pr-limit")}).`,
+          ].join("\n"),
     );
-    core.info(`PR #${pr.number}: closed, ${author} is denounced.`);
-    return;
+    core.info(`PR #${number}: closed, ${why}.`);
+    await pause(WRITE_PAUSE_MS);
   }
-
-  const q = `repo:${context.repo.owner}/${context.repo.repo} is:pr is:open author:${author} sort:created-asc`;
-  const { search } = await read(github, AUTHOR_OPEN_PRS_QUERY, { q });
-  // A new PR counts only the older ones, so two opened together cannot close each other.
-  const others = search.nodes.filter(
-    (node) => node.number && (reopened ? node.number !== pr.number : node.number < pr.number),
-  ).length;
-  if (others < OPEN_LIMIT) {
-    core.info(`PR #${pr.number}: ${author} has ${others} other open PRs.`);
-    return;
-  }
-  if (dryRun) {
-    core.notice(`Dry run. PR #${pr.number} would close: ${author} has ${others} other open PRs.`);
-    return;
-  }
-
-  await closeWithComment(
-    github,
-    context,
-    pr.number,
-    [
-      `Closing: ${author} already has ${OPEN_LIMIT} or more open PRs here, which is the limit for contributors who are not vouched.`,
-      "",
-      `Once one of them is merged or closed, open this again. See the [open PR limit](${guideLink(context, "open-pr-limit")}).`,
-    ].join("\n"),
+  core.info(
+    `${dryRun ? "Dry run. " : ""}${prs.length} open PRs read, ${statusOf.size} recent authors checked, ${closes.length} over the limit.`,
   );
-  core.info(`PR #${pr.number}: closed, ${author} has ${others} other open PRs.`);
+  return closes;
 }
 
-module.exports = { decide, enforceOpenLimit, parseExemptions, sweep };
+module.exports = { decide, decideOpenLimit, enforceOpenLimit, parseExemptions, sweep };

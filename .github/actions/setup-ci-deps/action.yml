@@ -6,11 +6,14 @@ runs:
     # Pinned to a channel, not a version, so a new stable Rust reaches CI without an edit.
     # rustfmt and clippy are what the Lint job runs; installing them here keeps
     # every job on one toolchain.
+    # Velmora runs only on GitHub-hosted runners, where rustup is preinstalled, so a plain run step
+    # replaces dtolnay/rust-toolchain (zizmor's superfluous-actions, which public-pr-security fails on).
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-      with:
-        toolchain: stable
-        components: rustfmt, clippy
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        rustup default stable
+        rustc --version
 
     # Keyed by Cargo.lock and the compiler version; only the default branch saves,
     # so a pull request reads the cache without writing a copy only its reruns could use.

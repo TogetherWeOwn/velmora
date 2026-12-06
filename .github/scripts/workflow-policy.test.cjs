@@ -38,7 +38,8 @@ for (const { file, text } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
       const ref = m[1];
-      if (ref.startsWith("./") || ref.startsWith("docker://")) continue;
+      // ./ and $/ are actions in this repository; $/ reads them at the workflow's own commit.
+      if (ref.startsWith("./") || ref.startsWith("$/") || ref.startsWith("docker://")) continue;
       assert.match(ref, /@[0-9a-f]{40}$/, `${ref} is not pinned to a commit SHA`);
     }
   });

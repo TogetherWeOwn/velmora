@@ -1,41 +1,54 @@
 name: PR Vouch
 
+# Labels each PR by its author's trust: vouch:trusted, vouch:unvouched or vouch:denounced.
+# No trigger here hands a write token to a fork's code:
+# - pull_request labels a PR from this repository at once. A fork's pull_request token cannot
+#   write, so the job skips fork PRs.
+# - a push that changes .github/VOUCHED.td, or a manual run, rechecks every open PR. Run this
+#   workflow by hand after changing someone's repository access.
+# - the sweep labels open PRs that have no vouch label yet, which is how a fork PR gets its
+#   first one. It runs hourly in a public repository and once a day in a private one.
+
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
-  issue_comment:
-    types: [created]
   push:
     branches:
       - main
     paths:
       - .github/VOUCHED.td
       - .github/workflows/pr-vouch.yml
+  schedule:
+    - cron: "47 0-4,6-23 * * *"
+    - cron: "47 5 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 # Per-PR events supersede each other at the run level, in arrival order (a job-level group
 # is joined when the job starts, so an older run's slower job could cancel the newer one).
-# Other comments and pushes get a unique group so they never cancel a PR's run.
+# Pushes, sweeps and manual runs get a unique group so they never cancel a PR's run.
 concurrency:
   group: >-
-    ${{ (github.event_name == 'pull_request_target' ||
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/recheck-vouch')))
-      && format('pr-vouch-run-{0}', github.event.pull_request.number || github.event.issue.number)
+    ${{ github.event_name == 'pull_request'
+      && format('pr-vouch-run-{0}', github.event.pull_request.number)
       || format('pr-vouch-run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
   collect-targets:
     name: Collect PR targets
-    # Most comments are not recheck commands; skip them before a runner starts.
     if: >-
-      github.event_name != 'issue_comment' ||
-      (github.event.issue.pull_request && contains(github.event.comment.body, '/recheck-vouch'))
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' &&
+        (github.event.schedule == '47 5 * * *' || !github.event.repository.private))
     runs-on: ubuntu-24.04
     permissions:
-      pull-requests: read
+      pull-requests: read # list open PRs and their labels
     outputs:
       targets: ${{ steps.collect.outputs.targets }}
     steps:
@@ -43,24 +56,9 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
-            if (context.eventName === "pull_request_target") {
+            if (context.eventName === "pull_request") {
               const pr = context.payload.pull_request;
               core.setOutput("targets", JSON.stringify([{ number: pr.number, user: pr.user.login }]));
-              return;
-            }
-
-            if (context.eventName === "issue_comment") {
-              const issue = context.payload.issue;
-              const body = context.payload.comment?.body ?? "";
-              if (!issue?.pull_request || !body.includes("/recheck-vouch")) {
-                core.setOutput("targets", "[]");
-                return;
-              }
-
-              core.setOutput(
-                "targets",
-                JSON.stringify([{ number: issue.number, user: issue.user.login }]),
-              );
               return;
             }
 
@@ -71,10 +69,11 @@ jobs:
               per_page: 100,
             });
 
-            const targets = pulls.map((pull) => ({
-              number: pull.number,
-              user: pull.user.login,
-            }));
+            // The sweep only fills in missing labels; a push or a manual run rechecks everyone.
+            const unlabeled = (pull) => !pull.labels.some((label) => label.name.startsWith("vouch:"));
+            const targets = pulls
+              .filter((pull) => context.eventName !== "schedule" || unlabeled(pull))
+              .map((pull) => ({ number: pull.number, user: pull.user.login }));
             core.setOutput("targets", JSON.stringify(targets));
 
   label:
@@ -84,7 +83,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: write # set the vouch label
     strategy:
       fail-fast: false
       matrix:
