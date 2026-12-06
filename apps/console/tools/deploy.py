@@ -24,6 +24,9 @@ COLLECTOR = "velmora-telemetry"
 COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
 PRODUCTION = "velmora-console"
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
+ANALYTICS_BINDING = "VELMORA_WEB_ANALYTICS_TOKEN"
+BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js"
+BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum"
 
 
 class DeployError(Exception):
@@ -65,11 +68,16 @@ def cloudflare(path, method="GET", missing_ok=False):
     return payload["result"]
 
 
-def wrangler(*args, output_type=None, config=APP / "wrangler.toml"):
+def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
         environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
         environment.pop("CONSOLE_SMOKE_ACCESS_JWT", None)
+        environment.pop(ANALYTICS_BINDING, None)
+        if analytics_token is not None:
+            secrets = Path(directory) / "secrets.json"
+            secrets.write_text(json.dumps({ANALYTICS_BINDING: analytics_token}))
+            args = (*args, "--secrets-file", str(secrets))
         result = subprocess.run(
             [str(WRANGLER), *args, "--config", str(config)],
             env=environment,
@@ -105,11 +113,11 @@ def active_version(script):
     return str(UUID(versions[0]["version_id"]))
 
 
-def probe(hostname, path, headers=None):
+def probe(hostname, path, headers=None, *, read_limit=32):
     with closing(http.client.HTTPSConnection(hostname, timeout=10)) as connection:
         connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
-        return response.status, response.headers, response.read(32)
+        return response.status, response.headers, response.read(read_limit)
 
 
 def wait_for_smoke(check):
@@ -191,6 +199,8 @@ def stage():
 
 
 def production():
+    analytics_token = os.environ.get(ANALYTICS_BINDING, "")
+    require(re.fullmatch(r"[a-f0-9]{32}", analytics_token), "A valid Web Analytics site token is required.")
     script = f"workers/scripts/{PRODUCTION}"
     previous = active_version(script)
     before = cloudflare(f"{script}/settings")
@@ -217,7 +227,7 @@ def production():
             "A current Access session for the console smoke is required.")
     cookie = {"Cookie": f"CF_Authorization={jwt}"}
 
-    def production_smoke():
+    def production_smoke(expected_token=None):
         hostname = domains[0]
         status, headers, _ = probe(hostname, "/")
         redirect = urlsplit(headers.get("Location", ""))
@@ -228,6 +238,21 @@ def production():
             status, headers, body = probe(hostname, path, cookie)
             if status != 200 or content_type not in headers.get("Content-Type", "") or not body:
                 return False
+        if expected_token is not None:
+            status, headers, body = probe(hostname, "/", cookie, read_limit=65537)
+            expected = f"""src="{BEACON_SCRIPT}" data-cf-beacon='{{"token":"{expected_token}","spa":false}}'""".encode()
+            directives = {
+                parts[0]: parts[1:]
+                for directive in headers.get("Content-Security-Policy", "").split(";")
+                if (parts := directive.split())
+            }
+            return (
+                status == 200 and headers.get("Content-Type", "").startswith("text/html")
+                and len(body) <= 65536 and body.count(b"data-cf-beacon=") == 1 and expected in body
+                and directives.get("script-src") == ["'self'", BEACON_SCRIPT]
+                and directives.get("connect-src") == ["'self'", BEACON_COLLECTOR]
+                and headers.get("Referrer-Policy") == "no-referrer"
+            )
         return True
 
     if "TELEMETRY" in bindings:
@@ -235,7 +260,10 @@ def production():
                 "The production console points to an unexpected collector.")
     wait_for_smoke(production_smoke)
     print(f"Previous production version: {previous}.", flush=True)
-    version = wrangler("versions", "upload", "--env", "", "--keep-vars", output_type="version-upload")
+    version = wrangler(
+        "versions", "upload", "--env", "", "--keep-vars",
+        output_type="version-upload", analytics_token=analytics_token,
+    )
     require(active_version(script) == previous, "Production changed while uploading the release.")
     try:
         wrangler("versions", "deploy", f"{version}@100%", "--env", "", "--yes")
@@ -245,13 +273,18 @@ def production():
         promoted_bindings = {b["name"]: b for b in after["bindings"]}
         relay = promoted_bindings.get("TELEMETRY") or {}
         require(
+            promoted_bindings.pop(ANALYTICS_BINDING, {}).get("type") == "secret_text",
+            "The promoted console is missing its Web Analytics binding.",
+        )
+        bindings.pop(ANALYTICS_BINDING, None)
+        require(
             relay.get("type") == "service" and relay.get("service") == COLLECTOR
             and {k: v for k, v in promoted_bindings.items() if k != "TELEMETRY"}
             == {k: v for k, v in bindings.items() if k != "TELEMETRY"},
-            "Production bindings did not match the previous configuration plus the private collector.",
+            "Production bindings did not match the previous configuration plus the private collector and analytics token.",
         )
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
-        wait_for_smoke(production_smoke)
+        wait_for_smoke(lambda: production_smoke(analytics_token))
     except Exception as error:
         # Any failure to verify the promoted build requires rollback if it is
         # still active. Never roll back a version deployed by another writer.
@@ -267,7 +300,7 @@ def production():
         elif current != previous:
             raise DeployError("A different production version is active. Automatic rollback stopped.") from error
         raise
-    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated console and S3 smoke passed, native telemetry is off.")
+    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated console and S3 smoke and Web Analytics tag passed, native telemetry is off.")
 
 
 if __name__ == "__main__":

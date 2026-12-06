@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { adoptAllowed, adoptEnabled, handle } from "../src/worker.js";
 import { EMPTY_SHA256, sha256Base64, sha256Hex, sign } from "../src/sigv4.js";
 import { ADMIN, EMAIL, NOW, SECRET, env, fakeUpstream, makeIssuer } from "./helpers.js";
@@ -350,6 +351,44 @@ test("pages get a strict CSP and no wildcard CORS", async () => {
   assert.match(csp, /frame-ancestors 'none'/);
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|\*/);
   assert.equal(res.headers.get("access-control-allow-origin"), null);
+});
+
+test("analytics instruments authenticated HTML, including a conditional navigation", async () => {
+  const token = "1".repeat(32);
+  const html = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
+  const ASSETS = {
+    async fetch(request) {
+      if (request.headers.has("if-none-match")) return new Response(null, { status: 304 });
+      return new Response(html, {
+        headers: { "content-type": "text/html; charset=utf-8", etag: '"old"', "content-length": String(html.length) },
+      });
+    },
+  };
+  const up = fakeUpstream(() => new Response());
+  const settings = { ASSETS, VELMORA_WEB_ANALYTICS_TOKEN: token };
+
+  const page = await call(up, "/", { headers: { "if-none-match": '"old"' } }, settings);
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("etag"), null);
+  assert.equal(page.headers.get("content-length"), null);
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const csp = page.headers.get("content-security-policy");
+  assert.match(csp, /script-src 'self' https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js;/);
+  assert.match(csp, /connect-src 'self' https:\/\/cloudflareinsights\.com\/cdn-cgi\/rum;/);
+  const body = await page.text();
+  assert.equal(body.match(/data-cf-beacon=/g)?.length, 1);
+  assert.ok(body.includes(`data-cf-beacon='{"token":"${token}","spa":false}'`));
+  assert.ok(body.includes('href="https://kofra.app/legal/privacy"'));
+
+  const denied = await call(up, "/", { headers: { "cf-access-jwt-assertion": "invalid" } }, settings);
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(denied.headers.get("content-security-policy"), /cloudflareinsights/);
+  assert.doesNotMatch(await denied.text(), /data-cf-beacon/);
+  const session = await call(up, "/api/session", {}, settings);
+  assert.doesNotMatch(session.headers.get("content-security-policy"), /cloudflareinsights/);
+  const invalid = await call(up, "/", {}, { ...settings, VELMORA_WEB_ANALYTICS_TOKEN: `${token}"` });
+  assert.equal(await invalid.text(), html);
+  assert.doesNotMatch(invalid.headers.get("content-security-policy"), /cloudflareinsights/);
 });
 
 // Review fixes.
