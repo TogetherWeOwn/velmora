@@ -214,6 +214,13 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "NO TIER DATA")
         self.assertIn("serving tier recorded on", cx.markdown(rep))
 
+    def test_zero_byte_gets_do_not_count_against_tier_coverage(self):
+        # Empty objects never reach the body path, so they have no tier.
+        lat = [point("GET", "EWR", 30, w=50, tier="cache")] * 30 + [point("GET", "EWR", 5, w=10, out=0)] * 5
+        rep, _ = self.report(lat, [{"status": 200, "requests": 100}])
+        self.assertEqual(rep["tiers"]["coverage"], 1.0)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
+
     def test_the_query_reads_the_tier_and_response_size(self):
         _, ae = self.report([], [])
         q = next(q for q in ae.sql if "AS tier" in q)

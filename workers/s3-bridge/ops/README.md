@@ -2753,7 +2753,7 @@ colo still in `blob5`:
 - `blob8`: the serving tier of the response's first piece, which sets
   `double2` for a GET: `cache` (R2 cache hit), `safety` (R2 safety copy),
   `cold` (Usenet read, verify, optional cache fill) or `list` (a
-  catalogue-only listing). Points of other operations (PUT, HEAD, fan-out
+  catalogue-only answer: listings and bucket location, CORS and versioning reads). Points of other operations (PUT, HEAD, fan-out
   parents and children) carry no tier and keep five blobs. When a tier is
   present, `blob6` and `blob7` are empty strings unless the request
   failed, so `blob6 != ''` still selects failures only. A cache copy the
@@ -2848,7 +2848,7 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   Points carry no S3 operation, so GET includes bucket listings.
 - GET points carry the serving tier in `blob8` (`cache`, `safety`,
   `cold`, `list`). Once at least 95% of the window's GETs (and 20 points)
-  are tiered, warm GET p95 is the p95 of the `cache` and `safety` points
+  are tiered (zero-byte GETs, which have no body, are left out of that share), warm GET p95 is the p95 of the `cache` and `safety` points
   from ENAM colos, with no cold-run range. The report adds a per-tier
   table for responses of at most 1 MiB (p50/p95, slow share over 500 ms,
   share of all slow requests) and a verdict `small_get_p95_ms_noncold`:

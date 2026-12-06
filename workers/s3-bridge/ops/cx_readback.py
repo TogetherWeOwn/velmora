@@ -277,12 +277,15 @@ def tier_summary(rows):
     """GET latency by serving tier. `coverage` is the share of GET weight
     that has a tier; the other rows are points from before it was recorded."""
     gets = [r for r in rows if r["method"] == "GET"]
-    total = sum(float(r["w"]) for r in gets)
 
     def band(sel, limit):
         return [r for r in sel if float(r.get("bytes_out") or 0) <= limit]
 
     tiered = [r for r in gets if tier_of(r)]
+    # A zero-byte object is answered from its metadata alone, with no body
+    # to serve, so it never has a tier; it does not count against coverage.
+    counted = [r for r in gets if float(r.get("bytes_out") or 0) > 0 or tier_of(r)]
+    total = sum(float(r["w"]) for r in counted)
     by = {}
     for t in (*TIERS, ""):
         mine = [r for r in gets if tier_of(r) == t]

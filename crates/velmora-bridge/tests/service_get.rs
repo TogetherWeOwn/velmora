@@ -178,6 +178,12 @@ async fn a_listing_point_says_list() {
     let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[("list-type", "2")]).await;
     resp.expect(200);
     assert_eq!(blobs[5..], ["", "", "list"]);
+    // Bucket sub-resource reads are catalogue-only answers too.
+    for query in ["location", "versioning"] {
+        let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[(query, "")]).await;
+        resp.expect(200);
+        assert_eq!(blobs[5..], ["", "", "list"], "{query}");
+    }
     // A HEAD or a PUT has no tier: its point keeps five blobs.
     let req = signer
         .sign(

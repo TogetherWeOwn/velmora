@@ -343,6 +343,18 @@ where
             route = Route::NotImplemented;
         }
         let operation = route.name();
+        // Bucket sub-resource reads are answered from the catalogue alone,
+        // like a listing, and never reach the object body path.
+        if req.method == Method::Get
+            && matches!(
+                route,
+                Route::GetBucketLocation { .. }
+                    | Route::BucketCors { .. }
+                    | Route::BucketVersioning { .. }
+            )
+        {
+            observed.mark_tier(ServeTier::List);
+        }
         let mut response = match route {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
             Route::ListBuckets => {
