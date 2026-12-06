@@ -47,6 +47,7 @@ async fn put_then_head_reports_the_stored_object() {
                 ("content-type", "application/x-test"),
                 ("cache-control", "max-age=60"),
                 ("x-amz-meta-origin", "unit test"),
+                ("x-amz-meta-note", "quoted: \"value\" \\ path"),
             ],
             &body,
         )
@@ -60,6 +61,14 @@ async fn put_then_head_reports_the_stored_object() {
     let (generation, extents) = rig.live(&bucket, "dir/file.bin").await.unwrap();
     assert_eq!(generation.size, body.len() as u64);
     assert_eq!(generation.created_at, UnixMs(T0.0 + 999));
+    assert_eq!(
+        generation.content_json,
+        r#"{"cache-control":"max-age=60","content-type":"application/x-test"}"#
+    );
+    assert_eq!(
+        generation.user_meta_json,
+        r#"{"x-amz-meta-note":"quoted: \"value\" \\ path","x-amz-meta-origin":"unit test"}"#
+    );
     assert_eq!(extents.len(), 1);
     let extent = &extents[0];
     assert_eq!(extent.safety_state, SafetyState::Held);
@@ -100,6 +109,10 @@ async fn put_then_head_reports_the_stored_object() {
         Some("max-age=60, no-transform")
     );
     assert_eq!(head.header("x-amz-meta-origin"), Some("unit test"));
+    assert_eq!(
+        head.header("x-amz-meta-note"),
+        Some("quoted: \"value\" \\ path")
+    );
     assert_eq!(head.header("accept-ranges"), Some("bytes"));
 }
 

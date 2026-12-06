@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use serde::{Serialize, Serializer};
 use velmora_s3_proto::mutation::UploadMetadata;
 use velmora_s3_proto::{
     verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, HeaderRefusal, Headers, Limits,
@@ -1186,21 +1187,34 @@ fn open_gate(cfg: &BridgeConfig, bucket: &Bucket) -> Result<(), S3Response> {
 // Stored metadata
 // ---------------------------------------------------------------------------
 
-fn json_map<'a>(pairs: impl Iterator<Item = (&'a String, &'a String)>) -> String {
-    let map: BTreeMap<&str, &str> = pairs.map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    // A map of strings always serializes.
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+pub(super) fn serialize_metadata(meta: &UploadMetadata, user: bool) -> serde_json::Result<String> {
+    struct MetadataHeaders<'a> {
+        meta: &'a UploadMetadata,
+        user: bool,
+    }
+
+    impl Serialize for MetadataHeaders<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // The input is already sorted by name. Filter it without building
+            // a second map or changing the JSON key order.
+            serializer.collect_map(
+                self.meta
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("x-amz-meta-") == self.user),
+            )
+        }
+    }
+
+    serde_json::to_string(&MetadataHeaders { meta, user })
 }
 
 /// `(content_json, user_meta_json)` for a generation or upload row: two
 /// JSON objects of lowercase header name to value. The first holds the
 /// standard content headers, the second the `x-amz-meta-*` headers.
 pub(super) fn metadata_json(meta: &UploadMetadata) -> (String, String) {
-    let user = |k: &String| k.starts_with("x-amz-meta-");
-    (
-        json_map(meta.headers.iter().filter(|(k, _)| !user(k))),
-        json_map(meta.headers.iter().filter(|(k, _)| user(k))),
-    )
+    let json = |user| serialize_metadata(meta, user).unwrap_or_else(|_| "{}".into());
+    (json(false), json(true))
 }
 
 /// The stored headers of a generation, as the read planner wants them.
