@@ -26,7 +26,7 @@ Upload and download capacity always exceeds demand, sustained and at peaks. Over
 
 We can't fix what we don't measure. New paths emit the metrics and logs an agent needs to find a fault without reproducing it.
 
-## A note from TODO(owner): owner first name
+## A note from Ricky
 
 I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 

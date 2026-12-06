@@ -1,4 +1,8 @@
 name: PR Vouch
+# Velmora keeps this pull_request + scheduled sweep version instead of t3code's
+# pull_request_target one. The org's required public-pr-security gate runs zizmor with
+# --no-config --no-ignores, so a repository-level dangerous-triggers exception cannot apply,
+# even though t3code's versions never check out or run PR code.
 
 # Labels each PR by its author's trust: vouch:trusted, vouch:unvouched or vouch:denounced.
 # No trigger here hands a write token to a fork's code:

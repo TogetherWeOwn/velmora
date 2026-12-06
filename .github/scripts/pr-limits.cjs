@@ -76,15 +76,9 @@ async function read(github, query, variables) {
   }
 }
 
-// Fails closed: a missing, blank, or malformed list throws. A list that holds only its header
-// comments is a deliberate "no explicit exemptions": write-access collaborators stay trusted
-// through their permission, and everyone else is subject to the limits.
-function requireHeader(text, path) {
-  if (text.trim() === "") throw new Error(`${path}: file is blank (expected at least its header)`);
-}
+// Fails closed: a missing, empty, or malformed list must never read as "nobody is exempt".
 
 function parseExemptions(text) {
-  requireHeader(text, EXEMPTIONS_PATH);
   const logins = new Set();
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -95,6 +89,7 @@ function parseExemptions(text) {
     if (logins.has(login)) throw new Error(`${EXEMPTIONS_PATH}: duplicate entry "${line}"`);
     logins.add(login);
   }
+  if (logins.size === 0) throw new Error(`${EXEMPTIONS_PATH}: no entries`);
   return logins;
 }
 
@@ -102,7 +97,6 @@ function parseExemptions(text) {
 // A login listed both ways is an error: pr-vouch.yml's action reads its first line and
 // issue-vouch.yml its last, so no answer here would agree with both labels.
 function parseVouchList(text) {
-  requireHeader(text, VOUCHED_PATH);
   const vouched = new Set();
   const denounced = new Set();
   for (const raw of text.split("\n")) {
@@ -114,6 +108,7 @@ function parseVouchList(text) {
       throw new Error(`${VOUCHED_PATH}: ${login} is both vouched and denounced`);
     listed.add(login);
   }
+  if (vouched.size === 0) throw new Error(`${VOUCHED_PATH}: no entries`);
   return { vouched, denounced };
 }
 

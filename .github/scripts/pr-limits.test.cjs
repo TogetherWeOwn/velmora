@@ -89,16 +89,15 @@ test("an author with no known status is left alone", () => {
   assert.deepEqual(decideOpenLimit(prs, new Map(), NOW), []);
 });
 
-test("header-only trust lists are valid and list nobody", () => {
+test("an empty trust list fails closed", () => {
   const header = "# Trust list for this repository.\n#\n# Syntax:\n#   github:username\n";
-  assert.equal(parseExemptions(header).size, 0);
-  const { vouched, denounced } = parseVouchList(header);
-  assert.equal(vouched.size + denounced.size, 0);
+  assert.throws(() => parseExemptions(header), /no entries/);
+  assert.throws(() => parseVouchList(header), /no entries/);
 });
 
 test("a blank or malformed trust list still fails closed", () => {
-  assert.throws(() => parseExemptions(""), /blank/);
-  assert.throws(() => parseVouchList("  \n"), /blank/);
+  assert.throws(() => parseExemptions(""), /no entries/);
+  assert.throws(() => parseVouchList("  \n"), /no entries/);
   assert.throws(() => parseExemptions("# header\nnot a login line\n"), /malformed/);
   assert.throws(
     () => parseVouchList("github:alice\n-github:alice spam\n"),
