@@ -669,7 +669,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
-    read: Option<&mut ReadAsk>,
+    mut read: Option<&mut ReadAsk>,
     write: bool,
 ) -> Result<Authed, S3Response>
 where
@@ -800,7 +800,7 @@ where
                     )
                     .is_ok()
                 });
-            match (read.filter(|_| signed), key) {
+            match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -886,6 +886,37 @@ where
     }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
+    }
+    // A GET signed under a secret this isolate had not verified read its
+    // authority alone. Now that the signature is judged, its object and
+    // the extents of its range come in one statement, as they come with
+    // the authority of a request under a verified secret: one catalogue
+    // round trip, not the live generation and its extents in two. The
+    // statement joins the object only for an active key with a grant on
+    // a bucket of its own principal, so a key revoked since the first
+    // read gets nothing; without an answer the plan reads as it did.
+    if let (Some(read), Some(key), Some(row)) = (read, target.key.as_deref(), &verified_row) {
+        let cold = read.found.is_none()
+            && !read.head
+            && !key.is_empty()
+            && !authority.foreign
+            && bucket.is_some()
+            && bridge.cfg.maintenance != Maintenance::Restore
+            && matches!(super::versioning::requested_version(&target), Ok(None));
+        if cold {
+            let q = ReadQuery {
+                key,
+                window: window_hint(headers.get("range")),
+                max_len: read.max_len,
+            };
+            if let Ok(found) = bridge
+                .catalog
+                .read_lookup(&row.access_key_id, &target.bucket, &q)
+                .await
+            {
+                read.found = found.live;
+            }
+        }
     }
     Ok(Authed {
         policy,
