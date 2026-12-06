@@ -104,6 +104,62 @@ async fn a_head_by_a_key_not_yet_verified_is_two_round_trips() {
     same(&seen.cold.1, &seen.warm.1);
 }
 
+/// The first request of a key and the second of the same key, for a
+/// request that is not the plain read of the tests above.
+async fn pair(
+    rig: &Rig,
+    b: &Bucket,
+    akid: &str,
+    key: &str,
+    query: &[(&str, &str)],
+) -> (Resp, Resp) {
+    rig.key(akid, secret(), KeyStatus::Active).await;
+    rig.grant(akid, b, Perm::Rw).await;
+    let signer = Signer::new(akid, secret());
+    let first = rig
+        .call(&signer, Method::Get, &path(BUCKET, key), query, &[], b"")
+        .await;
+    let second = rig
+        .call(&signer, Method::Get, &path(BUCKET, key), query, &[], b"")
+        .await;
+    (first, second)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_read_in_a_versioned_bucket_answers_as_the_second_does() {
+    let rig = rig_selected();
+    let (b, signer) = rig.standard(BUCKET).await;
+    let on = b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+               <Status>Enabled</Status></VersioningConfiguration>";
+    rig.call(
+        &signer,
+        Method::Put,
+        &format!("/{BUCKET}"),
+        &[("versioning", "")],
+        &[],
+        on,
+    )
+    .await
+    .expect(200);
+    let old = rig.put(&signer, BUCKET, "k", b"first").await;
+    old.expect(200);
+    let old = old.header("x-amz-version-id").expect("a version id");
+    rig.put(&signer, BUCKET, "k", b"second").await.expect(200);
+    // The current version, an old one by its id, and a key without one.
+    let (a, z) = pair(&rig, &b, "AKIDCOLDVERSIONED1", "k", &[]).await;
+    a.expect(200);
+    assert_eq!(a.body, b"second");
+    assert!(a.header("x-amz-version-id").is_some());
+    same(&a, &z);
+    let (a, z) = pair(&rig, &b, "AKIDCOLDVERSIONED2", "k", &[("versionId", old)]).await;
+    a.expect(200);
+    assert_eq!(a.body, b"first");
+    same(&a, &z);
+    let (a, z) = pair(&rig, &b, "AKIDCOLDVERSIONED3", "never", &[]).await;
+    assert_eq!(a.status, 404);
+    same(&a, &z);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_key_without_a_grant_still_reads_nothing() {
     let rig = rig_selected();
@@ -111,7 +167,10 @@ async fn a_key_without_a_grant_still_reads_nothing() {
     rig.put(&signer, BUCKET, "k", b"secret object")
         .await
         .expect(200);
-    // Active, with a valid signature, but no grant on the bucket.
+    // Active, with a valid signature, but no grant on the bucket: the
+    // authority read refuses it before the lookup of this change runs; the
+    // statement's own gate (an active key with a grant on a bucket of its
+    // principal) is the second line.
     let other = rig.key(COLD, secret(), KeyStatus::Active).await;
     let resp = rig
         .call(&other, Method::Get, &path(BUCKET, "k"), &[], &[], b"")
