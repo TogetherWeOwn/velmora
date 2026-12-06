@@ -1,9 +1,6 @@
-// PR size labels and the test suite growth comment (pr-size.yml).
-//
-// Two callers, one rule set:
-// - a pull_request run labels a PR from this repository with that PR's own copy of this file;
-// - the scheduled sweep labels fork PRs with the copy on the default branch. A fork's commits are
-//   fetched as plain git data and only diffed: nothing from a fork is installed or run.
+// PR size labels and the test suite growth comment (pr-size.yml). A pull_request run labels a
+// PR from this repository with that PR's copy of this file; the sweep labels fork PRs with the
+// default branch's copy. A fork's commits are only fetched and diffed, never installed or run.
 const { execFileSync } = require("node:child_process");
 const { MARKER, countTestDelta, render } = require("./test-delta.cjs");
 
