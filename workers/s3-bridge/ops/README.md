@@ -2750,6 +2750,15 @@ colo still in `blob5`:
   the assembled size once planned); `unknown` if it was not available,
   including UploadPart, which does not know the whole object size. This does not disclose the exact object size or indicate that a
   range fanned out.
+- `blob8`: the serving tier of the response's first piece, which sets
+  `double2` for a GET: `cache` (R2 cache hit), `safety` (R2 safety copy),
+  `cold` (Usenet read, verify, optional cache fill) or `list` (a
+  catalogue-only listing). Points of other operations (PUT, HEAD, fan-out
+  parents and children) carry no tier and keep five blobs. When a tier is
+  present, `blob6` and `blob7` are empty strings unless the request
+  failed, so `blob6 != ''` still selects failures only. A cache copy the
+  catalogue does not count reads as `cold`, because the cold path is tried
+  first. A range GET reports the tier of its first piece.
 
 With `GRANT_REFUSAL_REASONS=on` (off when unset or set to anything else),
 child grant refusals set `stage` `grant`, `err` `<Reason>` and `code`
@@ -2796,6 +2805,21 @@ GROUP BY minute, method, stage
 ORDER BY minute DESC, method, stage
 ```
 
+To see where small GET latency goes, group by serving tier (public S3
+GETs of at most 1 MiB; `double2` is latency in ms, `double4` bytes out):
+
+```sql
+SELECT blob8 AS tier, blob5 AS colo,
+       SUM(_sample_interval * double5) AS requests,
+       quantileExactWeighted(0.95)(double2, _sample_interval * double5) AS p95_ms
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' DAY
+  AND index1 = 'req' AND blob2 = 'GET' AND blob4 = 's3'
+  AND double1 IN (200, 206) AND double4 <= 1048576 AND blob8 != ''
+GROUP BY tier, colo
+ORDER BY requests DESC
+```
+
 The empty-stage filter omits older points. To include 503s (for example,
 byte-budget exhaustion), use `blob3 = '5xx'` instead of `double1 = 500`.
 To inspect failures inside admitted sub-requests, query `blob4 = 'sub'`
@@ -2822,16 +2846,25 @@ CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
   Points carry no S3 operation, so GET includes bucket listings.
-- Points carry no cache tier either. Warm GET p95 is a range. `cold`
-  points are counted over the window widened by six hours on both
+- GET points carry the serving tier in `blob8` (`cache`, `safety`,
+  `cold`, `list`). Once at least 95% of the window's GETs (and 20 points)
+  are tiered, warm GET p95 is the p95 of the `cache` and `safety` points
+  from ENAM colos, with no cold-run range. The report adds a per-tier
+  table for responses of at most 1 MiB (p50/p95, slow share over 500 ms,
+  share of all slow requests) and a verdict `small_get_p95_ms_noncold`:
+  p95 of all-colo GETs of at most 1 MiB served by `cache`, `safety` or
+  `list`, target at most 500 ms. Fewer tiered points than that make the
+  verdict `NO TIER DATA`/`INCONCLUSIVE`, not a pass. Days recorded before
+  the tier shipped keep the old method: warm GET p95 is a range, with
+  `cold` points counted over the window widened by six hours on both
   sides, as a run is recorded when its read ends, so a day can be read
   only from 06:00 UTC the next day. A GET whose cold read starts more
-  than six hours after its response head is not covered. Each cold run could sit behind a sampled
-  point, so it drops the heaviest point weight: from the slow end for
-  the low figure, from the fast end for the high one.
-  Only a high figure within the target passes, only a low figure above
-  it fails, and anything else is `INCONCLUSIVE`. A latency query that
-  hits the row cap gets `TRUNCATED`, not a verdict.
+  than six hours after its response head is not covered. Each cold run
+  could sit behind a sampled point, so it drops the heaviest point
+  weight: from the slow end for the low figure, from the fast end for
+  the high one. Only a high figure within the target passes, only a low
+  figure above it fails, and anything else is `INCONCLUSIVE`. A latency
+  query that hits the row cap gets `TRUNCATED`, not a verdict.
 - 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
   latency points; the report gives the count.
 - Error rates leave refused fan-out children out of the denominator,
