@@ -10,7 +10,11 @@
 
 - [Recovery kit format](./KIT-FORMAT.md)
 
-TODO(owner): user guides under docs/user/ (what the product is, who it is for, a quickstart).
+## User guide
+
+- [What Velmora is](./user/README.md)
+- [Install](./user/install.md)
+- [FAQ](./user/faq.md)
 
 ---
 

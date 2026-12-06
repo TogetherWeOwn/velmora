@@ -21,4 +21,9 @@ showToolCalls: true
 
 # Project conventions review
 
-TODO(owner): the conventions a reviewer agent must enforce, one bullet each.
+- Missing or disabled storage fails closed; code never substitutes another account, backend or provider.
+- An old object is read through its trusted record, not today's write settings.
+- A catalogue change has PostgreSQL and D1 migrations, and no new optimisation targets D1.
+- The `velmora` crate holds no product-specific rule.
+- No `unwrap()` or `unsafe` in non-test code.
+- No credential, provider name or production value in code, tests or logs.

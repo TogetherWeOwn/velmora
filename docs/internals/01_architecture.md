@@ -2,7 +2,12 @@
 
 Velmora has two parts in one Cargo workspace. The engine is a library that any
 Usenet-backed product can share. The Kofra storage backend runs on it as Cloudflare
-Workers. TODO(owner): trust boundaries between the Workers, the catalogue and NNTP providers.
+Workers.
+
+Trust boundaries: callers reach only the S3 Worker, which checks their signature before anything else. The
+catalogue and the R2 buckets are reached only through Worker bindings. Providers are untrusted: their replies
+are parsed defensively and verified before an object counts as stored. The console sits behind Cloudflare
+Access, and the telemetry collector is private.
 
 ## The engine
 

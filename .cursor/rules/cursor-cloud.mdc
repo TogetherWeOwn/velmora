@@ -5,4 +5,4 @@ alwaysApply: true
 
 Install Rust stable with rustfmt, clippy and the `wasm32-unknown-unknown` target, Node 24 and Python 3. Run `make setup`, then `make check` for the full local suite. The Worker end-to-end slice is in `docs/operations/00_development.md`.
 
-TODO(owner): anything a cloud agent must not run here (for example the deploy tools under `workers/s3-bridge/tools`).
+Never run the deploy, migration, drill or smoke tools under `workers/s3-bridge/tools` and `workers/s3-bridge/ops` against staging or production, and never push to `main`: every push to `main` deploys to production.

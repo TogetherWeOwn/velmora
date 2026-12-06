@@ -18,7 +18,15 @@ Tools:
 - Python 3 for the deploy and tool tests.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
-TODO(owner): extra local services (PostgreSQL 18 for the bridge PostgreSQL tests) and how to start them.
+The bridge PostgreSQL tests need PostgreSQL 18 with a `velmora_test` database, as CI runs them:
+
+```sh
+docker run --rm -d -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=velmora_test postgres:18
+VELMORA_TEST_PG_URL='postgresql://postgres@127.0.0.1:55432/velmora_test?sslmode=disable' \
+  cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --tests
+```
+
+Pick another port if 55432 is taken, and stop the container when you are done.
 
 ## Run the S3 Worker locally
 

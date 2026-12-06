@@ -2,7 +2,11 @@
 
 ## What to test
 
-TODO(owner): the keep bar for new tests, and what is not worth testing.
+- **Proof is not a permanent test.** Every fix needs proof in the PR: a repro, a temporary test, or a slice run. Zero new tests is a valid outcome for a narrow fix.
+- **Keep bar.** Commit a new test only when it catches a realistic regression that types, clippy and existing tests miss, and either callers would hit it or it guards data loss, fail-closed routing, S3 compatibility, catalogue migrations, recovery kits or crypto.
+- **Leave out:** what types guarantee, trivial logic, mock-call mirrors, exotic edges with harmless outcomes, and dev tooling.
+- **Extend before you add.** Add a row to an existing test before writing a new one; test at the lowest layer that fails on `main`.
+- **No sleeps.** A test that needs a timeout or a retry to pass is wrong.
 
 ## Where tests run
 

@@ -1,6 +1,16 @@
 # Contributing
 
-TODO(owner): two sentences on who the project is for and what help is wanted.
+Velmora is the shared storage engine and the Kofra storage backend. It is built and maintained by a small team
+with a clear vision, and we are much more bottlenecked by review capacity than by ideas or code. The help we
+want is specific, reproducible bug reports and fixes, especially S3 compatibility gaps with a failing client
+command.
+
+Things we are explicitly NOT interested in (and we will auto close):
+
+- New features (vouched contributors have [an exception](#vouched-features))
+- Large rewrites
+- New dependencies
+- New platforms
 
 ## The best way to help
 
