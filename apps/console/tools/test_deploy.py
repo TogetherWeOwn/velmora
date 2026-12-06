@@ -100,11 +100,15 @@ class CollectorEnvironmentTests(unittest.TestCase):
             self.assertNotIn(name, kwargs["env"])
         self.assertIn("CLOUDFLARE_API_TOKEN", kwargs["env"])
 
-    def test_every_subprocess_call_names_its_environment(self):
-        # A bare subprocess.run inherits every secret in the job's environment.
+    def test_every_process_launch_names_its_environment(self):
+        # A launcher without env= inherits every secret in the job's environment.
         tree = ast.parse(Path(deploy.__file__).read_text())
-        runs = [node for node in ast.walk(tree)
-                if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.run"]
-        self.assertGreaterEqual(len(runs), 2)
-        for node in runs:
+        launchers = ("subprocess.", "os.system", "os.popen", "os.exec", "os.spawn", "os.posix_spawn")
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        launches = [node for node in calls if ast.unparse(node.func).startswith(launchers)]
+        self.assertGreaterEqual(len(launches), 2)
+        for node in launches:
+            self.assertEqual(ast.unparse(node.func), "subprocess.run", ast.unparse(node)[:80])
             self.assertIn("env", {keyword.arg for keyword in node.keywords}, ast.unparse(node)[:80])
+        imported = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os")]
+        self.assertEqual(imported, [], "Import modules whole so launches stay checkable.")
