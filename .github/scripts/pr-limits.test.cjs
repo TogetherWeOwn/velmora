@@ -1,7 +1,7 @@
 // The open PR limit in pr-limits.cjs, without GitHub (node --test, no dependencies).
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { decideOpenLimit } = require("./pr-limits.cjs");
+const { decideOpenLimit, parseExemptions, parseVouchList } = require("./pr-limits.cjs");
 
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.parse("2026-12-06T12:00:00Z");
@@ -87,4 +87,21 @@ test("a denounced author's new PR closes whatever the count", () => {
 test("an author with no known status is left alone", () => {
   const prs = [1, 2, 3, 4].map((n) => pr(n, "alice"));
   assert.deepEqual(decideOpenLimit(prs, new Map(), NOW), []);
+});
+
+test("header-only trust lists are valid and list nobody", () => {
+  const header = "# Trust list for this repository.\n#\n# Syntax:\n#   github:username\n";
+  assert.equal(parseExemptions(header).size, 0);
+  const { vouched, denounced } = parseVouchList(header);
+  assert.equal(vouched.size + denounced.size, 0);
+});
+
+test("a blank or malformed trust list still fails closed", () => {
+  assert.throws(() => parseExemptions(""), /blank/);
+  assert.throws(() => parseVouchList("  \n"), /blank/);
+  assert.throws(() => parseExemptions("# header\nnot a login line\n"), /malformed/);
+  assert.throws(
+    () => parseVouchList("github:alice\n-github:alice spam\n"),
+    /both vouched and denounced/,
+  );
 });

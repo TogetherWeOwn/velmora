@@ -1,7 +1,8 @@
 # Security
 
-Report vulnerabilities to [TODO(owner): security contact address](mailto:TODO(owner): security contact address). The
-[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
+Report vulnerabilities privately through GitHub:
+[report a vulnerability](https://github.com/TogetherWeOwn/velmora/security/advisories/new). The
+[security policy](.github/SECURITY.md) covers disclosure.
 
 The rest of this file is for agents and maintainers auditing Velmora or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
