@@ -1,0 +1,10 @@
+.DS_Store
+*.log
+.env*
+!.env.example
+.logs/
+.plans/
+.t3
+.idea/
+target/
+__pycache__/

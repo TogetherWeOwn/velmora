@@ -1,0 +1,117 @@
+# Architecture
+
+Velmora has two parts in one Cargo workspace. The engine is a library that any
+Usenet-backed product can share. The Kofra storage backend runs on it as Cloudflare
+Workers. TODO(owner): trust boundaries between the Workers, the catalogue and NNTP providers.
+
+## The engine
+
+`crates/velmora` holds the engine only: protocol, codecs, parsers and transports.
+That covers the NNTP client and transports (native rustls, Workers sockets), the
+pinned/cancellable fetch policy, yEnc, the NZB parser, `velmora.media.v1` media
+encryption, PAR2 and posting article assembly. Product-specific contracts stay in
+the product. For example, NNTune's `transcode`, `original_source` and
+`provider_authority_store` modules live in nntunev2's `nntune-core` shim, which
+re-exports this crate.
+
+The code was extracted from `TogetherWeOwn/nntunev2` at `f7c9f6d` with its history.
+The tag `nntunev2-extract-f7c9f6d` points at the filtered history. It stays
+reachable even though this repo merges by squash.
+
+### Consumer pin policy
+
+Consumers depend on velmora by git `rev`, never by branch or tag:
+
+```toml
+velmora = { git = "https://github.com/TogetherWeOwn/velmora", rev = "<full 40-char commit SHA on main>", default-features = false, features = ["native-tls"] }
+```
+
+- **Immutable.** Pin a full commit SHA that is on `main`. Branches move and tags can be
+  re-pointed; a `rev` cannot.
+- **Deliberate bumps.** Moving to a newer engine is a one-line PR in the consumer that
+  changes the `rev` and refreshes its `Cargo.lock`. Each consumer's own CI gates the bump.
+- **Reviewed source.** Consumers that run cargo-deny list exactly this repository in
+  `[sources] allow-git`, nothing broader.
+
+### Features and toolchains (`velmora`)
+
+- `default = ["native-tls"]`: tokio + rustls transport (non-wasm).
+- `worker-transport`: Workers `connect()` socket transport (wasm32).
+- `worker-socks5-tls`: a Workers socket through a SOCKS5 proxy, with TLS to the provider
+  made in the Worker (rustls, public roots). The S3 Worker builds with it and uses it
+  only for a provider with `proxies`.
+- `worker-pinned-tls`: opt-in, qualification-only peer-pinned Worker TLS. It implies no
+  runtime activation or physical-close qualification. See
+  [preservation and qualification boundaries](../transport-preservation.md).
+
+The default native-TLS and no-default-feature core keep Rust 1.89 support. Worker
+features need Rust 1.91, because the locked Worker SDK 0.8.7 needs that toolchain. The
+`rust check (msrv)` CI job checks both, so the repo pins no `rust-toolchain.toml`.
+
+## Production
+
+Each fact names the file it comes from. If you change that config, update the fact in
+the same PR.
+
+- **Hosting/runtime:** the S3 API is one Rust (workers-rs, wasm) Cloudflare Worker,
+  `velmora-s3`. Its fetch handlers are placed in `aws:us-east-1`
+  (`workers/s3-bridge/wrangler.toml`).
+- **Catalogue database:** production uses PostgreSQL through two Hyperdrive pools,
+  `CATALOG_PG_W` (write) and `CATALOG_PG_R` (read), with `CATALOG_BACKEND = "pg"`. It does
+  not use D1. The host is PlanetScale PostgreSQL. Point-in-time restore is a PlanetScale
+  branch restore (`workers/s3-bridge/ops/README.md`).
+- **D1 is frozen/legacy:** the `CATALOG` D1 binding stays read-only. CI applies D1
+  migrations only when the backend is a writable `d1`. The D1 migrations are hash-pinned
+  to the Cutover C commit (`D1_FROZEN_*` in `.github/workflows/ci.yml`). Rolling back to
+  D1 (R0) is valid only before F7 starts. Once PostgreSQL has taken writes, a rollback
+  follows R1b reconciliation in `workers/s3-bridge/ops/README.md`, never a plain D1
+  restore.
+- **D1 is the default/dev backend:** an unset `CATALOG_BACKEND` means D1, and `[env.dev]`
+  sets none, so dev runs on D1 and D1 permits
+  (`workers/s3-bridge/src/catalog_sql.rs`).
+- **R2:** two ENAM buckets. `velmora-safety-enam` holds pinned copies and recovery
+  records. `velmora-cache-enam` is the hot tier, capped at 100 GiB evictable
+  (`HOT_CAP_BYTES`).
+- **Queues:** 8 post queues, 4 verify queues and 1 aux queue, all dead-lettering to
+  `velmora-dlq`, batch size 1.
+- **Other bindings:** the PermitGate Durable Object (SQLite storage) issues permits in
+  production (`PERMITS = "do"`). There is also a self service binding, Analytics Engine
+  metrics (`velmora_requests`) and a 5-minute cron.
+- **Where costs come from:**
+  - Workers requests and CPU (limit 300 s per handler).
+  - R2 storage and class A/B operations, Queues operations and Durable Object requests.
+  - PlanetScale PostgreSQL (fixed plan) plus Hyperdrive.
+  - Workers Logs and Traces ingested by the collector and Alerts.
+
+  The benchmark models PostgreSQL transaction load as a share of plan capacity
+  (`bench/prices.json`).
+- **Observability:** native Logs and Traces are off on S3 and the console. S3 samples 5%
+  of eligible responses (`TELEMETRY_SAMPLE_PERCENT`). The console records completed
+  requests and S3 calls. Both go through the private `velmora-telemetry` collector
+  (`workers/telemetry`), which has Logs and Traces on. Alerts uses its own Workers Logs
+  and Traces.
+- **Benchmark backend:** `bench/run-local.sh` selects the production catalogue backend.
+  It cross-checks PostgreSQL runs against server statistics in a dedicated benchmark
+  database (`bench/pg_stats.py`).
+- **Alerts Worker catalogue:** `velmora-alerts` uses the S3 Worker's read-only
+  PostgreSQL Hyperdrive pool (`CATALOG_PG_R`) for catalogue checks. Its own D1 binding
+  stores alert state.
+- **Not deployed:** `workers/pg-load` is a drill tool only.
+- **Environments:** the top-level Wrangler config is production
+  (`ENVIRONMENT = "prod"`). `[env.dev]` is local/dev, with `-dev` buckets and queues. CI
+  uses an isolated Worker per attempt for the staging smoke
+  (`workers/s3-bridge/tools/staging_smoke.py`).
+
+## Deploy path
+
+A push to `main` runs `.github/workflows/ci.yml`. After the `Check` job passes, the
+protected `deploy` job (environment `production`) works in this order:
+
+1. Smoke the archived upload modules on an isolated staging Worker.
+2. Deploy the private telemetry collector.
+3. Deploy `velmora-s3` to production.
+
+`deploy-alerts` follows when the active alerts version differs from the checked-out
+revision. The console deploys separately, by hand, through
+`.github/workflows/console-deploy.yml`: staging first, then production for the SHA in
+`vars.CONSOLE_RELEASE_SHA`.
