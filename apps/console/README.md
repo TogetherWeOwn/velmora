@@ -113,6 +113,8 @@ disable export.
    `console-deploy` on main with that same SHA as `production_sha`.
    The workflow reruns staging and checks exact-main CI and Gitleaks
    before promoting. Clear the authorization and smoke secret after the attempt.
+   The deploy tool passes the private collector tool an allowlisted environment
+   (Cloudflare credentials and process basics), never those two secrets.
 3. Check the workflow's version and Access smoke readback. Watch production
    errors and health for at least 30 minutes. Use the previous version for
    rollback on regression. The workflow automatically rolls it back if
