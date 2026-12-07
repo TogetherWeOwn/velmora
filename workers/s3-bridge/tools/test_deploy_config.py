@@ -1047,6 +1047,39 @@ class ScrubSettingsTest(GeneratorCase):
                     self.refused(env, "the prod section of the shipped file sets a scrub or fence setting", doctored)
 
 
+class TenantQuotaConfigTest(GeneratorCase):
+    switch = "VELMORA_TENANT_QUOTAS"
+
+    def test_explicit_and_unset_values(self):
+        env = {"VELMORA_MGMT_ENTRY": "on"}
+        for value in (None, "off", "on", "from:1764892800000", "from:9007199254740991"):
+            with self.subTest(value=value):
+                _, written = self.ok({**env, self.switch: value})
+                self.assertEqual(tomllib.loads(written.decode())["vars"].get("TENANT_QUOTAS"), value)
+        invalid_values = (
+            "true",
+            "from:1764892800",
+            "from:01764892800000",
+            "from:9007199254740992",
+            'from:1764892800000"',
+        )
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid):
+                self.refused(
+                    {self.switch: invalid},
+                    "VELMORA_TENANT_QUOTAS must be unset, off, on or from:<Unix milliseconds>",
+                )
+
+    def test_enabled_quotas_require_writable_postgres_and_management(self):
+        msg = "tenant quotas require writable PostgreSQL, management entry and a valid storage limit"
+        self.refused({self.switch: "on"}, msg)
+        self.refused({self.switch: "from:1764892800000"}, msg)
+        d1 = self.shipped.replace('CATALOG_BACKEND = "pg"', 'CATALOG_BACKEND = "d1"', 1)
+        self.refused({"VELMORA_MGMT_ENTRY": "on", self.switch: "on"}, "production CATALOG_BACKEND is not pg", d1)
+        missing_limit = self.shipped.replace('TENANT_STORAGE_LIMIT_BYTES = "1099511627776"', '# allocation omitted', 1)
+        self.refused({"VELMORA_MGMT_ENTRY": "on", self.switch: "on"}, msg, missing_limit)
+
+
 class ManagementEntryTest(GeneratorCase):
     switch = "VELMORA_MGMT_ENTRY"
     log = "management entry in the generated config: "
