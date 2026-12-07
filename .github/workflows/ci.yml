@@ -262,7 +262,7 @@ jobs:
       actions: read # Nested OSV reads same-run comparison artifacts.
       contents: read
       security-events: write # Nested OSV uploads comparison SARIF.
-    uses: TogetherWeOwn/.github/.github/workflows/public-pr-security.yml@7230ccedb01575d8f7a92dc442be4c4bd9e5ae3f # gate waiver PR 121, repin to merge commit
+    uses: TogetherWeOwn/.github/.github/workflows/public-pr-security.yml@2de77a333e6dd4501614aa355db9ba12f5e1ccbe # v0.14.2
 
   rust-test:
     name: rust test (native)
