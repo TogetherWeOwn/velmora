@@ -45,7 +45,7 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
 
 ## What CI runs
 
-`.github/workflows/ci.yml`:
+`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` on every push to `main`):
 
 1. The `gitleaks` job scans the full history and maps changed paths to areas.
 2. Per area, it runs:
@@ -58,4 +58,5 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
    - The Worker build and size check.
    - The console and alerts Node tests.
 3. Both Worker end-to-end legs run on `main` and on manual dispatch.
-4. `Check` passes only when every job reported the result its area calls for.
+4. On pull requests, `migration safety` fails a migration that is not rollback-safe (expand/contract).
+5. `Check` passes only when every job reported the result its area calls for.

@@ -66,7 +66,7 @@ the same PR.
   branch restore (`workers/s3-bridge/ops/README.md`).
 - **D1 is frozen/legacy:** the `CATALOG` D1 binding stays read-only. CI applies D1
   migrations only when the backend is a writable `d1`. The D1 migrations are hash-pinned
-  to the Cutover C commit (`D1_FROZEN_*` in `.github/workflows/ci.yml`). Rolling back to
+  to the Cutover C commit (`D1_FROZEN_*` in `.github/workflows/deploy-production.yml`). Rolling back to
   D1 (R0) is valid only before F7 starts. Once PostgreSQL has taken writes, a rollback
   follows R1b reconciliation in `workers/s3-bridge/ops/README.md`, never a plain D1
   restore.
@@ -102,20 +102,29 @@ the same PR.
   stores alert state.
 - **Not deployed:** `workers/pg-load` is a drill tool only.
 - **Environments:** the top-level Wrangler config is production
-  (`ENVIRONMENT = "prod"`). `[env.dev]` is local/dev, with `-dev` buckets and queues. CI
-  uses an isolated Worker per attempt for the staging smoke
-  (`workers/s3-bridge/tools/staging_smoke.py`).
+  (`ENVIRONMENT = "prod"`). `[env.dev]` is local/dev, with `-dev` buckets and queues. A pull
+  request with the `preview` label runs the isolated smoke
+  (`workers/s3-bridge/tools/staging_smoke.py`): one Worker per attempt, removed again.
+  Production deploys the CI-built bundle after a digest check, with no per-deploy staging
+  smoke.
 
 ## Deploy path
 
-A push to `main` runs `.github/workflows/ci.yml`. After the `Check` job passes, the
-protected `deploy` job (environment `production`) works in this order:
+Every push to `main` runs `.github/workflows/deploy-production.yml`. There is no
+staging stage and no manual gate. `deploy-build` packages the Worker with no secrets;
+the `deploy` job (environment `production`, which admits only `main`) works in this
+order:
 
-1. Smoke the archived upload modules on an isolated staging Worker.
+1. Check the downloaded modules against the build digest.
 2. Deploy the private telemetry collector.
-3. Deploy `velmora-s3` to production.
+3. Deploy `velmora-s3` to production and smoke it; a failed smoke rolls back to the
+   version before.
 
 `deploy-alerts` follows when the active alerts version differs from the checked-out
-revision. The console deploys separately, by hand, through
-`.github/workflows/console-deploy.yml`: staging first, then production for the SHA in
-`vars.CONSOLE_RELEASE_SHA`.
+revision, then `deploy-console` promotes `apps/console`, and a `deploy / production`
+commit status marks the commit. A newer push supersedes an older queued run.
+A pull request labeled `preview` deploys isolated `*.workers.dev` Workers
+(`.github/workflows/preview.yml`) and removes them in the same run. Database
+migrations ship only as rollback-safe expand/contract changes: the `migration safety`
+job of CI fails a pull request that drops or renames a table or column the code still
+uses, or adds a NOT NULL column without a default.
