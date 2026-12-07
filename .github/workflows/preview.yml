@@ -1,0 +1,115 @@
+name: Deploy preview
+
+# Labeling a same-repository PR `preview` deploys the PR's S3 Worker bundle and
+# its console to isolated `*.workers.dev` Workers, smoke-tests them and removes
+# them again in the same run (nothing keeps running, no DNS, route or custom
+# domain is touched). This job runs the PR's own code with the staging
+# credentials, so only a same-repository PR with the label gets it.
+# Each Worker deletes itself in its job's `finally`; an interrupted run is
+# caught by the hourly test-site-sweep.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: velmora-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  preview_s3_bridge:
+    name: Preview S3 Worker
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    environment:
+      name: console-staging
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Confirm the PR is still open and labeled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with preview; not deploying." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
+          rustup default stable
+
+      - name: Build the Worker bundle
+        working-directory: workers/s3-bridge
+        run: |
+          set -euo pipefail
+          bash bundle.sh
+          python3 -I tools/strip_wasm.py check build/index_bg.wasm
+
+      - name: Install pinned wrangler (npm ci)
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Package the release and check the Worker size limit
+        working-directory: workers/s3-bridge
+        run: bash tools/size_check.sh "$RUNNER_TEMP/size.json" release
+
+      - name: Deploy and smoke-test the preview Worker
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 -I tools/staging_smoke.py
+
+  preview_console:
+    name: Preview console
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    environment:
+      name: console-staging
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Confirm the PR is still open and labeled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with preview; not deploying." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - run: npm --prefix apps/console test
+      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
+
+      - name: Deploy, smoke-test and remove the isolated console
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 apps/console/tools/deploy.py staging

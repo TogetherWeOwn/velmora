@@ -2,7 +2,7 @@
 """Tests for the production config generator of the deploy job.
 
 The generator is the Python script of the step "Generate the production
-wrangler config" in .github/workflows/ci.yml. These tests take the
+wrangler config" in .github/workflows/deploy-production.yml. These tests take the
 script from that file as it stands and run it with the call the step
 makes (`python3 -I - wrangler.toml wrangler.deploy.toml`), on the
 shipped wrangler.toml and with made-up values. No credential, no
@@ -12,7 +12,7 @@ that what runs here is all that runs there.
 
 Run: python3 -I tools/test_deploy_config.py
 
-With DEPLOY_CONFIG_BASELINE=<path of another ci.yml> the generator of
+With DEPLOY_CONFIG_BASELINE=<path of another deploy-production.yml> the generator of
 that file runs beside this one: wherever the record layout is not asked
 for, the two must write the same bytes (see BaselineTest).
 """
@@ -30,7 +30,7 @@ sys.dont_write_bytecode = True
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.normpath(os.path.join(_HERE, "..", "..", ".."))
-CI_YML = os.path.join(_ROOT, ".github", "workflows", "ci.yml")
+CI_YML = os.path.join(_ROOT, ".github", "workflows", "deploy-production.yml")
 WRANGLER_TOML = os.path.join(_HERE, "..", "wrangler.toml")
 
 STEP = "- name: Generate the production wrangler config"
@@ -89,7 +89,7 @@ def indent_of(line):
 
 
 class Step:
-    """The generator step of a ci.yml: its script and what it is given.
+    """The generator step of a deploy-production.yml: its script and what it is given.
 
     The step must have this shape and no other, or nothing is run:
 
@@ -1211,10 +1211,10 @@ class HyperdriveTest(GeneratorCase):
 
 @unittest.skipUnless(
     os.environ.get("DEPLOY_CONFIG_BASELINE"),
-    "set DEPLOY_CONFIG_BASELINE to the ci.yml of the commit to compare with",
+    "set DEPLOY_CONFIG_BASELINE to the deploy-production.yml of the commit to compare with",
 )
 class BaselineTest(GeneratorCase):
-    """Beside the generator of another ci.yml (the one in production, for
+    """Beside the generator of another deploy-production.yml (the one in production, for
     a change of the generator): with the layout not asked for, the same
     bytes for every setting of the older switches, and the same first
     log line apart from the release-at-verify summary suffix."""

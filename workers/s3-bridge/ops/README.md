@@ -793,8 +793,8 @@ fails the job before the deploy). Step 2 in production:
 5. Run the job `deploy (production)` of that push run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
    same commit with the toolchain of that day, which is not the bundle
-   that serves. The rerun smokes the archived release on staging before
-   touching production. (`workflow_dispatch` does not deploy.)
+   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   tip of `main` from a fresh build.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,
    and the deploy message carries the same commit as the version that
@@ -1118,8 +1118,8 @@ layout](#record-layout): first check the other variables read by the deploy
 config generator (including the `VELMORA_*` variables) against the serving
 version with `wrangler versions view <id> --json`. Use the next normal
 `main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
-push run while its bundle artifact is still available. `workflow_dispatch`
-does not deploy. Read the `management entry in the generated config:` log
+push run while its bundle artifact is still available, or run
+`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 

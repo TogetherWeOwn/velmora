@@ -76,19 +76,22 @@ the access away.
 
 ## Deploy
 
-Use the repository's `console-deploy` Actions workflow on `main`. Leave
-`production_sha` empty to run the staging proof. The workflow tests the
-console, deploys the checked-out revision to an isolated `*.workers.dev`
+Every push to `main` promotes the console to production in the
+`deploy-console` job of `.github/workflows/deploy-production.yml`, after the
+S3 Worker has deployed. There is no staging stage and no manual approval.
+
+A pull request labeled `preview` runs `.github/workflows/preview.yml`. It
+tests the console, deploys the PR head to an isolated `*.workers.dev`
 Worker and checks that unauthenticated requests are denied, including the
-static files and API. Staging uses an isolated private collector and no
+static files and API. The preview uses an isolated private collector and no
 credentials or storage bindings. The job deletes both Workers and verifies
 deletion. The hourly `test-site-sweep` workflow cleans up any site left after
 an interrupted run.
 
-Both jobs use the same lockfile-pinned Wrangler and the same Worker source
-and assets. Configure a main-only `console-staging` GitHub environment with
-`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` secrets. The token must
-allow Worker deployment, inventory and cleanup of tagged test sites.
+Both deploys use the same lockfile-pinned Wrangler and the same Worker source
+and assets. Configure a `console-staging` GitHub environment with
+`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` secrets for previews. The
+token must allow Worker deployment, inventory and cleanup of tagged test sites.
 
 Native Workers Logs, Traces and Logpush stay off on the console. The
 private collector retains fixed route and S3 operation labels, status
@@ -97,26 +100,18 @@ the request and its S3 calls. The console sends one bounded record per
 request after it completes. Set `TELEMETRY_DISABLED=1` on a release to
 disable export.
 
-### Promote to production
+### Production
 
-1. Record required CI and reviews for the exact release, successful
-   protected staging evidence, the currently active version for rollback,
-   and independent production release approval.
-2. Set `CONSOLE_RELEASE_SHA` in the protected, main-only `production`
-   GitHub environment to the approved current main SHA. Store the manual
-   Cloudflare Web Analytics site token for the console hostname as
-   `VELMORA_WEB_ANALYTICS_TOKEN` in that environment. Keep automatic
-   injection disabled for the site so it serves one beacon. Provision a
-   short-lived Access session for a console smoke identity in the
-   environment secret `CONSOLE_SMOKE_ACCESS_JWT`, using that session's
-   `CF_Authorization` cookie value. Dispatch
-   `console-deploy` on main with that same SHA as `production_sha`.
-   The workflow reruns staging and checks exact-main CI and Gitleaks
-   before promoting. Clear the authorization and smoke secret after the attempt.
-3. Check the workflow's version and Access smoke readback. Watch production
-   errors and health for at least 30 minutes. Use the previous version for
-   rollback on regression. The workflow automatically rolls it back if
-   immediate verification of the new version fails.
+The `production` GitHub environment (main only, no reviewers) holds
+`VELMORA_WEB_ANALYTICS_TOKEN`, the manual Cloudflare Web Analytics site token
+for the console hostname (keep automatic injection disabled for the site so it
+serves one beacon), and `CONSOLE_SMOKE_ACCESS_JWT`, the `CF_Authorization`
+cookie value of an Access session for a console smoke identity. While either
+is unset, `deploy-console` skips with a warning and the S3 Worker still
+deploys. The job checks the workflow's version and Access smoke readback before
+and after promotion and rolls back automatically if verification of the new
+version fails. After a deploy, watch production errors and health; on a
+regression, fix forward or merge a revert, which deploys the same way.
 
 Production expects an existing `velmora-console` Worker on its custom
 domain behind Access. Its Access settings, S3 host and credentials

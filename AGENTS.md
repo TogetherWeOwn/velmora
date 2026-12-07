@@ -34,7 +34,7 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-Of note: Most Velmora changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. A merge to `main` is a production deploy, so prove a change locally (the slice, the PostgreSQL tests) before you hand it back. When you find a problem, fix its cause instead of working around it.
+Of note: Most Velmora changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. A merge to `main` is a production deploy, so prove a change locally (the slice, the PostgreSQL tests) before you hand it back, and ship a database change only as a rollback-safe expand/contract migration (the `migration safety` job of CI checks it). When you find a problem, fix its cause instead of working around it.
 
 ## Terminology
 
@@ -45,7 +45,7 @@ Of note: Most Velmora changes come from AI agents running in T3 Code on a shared
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
 1. **Treating D1 as production.** Production's catalogue is PostgreSQL through Hyperdrive. D1 is frozen and is only the dev default. Do not optimize D1 paths. Never restore D1 as a rollback once PostgreSQL has taken writes: follow R1b in [workers/s3-bridge/ops/README.md](workers/s3-bridge/ops/README.md). [Architecture](docs/internals/01_architecture.md#production) lists the production facts.
-1. **Editing the deploy jobs as plain YAML.** Every push to `main` deploys to production from `.github/workflows/ci.yml`. `workers/s3-bridge/tools/test_deploy_config.py` and `test_deploy_d1_guard.py` parse its deploy steps, and `.github/scripts/check-deploy-dependencies.py` requires `!cancelled() &&` on `deploy` and `deploy-alerts`. Run all three after you change `ci.yml`. Keep the `changes` job's name `gitleaks`: `console-deploy.yml` looks for that job name.
+1. **Editing the deploy jobs as plain YAML.** Every push to `main` deploys to production from `.github/workflows/deploy-production.yml`: no staging stage, no manual gate, no exact-SHA dispatch. `workers/s3-bridge/tools/test_deploy_config.py` and `test_deploy_d1_guard.py` parse its deploy steps; run both after you change it. A pull request gets a preview with the `preview` label (`.github/workflows/preview.yml`), which deploys isolated `*.workers.dev` Workers and removes them in the same run. To undo a bad deploy, fix forward or merge a revert (it deploys the same way); a failed smoke test already rolls the Worker back to the previous version.
 
 ## Hit every surface
 
