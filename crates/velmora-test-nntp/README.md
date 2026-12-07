@@ -1,6 +1,6 @@
 # velmora-test-nntp
 
-Synthetic NNTP test server + fixture corpus for velmora CI (extracted from NNTune v2). **No real Usenet is used in CI.**
+Synthetic NNTP test server + fixture corpus for velmora CI (extracted from an earlier TogetherWeOwn codebase). **No real Usenet is used in CI.**
 
 ## What it is
 

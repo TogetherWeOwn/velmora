@@ -2,7 +2,7 @@
 
 ## Large uploads
 
-On Kofra endpoints with the 1 TB profile enabled, one S3 object can hold
+On endpoints with the 1 TB profile enabled, one S3 object can hold
 1,000,000,000,000 bytes. Upload a local file with 96 MiB parts. A
 1 TB file takes 9,935 parts at that size. A multipart upload accepts at
 most 10,000 parts. `UploadPart` accepts up to 99 MiB of decoded data
@@ -10,23 +10,23 @@ per part. `UploadPartCopy` accepts up to 16 MiB per copied part. Every
 part except the last must be at least 5 MiB. Check your available
 storage quota before starting a large upload.
 
-With an existing AWS CLI profile named `kofra`, set the classic S3
+With an existing AWS CLI profile named `s3big`, set the classic S3
 transfer client and start with two concurrent requests for large parts.
 AWS CLI interprets `96MB` as 96 MiB.
 
 ```sh
-aws configure set s3.preferred_transfer_client classic --profile kofra
-aws configure set s3.multipart_threshold 96MB --profile kofra
-aws configure set s3.multipart_chunksize 96MB --profile kofra
-aws configure set s3.max_concurrent_requests 2 --profile kofra
-aws --profile kofra --endpoint-url "$S3_ENDPOINT" s3 cp ./large-file "s3://$BUCKET/large-file"
+aws configure set s3.preferred_transfer_client classic --profile s3big
+aws configure set s3.multipart_threshold 96MB --profile s3big
+aws configure set s3.multipart_chunksize 96MB --profile s3big
+aws configure set s3.max_concurrent_requests 2 --profile s3big
+aws --profile s3big --endpoint-url "$S3_ENDPOINT" s3 cp ./large-file "s3://$BUCKET/large-file"
 ```
 
-With an existing rclone remote named `kofra`, `96M` means 96 MiB.
+With an existing rclone remote named `s3big`, `96M` means 96 MiB.
 Set the upload cutoff so files above the request cap use multipart upload.
 
 ```sh
-rclone copyto ./large-file "kofra:$BUCKET/large-file" \
+rclone copyto ./large-file "s3big:$BUCKET/large-file" \
   --s3-chunk-size 96M --s3-upload-cutoff 96M --s3-upload-concurrency 2
 ```
 

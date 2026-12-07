@@ -2,26 +2,25 @@
 
 ## Source and contribution provenance
 
-This is a relocation of the existing MIT-licensed implementation from
-[TogetherWeOwn/nntunev2](https://github.com/TogetherWeOwn/nntunev2/tree/5bcff30cb54a4f39e5fceeccc9ecc2d9dee54a83),
-immutable source commit `5bcff30cb54a4f39e5fceeccc9ecc2d9dee54a83` (PR #953).
+This is a relocation of the existing MIT-licensed implementation from an
+earlier TogetherWeOwn codebase, immutable source commit `5bcff30cb54a4f39e5fceeccc9ecc2d9dee54a83` (PR #953).
 It is not a replacement predicate or a new transport qualification harness.
 
 Source contribution history is retained by reference:
 
 - Rick7C2's SSRF extraction, commit
-  [`6b52276ae6d84e5c095a50f75f37d612c9511fc2`](https://github.com/TogetherWeOwn/nntunev2/commit/6b52276ae6d84e5c095a50f75f37d612c9511fc2).
+  `6b52276ae6d84e5c095a50f75f37d612c9511fc2`.
 - Rick7C2's peer-pinned TLS implementation and synthetic fixtures, commit
-  [`82dfeea1820a703064fe78863b0558c5f18efbd9`](https://github.com/TogetherWeOwn/nntunev2/commit/82dfeea1820a703064fe78863b0558c5f18efbd9),
+  `82dfeea1820a703064fe78863b0558c5f18efbd9`,
   with Claude Code contribution credit in that source commit.
 - Subsequent source fixture-address and Wasm toolchain reconciliation, commit
-  [`c192ea07a6ee4b6b1b9f28ecc421b893c14ba5ed`](https://github.com/TogetherWeOwn/nntunev2/commit/c192ea07a6ee4b6b1b9f28ecc421b893c14ba5ed).
+  `c192ea07a6ee4b6b1b9f28ecc421b893c14ba5ed`.
 
 ## Content comparison
 
-Compared on 2026-11-07 against the immutable source above. Source prefix
-`crates/nntune-core/` maps to `crates/velmora/`;
-`crates/nntune-ssrf-guard/` maps to `crates/velmora-ssrf-guard/`.
+Compared on 2026-11-07 against the immutable source above. The source's
+core crate maps to `crates/velmora/` and its SSRF guard crate maps to
+`crates/velmora-ssrf-guard/`.
 All hashes below are SHA-256 of file bytes, not Git object hashes.
 
 | Destination (relative to `crates/`) | SHA-256 | Comparison |
