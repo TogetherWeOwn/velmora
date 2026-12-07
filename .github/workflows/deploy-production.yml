@@ -21,7 +21,7 @@ on:
 
 permissions:
   contents: read
-  id-token: none # No OIDC token: the deploy uses the environment's Cloudflare secrets.
+  id-token: none # No OIDC token is requested.
 
 concurrency:
   group: velmora-production
