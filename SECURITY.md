@@ -12,11 +12,11 @@ in their area.
 
 ## The model in one paragraph
 
-TODO(owner): who is trusted, what each boundary protects, and what is out of scope.
+Callers reach only the `velmora-s3` Worker. Its default entry point serves S3 requests signed with an access key (AWS SigV4), checked before anything else, and each key reaches only its own tenant's buckets. A WebDAV gateway (app passwords only) and the management plane reach it only over service bindings to the named entry points `DavEntry` and `MgmtEntry`; the default entry point strips the entry marker, so a request from the Internet can never claim one. The admin routes (`/_admin/*`) need the `ADMIN_TOKEN` bearer and answer only on `ADMIN_HOST`. Objects are sealed with `velmora.media.v1` before they leave the Worker, so Usenet providers hold only ciphertext; providers are untrusted, and their replies are parsed defensively and verified before an object counts as stored. The catalogue (PostgreSQL through Hyperdrive) and the R2 buckets are reached only through Worker bindings. The console sits behind Cloudflare Access with an email allow list and keeps its access key and admin token as Worker secrets that never reach the browser; the telemetry collector has no public endpoint. The Cloudflare account, PlanetScale, the GitHub environment secrets, `VELMORA_KEK_*` and the operator holding `ADMIN_TOKEN` are trusted. Out of scope: the providers' own availability and retention, and the drill tools `workers/nntp-probe` and `workers/pg-load`, which CI does not deploy.
 
 ## How to audit and triage
 
-- Name the precondition first. TODO(owner): which actors the report assumes.
+- Name the precondition first: an anonymous Internet caller, the holder of an access key or app password (one tenant), a caller over a service binding, a Cloudflare Access identity on the console, a Usenet provider (it can return any bytes), or the operator with `ADMIN_TOKEN`.
 - Read tests and comments beside the code before calling a behaviour a defect.
   They show author intent and are evidence, not a decision: a test can pin a
   behaviour nobody chose, and a comment can be stale. Only this file and the
@@ -30,7 +30,7 @@ TODO(owner): who is trusted, what each boundary protects, and what is out of sco
 - Check the reported commit against `main`. Reports often trail fixes.
 - Prove a finding with a failing test at the lowest layer that shows it, as
   [Verifying](AGENTS.md#verifying) describes. Do not run a PoC against
-  TODO(owner): path to live user data or any live environment; use a dev server on seeded data.
+  the production `velmora-s3` Worker, its PostgreSQL catalogue, the R2 buckets, real Usenet providers or any live environment; use a dev server on seeded data.
 - Treat report attachments as untrusted. Extract them into an empty directory
   outside the worktree and read PoCs before running anything.
 - Fix confirmed findings rather than filing them. Keep advisory details out of

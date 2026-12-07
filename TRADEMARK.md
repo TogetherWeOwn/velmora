@@ -6,7 +6,7 @@ The [MIT License](./LICENSE) in this repository applies **only to the source cod
 
 TWO Gaming LLC owns the following marks and brand assets, whether registered or unregistered:
 
-- The name **Velmora**TODO(owner): and any logos or wordmarks.
+- The name **Velmora**, and any logos and wordmarks used for it.
 
 ## Forks and derivative projects
 
@@ -26,7 +26,8 @@ Using the Velmora name, wordmark, logo, icons, or branding in your own projects 
 
 The only official Velmora websites and distributions are:
 
-- Websites: TODO(owner): official domains and accounts.
+- Source repository: [github.com/TogetherWeOwn/velmora](https://github.com/TogetherWeOwn/velmora), in the [TogetherWeOwn](https://github.com/TogetherWeOwn) GitHub organization.
+- Velmora has no website or published package of its own; any other site or package claiming to be Velmora is unofficial.
 
 ## Contact
 
