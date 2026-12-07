@@ -223,11 +223,42 @@ async fn destination_cursor_prefix_is_trusted_only_at_its_destination_in_strict_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn held_expiry_drops_a_key_only_after_requesting_the_walk() {
+async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
+    let w = World::with_parallel_fresh(true);
+    let key = generation(SIX_HOURS, "_expired");
+    let missing = "m/art/x_missing";
+    let missed_hint = "m/art/x_missed_hint";
+    w.generation(&key, &["x_missing", "x_missed_hint"]).await;
+    let expected = w.record(missed_hint, b"plan from a lost hint").await;
+    save_held(&w, [held(&key)]).await;
+    rest(&w, UnixMs(NOW - WALK_SOON_MS)).await;
+    let now = UnixMs(NOW);
+    w.clock.set(now);
+    no_gap(&w, now).await;
+
+    let (outcome, report) = w.copier().run_job_report(&w.jobs, now, "").await;
+    assert_eq!((outcome, report.error), (JobOutcome::Ack, None));
+    assert_eq!(report.timing.held_repaired, 1);
+    assert_eq!(report.timing.held_walk_requested, 0);
+    assert_eq!(w.e2.get(missed_hint), Some(expected));
+    assert!(put_at(w.e2, missed_hint).unwrap() < put_at(w.e2, &key).unwrap());
+    assert!(w.e2.get(missing).is_none());
+    assert!(time_at(&w, WANT_KEY).await.is_none());
+    assert!(saved(&w).await.is_none());
+    assert!(!held_map(&w).await.contains_key(&held(&key).0));
+
+    // The existing hint still sends a plan written after the repair.
+    w.posted("x_missing").await;
+    assert!(w.e2.get(missing).is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_hold_with_unreadable_plan_drops_only_after_requesting_the_walk() {
     for fail in [true, false] {
         let w = World::with_parallel_fresh(true);
         let key = generation(SIX_HOURS, "_expired");
-        w.generation(&key, &["x_missing"]).await;
+        w.generation(&key, &["x_unreadable"]).await;
+        w.raw("m/art/x_unreadable", b"unreadable".to_vec()).await;
         let (held_key, stamped) = held(&key);
         save_held(&w, [(held_key.clone(), stamped)]).await;
         let now = UnixMs(NOW);
