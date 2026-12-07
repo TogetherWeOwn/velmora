@@ -21,7 +21,7 @@ on:
 
 permissions:
   contents: read
-  id-token: none
+  id-token: none # No OIDC token: the deploy uses the environment's Cloudflare secrets.
 
 concurrency:
   group: velmora-production
@@ -875,7 +875,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      statuses: write
+      statuses: write # Publish the deploy / production commit status.
     steps:
       - name: Publish deploy commit status
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
