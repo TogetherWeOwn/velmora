@@ -92,7 +92,7 @@ body:
     attributes:
       label: Environment
       description: Client and version (aws-cli, rclone, SDK), endpoint, and the velmora commit if you built it.
-      placeholder: aws-cli 2.31.23, Kofra endpoint, main @ abc1234
+      placeholder: aws-cli 2.31.23, S3 endpoint, main @ abc1234
 
   - type: textarea
     id: logs

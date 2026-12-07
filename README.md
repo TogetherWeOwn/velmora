@@ -1,6 +1,6 @@
 # Velmora
 
-Velmora is the shared Usenet data-plane engine (NNTP client, yEnc, NZB, `velmora.media.v1` encryption, PAR2) and the Kofra storage backend built on it: an S3 API served by the `velmora-s3` Cloudflare Worker, with its console, alerts and telemetry Workers.
+Velmora is a shared Usenet data-plane engine (NNTP client, yEnc, NZB, `velmora.media.v1` encryption, PAR2) and an S3-compatible storage backend built on it: an S3 API served by the `velmora-s3` Cloudflare Worker, with its console, alerts and telemetry Workers.
 
 ## Documentation
 

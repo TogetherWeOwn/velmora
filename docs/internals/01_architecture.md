@@ -1,8 +1,8 @@
 # Architecture
 
 Velmora has two parts in one Cargo workspace. The engine is a library that any
-Usenet-backed product can share. The Kofra storage backend runs on it as Cloudflare
-Workers.
+Usenet-backed product can share. The S3-compatible storage backend runs on it as
+Cloudflare Workers.
 
 Trust boundaries: callers reach only the S3 Worker, which checks their signature before anything else. The
 catalogue and the R2 buckets are reached only through Worker bindings. Providers are untrusted: their replies
@@ -15,12 +15,11 @@ Access, and the telemetry collector is private.
 That covers the NNTP client and transports (native rustls, Workers sockets), the
 pinned/cancellable fetch policy, yEnc, the NZB parser, `velmora.media.v1` media
 encryption, PAR2 and posting article assembly. Product-specific contracts stay in
-the product. For example, NNTune's `transcode`, `original_source` and
-`provider_authority_store` modules live in nntunev2's `nntune-core` shim, which
-re-exports this crate.
+the product: a consumer keeps its own modules in a shim crate that re-exports
+this crate.
 
-The code was extracted from `TogetherWeOwn/nntunev2` at `f7c9f6d` with its history.
-The tag `nntunev2-extract-f7c9f6d` points at the filtered history. It stays
+The code was extracted with its history from an earlier TogetherWeOwn codebase at `f7c9f6d`.
+An `*-extract-f7c9f6d` tag points at the filtered history. It stays
 reachable even though this repo merges by squash.
 
 ### Consumer pin policy

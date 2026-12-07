@@ -1,6 +1,6 @@
 # Velmora User Guide
 
-Velmora is a storage engine and the S3-compatible backend that runs on it. It is for developers building on the engine; people storing data use it through Kofra's S3 endpoint.
+Velmora is a storage engine and the S3-compatible backend that runs on it. It is for developers building on the engine; people storing data use it through an S3 endpoint that runs it.
 
 ## Quickstart
 

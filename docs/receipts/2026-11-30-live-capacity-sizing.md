@@ -1,4 +1,4 @@
-# Kofra opening-day capacity drill, 2026-11-30 UTC
+# Opening-day capacity drill, 2026-11-30 UTC
 
 **Live capacity and download unit cost remain unverified.** The existing Cloudflare
 account had exhausted the allowances needed for a zero-spend run. The isolated
@@ -28,7 +28,7 @@ verdict remains open.
 
 The scoped Cloudflare credential could list Workers, queues, tunnels, and
 Hyperdrive. R2 bucket listing returned HTTP 403. The staging handoff showed
-zero verified paid Kofra Stripe test entitlements. The synthetic roster exercises
+zero verified paid Stripe test entitlements. The synthetic roster exercises
 manifest validation only. The live staging deployment, paid cohort, and isolated
 posting and verification paths remain unprovisioned.
 

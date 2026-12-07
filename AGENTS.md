@@ -1,6 +1,6 @@
 # Velmora
 
-Velmora is the shared Usenet data-plane engine and the Kofra storage backend built on it. It is one Cargo workspace (`crates/*`, `workers/s3-bridge`, `workers/pg-load`) beside Node Workers (`apps/console`, `workers/alerts`, `workers/telemetry`). Consumers pin the engine by git `rev`, and every push to `main` deploys the S3 and alerts Workers to production.
+Velmora is a shared Usenet data-plane engine and an S3-compatible storage backend built on it. It is one Cargo workspace (`crates/*`, `workers/s3-bridge`, `workers/pg-load`) beside Node Workers (`apps/console`, `workers/alerts`, `workers/telemetry`). Consumers pin the engine by git `rev`, and every push to `main` deploys the S3 and alerts Workers to production.
 
 ## What makes Velmora special?
 
