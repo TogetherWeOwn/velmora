@@ -119,7 +119,7 @@ def main():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     if not all(re.fullmatch(r"[1-9][0-9]{0,15}", part) for part in (run_id, attempt)):
         raise SystemExit("Invalid staging run identity")
-    name = f"{FIXTURE}-{run_id}-{attempt}"
+    name = f"ts-velmora-s3-{run_id}-{attempt}"
     collector = f"ts-velmora-s3{run_id}r{attempt}-telemetry"
     collector_command = [sys.executable, "-I", "../telemetry/deploy.py"]
     if cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is not None:

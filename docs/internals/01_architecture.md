@@ -102,9 +102,11 @@ the same PR.
   stores alert state.
 - **Not deployed:** `workers/pg-load` is a drill tool only.
 - **Environments:** the top-level Wrangler config is production
-  (`ENVIRONMENT = "prod"`). `[env.dev]` is local/dev, with `-dev` buckets and queues. The
-  `preview` label deploys an isolated Worker per attempt for the smoke
-  (`workers/s3-bridge/tools/staging_smoke.py`) and removes it again.
+  (`ENVIRONMENT = "prod"`). `[env.dev]` is local/dev, with `-dev` buckets and queues. A pull
+  request with the `preview` label runs the isolated smoke
+  (`workers/s3-bridge/tools/staging_smoke.py`): one Worker per attempt, removed again.
+  Production deploys the CI-built bundle after a digest check, with no per-deploy staging
+  smoke.
 
 ## Deploy path
 

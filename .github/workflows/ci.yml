@@ -890,7 +890,8 @@ jobs:
           retention-days: 90
 
   # Local end-to-end slice under `wrangler dev` with the fake NNTP server.
-  # Run on main before the protected deploy, and on queue or manual runs.
+  # Runs on main after the merge (it does not gate the deploy), and on queue
+  # or manual runs.
   # The script runs from workers/s3-bridge as
   # `bash e2e/slice.sh http://127.0.0.1:8787`; it starts fakesrv
   # ($FAKESRV_BIN), applies migrations --local (dev database
@@ -1023,7 +1024,6 @@ jobs:
           ALERTS_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test
         run: node --test test/*.test.js
 
-  # Branch protection requires this job by its name, `Check`.
   # Rollback-safe migrations only: every merge to main deploys production, and a
   # database change is not taken back by redeploying the previous commit.
   migration-safety:
@@ -1043,6 +1043,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
 
+  # Branch protection requires this job by its name, `Check`.
   check:
     name: Check
     needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test, migration-safety]

@@ -43,3 +43,15 @@ test("a rollback-safe comment accepts the next statement only", () => {
   assert.deepEqual(kinds("-- comment mentioning DROP TABLE x;\nSELECT 1;"), []);
   assert.deepEqual(kinds("INSERT INTO t VALUES ('drop table x; here');"), []);
 });
+
+test("DEFAULT and NOT NULL are read from the column, not from quoted text or CHECK expressions", () => {
+  assert.deepEqual(kinds("ALTER TABLE t ADD COLUMN c TEXT NOT NULL CHECK (c <> 'default');"), ["not-null:t"]);
+  assert.deepEqual(kinds("ALTER TABLE t ADD COLUMN c TEXT CHECK (c IS NOT NULL OR d IS NULL);"), []);
+  assert.deepEqual(kinds("ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT 'x';"), []);
+  assert.deepEqual(kinds('ALTER TABLE t ADD COLUMN "a,b" TEXT NOT NULL;'), ["not-null:t"]);
+});
+
+test("a table created after its drop is a rebuild of a live table, not exempt", () => {
+  assert.deepEqual(kinds("DROP TABLE live; CREATE TABLE live (k TEXT);"), ["reference:live"]);
+  assert.deepEqual(kinds("CREATE TABLE fresh (k TEXT); DROP TABLE fresh;"), []);
+});

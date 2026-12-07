@@ -113,6 +113,11 @@ and after promotion and rolls back automatically if verification of the new
 version fails. After a deploy, watch production errors and health; on a
 regression, fix forward or merge a revert, which deploys the same way.
 
+The smoke session cookie expires. Once it has, the console smoke fails and
+`deploy-console` fails and alerts. Renew `CONSOLE_SMOKE_ACCESS_JWT`; a service
+token (the direction of PR #466) is the durable fix. While either secret is
+empty, the deploy skips the console and the `deploy / production` status says so.
+
 Production expects an existing `velmora-console` Worker on its custom
 domain behind Access. Its Access settings, S3 host and credentials
 (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned

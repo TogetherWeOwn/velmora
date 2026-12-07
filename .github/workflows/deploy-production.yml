@@ -141,6 +141,9 @@ jobs:
       name: production
     permissions:
       contents: read
+    outputs:
+      # true only when the deploy steps ran and all succeeded.
+      deployed: ${{ steps.deployed.outputs.deployed }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
@@ -787,6 +790,11 @@ jobs:
             echo "- Worker version id: \`${version_id}\`"
             echo "- Previous version id: \`${PREV_VERSION:-none}\`"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Reached only when every step above succeeded.
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.fresh.outputs.fresh == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
 
   # Apply the alerts rollout only after the S3 Worker smoke check has passed.
   # A separate job keeps alerts failures from rolling back the S3 Worker.
@@ -798,6 +806,9 @@ jobs:
     timeout-minutes: 10
     environment:
       name: production
+    outputs:
+      # true only when the alerts deploy ran and succeeded.
+      deployed: ${{ steps.deployed.outputs.deployed }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
@@ -826,6 +837,10 @@ jobs:
           ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
           VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
         run: bash tools/deploy.sh
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.fresh.outputs.fresh == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
 
   # The console Worker (apps/console) is promoted after the S3 Worker. It needs
   # a Web Analytics site token and an Access session for its smoke test, both
@@ -841,53 +856,116 @@ jobs:
       name: production
     permissions:
       contents: read
+    outputs:
+      # true only when the console was promoted and verified.
+      deployed: ${{ steps.deployed.outputs.deployed }}
+      # Why the console was not deployed: credentials (the smoke credentials
+      # are empty) or stale (main moved on). Empty when it was deployed.
+      skipped: ${{ steps.gate.outputs.skipped }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
-      - name: Promote the console
+      # Decides whether to promote. Only the two emptiness checks read the
+      # smoke credentials, and they never reach this step's environment.
+      - id: gate
+        name: Check the console credentials and that this commit is still the tip of main
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CONSOLE_SMOKE_ACCESS_JWT: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT }}
-          VELMORA_WEB_ANALYTICS_TOKEN: ${{ secrets.VELMORA_WEB_ANALYTICS_TOKEN }}
+          HAVE_CREDENTIALS: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT != '' && secrets.VELMORA_WEB_ANALYTICS_TOKEN != '' }}
         run: |
           set -euo pipefail
-          if [[ -z "$CONSOLE_SMOKE_ACCESS_JWT" || -z "$VELMORA_WEB_ANALYTICS_TOKEN" ]]; then
+          if [[ "$HAVE_CREDENTIALS" != "true" ]]; then
             echo "::warning::Console not deployed: set CONSOLE_SMOKE_ACCESS_JWT and VELMORA_WEB_ANALYTICS_TOKEN in the production environment (apps/console/README.md)."
+            echo "skipped=credentials" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
           if [[ "$tip" != "$GITHUB_SHA" ]]; then
             echo "Console deploy skipped: main moved to ${tip}; the newer run deploys." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "skipped=stale" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          exec python3 apps/console/tools/deploy.py production
+          echo "run=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
+        if: steps.gate.outputs.run == 'true'
+      - name: Promote the console
+        if: steps.gate.outputs.run == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CONSOLE_SMOKE_ACCESS_JWT: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT }}
+          VELMORA_WEB_ANALYTICS_TOKEN: ${{ secrets.VELMORA_WEB_ANALYTICS_TOKEN }}
+        run: exec python3 apps/console/tools/deploy.py production
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.gate.outputs.run == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
 
+  # Marks the commit only with what happened: completed when the S3 Worker,
+  # the alerts Worker and the console all deployed; a partial success when
+  # only the console was skipped for its missing smoke credentials; superseded
+  # when main moved on and a newer run exists; failure otherwise.
   publish-status:
     name: Publish deploy commit status
-    needs: [deploy, deploy-alerts, deploy-console]
-    if: ${{ !cancelled() && needs.deploy.result == 'success' && needs.deploy-alerts.result == 'success' && needs.deploy-console.result == 'success' }}
+    needs: [deploy-build, deploy, deploy-alerts, deploy-console]
+    if: ${{ !cancelled() && needs.deploy-build.result == 'success' }}
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
       statuses: write # Publish the deploy / production commit status.
+      actions: read # Find the newer main run when this one was superseded.
     steps:
       - name: Publish deploy commit status
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          ALERTS_RESULT: ${{ needs.deploy-alerts.result }}
+          CONSOLE_RESULT: ${{ needs.deploy-console.result }}
+          DEPLOY_DEPLOYED: ${{ needs.deploy.outputs.deployed }}
+          ALERTS_DEPLOYED: ${{ needs.deploy-alerts.outputs.deployed }}
+          CONSOLE_DEPLOYED: ${{ needs.deploy-console.outputs.deployed }}
+          CONSOLE_SKIPPED: ${{ needs.deploy-console.outputs.skipped }}
         with:
           script: |
+            const env = process.env;
+            const failed = [env.DEPLOY_RESULT, env.ALERTS_RESULT, env.CONSOLE_RESULT].includes("failure");
+            const s3 = env.DEPLOY_DEPLOYED === "true";
+            const alerts = env.ALERTS_DEPLOYED === "true";
+            const console_ = env.CONSOLE_DEPLOYED === "true";
+            let state = "failure";
+            let description = "Production deploy did not complete.";
+            if (s3 && alerts && console_) {
+              state = "success";
+              description = "Production deploy completed.";
+            } else if (s3 && alerts && !console_ && env.CONSOLE_SKIPPED === "credentials") {
+              state = "success";
+              description = "S3 and alerts deployed; console skipped (smoke credentials missing).";
+            } else if (!failed) {
+              // Nothing failed, so a part was skipped because main moved on.
+              // That is only a success when a newer run is deploying main.
+              const { owner, repo } = context.repo;
+              const tip = (await github.rest.repos.getBranch({ owner, repo, branch: "main" })).data.commit.sha;
+              if (tip !== context.sha) {
+                const runs = await github.rest.actions.listWorkflowRuns({
+                  owner, repo, workflow_id: "deploy-production.yml", head_sha: tip, per_page: 1,
+                });
+                if (runs.data.total_count > 0) {
+                  state = "success";
+                  description = "Superseded by a newer main deploy.";
+                }
+              }
+            }
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
               sha: context.sha,
-              state: "success",
+              state,
               context: "deploy / production",
-              description: "Production deploy completed.",
+              description,
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
             });
 
@@ -900,7 +978,7 @@ jobs:
   deploy-alert:
     name: deploy alert
     needs: [deploy-build, deploy, deploy-alerts, deploy-console]
-    if: ${{ always() && (needs.deploy-build.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs.deploy-alerts.result == 'failure' || needs.deploy-alerts.result == 'cancelled' || needs.deploy-console.result == 'failure') }}
+    if: ${{ always() && (needs.deploy-build.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs.deploy-alerts.result == 'failure' || needs.deploy-alerts.result == 'cancelled' || needs.deploy-console.result == 'failure' || needs.deploy-console.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -915,6 +993,7 @@ jobs:
           BUILD_RESULT: ${{ needs.deploy-build.result }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           ALERTS_DEPLOY_RESULT: ${{ needs.deploy-alerts.result }}
+          CONSOLE_DEPLOY_RESULT: ${{ needs.deploy-console.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
@@ -922,14 +1001,18 @@ jobs:
             echo "::warning::deploy alert not sent: ALERTS_INGEST_URL or ALERTS_INGEST_TOKEN is not set in the production environment"
             exit 0
           fi
-          body=$(jq -n --arg sha "$GITHUB_SHA" --arg b "$BUILD_RESULT" --arg d "$DEPLOY_RESULT" --arg a "$ALERTS_DEPLOY_RESULT" --arg run "$RUN_URL" '
-            ($a == "failure" or $a == "cancelled") as $alerts_failed | {
+          body=$(jq -n --arg sha "$GITHUB_SHA" --arg b "$BUILD_RESULT" --arg d "$DEPLOY_RESULT" --arg a "$ALERTS_DEPLOY_RESULT" --arg c "$CONSOLE_DEPLOY_RESULT" --arg run "$RUN_URL" '
+            ($a == "failure" or $a == "cancelled") as $alerts_failed
+            | ($c == "failure" or $c == "cancelled") as $console_failed | {
             source: "ci",
             key: (if $alerts_failed then "alerts-deploy-failed" else "deploy-failed" end),
-            title: (if $alerts_failed then "Alerts production rollout failed" else "Production deploy failed" end),
-            detail: ("Commit \($sha): deploy build \($b), deploy \($d). "
+            title: (if $alerts_failed then "Alerts production rollout failed"
+                    elif $console_failed and $d == "success" then "Console production deploy failed"
+                    else "Production deploy failed" end),
+            detail: ("Commit \($sha): deploy build \($b), deploy \($d), deploy alerts \($a), deploy console \($c). "
               + (if $b == "failure" then "The build failed, so nothing was deployed; production is unchanged."
                  elif $alerts_failed then "See the alerts deploy job for the rollout and rollback result."
+                 elif $console_failed and ($d == "success") then "The console deploy job failed or was cancelled; the S3 Worker and alerts deploys are unaffected. See the deploy console job for the promotion and rollback result."
                  else "The deploy job rolls back to the version before it when it can; whether it did, or asks for a manual check, is in the run'"'"'s \"Roll back to the recorded version\" step." end)
               + " Run: \($run)")}')
           if printf 'Authorization: Bearer %s\n' "$ALERTS_INGEST_TOKEN" \

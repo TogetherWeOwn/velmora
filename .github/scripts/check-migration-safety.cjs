@@ -75,14 +75,18 @@ function bare(identifier) {
 /** Findings for one migration file: { kind, name, message }. */
 function inspect(sql) {
   const statements = parseStatements(sql);
-  const created = new Set();
-  for (const { text } of statements) {
+  // A table this file creates is new, so dropping or renaming it later in the same
+  // file is not a change to anything live. A table created AFTER its drop is a rebuild.
+  const createdAt = new Map();
+  statements.forEach(({ text }, index) => {
     const match = new RegExp(`^create\\s+(?:temp\\w*\\s+)?table\\s+(?:if\\s+not\\s+exists\\s+)?${IDENT}`, "i").exec(text);
-    if (match) created.add(bare(match[1]).toLowerCase());
-  }
+    const name = match && bare(match[1]).toLowerCase();
+    if (name && !createdAt.has(name)) createdAt.set(name, index);
+  });
   const findings = [];
-  for (const { text, marked } of statements) {
+  for (const [index, { text, marked }] of statements.entries()) {
     if (marked) continue;
+    const before = findings.length;
     let match;
     if ((match = new RegExp(`^drop\\s+table\\s+(?:if\\s+exists\\s+)?${IDENT}`, "i").exec(text))) {
       findings.push({ kind: "reference", name: bare(match[1]), message: `drops table ${bare(match[1])}` });
@@ -100,24 +104,56 @@ function inspect(sql) {
           !/^(constraint|primary|foreign|unique|check|index|default)$/i.test(bare(m[1]))) {
           findings.push({ kind: "reference", name: bare(m[1]), message: `drops column ${table}.${bare(m[1])}` });
         } else if (/^add\s+(?:column\s+)?(?!constraint\b|primary\b|foreign\b|unique\b|check\b)/i.test(part) &&
-          /\bnot\s+null\b/i.test(part) && !/\bdefault\b|\bgenerated\b/i.test(part)) {
+          /\bnot\s+null\b/i.test(columnClauses(part)) && !/\bdefault\b|\bgenerated\b/i.test(columnClauses(part))) {
           findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT` });
         } else if (/^alter\s+(?:column\s+)?\S+\s+set\s+not\s+null\b/i.test(part)) {
           findings.push({ kind: "not-null", name: table, message: `sets a column of ${table} NOT NULL` });
         }
       }
     }
+    for (const finding of findings.splice(before)) {
+      const created = createdAt.get(finding.name.toLowerCase());
+      if (!(finding.kind === "reference" && created !== undefined && created < index)) findings.push(finding);
+    }
   }
-  return findings.filter((f) => !(f.kind === "reference" && created.has(f.name.toLowerCase())));
+  return findings;
 }
 
-/** Splits a comma-separated ALTER action list, ignoring commas inside parentheses. */
+/** The column definition with quoted text, and the parentheses of CHECK and DEFAULT (...), blanked out. */
+function columnClauses(part) {
+  let out = "";
+  let depth = 0;
+  for (let i = 0; i < part.length; i += 1) {
+    const ch = part[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      let j = i + 1;
+      while (j < part.length && !(part[j] === ch && part[j + 1] !== ch)) j += part[j] === ch ? 2 : 1;
+      out += depth ? " " : " Q ";
+      i = j;
+    } else if (ch === "(") {
+      if (depth === 0) out += " ( ";
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) out += " ) ";
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out.replace(/\bcheck\s*\(\s*\)/gi, " ");
+}
+
+/** Splits a comma-separated ALTER action list, ignoring commas inside parentheses and quotes. */
 function splitTopLevel(text) {
   const parts = [];
   let depth = 0;
   let start = 0;
   for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "(") depth += 1;
+    if (text[i] === "'" || text[i] === '"' || text[i] === "`") {
+      const quote = text[i];
+      i += 1;
+      while (i < text.length && !(text[i] === quote && text[i + 1] !== quote)) i += text[i] === quote ? 2 : 1;
+    } else if (text[i] === "(") depth += 1;
     else if (text[i] === ")") depth -= 1;
     else if (text[i] === "," && depth === 0) {
       parts.push(text.slice(start, i).trim());
