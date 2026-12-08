@@ -194,3 +194,20 @@ test("the main module exports entrypoints and classes only", () => {
     assert.equal(named.prototype.scheduled, undefined);
   }
 });
+
+test("a successful answer carries the time this Worker held it and the isolate's age", async () => {
+  const get = (status) =>
+    new entry.default(ctx, env).fetch(
+      new Request("https://s3.test/b/k", { headers: { "x-stub-status": String(status) } }),
+    );
+  await get(200);
+  const ok = await get(206);
+  assert.equal(await ok.text(), "body");
+  assert.match(
+    ok.headers.get("server-timing"),
+    /^entry;dur=\d+, isolate;desc="warm", age;dur=\d+$/,
+  );
+  for (const status of [404, 500]) {
+    assert.equal((await get(status)).headers.has("server-timing"), false, String(status));
+  }
+});
