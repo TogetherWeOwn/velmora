@@ -109,11 +109,38 @@ async function answered(request, env, fetch) {
   }
 }
 
+// workerd's clock reads 0 outside a request, so the isolate's age counts from
+// its first default-entry request, not from module load.
+let isolateStarted;
+let served = 0;
+
+// A read's answer says how long this Worker held it and whether this isolate
+// had just started, so a caller can tell storage time from time before it.
+// `entry` runs from this entrypoint to the response headers, the Rust
+// handler's own clock included.
+function timed(response, started, first) {
+  if (!(response instanceof Response) || !response.ok) return response;
+  const now = Date.now();
+  const value = `entry;dur=${Math.max(0, now - started)}, isolate;desc="${first ? "new" : "warm"}", age;dur=${Math.max(0, now - isolateStarted)}`;
+  try {
+    response.headers.append("server-timing", value);
+    return response;
+  } catch {
+    // Headers of a response that came from a fetch are immutable.
+    const copy = new Response(response.body, response);
+    copy.headers.append("server-timing", value);
+    return copy;
+  }
+}
+
 export default class extends WorkerEntrypoint {
   fetch(request) {
+    const first = served++ === 0;
+    const started = Date.now();
+    isolateStarted ??= started;
     return answered(request, this.env, () =>
       new Bridge(this.ctx, this.env).fetch(marked(request, null)),
-    );
+    ).then((response) => timed(response, started, first));
   }
 
   queue(batch) {

@@ -10,6 +10,8 @@ export default class extends WorkerEntrypoint {
     // A trap, as a wasm `unreachable` or a returned error reaches JS.
     if (request.headers.has("x-stub-throw"))
       throw new TypeError("trap in /secret-bucket/secret-key");
+    if (request.headers.has("x-stub-status"))
+      return new Response("body", { status: Number(request.headers.get("x-stub-status")) });
     return "fetched";
   }
   queue(batch) {
