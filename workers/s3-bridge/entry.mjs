@@ -109,7 +109,9 @@ async function answered(request, env, fetch) {
   }
 }
 
-const isolateStarted = Date.now();
+// workerd's clock reads 0 outside a request, so the isolate's age counts from
+// its first default-entry request, not from module load.
+let isolateStarted;
 let served = 0;
 
 // A read's answer says how long this Worker held it and whether this isolate
@@ -135,6 +137,7 @@ export default class extends WorkerEntrypoint {
   fetch(request) {
     const first = served++ === 0;
     const started = Date.now();
+    isolateStarted ??= started;
     return answered(request, this.env, () =>
       new Bridge(this.ctx, this.env).fetch(marked(request, null)),
     ).then((response) => timed(response, started, first));
