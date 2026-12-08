@@ -361,9 +361,11 @@ impl Authority for OneKey {
     }
 
     /// Every multipart call mutates, so it needs `rw` on the bucket.
-    fn authorize(&self, principal: &str, _method: &str, target: &Target) -> bool {
+    fn authorize(&self, principal: &str, method: &str, target: &Target) -> bool {
         if !self.key.as_ref().is_some_and(|k| {
-            k.principal == principal && !crate::entry::is_internal_key(&k.access_key_id)
+            k.principal == principal
+                && (!crate::entry::is_internal_key(&k.access_key_id)
+                    || super::common::internal_key_request(method, target))
         }) {
             return false;
         }

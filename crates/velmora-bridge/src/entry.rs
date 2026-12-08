@@ -66,7 +66,7 @@ pub(crate) fn is_internal_key(access_key_id: &str) -> bool {
     access_key_id.starts_with(INTERNAL_KEY_PREFIX)
 }
 
-/// Longest validity of an internal key's presigned download URL.
+/// Longest validity of an internal key's presigned URL.
 pub(crate) const INTERNAL_PRESIGN_MAX_S: u32 = 900;
 
 #[cfg(feature = "tenancy-catalogue")]

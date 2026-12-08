@@ -9,7 +9,7 @@
 // Added: the unsigned `Range`/`If-Range` cases of presigned reads.
 
 use serde_json::Value;
-use velmora_s3_proto::sign::{object_path, presign_get, SigningKey};
+use velmora_s3_proto::sign::{object_path, presign, presign_get, SigningKey};
 use velmora_s3_proto::*;
 
 const HOST: &str = "s3.us-east-1.amazonaws.com";
@@ -109,6 +109,108 @@ fn presign_round_trips_object_paths_and_checks_expiry() {
             verify("GET", &edited, &fields, true, NOW, &policy, &authority).unwrap_err(),
             ErrorCode::SignatureDoesNotMatch
         );
+    }
+}
+
+#[test]
+fn presigned_writes_sign_sorted_escaped_subresources_and_leave_headers_to_the_holder() {
+    let policy = policy();
+    let authority = authority();
+    let key = SigningKey {
+        access_key: "AKIDEXAMPLE",
+        secret: AWS_EXAMPLE_SECRET,
+        region: "us-east-1",
+    };
+    let sign = |method, path, sub: &[(&str, &str)]| {
+        presign(&key, HOST, false, NOW, 60, method, path, sub).unwrap()
+    };
+    assert_eq!(
+        sign("GET", "/bucket/k", &[]),
+        presign_get(&key, HOST, false, NOW, 60, "/bucket/k").unwrap()
+    );
+    let id = "a+b/c=";
+    let host_only = Headers::new(&[("host", HOST)], &policy).unwrap();
+    for (method, path, sub, unsigned, query) in [
+        (
+            "PUT",
+            "/bucket/k",
+            &[][..],
+            &[("if-none-match", "*")][..],
+            None,
+        ),
+        (
+            "PUT",
+            "/bucket/k",
+            &[("uploadId", id), ("partNumber", "2")][..],
+            &[("content-type", "text/plain")][..],
+            Some("partNumber=2&uploadId=a%2Bb%2Fc%3D&X-Amz-Signature="),
+        ),
+        (
+            "POST",
+            "/bucket/k",
+            &[("uploads", "")][..],
+            &[][..],
+            Some("&uploads&X-Amz-Signature="),
+        ),
+        (
+            "DELETE",
+            "/bucket/k",
+            &[("uploadId", id)][..],
+            &[][..],
+            None,
+        ),
+        (
+            "POST",
+            "/bucket",
+            &[("delete", "")][..],
+            &[("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==")][..],
+            Some("&delete&X-Amz-Signature="),
+        ),
+    ] {
+        let raw = sign(method, path, sub);
+        assert!(query.is_none_or(|q| raw.contains(q)), "{raw}");
+        let target = Target::parse(&raw, &policy).unwrap();
+        let mut sent = vec![("host", HOST)];
+        sent.extend(unsigned);
+        let fields = Headers::new(&sent, &policy).unwrap();
+        assert!(verify(method, &target, &fields, true, NOW, &policy, &authority).is_ok());
+        // The method is signed.
+        let other = if method == "GET" { "PUT" } else { "GET" };
+        assert_eq!(
+            verify(other, &target, &host_only, true, NOW, &policy, &authority).unwrap_err(),
+            ErrorCode::SignatureDoesNotMatch
+        );
+    }
+    let part = sign("PUT", "/bucket/k", &[("partNumber", "2")]);
+    let edited = Target::parse(&part.replace("partNumber=2", "partNumber=3"), &policy).unwrap();
+    assert_eq!(
+        verify("PUT", &edited, &host_only, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::SignatureDoesNotMatch
+    );
+    // A header that changes what is written has to be signed.
+    let target = Target::parse(&sign("PUT", "/bucket/k", &[]), &policy).unwrap();
+    let copy = Headers::new(
+        &[("host", HOST), ("x-amz-copy-source", "/bucket/o")],
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(
+        verify("PUT", &target, &copy, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::AccessDenied
+    );
+    let md5 = Headers::new(&[("host", HOST), ("content-md5", "x")], &policy).unwrap();
+    let get = Target::parse(&sign("GET", "/bucket/k", &[]), &policy).unwrap();
+    assert_eq!(
+        verify("GET", &get, &md5, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::AccessDenied
+    );
+    for (method, sub) in [
+        ("HEAD", &[][..]),
+        ("PUT", &[("X-Amz-Date", "x")][..]),
+        ("PUT", &[("", "x")][..]),
+        ("PUT", &[("a", "1"), ("a", "2")][..]),
+    ] {
+        assert!(presign(&key, HOST, false, NOW, 60, method, "/bucket/k", sub).is_err());
     }
 }
 

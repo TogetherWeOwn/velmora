@@ -471,13 +471,69 @@ fn request_checks() {
     assert_eq!(ps(900), Ok(()));
     assert_eq!(ps(0), Err(Code::BadRequest));
     assert_eq!(ps(901), Err(Code::BadRequest));
-    assert_eq!(
+    // Each op takes its own fields and refuses the others.
+    let op = |fields: &str| {
         parse_request::<Presign>(
-            br#"{"bucket_id":"b_00aa11bb22cc33dd","key":"a","op":"PutObject","expires_s":60}"#
+            format!(r#"{{"bucket_id":"b_00aa11bb22cc33dd","expires_s":60,{fields}}}"#).as_bytes(),
         )
-        .map(|_| ()),
-        Err(Code::BadRequest),
-        "a presign is a read only"
+        .map(|_| ())
+    };
+    for (fields, ok) in [
+        (r#""op":"GetObject","key":"a""#, true),
+        (r#""op":"PutObject","key":"a/""#, true),
+        (r#""op":"CreateMultipart","key":"a""#, true),
+        (
+            r#""op":"UploadPart","key":"a","upload_id":"u~1+/","part_number":10000"#,
+            true,
+        ),
+        (
+            r#""op":"CompleteMultipart","key":"a","upload_id":"u""#,
+            true,
+        ),
+        (r#""op":"AbortMultipart","key":"a","upload_id":"u""#, true),
+        (r#""op":"DeleteObjects""#, true),
+        (r#""op":"GetObject""#, false),
+        (r#""op":"PutObject""#, false),
+        (r#""op":"PutObject","key":"a","upload_id":"u""#, false),
+        (r#""op":"PutObject","key":"a","part_number":1"#, false),
+        (r#""op":"DeleteObjects","key":"a""#, false),
+        (r#""op":"UploadPart","key":"a","upload_id":"u""#, false),
+        (
+            r#""op":"UploadPart","key":"a","upload_id":"u","part_number":0"#,
+            false,
+        ),
+        (
+            r#""op":"UploadPart","key":"a","upload_id":"u","part_number":10001"#,
+            false,
+        ),
+        (r#""op":"UploadPart","key":"a","part_number":1"#, false),
+        (
+            r#""op":"CompleteMultipart","key":"a","upload_id":"u","part_number":1"#,
+            false,
+        ),
+        (r#""op":"AbortMultipart","key":"a","upload_id":"""#, false),
+        (
+            r#""op":"AbortMultipart","key":"a","upload_id":"a=b""#,
+            false,
+        ),
+        (
+            r#""op":"AbortMultipart","key":"a","upload_id":"a&b""#,
+            false,
+        ),
+        (
+            r#""op":"AbortMultipart","key":"a","upload_id":"a b""#,
+            false,
+        ),
+    ] {
+        let want = if ok { Ok(()) } else { Err(Code::BadRequest) };
+        assert_eq!(op(fields), want, "{fields}");
+    }
+    assert_eq!(
+        op(&format!(
+            r#""op":"AbortMultipart","key":"a","upload_id":"{}""#,
+            "u".repeat(257)
+        )),
+        Err(Code::BadRequest)
     );
 }
 

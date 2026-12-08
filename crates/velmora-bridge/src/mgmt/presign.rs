@@ -1,13 +1,15 @@
-//! Issues short-lived, path-style S3 download URLs for an owned bucket.
+//! Issues short-lived, path-style S3 URLs of one request for an owned bucket.
 
+use velmora_mgmt_types::wire::PresignOp;
 use velmora_mgmt_types::{wire, Code};
 use velmora_s3_proto::{
-    sign::{object_path, presign_get, valid_presign_host, SigningKey},
+    sign::{object_path, presign, valid_presign_host, SigningKey},
     storable_key, Target,
 };
 
 use super::gate::{Admitted, Answer, RETRY_AFTER_SECS};
 use super::routes::{from_store, json, owned, timestamp};
+use super::token::Scope;
 use crate::config::{BridgeConfig, HostClass};
 use crate::crypto::unwrap_secret;
 use crate::entry::INTERNAL_KEY_PREFIX;
@@ -29,7 +31,16 @@ pub(super) async fn serve<S: Sql, K: Kek>(
         return Err(Code::BadRequest);
     }
     let input: wire::Presign = wire::parse_request(&admitted.body)?;
-    if !storable_key(&input.key) || matches!(input.key.as_str(), "." | "..") {
+    if input.op.writes() {
+        admitted
+            .require(Scope::ObjectsPresignWrite)
+            .map_err(|_| Code::InsufficientScope)?;
+    }
+    if input
+        .key
+        .as_deref()
+        .is_some_and(|key| !storable_key(key) || matches!(key, "." | ".."))
+    {
         return Err(Code::BadRequest);
     }
 
@@ -48,7 +59,21 @@ pub(super) async fn serve<S: Sql, K: Kek>(
     };
     let policy = s3_policy(cfg, host).map_err(|_| Code::InternalError)?;
     let bucket = owned(catalog, owner, &input.bucket_id).await?;
-    let path = object_path(&bucket.name, &input.key).map_err(|_| Code::InternalError)?;
+    let path = match &input.key {
+        Some(key) => object_path(&bucket.name, key).map_err(|_| Code::InternalError)?,
+        None => format!("/{}", bucket.name),
+    };
+    let part = input.part_number.map(|n| n.to_string()).unwrap_or_default();
+    let upload_id = input.upload_id.as_deref().unwrap_or_default();
+    let (method, subresources): (&str, &[(&str, &str)]) = match input.op {
+        PresignOp::GetObject => ("GET", &[]),
+        PresignOp::PutObject => ("PUT", &[]),
+        PresignOp::CreateMultipart => ("POST", &[("uploads", "")]),
+        PresignOp::UploadPart => ("PUT", &[("partNumber", &part), ("uploadId", upload_id)]),
+        PresignOp::CompleteMultipart => ("POST", &[("uploadId", upload_id)]),
+        PresignOp::AbortMultipart => ("DELETE", &[("uploadId", upload_id)]),
+        PresignOp::DeleteObjects => ("POST", &[("delete", "")]),
+    };
 
     let row = match from_store(catalog.internal_key(owner).await)? {
         Some(row) => row,
@@ -68,19 +93,20 @@ pub(super) async fn serve<S: Sql, K: Kek>(
         }
     };
     let akid = &row.access_key_id;
-    if from_store(catalog.grant(akid, &bucket.id).await)? != Some(Perm::Ro) {
-        match from_store(
-            catalog
-                .put_grant_if_present(akid, &bucket.id, Perm::Ro)
-                .await,
-        )? {
-            GrantPut::Applied => {}
+    // Reads need `ro` or better and writes need `rw`; a grant is only ever
+    // widened here.
+    let want = if input.op.writes() {
+        Perm::Rw
+    } else {
+        Perm::Ro
+    };
+    let have = from_store(catalog.grant(akid, &bucket.id).await)?;
+    if have != Some(Perm::Rw) && have != Some(want) {
+        match from_store(catalog.put_grant_if_present(akid, &bucket.id, want).await)? {
+            // `Narrowing`: an `rw` grant landed since the read, which is enough.
+            GrantPut::Applied | GrantPut::Narrowing => {}
             GrantPut::CrossOwner => return Err(Code::BucketNotFound),
             GrantPut::Lost => return Ok(Answer::unavailable(RETRY_AFTER_SECS)),
-            GrantPut::Narrowing => {
-                log_event("mgmt_presign_internal_rw");
-                return Err(Code::InternalError);
-            }
         }
     }
 
@@ -98,11 +124,19 @@ pub(super) async fn serve<S: Sql, K: Kek>(
             secret: &secret,
             region: &cfg.region,
         };
-        presign_get(&signing_key, host, dev_host, secs, input.expires_s, &path)
-            .map_err(|_| Code::InternalError)?
+        presign(
+            &signing_key,
+            host,
+            dev_host,
+            secs,
+            input.expires_s,
+            method,
+            &path,
+            subresources,
+        )
+        .map_err(|_| Code::InternalError)?
     };
-    if !Target::parse(&target, &policy)
-        .is_ok_and(|t| t.bucket == bucket.name && t.key.as_deref() == Some(&input.key))
+    if !Target::parse(&target, &policy).is_ok_and(|t| t.bucket == bucket.name && t.key == input.key)
     {
         log_event("mgmt_presign_selfcheck");
         return Err(Code::InternalError);
