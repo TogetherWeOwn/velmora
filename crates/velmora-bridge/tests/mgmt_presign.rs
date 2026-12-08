@@ -20,6 +20,7 @@ const TENANT: &str = "t_0000000000000001";
 const FOREIGN: &str = "t_0000000000000002";
 const CUSTOMER: &str = "s3.customer.test";
 const TOKEN: &str = "fixture-standard-0123456789abcdef0123456789";
+const CONFIRMED: &str = "fixture-confirmed-0123456789abcdef0123456789";
 const FILE: &str = "space +雪/x/../y//";
 
 fn config_with_customer() -> config::BridgeConfig {
@@ -45,12 +46,21 @@ async fn mgmt(
     payload: Option<Value>,
     switch: Option<&str>,
 ) -> Served {
+    mgmt_as(rig, TOKEN, method, target, payload, switch).await
+}
+
+async fn mgmt_as(
+    rig: &Rig,
+    token: &str,
+    method: Method,
+    target: String,
+    payload: Option<Value>,
+    switch: Option<&str>,
+) -> Served {
     let config = MgmtConfig::from_vars(|name| match name {
         gate::SWITCH => Some("on".into()),
         STANDARD_HASHES => Some(hex(&sha256(TOKEN.as_bytes()))),
-        CONFIRMED_HASHES => Some(hex(&sha256(
-            b"fixture-confirmed-0123456789abcdef0123456789",
-        ))),
+        CONFIRMED_HASHES => Some(hex(&sha256(CONFIRMED.as_bytes()))),
         _ => None,
     })
     .unwrap();
@@ -75,7 +85,7 @@ async fn mgmt(
             method,
             raw_target: target,
             headers: vec![
-                ("authorization".into(), format!("Bearer {TOKEN}")),
+                ("authorization".into(), format!("Bearer {token}")),
                 ("kofra-acting-owner-ref".into(), "owner-fixture".into()),
                 ("content-type".into(), "application/json".into()),
             ],
@@ -83,12 +93,7 @@ async fn mgmt(
         },
         rig.now(),
         &bridge.kek,
-        |event| {
-            assert!(matches!(
-                event,
-                "mgmt_presign_no_customer_host" | "mgmt_presign_internal_rw"
-            ))
-        },
+        |event| assert!(matches!(event, "mgmt_presign_no_customer_host")),
         |_| panic!("presign scheduled an idempotency sweep"),
     )
     .await
@@ -102,6 +107,23 @@ async fn issue(rig: &Rig, owner: &str, bucket: &Bucket, key: &str) -> Served {
         Some(json!({"bucket_id": bucket.id.as_str(), "key": key, "op": "GetObject", "expires_s": 900})),
         Some("true"),
     ).await
+}
+
+/// Issues the presign `fields` name for `bucket`, with `token`.
+async fn issue_as(rig: &Rig, token: &str, bucket: &Bucket, fields: Value) -> Served {
+    let mut body = json!({"bucket_id": bucket.id.as_str(), "expires_s": 900});
+    body.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    mgmt_as(
+        rig,
+        token,
+        Method::Post,
+        format!("/v1/tenants/{TENANT}/objects/presign"),
+        Some(body),
+        Some("true"),
+    )
+    .await
 }
 
 fn link(served: &Served) -> Presigned {
@@ -123,9 +145,33 @@ fn redemption(link: &Presigned) -> Req {
 }
 
 async fn redeem(rig: &Rig, link: &Presigned) -> Resp {
+    send_link(rig, link, Method::Get, &[], b"").await
+}
+
+/// The request of `link` as its holder sends it: the method of the op, and
+/// the headers and body of the holder's choosing.
+async fn send_link(
+    rig: &Rig,
+    link: &Presigned,
+    method: Method,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
+    let sends_body = method != Method::Get;
+    let mut req = Req {
+        method,
+        body: body.to_vec(),
+        ..redemption(link)
+    };
+    for (name, value) in headers {
+        req.set_header(name, value);
+    }
+    if sends_body {
+        req.set_header("content-length", &body.len().to_string());
+    }
     Resp::collect(
         ingress::front_with_bucket_cors(
-            redemption(link).into_request(),
+            req.into_request(),
             &rig.bridge,
             link.url.starts_with("https://"),
             |req| Rc::clone(&rig.bridge).handle(req),
@@ -133,6 +179,19 @@ async fn redeem(rig: &Rig, link: &Presigned) -> Resp {
         .await,
     )
     .await
+}
+
+async fn get_as(rig: &Rig, signer: &Signer, key: &str) -> Resp {
+    rig.call(signer, Method::Get, &path("files", key), &[], &[], b"")
+        .await
+}
+
+fn complete_xml(etag: &str) -> String {
+    format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+         </CompleteMultipartUpload>",
+        etag.replace('"', "&quot;")
+    )
 }
 
 async fn internal_ids(rig: &Rig, owner: &str) -> Vec<String> {
@@ -311,10 +370,13 @@ async fn only_a_presigned_get_of_an_owned_object_is_authorized() {
     .await
     .expect_error(403, "AccessDenied");
 
-    // For these cases a corrupt rw grant on the correct owner must still
-    // fail. Include multipart, which has a separate authorization path.
+    // An rw grant on the correct owner gives a signed request nothing,
+    // multipart (which has a separate authorization path) included, and a
+    // presigned GET keeps working.
     rig.grant(&id, &bucket, Perm::Rw).await;
-    assert_eq!(issue(&rig, TENANT, &bucket, "key").await.answer.status, 500);
+    redeem(&rig, &link(&issue(&rig, TENANT, &bucket, "key").await))
+        .await
+        .expect_error(404, "NoSuchKey");
     for (method, path, query) in [
         (Method::Get, path, &[][..]),
         (Method::Get, "/", &[][..]),
@@ -334,10 +396,181 @@ async fn only_a_presigned_get_of_an_owned_object_is_authorized() {
             presign_request_for_ttl(&signer, rig.now(), Method::Get, path, extra, CUSTOMER, 900);
         rig.send(req).await.expect_error(403, "AccessDenied");
     }
-    for method in [Method::Head, Method::Put, Method::Delete] {
-        let req = presign_request_for_ttl(&signer, rig.now(), method, path, &[], CUSTOMER, 900);
+    // Only the shapes the plane issues are authorized, not any request of
+    // a method that is.
+    for (method, extra) in [
+        (Method::Head, &[][..]),
+        (Method::Delete, &[][..]),
+        (Method::Get, &[("uploadId", "fixture")][..]),
+    ] {
+        let req = presign_request_for_ttl(&signer, rig.now(), method, path, extra, CUSTOMER, 900);
         rig.send(req).await.expect(403);
     }
+    let mut copy =
+        presign_request_for_ttl(&signer, rig.now(), Method::Put, path, &[], CUSTOMER, 900);
+    copy.set_header("x-amz-copy-source", "/downloads/other");
+    rig.send(copy).await.expect(403);
+}
+
+#[tokio::test]
+async fn write_urls_need_the_confirmed_token_and_widen_the_internal_grant() {
+    let rig = rig_with_selected(NoNntp, config_with_customer());
+    tenant(&rig, TENANT).await;
+    let bucket = rig.bucket_owned("files", true, TENANT).await;
+    let ops = [
+        (json!({"op": "PutObject", "key": "a/"}), "/files/a%2F?"),
+        (json!({"op": "CreateMultipart", "key": "k"}), "/files/k?"),
+        (
+            json!({"op": "UploadPart", "key": "k", "upload_id": "a+b/c", "part_number": 3}),
+            "&partNumber=3&uploadId=a%2Bb%2Fc&X-Amz-Signature=",
+        ),
+        (
+            json!({"op": "CompleteMultipart", "key": "k", "upload_id": "u1"}),
+            "&uploadId=u1&X-Amz-Signature=",
+        ),
+        (
+            json!({"op": "AbortMultipart", "key": "k", "upload_id": "u1"}),
+            "&uploadId=u1&X-Amz-Signature=",
+        ),
+        (json!({"op": "DeleteObjects"}), "/files?"),
+    ];
+    for (fields, _) in &ops {
+        let refused = issue_as(&rig, TOKEN, &bucket, fields.clone()).await.answer;
+        assert_eq!((refused.status, refused.code), (403, "insufficient_scope"));
+    }
+    assert!(internal_ids(&rig, TENANT).await.is_empty());
+
+    let mut urls = Vec::new();
+    for (fields, shape) in &ops {
+        let issued = link(&issue_as(&rig, CONFIRMED, &bucket, fields.clone()).await);
+        assert!(issued.url.contains(shape), "{}", issued.url);
+        urls.push(issued.url);
+    }
+    assert!(urls[1].contains("&uploads&X-Amz-Signature="));
+    assert!(urls[5].contains("&delete&X-Amz-Signature="));
+    let [key]: [String; 1] = internal_ids(&rig, TENANT).await.try_into().unwrap();
+    assert_eq!(
+        rig.bridge.catalog.grant(&key, &bucket.id).await.unwrap(),
+        Some(Perm::Rw)
+    );
+    // A download needs ro or better and never narrows the grant.
+    let get = link(&issue(&rig, TENANT, &bucket, "k").await);
+    redeem(&rig, &get).await.expect_error(404, "NoSuchKey");
+    assert_eq!(
+        rig.bridge.catalog.grant(&key, &bucket.id).await.unwrap(),
+        Some(Perm::Rw)
+    );
+}
+
+#[tokio::test]
+async fn presigned_writes_run_against_the_s3_front_door() {
+    use base64::Engine;
+    let mut cfg = config_with_customer();
+    cfg.max_put_bytes = 1024;
+    let rig = rig_with_selected(NoNntp, cfg);
+    tenant(&rig, TENANT).await;
+    let bucket = rig.bucket_owned("files", true, TENANT).await;
+    let reader = rig
+        .key_of("AKVLREADER", secret(), KeyStatus::Active, TENANT)
+        .await;
+    rig.grant(&reader.akid, &bucket, Perm::Ro).await;
+    let write = |fields: Value| async { link(&issue_as(&rig, CONFIRMED, &bucket, fields).await) };
+    let read = |key: &'static str| get_as(&rig, &reader, key);
+    let once = [("if-none-match", "*")];
+
+    // A folder marker, and a name that is taken.
+    let marker = write(json!({"op": "PutObject", "key": "docs/"})).await;
+    send_link(&rig, &marker, Method::Put, &once, b"")
+        .await
+        .expect(200);
+    let again = write(json!({"op": "PutObject", "key": "docs/"})).await;
+    send_link(&rig, &again, Method::Put, &once, b"")
+        .await
+        .expect_error(412, "PreconditionFailed");
+    read("docs/").await.expect(200);
+
+    let put = write(json!({"op": "PutObject", "key": "docs/a b.txt"})).await;
+    let headers = [("content-type", "text/plain"), ("if-none-match", "*")];
+    send_link(&rig, &put, Method::Put, &headers, b"hello")
+        .await
+        .expect(200);
+    let got = read("docs/a b.txt").await;
+    assert_eq!(
+        (got.expect(200).body.as_slice(), got.header("content-type")),
+        (&b"hello"[..], Some("text/plain"))
+    );
+
+    // A body over the limit is refused unread, as it is for any caller.
+    let big = [0; 1025];
+    send_link(&rig, &put, Method::Put, &[], &big)
+        .await
+        .expect_error(400, "EntityTooLarge");
+
+    // Multipart: create, part, complete on a free name and refused on a taken one.
+    let create = write(json!({"op": "CreateMultipart", "key": "big.bin"})).await;
+    let created = send_link(&rig, &create, Method::Post, &[], b"").await;
+    let id = created.expect(200).values("UploadId").remove(0);
+    let part = |n| json!({"op": "UploadPart", "key": "big.bin", "upload_id": id, "part_number": n});
+    let part_link = write(part(1)).await;
+    send_link(&rig, &part_link, Method::Put, &[], &big)
+        .await
+        .expect_error(400, "EntityTooLarge");
+    let uploaded = send_link(&rig, &part_link, Method::Put, &[], b"world").await;
+    let etag = uploaded.expect(200).header("etag").unwrap().to_string();
+    let xml = complete_xml(&etag);
+    let complete =
+        write(json!({"op": "CompleteMultipart", "key": "big.bin", "upload_id": id})).await;
+    send_link(&rig, &complete, Method::Post, &once, xml.as_bytes())
+        .await
+        .expect(200);
+    assert_eq!(read("big.bin").await.expect(200).body, b"world");
+
+    let create = write(json!({"op": "CreateMultipart", "key": "docs/a b.txt"})).await;
+    let id = send_link(&rig, &create, Method::Post, &[], b"")
+        .await
+        .expect(200)
+        .values("UploadId")
+        .remove(0);
+    let part_link = write(
+        json!({"op": "UploadPart", "key": "docs/a b.txt", "upload_id": id, "part_number": 1}),
+    )
+    .await;
+    let etag = send_link(&rig, &part_link, Method::Put, &[], b"x")
+        .await
+        .expect(200)
+        .header("etag")
+        .unwrap()
+        .to_string();
+    let xml = complete_xml(&etag);
+    let complete =
+        write(json!({"op": "CompleteMultipart", "key": "docs/a b.txt", "upload_id": id})).await;
+    send_link(&rig, &complete, Method::Post, &once, xml.as_bytes())
+        .await
+        .expect_error(412, "PreconditionFailed");
+    let abort =
+        write(json!({"op": "AbortMultipart", "key": "docs/a b.txt", "upload_id": id})).await;
+    send_link(&rig, &abort, Method::Delete, &[], b"")
+        .await
+        .expect(204);
+    send_link(&rig, &complete, Method::Post, &[], xml.as_bytes())
+        .await
+        .expect_error(404, "NoSuchUpload");
+
+    // DeleteObjects names its keys in a body that carries its checksum.
+    let body = "<Delete><Object><Key>docs/a b.txt</Key></Object><Object><Key>big.bin</Key></Object></Delete>";
+    let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(body).0);
+    let delete = write(json!({"op": "DeleteObjects"})).await;
+    send_link(
+        &rig,
+        &delete,
+        Method::Post,
+        &[("content-md5", &md5)],
+        body.as_bytes(),
+    )
+    .await
+    .expect(200);
+    read("docs/a b.txt").await.expect_error(404, "NoSuchKey");
+    read("big.bin").await.expect_error(404, "NoSuchKey");
 }
 
 #[tokio::test]

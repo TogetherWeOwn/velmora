@@ -15,14 +15,14 @@
 //! | GET, PATCH, DELETE | `/v1/tenants/{t}/keys/{k}` | read, update, revoke | `tenants:read`, `keys:write`, `keys:write` |
 //! | GET | `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/days`, `/v1/tenants/{t}/usage/buckets` | usage | `usage:read` |
 //! | POST | `/v1/tenants/{t}/objects/list` | `objects.list` | `objects:list` |
-//! | POST | `/v1/tenants/{t}/objects/presign` | `objects.presign` | `objects:presign_read` |
+//! | POST | `/v1/tenants/{t}/objects/presign` | `objects.presign` | `objects:presign_read`; `objects:presign_write` (confirmed) for a write op |
 //!
 //! The readiness route is private operator tooling on the named entry point.
 //! It stays outside the client contract.
 //!
 //! The scope here is the **least** a call needs. Where the body asks for
 //! more (a key that can write: `keys:write_rw`; a widening: `principals:write`;
-//! a presigned PUT: `objects:presign_write`), the call's handler asks for
+//! a presigned write: `objects:presign_write`), the call's handler asks for
 //! the wider scope after it has read the body.
 //!
 //! **Not served.** A method and path of the contract's `NOT_SERVED` list

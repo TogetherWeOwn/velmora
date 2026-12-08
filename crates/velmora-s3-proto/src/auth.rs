@@ -251,9 +251,17 @@ pub fn verify(
     // semantic header stays signed, and so do both under a header
     // signature or on any other method.
     let unsigned_range_ok = presigned && matches!(method, "GET" | "HEAD");
+    // A presigned PUT or POST is signed before its body is known, and its
+    // holder is the one who sends it. A checksum of what it sends, its
+    // content type and a condition that only refuses the write widen
+    // nothing, so they may be unsigned.
+    let unsigned_write_ok = presigned && matches!(method, "PUT" | "POST");
     let range_signed = names.contains(&"range");
     for (key, _) in headers.iter() {
         if unsigned_range_ok && (key == "range" || (key == "if-range" && !range_signed)) {
+            continue;
+        }
+        if unsigned_write_ok && matches!(key, "content-md5" | "content-type" | "if-none-match") {
             continue;
         }
         // The content SHA is itself canonical request input. All other semantic

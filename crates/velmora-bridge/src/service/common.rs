@@ -534,8 +534,10 @@ fn signed_by_verified<K: Kek>(
     })
 }
 
-/// Internal keys can only authorize a presigned GET of one object.
-fn internal_key_request(method: &str, target: &Target) -> bool {
+/// Internal keys authorize only what the management plane presigns: a GET
+/// or PUT of one object, and the calls of a multipart upload of one
+/// object or a `DeleteObjects` of a bucket.
+pub(super) fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
         b"X-Amz-Algorithm",
         b"X-Amz-Credential",
@@ -546,12 +548,23 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
     ];
     let query = target.query();
     // The verifier has already rejected duplicate names.
-    method == "GET"
-        && target.key.as_ref().is_some_and(|k| !k.is_empty())
-        && query.len() == PARAMS.len()
-        && query
-            .iter()
-            .all(|(name, _)| PARAMS.contains(&name.as_slice()))
+    let mut extra: Vec<&[u8]> = query
+        .iter()
+        .map(|(name, _)| name.as_slice())
+        .filter(|name| !PARAMS.contains(name))
+        .collect();
+    extra.sort();
+    let on_object = target.key.as_ref().is_some_and(|k| !k.is_empty());
+    let shape = matches!(
+        (method, on_object, extra.as_slice()),
+        ("GET" | "PUT", true, [])
+            | ("POST", true, [b"uploads"])
+            | ("PUT", true, [b"partNumber", b"uploadId"])
+            | ("POST" | "DELETE", true, [b"uploadId"])
+            | ("POST", false, [b"delete"])
+    );
+    shape
+        && query.len() == PARAMS.len() + extra.len()
         && query
             .iter()
             .find(|(name, _)| name == b"X-Amz-Expires")
