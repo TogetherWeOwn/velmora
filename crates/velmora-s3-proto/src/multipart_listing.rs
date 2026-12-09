@@ -152,6 +152,16 @@ impl ListUploads {
         self.max_uploads > 0 && self.entries.len() <= self.max_uploads as usize
     }
 
+    /// A flat listing needs only the requested page and one lookahead.
+    /// Grouped listings use a fixed batch because many rows can fold into one entry.
+    pub fn scan_limit(&self, grouped_batch: u32) -> u32 {
+        if self.delimiter.is_empty() {
+            self.max_uploads + 1
+        } else {
+            grouped_batch
+        }
+    }
+
     pub fn push(&mut self, row: UploadEntry) -> Result<()> {
         let in_order = match self.after() {
             None => true,

@@ -637,6 +637,81 @@ async fn list_uploads(rig: &Rig, signer: &Signer, bucket: &str, query: &[(&str, 
         .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn flat_list_multipart_uploads_fetches_at_most_one_extra_row() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let sql = &rig.bridge.catalog.sql;
+    // Every upload uses the same key, so resuming needs the upload-id marker.
+    sql.inner
+        .fixture_exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1001 UNION ALL SELECT i+1 FROM n WHERE i < 3000) \
+             INSERT INTO uploads (id,bucket_id,key,content_json,user_meta_json,state,initiated_at) \
+             SELECT '0000000000000000000000000000' || CAST(i AS TEXT), \
+                    ?1, 'folder/a', '{}', '{}', 'open', 0 FROM n",
+            &[SqlValue::Text(bucket.id.as_str().to_owned())],
+        )
+        .await
+        .unwrap();
+
+    let list = async |query: &[(&str, &str)]| {
+        let trips_before = rig.round_trips();
+        let rows_before = sql.upload_listing_rows.get();
+        let resp = list_uploads(&rig, &signer, BUCKET, query).await;
+        resp.expect(200);
+        let trips = rig.round_trips() - trips_before;
+        let rows = sql.upload_listing_rows.get() - rows_before;
+        eprintln!(
+            "{query:?}: {trips} catalogue trips, {rows} listing rows, {:x}",
+            md5::compute(&resp.body)
+        );
+        (resp, trips, rows)
+    };
+
+    let zero = [("max-uploads", "0")];
+    let (empty, auth_trips, rows) = list(&zero[..]).await;
+    assert_eq!(rows, 0);
+    assert!(empty.values("UploadId").is_empty());
+    assert_eq!(empty.values("IsTruncated"), ["false"]);
+
+    let one = [("max-uploads", "1")];
+    let (first, trips, rows) = list(&one[..]).await;
+    assert_eq!((trips - auth_trips, rows), (1, 2));
+    assert_eq!(
+        first.values("UploadId"),
+        ["00000000000000000000000000001001"]
+    );
+    assert_eq!(first.values("NextUploadIdMarker"), first.values("UploadId"));
+    assert_eq!(first.values("IsTruncated"), ["true"]);
+
+    let (full, trips, rows) = list(&[]).await;
+    assert_eq!((trips - auth_trips, rows), (1, 1001));
+    let delivered = full.values("UploadId");
+    assert_eq!(delivered.len(), 1000);
+    assert_eq!(full.values("IsTruncated"), ["true"]);
+    assert_eq!(full.values("NextKeyMarker"), ["folder/a"]);
+    assert_eq!(full.values("NextUploadIdMarker"), delivered[999..]);
+
+    let resume = [
+        ("key-marker", "folder/a"),
+        ("upload-id-marker", delivered[999].as_str()),
+    ];
+    let (last, trips, rows) = list(&resume[..]).await;
+    assert_eq!((trips - auth_trips, rows), (1, 1000));
+    let delivered = last.values("UploadId");
+    assert_eq!(delivered.len(), 1000);
+    assert_eq!(delivered[0], "00000000000000000000000000002001");
+    assert_eq!(last.values("IsTruncated"), ["false"]);
+
+    let delimiter = [("delimiter", "/"), ("max-uploads", "1")];
+    let (grouped, _, _) = list(&delimiter[..]).await;
+    assert!(grouped.values("UploadId").is_empty());
+    assert!(grouped
+        .text()
+        .contains("<CommonPrefixes><Prefix>folder/</Prefix></CommonPrefixes>"));
+    assert_eq!(grouped.values("IsTruncated"), ["false"]);
+}
+
 async fn list_parts(
     rig: &Rig,
     signer: &Signer,

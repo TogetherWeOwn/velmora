@@ -691,6 +691,7 @@ impl BlobStore for Blobs {
 pub struct FailSql {
     pub inner: TestSql,
     pub cors_queries: Cell<u32>,
+    pub upload_listing_rows: Cell<usize>,
     pub fail_writes: Cell<bool>,
     pub frozen: Cell<bool>,
     pub frozen_write_attempts: Cell<u32>,
@@ -877,7 +878,12 @@ impl Sql for FailSql {
                 self.stall_query_matching.set(Some((text, pass - 1)));
             }
         }
-        call.await
+        let rows = call.await?;
+        if sql.starts_with("SELECT key, id, initiated_at FROM uploads") {
+            self.upload_listing_rows
+                .set(self.upload_listing_rows.get() + rows.len());
+        }
+        Ok(rows)
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.round_trips.set(self.round_trips.get() + 1);
@@ -1104,6 +1110,7 @@ fn rig_on<N: NntpConnector + 'static>(
         trip: trip.clone(),
         inner: db,
         cors_queries: Cell::new(0),
+        upload_listing_rows: Cell::new(0),
         fail_writes: Cell::new(false),
         frozen: Cell::new(false),
         frozen_write_attempts: Cell::new(0),
