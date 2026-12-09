@@ -399,11 +399,38 @@ struct Authed {
     bucket: Bucket,
     /// Decoded object key.
     key: String,
+    /// The status of the upload the request names, read with its
+    /// authority when the request asked for it ([`Catalog::part_authority`]):
+    /// `Some(None)` is an upload that is not there.
+    upload_status: Option<Option<(UploadState, bool)>>,
 }
 
+/// [`authenticate`] of a request that does not read an upload's status
+/// with its authority.
 async fn authenticate<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
+    observed: &mut RequestObservation,
+) -> Outcome<Authed>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    authenticate_asking(bridge, req, false, observed).await
+}
+
+/// Authenticates a multipart request. With `with_status` the status of
+/// the upload it names is read in the same catalogue statement as the
+/// authority and kept in [`Authed::upload_status`]; like the replay flag,
+/// it is used only once the signature has verified.
+async fn authenticate_asking<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    with_status: bool,
     observed: &mut RequestObservation,
 ) -> Outcome<Authed>
 where
@@ -443,6 +470,7 @@ where
     let mut authority = OneKey::default();
     let mut bucket = None;
     let mut replaying = None;
+    let mut upload_status = None;
     // The entry point admits one kind of key (`crate::entry`): a key of
     // the other kind is looked up as if it did not exist.
     let entry = crate::entry::Entry::of(&req.headers);
@@ -450,11 +478,27 @@ where
         // Unknown and disabled keys look the same: no credential. The key,
         // the bucket, the grant and the replay flag are one catalogue
         // read; the flag is judged once the request is.
-        let (found, flag) = bridge
-            .catalog
-            .write_authority(&akid, &target.bucket)
-            .await
-            .inspect_err(observed.on_error(Stage::Auth))?;
+        let asked = target
+            .key
+            .as_deref()
+            .filter(|key| with_status && !key.is_empty())
+            .zip(upload_id(&target).ok());
+        let (found, flag) = match asked {
+            Some((key, id)) => {
+                let (found, flag, status) = bridge
+                    .catalog
+                    .part_authority(&akid, &target.bucket, key, &id)
+                    .await
+                    .inspect_err(observed.on_error(Stage::Auth))?;
+                upload_status = Some(status);
+                (found, flag)
+            }
+            None => bridge
+                .catalog
+                .write_authority(&akid, &target.bucket)
+                .await
+                .inspect_err(observed.on_error(Stage::Auth))?,
+        };
         replaying = Some(flag);
         if let Some(row) = found
             .key
@@ -529,6 +573,7 @@ where
         verified,
         bucket,
         key,
+        upload_status,
     })
 }
 
@@ -771,7 +816,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let a = authenticate(bridge, &req, observed).await?;
+    let a = authenticate_asking(bridge, &req, true, observed).await?;
     refuse_conditional(&a.headers)?;
     // UploadPartCopy is this request with a source header and no body.
     let copy = a.headers.get("x-amz-copy-source").is_some();
@@ -788,14 +833,16 @@ where
     // Refuse an unknown or closed upload before the body is read or
     // anything is stored. The guarded batch below decides for real.
     // The state alone: reading the parts here would cost a row per part
-    // already uploaded, on every part.
-    let Some((UploadState::Open, sha256_composite)) =
-        bridge
+    // already uploaded, on every part. It came with the authority.
+    let status = match a.upload_status {
+        Some(status) => status,
+        None => bridge
             .catalog
             .upload_status(&target)
             .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
-    else {
+            .inspect_err(observed.on_error(Stage::Lookup))?,
+    };
+    let Some((UploadState::Open, sha256_composite)) = status else {
         return Err(ErrorCode::NoSuchUpload.into());
     };
 

@@ -215,8 +215,10 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
+    // The upload's state is read with the authority of an UploadPart, so a
+    // failed read of it is the failure of the authentication statement.
     *sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
-    observed(&rig, part(), "PUT", 500, &["lookup", "unknown"])
+    observed(&rig, part(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
