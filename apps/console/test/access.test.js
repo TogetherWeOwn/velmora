@@ -181,3 +181,41 @@ test("an abandoned (hung) certs fetch does not lock everyone out for a minute", 
   assert.equal(claims.email, EMAIL);
   assert.equal(calls, 2);
 });
+
+const SMOKE_ID = "0123456789abcdef.access";
+const smokeVerifier = (ids = [SMOKE_ID]) => verifier({ smokeClientIds: ids });
+
+test("a configured service token passes as a smoke caller without an email", async () => {
+  const claims = await smokeVerifier()(await issuer.token({ email: undefined, common_name: SMOKE_ID, type: "app" }));
+  assert.equal(claims.smokeToken, true);
+});
+
+test("a human token is never a smoke caller, even if it carries a common_name", async () => {
+  const claims = await smokeVerifier()(await issuer.token({ common_name: SMOKE_ID, smokeToken: true }));
+  assert.equal(claims.smokeToken, false);
+});
+
+test("a service token that is not configured is refused", async () => {
+  const token = await issuer.token({ email: undefined, common_name: SMOKE_ID });
+  await denied(verifier()(token), "email");
+  await denied(smokeVerifier(["ffffffffffffffff.access"])(token), "email");
+  await denied(smokeVerifier(["short"])(token), "email");
+  await denied(smokeVerifier()(await issuer.token({ email: undefined, common_name: undefined })), "email");
+});
+
+test("a service token with a disallowed email is refused, not treated as a smoke caller", async () => {
+  await denied(smokeVerifier()(await issuer.token({ email: "someone@example.com", common_name: SMOKE_ID })), "email");
+});
+
+test("a service token still needs a valid signature, audience and expiry", async () => {
+  const claims = { email: undefined, common_name: SMOKE_ID };
+  await denied(smokeVerifier()(await issuer.token({ ...claims, aud: ["b".repeat(64)] })), "aud");
+  await denied(smokeVerifier()(await issuer.token({ ...claims, exp: NOW / 1000 - 120 })), "expired");
+  await denied(smokeVerifier()(await (await makeIssuer("k1")).token(claims)), "signature");
+});
+
+test("an email-less token that is not an app service token is refused even with a matching common_name", async () => {
+  for (const type of [undefined, "mtls", "user"]) {
+    await denied(smokeVerifier()(await issuer.token({ email: undefined, common_name: SMOKE_ID, type })), "email");
+  }
+});
