@@ -1024,13 +1024,14 @@ fn tombstones(rig: &Rig) -> usize {
 }
 
 /// Configures `Enabled` on `bucket`, as another request does, just before
-/// this request's next read of the key's newest id: after it read the
-/// bucket's status and before its batch.
-fn enable_before_newest_id(rig: &Rig, bucket: &Bucket) {
-    enable_before(rig, bucket, "UNION ALL SELECT max(id) FROM generations");
+/// this request raises the key's floor for its tombstone: after it read
+/// the bucket's status (with the key's ids) and before its batch.
+fn enable_before_tombstone(rig: &Rig, bucket: &Bucket) {
+    enable_before(rig, bucket, "INSERT INTO key_floors");
 }
 
-/// As [`enable_before_newest_id`], before the next read containing `read`.
+/// As [`enable_before_tombstone`], before the next statement containing
+/// `read`.
 fn enable_before(rig: &Rig, bucket: &Bucket, read: &'static str) {
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         read,
@@ -1340,7 +1341,7 @@ async fn a_refused_unversioned_delete_keeps_its_record() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     let resp = delete(&rig, &signer, "k", &[]).await;
     assert_eq!(resp.code(), "SlowDown");
     assert_eq!(rig.count("bucket_versioning"), 1);
@@ -1358,7 +1359,7 @@ async fn a_refused_conditional_delete_keeps_its_record() {
         .header("etag")
         .unwrap()
         .to_owned();
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     let resp = rig
         .call(
             &signer,
@@ -1401,7 +1402,7 @@ async fn replaying_the_same_records_twice_lists_the_same() {
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
     put(&rig, &signer, "j", b"jay").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     assert_eq!(delete(&rig, &signer, "k", &[]).await.code(), "SlowDown");
     let j_marker = delete(&rig, &signer, "j", &[]).await;
     j_marker.expect(204);
