@@ -331,12 +331,9 @@ enum TenantScope {
     Managed(MeterTenant),
 }
 
-/// The bucket of the internal customer-experience probe (a scheduled
-/// signed GET and HEAD from a runner in eastern North America). Bucket
-/// names are unique, and a request counts as the probe only after its key
-/// verified (a request that fails authentication stays a tenant point), so
-/// a tenant cannot mark traffic of its own: the bucket is not theirs.
-/// Any verified method on this bucket is marked, not only GET and HEAD.
+/// Bucket of the internal CX probe (scheduled GET and HEAD from eastern North
+/// America). A request is marked only after its key verified, so a failed
+/// authentication stays a tenant point; any verified method on it is marked.
 pub const PROBE_BUCKET: &str = "velmora-cx-probe";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
