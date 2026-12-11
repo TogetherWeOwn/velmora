@@ -1,21 +1,9 @@
-//! `impl BlobStore` over an R2 bucket.
-//!
-//! `put` stores the custom metadata (`bucket`, `extent`, `cipher-sha256`
-//! in hex) and asks R2 to check the body against `cipher_sha256`, so a
-//! corrupted upload is refused rather than stored. A ranged `get` returns
-//! exactly the span or fails. Errors carry the operation class only.
-//!
 //! `put_stream` hands R2 a stream of a fixed length, so the blob is not
 //! held in memory. R2 stores nothing when the stream fails or ends at
 //! another length. It cannot be given a digest before the bytes exist,
 //! so the answer carries the size and the MD5 R2 reports (the etag of an
 //! object written by one put) and the caller compares them with what it
 //! sent. The custom metadata of such a blob has no `cipher-sha256`.
-//!
-//! Dev only: `DEV_TOMBSTONE_PUT_DELAY_MS` makes every put of a tombstone
-//! record to the safety store wait that long first (a slow store), so the
-//! local acceptance run can make a DeleteObjects outlast a client's read
-//! timeout. Outside `ENVIRONMENT=dev` the variable is ignored.
 
 use std::collections::HashMap;
 
@@ -39,25 +27,18 @@ use worker::{Bucket, Conditional, FixedLengthStream, Range};
 /// R2 range offsets travel as JS numbers (workers-rs panics above this).
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
 
-/// The most a `get` reserves up front; a larger body grows as it arrives.
 const MAX_PRESIZE: u64 = 32 * 1024 * 1024;
 
 pub struct R2Blobs {
     bucket: Bucket,
     tier: Tier,
-    /// Dev only: the wait before a tombstone put, in milliseconds.
     tombstone_delay_ms: u32,
 }
 
-/// Name of the dev-only tombstone put delay variable.
 pub const DEV_TOMBSTONE_PUT_DELAY_MS: &str = "DEV_TOMBSTONE_PUT_DELAY_MS";
 
-/// Most a tombstone put may be held back.
 const MAX_TOMBSTONE_DELAY_MS: u32 = 60_000;
 
-/// `dev` is the validated environment. Outside dev the value is never
-/// read (0). In dev, absent or empty is 0, and anything other than an
-/// integer up to [`MAX_TOMBSTONE_DELAY_MS`] is refused.
 pub fn tombstone_delay_from_var(dev: bool, raw: Option<&str>) -> std::result::Result<u32, String> {
     if !dev {
         return Ok(0);
@@ -81,7 +62,6 @@ impl R2Blobs {
         }
     }
 
-    /// Dev only (see the module docs).
     pub fn with_tombstone_delay(mut self, ms: u32) -> Self {
         self.tombstone_delay_ms = ms;
         self
@@ -97,10 +77,6 @@ impl R2Blobs {
     }
 }
 
-/// `r2: <op> failed[: <class>][ (<code>)]`. Of R2's message only a class
-/// from a fixed list and the code it ends with are kept (R2 ends its
-/// errors with one, e.g. `(10001)`), for the request log
-/// (`velmora_bridge::metrics::Fault`); never the text itself.
 fn blob_err(op: &'static str) -> impl Fn(worker::Error) -> BridgeError {
     move |e| BridgeError::Blob(format!("r2: {op} failed{}", r2_detail(&e.to_string())))
 }
@@ -151,7 +127,6 @@ fn stream_metadata(meta: &StreamMeta<'_>) -> HashMap<String, String> {
     ])
 }
 
-/// The MD5 an etag names: exactly 32 hex digits, or nothing.
 fn etag_md5(etag: &str) -> Option<[u8; 16]> {
     let raw = etag.as_bytes();
     if raw.len() != 32 {
@@ -166,7 +141,6 @@ fn etag_md5(etag: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The R2 range for a non-empty span; refuses offsets R2 cannot address.
 fn r2_range(span: ByteSpan) -> Result<Range> {
     if span
         .start
@@ -181,7 +155,6 @@ fn r2_range(span: ByteSpan) -> Result<Range> {
     })
 }
 
-/// An empty span is valid up to and including the end of the object.
 fn empty_span(span: ByteSpan, size: u64) -> Result<Vec<u8>> {
     if span.start > size {
         return Err(BridgeError::Blob("r2: range past end".into()));
@@ -189,29 +162,17 @@ fn empty_span(span: ByteSpan, size: u64) -> Result<Vec<u8>> {
     Ok(Vec::new())
 }
 
-/// Why a body read failed.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum BodyError {
-    /// The body ended before the expected length.
     Short,
-    /// The body went on past the expected length.
     Long,
-    /// The runtime failed the read.
     Read,
 }
 
-/// Plain reads of a body: `Ok(0)` is its end. A read never returns more
-/// than `dst.len()` bytes, and is never asked for 0.
 trait BodyReads {
     async fn read(&mut self, dst: &mut [u8]) -> std::result::Result<usize, BodyError>;
 }
 
-/// Reads a body of exactly `expected` bytes into one buffer of that size.
-///
-/// The buffer is reserved up to [`MAX_PRESIZE`] ahead of what has arrived,
-/// so a larger body grows as it arrives. Each read lands in place: no chunk
-/// is held twice. The buffer has room for one byte past `expected`, so a
-/// longer body shows itself without being read further.
 async fn fill_body<R: BodyReads>(
     reads: &mut R,
     expected: u64,
@@ -224,13 +185,10 @@ async fn fill_body_with_capacity<R: BodyReads>(
     expected: u64,
     exact_capacity: bool,
 ) -> std::result::Result<Vec<u8>, BodyError> {
-    // Only a 32-bit target refuses here, and no extent comes near 4 GiB.
     let room = usize::try_from(expected)
         .ok()
         .and_then(|e| e.checked_add(1))
         .ok_or(BodyError::Read)?;
-    // A speculative caller already budgeted this capacity; do not let
-    // geometric Vec growth exceed it.
     let mut bytes = if exact_capacity {
         Vec::with_capacity(room)
     } else {
@@ -256,9 +214,6 @@ async fn fill_body_with_capacity<R: BodyReads>(
     Ok(bytes)
 }
 
-/// Largest single read asked of R2, and so the most the runtime buffer
-/// holds. The reader fills at most this much before handing the
-/// buffer back to Wasm.
 const MAX_READ: u64 = 256 * 1024;
 
 /// A body read with a BYOB reader into one runtime buffer that every read
@@ -267,15 +222,12 @@ const MAX_READ: u64 = 256 * 1024;
 /// reads copy once, directly into their place in the body.
 struct ByobReads {
     reader: ByobReader,
-    /// The runtime buffer; a read transfers it and hands it back.
     buffer: Option<ArrayBuffer>,
 }
 
 #[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
 extern "C" {
-    /// A `ReadableStream` of bytes.
     type ByteBody;
-    /// A `ReadableStreamBYOBReader`.
     type ByobReader;
     #[wasm_bindgen(method, catch, js_name = getReader)]
     fn byob_reader(this: &ByteBody, options: &Object) -> std::result::Result<ByobReader, JsValue>;
@@ -285,7 +237,6 @@ extern "C" {
         min_bytes: u32,
         view: &Uint8Array,
     ) -> std::result::Result<Promise, JsValue>;
-    /// What a read resolves to.
     type ReadResult;
     #[wasm_bindgen(method, getter)]
     fn done(this: &ReadResult) -> bool;
@@ -294,10 +245,6 @@ extern "C" {
 }
 
 impl ByobReads {
-    /// `None` when the stream has no BYOB reader (it is not a byte
-    /// stream). R2 bodies are byte streams, so `get` then fails closed.
-    /// The buffer is no larger than the body needs (`expected` plus the
-    /// spare byte), so a small range holds a small buffer.
     fn new(stream: &ReadableStream, expected: u64) -> Option<Self> {
         let options = Object::new();
         Reflect::set(&options, &"mode".into(), &"byob".into()).ok()?;
@@ -315,7 +262,6 @@ impl ByobReads {
 
 impl BodyReads for ByobReads {
     async fn read(&mut self, dst: &mut [u8]) -> std::result::Result<usize, BodyError> {
-        // The buffer is gone only after a read that failed or ended.
         let buffer = self.buffer.take().ok_or(BodyError::Read)?;
         let want = buffer.byte_length().min(dst.len() as u32);
         let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, want);
@@ -481,8 +427,6 @@ impl BlobStore for R2Blobs {
         body: ByteStream,
         meta: &StreamMeta<'_>,
     ) -> Result<PutReceipt> {
-        // The cause of a failed piece stays with the caller; R2 only has
-        // to see that the stream failed.
         let pieces = body.map(|piece| piece.map_err(|_| worker::Error::from("stream failed")));
         record(self.tier, Operation::Put);
         let object = self
@@ -577,9 +521,6 @@ impl BlobStore for R2Blobs {
         Ok(object.map(|o| o.size()))
     }
 
-    /// The SHA-256 R2 checked the body against at a `put` (the digest
-    /// `put` hands it), from the object's checksums. A blob written by
-    /// `put_stream` has none.
     async fn head_identity(&self, key: &str) -> Result<Option<BlobIdentity>> {
         record(self.tier, Operation::Head);
         let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
@@ -630,11 +571,6 @@ impl BlobStore for R2Blobs {
         Ok(keys)
     }
 
-    /// Sizes and MD5s from the listing itself, with no read per key:
-    /// R2's etag of an object written by one put is the MD5 of its
-    /// bytes. As in the default, only an empty answer is the end: a
-    /// limit of 0 is read as 1, and a page that says "more" and gives
-    /// no cursor is an error.
     async fn list_entries(
         &self,
         prefix: &str,
@@ -693,7 +629,6 @@ mod tests {
             err("put: The specified object name is not valid. (10020)"),
             "r2: put failed (10020)"
         );
-        // Text that is not R2's code is dropped, whatever it holds.
         assert_eq!(err("put: photos/2024 (secret)"), "r2: put failed");
         assert_eq!(err("put: (1234567)"), "r2: put failed");
         for text in [
@@ -774,8 +709,6 @@ mod tests {
         .is_err());
     }
 
-    /// Reads from a script: each step is how many bytes the next read
-    /// gives at most (or a failure), out of `body`.
     struct Scripted {
         body: Vec<u8>,
         at: usize,
@@ -857,7 +790,6 @@ mod tests {
             run(fill_body(&mut scripted(100, failing), 100)),
             Err(BodyError::Read)
         );
-        // A body that fails at its end is not taken as complete.
         let failing_end = vec![Some(100), None];
         assert_eq!(
             run(fill_body(&mut scripted(100, failing_end), 100)),

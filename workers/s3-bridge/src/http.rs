@@ -1,9 +1,3 @@
-//! `worker::Request` -> `S3Request`, `S3Response` -> `worker::Response`.
-//!
-//! The raw target comes from `req.inner().url()` only, cut by
-//! `ingress::origin_form`. `Request::url()` parses through `url::Url`, which
-//! resolves dot segments and rewrites backslashes, so it would verify a
-//! different key than the client signed; clippy bans it in this crate.
 //! Header values pass through untouched, with one exception: an
 //! `Accept-Encoding` the edge rewrote is replaced by the client's own value
 //! from `request.cf.clientAcceptEncoding` (`ingress::restore_accept_encoding`),
@@ -16,14 +10,11 @@ use velmora_bridge::ingress::{self, IngressError};
 use velmora_bridge::{Body, BridgeError, Method, RespBody, S3Request, S3Response};
 use worker::{EncodeBody, FixedLengthStream, Headers, Request, Response, ResponseBody};
 
-/// One request as the bridge sees it, plus what the edge knows about it.
 pub struct Incoming {
     pub req: S3Request,
-    /// From the runtime's own URL scheme, never a forwarded header.
     pub https: bool,
 }
 
-/// Builds the `S3Request` without touching the body.
 pub fn to_s3_request(mut req: Request) -> Result<Incoming, IngressError> {
     let url = req.inner().url();
     let raw_target = ingress::origin_form(&url)?.to_string();
@@ -42,7 +33,6 @@ pub fn to_s3_request(mut req: Request) -> Result<Incoming, IngressError> {
         let (declared_len, read_len) = body_lengths(&method, &headers);
         let stream: velmora_bridge::ByteStream = match ByobReads::new(&raw, read_len) {
             Some(reads) => Box::pin(pieces(reads)),
-            // Not a byte stream: the runtime's default reader.
             None => Box::pin(
                 req.stream()
                     .map_err(|_| IngressError::Internal)?
@@ -76,13 +66,8 @@ pub fn to_s3_request(mut req: Request) -> Result<Incoming, IngressError> {
 const BODY_READ: u32 = velmora::media::PLAIN_CHUNK_SIZE as u32;
 const BODY_PROBE: u32 = 4096;
 
-/// Wire length for the consumer and length to size the BYOB reader.
-/// A reader length of `None` is a single-read body-presence probe.
 fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, Option<u64>) {
     let wire_len = || ingress::declared_length(headers).unwrap_or(None);
-    // The two object PUT handlers dispatch to CopyObject or UploadPartCopy
-    // on presence of this header. Those operations only probe for a body
-    // and take no body charge; upload framing must not select their reader.
     if matches!(method, Method::Put)
         && headers
             .iter()
@@ -91,12 +76,9 @@ fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, 
         return (wire_len(), None);
     }
     match ingress::upload_lengths(headers, u64::MAX) {
-        // The admission budget uses the decoded length for aws-chunked,
-        // including when the wire length was omitted.
         Ok(ingress::UploadLengths { encoded, decoded }) => {
             (encoded, Some(decoded.min(encoded.unwrap_or(decoded))))
         }
-        // Invalid headers are still rejected by existing consumer checks.
         Err(_) => {
             let wire = wire_len();
             (wire, wire)
@@ -108,19 +90,14 @@ fn body_read_cap(declared_len: Option<u64>) -> u32 {
     match declared_len {
         // Even an empty body needs a non-empty view to read its end.
         Some(n) => n.clamp(1, u64::from(BODY_READ)) as u32,
-        // An undeclared body can be an uncharged CopyObject body probe.
         None => BODY_PROBE,
     }
 }
 
-/// Reads of a body: `Ok(None)` is its end. After an error or the end
-/// nothing more is asked.
 trait PieceReads {
     async fn next_piece(&mut self) -> Result<Option<Vec<u8>>, BridgeError>;
 }
 
-/// The body as a stream of pieces, in order. It ends at the end of the
-/// body or after the first failed read.
 fn pieces<R: PieceReads + 'static>(
     reads: R,
 ) -> impl futures_util::Stream<Item = Result<Vec<u8>, BridgeError>> {
@@ -136,9 +113,7 @@ fn pieces<R: PieceReads + 'static>(
 
 #[worker::wasm_bindgen::prelude::wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
 extern "C" {
-    /// A `ReadableStream` of bytes.
     type ByteBody;
-    /// A `ReadableStreamBYOBReader`.
     type ByobReader;
     #[wasm_bindgen(method, catch, js_name = getReader)]
     fn byob_reader(
@@ -165,22 +140,15 @@ extern "C" {
 }"
 )]
 extern "C" {
-    /// Cancels the body; a stream that already failed is not an error.
     #[wasm_bindgen(js_name = cancelBody)]
     fn cancel_body(reader: &ByobReader);
 }
 
-/// What one fill gave, from the bytes it filled and whether the body
-/// ended.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum FillGave {
-    /// The end of the body, nothing more.
     End,
-    /// A piece, and more may follow.
     Piece,
-    /// The last piece of the body.
     LastPiece,
-    /// A fill that neither ended nor filled anything.
     Failed,
 }
 
@@ -196,24 +164,16 @@ fn fill_gave(filled: u32, done: bool) -> FillGave {
     }
 }
 
-/// A request body read with a BYOB reader into one runtime buffer; each
-/// fill is copied once into a piece.
 struct ByobReads {
     reader: ByobReader,
     cap: u32,
-    /// A probe must not wait for more bytes once it knows the body exists.
     single_read: bool,
-    /// The runtime buffer, allocated on the first poll. A fill transfers
-    /// it and hands it back.
     buffer: Option<worker::js_sys::ArrayBuffer>,
-    /// The body ended: there is nothing left to cancel.
     settled: bool,
-    /// A fill failed or was interrupted: further reads return the error.
     failed: bool,
 }
 
 impl ByobReads {
-    /// `None` when the body has no BYOB reader (it is not a byte stream).
     fn new(stream: &worker::web_sys::ReadableStream, declared_len: Option<u64>) -> Option<Self> {
         use worker::wasm_bindgen::JsCast;
         let options = worker::js_sys::Object::new();
@@ -232,8 +192,6 @@ impl ByobReads {
     }
 }
 
-/// A body left unread (a refused upload) is canceled, as the default
-/// reader's stream did when it was dropped.
 impl Drop for ByobReads {
     fn drop(&mut self) {
         if !self.settled {
@@ -252,17 +210,11 @@ impl PieceReads for ByobReads {
         if self.settled {
             return Ok(None);
         }
-        // The upload holds its stream charge before polling. Opening the
-        // reader earlier must not allocate a buffer outside that charge.
         let buffer = self
             .buffer
             .take()
             .unwrap_or_else(|| worker::js_sys::ArrayBuffer::new(self.cap));
-        // Do not retry a rejected or interrupted fill. Drop still cancels
-        // it; an already errored reader rejects cancel and JS handles that.
         self.failed = true;
-        // Fill in the runtime so a short network frame does not wake
-        // the Rust pump. A body-presence probe may resolve on any byte.
         let view = worker::js_sys::Uint8Array::new(&buffer);
         let minimum = if self.single_read { 1 } else { view.length() };
         let promise = self
@@ -287,8 +239,6 @@ impl PieceReads for ByobReads {
         let piece = filled.to_vec();
         if matches!(gave, FillGave::Piece) {
             let back = filled.buffer();
-            // The runtime hands the whole buffer back; one that came back
-            // smaller would cap every later fill, so it is replaced.
             self.buffer = Some(if back.byte_length() < self.cap {
                 worker::js_sys::ArrayBuffer::new(self.cap)
             } else {
@@ -354,8 +304,6 @@ fn try_response(
             }
             response
         }
-        // `fetch` settles a deferred body first; one that is left is
-        // streamed with its keepalive.
         RespBody::Deferred(d) => Response::from_stream(
             d.into_stream(
                 crate::env::sleeper(),
@@ -363,8 +311,6 @@ fn try_response(
             )
             .map(|chunk| chunk.map_err(|_| worker::Error::RustError("body stream".into()))),
         )?,
-        // `fetch` serves a body in sub-ranges itself (`crate::fanout`);
-        // one that reaches this point has no stream to go to.
         RespBody::Fanout(_) => return Err(worker::Error::RustError("fanout body".into())),
         RespBody::Stream(stream) => {
             let stream = stream.map(move |chunk| {
@@ -396,7 +342,6 @@ fn try_response(
         .with_encode_body(EncodeBody::Manual))
 }
 
-/// A class-only `500` (fail closed). Never names a variable or value.
 pub fn internal_error() -> Response {
     try_response(IngressError::Internal.response(), None)
         .or_else(|_| Response::error("Internal Error", 500))
@@ -407,8 +352,6 @@ pub fn internal_error() -> Response {
 mod tests {
     use super::*;
 
-    /// Pieces from a script: `Some(Ok(n))` is a piece of `n` bytes,
-    /// `Some(Err(()))` a failed read, `None` the end.
     struct Scripted {
         steps: Vec<Option<Result<usize, ()>>>,
         asked: std::rc::Rc<std::cell::Cell<usize>>,

@@ -51,9 +51,6 @@ DRILL_PREFIX = "velmora-drill-"
 BRANCH_PREFIX = "drill-"
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?")
 BRANCH_ID = re.compile(r"[a-z0-9]{8,32}")
-# Catalogue tables that carry data. A staging source copy is emptied of
-# them before any drill row is written; every other table is structural
-# (singletons, the restore and rollback state) and keeps its rows.
 DATA_TABLES = (
     "access_keys", "articles", "bucket_cors", "bucket_versioning", "buckets",
     "extents", "gc", "generation_extents", "generations", "grants", "key_floors",
@@ -467,11 +464,6 @@ class Cloudflare:
             raise DrillError(f"Worker {name} still exists")
 
 
-# PostgreSQL -----------------------------------------------------------------
-
-# The only connection settings a drill passes to libpq. Anything else
-# (PGSERVICE, PGPASSFILE, PGOPTIONS, ...) could point a connection
-# somewhere other than the branch it was routed to.
 PG_FIELDS = ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE",
              "PGSSLROOTCERT", "PGCONNECT_TIMEOUT", "PGBRANCHID")
 
@@ -496,7 +488,7 @@ def branch_pg(pg, branch_id, production_id, host=None):
     if not dot or not role:
         raise DrillError("the role file has no branch routing suffix")
     out = {k: v for k, v in pg.items() if k in PG_FIELDS}
-    out["PGSSLMODE"] = "verify-full"  # the host is the routed one or nothing
+    out["PGSSLMODE"] = "verify-full"
     out["PGUSER"] = f"{role}.{branch_id}"
     out["PGBRANCHID"] = branch_id
     if host:
@@ -551,7 +543,6 @@ def rotate_role(ps, pg_prod, branch, production_id, out_file):
             raise DrillError(f"role cannot log in on the branch: {redact(proc.stderr, pg)}")
         time.sleep(15)
     fresh = secrets.token_urlsafe(32)
-    # kofra_app defaults to read-only transactions.
     psql(pg, "BEGIN READ WRITE;\n"
          f"ALTER ROLE CURRENT_USER PASSWORD '{scram_verifier(fresh)}';\nCOMMIT;\n")
     pg = {**pg, "PGPASSWORD": fresh}
@@ -599,14 +590,11 @@ def empty_copy(pg_migrate):
     return len(present)
 
 
-# The drill Worker -------------------------------------------------------------
-
 def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, maintenance, kek_active,
                  catalogue_id):
     with open(WORKER / "wrangler.toml", "rb") as file:
         production = tomllib.load(file)
     vars_ = dict(production["vars"])
-    # Nothing leaves the drill Worker: no provider, no collection, no sweep.
     vars_.update({
         "S3_HOST": host,
         "CATALOG_BACKEND": "pg",
@@ -615,16 +603,13 @@ def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, mainten
         "GC_ORPHANS": "off",
         "INTENT_SWEEP": "off",
         "VELMORA_KEK_ACTIVE": kek_active,
-        # Its own rollback stamps (`rs/<id>/`): production's cron raises
-        # stamps under `main` all the time, and a replay that sees one raised
-        # after its start refuses to end (see isolate_catalogue).
         "CATALOGUE_ID": catalogue_id,
         "NNTP_PROVIDERS": json.dumps([{
             "id": "drill", "host": "nntp.invalid", "port": 563, "tls": True,
             "user": "drill", "pass": "drill", "backbone": "drill",
             "post": True, "read": True, "max_conns": 1}]),
     })
-    vars_.pop("PERMITS", None)  # the catalogue's own permits; no Durable Object
+    vars_.pop("PERMITS", None)
     return {
         "name": name,
         "main": str(Path(release, "entry.js").resolve()),
@@ -764,7 +749,6 @@ REPLAY_SUMS = ("disables", "tenants", "manifests", "published", "present", "supe
                "owner_changes")
 REPLAY_LISTS = ("unpublishable", "damaged_unpublished", "unreadable", "other_bucket", "twins",
                 "held_missing")
-# Left out of a ReplayReport when zero (skip_serializing_if).
 REPLAY_OPTIONAL = frozenset({"owner_changes", "held_dropped_total", "disables", "tenants"})
 
 
@@ -843,7 +827,7 @@ def read_body(resp, limit):
             chunks.append(read_exact(fp, n))
             if read_exact(fp, 2) != b"\r\n":
                 raise NoAnswer("answer framing")
-        for _ in range(64):  # trailer fields, then the empty line
+        for _ in range(64):
             line = fp.readline(LINE_MAX + 1)
             if line == b"\r\n":
                 return b"".join(chunks)
@@ -892,7 +876,7 @@ def post_with_deadline(host, path, headers, body, seconds, limit=32 << 20, port=
         resp = conn.getresponse()
         status = resp.status
         if status != 200 and not 500 <= status < 600:
-            return status, b""  # a refusal is final once its status is in
+            return status, b""
         data = read_body(resp, limit)
         if timed_out.is_set() or time.monotonic() > deadline:
             raise NoAnswer("answer not complete in time")
@@ -902,7 +886,7 @@ def post_with_deadline(host, path, headers, body, seconds, limit=32 << 20, port=
     finally:
         if timer is not None:
             timer.cancel()
-            timer.join()  # a started expire() ends before its socket is closed
+            timer.join()
         for closable in (resp, conn, guard, raw):
             if closable is not None:
                 closable.close()
@@ -924,9 +908,6 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
     resent = 0
     data = b""
     while True:
-        # One send per attempt (no edge-404 retry: the fence check already
-        # reached this Worker, and a 404 ends the replay as in the script),
-        # and at most 300 s per call, as curl --max-time 300.
         left = 300 if deadline is None else min(300, deadline - time.monotonic())
         if left <= 0:
             status, data = 0, b""
@@ -946,25 +927,21 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
         pause(wait)
     try:
         answer = json.loads(data, object_pairs_hook=unique_fields) if data.startswith(b"{") else {}
-    except (ValueError, RecursionError):  # a bad document or bad UTF-8: never echoed
+    except (ValueError, RecursionError):
         answer = {}
     return status, answer, resent
 
 
-# ReplayPhase of the Worker (crates/velmora-bridge/src/replay.rs): the only
-# phase names a log line may carry.
 REPLAY_PHASES = frozenset({"disables", "tenants", "manifests", "tombstones", "held"})
-# ReplayCursor fields (deny_unknown_fields there) and their JSON types.
 CURSOR_FIELDS = {"since_ms": int, "phase": str, "after": str, "extent": int, "name": str,
                  "run_ms": int}
 CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent", "run_ms"})
 CURSOR_RANGE = {"since_ms": (-(1 << 63), 1 << 63), "run_ms": (-(1 << 63), 1 << 63),
-                "extent": (0, 1 << 32)}  # i64 and u32
-# Lists that hold the first ids of a total: never longer than it.
+                "extent": (0, 1 << 32)}
 REPLAY_FIRST_IDS = {"other_bucket": "other_bucket_total", "held_missing": "held_missing_total",
                     "damaged": "damaged_total"}
 COUNT_MAX = 1 << 63
-SEEN_CAP = 1 << 20  # unique entries kept per list (as digests) before counting stops
+SEEN_CAP = 1 << 20
 
 
 def well_formed_cursor(cursor):
@@ -988,7 +965,7 @@ def well_formed(answer):
     of it reaches a log line or an exception."""
     if not isinstance(answer, dict) or "next" not in answer:
         return False
-    if "tenant_conflicts" in answer:  # written only on a refusal: never part of a whole report
+    if "tenant_conflicts" in answer:
         return False
     if answer["next"] is not None and not well_formed_cursor(answer["next"]):
         return False
@@ -1015,8 +992,6 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     token = Path(token_file).read_text().strip()
     body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms})}
     counts = {k: 0 for k in REPLAY_SUMS}
-    # The script keeps these unique; digests only, and at most SEEN_CAP of
-    # each (a replay with that much damage ends with exit 2 either way).
     seen = {k: set() for k in ("unreadable", "twins")}
     capped = set()
     lengths = {k: 0 for k in REPLAY_LISTS}
@@ -1033,12 +1008,10 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
         status, answer, again = step(token, host, body, deadline)
         resent += again
         if time.monotonic() > deadline:
-            log("replay_timeout", calls=calls)  # an answer after the deadline is not accepted
+            log("replay_timeout", calls=calls)
             code = 1
             break
         if status == 200 and not well_formed(answer):
-            # Not a whole report (a cut-off or foreign body): its damage
-            # lists are unknown, so the replay cannot count as clean.
             log("replay_unreadable_answer", call=calls)
             code = 1
             break
@@ -1064,12 +1037,12 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
                 lengths[k] += len(items)
         counts["damaged_total"] = answer.get("damaged_total", 0)
         lengths["damaged"] = len(answer.get("damaged", []))
-        log("replay_call", call=calls, extents=counts["extents"],  # a REPLAY_PHASES name
+        log("replay_call", call=calls, extents=counts["extents"],
             phase=answer["next"]["phase"] if answer["next"] is not None else None)
         if answer.get("next") is None:
             code = 0
         elif body.get("cursor") == answer["next"]:
-            log("replay_cursor_stuck", call=calls)  # the same page again: never ends
+            log("replay_cursor_stuck", call=calls)
             code = 1
         else:
             body = {"cursor": answer["next"]}
@@ -1094,7 +1067,7 @@ def replay_to_end(state, host, since_ms, margin_ms=None):
     replay again from 0. Any other damage, or a retried call (exit 3,
     whose diagnostics may be incomplete), fails the drill."""
     token = state.work / "admin.token"
-    deadline = time.monotonic() + 6 * 3600  # one budget for both passes
+    deadline = time.monotonic() + 6 * 3600
     code, counts, lists = replay(state, host, token, since_ms, margin_ms, deadline=deadline)
     others = sum(n for k, n in lists.items() if k != "held_missing")
     if (code == 2 and counts.get("held_missing_total", 0) > 0 and not others
@@ -1104,8 +1077,6 @@ def replay_to_end(state, host, since_ms, margin_ms=None):
     if code != 0:
         raise DrillError(f"replay exit status {code}")
 
-
-# Shared steps -----------------------------------------------------------------
 
 def prepare(args, state, ps):
     """Inputs every mode needs; refuses anything that would touch production."""
@@ -1175,7 +1146,6 @@ def bring_up_to_date(state, tag):
             done = subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"),
                                    *extra], timeout=3600, capture_output=True, text=True, env=child_env())
             if done.returncode != 0:
-                # pg-migrate prints migration names and VL codes, never credentials.
                 raise DrillError(f"pg-migrate {' '.join(extra) or 'apply'} failed: "
                                  f"{(done.stderr or done.stdout)[-400:]}")
     elif pending.returncode != 0:
@@ -1245,8 +1215,6 @@ def check_fenced(host, admin, cred, bucket, wait_s=120):
         time.sleep(5)
 
 
-# rehearse -------------------------------------------------------------------
-
 def production_buckets():
     with open(WORKER / "wrangler.toml", "rb") as file:
         return {b["bucket_name"] for b in tomllib.load(file)["r2_buckets"]}
@@ -1259,8 +1227,6 @@ def cmd_rehearse(args):
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
     try:
-        # 1. A source catalogue with no production rows: restore the newest
-        #    production backup and empty it before anything reads it.
         source_backup = ps.latest_backup(args.production_branch)
         src = restore_branch(args, state, ps, prod, f"{BRANCH_PREFIX}{stamp}-src",
                              source_backup["id"], args.production_branch)
@@ -1280,7 +1246,6 @@ def cmd_rehearse(args):
             wait_http(host)
 
         ship(src_pools, "off")
-        # 2. Synthetic objects, a backup, and changes after the backup.
         bucket = f"drill-{stamp}"
         status, _ = admin.call("POST", "/_admin/buckets", {"name": bucket, "disposable": True})
         if status != 200:
@@ -1322,7 +1287,7 @@ def cmd_rehearse(args):
         state.mark("backup_done")
         for i in range(args.objects):
             put(f"b/{i:04d}", 2048 + i)
-        put("a/0000", 4096)  # overwritten after the backup
+        put("a/0000", 4096)
         status, _ = s3(host, cred, "DELETE", bucket, "a/0001")
         if status != 204:
             raise DrillError(f"DELETE answered {status}")
@@ -1331,7 +1296,6 @@ def cmd_rehearse(args):
         state.fact(expected_objects=len([v for v in expect.values() if v]),
                    expected_deleted=len([v for v in expect.values() if not v]))
 
-        # 3. The incident: fence, restore the backup, rewire, arm, replay.
         state.mark("t0_fence")
         ship(src_pools, "restore")
         check_fenced(host, admin, cred, bucket)
@@ -1351,25 +1315,21 @@ def cmd_rehearse(args):
         ship(rst_pools, "restore")
         check_fenced(host, admin, cred, bucket)
         state.mark("replay_start")
-        # The staging SAFETY bucket keeps the sealed records of earlier
-        # runs, which no KEK of this run opens: the replay window starts
-        # when this run started, not the default hour before the backup.
         margin = restore_point - state.data["times"][f"{BRANCH_PREFIX}{stamp}-src_requested"]
         replay_to_end(state, host, restore_point, max(margin, 0))
         state.mark("replay_end")
 
-        # 4. Every acknowledged write is back, then writes reopen.
         lost = []
         for name, digest in sorted(expect.items()):
             status, data = s3(host, cred, "GET", bucket, name)
-            if digest is None:  # deleted: only the Worker's NoSuchKey counts
+            if digest is None:
                 ok = status == 404 and s3_code(data).startswith("NoSuchKey")
             else:
                 ok = status == 200 and hashlib.sha256(data).hexdigest() == digest
             if not ok:
                 lost.append({"key": name, "status": status})
         state.fact(lost_writes=lost)
-        if lost:  # never reopen writes on a catalogue that lost any
+        if lost:
             report(state)
             raise DrillError(f"{len(lost)} acknowledged writes lost")
         done = psql(rst_migrate, "SELECT state FROM restore_state WHERE id = 1;").stdout.strip()
@@ -1387,8 +1347,6 @@ def cmd_rehearse(args):
             teardown(state, ps, cf)
 
 
-# drill (production backup) ------------------------------------------------------
-
 def cmd_drill(args):
     if os.environ.get("VELMORA_DRILL_PRODUCTION") != "yes":
         raise DrillError("the production drill needs VELMORA_DRILL_PRODUCTION=yes")
@@ -1398,14 +1356,10 @@ def cmd_drill(args):
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
     try:
-        # The incident is declared now; the newest automatic backup is
-        # what a real recovery would start from.
         state.mark("t0_declared")
         backup = ps.latest_backup(args.production_branch)
         restore_point = parse_time_ms(backup["started_at"])
         state.mark("backup_point", restore_point)
-        # The newest generations committed in production when the incident
-        # is declared: each must be on the branch after the replay.
         ro = {k: v for k, v in read_secret_file(args.pg_ro).items() if k in PG_FIELDS}
         ro["PGSSLMODE"] = "verify-full"
         if ro["PGUSER"].rpartition(".")[2] != prod["id"]:
@@ -1461,8 +1415,6 @@ def cmd_drill(args):
             teardown(state, ps, cf)
 
 
-# PITR login probe -----------------------------------------------------------------
-
 def cmd_probe(args):
     """Point-in-time restore of the production branch, then try each role's
     login once a minute until it routes or the window ends."""
@@ -1474,7 +1426,6 @@ def cmd_probe(args):
             branch = ps.branch(args.branch)
             if not branch or not args.branch.startswith(BRANCH_PREFIX) or branch["id"] in ps.protected:
                 raise DrillError("--branch must be an existing drill branch")
-            # Borrowed: never on this run's deletion list.
         else:
             point = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
             name = f"{BRANCH_PREFIX}{stamp}-pitr"
@@ -1484,8 +1435,6 @@ def cmd_probe(args):
         branch = ps.branch_wait(branch["name"])
         ready = parse_time_ms(branch.get("updated_at") or branch["created_at"])
         state.mark("pitr_ready")
-        # Each role through the production branch's host (what a copied
-        # connection file does) and through the branch's own host.
         hosts = {"production-host": None, "branch-host": ps.branch_host(state, branch["name"])}
         roles = {f"{Path(f).name}@{h}": (read_secret_file(f), host)
                  for f in args.role_file for h, host in hosts.items()}
@@ -1510,8 +1459,6 @@ def cmd_probe(args):
             teardown(state, ps, None)
 
 
-# Bookkeeping --------------------------------------------------------------------
-
 def lock_work(work):
     """One process per run directory: a run and a teardown, or two runs,
     would delete each other's resources."""
@@ -1532,8 +1479,6 @@ def start(args, need_cloudflare=True):
     if (work / "state.json").exists():
         raise DrillError("--work holds an earlier run: tear it down, then use a new directory")
     state = State(work)
-    # Unique per run, so two runs never share a resource name: the minute
-    # it started and 48 random bits.
     state.fact(stamp=time.strftime("%m%d%H%M", time.gmtime()) + secrets.token_hex(6),
                mode=args.cmd, database=args.database, production_branch=args.production_branch)
     ps = PlanetScale(args.planetscale_env, args.database)
@@ -1669,12 +1614,9 @@ def main(argv=None):
     teardown_cmd.add_argument("--database", default="kofra-catalogue")
     teardown_cmd.add_argument("--production-branch", default="main")
     args = parser.parse_args(argv)
-    # Absolute: Wrangler runs in the Worker directory and must read the
-    # run's own config, never a file a relative path finds there.
     args.work = str(Path(args.work).resolve())
 
     def terminated(signum, frame):
-        # The same path as ^C: stop the replay's process group, then tear down.
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, terminated)
     {"rehearse": cmd_rehearse, "drill": cmd_drill, "probe": cmd_probe,

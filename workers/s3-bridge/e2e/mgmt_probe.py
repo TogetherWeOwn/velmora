@@ -67,7 +67,6 @@ def main():
     def check(what, ok, got):
         nonlocal checks
         if not ok:
-            # The answer only: never a header that was sent.
             raise SystemExit(f"mgmt probe: {what}: got {got}")
         checks += 1
 
@@ -114,7 +113,6 @@ def main():
     t = f"/v1/tenants/{tenant}"
     write = {"kofra-acting-owner-ref": "usr_e2e01", "idempotency-key": "req_e2e01"}
 
-    # Named binding: the positive control, then each answer of the gate.
     plane("MgmtEntry validates tenant create after confirmed admission",
           send("POST", "/v1/tenants", via="mgmt", token=conf, headers=write, body="{}"),
           400, "bad_request")
@@ -127,7 +125,6 @@ def main():
     check("managed usage reports quota and downloads",
           status == 200 and json.loads(body)["storage_limit_bytes"] == 1 << 40
           and json.loads(body)["downloads"]["used_bytes"] == 0, (status, body[:300]))
-    # Choose a closed UTC day outside the midnight settlement interval.
     closed = datetime.now(timezone.utc).date() - timedelta(days=2)
     closed_day = (closed - datetime(1970, 1, 1, tzinfo=timezone.utc).date()).days
     readback = f"/_admin/usage/tenant-downloads?tenant={tenant}&first={closed_day}&last={closed_day}"
@@ -182,18 +179,13 @@ def main():
                                 ("PUT", f"{t}/keys/VKEXAMPLE0000001", "GET, PATCH, DELETE")]:
         plane(f"405 {method} {path.replace(tenant, '{t}')}", send(method, path, via="mgmt", token=conf),
               405, "method_not_allowed", allow=allow)
-    # The admin API is not reachable through MgmtEntry, with its own token.
     plane("MgmtEntry with the admin token on /_admin/keys", send("GET", "/_admin/keys", via="mgmt", bearer=admin),
           404, "not_found")
-    # MgmtEntry's mark beside an edge header: refused at once, never routed.
     for method, path in [("GET", "/"), ("GET", t)]:
         status, _, body = send(method, path, via="mgmt", token=conf, keep_edge=True)
         check(f"MgmtEntry with an edge header: {method} {path.replace(tenant, '{t}')}",
               status == 400 and "<Code>InvalidRequest</Code>" in body and '"code"' not in body, (status, body[:300]))
 
-    # From the edge, and over the binding to the default entrypoint: an S3
-    # refusal with a valid token of each class, with or without a forged
-    # marker; never an answer of the plane.
     for via in (None, "default"):
         where = via or "edge"
         for token in (std, conf):
@@ -204,13 +196,10 @@ def main():
                                            ("POST", "/_admin/keys", "{}")]:
                     s3_refusal(f"{where} {method} {path.replace(tenant, '{t}')} forged={forged}",
                                send(method, path, via=via, token=token, headers=extra, body=body))
-        # The admin token is no management token either.
         s3_refusal(f"{where} /v1 with the admin token",
                    send("POST", "/v1/tenants", via=via, bearer=admin, headers={**write, "x-velmora-entry": "mgmt"},
                         body="{}"))
 
-    # The Worker's own log: wait until the plane's lines are written, then
-    # look for every token and digest, whole and in part.
     want = ["mgmt POST /v1/tenants 400 bad_request", "mgmt GET /v1/tenants/{t} 200 ",
             "mgmt GET /v1/tenants/{t} 401 unauthenticated",
             "mgmt POST /v1/tenants/{t}/buckets 201 ",

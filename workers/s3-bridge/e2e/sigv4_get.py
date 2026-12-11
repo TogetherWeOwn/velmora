@@ -23,8 +23,6 @@ import urllib.parse
 def main():
     base, path, signed_ae, sent_ae, out = sys.argv[1:6]
     read_limit = int(sys.argv[6]) if len(sys.argv) > 6 else None
-    # No interpolation (a `%` in a secret is literal), and no exception text:
-    # a parse error could quote part of the file, and slice.sh prints stderr.
     try:
         creds = configparser.ConfigParser(interpolation=None)
         creds.read(os.environ["AWS_SHARED_CREDENTIALS_FILE"])

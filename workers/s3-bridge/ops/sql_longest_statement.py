@@ -17,9 +17,6 @@ def longest_statement(path, limit, require_schema=False):
     whitespace = b" \t\r\n\v\f"
     longest = (0, 1)
     has_schema = not require_schema
-    # D1 starts each statement on its own line, but a quoted SQL value or
-    # schema definition can span lines. Preserve the raw UTF-8 byte count,
-    # and use SQLite's tokenizer to find the end without executing SQL.
     with open(path, "rb") as dump:
         read_limit = limit + 1
         for line_number, line in enumerate(iter(lambda: dump.readline(read_limit), b""), 1):
@@ -29,19 +26,14 @@ def longest_statement(path, limit, require_schema=False):
                     continue
                 start_line = line_number
             buffer.extend(line)
-            # An unfinished statement can only become complete at a
-            # semicolon or at the end of a block comment after one.
             complete = (whole_line and (b";" in line or b"*/" in line)
                         and sqlite3.complete_statement(buffer.decode("utf-8")))
             size = len(buffer)
-            # Stop at the first over-limit statement. Reads and buffers
-            # stay bounded even if no statement terminator ever arrives.
             if size > limit:
                 return (size, start_line) if complete else (size, start_line, "+")
             if complete:
                 if size > longest[0]:
                     longest = (size, start_line)
-                # Match only at the beginning of a complete statement.
                 if not has_schema and CREATE_TABLE.match(buffer):
                     has_schema = True
                 buffer.clear()
@@ -73,8 +65,6 @@ def dump_statements(path, limit):
         raise ValueError("the dump ends inside a statement")
 
 
-# A block comment cannot contain its first terminator. In particular, the
-# leading-token match must never backtrack into a later SQL string for `*/`.
 LEADING = rb"(?:\s|--[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*"
 PRAGMA = re.compile(LEADING + rb"PRAGMA\b", re.I | re.S)
 CREATE_TABLE = re.compile(LEADING + rb"CREATE\s+TABLE\b", re.I | re.S)
@@ -96,9 +86,6 @@ def table_name(raw):
 
 
 def ddl_only(action, name, second, database, origin):
-    # Permit ordinary table schema construction in a disposable SQLite DB.
-    # In particular, deny SELECT/CREATE TABLE AS, ATTACH and functions
-    # other than the built-ins used by the catalogue's CHECK constraints.
     if action == sqlite3.SQLITE_FUNCTION and origin is None and second in ("glob", "length"):
         return sqlite3.SQLITE_OK
     if database == "main" and origin is None and (
@@ -283,8 +270,6 @@ def verification_query(plan, cursor):
 
 
 def split_dump(path, directory, cap, limit, discard_staged_sql=False, allow_unpaged=False):
-    # Private spools add about one SQL dump's worth of disk. Free the
-    # verified SQL before batch creation, then free each spool as used.
     dir_path = Path(directory)
     sql_path = Path(path)
     if discard_staged_sql and (sql_path.name != "catalog.sql" or sql_path.parent.resolve() != dir_path.resolve()):
@@ -371,8 +356,6 @@ def split_dump(path, directory, cap, limit, discard_staged_sql=False, allow_unpa
             if group != header:
                 paths[group].unlink()
 
-    # The leading PRAGMAs are counted in batch 0; repeat them as overhead
-    # in all other batches, without counting them again in the split proof.
     for _ in replay(header):
         pass
     for statement in replay(schema):

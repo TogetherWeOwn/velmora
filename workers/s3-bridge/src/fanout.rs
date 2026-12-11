@@ -1,17 +1,3 @@
-//! A large GET served in sub-ranges (`velmora_bridge::fanout`), over the
-//! Worker's service binding to itself (`SELF`).
-//!
-//! The front invocation holds the client's response: a
-//! `FixedLengthStream` of the whole body's length. Each sub-range is a
-//! request through `SELF`, handled by another invocation of this Worker
-//! with its own CPU limit, and its body is moved into the client's stream
-//! as runtime-owned chunks, with backpressure and without copying into Wasm. The
-//! declared length makes a download that stops early fail at the client:
-//! a stream that is aborted, or closed short, is not a complete response.
-//!
-//! A sub-request carries the token and nothing else. A request through
-//! the binding has no edge headers; `fanout::admit` refuses one that has.
-
 use std::time::Duration;
 
 use velmora_bridge::fanout::{
@@ -26,7 +12,6 @@ use worker::wasm_bindgen_futures::JsFuture;
 use worker::web_sys::AbortSignal;
 use worker::{console_error, Context, EncodeBody, Env, Headers, Response, ResponseBody};
 
-/// The binding of this Worker to itself.
 const BINDING: &str = "SELF";
 /// The host of a sub-request's URL. Never resolved: the binding delivers
 /// the request to this Worker whatever it says.
@@ -36,7 +21,6 @@ fn key(name: &str) -> JsValue {
     JsValue::from_str(name)
 }
 
-/// The service binding and the client's stream.
 pub struct SelfPipe {
     binding: JsValue,
     output: FanoutOutput,
@@ -45,9 +29,6 @@ pub struct SelfPipe {
 }
 
 impl SelfPipe {
-    /// The pipe and the readable end the client's response is made of.
-    /// Without the binding (`NoBinding`) or the stream (`PipeSetup`) there
-    /// is none (fail closed); the name is for the request log.
     fn new(
         env: &Env,
         len: u64,
@@ -111,7 +92,6 @@ extern "C" {
 }
 
 impl SubPipe for SelfPipe {
-    /// The sub-response's stream and its declared length.
     type Body = (JsValue, Option<u64>);
 
     async fn open(&self, sub: &SubRequest) -> Result<SubResponse<Self::Body>, FanoutError> {
@@ -153,8 +133,6 @@ impl SubPipe for SelfPipe {
         })
     }
 
-    /// Forward bounded runtime-owned buffers. Count only accepted
-    /// writes, with per-chunk accounting for tenant usage.
     async fn pipe(&self, (body, length): Self::Body) -> Result<(), FanoutError> {
         let length = length
             .and_then(|length| u32::try_from(length).ok())
@@ -192,7 +170,6 @@ impl SubPipe for SelfPipe {
         worker::Delay::from(Duration::from_millis(u64::from(ms))).await;
     }
 
-    /// Fails if fewer bytes were written than the response declared.
     async fn close(&self) -> Result<(), FanoutError> {
         JsFuture::from(self.output.close())
             .await
@@ -221,8 +198,6 @@ fn carry_cors_on_error(
     enabled: bool,
 ) -> S3Response {
     if enabled {
-        // Only copy decorations from the original CORS GET. The error
-        // supplies its own entity headers and retry instructions.
         let names = [
             "vary",
             "access-control-allow-origin",
@@ -243,13 +218,6 @@ fn carry_cors_on_error(
     error
 }
 
-/// The client's response, its status and, for an error document, its S3
-/// error code (the request record's `errorClass`). Any body but one in sub-ranges
-/// is converted as it is. For a body in sub-ranges the
-/// first sub-range is opened before the status line is sent: an object
-/// that cannot be read is an error response, not a `200` that breaks.
-/// The rest is piped under `waitUntil`, in order; a failure aborts the
-/// stream.
 #[allow(clippy::too_many_arguments)]
 pub async fn respond(
     env: &Env,
@@ -278,7 +246,6 @@ pub async fn respond(
             );
         }
     };
-    // `resp` came with its request ID; a refusal made here gets it too.
     let refuse = |resp: S3Response| {
         let resp = carry_cors_on_error(resp, &headers, bucket_cors_enabled);
         let code = resp.error_code().map(str::to_owned);
@@ -312,9 +279,6 @@ pub async fn respond(
         for (name, value) in &headers {
             out.append(name, value)?;
         }
-        // `manual`, as for every other body (`crate::http`): the bytes
-        // are final, and an object's stored `content-encoding` must not
-        // make the runtime encode them again.
         Ok(Response::from_body(ResponseBody::Stream(readable))?
             .with_status(status)
             .with_headers(out)

@@ -18,7 +18,6 @@ SAFE_INT = 2**53 - 1
 MARKER = "_velmora_import_incomplete"
 RESTORE_COLUMNS = ("id", "state", "since_ms", "started_at", "finished_at",
                    "reached_phase", "reached_after", "reached_extent")
-# Parents precede children; see the foreign-key declarations in the D1 baseline.
 TABLES = (
     "tx_guard", "buckets", "access_keys", "grants", "generations", "objects", "extents",
     "articles", "verifications", "outbox", "uploads", "upload_parts", "gc", "provider_permits",
@@ -50,7 +49,6 @@ ATTEMPT_ID = re.compile(r"[0-9a-f]{32}\Z")
 D1_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 F7_PREFIX = "cutover_f7:"
 R1B_PREFIX = "cutover_r1b:"
-# Last PG migration shipped at the D1 freeze (2026-11-28, c7b955e9).
 CUTOVER_BASELINE = "0003"
 # These baseline relation names are not visible in the D1 replay: SQLite
 # uses different implicit index names and does not have identity sequences.
@@ -60,8 +58,6 @@ HISTORICAL_PG_RELATIONS = {
      "gc_id_seq", "usage_recounts_id_seq", "outbox_seq_seq"}
 
 
-# Deliberately not a general SQL parser: each supported expansion consumes its
-# entire statement. Unknown types, operators and clauses require operator review.
 NUMBER = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?\Z")
 TYPES = {"BIGINT", "INT8", "INTEGER", "INT", "INT4", "SMALLINT", "INT2", "TEXT", "VARCHAR", "CHAR",
          "CHARACTER", "BOOLEAN", "BOOL", "BYTEA", "JSON", "JSONB", "UUID", "NUMERIC", "DECIMAL",
@@ -190,8 +186,6 @@ class AdditiveStatement:
         return nonnull
 
     def expression(self, *, names, calls):
-        # Precedence is the server's responsibility. We recognize only terms,
-        # simple operators, safe built-in casts and explicitly approved calls.
         def expr():
             return self.expression(names=names, calls=calls)
 
@@ -310,8 +304,6 @@ class AdditiveStatement:
         self.tables.add(table)
 
     def historical_index_predicate(self):
-        # Build-time and future inserts must not evaluate a function, cast or
-        # arithmetic against existing data. Compare bare columns to literals.
         error = "historical index predicate must use plain column comparisons or IS [NOT] NULL"
 
         def term():
@@ -374,7 +366,6 @@ class AdditiveStatement:
             if historical:
                 self.historical_index_predicate()
             else:
-                # LEAST/GREATEST are restricted to index keys and CHECKs.
                 self.expression(names=True, calls=INDEX_CALLS)
         self.indexes.add((table, index))
 
@@ -499,9 +490,6 @@ def replay_sqlite_twins(d1, twins, declarations):
                             for row in db.execute("SELECT name FROM pragma_table_xinfo(?)", (table,))},
                 "indexes": {(table, name) for kind, name, table in schema if kind == "index"}}
 
-    # The SQLite text is never executed against the deployed D1 database.
-    # Whitelist the operations needed for twins; notably no ATTACH, PRAGMA, temp DDL,
-    # file access, or DROP, even if a replay would otherwise leave a matching schema.
     safe = {sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX,
             sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT,
             sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_REINDEX, sqlite3.SQLITE_TRANSACTION}
@@ -710,7 +698,6 @@ def boundary_data(read, receipt):
 
 
 def sqlite_boundaries(db, receipt):
-    # sqlite3.Row preserves types and allows name lookup without copying BLOBs.
     original = db.row_factory
     try:
         db.row_factory = sqlite3.Row
@@ -943,8 +930,6 @@ def postgres(path, role="kofra_migrate"):
     import psycopg
 
     config, schema, lock = pg_settings(path, role)
-    # Match pg-migrate: ambient libpq variables (e.g. PGHOSTADDR/PGSERVICE)
-    # must not select a different server or add connection credentials.
     ambient = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("PG")}
     try:
         connection = psycopg.connect(**config, autocommit=True, options="-c client_encoding=UTF8")
@@ -994,8 +979,6 @@ def migrate(env, *args):
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             text=True, check=False)
     if result.returncode:
-        # pg-migrate emits fixed local diagnostics and SQLSTATE only, but do not
-        # forward stderr from bash/startup/other subprocesses verbatim.
         refused = "pre-copy target must have no app access, import marker, post-copy migration or catalogue rows"
         if result.stderr.rstrip().endswith(refused):
             raise Failure("pre-COPY target is non-empty, active, already claimed, or past migration 0001")

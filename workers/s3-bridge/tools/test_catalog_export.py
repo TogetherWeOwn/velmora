@@ -631,8 +631,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assertEqual(manifest["sql_bytes"], self.fixture.stat().st_size)
 
     def oversized_multiline_dump(self):
-        # Neither physical line is over the 100,000-byte limit; together
-        # they are one statement with an embedded semicolon and newline.
         self.fixture.write_text("CREATE TABLE fixture (value TEXT);\n"
                                 "INSERT INTO fixture VALUES ('" + "a" * 55_000 + ";\n" +
                                 "b" * 55_989 + "');\n", encoding="utf-8")
@@ -646,8 +644,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assertEqual(list(self.bucket.rglob("*")), [])
 
     def test_export_and_import_allow_multiline_statement_at_byte_limit(self):
-        # SQL bytes count both the embedded and final newlines, and the
-        # multibyte characters. Neither the first ';' nor newline ends it.
         self.fixture.write_bytes("CREATE TABLE t (x);\r\nINSERT INTO t VALUES ('é;\r\n雪');\r\n"
                                  .encode("utf-8"))
         self.env["VELMORA_TEST_SQL_FILE_BYTES"] = str(self.fixture.stat().st_size)
@@ -776,7 +772,6 @@ class CatalogueScripts(unittest.TestCase):
             with os.fdopen(os.open(work / "winner-checked", os.O_RDWR), "rb") as gate:
                 self.assertTrue(select.select([gate], [], [], 10)[0], "winner did not check manifest")
                 self.assertEqual(gate.read(2), b"go")
-            # Simulate another host (different lock directory, same R2 store).
             other_host = work / "other-host"
             other_host.mkdir()
             loser = self.call_script("export", FAKE_RACE="loser", FAKE_FIXTURE=str(loser_sql),
@@ -809,7 +804,6 @@ class CatalogueScripts(unittest.TestCase):
         for size in (len(compressed), 1):
             with self.subTest(part_bytes=size):
                 if size == 1:
-                    # Use a small fixture so one-byte parts stay within the suffix limit.
                     self.fixture.write_text("CREATE TABLE fixture (value TEXT);\n")
                     self.env["FAKE_DATE"] = "1760000000124"
                 self.env["VELMORA_EXPORT_PART_BYTES"] = str(size)
@@ -893,7 +887,6 @@ class CatalogueScripts(unittest.TestCase):
             thread = threading.Thread(target=api.serve_forever, daemon=True)
             thread.start()
             try:
-                # Isolate Wrangler from host credentials, profiles, proxies and metrics.
                 result = self.call_script("import", "TARGET", MS, wrangler_args=args,
                                           PATH=f"{work}{os.pathsep}{os.environ['PATH']}", HOME=str(work),
                                           CI="true", WRANGLER_SEND_METRICS="false", NO_PROXY="127.0.0.1",
@@ -911,16 +904,14 @@ class CatalogueScripts(unittest.TestCase):
     def test_real_wrangler_uuid_name_collision_cannot_redirect_import(self):
         result, requests, r2_requests = self.loopback_import(ACCOUNT_ID)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Real Wrangler: the missing manifest's --pipe diagnostic permits the
-        # legacy fallback, and the SQL stream contains data rather than CLI logs.
         prefix = f"/client/v4/accounts/{ACCOUNT_ID}/r2/buckets/{BUCKET}/objects/d1/{SOURCE}/{MS}"
         self.assertEqual(r2_requests, [f"{prefix}.manifest.json", f"{prefix}.sql"])
         self.assertIn("legacy export without a manifest", result.stdout)
         path = f"/client/v4/accounts/{ACCOUNT_ID}/d1/database/{DATABASE_ID}"
-        self.assertEqual(requests[0][:2], ("GET", path))  # operator's TARGET binding
+        self.assertEqual(requests[0][:2], ("GET", path))
         self.assertTrue(all(url in (path, f"{path}/query", f"{path}/import") for _, url, _ in requests[1:]),
                         [url for _, url, _ in requests])
-        self.assertEqual(sum(url == f"{path}/import" for _, url, _ in requests), 3)  # claim and two batches
+        self.assertEqual(sum(url == f"{path}/import" for _, url, _ in requests), 3)
         queries = [body["sql"] for _, url, body in requests if url == f"{path}/query"]
         self.assertTrue(any(sql.startswith("WITH ") for sql in queries), queries)
         self.assertEqual(queries[-1], "DROP TABLE _velmora_import_incomplete")
@@ -966,7 +957,7 @@ class CatalogueScripts(unittest.TestCase):
         self.assert_refused(result, f"the SQL export is {manifest['sql_bytes']} bytes, "
                                     "over the 100 bytes allowed for this test; "
                                     "this export could not be restored by catalog-import.sh")
-        self.assertEqual(len(self.calls()) - before, 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()) - before, 4)
 
     def test_import_stops_decompression_one_byte_past_the_bound(self):
         ms, prefix, manifest, _ = self.export()
@@ -1035,7 +1026,6 @@ class CatalogueScripts(unittest.TestCase):
                             f"decompression failed for {prefix}.sql.zst")
 
     def test_import_rejects_oversized_reassembled_statement_before_loading(self):
-        # Simulate a manifest made by an exporter that had no statement cap.
         self.oversized_multiline_dump()
         sql = self.fixture.read_bytes()
         compressed = subprocess.run(["zstd", "-q", "-c"], input=sql,
@@ -1364,7 +1354,6 @@ class CatalogueScripts(unittest.TestCase):
     def test_integer_cursor_is_text_even_on_older_sqlite_json(self):
         make_query = runpy.run_path(str(ROOT / "ops" / "sql_longest_statement.py"))["verification_query"]
         with sqlite3.connect(":memory:") as target:
-            # Emulate SQLite 3.37.2's numeric quote() output inside JSON.
             target.create_function("quote", 1, lambda value: value)
             target.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
             target.execute("INSERT INTO t VALUES (9007199254740993)")
@@ -1460,8 +1449,6 @@ class CatalogueScripts(unittest.TestCase):
             self.assertEqual(next_id, 21)
 
     def test_split_works_without_python311_authorizer_clearing(self):
-        # Python 3.10's sqlite binding registers None as the callback instead
-        # of removing it; any authorized operation then gets SQLITE_DENY.
         connect = sqlite3.connect
 
         class Python310Connection:
@@ -1560,7 +1547,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assert_refused(self.run_script("import", "scratch-db", ms), f"invalid manifest {key}")
 
     def test_manifest_without_format_is_format_1(self):
-        # Both formats used before attempt IDs had the same part keys.
         ms, prefix, manifest, _ = self.export()
         key = f"{prefix}.manifest.json"
         del manifest["format"]
@@ -1601,7 +1587,7 @@ class CatalogueScripts(unittest.TestCase):
         self.object_path(key).write_text(json.dumps(manifest))
         before = len(self.calls())
         self.assert_refused(self.run_script("import", "scratch-db", ms), f"invalid manifest {key}")
-        self.assertEqual(len(self.calls()) - before, 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()) - before, 4)
 
     def test_nonempty_target(self):
         ms, _, _, _ = self.export()
@@ -1663,7 +1649,7 @@ class CatalogueScripts(unittest.TestCase):
         result = self.run_script("import", "scratch-db", MS)
         log = self.assert_kept_log(result, f"catalog-import: could not read {prefix}.manifest.json, see ")
         self.assertEqual(log.read_text().strip(), self.env["FAKE_MISSING"])
-        self.assertEqual(len(self.calls()), 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()), 4)
 
     def test_manifest_get_failure_does_not_load_legacy(self):
         prefix = f"d1/{SOURCE}/{MS}"
@@ -1682,7 +1668,7 @@ class CatalogueScripts(unittest.TestCase):
                 self.assertEqual(log.read_text().splitlines(),
                                  [f"stub manifest error line {line:02d}" for line in range(25)])
                 self.assertNotIn("stub manifest error", result.stderr)
-                self.assertEqual(len(self.calls()) - before, 5 if remote else 4)  # rclone also lists
+                self.assertEqual(len(self.calls()) - before, 5 if remote else 4)
 
     def test_empty_downloads(self):
         ms, prefix, manifest, _ = self.export()
@@ -1765,8 +1751,6 @@ class CatalogueReplayScript(unittest.TestCase):
             def do_POST(self):
                 requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
                 if len(requests) == 1:
-                    # This attempt ran and returned `lost`, but its response
-                    # did not reach the driver. The retry sees the newer row.
                     self.close_connection = True
                     return
                 data = json.dumps(retry).encode()
@@ -1780,7 +1764,6 @@ class CatalogueReplayScript(unittest.TestCase):
             token = tmp / "admin"
             token.write_text("local-fixture-not-a-secret\n")
             token.chmod(0o600)
-            # Exercise real loopback curl requests without waiting 35 seconds.
             sleep = tmp / "sleep"
             sleep.write_text("#!/bin/sh\nexit 0\n")
             sleep.chmod(0o700)
@@ -1896,8 +1879,6 @@ class CatalogueReplayScript(unittest.TestCase):
                 total = json.loads(result.stdout.split("\n", 1)[1])
                 self.assertEqual(total["disables"], missing)
                 self.assertEqual(total["tenants"], missing // 2)
-                # One call per page of each phase and one of objects; the
-                # restore point is sent once, every later call a cursor.
                 pages = (missing // 50 + 1) + (max(missing // 2 - 1, 0) // 50 + 1) + 1
                 self.assertGreaterEqual(len(bodies), 2)
                 self.assertLessEqual(len(bodies), pages)

@@ -1,10 +1,3 @@
-//! Writes request metrics to the Analytics Engine dataset bound as
-//! `METRICS`. What a data point holds is decided in
-//! `velmora_bridge::metrics`; nothing here adds a field.
-//!
-//! The binding is optional: without it, and on any failed write, the
-//! request is answered as before and nothing is logged per request.
-
 use std::cell::{Cell, RefCell};
 
 use velmora_bridge::metrics::download::body_point;
@@ -13,12 +6,9 @@ use worker::js_sys::Reflect;
 use worker::wasm_bindgen::JsValue;
 use worker::{AnalyticsEngineDataPointBuilder, AnalyticsEngineDataset, Env};
 
-/// The dataset binding.
 pub const BINDING: &str = "METRICS";
 
 thread_local! {
-    /// The dataset of this isolate; the read from Usenet that reports a
-    /// cache miss has no `Env` at hand.
     static DATASET: RefCell<Option<AnalyticsEngineDataset>> = const { RefCell::new(None) };
 }
 
@@ -26,8 +16,6 @@ thread_local! {
     static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// A number no other request of this isolate got: what a request
-/// without an id of its own is sampled by.
 pub fn next() -> u64 {
     SEEN.with(|n| {
         n.set(n.get().wrapping_add(1));
@@ -61,8 +49,6 @@ pub fn sample_binding(env: &Env) -> u32 {
     read_sample(value)
 }
 
-/// Absent defaults; readonly argument inspection failures, non-string
-/// values (including numbers), and invalid strings all turn sampling off.
 fn read_sample<E>(value: Result<Option<Option<String>>, E>) -> u32 {
     match value {
         Ok(None) => job_sample(None),
@@ -103,8 +89,6 @@ fn write_to(write: impl FnOnce(&AnalyticsEngineDataset)) {
     });
 }
 
-/// One external object body. Child invocations produce operation points,
-/// while only the response to the client contributes plaintext bytes.
 pub struct Download {
     tenant: Option<crate::usage::Recorder>,
     analytics: bool,
@@ -165,8 +149,6 @@ mod tests {
     use super::*;
     #[test]
     fn queue_name_ignores_throwing_undefined_and_numeric_getters() {
-        // `JsValue::as_string()` is None for undefined and numbers. These
-        // fixtures are its converted result; native Rust cannot call JS.
         let throwing = queue_name(|| Err(()));
         let undefined = queue_name(|| Ok::<_, ()>(None));
         let number = queue_name(|| Ok::<_, ()>(None));
@@ -179,9 +161,9 @@ mod tests {
 
     #[test]
     fn job_sample_binding_distinguishes_absence_from_non_strings() {
-        assert_eq!(read_sample(Ok::<_, ()>(None)), 8); // absent/undefined
-        assert_eq!(read_sample(Ok::<_, ()>(Some(None))), 0); // present numeric 0
-        assert_eq!(read_sample(Err(())), 0); // getter threw
+        assert_eq!(read_sample(Ok::<_, ()>(None)), 8);
+        assert_eq!(read_sample(Ok::<_, ()>(Some(None))), 0);
+        assert_eq!(read_sample(Err(())), 0);
         for (raw, rate) in [("1", 1), ("0", 0), ("malformed", 0)] {
             assert_eq!(read_sample(Ok::<_, ()>(Some(Some(raw.into())))), rate);
         }

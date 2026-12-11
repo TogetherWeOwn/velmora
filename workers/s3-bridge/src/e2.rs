@@ -1,14 +1,3 @@
-//! Outbound HTTPS for the recovery copy (`velmora_bridge::remote`) on
-//! the runtime's `fetch`, as the `HttpSend` port asks:
-//!
-//! - every request is bounded by a timeout, the answer's body included;
-//! - no redirect is followed: the request is signed for one host, so a
-//!   3xx is returned as the answer and the bridge refuses it;
-//! - at most `HttpRequest::max_answer` bytes of the body are read, and a
-//!   longer body is no answer.
-//!
-//! Nothing of a request or an answer is logged.
-
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -24,9 +13,7 @@ use worker::{
     RequestRedirect,
 };
 
-/// Bound of one request, the answer's body included.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// Answer headers the bridge reads.
 const CODE_HEADER: &str = "x-amz-error-code";
 const KEPT: [&str; 3] = ["content-length", "etag", CODE_HEADER];
 const AUDIT_ERROR_LIMIT: usize = 4 * 1024;
@@ -37,12 +24,9 @@ pub struct FetchHttp {
 }
 
 fn status_only(request: &HttpRequest, status: u16) -> bool {
-    // The audit only needs the status of non-200 replies. A long or
-    // stalled error body must not turn a known 4xx into an unavailable GET.
     request.method == "GET" && request.max_answer == MAX_AUDIT_BYTES && status != 200
 }
 
-/// True while `have` bytes and `more` to come are within `most`.
 fn fits(have: usize, more: usize, most: usize) -> bool {
     have.checked_add(more).is_some_and(|all| all <= most)
 }
@@ -50,12 +34,9 @@ fn fits(have: usize, more: usize, most: usize) -> bool {
 fn probe_audit_code(response: &HttpResponse) -> bool {
     (400..500).contains(&response.status)
         && response.status != 429
-        // Never use body text to override an explicit provider header.
         && !response.headers.iter().any(|(name, _)| name == CODE_HEADER)
 }
 
-// Keep at most 4 KiB while recovering an XML-only error code. A failed
-// read does not invalidate the status, and the body never leaves here.
 async fn attach_audit_code(
     mut response: HttpResponse,
     mut chunks: impl Stream<Item = worker::Result<Vec<u8>>> + Unpin,
@@ -67,7 +48,6 @@ async fn attach_audit_code(
         let take = chunk.len().min(AUDIT_ERROR_LIMIT - response.body.len());
         response.body.extend_from_slice(&chunk[..take]);
         if let Some(code) = s3_audit_error_code(&response.body) {
-            // Return the code before any stall in the rest of the body.
             response.headers.push((CODE_HEADER.into(), code.into()));
             break;
         }
@@ -90,7 +70,6 @@ async fn exchange(
         "PUT" => Method::Put,
         "HEAD" => Method::Head,
         "GET" => Method::Get,
-        // Nothing else is ever signed: not sent as something it is not.
         _ => return Err(worker::Error::RustError("method".into())),
     })
     .with_headers(headers)
@@ -119,8 +98,6 @@ async fn exchange(
         }
         return Ok(Some(response));
     }
-    // None means the body exceeded the bound; keep that distinct from
-    // a failed exchange so the audit can count a proved size mismatch.
     let mut body = Vec::new();
     let chunks = if request.method == "HEAD" {
         None
@@ -162,7 +139,6 @@ impl HttpSend for FetchHttp {
                 Err(TransportError::BodyTooLong)
             }
             _ => {
-                // Cancel what is left of a timed-out or failed exchange.
                 controller.abort();
                 if let Some(status) = status_on_timeout.get() {
                     Ok(HttpResponse {

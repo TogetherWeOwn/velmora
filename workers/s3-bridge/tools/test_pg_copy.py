@@ -31,8 +31,6 @@ LIMIT = 2**53 - 1
 
 
 def migrations(db):
-    # The source of a cutover is D1 frozen at 0027 (the PostgreSQL
-    # 0001-0003 baseline). Later D1 migrations apply only after cutover.
     files = sorted(p for p in (BRIDGE / "migrations").glob("*.sql") if int(p.name[:4]) <= 27)
     assert [int(p.name[:4]) for p in files] == [*range(1, 23), 25, 26, 27]
     for path in files:
@@ -118,8 +116,6 @@ class CopyTests(unittest.TestCase):
         self.seal_fixture()
 
     def seal_fixture(self):
-        # Direct SQLite edge fixtures simulate a sealed export, including
-        # intentional malformed values that the SQL loader itself rejects.
         with sqlite3.connect(self.db) as db:
             dump = "\n".join(db.iterdump()).encode()
             boundaries = sqlite_boundaries(db, F1)
@@ -163,7 +159,6 @@ class CopyTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db, dump.open("w") as out:
             out.write("PRAGMA defer_foreign_keys=TRUE;\n")
             out.writelines(line + "\n" for line in db.iterdump() if line not in ("BEGIN TRANSACTION;", "COMMIT;"))
-        # Even a syntactically complete file must not load without provenance.
         result = run("pg-copy.py", "--export", dump, "--sqlite", dest, "--f1", self.f1)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--manifest", result.stderr)
@@ -177,7 +172,6 @@ class CopyTests(unittest.TestCase):
         result = run("pg-copy.py", "--export", dump, "--sqlite", dest, *self.source_args())
         self.assertIn("byte count or SHA-256", result.stderr)
         self.assertFalse(dest.exists())
-        # A short export sealed as-is must still fail the independent D1 witness.
         self.manifest_for(data)
         result = run("pg-copy.py", "--export", dump, "--sqlite", dest, *self.source_args())
         self.assertIn("scan_cursors: frozen D1 source boundary mismatch", result.stderr)
@@ -334,8 +328,6 @@ class CopyTests(unittest.TestCase):
 
     def test_cutover_checkout_must_ship_exactly_the_baseline(self):
         check = runpy.run_path(str(OPS / "pg-copy.py"))["require_cutover_checkout"]
-        # This checkout ships the scrub stages after the baseline: no cutover
-        # runs from it.
         with self.assertRaisesRegex(Failure, "the cutover imports and activates exactly 0001/0002/0003"):
             check()
         stages = self.path / "pg"
@@ -425,7 +417,6 @@ class CopyTests(unittest.TestCase):
 
     def test_interrupted_copy_keeps_claim_and_disallows_arm(self):
         conn, env = self.pg()
-        # An orphan late in FK order fails COPY after earlier tables were sent.
         with sqlite3.connect(self.db) as db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("UPDATE outbox SET extent_id='missing' WHERE extent_id='a'")
@@ -498,7 +489,7 @@ class CopyTests(unittest.TestCase):
         stale = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
         self.assertNotEqual(stale.returncode, 0, "a stale F1 receipt accepted an already-started F7")
         self.assertEqual(d1("SELECT * FROM restore_state"), [ARMED])
-        d1("DELETE FROM meta")  # fixture reset only; operators never clear it
+        d1("DELETE FROM meta")
         result = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(d1("SELECT * FROM restore_state"), [BEFORE])

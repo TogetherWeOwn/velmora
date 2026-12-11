@@ -101,7 +101,6 @@ def identity(row):
 
 def plan_store(store, control, args, scratch, scope):
     records = store.inventory()
-    # A mistaken store/prefix must not produce an apparently clean plan.
     found = any(r["name"] == control and r["current"] and not r["marker"] for r in records)
     if not found:
         raise ShredError("current recovery listing lacks its positive control")
@@ -150,8 +149,6 @@ def survivors(store, evidence):
 
 
 def apply(stores, evidence):
-    # Check both stores first. On retry, only planned deletions may
-    # already be absent. Historical versions go before the current one.
     resolved = [survivors(store, ev) for store, ev in zip(stores, evidence, strict=True)]
     for store, (live, selected) in zip(stores, resolved, strict=True):
         for row in selected:

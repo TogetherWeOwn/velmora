@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# Worker entry smoke: ingress checks, then a signed PUT -> GET round trip.
-#
-#   smoke/worker-entry.sh <base-url> [dev-vars-file]
-#
-# Run against the lockfile-pinned Wrangler (`npm ci --ignore-scripts` in workers/s3-bridge,
-# then `node_modules/.bin/wrangler dev --env dev --local --port <p>`) with a
-# throwaway `.dev.vars`. The round trip needs the base URL's host:port to
-# equal S3_HOST (the host clients sign), the S3 handlers and the admin
-# routes; until those exist it prints SKIP, and the last line says so.
-# Set REQUIRE_ROUND_TRIP=1 to make a skip fail the run.
-#
-# Secrets never reach argv, `set -x` output or the log: the admin bearer
-# and the S3 key live in 0600 temp files read by curl (`-H @file`, `-K`).
 set -euo pipefail
 set +x
 
@@ -27,7 +14,6 @@ umask 077
 
 printf 'Authorization: Bearer %s\n' "$(sed -n 's/^ADMIN_TOKEN=//p' "$VARS")" > "$TMP/admin.hdr"
 printf 'Authorization: Bearer %s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$TMP/wrong.hdr"
-# Shape-valid SigV4 header with a bogus signature: passes the presence gate only.
 SIG='Authorization: AWS4-HMAC-SHA256 Credential=AKVLSMOKE0000000000/20261113/auto/s3/aws4_request, SignedHeaders=host, Signature=00'
 
 fails=0
@@ -59,8 +45,6 @@ expect "signed-shape PUT, merged Content-Length" 400 - -X PUT -H "$SIG" \
 expect "/_admin without bearer"              401 Unauthorized "$BASE/_admin/status"
 expect "/_admin with wrong bearer"           403 AccessDenied -H @"$TMP/wrong.hdr" "$BASE/_admin/status"
 
-# Declared length over the cap with the body withheld: the answer must
-# arrive while the client has sent 16 bytes of 16777217.
 echo "== oversized declared length, body withheld"
 python3 -I - "$HOSTPORT" <<'PY' || fails=$((fails + 1))
 import socket, sys, time
@@ -108,7 +92,6 @@ round_trip() {
     -H "x-amz-content-sha256: $(sha256sum "$TMP/obj" | cut -d' ' -f1)" \
     --data-binary @"$TMP/obj" "$BASE/$bucket/$key")
   if [[ $status == 501 ]]; then
-    # The disposable bucket and key stay behind (no delete route yet).
     echo "SKIP deployed_signed_put_get: S3 handlers not implemented yet (left disposable bucket $bucket)"
     skips=$((skips + 1))
     return 0

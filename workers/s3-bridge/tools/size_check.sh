@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# The blocking size check: Cloudflare's 64 MiB uncompressed Worker size
-# limit, measured on what `wrangler deploy` would upload for the bundle
-# already in build/ (bundle.sh). Writes the measurement to $1 (JSON) for
-# the non-blocking report. See tools/bundle_size.py. Needs wrangler from
-# `npm ci`; a dry run reads no credential and calls no API.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 out_json=$1
@@ -19,8 +14,6 @@ WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler deploy --dry-run --env=
 }
 python3 -I tools/bundle_size.py measure "$work/out" "$work/log" "$out_json"
 
-# The release build keeps the measured upload modules so Wrangler does
-# not bundle them again on either side of the staging gate.
 if [ "$#" -eq 2 ]; then
   rm -- "$work/out/README.md"
   find "$work/out" -maxdepth 1 -type f -name '*.map' -delete

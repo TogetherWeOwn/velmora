@@ -16,9 +16,6 @@ pub fn pass_at(scheduled: UnixMs) -> Option<UnixMs> {
 fn random_start(now: UnixMs, slot: usize, fraction: f64) -> String {
     let layout = &Layout::all()[slot / 4];
     let tail = (fraction * 4_294_967_296.0) as u32;
-    // Time-key families need positions *inside* their timestamp space.
-    // Choose the age at a logarithmic scale so the years before the
-    // first record don't dwarf the recent years, months, and weeks.
     const HOUR: i64 = 3_600_000;
     let cutoff = (now.0 - 48 * HOUR).max(0);
     let hours = (cutoff / HOUR + 1) as f64;

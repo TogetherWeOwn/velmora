@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Sets the Worker's KEK secrets from the escrow file:
-#   ops/kek-restore.sh <escrow file> [wrangler args, e.g. --env dev]
-#
-# The escrow file is the one written when the KEK was generated: mode
-# 0600, one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line per KEK
-# version. Each value goes to `wrangler secret put` on stdin; it is never
-# in argv, in the environment of a child, or in this script's output.
-#
-# The file is parsed, not sourced. A line that is not a KEK line, or a
-# value that is not 32 bytes of base64, stops the script before any
-# secret is set.
 
 set -euo pipefail
 set +x
@@ -33,9 +22,6 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "kek-restore: line $n is not VELMORA_KEK_<version>=<value>" >&2
     exit 1
   fi
-  # 32 bytes of base64: 43 characters and one pad, and the same text
-  # when the bytes are encoded again. The last character of a value
-  # with stray low bits decodes here and is refused by the Worker.
   # `printf` is a builtin: the value is in no argv.
   value=${line#*=}
   value=${value%$'\r'}
@@ -53,7 +39,6 @@ unset value line
 LOG=$(mktemp)
 trap 'rm -f "$LOG"' EXIT
 for name in "${names[@]}"; do
-  # The value goes to wrangler on stdin.
   if ! sed -n "s/^$name=//p" "$FILE" | head -n 1 | tr -d '\r\n' |
     npx wrangler secret put "$name" "$@" >"$LOG" 2>&1; then
     echo "kek-restore: wrangler secret put $name failed:" >&2

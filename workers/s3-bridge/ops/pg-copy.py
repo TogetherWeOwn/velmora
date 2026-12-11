@@ -19,16 +19,11 @@ from pg_catalog import (
     source_manifest, source_schema, sqlite_source, write_seal,
 )
 
-# The PostgreSQL stages an import applies: COPY runs after the first, and the
-# target is ready only with exactly these recorded.
 CUTOVER_BASELINE = ("0001", "0002", "0003")
 PG_STAGES = Path(__file__).resolve().parent.parent / "pg"
 
 
 def require_cutover_checkout(stages=PG_STAGES):
-    # Activation (pg-verify.py --activate) verifies every stage this checkout
-    # ships. Stop before the claim if that is not exactly the baseline COPY
-    # imports, rather than leave a fenced target that cannot be activated.
     shipped = tuple(sorted(f.name[:4] for f in stages.glob("[0-9][0-9][0-9][0-9]_*.sql")))
     require(shipped == CUTOVER_BASELINE,
             f"this checkout ships PostgreSQL stages {'/'.join(shipped)}; "
@@ -104,12 +99,10 @@ def load_dump(dump, target, manifest, boundaries, receipt):
             else:
                 verify_dump(inp, manifest)
                 load_stream(inp, command, manifest)
-        # Do not publish a merely well-formed prefix with missing tail rows.
         with sqlite_source(Path(work.name)) as db:
             source_schema(db)
             check_source_arm(db, receipt)
             check_boundaries(db, boundaries, receipt)
-        # Only publish a fully loaded file, and do not overwrite on races.
         os.link(work.name, target)
         write_seal(target, manifest, receipt, boundaries)
 
@@ -162,9 +155,7 @@ def claim(db, schema, key, source):
         for table in source:
             require(db.execute(f"SELECT 1 FROM {ident(table)} LIMIT 1").fetchone() is None,
                     f"target {table} is non-empty")
-        # The row is inserted only when 0002 and all identity resets succeeded.
         db.execute(f"CREATE TABLE {ident(MARKER)} (ready boolean PRIMARY KEY CHECK (ready))")
-        # Do not give the application DML rights on the fence via default grants.
         db.execute(f"REVOKE ALL ON {ident(MARKER)} FROM kofra_app")
 
 
@@ -202,9 +193,6 @@ def mark_ready(db, key):
     with db.transaction():
         lock_w1(db, key)
         require(marker_exists(db), "import claim disappeared before post-COPY completion")
-        # Import-mode migration 0002 installs the post schema and restarts
-        # all three identities transactionally; 0003 replaces the per-row
-        # usage triggers. Check the same PG connection for exactly that ledger.
         ledger = [v for (v,) in db.execute("SELECT version::text FROM schema_migrations ORDER BY version")]
         require(ledger == list(CUTOVER_BASELINE),
                 f"post-COPY ledger must be exactly the cutover baseline {'/'.join(CUTOVER_BASELINE)}")

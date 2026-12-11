@@ -1,63 +1,4 @@
 #!/usr/bin/env bash
-# Slice acceptance through aws-cli: e2e/slice.sh <base-url>
-#
-# Local (base URL on 127.0.0.1 or localhost): starts fakesrv, applies the D1
-# migrations to a throwaway local state, writes a throwaway .dev.vars, starts
-# `wrangler dev --env dev --local --test-scheduled` on the URL's port, then
-# runs the steps. An `https://` local URL serves TLS with a throwaway
-# self-signed certificate that aws-cli and curl are told to trust.
-#
-# aws-cli runs with its default checksum settings (CRC64NVME; over HTTPS the
-# bodies are aws-chunked with a trailing checksum, over HTTP the checksum is
-# a header). Step 0b repeats uploads with `when_required` (no checksum, no
-# aws-chunked), so both client settings are covered in every run. Step 7 restarts it with DEV_DROP_NOTIFY_N=1 so the next
-# queue send is refused, then calls the scheduled handler. Step 7b restarts it
-# with DEV_TOMBSTONE_PUT_DELAY_MS so a DeleteObjects outlasts aws-cli's read
-# timeout. Everything it started or wrote is removed on exit.
-#
-# Remote (any other base URL): runs against a deployed Worker. Nothing is
-# started or migrated. The admin bearer comes from the 0600 file named by
-# VELMORA_ADMIN_TOKEN_FILE. Differences from local, per the prod setup with
-# one backbone:
-#   - setup creates run-unique buckets (slice-, other- and empty-<8 hex>) and
-#     fails if a name is taken; the in-flight peak may be 0 (the status call
-#     can land on another isolate);
-#   - step 4 accepts `verify` (release waits for a second backbone) and polls
-#     up to STEP4_TIMEOUT_SECS (default 900: posting plus VERIFY_DELAY_SECS).
-#     In both modes each extent's stage must agree with required_backbones
-#     from /_admin/status: fewer counting backbones than required means no
-#     release and the pinned copy held;
-#   - step 5 also requires every pinned copy deleted and every cache copy
-#     absent before the cold GET, so it can only be served from Usenet, and
-#     logs the cold-read latency;
-#   - step 5b runs POST /_admin/drill (read from Usenet only, no cache) and
-#     requires match:true and the upload's sha256;
-#   - step 7 waits for CRON_RUNS (default 2) runs of the real cron, each one
-#     advancing last_dispatch_at, instead of calling the scheduled handler.
-#
-# No secret ever appears in argv, in xtrace output or in the log: the bearer
-# reaches curl through a 0600 header file (`-H @file`), the S3 key reaches
-# aws-cli through a 0600 credentials file, and wrangler output is redacted
-# before it is shown.
-#
-# Environment:
-#   FAKESRV_BIN               fakesrv binary (local; default: target/debug/fakesrv)
-#   FAKESRV_PORT              loopback port for fakesrv (local; default 11119)
-#   READY_TIMEOUT_SECS        wait for `wrangler dev` to answer (default 1200;
-#                             the first run compiles the Worker)
-#   VELMORA_ADMIN_TOKEN_FILE  admin bearer file, mode 0600 (remote only)
-#   STEP4_TIMEOUT_SECS        step 4 poll limit (default 180 local, 900 remote)
-#   CRON_RUNS                 cron runs step 7 waits for (remote; default 2)
-#   E2E_PERMITS               local: d1 or do, the PERMITS the Worker runs
-#                             with (default: the dev var in wrangler.toml)
-#   E2E_BODY_PROBE_ONLY       1 runs only the local BYOB body probes
-#   E2E_MGMT_ONLY             1 runs only the local management entry point
-#                             checks (step 0-mgmt)
-#   E2E_SLICED                0 skips step 0c (a 99 MiB PutObject) against a
-#                             remote that runs without MAX_PUT_BYTES
-#
-# Every failure prints `SLICE FAILED at step <n>: <what>` with the expected
-# and the actual value, and the script exits non-zero.
 
 set -euo pipefail
 set +x
@@ -70,22 +11,13 @@ WORKER_DIR=$(cd "$HERE/.." && pwd)
 REPO_DIR=$(cd "$WORKER_DIR/../.." && pwd)
 STEP=prereq
 
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
 log() { printf '[slice %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
-# fail <what> <expected> <actual>
 fail() {
   printf '\nSLICE FAILED at step %s: %s\n  expected: %s\n  actual:   %s\n\n' \
     "$STEP" "$1" "$2" "$(printf '%s' "$3" | head -c 2000)" >&2
   exit 1
 }
-
-# ---------------------------------------------------------------------------
-# Base URL, mode, prerequisites
-# ---------------------------------------------------------------------------
 
 if [[ ! $BASE =~ ^(https?)://([^/:]+)(:([0-9]+))?$ ]]; then
   fail "base URL" "scheme://host[:port] with no path" "$BASE"
@@ -114,12 +46,9 @@ WRANGLER_PID=
 FAKESRV_PID=
 DEV_VARS_WRITTEN=0
 SECRETS=()
-# Extra curl arguments (the local TLS trust anchor).
 CURL_TLS=()
-# Access key ids this run minted; a remote run revokes them on exit.
 KEY_IDS=()
 
-# Kills a process and its whole process group (wrangler spawns workerd).
 stop_group() {
   local pid=$1
   [[ -n $pid ]] || return 0
@@ -133,8 +62,6 @@ not_running() { ! kill -0 "$1" 2>/dev/null; }
 cleanup() {
   local rc=$?
   set +e
-  # A remote run leaves no key behind, also when it failed. Best effort:
-  # a 404 is a key that is gone already.
   if [[ $MODE == remote && -f $T/admin.hdr ]]; then
     local id code
     for id in "${KEY_IDS[@]}"; do
@@ -166,9 +93,6 @@ redacted_tail() {
   done >&2
 }
 
-# poll <timeout-secs> <interval-secs> <command...>: true once the command
-# succeeds; false when the timeout passes, or at once when the command
-# returns 2 (give up: e.g. the awaited process has exited).
 poll() {
   local timeout=$1 interval=$2 rc
   shift 2
@@ -185,10 +109,6 @@ poll() {
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-# ---------------------------------------------------------------------------
-# Local environment: fakesrv, migrations, .dev.vars, wrangler dev
-# ---------------------------------------------------------------------------
-
 if [[ $MODE == local ]]; then
   STEP=local-setup
   WRANGLER="$WORKER_DIR/node_modules/.bin/wrangler"
@@ -202,13 +122,9 @@ if [[ $MODE == local ]]; then
   port_open "$PORT" && fail "port $PORT" "free for wrangler dev" "already in use"
   port_open "$FAKESRV_PORT" && fail "port $FAKESRV_PORT" "free for fakesrv" "already in use"
 
-  # Throwaway values, generated here and never printed.
   KEK=$(openssl rand -base64 32)
   ADMIN_TOKEN=$(openssl rand -hex 32)
   NNTP_PASS=$(openssl rand -hex 16)
-  # The management plane's service tokens (step 0-mgmt): a standard, a
-  # confirmed and a standard one that is disabled. The Worker gets their
-  # SHA-256 digests as secrets; `sha` reads its value from stdin.
   MGMT_STANDARD=$(openssl rand -hex 32)
   MGMT_CONFIRMED=$(openssl rand -hex 32)
   MGMT_DISABLED=$(openssl rand -hex 32)
@@ -228,28 +144,19 @@ if [[ $MODE == local ]]; then
   poll 30 0.2 port_open "$FAKESRV_PORT" ||
     { redacted_tail "$T/fakesrv.log"; fail "fakesrv listening" "port $FAKESRV_PORT open within 30 s" "closed"; }
 
-  # write_dev_vars <drop-notify-n> [<tombstone-put-delay-ms>]: the
-  # throwaway .dev.vars (0600). printf is a builtin, so the values never
-  # reach argv.
   write_dev_vars() {
     DEV_VARS_WRITTEN=1
     {
       printf 'VELMORA_KEK_1=%s\n' "$KEK"
       printf 'ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN"
-      # The management entry point, on for step 0-mgmt; .dev.vars values
-      # are secrets to the Worker.
       printf 'MGMT_ENTRY=on\n'
       printf 'MGMT_TOKEN_SHA256_STANDARD=%s,%s\n' "$MGMT_STANDARD_SHA" "$MGMT_DISABLED_SHA"
       printf 'MGMT_TOKEN_SHA256_CONFIRMED=%s\n' "$MGMT_CONFIRMED_SHA"
       printf 'NNTP_PROVIDERS=[{"id":"fake1","host":"127.0.0.1","port":%s,"tls":false,"user":"slice","pass":"%s","backbone":"fake","post":true,"read":true,"max_conns":2,"max_ips":2}]\n' \
         "$FAKESRV_PORT" "$NNTP_PASS"
-      # The host clients sign is this run's port, not the default in wrangler.toml.
       printf 'S3_HOST=%s:%s\n' "$HOST" "$PORT"
-      # Dev only: the first n queue sends of the isolate are refused (step 7).
       printf 'DEV_DROP_NOTIFY_N=%s\n' "$1"
-      # Dev only: every tombstone put waits this long first (step 7b).
       printf 'DEV_TOMBSTONE_PUT_DELAY_MS=%s\n' "${2:-0}"
-      # Where provider permits come from; unset leaves the shipped var.
       case ${E2E_PERMITS:-} in
         '') ;;
         d1) printf 'PERMITS=d1\n' ;;
@@ -271,9 +178,6 @@ if [[ $MODE == local ]]; then
     redacted_tail "$T/migrate.log"
     fail "d1 migrations apply" "exit 0" "non-zero exit (log above)"
   fi
-  # Step 0-mgmt's catalogue: the tenant and reservation tables (SQLite
-  # twins for local tests only), one active tenant and the disabled
-  # token's digest. Through a 0600 file, never argv.
   {
     cat "$WORKER_DIR/migrations-local/0007_tenants.sql" "$WORKER_DIR/migrations-local/0011_mgmt_idempotency.sql"
     printf "INSERT INTO tenants (id, external_ref, state, created_at_ms, updated_at_ms) VALUES ('%s', 'e2e-workspace', 'active', 1, 1);\n" "$MGMT_TENANT"
@@ -292,7 +196,6 @@ if [[ $MODE == local ]]; then
     [[ $code != 000 ]]
   }
 
-  # Local TLS: a throwaway self-signed certificate for 127.0.0.1/localhost.
   TLS_ARGS=()
   if [[ $SCHEME == https ]]; then
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$HOST" \
@@ -304,8 +207,6 @@ if [[ $MODE == local ]]; then
     export AWS_CA_BUNDLE="$T/tls-cert.pem"
   fi
 
-  # Starts `wrangler dev` on the persisted local state and waits until it
-  # answers (or exits, which fails at once).
   start_wrangler() {
     local rc=0
     setsid "$WRANGLER" dev "$HERE/body-probe.mjs" --env dev --local --test-scheduled \
@@ -323,7 +224,6 @@ if [[ $MODE == local ]]; then
     log "wrangler dev is answering"
   }
 
-  # Stops `wrangler dev` and waits until its port is free again.
   stop_wrangler() {
     stop_group "$WRANGLER_PID"
     WRANGLER_PID=
@@ -346,11 +246,6 @@ else
   unset ADMIN_TOKEN
 fi
 
-# ---------------------------------------------------------------------------
-# Request helpers
-# ---------------------------------------------------------------------------
-
-# adm <what> <curl args...>: admin call; prints the body; fails on HTTP >= 300.
 adm() {
   local what=$1 code
   shift
@@ -362,7 +257,6 @@ adm() {
   cat "$T/adm.out"
 }
 
-# adm_try: like adm, but returns non-zero instead of failing (for polls).
 adm_try() {
   local code
   code=$(curl -sS "${CURL_TLS[@]}" -o "$T/adm.out" -w '%{http_code}' --max-time 60 -H @"$T/admin.hdr" "$@" 2>/dev/null) || return 1
@@ -370,13 +264,10 @@ adm_try() {
   cat "$T/adm.out"
 }
 
-# jcheck <what> <jq filter> <json>: the filter must yield true.
 jcheck() {
   jq -e "$2" >/dev/null 2>&1 <<<"$3" || fail "$1" "jq: $2" "$3"
 }
 
-# expect_err <what> <pattern> <command...>: the command must fail and its
-# output must match the pattern (`! cmd` is not an assertion under set -e).
 expect_err() {
   local what=$1 want=$2 out
   shift 2
@@ -386,7 +277,6 @@ expect_err() {
   grep -Eq -- "$want" <<<"$out" || fail "$what" "a failure matching '$want'" "$out"
 }
 
-# same_bytes <what> <expected-file> <actual-file>
 same_bytes() {
   if cmp -s "$2" "$3"; then
     log "$1: equal, $(stat -c %s "$3") bytes, sha256 $(sha256sum <"$3" | cut -c1-64)"
@@ -396,7 +286,6 @@ same_bytes() {
     "$(stat -c %s "$3" 2>/dev/null || echo 0) bytes, sha256 $(sha256sum <"$3" | cut -c1-64), $(cmp "$2" "$3" 2>&1 | head -1)"
 }
 
-# Runs aws and fails the step with its output if it fails.
 run_aws() {
   local what=$1 out
   shift
@@ -406,29 +295,18 @@ run_aws() {
 
 now_ms() { date +%s%3N; }
 
-# adm_code <curl args...>: admin call; prints only the HTTP status.
 adm_code() {
   curl -sS "${CURL_TLS[@]}" -o "$T/adm.out" -w '%{http_code}' --max-time 300 -H @"$T/admin.hdr" "$@" 2>"$T/adm.err" ||
     fail "admin call" "an HTTP answer" "curl: $(<"$T/adm.err")"
 }
 
-# make_bucket <name>: a new disposable bucket. Any answer but 2xx fails the
-# run, a 409 (name taken) included: a run never reuses a bucket.
 make_bucket() {
   adm "POST /_admin/buckets $1" -XPOST "$BASE/_admin/buckets" -H 'content-type: application/json' \
     -d "{\"name\":\"$1\",\"disposable\":true}" >/dev/null
 }
 
-# ---------------------------------------------------------------------------
-# Setup: buckets, key, aws-cli
-# ---------------------------------------------------------------------------
-
 STEP=0-setup
 log "step $STEP"
-# Remote runs get their own buckets, so a run never touches data it did
-# not write and overlapping runs cannot see each other's objects. Local
-# runs start from an empty throwaway state.
-# EB never holds anything: step 3c deletes it.
 if [[ $MODE == local ]]; then
   SB=slice OB=other EB=empty
 else
@@ -439,7 +317,6 @@ log "buckets: $SB, $OB, $EB"
 make_bucket "$SB"
 make_bucket "$OB"
 make_bucket "$EB"
-# The key secret goes straight from curl through jq into a 0600 file.
 adm "POST /_admin/keys" -XPOST "$BASE/_admin/keys" -H 'content-type: application/json' \
   -d "{\"buckets\":[\"$SB\",\"$OB\",\"$EB\"],\"perm\":\"rw\"}" >"$T/key.json"
 jq -e '(.access_key_id|type=="string") and (.secret|type=="string")' "$T/key.json" >/dev/null ||
@@ -451,10 +328,8 @@ rm -- "$T/key.json"
 
 export AWS_SHARED_CREDENTIALS_FILE="$T/aws-credentials" AWS_CONFIG_FILE="$T/aws-config"
 export AWS_DEFAULT_REGION=auto AWS_EC2_METADATA_DISABLED=true AWS_PAGER=''
-# The client's default checksum settings: no AWS_*_CHECKSUM_* override.
 unset AWS_REQUEST_CHECKSUM_CALCULATION AWS_RESPONSE_CHECKSUM_VALIDATION
 aws configure set default.s3.addressing_style path
-# Multipart stays at the aws-cli defaults: 8 MiB parts, 10 concurrent.
 S3=(aws s3 --endpoint-url "$BASE" --only-show-errors)
 S3API=(aws s3api --endpoint-url "$BASE")
 
@@ -483,7 +358,6 @@ if [[ $MODE == local ]]; then
   jcheck "inflight_peak_bytes within the 48 MiB budget" \
     '(.inflight_peak_bytes | type == "number") and .inflight_peak_bytes > 0 and .inflight_peak_bytes <= 50331648' "$json"
 else
-  # The answering isolate may not be one that served the uploads.
   jcheck "inflight_peak_bytes within the 48 MiB budget" \
     '(.inflight_peak_bytes | type == "number") and .inflight_peak_bytes <= 50331648' "$json"
   log "inflight_peak_bytes of the answering isolate: $(jq -r .inflight_peak_bytes <<<"$json")"
@@ -492,9 +366,6 @@ if [[ $MODE == local ]]; then
   json=$(adm "POST /_admin/dev/guard-selftest" -XPOST "$BASE/_admin/dev/guard-selftest")
   jcheck "guard self-test rolls back" '.rolled_back == true' "$json"
 fi
-# Prove which framing the default client used: aws-chunked with a trailing
-# checksum over HTTPS, a checksum header over HTTP. The debug log stays in
-# the 0600 scratch directory and only a fixed verdict is ever printed.
 if [[ $SCHEME == https ]]; then
   WANT_FRAMING='aws-chunked.*STREAMING-UNSIGNED-PAYLOAD-TRAILER|STREAMING-UNSIGNED-PAYLOAD-TRAILER.*aws-chunked'
 else
@@ -506,13 +377,8 @@ grep -Eq -- "$WANT_FRAMING" "$T/framing.log" ||
   fail "default client framing over $SCHEME" "request headers matching $WANT_FRAMING" "not found in the aws-cli debug log"
 rm -f "$T/framing.log"
 run_aws "DELETE a/framing.bin" "${S3API[@]}" delete-object --bucket "$SB" --key a/framing.bin >/dev/null
-# The default single PUT stored the client's CRC64NVME and returns it.
 json=$(run_aws "HEAD a/small.bin with checksum mode" "${S3API[@]}" head-object --bucket "$SB" --key a/small.bin --checksum-mode ENABLED)
 jcheck "HEAD a/small.bin returns the stored CRC64NVME" '(.ChecksumCRC64NVME | type == "string") and (.ChecksumCRC64NVME | length == 12)' "$json"
-
-# ---------------------------------------------------------------------------
-# 0b the same uploads with checksums only when required (no aws-chunked)
-# ---------------------------------------------------------------------------
 
 STEP=0b-when-required
 log "step $STEP"
@@ -525,8 +391,6 @@ same_bytes "GET w/small.bin equals the upload" "$T/small.bin" "$T/got-w-small.bi
 run_aws "GET w/mid.bin (when_required)" "${WHEN_REQUIRED[@]}" "${S3[@]}" cp "s3://$SB/w/mid.bin" "$T/got-w-mid.bin" >/dev/null
 same_bytes "GET w/mid.bin equals the upload" "$T/mid.bin" "$T/got-w-mid.bin"
 rm -f "$T/mid.bin" "$T/got-w-mid.bin" "$T/got-w-small.bin"
-# Bodies of 0 and 1 byte, both framings: the body reader's end of a body
-# that has (almost) nothing in it.
 : >"$T/len0.bin"
 head -c 1 /dev/urandom >"$T/len1.bin"
 for n in 0 1; do
@@ -541,13 +405,7 @@ for n in 0 1; do
 done
 rm -- "$T/len0.bin" "$T/len1.bin"
 
-# ---------------------------------------------------------------------------
-# 0c one PutObject above one extent (stored as slices of 8 MiB)
-# ---------------------------------------------------------------------------
-
 STEP=0c-sliced-put
-# The shipped vars set MAX_PUT_BYTES to 99 MiB. E2E_SLICED=0 skips the step
-# against a remote that runs without it.
 if [[ ${E2E_SLICED:-1} == 1 ]]; then
   log "step $STEP"
   head -c 103809024 /dev/urandom >"$T/sliced.bin" # 99 MiB, the limit: 13 slices
@@ -556,7 +414,6 @@ if [[ ${E2E_SLICED:-1} == 1 ]]; then
   json=$(run_aws "PutObject s/sliced.bin (99 MiB in one request)" "${S3API[@]}" put-object \
     --bucket "$SB" --key s/sliced.bin --body "$T/sliced.bin")
   log "PutObject s/sliced.bin: $(($(now_ms) - t0)) ms for 103809024 bytes"
-  # The ETag of a single PUT is the MD5 of the whole body, with no part count.
   jcheck "PutObject s/sliced.bin returns the MD5 of the body as its ETag" \
     ".ETag == \"\\\"$WANT_MD5\\\"\"" "$json"
   json=$(run_aws "HEAD s/sliced.bin" "${S3API[@]}" head-object --bucket "$SB" --key s/sliced.bin)
@@ -566,12 +423,10 @@ if [[ ${E2E_SLICED:-1} == 1 ]]; then
   jcheck "s/sliced.bin is 13 extents" '.extents | length == 13' "$json"
   run_aws "GET s/sliced.bin" "${S3[@]}" cp "s3://$SB/s/sliced.bin" "$T/got-sliced.bin" >/dev/null
   same_bytes "GET s/sliced.bin equals the upload" "$T/sliced.bin" "$T/got-sliced.bin"
-  # A range that starts in the first slice and ends in the second.
   run_aws "GET s/sliced.bin bytes=8388000-8389000" "${S3API[@]}" get-object --bucket "$SB" --key s/sliced.bin \
     --range bytes=8388000-8389000 "$T/got-sliced.bin" >/dev/null
   dd if="$T/sliced.bin" of="$T/sliced-want.bin" bs=1 skip=8388000 count=1001 status=none
   same_bytes "range body equals bytes 8388000-8389000" "$T/sliced-want.bin" "$T/got-sliced.bin"
-  # The same without a checksum from the client: one extent and one byte.
   head -c 16777217 "$T/sliced.bin" >"$T/sliced-want.bin"
   WANT_MD5=$(md5sum <"$T/sliced-want.bin" | cut -c1-32)
   json=$(run_aws "PutObject s/over.bin (when_required)" "${WHEN_REQUIRED[@]}" "${S3API[@]}" put-object \
@@ -580,7 +435,6 @@ if [[ ${E2E_SLICED:-1} == 1 ]]; then
     ".ETag == \"\\\"$WANT_MD5\\\"\"" "$json"
   run_aws "GET s/over.bin (when_required)" "${WHEN_REQUIRED[@]}" "${S3[@]}" cp "s3://$SB/s/over.bin" "$T/got-sliced.bin" >/dev/null
   same_bytes "GET s/over.bin equals the upload" "$T/sliced-want.bin" "$T/got-sliced.bin"
-  # A published write leaves no row behind; nothing waits for the sweep.
   json=$(adm "GET /_admin/status" "$BASE/_admin/status")
   jcheck "write_intents in /_admin/status" \
     '.write_intents | (.sweep == "on" or .sweep == "off") and ([.open_writes, .waiting_writes, .kept_writes, .kept_slices, .anomalies] | all(type == "number"))' "$json"
@@ -589,14 +443,10 @@ if [[ ${E2E_SLICED:-1} == 1 ]]; then
       '.write_intents == {sweep: "on", open_writes: 0, waiting_writes: 0, oldest_waiting_at: null, kept_writes: 0, kept_slices: 0, oldest_kept_at: null, anomalies: 0}' "$json"
   fi
   log "write_intents: $(jq -c .write_intents <<<"$json")"
-  # Deleted here, so that the later steps post and verify what they did before.
   run_aws "DELETE s/sliced.bin" "${S3API[@]}" delete-object --bucket "$SB" --key s/sliced.bin >/dev/null
   run_aws "DELETE s/over.bin" "${S3API[@]}" delete-object --bucket "$SB" --key s/over.bin >/dev/null
   rm -f "$T/sliced.bin" "$T/got-sliced.bin" "$T/sliced-want.bin"
 
-  # A multipart upload in parts above one extent: 300 MiB in parts of
-  # 95 MiB (three of them, and one of 15 MiB), each stored as slices.
-  # Three parts stream concurrently within the 48 MiB request budget.
   STEP=0d-sliced-parts
   log "step $STEP"
   cp "$T/aws-config" "$T/aws-config-95"
@@ -621,11 +471,9 @@ PY
   jcheck "HEAD s/parts.bin: 300 MiB, and the ETag of four parts" \
     ".ContentLength == 314572800 and .ETag == \"\\\"$WANT_ETAG\\\"\"" "$json"
   json=$(adm "GET /_admin/objects/$SB/s/parts.bin" "$BASE/_admin/objects/$SB/s/parts.bin")
-  # Six slices for each 95 MiB part, one extent for the last part.
   jcheck "s/parts.bin is 19 extents" '.extents | length == 19' "$json"
   run_aws "GET s/parts.bin" "${S3[@]}" cp "s3://$SB/s/parts.bin" "$T/got-parts.bin" >/dev/null
   same_bytes "GET s/parts.bin equals the upload" "$T/parts.bin" "$T/got-parts.bin"
-  # A range over the end of the first part (95 MiB = 99614720 bytes).
   run_aws "GET s/parts.bin bytes=99614220-99615220" "${S3API[@]}" get-object --bucket "$SB" --key s/parts.bin \
     --range bytes=99614220-99615220 "$T/got-parts.bin" >/dev/null
   dd if="$T/parts.bin" of="$T/parts-want.bin" bs=1 skip=99614220 count=1001 status=none
@@ -642,10 +490,6 @@ else
   log "step $STEP skipped (E2E_SLICED is not 1)"
 fi
 
-# ---------------------------------------------------------------------------
-# 1 read-after-write (served from SAFETY)
-# ---------------------------------------------------------------------------
-
 STEP=1-read-after-write
 log "step $STEP"
 run_aws "GET a/big.bin" "${S3[@]}" cp "s3://$SB/a/big.bin" "$T/got-big.bin" >/dev/null
@@ -653,21 +497,14 @@ same_bytes "GET a/big.bin equals the upload" "$T/big.bin" "$T/got-big.bin"
 run_aws "GET a/small.bin" "${S3[@]}" cp "s3://$SB/a/small.bin" "$T/got-small.bin" >/dev/null
 same_bytes "GET a/small.bin equals the upload" "$T/small.bin" "$T/got-small.bin"
 
-# ---------------------------------------------------------------------------
-# 1a a GET in sub-ranges (GET_FANOUT_BYTES; 8 MiB in the dev environment)
-# ---------------------------------------------------------------------------
-
 STEP=1a-get-in-sub-ranges
 log "step $STEP"
-# The route of a sub-request is not for clients: without a token, with a
-# made-up one, and with a valid S3 signature it is refused.
 for hdr in 'x-none: 1' 'x-velmora-fanout-token: v1.1.9999999999999.0.1.b.g.00'; do
   code=$(curl -sS "${CURL_TLS[@]}" -o "$T/fan.out" -w '%{http_code}' --max-time 60 -H "$hdr" "$BASE/_fanout") ||
     fail "GET /_fanout ($hdr)" "an HTTP answer" "curl failed"
   [[ $code == 403 ]] || fail "GET /_fanout ($hdr)" "403" "$code $(head -c 300 "$T/fan.out")"
 done
 expect_err "signed GET /_fanout" 'AccessDenied|403|Forbidden' "${S3API[@]}" list-objects-v2 --bucket _fanout
-# sub_requests: the sub-requests this Worker has answered with 200 so far.
 # Each request record is one object, which wrangler prints over several
 # lines ending in a `}` line.
 sub_requests() { awk "/bucket: '_fanout'/ { b = 1 } /status: 200,?\$/ { s = 1 } /^}/ { if (b && s) n++; b = s = 0 } END { print n + 0 }" "$T/wrangler.log"; }
@@ -681,7 +518,6 @@ if [[ $MODE == local ]]; then
   after=$(sub_requests)
   ((after - before == 12)) ||
     fail "GET a/big.bin in one request" "12 sub-requests of 8 MiB" "$((after - before))"
-  # A range that begins and ends inside a sub-range: 35,000,001 bytes, 5 sub-ranges.
   before=$after
   json=$(run_aws "GET a/big.bin bytes=5000000-40000000" "${S3API[@]}" get-object --bucket "$SB" --key a/big.bin \
     --range bytes=5000000-40000000 "$T/got-fan.bin")
@@ -692,7 +528,6 @@ if [[ $MODE == local ]]; then
   after=$(sub_requests)
   ((after - before == 5)) ||
     fail "GET a/big.bin bytes=5000000-40000000" "5 sub-requests" "$((after - before))"
-  # One sub-range and one byte, to the end of the object.
   json=$(run_aws "GET a/big.bin bytes=-8388609" "${S3API[@]}" get-object --bucket "$SB" --key a/big.bin \
     --range bytes=-8388609 "$T/got-fan.bin")
   jcheck "the suffix range is a 206 of 8,388,609 bytes" '.ContentLength == 8388609' "$json"
@@ -700,8 +535,6 @@ if [[ $MODE == local ]]; then
   same_bytes "suffix range body equals the last 8,388,609 bytes" "$T/fan-want.bin" "$T/got-fan.bin"
   ((($(sub_requests)) - after == 2)) ||
     fail "GET a/big.bin bytes=-8388609" "2 sub-requests" "$(($(sub_requests) - after))"
-  # Close a real HTTP connection mid-body. The parent releases its
-  # sub-range window even though the client never reads the full response.
   aborted_downloads() { awk '/fanout: download aborted/ { n++ } END { print n + 0 }' "$T/wrangler.log"; }
   before_abort=$(aborted_downloads)
   got=$(python3 -I "$HERE/sigv4_get.py" "$BASE" "$SB/a/big.bin" identity identity "$T/fan-prefix.bin" 65536)
@@ -716,36 +549,24 @@ if [[ $MODE == local ]]; then
 fi
 rm -f "$T/fan.out"
 
-# ---------------------------------------------------------------------------
 # 1b a signed Accept-Encoding (rclone's default; aws-cli never signs it)
-# ---------------------------------------------------------------------------
 
 STEP=1b-signed-accept-encoding
 log "step $STEP"
-# The edge (and wrangler dev) rewrites Accept-Encoding before the Worker
-# runs; the Worker verifies against the client's own value. The helper reads
-# the 0600 credentials file itself and prints only status and error code.
 SIGV4_GET=(python3 -I "$WORKER_DIR/e2e/sigv4_get.py" "$BASE" "$SB/a/small.bin")
 got=$("${SIGV4_GET[@]}" gzip gzip "$T/got-ae.bin" 2>&1) ||
   fail "GET a/small.bin with Accept-Encoding: gzip signed" "the helper exits 0" "$got"
 [[ $got == "200 -" ]] ||
   fail "GET a/small.bin with Accept-Encoding: gzip signed" "200" "$got"
 same_bytes "GET with a signed Accept-Encoding equals the upload" "$T/small.bin" "$T/got-ae.bin"
-# Signed one value, sent another: refused, never served.
 got=$("${SIGV4_GET[@]}" gzip identity "$T/got-ae.bin" 2>&1) ||
   fail "GET a/small.bin, signed gzip, sent identity" "the helper exits 0" "$got"
 [[ $got == "403 SignatureDoesNotMatch" ]] ||
   fail "GET a/small.bin, signed gzip, sent identity" "403 SignatureDoesNotMatch" "$got"
 rm -f "$T/got-ae.bin"
 
-# ---------------------------------------------------------------------------
-# 1b2 a stored Content-Encoding is served as stored
-# ---------------------------------------------------------------------------
-
 STEP=1b2-stored-content-encoding
 log "step $STEP"
-# An object uploaded already gzipped, with Content-Encoding: gzip, comes
-# back as the stored bytes: the runtime must not compress it again.
 for i in $(seq 1 200); do printf '<p>stored gzip line %d</p>\n' "$i"; done | gzip -n -c >"$T/enc.html.gz"
 run_aws "PUT a/enc.html (Content-Encoding: gzip)" "${S3API[@]}" put-object --bucket "$SB" --key a/enc.html \
   --body "$T/enc.html.gz" --content-type text/html --content-encoding gzip >/dev/null
@@ -764,15 +585,8 @@ jcheck "HEAD a/enc.html keeps its length and strong ETag" \
 run_aws "DELETE a/enc.html" "${S3API[@]}" delete-object --bucket "$SB" --key a/enc.html >/dev/null
 rm -f "$T/enc.html.gz" "$T/got-enc.bin"
 
-# ---------------------------------------------------------------------------
-# 1c an access key: minted, used, revoked, refused
-# ---------------------------------------------------------------------------
-
 STEP=1c-key-revoke
 log "step $STEP"
-# A second, read-only key. Its secret goes from curl through jq into its
-# own 0600 credentials file, as the first one did; the presigned URL stays
-# in a variable and is never printed.
 adm "POST /_admin/keys (second key)" -XPOST "$BASE/_admin/keys" -H 'content-type: application/json' \
   -d "{\"buckets\":[\"$SB\"],\"perm\":\"ro\"}" >"$T/key2.json"
 RK_ID=$(jq -r '.access_key_id // empty' "$T/key2.json")
@@ -784,8 +598,6 @@ rm -f "$T/key2.json"
 RK=(env AWS_SHARED_CREDENTIALS_FILE="$T/aws-credentials-2")
 run_aws "GET a/small.bin with the second key" "${RK[@]}" "${S3[@]}" cp "s3://$SB/a/small.bin" "$T/got-rk.bin" >/dev/null
 same_bytes "GET with the second key equals the upload" "$T/small.bin" "$T/got-rk.bin"
-# The URL is a read credential: it goes to curl through a 0600 config
-# file, never through argv.
 if ! "${RK[@]}" aws s3 presign "s3://$SB/a/small.bin" --endpoint-url "$BASE" --expires-in 900 \
   >"$T/presigned.url" 2>"$T/presign.err"; then
   fail "presign a/small.bin with the second key" "aws exits 0" "$(<"$T/presign.err")"
@@ -796,7 +608,6 @@ code=$(curl -sS "${CURL_TLS[@]}" -o "$T/got-rk.bin" -w '%{http_code}' --max-time
 [[ $code == 200 ]] || fail "presigned GET with the second key" "HTTP 200" "HTTP $code"
 same_bytes "presigned GET equals the upload" "$T/small.bin" "$T/got-rk.bin"
 rm -f "$T/got-rk.bin"
-# Listed with its grant, without a secret; followed page by page.
 listed_key() {
   local after='' page
   while :; do
@@ -816,7 +627,6 @@ jcheck "the second key is listed as read-only on $SB" \
   "(.grants == [{\"bucket\": \"$SB\", \"perm\": \"ro\"}]) and .status == \"active\" and .kind == \"s3\" and (.created_at | type == \"number\")" "$json"
 code=$(adm_code -X DELETE "$BASE/_admin/keys/$RK_ID")
 [[ $code == 204 ]] || fail "DELETE /_admin/keys/<second key>" "HTTP 204" "HTTP $code $(<"$T/adm.out")"
-# Refused on the very next request: signed, and the URL presigned before.
 expect_err "GET with the revoked key" 'InvalidAccessKeyId' \
   "${RK[@]}" "${S3API[@]}" get-object --bucket "$SB" --key a/small.bin "$T/got-rk.bin"
 code=$(curl -sS "${CURL_TLS[@]}" -o "$T/rk.out" -w '%{http_code}' --max-time 60 -K "$T/presigned.curl" 2>/dev/null) || code=000
@@ -826,13 +636,8 @@ rm -f "$T/rk.out" "$T/got-rk.bin" "$T/aws-credentials-2" "$T/presigned.curl"
 code=$(adm_code -X DELETE "$BASE/_admin/keys/$RK_ID")
 [[ $code == 404 ]] || fail "DELETE /_admin/keys/<second key> again" "HTTP 404" "HTTP $code"
 listed_key "$RK_ID" >/dev/null && fail "GET /_admin/keys after the revocation" "the second key absent" "listed"
-# The first key is untouched.
 run_aws "GET a/small.bin with the first key after the revocation" "${S3[@]}" cp "s3://$SB/a/small.bin" "$T/got-small.bin" >/dev/null
 same_bytes "GET with the first key equals the upload" "$T/small.bin" "$T/got-small.bin"
-
-# ---------------------------------------------------------------------------
-# 2 HEAD / LIST / multipart ETag shape / a key with reserved characters
-# ---------------------------------------------------------------------------
 
 STEP=2-head-list-etag
 log "step $STEP"
@@ -848,10 +653,6 @@ json=$(run_aws "ListObjectsV2 continuation" "${S3API[@]}" list-objects-v2 --buck
 jcheck "LIST across pages of one key" \
   '[.Contents[].Key] == ["a/big.bin","a/small.bin","a/sp ace+plus%25/ü.bin"]' "$json"
 
-# ---------------------------------------------------------------------------
-# 3 range across an extent boundary (8 MiB)
-# ---------------------------------------------------------------------------
-
 STEP=3-range-across-extents
 log "step $STEP"
 run_aws "GET a/big.bin bytes=8388000-8389000" "${S3API[@]}" get-object --bucket "$SB" --key a/big.bin \
@@ -859,9 +660,6 @@ run_aws "GET a/big.bin bytes=8388000-8389000" "${S3API[@]}" get-object --bucket 
 dd if="$T/big.bin" of="$T/range-want.bin" bs=1 skip=8388000 count=1001 status=none
 same_bytes "range body equals bytes 8388000-8389000" "$T/range-want.bin" "$T/range.bin"
 
-# 3a conditional writes: a key is created once (If-None-Match: *) and
-# replaced or deleted only while it holds the object that is named
-# (If-Match). A refused write stores nothing.
 STEP=3a-conditional-writes
 log "step $STEP"
 printf 'second' >"$T/second.bin"
@@ -890,7 +688,6 @@ run_aws "DELETE If-Match: *" "${S3API[@]}" delete-object --bucket "$SB" --key a/
 expect_err "a/cond is deleted" '\(404\)' \
   "${S3API[@]}" head-object --bucket "$SB" --key a/cond
 
-# 3b safety rules: upload ID is bound to its bucket and key.
 STEP=3b-safety-rules
 log "step $STEP"
 json=$(run_aws "CreateMultipartUpload a/mp" "${S3API[@]}" create-multipart-upload --bucket "$SB" --key a/mp)
@@ -904,7 +701,6 @@ expect_err "UploadPart under another key" NoSuchUpload \
 run_aws "Abort a/mp under its own bucket and key" \
   "${S3API[@]}" abort-multipart-upload --bucket "$SB" --key a/mp --upload-id "$UP" >/dev/null
 
-# 3c the listings of multipart uploads, DeleteObjects and DeleteBucket.
 STEP=3c-listings-batch-delete-bucket
 log "step $STEP"
 json=$(run_aws "ListMultipartUploads of $OB before any upload" \
@@ -993,9 +789,6 @@ if [[ ${E2E_DELETE_MANY:-$([[ $MODE == local ]] && echo 1 || echo 0)} == 1 ]]; t
   jcheck "none of the 1,000 keys is still listed" '(.Contents // []) | length == 0' "${json:-{\}}"
 fi
 
-# DeleteBucket. A bucket goes only through the admin token, and only while
-# it never held anything: an S3 key gets BucketNotEmpty for a bucket in use
-# and AccessDenied otherwise, and changes nothing either way.
 expect_err "DeleteBucket of a bucket with objects, by an S3 key" 'BucketNotEmpty' \
   "${S3API[@]}" delete-bucket --bucket "$SB"
 expect_err "DeleteBucket of an empty bucket, by an S3 key" 'AccessDenied' \
@@ -1020,22 +813,14 @@ run_aws "HEAD a/small.bin after the other bucket was deleted" \
 run_aws "ListObjectsV2 of $OB after the other bucket was deleted" \
   "${S3API[@]}" list-objects-v2 --bucket "$OB" >/dev/null
 
-# ---------------------------------------------------------------------------
-# 4 posting + verification reached (poll <= 180 s)
-# ---------------------------------------------------------------------------
-
 STEP=4-post-and-verify
 log "step $STEP"
 if [[ $MODE == local ]]; then
   REACHED='.extents | length > 0 and all(.stage == "release" or .stage == "done")'
 else
-  # One backbone: release waits for the second, which is correct.
   REACHED='.extents | length > 0 and all(.stage == "verify" or .stage == "release" or .stage == "done")'
 fi
 COUNTED='.extents | length > 0 and all(.backbones | any(.counts))'
-# The stage must agree with the Worker's required_backbones: with fewer
-# counting backbones than required, release never starts and the pinned
-# copy stays held; with enough, the extent goes on to release.
 json=$(adm "GET /_admin/status" "$BASE/_admin/status")
 REQUIRED=$(jq -r '.required_backbones' <<<"$json")
 [[ $REQUIRED =~ ^[1-9][0-9]*$ ]] || fail "required_backbones in /_admin/status" "a positive integer" "$json"
@@ -1049,7 +834,6 @@ stage_reached() {
   j=$(adm_try "$BASE/_admin/objects/$SB/a/$1") || return 1
   jq -e --argjson required "$REQUIRED" "($REACHED) and ($COUNTED) and ($CONSISTENT)" >/dev/null 2>&1 <<<"$j" || return 1
 }
-# Any progress past a fresh commit (used by step 7).
 stage_moved() {
   local j
   j=$(adm_try "$BASE/_admin/objects/$SB/a/$1") || return 1
@@ -1075,22 +859,16 @@ log "a/big.bin verified $(($(now_ms) - t0)) ms after the step started:" \
     counting: ([.extents[].backbones[] | select(.counts) | .backbone] | group_by(.) | map({(.[0]): length}) | add),
     safety: ([.extents[].safety_state] | group_by(.) | map({(.[0]): length}) | add)}' <<<"$json")"
 
-# ---------------------------------------------------------------------------
-# 5 cold read: wipe CACHE + SAFETY (disposable bucket only), GET from NNTP
-# ---------------------------------------------------------------------------
-
 STEP=5-cold-read
 log "step $STEP"
 json=$(adm "POST /_admin/evict a/big.bin" -XPOST "$BASE/_admin/evict/$SB/a/big.bin?include_safety=1")
 jcheck "evict removed blobs" '.evicted > 0' "$json"
 log "evict: $(jq -c . <<<"$json")"
 if [[ $MODE == remote ]]; then
-  # Nothing but Usenet may hold the bytes now.
   jcheck "evict gave up every pinned copy" '.safety_kept == 0 and .safety_deleted == .evicted' "$json"
   json=$(adm "GET /_admin/objects/$SB/a/big.bin" "$BASE/_admin/objects/$SB/a/big.bin")
   jcheck "no extent in the cache before the cold GET" '.extents | length > 0 and all(.cache == "absent")' "$json"
 fi
-# NNTP BODY -> yEnc -> sha256 -> R2 refill -> decrypt
 t0=$(now_ms)
 run_aws "cold GET a/big.bin" "${S3[@]}" cp "s3://$SB/a/big.bin" "$T/cold-big.bin" >/dev/null
 log "cold GET a/big.bin: $(($(now_ms) - t0)) ms for $(stat -c %s "$T/cold-big.bin") bytes"
@@ -1099,8 +877,6 @@ json=$(adm "GET /_admin/objects/$SB/a/big.bin" "$BASE/_admin/objects/$SB/a/big.b
 jcheck "every extent refilled into the cache" '.extents | length > 0 and all(.cache == "present")' "$json"
 
 if [[ $MODE == local ]]; then
-  # The same from NNTP in one request: every sub-request fills the cache
-  # for its own sub-range.
   json=$(adm "POST /_admin/evict a/big.bin (again)" -XPOST "$BASE/_admin/evict/$SB/a/big.bin?include_safety=1")
   jcheck "evict removed the refilled blobs" '.evicted > 0' "$json"
   before=$(sub_requests)
@@ -1115,7 +891,6 @@ if [[ $MODE == local ]]; then
 fi
 
 if [[ $MODE == remote ]]; then
-  # 5b drill: read back from Usenet only, without the cache.
   STEP=5b-drill
   log "step $STEP"
   WANT_SHA=$(sha256sum <"$T/big.bin" | cut -c1-64)
@@ -1126,15 +901,8 @@ if [[ $MODE == remote ]]; then
     ".source == \"nntp\" and .match == true and .plaintext_sha256 == \"$WANT_SHA\"" "$json"
 fi
 
-# ---------------------------------------------------------------------------
-# 5c move within the bucket (CopyObject, then DeleteObject of the source)
-# ---------------------------------------------------------------------------
-
 STEP=5c-move
 SMALL_KEY=a/small.bin
-# A local run does this step by default. A remote run does it with E2E_COPY=1,
-# against a remote with SERVER_SIDE_COPY on (the shipped production and dev
-# vars both have it on; with it off, CopyObject answers 501).
 if [[ ${E2E_COPY:-$([[ $MODE == local ]] && echo 1 || echo 0)} == 1 ]]; then
   log "step $STEP"
   run_aws "MOVE a/small.bin to a/moved.bin" "${S3[@]}" mv "s3://$SB/a/small.bin" "s3://$SB/a/moved.bin" >/dev/null
@@ -1147,13 +915,8 @@ else
   log "step $STEP skipped (E2E_COPY is not 1)"
 fi
 
-# ---------------------------------------------------------------------------
-# 5d assemble an object from ranges of two others (UploadPartCopy)
-# ---------------------------------------------------------------------------
-
 STEP=5d-part-copy
 log "step $STEP"
-# Part 1 starts inside one extent of a/big.bin and ends inside the next.
 PC_FROM=8388000
 PC_LEN=5300000
 json=$(run_aws "CreateMultipartUpload a/assembled.bin" "${S3API[@]}" --output json create-multipart-upload \
@@ -1172,8 +935,6 @@ run_aws "CompleteMultipartUpload a/assembled.bin" "${S3API[@]}" complete-multipa
   "$(jq -nc --arg a "$PC_E1" --arg b "$PC_E2" \
     '{Parts: [{PartNumber: 1, ETag: $a}, {PartNumber: 2, ETag: $b}]}')" >/dev/null
 if [[ $MODE == local && ${E2E_PERMITS:-} == do ]]; then
-  # This leg sends a single post wake for the two published parts.
-  # Wait for both to verify before reading back the assembled object.
   if ! poll "$STEP4_TIMEOUT" "$STEP4_EVERY" stage_reached assembled.bin; then
     json=$(adm "GET /_admin/objects/$SB/a/assembled.bin" "$BASE/_admin/objects/$SB/a/assembled.bin")
     fail "both assembled extents verified" "two extents with recorded checks" "$json"
@@ -1187,24 +948,15 @@ same_bytes "GET a/assembled.bin equals the two ranges" "$T/assembled-want.bin" "
 run_aws "DELETE a/assembled.bin" "${S3[@]}" rm "s3://$SB/a/assembled.bin" >/dev/null
 rm -f "$T/assembled-want.bin" "$T/assembled.bin"
 
-# ---------------------------------------------------------------------------
-# 6 delete
-# ---------------------------------------------------------------------------
-
 STEP=6-delete
 log "step $STEP"
 run_aws "DELETE $SMALL_KEY" "${S3[@]}" rm "s3://$SB/$SMALL_KEY" >/dev/null
 expect_err "HEAD $SMALL_KEY after delete" '\(404\)' \
   "${S3API[@]}" head-object --bucket "$SB" --key "$SMALL_KEY"
 
-# ---------------------------------------------------------------------------
-# 7 dispatcher recovery
-# ---------------------------------------------------------------------------
-
 STEP=7-dispatcher-recovery
 log "step $STEP"
 if [[ $MODE == local ]]; then
-  # Let earlier work settle, so the refused send is this PUT's notification.
   settled() {
     local j
     j=$(adm_try "$BASE/_admin/status") || return 1
@@ -1214,8 +966,6 @@ if [[ $MODE == local ]]; then
     json=$(adm "GET /_admin/status" "$BASE/_admin/status")
     fail "earlier objects settled within 180 s" "no outbox row in post or verify" "$json"
   fi
-  # Restart with the first queue send of the new isolate refused: the PUT
-  # leaves its outbox row unmarked, so the next dispatcher run sends the job.
   log "restarting wrangler dev with DEV_DROP_NOTIFY_N=1"
   stop_wrangler
   write_dev_vars 1
@@ -1224,7 +974,6 @@ if [[ $MODE == local ]]; then
   json=$(adm "GET /_admin/objects/$SB/a/lost.bin" "$BASE/_admin/objects/$SB/a/lost.bin")
   jcheck "a/lost.bin is committed but never enqueued" \
     '.extents | length > 0 and all(.stage == "post" and .attempts == 0)' "$json"
-  # No queue delivery can move it: it stays at post until the cron runs.
   if poll 10 2 stage_moved lost.bin; then
     json=$(adm "GET /_admin/objects/$SB/a/lost.bin" "$BASE/_admin/objects/$SB/a/lost.bin")
     fail "a/lost.bin stays at post without a queue message" "stage post, 0 attempts for 10 s" "$json"
@@ -1233,24 +982,11 @@ if [[ $MODE == local ]]; then
     curl -sf "${CURL_TLS[@]}" --max-time 60 "$BASE/__scheduled?cron=*/5+*+*+*+*" >/dev/null || return 1
     stage_reached lost.bin
   }
-  # 300 s, not 90 or 180: the restart above is a new Worker version. With
-  # PERMITS=d1 the slots held by sessions of the stopped isolate stay
-  # claimed until their 120 s lease expires. With PERMITS=do the gate's
-  # handoff to a new version can hold job permits back for up to about
-  # 125 s; when that outlasts the re-driven post job's 120 s slot wait,
-  # the job is put off for 15 to 60 s, then posts and verifies. On CI that
-  # took 150 to 192 s after the restart, past the old 180 s window more
-  # than once. The check is unchanged: the PUT's own wake-up was refused,
-  # so the cron must send a replacement job, which the queue consumers
-  # then post and verify, bringing the object to release or done with a
-  # counted backbone.
   if ! poll 300 2 cron_then_check; then
     json=$(adm "GET /_admin/objects/$SB/a/lost.bin" "$BASE/_admin/objects/$SB/a/lost.bin")
     fail "a/lost.bin recovered by the scheduled handler within 300 s" "jq: ($REACHED) and ($COUNTED)" "$json"
   fi
 else
-  # The drop counter is dev-only: prove the real cron runs after deploy,
-  # CRON_RUNS times, each run advancing last_dispatch_at.
   CRON_RUNS=${CRON_RUNS:-2}
   [[ $CRON_RUNS =~ ^[1-9][0-9]*$ ]] || fail "CRON_RUNS" "a positive integer" "$CRON_RUNS"
   json=$(adm "GET /_admin/status" "$BASE/_admin/status")
@@ -1273,16 +1009,6 @@ else
   log "status: $(jq -c '{environment, gc_mode, required_backbones, real_data_ready, outbox, dead, last_dispatch_at}' <<<"$json")"
 fi
 
-# ---------------------------------------------------------------------------
-# 7b a DeleteObjects that outlasts the client's read timeout
-# ---------------------------------------------------------------------------
-
-# Local only: the delay of the tombstone puts is a dev variable. Each put
-# of a tombstone record waits 2.5 s, so a DeleteObjects of 120 keys takes
-# about 20 s; aws-cli reads with a 10 s timeout and no retry. The answer is
-# a 200 whose document follows after keepalive whitespace, so it succeeds
-# with every key deleted. Then rclone, when it is on PATH, purges a folder
-# of as many keys under the same slow tombstones with a 10 s timeout.
 # rclone (1.75) deletes an S3 folder key by key, with DeleteObject, not
 # DeleteObjects: its purge is a check of the slow store, not of the
 # keepalive.
@@ -1314,9 +1040,6 @@ if [[ $MODE == local ]]; then
   jcheck "none of the slow keys is still listed" '(.Contents // []) | length == 0' "${json:-{\}}"
 
   if command -v rclone >/dev/null; then
-    # The remote comes from the environment of a subshell. The key goes
-    # from the 0600 credentials file into exported variables (export is a
-    # builtin), so it never reaches argv.
     rclone_env() (
       export RCLONE_CONFIG_E2E_TYPE=s3 RCLONE_CONFIG_E2E_PROVIDER=Other
       export RCLONE_CONFIG_E2E_ENDPOINT="$BASE" RCLONE_CONFIG_E2E_REGION=auto
@@ -1343,8 +1066,6 @@ if [[ $MODE == local ]]; then
   fi
 fi
 
-# With E2E_PERMITS=do the permits of this run came from the gate: its
-# start is in the Worker's log.
 if [[ $MODE == local && ${E2E_PERMITS:-} == do ]]; then
   STEP=permits
   n=$(grep -c 'permit gate started' "$T/wrangler.log" || true)

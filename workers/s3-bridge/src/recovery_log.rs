@@ -1,4 +1,3 @@
-//! Short-lived, best-effort telemetry; never a copy checkpoint.
 use velmora_bridge::audit::AuditCounts;
 use velmora_bridge::copy::{JobReport, StepError};
 use velmora_bridge::remote::Problem;
@@ -129,7 +128,6 @@ pub fn source_problem(report: &JobReport) -> Option<Problem> {
     })
 }
 
-/// One cleanup attempt per pass interval even while copying is off or paused.
 pub async fn prune_tick(db: &impl Sql, scheduled: UnixMs, now: UnixMs) -> Result<()> {
     if !velmora_bridge::copy::pass_due(scheduled) || skip_frozen(db, "prune") {
         return Ok(());
@@ -142,7 +140,6 @@ pub async fn prune_tick(db: &impl Sql, scheduled: UnixMs, now: UnixMs) -> Result
     .map(|_| ())
 }
 
-/// Register best-effort persistence without taking a new queue decision.
 pub fn complete_job(outcome: JobOutcome, persist: impl FnOnce()) -> JobOutcome {
     persist();
     outcome

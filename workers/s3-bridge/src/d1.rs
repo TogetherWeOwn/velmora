@@ -1,13 +1,8 @@
-//! `impl Sql` over D1.
-//!
-//! Value mapping:
-//! - `Null` <-> JS `null` (`undefined` reads as `Null` too).
 //! - `Int` <-> JS number. D1 has no BigInt binding, so only integers in
 //!   `±(2^53 - 1)` round-trip exactly. A bound `Int` outside that range is
 //!   refused, and a returned number that is fractional or outside it is a
 //!   decode error: values are never rounded. Every catalogue integer
 //!   (millisecond times, sizes, counters, fencing tokens) is far inside it.
-//! - `Text` <-> JS string.
 //! - `Blob` -> `ArrayBuffer` (D1's BLOB binding). A returned BLOB may be an
 //!   array of byte numbers, an `ArrayBuffer` or a `Uint8Array`.
 //!
@@ -35,18 +30,10 @@ use worker::wasm_bindgen_futures::JsFuture;
 use worker::worker_sys::{D1Database as D1Sys, D1PreparedStatement};
 use worker::D1Database;
 
-/// Largest integer a JS number holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE_INT: i64 = MAX_SQL_INT;
 
-/// The class of a statement D1 refused because the database is over its
-/// budget of the last ten seconds.
 const OVERLOADED: &str = "d1: overloaded";
 
-/// How long a read after a refused batch waits before each further try,
-/// in milliseconds: it is asked again 5, 10 and 20 seconds after the
-/// first answer. The budget D1 holds a database to covers ten seconds,
-/// and a read 15 seconds after a refused batch of 65,536 extents was
-/// answered.
 const OVERLOADED_PAUSES_MS: [u32; 3] = [5_000, 5_000, 10_000];
 
 /// Talks to the raw binding so that only `meta.changes` is read from a
@@ -118,10 +105,6 @@ impl Sql for D1Sql {
     }
 }
 
-/// What `ask` answers, asked again after each pause of
-/// [`OVERLOADED_PAUSES_MS`] for as long as the answer is [`OVERLOADED`].
-/// Any other answer, and the overloaded one after the last pause, is
-/// returned as it is. For reads only: a statement is run once per try.
 async fn patiently<T, A, P>(
     mut ask: impl FnMut() -> A,
     mut pause: impl FnMut(u32) -> P,
@@ -142,19 +125,14 @@ where
     }
 }
 
-/// Awaits a D1 call; a throw or rejection is classified.
 async fn settle(call: std::result::Result<Promise, JsValue>) -> Result<JsValue> {
     JsFuture::from(call.map_err(map_err)?)
         .await
         .map_err(map_err)
 }
 
-/// `meta.changes`; absent reads as 0 (a `SELECT`).
 fn changes(result: &JsValue) -> Result<u64> {
     let field = |obj: &JsValue, name: &str| Reflect::get(obj, &JsValue::from_str(name));
-    // A missing or malformed count is an error, never "0 rows changed":
-    // fenced catalogue calls read 0 as "lease lost", which would turn a
-    // committed write into a silent no-op.
     if field(result, "success")
         .map_err(|_| decode_err())?
         .as_bool()
@@ -250,13 +228,10 @@ fn from_js(v: JsValue) -> Result<SqlValue> {
     Err(decode_err())
 }
 
-/// Every message D1 attached to the failure (the thrown error and its
-/// cause). Used for classification only; never logged or returned.
 fn error_text(e: &JsValue) -> String {
     let message = |v: &JsValue| match v.dyn_ref::<js_sys::Error>() {
         Some(err) => String::from(err.message()),
         None => v.as_string().unwrap_or_else(|| {
-            // A plain `{message}` rejection must still reach the guard rule.
             Reflect::get(v, &JsValue::from_str("message"))
                 .ok()
                 .and_then(|m| m.as_string())
@@ -273,11 +248,6 @@ fn map_err(e: JsValue) -> BridgeError {
     classify(&error_text(&e))
 }
 
-/// The shared guard rule, then a class-only error. The classes after
-/// "overloaded" only name D1's transient failures apart for the request
-/// log (`velmora_bridge::metrics::Fault`). Each still ends with
-/// `: statement failed`, which is what callers that retry an unanswered
-/// catalogue match (`catalogue_unanswered` in the admin drill).
 fn classify(text: &str) -> BridgeError {
     let class = if is_tx_guard_violation(text) {
         return BridgeError::GuardFailed;
@@ -309,7 +279,7 @@ mod tests {
     fn param_guard_and_safe_integers() {
         assert!(check_params(MAX_SQL_PARAMS).is_ok());
         assert!(check_params(MAX_SQL_PARAMS + 1).is_err());
-        let now = 1_794_000_000_000_i64; // a millisecond timestamp
+        let now = 1_794_000_000_000_i64;
         assert_eq!(number_to_int(int_to_number(now).unwrap()).unwrap(), now);
         assert!(int_to_number(MAX_SAFE_INT).is_ok() && int_to_number(-MAX_SAFE_INT).is_ok());
         assert!(int_to_number(MAX_SAFE_INT + 1).is_err() && int_to_number(i64::MIN).is_err());
@@ -373,16 +343,12 @@ mod tests {
                 matches!(classify(text), BridgeError::Sql(m) if m == class),
                 "{text}"
             );
-            // A catalogue that did not answer stays one: the admin drill
-            // retries on this suffix.
             if !class.contains("constraint") && class != OVERLOADED {
                 assert!(class.ends_with(": statement failed"), "{class}");
             }
         }
     }
 
-    /// `patiently` over a database that answers "overloaded" `busy`
-    /// times: the answer, how often it was asked, and the pauses.
     fn asked(busy: u32, then: Result<u8>) -> (Result<u8>, u32, Vec<u32>) {
         use futures_util::FutureExt;
         let calls = std::cell::Cell::new(0u32);
@@ -410,15 +376,11 @@ mod tests {
 
     #[test]
     fn a_read_after_a_refused_batch_waits_out_an_overloaded_database() {
-        // Answered at once: asked once, no pause.
         let (answer, calls, pauses) = asked(0, Ok(7));
         assert!(matches!(answer, Ok(7)) && calls == 1 && pauses.is_empty());
-        // Overloaded twice, then answered.
         let (answer, calls, pauses) = asked(2, Ok(7));
         assert!(matches!(answer, Ok(7)) && calls == 3);
         assert_eq!(pauses, [5_000, 5_000]);
-        // Another failure ends it at once, also after a pause: only
-        // "overloaded" is waited out.
         for busy in [0, 1] {
             let (answer, calls, _) =
                 asked(busy, Err(BridgeError::Sql("d1: statement failed".into())));
@@ -427,8 +389,6 @@ mod tests {
             let (answer, calls, _) = asked(busy, Err(BridgeError::GuardFailed));
             assert!(matches!(answer, Err(BridgeError::GuardFailed)) && calls == busy + 1);
         }
-        // Still overloaded after the last pause: the error, after a
-        // bounded number of tries.
         let (answer, calls, pauses) = asked(u32::MAX, Ok(7));
         assert!(matches!(answer, Err(BridgeError::Sql(m)) if m == OVERLOADED));
         assert_eq!(calls, 4);

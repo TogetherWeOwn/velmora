@@ -16,8 +16,6 @@ _spec = importlib.util.spec_from_file_location("bundle_size", os.path.join(_HERE
 bs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bs)
 
-# What wrangler 4.161.0 printed for a real dry run (2,905,738 B wasm +
-# 62,623 B shim.js = 2,968,361 B), with its colour codes.
 LOG = "\x1b[2m...\x1b[0m\nTotal Upload: 2898.79 KiB / gzip: 1221.25 KiB\nYour Worker has access to\n"
 
 
@@ -60,7 +58,6 @@ class Measure(unittest.TestCase):
         for n, ok in ((bs.LIMIT_BYTES, True), (bs.LIMIT_BYTES + 1, False)):
             log = f"Total Upload: {n / 1024:.2f} KiB / gzip: 1.00 KiB\n"
             with tempfile.TemporaryDirectory() as tmp:
-                # Sparse: the size counts, not the content.
                 with open(os.path.join(tmp, "x.wasm"), "wb") as f:
                     f.truncate(n)
                 _, errors = bs.measure(tmp, log)
@@ -113,14 +110,12 @@ class Report(unittest.TestCase):
             self.assertIn("aaaaaaaaaaaa", md)
 
     def test_growth_over_one_percent_warns(self):
-        # 1 % of 1,000,000 is 10,000: under 50,000 bytes, still warns.
         _, warnings = bs.report(rec(1_010_001), rec(1_000_000))
         self.assertEqual(len(warnings), 1)
         _, warnings = bs.report(rec(1_010_000), rec(1_000_000))
         self.assertEqual(warnings, [])
 
     def test_growth_over_50000_bytes_warns_with_the_cost(self):
-        # 50,001 of 10 MB is 0.5 %: under 1 %, warns on bytes.
         _, warnings = bs.report(rec(10_050_001), rec(10_000_000))
         self.assertEqual(len(warnings), 1)
         self.assertIn("10.5 ms per MB", warnings[0])
@@ -176,7 +171,6 @@ class Cli(unittest.TestCase):
                 md = f.read()
             self.assertIn("+68,361 bytes", md)
             self.assertNotIn("::warning", md)
-            # A missing or empty base file is reported, never an error.
             empty = os.path.join(tmp, "empty.json")
             open(empty, "w").close()
             for b in (os.path.join(tmp, "nope.json"), empty):

@@ -56,14 +56,12 @@ class QuantileTest(unittest.TestCase):
         pts = [(10, 10), (900, 10)]
         self.assertEqual(cx.quantile(pts, 0.95), 900)
         self.assertEqual(cx.quantile(pts, 0.95, trim=10), 10)
-        # A partial trim keeps the rest of a point's weight.
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 900)
         self.assertIsNone(cx.quantile(pts, 0.5, trim=50))
 
     def test_trim_from_the_fast_end(self):
         pts = [(40, 95), (150, 5)]
         self.assertEqual(cx.quantile(pts, 0.95), 40)
-        # Five fast GETs were cold: the warm p95 can be 150.
         self.assertEqual(cx.quantile(pts, 0.95, trim=5, low=True), 150)
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 40)
 
@@ -150,7 +148,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
 
     def test_a_sampled_cold_get_cannot_fail(self):
-        # One cold run behind a point of weight 10: every warm GET took 40 ms.
         lat = [point("GET", "IAD", 40)] * 9 + [point("GET", "IAD", 800)]
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
         self.assertEqual(rep["latency"]["GET"]["enam"]["warm_p95_low_ms"], 40)
@@ -198,8 +195,6 @@ class ReportTest(unittest.TestCase):
         cx.markdown(rep)
 
     def test_sampled_denominator_is_a_lower_bound(self):
-        # 10,000 estimated from points of weight 10; one wrapper 500 is
-        # exactly 0.01% of the estimate but may be above it in truth.
         rep, _ = self.report([], [{"status": 200, "requests": 10000, "w": 10}],
                              groups=[("success", 200, 9800), ("success", 500, 1)])
         self.assertLess(rep["errors"]["requests_low"], 9801)
@@ -211,7 +206,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
 
     def test_wrapper_500_without_a_point_fails(self):
-        # Two 500s answered by the JavaScript wrapper: in Workers Analytics only.
         rep, _ = self.report([], [{"status": 200, "requests": 10000}],
                              groups=[("success", 200, 9998), ("success", 500, 2)])
         self.assertEqual(rep["errors"]["non503_5xx"], 0)
@@ -230,7 +224,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["non503_5xx_rate"], "PASS")
 
     def test_credentials_never_reach_output(self):
-        real, cx.collect = cx.collect, None  # a call would raise TypeError, not exit with the message
+        real, cx.collect = cx.collect, None
         self.addCleanup(setattr, cx, "collect", real)
         for tok, acct in (("secret-token\nvalue-0123456789", "0" * 32), ("x" * 40, "0" * 32 + " junk")):
             env = {"CF_API_TOKEN": tok, "CF_ACCOUNT_ID": acct}

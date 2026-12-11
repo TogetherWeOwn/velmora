@@ -61,7 +61,6 @@ def restore_chunks(receipt):
 def pk_range(chunk):
     if chunk is None:
         return "empty"
-    # Range endpoints may contain customer keys. Emit fingerprints, not values.
     ends = []
     for key in chunk[1:3]:
         digest = sha256()
@@ -107,7 +106,6 @@ def compare(db, pg, source, receipt, size):
     report = {}
     for table, (cols, keys) in source.items():
         left_count, right_count = source_count(db, table, receipt), pg_count(pg, table)
-        # Hash even on unequal counts so keyed discrepancies identify a range.
         if keys:
             left = restore_chunks(receipt) if table == "restore_state" else chunks(
                 db.execute, table, cols, keys, size, "?", projection(table))
@@ -145,8 +143,6 @@ def main():
         check_boundaries(db, boundaries, receipt)
         check_source_arm(db, receipt)
         if args.activate:
-            # Keep every W1 writer out from the first PG read through the
-            # activation commit. A count-only recheck cannot detect an UPDATE.
             lock_w1(pg, key)
         else:
             pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -161,7 +157,6 @@ def main():
         start = monotonic()
         tables, seq_hash = compare(db, pg, source, receipt, args.chunk_rows)
         checked = monotonic()
-        # WP2 --verify is read-only and does not acquire W1.
         migrate(args.pg_env, "--verify")
         if args.activate:
             for table, info in tables.items():

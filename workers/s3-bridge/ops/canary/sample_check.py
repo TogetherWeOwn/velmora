@@ -96,7 +96,6 @@ def check_fixture(s3, bucket, entry, request, sleep=time.sleep):
         sleep(delay)
         status, drill = request("POST", drill_path)
 
-    # Check the object through the scoped reader even during a drill outage.
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
         with closing(response["Body"]) as body:
@@ -134,8 +133,6 @@ def sample_record(states):
         "kind": "sample",
         "source": "ops-canary",
         "ok": passed == FIXTURE_COUNT,
-        # A caller that only checks for a positive sample count must hold on
-        # a partial outage as well as a total outage.
         "sampled": passed if passed == FIXTURE_COUNT else 0,
         "mismatch": states.count("mismatch"),
         "unavailable": states.count("unavailable"),

@@ -13,8 +13,6 @@ publish = false
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
-# Every dependency the adapter lanes need is declared here once (the
-# manifest is frozen with the contract).
 [features]
 pg-test-unlocked = ["velmora-bridge/pg-test-unlocked"]
 

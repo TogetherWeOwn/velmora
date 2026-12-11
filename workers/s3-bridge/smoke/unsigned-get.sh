@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Check that the Worker starts and answers with an S3 authorization error.
 set -euo pipefail
 (( $# > 0 ))
 body=$(mktemp)

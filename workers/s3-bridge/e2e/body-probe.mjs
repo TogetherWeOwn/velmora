@@ -1,14 +1,8 @@
-// Local slice entrypoint only. Observe the same reader and allocation that
-// the generated Worker uses; the shipped entrypoint never imports this file.
 import Bridge from "../entry.mjs";
 export * from "../entry.mjs";
 
-// Headers the edge adds to a request from the Internet.
 const EDGE = /^(cf-|x-forwarded-)|^(cdn-loop|x-real-ip|true-client-ip)$/;
 
-// `x-e2e-via: default | mgmt`: the request again, through the Worker's
-// binding to its default entrypoint (SELF, as any binding that names no
-// entrypoint) or to `MgmtEntry` (as a caller of the management plane).
 // A binding's request carries no edge header, so they are dropped, unless
 // `x-e2e-keep-edge: 1` asks for a request that keeps one.
 async function viaBinding(env, request, via) {
@@ -36,7 +30,6 @@ export default class extends Bridge {
       const kind = new URL(request.url).searchParams.has("uploadId") ? "part" : "object";
       tapReader(request.body, {
         read(view, minimum) {
-          // The client sends 4096 bytes and keeps the connection open.
           if (view.byteOffset > 0 || minimum > 4096) {
             console.log(`BYOB probe: ${kind} fill pending`);
           }
@@ -46,7 +39,6 @@ export default class extends Bridge {
         },
       });
       const result = super.fetch(request);
-      // Keep observing the upload after the HTTP client closes its socket.
       this.ctx.waitUntil(result.then(
         (response) => console.log(`BYOB probe: ${kind} finished HTTP ${response.status}`),
         () => console.log(`BYOB probe: ${kind} rejected`),
