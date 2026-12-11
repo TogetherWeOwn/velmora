@@ -137,7 +137,7 @@ INFLIGHT_BUDGET_BYTES = "50331648"   # 48 MiB per isolate: what requests may cha
 # 119 MiB and none ran out of memory
 # (MAX_JOB_BUDGET_BYTES in config.rs).
 JOB_BUDGET_BYTES = "94371840"        # 90 MiB per isolate
-GC_MODE = "off"                      # off | disposable | full (see ops/README.md)
+GC_MODE = "full"                     # off | disposable | full (see ops/README.md)
 HOT_CAP_BYTES = "107374182400"       # 100 GiB of evictable R2 bytes; pinned (unverified) bytes are never counted or evicted
 MAINTENANCE = "off"                  # off | restore
 # Sockets per post job, spread over the posting tier. A post job charges
