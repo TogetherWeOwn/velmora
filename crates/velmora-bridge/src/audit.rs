@@ -1,6 +1,3 @@
-//! Independent read-only sample of the offsite recovery copy. No copy
-//! cursor, marker, comparison, or decrypted data is used here.
-
 use std::future::Future;
 
 use serde::Serialize;
@@ -27,9 +24,7 @@ pub struct AuditPage {
 }
 
 pub trait AuditSource {
-    /// One listing page, in key order, with object size and upload time.
     fn page(&self, prefix: &str, after: &str) -> impl Future<Output = Result<AuditPage>>;
-    /// Read the source body up to 1 MiB; absent or oversized is skipped.
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 }
 
@@ -50,7 +45,6 @@ impl AuditCounts {
     }
 }
 
-/// Keep the highest minted timestamps, with the key as a stable tiebreaker.
 fn newest(entries: &mut Vec<(i64, AuditEntry)>) {
     entries.sort_unstable_by(|(a, ka), (b, kb)| (b, &kb.key).cmp(&(a, &ka.key)));
     entries.dedup_by(|a, b| a.1.key == b.1.key);
@@ -68,7 +62,6 @@ async fn recent(
     let mut from = low;
     let mut found = Vec::new();
     let mut continuation = None;
-    // Bisection and any continuations share the same per-prefix budget.
     for _ in 0..25 {
         if low > high {
             break;
@@ -108,14 +101,10 @@ async fn recent(
         }
         if !complete && n < RECENT {
             if let Some(last) = last.filter(|last| *last > after) {
-                // A large or short first page can have too few eligible
-                // keys even though more follow, including at the same ms.
                 continuation = Some(last);
                 continue;
             }
         }
-        // Dense eligible pages can seek toward the latest minted ms
-        // without following all the intervening pages.
         if n >= RECENT {
             low = from + 1;
         } else {
@@ -137,7 +126,6 @@ async fn old_page(
             .objects
             .into_iter()
             .filter(|entry| {
-                // The copier deliberately never sends even the name of a tenant key.
                 !entry.key.starts_with(TENANT_KEY_PREFIX)
                     && entry.uploaded.0 < now.0 - 48 * HOUR
                     && entry.size <= MAX_AUDIT_BYTES as u64
@@ -150,9 +138,6 @@ async fn old_page(
     }
 }
 
-/// Audit at most ten recent records and five old records from one random
-/// page, with one fallback page if the probe produced no eligible keys.
-/// Only successful source reads spend a destination GET.
 pub async fn audit(
     source: &impl AuditSource,
     remote: &S3Remote<impl HttpSend>,
@@ -174,7 +159,6 @@ pub async fn audit(
     if old.is_empty() && fallback_after != random_after {
         old = old_page(source, now, fallback_after, &mut counts).await;
     }
-    // Select without replacement anywhere on the page, not just its first keys.
     for i in 0..old.len().min(OLD) {
         let remaining = old.len() - i;
         old.swap(i, i + pick_old(remaining) % remaining);
@@ -204,8 +188,6 @@ pub async fn audit(
                     code: None,
                 });
             }
-            // A successful destination response that exceeds the body
-            // bound already proves the size differs from this small source.
             Err(RemoteError::Mismatch) => counts.different += 1,
             Err(RemoteError::Refused(status)) if (400..500).contains(&status) => {
                 counts.refused += 1

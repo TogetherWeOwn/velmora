@@ -1,21 +1,9 @@
-//! Synthetic acceptance contract for PAR2 verification and bounded parsing.
-//!
-//! Invalid set metadata is Malformed (dead-letter); corrupt candidate bytes
-//! remain Par2Unhealthy / Ok(false) (repair). These tests use public entry
-//! points only; zero block size also exercises publicly mutable set metadata.
-//! The growth vectors impose a generous finite safety ceiling, not an exact
-//! implementation constant: smaller documented caps are permitted. Replaying
-//! an identical packet must not consume another unique-entry allowance.
-
 use velmora::error::Error;
 use velmora::par2::{RecoverySet, RecoverySetBuilder};
 
 const NAME: &str = "track.flac";
 const DATA: &[u8] = b"0123456789abcdef0123456789";
 const BLOCK_SIZE: u64 = 16;
-// At most a few MiB of synthetic metadata per vector. No giant allocation is
-// needed to detect unbounded per-packet retention. This is an upper acceptance
-// ceiling, not a demand that every set of this size be accepted.
 const GROWTH_CEILING: u32 = 65_536;
 
 fn packet(set_id: [u8; 16], kind: &[u8], body: &[u8]) -> Vec<u8> {
@@ -97,7 +85,6 @@ impl Fixture {
 }
 
 fn segments(data: &[u8]) -> Vec<(u32, u64)> {
-    // Cuts do not coincide with the 16-byte PAR2 block boundary.
     data.chunks(7)
         .map(|chunk| (crc32fast::hash(chunk), chunk.len() as u64))
         .collect()
@@ -114,8 +101,6 @@ fn invalid_metadata(case: &str) -> (RecoverySet, &str) {
     match case {
         "unknown" => (Fixture::healthy().parse(), "unknown.flac"),
         "zero" => {
-            // Public fields allow callers to construct this invalid state even
-            // if parsing itself refuses a zero-size Main packet.
             let mut set = Fixture::healthy().parse();
             set.block_size = 0;
             (set, NAME)
@@ -214,8 +199,6 @@ fn wrong_candidate_length_remains_repairable() {
 }
 
 fn reject_name(raw_name: &[u8]) {
-    // The identity authenticates the post-NUL bytes (empty), so rejection must
-    // concern the empty name, not an unrelated File ID derivation mismatch.
     let fixture = Fixture::new(raw_name, b"", 2);
     assert_malformed(
         RecoverySet::parse(&fixture.packets.concat()),
@@ -308,8 +291,6 @@ fn reject_declared_length(length: u64, with_prefix: bool) {
 
 #[test]
 fn four_gib_length_cannot_wrap_to_valid_unknown_packet() {
-    // Low 32 bits are the *valid* physical packet length, so an `as usize`
-    // truncation on wasm32 would silently accept this packet and skip it.
     reject_declared_length((1u64 << 32) + 68, false);
 }
 
@@ -357,9 +338,6 @@ fn growth_packet(kind: Growth, index: u32) -> Vec<u8> {
 
 fn assert_growth_bounded(kind: Growth) {
     let mut builder = RecoverySetBuilder::new();
-    // No finish(): that would conflate a missing Main packet with a bound.
-    // Packet-order independence permits metadata before Main. The cap must
-    // fire during accumulation, not after all attacker metadata is retained.
     for i in 0..=GROWTH_CEILING {
         let result = builder.add_stream(&growth_packet(kind, i));
         if result.is_err() {

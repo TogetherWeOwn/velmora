@@ -10,16 +10,12 @@ pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// a path that names it answers like a path that names no tenant.
 pub const TENANT_ZERO: &str = "t_0000000000000000";
 
-/// The most bytes in an access key id.
 pub const MAX_KEY_ID_BYTES: usize = 128;
 
-/// The most bytes in a principal id.
 pub const MAX_PRINCIPAL_ID_BYTES: usize = 64;
 
-/// The most characters in a key name.
 pub const MAX_KEY_NAME_CHARS: usize = 64;
 
-/// The most bytes in an object key.
 pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
 
 fn hex16(s: &str) -> bool {

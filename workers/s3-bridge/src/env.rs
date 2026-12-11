@@ -29,12 +29,10 @@ use crate::queues::{binding_name, bound_queues, DropNotify, QueueSink, AUX_Q, DE
 use crate::r2::{tombstone_delay_from_var, R2Blobs, DEV_TOMBSTONE_PUT_DELAY_MS};
 use velmora_bridge::remote::{RemoteConfig, S3Remote};
 
-/// Wall clock of the Workers runtime (advances on I/O only).
 pub struct WorkerClock;
 
 impl Clock for WorkerClock {
     fn now(&self) -> UnixMs {
-        // Milliseconds since the epoch fit an i64 for the next 290 My.
         UnixMs(worker::Date::now().as_millis() as i64)
     }
 }
@@ -42,7 +40,6 @@ impl Clock for WorkerClock {
 pub type WorkerBridge =
     Bridge<SqlCatalog<CatalogSql>, R2Blobs, WorkerConnector, QueueSink, KekRing, WorkerClock>;
 
-/// Var or secret by name; `None` when absent.
 pub(crate) fn lookup(env: &Env, name: &str) -> Option<String> {
     env.var(name)
         .map(|v| v.to_string())
@@ -52,33 +49,20 @@ pub(crate) fn lookup(env: &Env, name: &str) -> Option<String> {
 
 thread_local! {
     static BRIDGE: RefCell<Option<Rc<WorkerBridge>>> = const { RefCell::new(None) };
-    /// When the memory log is on: the time this isolate built its bridge,
-    /// which names the isolate in the log.
     static MEMORY_LOG: Cell<Option<i64>> = const { Cell::new(None) };
-    /// The time this isolate built its bridge.
     static ISOLATE: Cell<i64> = const { Cell::new(0) };
 }
 
-/// Names the isolate in a log line: the time it built its bridge.
 pub fn isolate() -> i64 {
     ISOLATE.with(Cell::get)
 }
 
-/// `d1` (default): provider permits are slot rows of the catalogue.
-/// `do`: they are held in memory by the permit gate.
 pub const PERMITS: &str = "PERMITS";
-/// `account` (default): gates per account, and per pool of accounts
-/// that share a limit. `one`: the same gates for every provider.
 pub const PERMIT_GATES: &str = "PERMIT_GATES";
-/// How many gates share one account or pool (default 1).
 pub const PERMIT_SHARDS: &str = "PERMIT_SHARDS";
 
-/// Name of the dev-only memory log variable.
 pub const DEV_MEMORY_LOG: &str = "DEV_MEMORY_LOG";
 
-/// `dev` is the validated environment. Outside dev the value is never
-/// read (always off). In dev, absent, empty or `off` is off, `on` is on
-/// and anything else is refused.
 fn memory_log_from_var(dev: bool, raw: Option<&str>) -> Result<bool, String> {
     if !dev {
         return Ok(false);
@@ -103,9 +87,6 @@ fn wasm_memory_bytes() -> u64 {
     0
 }
 
-/// Dev only (`DEV_MEMORY_LOG=on`): one line after a request with the
-/// isolate, the size of its wasm memory and its byte budget. Sizes and
-/// a start time only.
 pub fn memory_line(bridge: &WorkerBridge) -> Option<String> {
     let isolate = MEMORY_LOG.with(Cell::get)?;
     Some(format!(
@@ -116,8 +97,6 @@ pub fn memory_line(bridge: &WorkerBridge) -> Option<String> {
     ))
 }
 
-/// The isolate's bridge, built on first use. Construction is synchronous,
-/// so two requests can never race to build it.
 pub fn bridge(env: &Env) -> Result<Rc<WorkerBridge>, String> {
     if let Some(b) = BRIDGE.with(|c| c.borrow().clone()) {
         return Ok(b);
@@ -127,13 +106,10 @@ pub fn bridge(env: &Env) -> Result<Rc<WorkerBridge>, String> {
     Ok(b)
 }
 
-/// Lets a request wait for budget without reading its body, and paces the
-/// keepalive of a deferred document.
 pub fn sleeper() -> Sleeper {
     Rc::new(|ms| Box::pin(worker::Delay::from(Duration::from_millis(u64::from(ms)))))
 }
 
-/// Builds the bridge or returns a class-only reason.
 fn build(env: &Env) -> Result<WorkerBridge, String> {
     let get = |name: &str| lookup(env, name);
     let cfg = BridgeConfig::from_vars(get).map_err(|e| e.to_string())?;
@@ -155,9 +131,6 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
         cfg.scrub.on,
         get("D1_ROLLBACK_RETIRED").as_deref(),
     )?;
-    // `PERMITS`: where provider permits come from. With the gate bound,
-    // a Worker on `d1` still tells a gate that holds slot rows to let
-    // go, so the switch can be turned back.
     let permits = PermitMode::from_var(get(PERMITS).as_deref())?;
     let sharding = GateSharding::from_var(get(PERMIT_GATES).as_deref())?;
     let shards = shards_from_var(get(PERMIT_SHARDS).as_deref())?;
@@ -225,26 +198,15 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
     })
 }
 
-/// The recovery store, when `RECOVERY_COPY` is on. A refused
-/// configuration is a class-only reason; it never stops the S3 service,
-/// only the copy.
 pub fn recovery_store(env: &Env) -> Result<Option<S3Remote<FetchHttp>>, String> {
     let cfg = RemoteConfig::from_vars(|name| lookup(env, name)).map_err(|e| e.to_string())?;
     Ok(cfg.map(|cfg| S3Remote::new(cfg, FetchHttp::default())))
 }
 
-/// True when `RECOVERY_COPY` is `on`, whatever the rest of its
-/// configuration is ([`recovery_store`] checks that).
 pub fn recovery_copy_on(env: &Env) -> bool {
     lookup(env, "RECOVERY_COPY").is_some_and(|v| v.trim() == "on")
 }
 
-/// The queues of one kind that are bound: `first` (`POST_Q`), then
-/// `POST_Q2`, `POST_Q3`, ... A missing first binding or a gap in the
-/// numbers is refused ([`bound_queues`]).
-/// The queue of the jobs without an extent: `None` when `AUX_Q` is not
-/// bound. A binding of that name that is not a queue is refused, since
-/// the jobs would otherwise go to the first verify queue unnoticed.
 fn aux_queue(env: &Env) -> Result<Option<worker::Queue>, String> {
     let bound = worker::js_sys::Reflect::get(env, &worker::wasm_bindgen::JsValue::from_str(AUX_Q))
         .is_ok_and(|v| !v.is_undefined() && !v.is_null());
@@ -280,7 +242,6 @@ mod tests {
             let err = memory_log_from_var(true, Some(raw)).unwrap_err();
             assert_eq!(err, "invalid DEV_MEMORY_LOG");
         }
-        // Outside dev the value is never read.
         for raw in [None, Some("on"), Some("garbage")] {
             assert_eq!(memory_log_from_var(false, raw), Ok(false));
         }
@@ -297,7 +258,6 @@ mod tests {
             let err = tombstone_delay_from_var(true, Some(raw)).unwrap_err();
             assert_eq!(err, "invalid DEV_TOMBSTONE_PUT_DELAY_MS");
         }
-        // Outside dev the value is never read.
         for raw in [None, Some("1500"), Some("garbage")] {
             assert_eq!(tombstone_delay_from_var(false, raw), Ok(0));
         }

@@ -96,7 +96,6 @@ def check_fixture(s3, bucket, entry, request, sleep=time.sleep):
         sleep(delay)
         status, drill = request("POST", drill_path)
 
-    # Check the object through the scoped reader even during a drill outage.
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
         with closing(response["Body"]) as body:

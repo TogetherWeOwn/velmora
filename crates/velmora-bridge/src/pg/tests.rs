@@ -133,8 +133,6 @@ fn frozen_d1_comment_handling_matches_sqlite() {
 
     let mut mismatches = Vec::new();
     for (sql, expected) in cases {
-        // Batch follows sqlite3_prepare's tail instead of silently ignoring it.
-        // The freeze allows exactly one statement, and only if it is read-only.
         let mut batch = Batch::new(&db, sql);
         let sqlite = matches!(batch.next(), Ok(Some(stmt)) if stmt.readonly())
             && matches!(batch.next(), Ok(None));
@@ -187,6 +185,26 @@ fn bound_values_are_validated_before_connection() {
         .oids()
         .collect::<Vec<_>>(),
         vec![25, 17, 705]
+    );
+}
+
+#[test]
+fn debug_output_shows_no_bound_value() {
+    use crate::SqlValue;
+    let shown = |value: SqlValue| {
+        let params = super::value::Params::encode(&[value]).unwrap();
+        params
+            .typed()
+            .map(|(bound, _)| format!("{bound:?}"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        shown(SqlValue::Text("secret-a".into())),
+        shown(SqlValue::Text("secret-b".into()))
+    );
+    assert_eq!(
+        shown(SqlValue::Blob(b"a".to_vec())),
+        shown(SqlValue::Blob(b"b".to_vec()))
     );
 }
 

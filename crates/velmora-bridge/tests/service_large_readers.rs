@@ -1,8 +1,3 @@
-//! Requests that must not read every extent row of an object: a delete
-//! and a conditional write need the generation alone, a part copied by
-//! range needs the extents of its range, and a whole-object copy of a
-//! source above the single-record limit is refused before it reads any.
-
 mod service_support;
 
 use service_support::*;
@@ -12,17 +7,13 @@ use velmora_bridge::*;
 const BUCKET: &str = "bkt-large-readers";
 const MIB: usize = 1024 * 1024;
 
-/// Text of every statement that joins extent rows to a generation: the
-/// whole-object read, the read of a range and the read lookup of a GET.
 const EXTENT_ROWS: &str = "JOIN extents e ON e.id = ge.extent_id";
-/// Text only the whole-object read has.
 const EVERY_EXTENT: &str = "WHERE ge.generation_id = ?1 ORDER BY ge.seq";
 
 fn source(key: &str) -> String {
     format!("/{BUCKET}/{}", uri_encode(key, true))
 }
 
-/// Makes single statements that contain `text` fail from now on.
 fn refuse(rig: &Rig, text: &'static str) {
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some((text, 0));
 }
@@ -81,11 +72,6 @@ async fn multipart(rig: &Rig, signer: &Signer, key: &str, parts: &[&[u8]]) {
     .expect(200);
 }
 
-/// Appends empty extents to a live generation until it has `to` of
-/// them, the way a publication would have left them: one row and one
-/// reference each, and the count on the generation. (The schema still
-/// has the trigger that writes the reference for a worker older than
-/// the table; the second statement is for when it is gone.)
 fn grow(rig: &Rig, generation: &GenerationRow, to: u32) {
     let db = &rig.bridge.catalog.sql.inner;
     let fill = db.fixture(
@@ -134,9 +120,6 @@ fn grow(rig: &Rig, generation: &GenerationRow, to: u32) {
     .unwrap();
 }
 
-/// DeleteObject and the conditions of a write are decided on the
-/// generation row. With every read of extent rows failing they still
-/// answer, and answer the same.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_and_write_conditions_load_no_extent_row() {
     let rig = rig_selected();
@@ -148,7 +131,6 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     assert_eq!(extents.len(), 2);
 
     refuse(&rig, EXTENT_ROWS);
-    // The tripwire is live: a GET needs the rows and fails.
     call(&rig, &signer, Method::Get, "big", &[])
         .await
         .expect(500);
@@ -193,7 +175,6 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     call(&rig, &signer, Method::Delete, "never", &[])
         .await
         .expect(204);
-    // Gone, so the condition now holds.
     put(vec![("if-none-match", "*".into())]).await.expect(200);
 
     allow(&rig);
@@ -206,9 +187,6 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     );
 }
 
-/// A source of exactly the single-record limit is copied as before; one
-/// extent more and the copy is refused with an error that names the way
-/// out, before any extent row is read and with nothing stored.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
     let rig = rig_selected();
@@ -242,7 +220,6 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
         "{}",
         refused.message()
     );
-    // Onto itself with new metadata is the same read of the source.
     call(
         &rig,
         &signer,
@@ -261,7 +238,6 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
     assert_eq!(rig.bridge.safety.keys().len(), records);
     assert!(rig.live(&bucket, "above").await.is_none());
 
-    // A condition on the source that fails is still answered as one.
     call(
         &rig,
         &signer,
@@ -276,10 +252,6 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
     .expect_error(412, "PreconditionFailed");
 }
 
-/// The source of a copy is read twice, its generation and then its
-/// rows, and the key can be overwritten in between. The conditions on
-/// the source are then judged on what was loaded, not on what was seen
-/// first.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     let rig = rig_selected();
@@ -307,7 +279,6 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     };
     copy("before").await.expect(200);
 
-    // Between the two reads the key gets the generation of `other`.
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         "FROM objects o JOIN generations g",
         1,
@@ -321,7 +292,6 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     let (now, _) = rig.live(&bucket, "src").await.unwrap();
     assert_eq!(now.id, other.id);
 
-    // And when it is deleted in between, there is no source.
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         "FROM objects o JOIN generations g",
         1,
@@ -334,8 +304,6 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     assert!(rig.bridge.catalog.sql.before_matching.borrow().is_none());
 }
 
-/// UploadPartCopy reads the extents of its range and no others, so it
-/// is the way to copy a source too large for CopyObject.
 #[tokio::test(flavor = "current_thread")]
 async fn part_copy_reads_the_extents_of_its_range_from_a_source_of_any_size() {
     let rig = rig_selected();

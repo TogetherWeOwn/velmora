@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# Loads a D1 catalogue export into an empty database:
-# ops/catalog-import.sh <target database> <restore point ms> [wrangler args]
-#
-# Environment:
-#   VELMORA_D1                    source database (default velmora-catalog)
-#   VELMORA_EXPORT_BUCKET         R2 bucket (default velmora-catalog-export)
-#   VELMORA_EXPORT_RCLONE_REMOTE  optional configured rclone remote
-#   VELMORA_IMPORT_DATABASE_ID    required UUID of the resolved target database
-#   VELMORA_IMPORT_PRODUCTION     set to yes to allow a production catalogue target
-#   VELMORA_IMPORT_BATCH_BYTES    maximum SQL bytes per batch (default 1000000000)
-#   VELMORA_IMPORT_SKIP_ROW_COUNTS set to yes to skip the post-load row-count scan
-#   CLOUDFLARE_ACCOUNT_ID         required account ID for the target
-#   CLOUDFLARE_API_TOKEN          for wrangler
 
 set -euo pipefail
 set +x
@@ -82,7 +69,6 @@ get_capped() {
   [[ -s $out ]] || die "empty download for $key, see $log"
 }
 
-# Return 2 only when the exact listing is empty or Wrangler reports R2 HTTP 404.
 get_restore_object() {
   local key=$1 out=$2 log=$3 limit=$4 listing
   shift 4
@@ -118,7 +104,6 @@ require_disk() {
     die "insufficient local disk space: needs at least $needed bytes, $available available in $WORK"
 }
 
-# Preserve explicitly selected credentials, not the operator's routing flags.
 select_d1_auth_args() {
   d1_auth_args=()
   while (( $# )); do
@@ -206,7 +191,6 @@ read_target_info() {
   ' "$WORK/info.json" 2>>"$1"
 }
 
-# Resolve the operator's target before taking the UUID-keyed lock.
 info_log="$LOG_DIR/d1-info.log"
 catalog_capture "$WORK/info.json" "$info_log" "$wrangler" d1 info "$target" --json "$@" ||
   die "could not resolve $target, see $info_log"
@@ -302,8 +286,6 @@ if get_restore_object "$manifest" "$WORK/manifest.json" "$manifest_log" "$((mani
     jq -r '[.zst_bytes, .zst_sha256, .sql_sha256] | @tsv' "$WORK/manifest.json"
   )
   largest_part=$(jq -er '([.parts[].bytes] | max) + 1' "$WORK/manifest.json")
-  # Check both peaks: assembling/downloading, and spooling before the SQL
-  # is released. Use 2.1x the SQL size to allow for spool framing.
   sql_spool_peak=$((2 * manifest_sql_bytes + (manifest_sql_bytes + 9) / 10))
   transfer_peak=$((zst_bytes + (manifest_sql_bytes > largest_part ? manifest_sql_bytes : largest_part)))
   require_disk "$((sql_spool_peak > transfer_peak ? sql_spool_peak : transfer_peak))"
@@ -320,13 +302,10 @@ if get_restore_object "$manifest" "$WORK/manifest.json" "$manifest_log" "$((mani
 
   rm -- "$WORK/part"
   verify "$sql.zst" "$prefix.sql.zst (from $manifest)" "$zst_bytes" "$zst_sha256"
-  # The manifest declares the verified SQL size even for multi-batch dumps.
   bound=$manifest_sql_bytes
   decompress_log="$LOG_DIR/decompress.log"
   decompress_status=0
   zstd -q -dc "$sql.zst" 2>"$decompress_log" | head -c "$((bound + 1))" >"$sql" || decompress_status=$?
-  # If head stopped the decoder, report the exceeded bound even if zstd
-  # also failed (e.g. SIGPIPE). Nothing else reads the oversized SQL.
   if (( $(wc -c <"$sql") > bound )); then
     die "decompressed SQL exceeds $bound bytes (from $manifest), see $decompress_log"
   fi
@@ -351,7 +330,6 @@ fi
 
 loaded_bytes=$(( $(wc -c <"$sql") ))
 catalog_check_sql_size "$loaded_bytes"
-# The SQL is already on disk; this is the additional spool space.
 require_disk "$((loaded_bytes + (loaded_bytes + 9) / 10))"
 catalog_check_sql_statements "$sql" >/dev/null
 verify_flags=()

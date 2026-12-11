@@ -33,8 +33,6 @@ pub(super) struct StoredPartSlices {
     pub(super) checksum_sha256: Option<String>,
 }
 
-/// Input, including any bytes beyond this slice's boundary. Move it
-/// from one R2 write to the next so decoding never restarts mid-part.
 struct PartBody {
     body: Option<ByteStream>,
     validator: PartUploadValidator,
@@ -50,9 +48,6 @@ struct PartBody {
 }
 
 impl PartBody {
-    /// Decode at most `wanted` bytes. Each step offers the decoder at
-    /// most the missing number of encoded bytes, so it never needs to
-    /// buffer plaintext for the next chunk or slice.
     async fn read(&mut self, wanted: usize) -> Result<(), SliceError> {
         self.plain.clear();
         while self.plain.len() < wanted {
@@ -104,8 +99,6 @@ struct SliceStream {
 }
 
 impl SliceStream {
-    /// Join a few sealed chunks per R2 write so each media chunk does
-    /// not require a separate transfer through the Worker stream adapter.
     async fn next_batch(&mut self) -> Result<Vec<u8>, SliceError> {
         let chunks = self
             .sealer

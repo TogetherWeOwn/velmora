@@ -1,9 +1,3 @@
-//! DeleteObjects takes its keys a chunk at a time, with one catalogue
-//! call a step for the whole chunk, and several chunks together. What a
-//! request leaves must not depend on that: the catalogue and the
-//! recovery records are those of one DeleteObject per key, also beside
-//! writes on the same keys, and a replay of the records agrees.
-
 mod intent_support;
 mod service_support;
 
@@ -19,7 +13,6 @@ use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-chunks";
 
-/// xorshift64: the same key sets for the same seed.
 struct Rand(u64);
 
 impl Rand {
@@ -69,7 +62,6 @@ async fn delete_object(rig: &Rig, signer: &Signer, key: &str) -> Resp {
         .await
 }
 
-/// `key generation_id` of every live object.
 fn live_ids(rig: &Rig) -> Vec<String> {
     column(
         rig,
@@ -81,7 +73,6 @@ fn live_keys(rig: &Rig) -> Vec<String> {
     column(rig, "SELECT key FROM objects ORDER BY key")
 }
 
-/// Every tombstone record of the safety store, opened: `(key, deleted_at)`.
 async fn tombstones(rig: &Rig) -> Vec<(String, i64)> {
     let mut out = Vec::new();
     for name in rig.bridge.safety.keys() {
@@ -98,9 +89,6 @@ async fn tombstones(rig: &Rig) -> Vec<(String, i64)> {
     out
 }
 
-/// What the catalogue says about the keys, without the ids (they carry
-/// random bits): every generation and its state, the live objects, the
-/// floors and their marks, the work queued for the extents.
 fn catalogue_state(rig: &Rig) -> Vec<String> {
     let mut out = Vec::new();
     for query in [
@@ -121,8 +109,6 @@ fn catalogue_state(rig: &Rig) -> Vec<String> {
     out
 }
 
-/// The pool of keys a scene draws from: plain ones, and some that need
-/// care on the way through XML, JSON and SQL.
 fn pool() -> Vec<String> {
     let mut keys: Vec<String> = (0..150).map(|i| format!("dir/k{i:03}")).collect();
     keys.extend(
@@ -145,8 +131,6 @@ fn pool() -> Vec<String> {
     keys
 }
 
-/// A rig with a snapshot of its empty catalogue, and keys of the pool in
-/// every state a delete can find one in, as `seed` decides.
 async fn scene(seed: u64) -> (Rig, Signer) {
     let rig = rig();
     let (_, signer) = rig.standard(BUCKET).await;
@@ -162,9 +146,7 @@ async fn scene(seed: u64) -> (Rig, Signer) {
     };
     for key in pool() {
         match rand.below(8) {
-            // Never written.
             0 => {}
-            // Written, written twice.
             1 | 2 => {
                 put(key, 1).await.expect(200);
             }
@@ -172,14 +154,11 @@ async fn scene(seed: u64) -> (Rig, Signer) {
                 put(key.clone(), 1).await.expect(200);
                 put(key, 2).await.expect(200);
             }
-            // Deleted before.
             4 => {
                 put(key.clone(), 1).await.expect(200);
                 rig.bridge.clock.advance_ms(7);
                 delete_object(&rig, &signer, &key).await.expect(204);
             }
-            // A write that was not published and kept its record, on a
-            // key without an object and on one with.
             5 => {
                 rig.bridge.catalog.sql.fail_batches.set(1);
                 put(key, 1).await.expect_error(500, "InternalError");
@@ -189,7 +168,6 @@ async fn scene(seed: u64) -> (Rig, Signer) {
                 rig.bridge.catalog.sql.fail_batches.set(1);
                 put(key, 2).await.expect_error(500, "InternalError");
             }
-            // The same after a delete.
             _ => {
                 put(key.clone(), 1).await.expect(200);
                 rig.bridge.clock.advance_ms(7);
@@ -203,8 +181,6 @@ async fn scene(seed: u64) -> (Rig, Signer) {
     (rig, signer)
 }
 
-/// The keys of one request: most of the pool in a random order, some
-/// named again, and now and then a key that cannot be stored.
 fn request(rand: &mut Rand) -> Vec<String> {
     let mut all = pool();
     let mut keys = Vec::new();
@@ -222,14 +198,11 @@ fn request(rand: &mut Rand) -> Vec<String> {
     keys
 }
 
-/// `key -> error code` of a DeleteObjects answer (`None` = `Deleted`),
-/// checked to name exactly the keys of the request, in its order.
 fn answers(resp: &Resp, keys: &[String]) -> BTreeMap<String, Option<String>> {
     resp.expect(200);
     let text = resp.text();
     let mut named = Vec::new();
     let mut out = BTreeMap::new();
-    // `<Deleted>` and `<Error>` entries, as they come.
     let mut rest = text.as_str();
     while let Some(at) = rest.find("<Key>") {
         let failed = rest[..at].rfind("<Error>") > rest[..at].rfind("<Deleted>");
@@ -255,11 +228,6 @@ fn answers(resp: &Resp, keys: &[String]) -> BTreeMap<String, Option<String>> {
     out
 }
 
-/// One DeleteObjects request leaves what a DeleteObject per key leaves,
-/// one after the other: the same tombstones, the same catalogue, and
-/// the same catalogue again after a replay of the records. Over random
-/// sets of keys in every state, named in random order and some twice,
-/// with the calls of the chunks of the request interleaved at random.
 #[tokio::test(flavor = "current_thread")]
 async fn chunks_leave_what_a_delete_per_key_leaves() {
     for seed in 0..12 {
@@ -298,10 +266,6 @@ async fn chunks_leave_what_a_delete_per_key_leaves() {
         let left = live_keys(&batch);
         assert!(left.iter().all(|k| !keys.contains(k)), "seed {seed}");
 
-        // The catalogue is lost and rebuilt from the records. No key of
-        // the request comes back. (A key the request did not name can:
-        // the record of a write that was not published is published by
-        // a replay, until a delete covers it.)
         for rig in [&mut batch, &mut single] {
             rollback(rig);
             restore(rig).await;
@@ -317,16 +281,9 @@ async fn chunks_leave_what_a_delete_per_key_leaves() {
     }
 }
 
-/// Two DeleteObjects requests that share keys, beside writes on some of
-/// those keys, with all their calls interleaved at random. Every key is
-/// answered; a key no write touched is gone; a key a write touched
-/// holds that write or nothing; no key outside the requests changed;
-/// and a replay of the records gives the live objects there are, under
-/// their ids.
 #[tokio::test(flavor = "current_thread")]
 async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
     let mut retried = 0;
-    // Writes that were published, and writes that were not.
     let mut outcomes = [0, 0];
     for seed in 0..40 {
         let (mut rig, signer) = scene(seed).await;
@@ -334,7 +291,6 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
         let first = request(&mut rand);
         let second = request(&mut rand);
         let named: BTreeSet<&String> = first.iter().chain(&second).collect();
-        // Writes on keys both requests name, on one only, on none.
         let all = pool();
         let written: Vec<String> = (0..6)
             .map(|_| all[rand.below(all.len())].clone())
@@ -352,7 +308,6 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
         rig.trip().jitter(seed);
         let puts = futures_util::future::join_all(written.iter().map(|key| {
             let (rig, signer) = (&rig, &signer);
-            // Every other write is held to an object of the key.
             let held = key.len() % 2 == 0;
             async move {
                 let headers: &[(&str, &str)] = if held { &[("if-match", "*")] } else { &[] };
@@ -383,7 +338,6 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
                         deleted.insert(key);
                     }
                     Some("InvalidArgument") => assert!(key.len() > 1024),
-                    // Only a key with a write beside the delete.
                     Some("SlowDown") => {
                         assert!(written.contains(&key), "seed {seed}: {key}");
                         retried += 1;
@@ -413,19 +367,12 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
         for key in &all {
             let raced = written.contains(key);
             match (named.contains(key), raced) {
-                // Untouched.
                 (false, false) => assert_eq!(after.get(key), before.get(key), "seed {seed}: {key}"),
-                // Deleted, and nothing wrote it.
                 (true, false) => {
                     assert!(deleted.contains(key), "seed {seed}: {key}");
                     assert!(!after.contains_key(key), "seed {seed}: {key}");
                 }
-                // The write, or nothing: never what was there before.
                 (named, true) => {
-                    // A write that is held to an object of the key is
-                    // not published beside a delete of the key: the
-                    // delete took the object it was held to, or the
-                    // object it wrote.
                     if named && deleted.contains(key) && key.len() % 2 == 0 {
                         assert!(!after.contains_key(key), "seed {seed}: {key}");
                     }
@@ -441,10 +388,6 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
         }
         assert_eq!(rig.bridge.budget.in_use(), 0, "seed {seed}");
 
-        // The replay: every key a request named or a write touched is
-        // as it was, under the id it had. (A key that none of them
-        // touched can come back from the record of a write that was
-        // not published; no delete covered it.)
         let touched = |line: &String| {
             let key = line.rsplit_once(' ').unwrap().0;
             named.iter().any(|k| *k == key) || written.iter().any(|k| k == key)
@@ -455,13 +398,10 @@ async fn chunks_beside_writes_and_another_request_replay_to_the_same() {
         let replayed: Vec<String> = live_ids(&rig).into_iter().filter(touched).collect();
         assert_eq!(replayed, live, "seed {seed}: after the replay");
     }
-    // Informative only: how many keys lost every round to a write.
     println!("keys answered SlowDown over all seeds: {retried}; writes {outcomes:?}");
     assert!(outcomes[0] > 20 && outcomes[1] > 20, "{outcomes:?}");
 }
 
-/// `key_heads` answers for every key what the calls of a DeleteObject
-/// read for it, whatever the text of the key.
 #[tokio::test(flavor = "current_thread")]
 async fn the_ids_of_a_chunk_are_those_read_key_by_key() {
     let (rig, _) = scene(3).await;
@@ -486,20 +426,17 @@ async fn the_ids_of_a_chunk_are_those_read_key_by_key() {
         unpublished += usize::from(head.unpublished);
     }
     assert!(live > 20 && unpublished > 20, "{live} {unpublished}");
-    // A key of another bucket and no key at all.
     let other = rig.bucket("bkt-chunks-other", true).await;
     let heads = catalog.key_heads(&other.id, &keys).await.unwrap();
     assert!(heads.iter().all(|h| *h == KeyHead::default()));
     assert!(catalog.key_heads(&bucket.id, &[]).await.unwrap().is_empty());
 }
 
-/// The calls one request makes: to the database, and to the store.
 struct Calls {
     database: u64,
     store: u64,
 }
 
-/// Runs `request` and counts its calls.
 async fn counted(rig: &Rig, request: impl std::future::Future<Output = Resp>) -> (Resp, Calls) {
     let (calls, puts) = (rig.trip().calls(), rig.bridge.safety.puts.borrow().len());
     let resp = request.await;
@@ -511,10 +448,6 @@ async fn counted(rig: &Rig, request: impl std::future::Future<Output = Resp>) ->
     (resp, calls)
 }
 
-/// A request of 1,000 live keys makes about a twelfth of the calls that
-/// 1,000 deletes of one key make, and its database calls do not grow
-/// with the keys of a chunk: one tombstone a key, and a handful of
-/// database calls for every fifty keys.
 #[tokio::test(flavor = "current_thread")]
 async fn a_thousand_keys_take_a_handful_of_database_calls_per_chunk() {
     let rig = rig();
@@ -525,11 +458,8 @@ async fn a_thousand_keys_take_a_handful_of_database_calls_per_chunk() {
     }
     rig.bridge.clock.advance_ms(1000);
 
-    // One key, as a DeleteObjects request of its own: what every key
-    // cost when each took its calls alone.
     let (resp, one) = counted(&rig, delete_objects(&rig, &signer, &keys[1000..])).await;
     assert!(!resp.expect(200).text().contains("<Error>"));
-    // No key: the calls of the request itself.
     let (_, none) = counted(&rig, delete_objects(&rig, &signer, &["no/such".into()])).await;
     assert_eq!(none.store, 0);
     let fixed = none.database - 2;
@@ -549,16 +479,10 @@ async fn a_thousand_keys_take_a_handful_of_database_calls_per_chunk() {
         bulk.database, bulk.store, fixed
     );
     assert_eq!(bulk.store, 1000);
-    // Twenty chunks of fifty keys, five calls each.
     assert_eq!(bulk.database - fixed, 20 * 5);
-    // Against the 10,000 calls one request may make.
     assert!(bulk.database + bulk.store < 1200);
 }
 
-/// The batch of a chunk deletes nothing when one of its keys took a
-/// newer id meanwhile. Every key then goes on alone: the others are
-/// deleted under the tombstones they have, and the one with the newer
-/// id starts again above it, as the key of a DeleteObject does.
 #[tokio::test(flavor = "current_thread")]
 async fn a_chunk_whose_batch_is_refused_finishes_key_by_key() {
     let rig = rig();
@@ -572,12 +496,9 @@ async fn a_chunk_whose_batch_is_refused_finishes_key_by_key() {
     }
     rig.bridge.clock.advance_ms(1000);
 
-    // While the first tombstone is on its way, a write on `k07` begins:
-    // the floor of the key goes above the tombstone chosen for it.
     let bridge = Rc::clone(&rig.bridge);
     let newer = GenerationId::mint(UnixMs(rig.now().0 + 5000), [7; 8]);
     *rig.bridge.safety.before_put.borrow_mut() = Some(Box::new(move |_| {
-        // The clock moves on while the tombstones are stored.
         bridge.clock.advance_ms(300);
         let script = format!(
             "UPDATE key_floors SET floor_id = '{}', unpublished = 1 WHERE key = 'k07';",
@@ -591,12 +512,9 @@ async fn a_chunk_whose_batch_is_refused_finishes_key_by_key() {
     let (resp, calls) = counted(&rig, delete_objects(&rig, &signer, &keys)).await;
     assert!(answers(&resp, &keys).values().all(Option::is_none));
     assert!(live_keys(&rig).is_empty());
-    // A tombstone a key, and a second one for the key that started again.
     let records = tombstones(&rig).await;
     assert_eq!(records.len(), 61);
     assert_eq!(records.iter().filter(|(key, _)| key == "k07").count(), 2);
-    // Each key was retired at the time on a tombstone of its own, also
-    // the keys that went on alone.
     for key in &keys {
         let retired = number(
             &rig,
@@ -604,7 +522,6 @@ async fn a_chunk_whose_batch_is_refused_finishes_key_by_key() {
         );
         assert!(records.contains(&(key.clone(), retired)), "{key}");
     }
-    // The first chunk took its batch key by key; the second did not.
     assert!(
         calls.database > 50 && calls.database < 100,
         "{}",
@@ -624,10 +541,6 @@ async fn a_chunk_whose_batch_is_refused_finishes_key_by_key() {
     assert!(live_keys(&rig).is_empty());
 }
 
-/// A step of a chunk that fails before the batch, fails for the keys
-/// that take it and for no other; a batch that fails leaves each key its
-/// own try; nothing is deleted without its tombstone, and the request
-/// can be sent again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
     let rig = rig();
@@ -645,8 +558,6 @@ async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
     };
     let internal = Some("InternalError".to_string());
 
-    // The ids of one of the two chunks cannot be read: its keys fail,
-    // the keys of the other chunk are deleted.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("json_each", 1));
     let resp = delete_objects(&rig, &signer, &keys).await;
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
@@ -658,8 +569,6 @@ async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
     let stored = tombstones(&rig).await.len();
     assert_eq!(stored + live_keys(&rig).len(), 60);
 
-    // The store takes no tombstone: the live keys fail one by one, the
-    // keys with nothing to delete are answered as deleted.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some("m/del/".into());
     let live = live_keys(&rig);
     let got = codes(&delete_objects(&rig, &signer, &keys).await);
@@ -669,8 +578,6 @@ async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
         assert_eq!(*code, expected, "{key}");
     }
     assert_eq!(live_keys(&rig), live);
-    // The floors were raised for records that were not stored: the mark
-    // of an unpublished generation is not set by a tombstone.
     assert_eq!(
         number(
             &rig,
@@ -679,11 +586,6 @@ async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
         0
     );
 
-    // The batch that deletes fails after every tombstone was stored, or
-    // is carried out and not answered: each key goes on alone under the
-    // tombstone it has, and is deleted. No second tombstone is stored.
-    // Calls of a request of one chunk: the gate, the ids, the floors,
-    // the tombstones, the marks, then the batch.
     let signed_calls = {
         let (_, none) = counted(&rig, delete_objects(&rig, &signer, &["no/such".into()])).await;
         none.database - 2
@@ -700,14 +602,11 @@ async fn a_failed_step_of_a_chunk_fails_its_keys_only() {
     }
     assert_eq!(live_keys(&rig).len(), live.len() - 10);
 
-    // Sent again, everything goes.
     let got = codes(&delete_objects(&rig, &signer, &keys).await);
     assert!(got.iter().all(Option::is_none));
     assert!(live_keys(&rig).is_empty());
 }
 
-/// A replay that starts while a chunk is at work: the batch of the
-/// chunk changes nothing, and every key says that writes are refused.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_that_starts_under_a_chunk_refuses_its_keys() {
     let rig = rig();
@@ -740,11 +639,6 @@ async fn a_replay_that_starts_under_a_chunk_refuses_its_keys() {
     assert_eq!(live_keys(&rig), keys);
 }
 
-/// Each key of a chunk is deleted under the clock reading of its own
-/// tombstone, however long the tombstones of the chunk took to store:
-/// the time the generation was retired at is the time on the record,
-/// and the floor the delete leaves is in the millisecond of the
-/// tombstone, as after a DeleteObject.
 #[tokio::test(flavor = "current_thread")]
 async fn a_key_of_a_chunk_is_retired_at_the_time_of_its_tombstone() {
     let rig = rig();
@@ -756,7 +650,6 @@ async fn a_key_of_a_chunk_is_retired_at_the_time_of_its_tombstone() {
             .expect(200);
     }
     rig.bridge.clock.advance_ms(1000);
-    // The clock moves on while the tombstones are stored.
     let bridge = Rc::clone(&rig.bridge);
     *rig.bridge.safety.before_put.borrow_mut() =
         Some(Box::new(move |_| bridge.clock.advance_ms(300)));
@@ -781,15 +674,11 @@ async fn a_key_of_a_chunk_is_retired_at_the_time_of_its_tombstone() {
     }
 }
 
-/// A tombstone that was not stored leaves the mark of an unpublished
-/// write on its key: the next delete still has a record to cover.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tombstone_that_was_not_stored_leaves_the_mark_of_its_key() {
     let rig = rig();
     let (_, signer) = rig.standard(BUCKET).await;
     snapshot(&rig);
-    // A write that kept its record, on a key without an object and on
-    // one with; and a plain object.
     rig.bridge.catalog.sql.fail_batches.set(1);
     rig.put(&signer, BUCKET, "bare", b"1")
         .await
@@ -819,7 +708,6 @@ async fn a_tombstone_that_was_not_stored_leaves_the_mark_of_its_key() {
     assert_eq!(marks(), ["bare", "over"]);
     assert_eq!(live_keys(&rig), ["over", "plain"]);
 
-    // Sent again, the keys go and stay gone in a replay.
     let resp = delete_objects(&rig, &signer, &keys).await;
     assert!(answers(&resp, &keys).values().all(Option::is_none));
     assert!(marks().is_empty());
@@ -830,8 +718,6 @@ async fn a_tombstone_that_was_not_stored_leaves_the_mark_of_its_key() {
     assert!(live_keys(&rig).is_empty());
 }
 
-/// The tombstone of a key sorts above its floor also when the floor is
-/// ahead of the clock (a write that began under a later clock reading).
 #[tokio::test(flavor = "current_thread")]
 async fn a_tombstone_of_a_chunk_sorts_above_a_floor_ahead_of_the_clock() {
     let rig = rig();
@@ -864,14 +750,9 @@ async fn a_tombstone_of_a_chunk_sorts_above_a_floor_ahead_of_the_clock() {
         .filter(|name| name.starts_with("m/del/") && &name[6..] > ahead.as_str())
         .collect();
     assert_eq!(above.len(), 1, "{above:?}");
-    // One tombstone a key: the first one of `a` was above its floor.
     assert_eq!(tombstones(&rig).await.len(), 2);
 }
 
-/// The batch of a chunk is applied and not answered, and before the
-/// request goes on, a write that holds `If-None-Match: *` takes the key
-/// that is now free. The delete was done before that write: it must not
-/// come back for the key under a new tombstone and delete the write.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unanswered_batch_does_not_delete_a_write_that_came_after() {
     use std::future::Future;
@@ -889,8 +770,6 @@ async fn an_unanswered_batch_does_not_delete_a_write_that_came_after() {
             let (_, none) = counted(&rig, delete_objects(&rig, &signer, &["no/such".into()])).await;
             none.database - 2
         };
-        // The calls of the request yield now and then: it can be left
-        // between two of them.
         rig.trip().jitter(seed);
         rig.trip().arm(signed_calls + 3 + 1 + 1, Trip::Lost);
         let mut delete = Box::pin(delete_objects(&rig, &signer, &keys));
@@ -906,14 +785,11 @@ async fn an_unanswered_batch_does_not_delete_a_write_that_came_after() {
                 Poll::Pending => Poll::Ready(None),
             })
             .await;
-            // Lets the wake-ups of the request through.
             tokio::task::yield_now().await;
         }
         assert!(rig.trip().tripped());
-        // The batch was applied.
         assert!(live_keys(&rig).is_empty());
         let put = match answer {
-            // The request is somewhere after its batch: the write.
             None => Some(
                 rig.call(
                     &signer,
@@ -937,14 +813,10 @@ async fn an_unanswered_batch_does_not_delete_a_write_that_came_after() {
             Some(put) if put.status == 200 => {
                 met += 1;
                 assert_eq!(live_keys(&rig), ["k"], "seed {seed}: {code:?}");
-                // The key is not reported deleted while it holds an
-                // object.
                 assert_eq!(code.as_deref(), Some("InternalError"), "seed {seed}");
             }
             _ => assert!(live_keys(&rig).is_empty(), "seed {seed}"),
         }
-        // Never a second tombstone, and a replay agrees with the
-        // catalogue.
         assert_eq!(tombstones(&rig).await.len(), 1, "seed {seed}");
         let live = live_keys(&rig);
         let mut rig = rig;
@@ -959,9 +831,6 @@ async fn an_unanswered_batch_does_not_delete_a_write_that_came_after() {
     );
 }
 
-/// The batch of a chunk is applied and not answered, and nothing else
-/// is at work on its keys: each key finds itself deleted and says so,
-/// under the one tombstone it has.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unanswered_batch_that_was_applied_answers_deleted() {
     let rig = rig();

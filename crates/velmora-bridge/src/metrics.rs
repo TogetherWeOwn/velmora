@@ -1,43 +1,17 @@
-//! Request metrics for an Analytics Engine dataset: what one data point
-//! holds, and which requests get one.
-//!
-//! A data point never holds a bucket, an object key, a query, a header,
-//! a token or a request id. Its text fields are picked from fixed lists
-//! here; a value outside its list is written as `other` or `-`.
-//!
-//! One request in `METRICS_SAMPLE` gets a point, and the point says how
-//! many requests it stands for (`weight`), so a sum over `weight` is the
-//! request count. A request that ended in a 5xx always gets one.
-//!
-//! Whether a GET was served from the cache is not known when its
-//! headers are sent: the body finds that out extent by extent. A read
-//! from Usenet is therefore a point of its own ([`cold_read_point`]),
-//! never sampled. It counts a run of reads from Usenet, not a GET: one
-//! GET can have several (each sub-range of a large GET, a reader that
-//! was idle and came back), and a copy reads too. The points say how
-//! much is read from Usenet over time; they are not a hit rate, and are
-//! not to be taken from the GET count.
-
 use sha2::{Digest, Sha256};
 
 pub mod download;
 
-/// One data point: the sampling index, the text fields and the numbers,
-/// in the order the dataset's columns have (`blob1..`, `double1..`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Point {
     pub index: &'static str,
     pub blobs: Vec<&'static str>,
-    /// The colo, the one text field that is not from a list here: three
-    /// letters or digits, or `-`. It is `blob5` of a request point.
     pub colo: String,
     pub doubles: Vec<f64>,
     failure: Option<RequestObservation>,
 }
 
 impl Point {
-    /// The exact blobs sent to Analytics Engine. Colo stays in blob5
-    /// for request points; observed failures may append blob6 and blob7.
     pub fn analytics_blobs(&self) -> impl Iterator<Item = &str> {
         self.blobs
             .iter()
@@ -55,7 +29,6 @@ impl Point {
     }
 }
 
-/// The last unrecovered stage before an observed S3 error response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureStage {
     Auth,
@@ -76,8 +49,6 @@ pub enum FailureStage {
 }
 
 impl FailureStage {
-    /// Where an operation spanning both the catalogue and blob store failed.
-    /// Use the port error's variant, never its payload.
     pub(crate) fn storage(error: &crate::types::BridgeError) -> Self {
         use crate::types::BridgeError;
         match error {
@@ -87,8 +58,6 @@ impl FailureStage {
         }
     }
 
-    /// Stamp checks and updates share a result; a SQL error does not say
-    /// whether a write ran. Keep those failures out of publication commits.
     pub(crate) fn stamp(error: &crate::types::BridgeError) -> Self {
         match error {
             crate::types::BridgeError::Blob(_) => Self::R2,
@@ -135,22 +104,16 @@ impl SizeClass {
     }
 }
 
-/// What failed at the stage of an observation: the error variant and,
-/// for a catalogue, blob store or NNTP error, the provider's class or
-/// code. Names from fixed lists and numbers only, never message text,
-/// which may hold a key, a provider reply or customer data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
     variant: &'static str,
     code: ProviderCode,
 }
 
-/// The provider's own account of a failure, as far as it is safe to log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProviderCode {
     #[default]
     None,
-    /// A catalogue class: `d1_overloaded`, `d1_network_lost`, ...
     Sql(&'static str),
     /// An R2 operation, the class of its message and the code R2 put in
     /// parentheses at its end (`put: ... (10001)`).
@@ -159,17 +122,13 @@ pub enum ProviderCode {
         class: Option<&'static str>,
         code: Option<u32>,
     },
-    /// An NNTP reply code, or the kind of an I/O error.
     NntpReply(u16),
     NntpIo(&'static str),
-    /// The HTTP status a sub-request (or another upstream) answered.
     Upstream(u16),
-    /// A child's grant refusal; carries only bounded diagnostic data.
     GrantRefusal(crate::fanout::Refused),
 }
 
 impl Fault {
-    /// A failure that is not a port error: `variant` names it.
     pub const fn named(variant: &'static str) -> Fault {
         Fault {
             variant,
@@ -177,7 +136,6 @@ impl Fault {
         }
     }
 
-    /// A failure that an upstream answered with `status`.
     pub const fn upstream(variant: &'static str, status: u16) -> Fault {
         Fault {
             variant,
@@ -185,7 +143,6 @@ impl Fault {
         }
     }
 
-    /// The fault of a port or core error.
     pub fn of(error: &crate::types::BridgeError) -> Fault {
         use crate::types::BridgeError;
         let (variant, code) = match error {
@@ -211,7 +168,6 @@ impl Fault {
         Self { variant, ..self }
     }
 
-    /// `-` when the provider said nothing that can be logged.
     pub fn code(&self) -> String {
         match self.code {
             ProviderCode::None => "-".to_string(),
@@ -235,8 +191,6 @@ impl Fault {
     }
 }
 
-/// The classes the catalogue adapters give (`workers/s3-bridge/src/d1.rs`,
-/// the PostgreSQL one): anything else is `sql_other`.
 fn sql_class(class: &str) -> &'static str {
     match class {
         "d1: overloaded" => "d1_overloaded",
@@ -258,8 +212,6 @@ fn sql_class(class: &str) -> &'static str {
     }
 }
 
-/// An R2 adapter error: `r2: <op> failed[: <class>][ (<code>)]`, or one
-/// of the adapter's own checks (`r2: short body`, ...).
 fn blob_code(text: &str) -> ProviderCode {
     let Some(rest) = text.strip_prefix("r2: ") else {
         return ProviderCode::None;
@@ -317,7 +269,6 @@ fn nntp_code(e: &velmora::Error) -> ProviderCode {
     }
 }
 
-/// An error whose [`Fault`] an observation can keep.
 pub trait Faulty {
     fn fault(&self) -> Option<Fault>;
 }
@@ -348,15 +299,12 @@ impl Faulty for crate::ingress::UploadReadError {
     }
 }
 
-/// An answer a shared helper already rendered: the helper marked its own
-/// fault, if it had one.
 impl Faulty for crate::types::S3Response {
     fn fault(&self) -> Option<Fault> {
         None
     }
 }
 
-/// An authenticated, billable management tenant. Redact it in diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MeterTenant([u8; 18]);
 
@@ -383,11 +331,9 @@ enum TenantScope {
     Managed(MeterTenant),
 }
 
-/// Redacted per-request observations; not part of the S3 response.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestObservation {
     stage: Option<FailureStage>,
-    /// What failed at `stage`, when it is known.
     fault: Option<Fault>,
     size: SizeClass,
     complete_multipart: bool,
@@ -395,7 +341,6 @@ pub struct RequestObservation {
     object_download: bool,
 }
 
-// The GET and fan-out paths use this same observation and stage vocabulary.
 pub use FailureStage as GetFailureStage;
 pub use RequestObservation as GetObservation;
 
@@ -462,8 +407,6 @@ impl RequestObservation {
         self.object_download
     }
 
-    /// Classify the full object size, even for a range GET. Do not retain
-    /// the exact size or try to guess it before the generation is known.
     pub fn record_size(&mut self, bytes: u64) {
         self.size = if bytes <= 1 << 30 {
             SizeClass::AtMost1GiB
@@ -472,13 +415,11 @@ impl RequestObservation {
         };
     }
 
-    /// The stage, with nothing known of what failed there.
     pub fn mark_stage(&mut self, stage: FailureStage) {
         self.stage = Some(stage);
         self.fault = None;
     }
 
-    /// The stage and what failed there.
     pub fn mark_fault(&mut self, stage: FailureStage, fault: Fault) {
         self.stage = Some(stage);
         self.fault = Some(fault);
@@ -501,12 +442,10 @@ impl RequestObservation {
         }
     }
 
-    /// The stage and the port error that failed it.
     pub fn mark_error(&mut self, stage: FailureStage, error: &crate::types::BridgeError) {
         self.mark_fault(stage, Fault::of(error));
     }
 
-    /// Annotate an unrecovered error without reading or replacing it.
     pub(crate) fn on_error<E: Faulty>(&mut self, stage: FailureStage) -> impl FnOnce(&E) + '_ {
         move |e| {
             self.stage = Some(stage);
@@ -522,8 +461,6 @@ impl RequestObservation {
         self.fault
     }
 
-    /// `stage=<stage> err=<variant> code=<provider code>` for the request
-    /// log line of a `5xx`; `-` for what is not known.
     pub fn log_fields(&self) -> String {
         format!(
             "stage={} err={} code={}",
@@ -537,12 +474,7 @@ impl RequestObservation {
         self.complete_multipart = true;
     }
 
-    /// The response conversion can replace the intended response with
-    /// a 500. For observed failures, count the wire status and attribute
-    /// that 500 to conversion, not to a stage of the original response.
     pub fn response_status(&mut self, method: &str, admin: bool, intended: u16, wire: u16) -> u16 {
-        // A 500 made by the conversion is put down to it, for the log
-        // line too; only a counted one changes the status counted.
         if intended != wire && wire >= 500 {
             self.mark_fault(FailureStage::Other, Fault::named("ResponseConversion"));
         }
@@ -564,22 +496,15 @@ impl RequestObservation {
     }
 }
 
-/// What the Worker knows of one answered request.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
     pub method: &'a str,
-    /// The request went to `/_admin`.
     pub admin: bool,
-    /// A sub-request of a large GET, which gets a point only when it
-    /// failed: it is told apart from the GET it belongs to.
     pub sub: bool,
     pub status: u16,
-    /// From the first byte of the request to the response headers.
     pub latency_ms: u64,
-    /// `Content-Length` of the request and of the response; 0 = none.
     pub bytes_in: u64,
     pub bytes_out: u64,
-    /// The Cloudflare data centre that answered (`cf.colo`).
     pub colo: &'a str,
     pub get: RequestObservation,
 }
@@ -607,7 +532,6 @@ fn class(status: u16) -> &'static str {
     }
 }
 
-/// An IATA-style colo code, or `-`.
 fn colo(c: &str) -> String {
     if (3..=4).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric()) {
         c.to_ascii_uppercase()
@@ -616,8 +540,6 @@ fn colo(c: &str) -> String {
     }
 }
 
-/// A separate point for a handled S3 HTTP 5xx. Keep the existing request
-/// point and its SLO denominator independent of these diagnostic fields.
 pub const REQUEST_ERROR_INDEX: &str = "req.error.v1";
 
 pub struct RequestError<'a> {
@@ -632,7 +554,6 @@ pub struct RequestError<'a> {
 }
 
 impl RequestError<'_> {
-    /// Only fixed labels, normalized colo and the existing redacted provider code.
     pub fn blobs(&self) -> [String; 10] {
         let fault = self.observed.fault();
         let cause = fault.map_or("unknown", |f| f.variant());
@@ -670,9 +591,6 @@ fn request_route(sub: bool, admin: bool) -> &'static str {
     }
 }
 
-/// How many requests the point of this request stands for, or `None`
-/// when it gets no point. `request_id` only picks the one in `sample`:
-/// it is hashed and never stored. A 5xx is always kept, with weight 1.
 pub fn weight(status: u16, sample: u32, request_id: &str) -> Option<u32> {
     if status >= 500 || sample <= 1 {
         return Some(1);
@@ -682,12 +600,6 @@ pub fn weight(status: u16, sample: u32, request_id: &str) -> Option<u32> {
     (draw % sample == 0).then_some(sample)
 }
 
-/// The point of one request.
-///
-/// blobs: kind (`req`), method, status class, route (`s3`, `admin`, or `sub` for
-/// a failed sub-request of a large GET),
-/// colo. doubles: status, latency in ms, request bytes, response bytes,
-/// weight.
 pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
     Point {
         index: "req",
@@ -712,15 +624,10 @@ pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
     }
 }
 
-/// An absent setting defaults to one point per eight claimed attempts.
-/// Zero or a malformed setting disables points, not the consumer.
 pub fn job_sample(raw: Option<&str>) -> u32 {
     raw.map_or(8, |s| s.trim().parse().unwrap_or(0))
 }
 
-/// Sample each attempt independently, with no queue message ID lookup.
-/// Missing entropy only skips the observation. Rejection sampling keeps
-/// arbitrary positive divisors unbiased.
 pub fn job_weight(sample: u32) -> Option<u32> {
     job_weight_with(sample, &mut velmora::rng::SystemRng)
 }
@@ -733,8 +640,6 @@ fn job_weight_with(sample: u32, rng: &mut impl velmora::rng::FillRandom) -> Opti
     }
 }
 
-/// Normalize the actual consumer queue, not the route a new message would
-/// take with the current shard count. Never copy queue names into a point.
 fn job_queue(queue: &str) -> &'static str {
     match queue {
         "velmora-post" | "velmora-post-dev" => "post1",
@@ -757,9 +662,7 @@ fn job_queue(queue: &str) -> &'static str {
     }
 }
 
-/// One sampled post, verify or release attempt that claimed its outbox
-/// row. A repair within verify is classified as `repost`, not a second
-/// point. Queue events do not expose a trusted colo.
+/// Queue events do not expose a trusted colo.
 pub fn job_point(trace: &crate::trace::JobTrace, queue: &str, weight: u32) -> Option<Point> {
     use crate::trace::{JobKind, JobResult};
     let kind = match trace.kind? {
@@ -808,8 +711,6 @@ pub fn job_point(trace: &crate::trace::JobTrace, queue: &str, weight: u32) -> Op
     })
 }
 
-/// The point of one read from Usenet (a cache miss). blobs: kind
-/// (`cold`). doubles: weight, always 1.
 pub fn cold_read_point() -> Point {
     Point {
         index: "cold",
@@ -843,10 +744,8 @@ mod tests {
         let kept = (0..10_000)
             .filter_map(|i| weight(200, 10, &format!("ray-{i}")))
             .collect::<Vec<_>>();
-        // About a tenth, each standing for ten.
         assert!((800..1200).contains(&kept.len()), "{}", kept.len());
         assert!(kept.iter().all(|w| *w == 10));
-        // The same request is always decided the same way.
         assert_eq!(weight(200, 10, "ray-7"), weight(200, 10, "ray-7"));
     }
 
@@ -888,7 +787,6 @@ mod tests {
                 BridgeError::Sql("pg: overloaded".into()),
                 "err=Sql code=pg_overloaded",
             ),
-            // Anything that is not an adapter class says nothing more.
             (
                 BridgeError::Sql("no such table: private-bucket".into()),
                 "err=Sql code=sql_other",
@@ -931,7 +829,6 @@ mod tests {
             let mut o = RequestObservation::default();
             o.mark_error(FailureStage::Commit, &error);
             assert_eq!(o.log_fields(), format!("stage=commit {want}"), "{error:?}");
-            // The same through `on_error`, as the handlers mark it.
             let mut o = RequestObservation::default();
             let _ = Err::<(), _>(error).inspect_err(o.on_error(FailureStage::R2));
             assert_eq!(o.log_fields(), format!("stage=r2 {want}"));
@@ -946,7 +843,6 @@ mod tests {
         assert_eq!(o.log_fields(), "stage=r2 err=StoredSizeMismatch code=-");
         o.mark_stage(FailureStage::Lookup);
         assert_eq!(o.log_fields(), "stage=lookup err=- code=-");
-        // An error with no fault of its own (a rendered answer) as well.
         let resp = crate::types::S3Response::error(500, "InternalError", "x");
         let _ = Err::<(), _>(resp).inspect_err(o.on_error(FailureStage::Auth));
         assert_eq!(o.log_fields(), "stage=auth err=- code=-");
@@ -961,7 +857,6 @@ mod tests {
             assert_eq!(weight(500, 10, &format!("ray-{i}")), Some(1));
             assert_eq!(weight(503, 10_000, &format!("ray-{i}")), Some(1));
         }
-        // A sample of 1 keeps everything.
         assert_eq!(weight(404, 1, "x"), Some(1));
     }
 
@@ -1020,6 +915,10 @@ mod tests {
             let bucket = observed.tenant_bucket();
             assert!(bucket.starts_with("managed_") && bucket.len() == 9);
             assert_eq!(observed.tenant_bucket(), bucket);
+            assert_eq!(
+                format!("{:?}", observed.meter_tenant()),
+                "Some(MeterTenant)"
+            );
             buckets.insert(bucket);
         }
         assert!(buckets.len() > 1 && buckets.len() <= 16);
@@ -1030,7 +929,6 @@ mod tests {
 
     #[test]
     fn a_point_holds_only_listed_text() {
-        // What a hostile or odd request could carry in each field.
         let odd = "/bucket/secret-key?X-Amz-Signature=abc";
         let p = request_point(&req(odd, 200, odd), 10);
         assert_eq!(p.blobs, ["req", "other", "2xx", "s3"]);
@@ -1203,7 +1101,6 @@ mod tests {
             .filter_map(|_| job_weight_with(8, &mut draws))
             .collect();
         assert_eq!(kept, vec![8; 1024]);
-        // MAX would select a biased extra bucket for divisor 3; redraw.
         assert_eq!(
             job_weight_with(3, &mut Draws([u64::MAX, 1].into_iter())),
             None

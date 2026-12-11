@@ -36,9 +36,8 @@ class GuardTest(unittest.TestCase):
             dr_drill.branch_pg(pg, PROD, PROD)
         with self.assertRaises(SystemExit):
             dr_drill.branch_pg(pg, "Bad.Id", PROD)
-        with self.assertRaises(SystemExit):  # no routing suffix
+        with self.assertRaises(SystemExit):
             dr_drill.branch_pg({"PGUSER": "kofra_app"}, DRILL, PROD)
-        # A drill branch's own file can log in on a branch restored from it.
         self.assertEqual(dr_drill.branch_pg({"PGUSER": f"kofra_app.{DRILL}"}, "otherbranch1",
                                             PROD)["PGUSER"], "kofra_app.otherbranch1")
 
@@ -83,10 +82,10 @@ class GuardTest(unittest.TestCase):
         for name in ("main", "drill-alias"):
             with self.assertRaises(SystemExit):
                 ps.branch_delete(name)
-        with self.assertRaises(SystemExit):  # same name, another branch
+        with self.assertRaises(SystemExit):
             ps.branch_delete("drill-x", expected_id="otherbranch1")
         ps.protected = set()
-        with self.assertRaises(SystemExit):  # production not looked up yet
+        with self.assertRaises(SystemExit):
             ps.branch_delete("drill-x", expected_id=DRILL)
         self.assertEqual(calls, [])
 
@@ -127,7 +126,7 @@ class TeardownTest(unittest.TestCase):
     def test_a_create_whose_answer_was_lost_is_found_by_name(self):
         with tempfile.TemporaryDirectory() as work:
             state = dr_drill.State(work)
-            state.add("hyperdrive", name="velmora-drill-1-src-w")  # no id recorded
+            state.add("hyperdrive", name="velmora-drill-1-src-w")
             deleted = []
             cf = type("CF", (), {
                 "ids_named": lambda self, kind, name: ["hd1"] if kind == "hyperdrive" else [],
@@ -142,7 +141,7 @@ class TeardownTest(unittest.TestCase):
         try:
             def busy():
                 raise dr_drill.CloudflareBusy("busy")
-            cf.ids_named = lambda kind, name: ["q1"]  # it was created after all
+            cf.ids_named = lambda kind, name: ["q1"]
             self.assertEqual(cf.create("queue", "velmora-drill-x-post", busy), "q1")
             answers = iter([dr_drill.CloudflareBusy("busy"), "q2"])
 
@@ -259,7 +258,6 @@ class ReplayTest(unittest.TestCase):
             calls = iter(answers)
             result = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
                                      step=lambda token, host, body, deadline: next(calls))
-            # Nothing but the state (counts only) is written.
             self.assertEqual(set(os.listdir(work)) - before, {"state.json"} - before)
             self.assertNotIn("secret-key", (Path(work) / "state.json").read_text())
             return result
@@ -270,11 +268,11 @@ class ReplayTest(unittest.TestCase):
         last = report(extents=3, unreadable=[item], next=None)
         code, counts, lists = self.run_replay([(200, page, 0), (200, last, 0)])
         self.assertEqual((counts["extents"], counts["held_checked"]), (5, 1))
-        self.assertEqual(lists["unreadable"], 1)  # unique, as in the script
+        self.assertEqual(lists["unreadable"], 1)
         self.assertEqual(code, 2)
         clean = report(extents=1, next=None)
         self.assertEqual(self.run_replay([(200, clean, 0)])[0], 0)
-        self.assertEqual(self.run_replay([(200, clean, 1)])[0], 3)  # a call was sent again
+        self.assertEqual(self.run_replay([(200, clean, 1)])[0], 3)
         self.assertEqual(self.run_replay([(409, {"unfinished_since_ms": 1}, 0)])[0], 1)
         held = report(held_missing_total=2, held_missing=[item, item], next=None)
         code, counts, lists = self.run_replay([(200, held, 0)])
@@ -287,7 +285,6 @@ class ReplayTest(unittest.TestCase):
             dr_drill.post_with_deadline = lambda *a, **k: next(answers)
             status, answer, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
             self.assertEqual((status, answer, resent), (200, {"next": None}, 1))
-            # An edge 404 is an answer: not sent again, as in the script.
             answers = iter([(404, b"<html>"), (200, b'{"next":null}')])
             status, answer, resent = dr_drill.replay_step("t", "h", {}, pause=lambda s: None)
             self.assertEqual((status, resent), (404, 0))
@@ -299,16 +296,12 @@ class ReplayTest(unittest.TestCase):
                     report(next="secret-key"), report(next=None, extents=True),
                     report(next=None, extents=-1), {"next": None}):
             self.assertFalse(dr_drill.well_formed(bad))
-            self.assertEqual(self.run_replay([(200, bad, 0)])[0], 1)  # and no content in state
-        # A cursor the Worker could not have written: its phase is no
-        # ReplayPhase, a field is unknown, missing or of another type.
+            self.assertEqual(self.run_replay([(200, bad, 0)])[0], 1)
         for bad in (cursor(phase="secret"), cursor(phase="secret-key/with.dots"), cursor(key="k"),
                     {k: v for k, v in cursor().items() if k != "after"}, cursor(extent="1"),
                     cursor(extent=True)):
             self.assertFalse(dr_drill.well_formed(report(next=bad)))
             self.assertEqual(self.run_replay([(200, report(next=bad), 0)])[0], 1)
-        # A list longer than the total it lists the first ids of, or a count
-        # past 63 bits.
         for bad in (report(next=None, damaged=["a"]), report(next=None, held_missing=["a"]),
                     report(next=None, other_bucket_total=1, other_bucket=["a", "b"]),
                     report(next=None, extents=1 << 63)):
@@ -330,10 +323,10 @@ class ReplayTest(unittest.TestCase):
             self.assertIsNone(context.keylog_filename)
             self.assertTrue(context.check_hostname)
             self.assertEqual(context.verify_mode, dr_drill.ssl.CERT_REQUIRED)
-            self.assertFalse((Path(work) / "keys").exists())  # not even opened
+            self.assertFalse((Path(work) / "keys").exists())
 
     def test_a_cut_off_answer_or_a_stuck_cursor_is_never_clean(self):
-        self.assertEqual(self.run_replay([(200, {}, 0)])[0], 1)  # no `next`: not a whole report
+        self.assertEqual(self.run_replay([(200, {}, 0)])[0], 1)
         page = report(extents=1, next=cursor(after="a"))
         self.assertEqual(self.run_replay([(200, page, 0), (200, page, 0)])[0], 1)
 
@@ -374,7 +367,7 @@ class ReplayTest(unittest.TestCase):
                                                      pause=lambda s: None)
         finally:
             dr_drill.post_with_deadline = real
-        self.assertEqual((status, resent, len(sent)), (503, 0, 1))  # a 35 s pause would cross it
+        self.assertEqual((status, resent, len(sent)), (503, 0, 1))
         self.assertLessEqual(sent[0], 20)
 
     def test_a_refusal_is_not_sent_again(self):
@@ -391,7 +384,6 @@ class ReplayTest(unittest.TestCase):
     def test_a_repeated_field_or_a_refusal_field_is_never_clean(self):
         real = dr_drill.post_with_deadline
         try:
-            # The populated damage list first, an empty copy after it.
             doc = b'{"unreadable":["k"],' + json.dumps(report(next=None))[1:].encode()
             dr_drill.post_with_deadline = lambda *a, **k: (200, doc)
             self.assertEqual(dr_drill.replay_step("t", "h", {})[1], {})
@@ -443,11 +435,8 @@ class TransportTest(unittest.TestCase):
         for reply in (b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"next":null}',
                       b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"next":null}',
                       b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{"next":null}',
-                      # the last chunk without its closing empty line
                       b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{"next":null}\r\n0\r\n',
-                      # a chunk not ended by CRLF
                       b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{"next":null}XX0\r\n\r\n',
-                      # conflicting or doubled framing
                       b'HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Length: 14\r\n\r\n{"next":null}',
                       (b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 13\r\n\r\n'
                        b'd\r\n{"next":null}\r\n0\r\n\r\n'),
@@ -497,7 +486,6 @@ class BackupTest(unittest.TestCase):
                                                   "backup_policy": None}]}
         with self.assertRaises(SystemExit):
             ps.latest_backup("main")
-        # A first page of manual backups only: the next page is read.
         pages = {"1": {"data": [{"id": "manual", "state": "success", "backup_policy": None}],
                        "next_page": 2},
                  "2": {"data": [{"id": "auto", "state": "success", "completed_at": "2026-12-03T13:00:00Z",
@@ -515,15 +503,14 @@ class BackupTest(unittest.TestCase):
                     {**good, "backup_policy": True}, {**good, "started_at": None},
                     {**good, "deleted_at": "x"}, {**good, "state": "running"},
                     {**good, "started_at": "x"}, {**good, "completed_at": None},
-                    {**good, "started_at": "2026-12-03T12:59:00"},  # no zone
-                    {**good, "started_at": "2026-12-03T13:00:01Z"},  # after completion
+                    {**good, "started_at": "2026-12-03T12:59:00"},
+                    {**good, "started_at": "2026-12-03T13:00:01Z"},
                     {**good, "started_at": "2999-01-01T00:00:00Z", "completed_at": "2999-01-01T00:01:00Z"}):
             self.assertFalse(dr_drill.usable_backup(bad))
         ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
         ps.call = lambda method, path: {"data": [{**good, "id": ""}]}
         with self.assertRaises(SystemExit):
             ps.latest_backup("main")
-        # A branch is never created without a backup to restore from.
         for none in (None, ""):
             with self.assertRaises(SystemExit):
                 dr_drill.restore_branch(None, None, None, None, "drill-x", none, "main")
@@ -558,7 +545,6 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("nntp.invalid", v["NNTP_PROVIDERS"])
         self.assertEqual({h["binding"]: h["id"] for h in config["hyperdrive"]},
                          {"CATALOG_PG_W": "hw", "CATALOG_PG_R": "hr"})
-        # No cron, no consumer, no self binding, no metrics, no Durable Object.
         for absent in ("triggers", "services", "durable_objects", "analytics_engine_datasets",
                        "d1_databases"):
             self.assertNotIn(absent, config)

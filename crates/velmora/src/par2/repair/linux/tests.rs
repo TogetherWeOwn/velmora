@@ -79,8 +79,6 @@ fn denied_signals_return_promptly_and_deferred_reaper_owns_finite_child() {
 fn accepted_signals_without_exit_also_defer_without_waiting() {
     let mut process = spawn("exec sleep 1");
     let pid = process.child().id();
-    // A successful syscall does not guarantee prompt exit (e.g. kernel sleep).
-    // Replace the syscall rather than trying to create uninterruptible tasks.
     process.signal_spy = Some(Box::new(|_| Ok(())));
     let start = Instant::now();
     assert_eq!(
@@ -115,8 +113,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
     let slots = (0..MAX_OWNED_CHILDREN - 1)
         .map(|_| CleanupSlot::reserve_from(counter).unwrap())
         .collect::<Vec<_>>();
-    // The descendant holds stdout open, announcing startup and finite exit.
-    // Stdin holds the deferred leader alive until after cleanup returns.
     let script = if deferred {
         "(printf ready; sleep 2; printf done) & read -r release; exit 0"
     } else {
@@ -167,7 +163,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
     }
     drop(release);
     assert_eventually_reaped(pid);
-    // Synchronize with removal, not just the worker's successful wait syscall.
     let worker = reaper().unwrap();
     let pending = worker.lock().unwrap();
     assert!(!pending.iter().any(|owned| owned.child.id() == pid));
@@ -199,7 +194,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
         }
     }
     assert_eq!(done, b"done");
-    // Even finite exit cannot safely be inferred from a stale numeric PGID.
     assert!(CleanupSlot::reserve_from(counter).is_err());
     drop(slots);
     assert_eq!(counter.load(Ordering::Relaxed), 1);

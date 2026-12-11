@@ -1,6 +1,3 @@
-//! Client compatibility: the SDK `x-id` query hint and a signed
-//! `Accept-Encoding` that the edge rewrote, through `Bridge::handle`.
-
 mod service_support;
 
 use service_support::*;
@@ -25,10 +22,6 @@ fn xml_field(text: &str, tag: &str) -> String {
         .map(|(v, _)| v.to_owned())
         .unwrap_or_else(|| panic!("no <{tag}> in {text}"))
 }
-
-// ---------------------------------------------------------------------------
-// x-id
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn x_id_is_accepted_on_every_object_operation() {
@@ -169,7 +162,6 @@ async fn x_id_is_accepted_on_every_multipart_operation() {
     assert_eq!(get.status, 200);
     assert_eq!(get.body, body);
 
-    // A second upload, aborted.
     let create = rig
         .call(
             &signer,
@@ -194,8 +186,6 @@ async fn x_id_is_accepted_on_every_multipart_operation() {
     assert_eq!(abort.status, 204, "Abort: {}", abort.text());
 }
 
-/// `x-id` is part of the canonical query: adding, removing or changing it
-/// after signing breaks the signature.
 #[tokio::test(flavor = "current_thread")]
 async fn x_id_is_covered_by_the_signature() {
     let rig = rig();
@@ -242,7 +232,6 @@ async fn x_id_is_covered_by_the_signature() {
     );
 }
 
-/// The value is a hint only: the method and sub-resources route, as at S3.
 #[tokio::test(flavor = "current_thread")]
 async fn x_id_never_changes_routing() {
     let rig = rig();
@@ -250,7 +239,6 @@ async fn x_id_never_changes_routing() {
     let p = path(BUCKET, "k");
     assert_eq!(rig.put(&signer, BUCKET, "k", b"hello").await.status, 200);
 
-    // A GET naming another operation is still a GetObject.
     let get = rig
         .call(
             &signer,
@@ -265,7 +253,6 @@ async fn x_id_never_changes_routing() {
     assert_eq!(get.body, b"hello");
     assert_eq!(rig.head(&signer, BUCKET, "k").await.status, 200);
 
-    // An unsupported sub-resource stays NotImplemented whatever x-id says.
     let acl = rig
         .call(
             &signer,
@@ -278,19 +265,12 @@ async fn x_id_never_changes_routing() {
         .await;
     assert_eq!(acl.status, 501);
 
-    // A repeated x-id is ambiguous and refused.
     let mut twice = signer.sign(rig.now(), Method::Get, &p, &[], &[], vec![]);
     twice.target = format!("{p}?x-id=GetObject&x-id=GetObject");
     let resp = rig.send(twice).await;
     assert_eq!(resp.status, 400);
 }
 
-// ---------------------------------------------------------------------------
-// Accept-Encoding
-// ---------------------------------------------------------------------------
-
-/// What the Worker sees from the edge: the client's header replaced by the
-/// edge's own value.
 fn edge_rewrite(req: &mut Req) {
     req.set_header("accept-encoding", "gzip, br");
 }
@@ -326,7 +306,6 @@ fn restore_replaces_only_accept_encoding_and_only_with_a_value() {
         assert_eq!(h, base, "{client:?} must leave the headers as received");
     }
 
-    // Never adds a header the request did not carry, beyond the one value.
     let mut h = vec![("host".to_owned(), "s3.test".to_owned())];
     restore_accept_encoding(&mut h, Some("identity"));
     assert_eq!(h.len(), 2);
@@ -339,7 +318,6 @@ async fn signed_accept_encoding_verifies_against_the_client_value() {
     assert_eq!(rig.put(&signer, BUCKET, "k", b"hello").await.status, 200);
     let p = path(BUCKET, "k");
 
-    // rclone's default: Accept-Encoding: gzip, signed.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -353,7 +331,6 @@ async fn signed_accept_encoding_verifies_against_the_client_value() {
     assert_eq!(resp.status, 200, "{}", resp.text());
     assert_eq!(resp.body, b"hello");
 
-    // Without the restore the edge value cannot verify (the regression).
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -374,7 +351,6 @@ async fn accept_encoding_tolerance_never_admits_a_bad_or_missing_signature() {
     assert_eq!(rig.put(&signer, BUCKET, "k", b"hello").await.status, 200);
     let p = path(BUCKET, "k");
 
-    // The client signed one value and the edge reports another.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -390,7 +366,6 @@ async fn accept_encoding_tolerance_never_admits_a_bad_or_missing_signature() {
         (403, "SignatureDoesNotMatch")
     );
 
-    // No Authorization at all: still refused.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -405,7 +380,6 @@ async fn accept_encoding_tolerance_never_admits_a_bad_or_missing_signature() {
     assert_eq!(resp.status, 403);
     assert_eq!(code(&resp), "AccessDenied");
 
-    // A wrong signature with the restored value: refused.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -428,8 +402,6 @@ async fn accept_encoding_tolerance_never_admits_a_bad_or_missing_signature() {
         (403, "SignatureDoesNotMatch")
     );
 
-    // Another header changed after signing still fails: only
-    // Accept-Encoding is restored.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,
@@ -446,7 +418,6 @@ async fn accept_encoding_tolerance_never_admits_a_bad_or_missing_signature() {
         (403, "SignatureDoesNotMatch")
     );
 
-    // A multi-coding value is still refused as possibly merged.
     let mut req = signer.sign(
         rig.now(),
         Method::Get,

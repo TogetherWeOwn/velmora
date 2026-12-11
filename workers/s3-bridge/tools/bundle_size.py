@@ -42,7 +42,7 @@ import sys
 LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB, uncompressed, every plan
 WARN_FRACTION = 0.01
 WARN_BYTES = 50_000
-MS_PER_MB = 10.5  # per 1,000,000 bytes, new isolate; see the docstring
+MS_PER_MB = 10.5
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TOTAL = re.compile(r"Total Upload:\s*([0-9.]+)\s*KiB\s*/\s*gzip:\s*([0-9.]+)\s*KiB")

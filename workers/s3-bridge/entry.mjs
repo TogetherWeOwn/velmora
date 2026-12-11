@@ -34,7 +34,6 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import Bridge from "./build/index.js";
 import { marked, MGMT, WEBDAV } from "./entry-marker.mjs";
 
-// Durable Object classes and the other named exports of the Rust Worker.
 export * from "./build/index.js";
 
 // A throw from the Rust Worker (a trap, or an error its fetch handler
@@ -94,9 +93,7 @@ async function answered(request, env, fetch) {
         ],
         doubles: [500],
       });
-    } catch {
-      // Analytics is best effort, including when a binding is unavailable.
-    }
+    } catch {}
     return new Response(body, {
       status: 500,
       headers: {
@@ -114,10 +111,6 @@ async function answered(request, env, fetch) {
 let isolateStarted;
 let served = 0;
 
-// A read's answer says how long this Worker held it and whether this isolate
-// had just started, so a caller can tell storage time from time before it.
-// `entry` runs from this entrypoint to the response headers, the Rust
-// handler's own clock included.
 function timed(response, started, first) {
   if (!(response instanceof Response) || !response.ok) return response;
   const now = Date.now();

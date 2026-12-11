@@ -1,9 +1,4 @@
 name = "velmora-s3"
-# entry.mjs wraps the Rust Worker (build/index.js): the default
-# entrypoint deletes the entry marker a client may send, and the named
-# entrypoint `DavEntry` (no route; reached only through a service binding
-# that names it) marks a request as the WebDAV gateway's. See entry.mjs
-# and crates/velmora-bridge/src/entry.rs.
 main = "entry.mjs"
 compatibility_date = "2026-11-01"
 compatibility_flags = ["enable_request_signal"]
@@ -17,18 +12,13 @@ logpush = false
 command = "bash bundle.sh"
 
 [limits]
-cpu_ms = 300000              # crypto-heavy fetch + queue handlers; measure, then lower
+cpu_ms = 300000
 
 # Run the fetch handler next to the catalogue and the buckets. The
 # production D1 and both R2 buckets are in ENAM; aws:us-east-1 serves
 # from IAD. A request is mostly D1 and R2 round trips, so this cuts its
 # time for a client anywhere. Placement moves fetch handlers only:
 # queue consumers, cron and the Durable Object are where they were.
-# Measured on a throwaway deployment with an ENAM D1, placed against
-# unplaced (client in Europe): PutObject 1 MiB p50 -30%, hot GET TTFB
-# -25%, cold GET MiB/s +82%, cold 1 MiB TTFB -71%. Rollback: remove
-# this table (or set mode = "off") and deploy; a version without it
-# runs unplaced again.
 [placement]
 mode = "targeted"
 region = "aws:us-east-1"
@@ -43,9 +33,7 @@ enabled = false
 
 [vars]
 TELEMETRY_SAMPLE_PERCENT = "5"
-# PostgreSQL bindings are activated only during the catalogue cutover.
 CATALOG_BACKEND = "pg"
-# Write transactions: "single-sync" (one Sync each) or "pipeline" (one per statement).
 PG_WRITE_TX = "single-sync"
 ENVIRONMENT = "prod"
 S3_HOST = "velmora-s3.<account>.workers.dev"
@@ -160,7 +148,7 @@ MAINTENANCE = "off"                  # off | restore
 # post job waits; at 8 only two post jobs with parity fit beside a verify
 # job and the third waits.
 POST_SOCKETS = "6"
-POST_BATCH_SIZE = "5"               # post extents per message from one publication, 1 disables grouping
+POST_BATCH_SIZE = "5"
 # Connections one GET reads extents from Usenet over, 1 to 8. They leave
 # from one address and each is one provider permit; a read that gets
 # fewer permits reads over fewer. At 8 an invocation holds one extent,
@@ -170,10 +158,6 @@ POST_BATCH_SIZE = "5"               # post extents per message from one publicat
 COLD_SOCKETS = "8"
 # The largest decoded body of a PutObject or an UploadPart on this
 # endpoint. Set below the zone upload limit to leave room for framing.
-# A body above MAX_EXTENT_BYTES is stored as several extent slices. See
-# SLICE_BYTES below for sizing. Without MAX_PUT_BYTES the limit is
-# MAX_EXTENT_BYTES. A part made
-# by UploadPartCopy stays at MAX_EXTENT_BYTES.
 MAX_PUT_BYTES = "103809024"
 # off | on. On: the cron tick removes the slices of a sliced PutObject
 # that was never published, or of a sliced UploadPart that was never
@@ -283,15 +267,12 @@ GC_ORPHANS = "on"
 #   D1_ROLLBACK_RETIRED (unset): 1 once the frozen D1 is no longer a rollback target of a PostgreSQL catalogue. With
 #     CATALOG_BACKEND pg or pg-frozen, SCRUB on without it makes the Worker refuse its configuration: a scrub repair on
 #     PostgreSQL is not replayed into D1 by a rollback. See ops/README.md, Scrub. Not set here.
-TENANT_STORAGE_LIMIT_BYTES = "1099511627776" # Default storage allocation per managed tenant (1 TiB).
+TENANT_STORAGE_LIMIT_BYTES = "1099511627776"
 # off | on (CopyObject only; UploadPartCopy does not read it). On only in a
 # release after the one that added extent references (migration 0005): a
 # rollback must never land on a Worker that cannot read a copy or would
 # collect the extents it shares. See "Rollback floor" in ops/README.md.
 SERVER_SIDE_COPY = "on"
-# Packed article plans (see PACKED_PLANS above). On from the second deploy that
-# knows the switch; from then on, never roll back below the first one that knows
-# it ("Rollback floor" in ops/README.md).
 PACKED_PLANS = "on"
 # A GET (or ranged GET) of more plaintext bytes than this is served in
 # sub-ranges of this size: the invocation that answers the client opens
@@ -303,9 +284,6 @@ PACKED_PLANS = "on"
 # sub-ranges (8 TiB at 1 GiB) is refused. See "A GET above
 # GET_FANOUT_BYTES" in ops/README.md.
 GET_FANOUT_BYTES = "1073741824"
-# Log why a fan-out sub-request grant is refused (logging only: the 403
-# and every admission decision are unchanged). See GRANT_REFUSAL_REASONS
-# under "S3 failure stages" in ops/README.md.
 GRANT_REFUSAL_REASONS = "on"
 
 # Request metrics: one request in METRICS_SAMPLE (default 10) and every
@@ -329,8 +307,6 @@ binding = "TELEMETRY"
 service = "velmora-telemetry"
 entrypoint = "S3Observation"
 
-# The production deploy fills these IDs from the production environment.
-# Binding the pools does not select PostgreSQL; CATALOG_BACKEND stays d1.
 [[hyperdrive]]
 binding = "CATALOG_PG_W"
 id = "<write Hyperdrive config ID>"
@@ -339,9 +315,6 @@ id = "<write Hyperdrive config ID>"
 binding = "CATALOG_PG_R"
 id = "<read Hyperdrive config ID>"
 
-# The permit gate (src/gate.rs, class PermitGate) is declared and bound
-# here, and this Worker takes its permits from it (PERMITS = "do" above,
-# deploy 4 below, shipped in a deploy of its own).
 # Declaring a Durable Object class is a deploy that can never be rolled
 # back past, so the class, its binding and PERMITS = "do" each come in a
 # deploy of their own, in this order (see "Shipping the gate" in
@@ -465,8 +438,6 @@ queue = "velmora-verify3"
 binding = "VERIFY_Q4"
 queue = "velmora-verify4"
 
-# Create this queue before the deploy that binds it:
-#   npx wrangler queues create velmora-aux
 [[queues.producers]]
 binding = "AUX_Q"
 queue = "velmora-aux"
@@ -591,8 +562,6 @@ max_retries = 20
 retry_delay = 120
 dead_letter_queue = "velmora-dlq"
 
-# The queue of the jobs without an extent. They hold no extent bytes and
-# most take under a second, so one queue is enough.
 [[queues.consumers]]
 queue = "velmora-aux"
 max_batch_size = 1
@@ -685,9 +654,6 @@ binding = "MGMT_PROBE"
 service = "velmora-s3-dev"
 entrypoint = "MgmtEntry"
 
-# The permit gate, declared and bound in dev (the CI end-to-end run
-# takes its permits from it with PERMITS = "do"). Production declares
-# and binds the class above [[d1_databases]] (see the comment there).
 [env.dev.exports.PermitGate]
 type = "durable-object"
 storage = "sqlite"

@@ -1,5 +1,3 @@
-//! Native NNTP, downloads from a standard NZB client, and the drill relay.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -54,8 +52,6 @@ impl Drop for Config {
     }
 }
 
-/// At most one connection across all accounts. Keep the last successful
-/// provider hot, rotate on failure, and retry over two passes.
 pub struct NntpSource {
     configs: Vec<Config>,
     next: usize,
@@ -289,7 +285,6 @@ mod relay_tests {
             stream.write_all(header.as_bytes()).await.unwrap();
             stream.write_all(body).await.unwrap();
         });
-        // Local fixture only; the real constructor always requires HTTPS.
         let mut relay = RelaySource {
             client: reqwest::Client::builder()
                 .no_proxy()

@@ -1,6 +1,3 @@
-// Workflow safety rules, checked on every pull request (node --test, no dependencies).
-// Generic form of the template repo's workflow-credentials.test.cjs: a reviewer
-// cannot reliably spot these mistakes in YAML, so a test does it.
 const assert = require("node:assert/strict");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -9,7 +6,6 @@ const { test } = require("node:test");
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  // Comment lines are dropped so prose such as "reach secrets." is not read as code.
   .map((f) => ({
     file: f,
     text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
@@ -78,6 +74,25 @@ for (const { file, text } of workflows) {
     });
   }
 }
+
+const ci = workflows.find(({ file }) => file === "ci.yml").text;
+
+test("ci.yml: Check, the one check main requires, needs every other job", () => {
+  const { check, ...rest } = jobs(ci);
+  assert.match(check, /^ {4}name: Check$/m);
+  const needs = /^ {4}needs: \[(.*)\]$/m.exec(check)[1].split(", ");
+  assert.deepEqual([...needs].sort(), Object.keys(rest).sort());
+});
+
+test("ci.yml: CI runs pull requests' code, so it takes no repository secret", () => {
+  assert.doesNotMatch(ci, /secrets\./);
+});
+
+test("ci.yml: the secret scan reads the whole history", () => {
+  const scan = Object.values(jobs(ci)).filter((block) => /gitleaks/.test(block));
+  assert.equal(scan.length, 1);
+  assert.match(scan[0], /fetch-depth: 0/);
+});
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {

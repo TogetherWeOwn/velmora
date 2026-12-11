@@ -17,8 +17,6 @@ use velmora_bridge::{
     BridgeError, Result,
 };
 
-/// The local and Worker drivers also expose graceful close to the raw read
-/// probe; the product adapter continues to use PgConnection unchanged.
 pub trait DrillConnect: PgConnect {
     #[allow(async_fn_in_trait)]
     async fn open(&self) -> Result<DrillSession>;
@@ -39,8 +37,6 @@ impl DrillSession {
         }
     }
     pub fn into_pg(mut self) -> PgConnection {
-        // PgConnection stops its driver without waiting. Only raw probes
-        // await `done` through DrillSession::close.
         PgConnection::new(
             self.client.take().expect("open client"),
             self.stop.take().expect("open driver"),
@@ -81,7 +77,7 @@ impl Sql for Capture<'_> {
             sql: normalize_statement(sql)?,
             params: values.to_vec(),
         }));
-        Ok(Vec::new()) // only retrieve this catalogue method's actual statement and bind values
+        Ok(Vec::new())
     }
     async fn exec(&self, _: &str, _: &[SqlValue]) -> Result<u64> {
         Err(unexpected())
@@ -114,8 +110,6 @@ pub(crate) async fn statements() -> std::result::Result<[Vec<Statement>; 3], Str
     Ok(entries)
 }
 
-/// Timing around the same unnamed typed query the catalogue selects.
-/// Returns when the result rows are received, before connection shutdown.
 pub(crate) async fn execute<C: DrillConnect, R: Runtime>(
     reader: &C,
     rt: &R,

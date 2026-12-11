@@ -1,5 +1,3 @@
-//! Pure hot-cache sizing. No scheduler, persistence or eviction policy.
-
 use crate::config::{HotCtlConfig, HotCtlMode, MISS_USD_PER_GIB};
 use crate::types::{HotShape, UnixMs};
 
@@ -8,7 +6,6 @@ const HOUR_MS: i64 = 3_600_000;
 const HOURS_PER_DAY: f64 = 24.;
 const DAYS_PER_MONTH: f64 = 30.;
 const STORAGE_USD_PER_GIB_MONTH: f64 = 0.0161;
-/// Index-scan signal budget until the catalogue has constant-cost totals.
 pub const MEASURABLE_MAX_BYTES: u64 = 1 << 40;
 pub const EXTENT_BYTES: u64 = 16 << 20;
 pub const REUSE_HOURS: [u32; 10] = [1, 3, 6, 12, 24, 48, 72, 168, 336, 720];
@@ -16,7 +13,6 @@ pub const OLDER: usize = REUSE_HOURS.len();
 pub const FIRST: usize = OLDER + 1;
 pub const MISS_BUCKETS: usize = FIRST + 1;
 
-/// Cumulative ciphertext bytes. The SQL port uses these keys in bucket order.
 pub const HIT_KEY: &str = "hotc_hit";
 pub const MISS_KEYS: [&str; MISS_BUCKETS] = [
     "hotg_1h",
@@ -48,7 +44,6 @@ pub struct Signals {
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs {
     pub now: UnixMs,
-    /// None if either the shape or the counters could not be read.
     pub signals: Option<Signals>,
 }
 
@@ -58,8 +53,6 @@ pub struct Params {
     pub config: HotCtlConfig,
 }
 
-/// Smoothed bytes/day. Using rates (rather than deltas) lets the next sample
-/// cover a missed cron tick without counting its traffic as a one-hour burst.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rates {
     pub hit: f64,
@@ -70,7 +63,6 @@ pub struct Rates {
 pub struct Sample {
     pub observed_at: UnixMs,
     pub counters: Counters,
-    /// None until there has been an elapsed interval between snapshots.
     pub rates: Option<Rates>,
 }
 
@@ -117,7 +109,6 @@ impl Reason {
     }
 }
 
-/// The actual rate-limited change, distinct from why the controller asked for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Hold,
@@ -138,11 +129,7 @@ impl Step {
 #[derive(Clone, Copy, Debug)]
 pub struct Decision {
     pub target: u64,
-    /// Configured spending bound; None reports "none", even when signal
-    /// coverage temporarily limits the computed target.
     pub max_bytes: Option<u64>,
-    /// Whether to replace the persisted target; the sample may advance even
-    /// when the target is held or the deadband suppresses a change.
     pub target_changed: bool,
     pub step: Step,
     pub reason: Reason,
@@ -213,8 +200,6 @@ fn sum_between(rates: &Rates, lower_h: f64, upper_h: f64) -> f64 {
 
 fn save_usd_mo(rates: &Rates, rho: f64, fixed: u64, target: u64) -> f64 {
     let storage = (fixed as f64 - target as f64) / GIB * STORAGE_USD_PER_GIB_MONTH;
-    // Report the churn penalty only for newly cold reuse ages. When the
-    // target grows that interval is empty; this is a conservative estimate.
     if rho == 0. || target >= fixed {
         return storage;
     }
@@ -224,8 +209,6 @@ fn save_usd_mo(rates: &Rates, rho: f64, fixed: u64, target: u64) -> f64 {
     storage - miss_cost
 }
 
-/// Evaluate a single hourly sample. `Params` comes from validated config.
-/// Eviction continues to use the fixed cap until separately wired.
 pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     let cfg = p.config;
     let mut d = Decision {
@@ -248,8 +231,6 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
 
     let max = cfg.max_bytes.unwrap_or(u64::MAX).min(MEASURABLE_MAX_BYTES);
     let prev_cap = state.cap.unwrap_or(p.fixed_cap);
-    // An existing target above a newly lowered maximum must walk down,
-    // not jump. The fixed cap supplies a bounded seed for a new controller.
     let cap = state.cap.map_or_else(
         || prev_cap.clamp(cfg.min_bytes, max),
         |cap| cap.max(cfg.min_bytes),
@@ -271,7 +252,6 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     };
     let (sample, rates) = match state.sample {
         None => {
-            // No rate yet: a baseline is not evidence of idle traffic.
             d.next.sample = Some(Sample::baseline(input.now, counters));
             return d;
         }
@@ -279,8 +259,6 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
         Some(old) => match old.update(input.now, counters) {
             Some(sample) => sample,
             None => {
-                // A reset is a sampling gap, not zero traffic. Rebase
-                // the snapshot but keep the last good smoothed rates.
                 let mut baseline = Sample::baseline(input.now, counters);
                 baseline.rates = old.rates.filter(|rates| {
                     rates.hit.is_finite()
@@ -341,8 +319,6 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
         }
     };
 
-    // Don't let the reuse model recommend a smaller cache when measured
-    // active traffic is missing the floor. The spending limit still wins.
     let (want, reason) = if under_floor && reason != Reason::Idle && want < cap as f64 {
         (cap as f64, Reason::Hold)
     } else {
@@ -368,7 +344,6 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     } else {
         cap
     };
-    // Idle must reach the exact minimum even if the last step is <5%.
     let reaches_bound =
         (reason == Reason::Idle && target == cfg.min_bytes) || (cap > max && target == max);
     if !reaches_bound && u128::from(target.abs_diff(cap)) * 20 < u128::from(cap) {

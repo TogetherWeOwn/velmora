@@ -1,5 +1,3 @@
-//! Path-style S3 requests across the configured endpoint hosts.
-
 mod service_support;
 
 use service_support::*;
@@ -136,7 +134,6 @@ async fn presigned_get_requires_the_host_it_was_signed_for() {
     resp.expect(200);
     assert_eq!(resp.body, payload);
 
-    // Signed for the customer host: good there, refused on the other.
     let req = presign_for(&signer, rig.now(), &path(BUCKET, "presigned"), CUSTOMER);
     let mut legacy_req = presign_for(&signer, rig.now(), &path(BUCKET, "presigned"), CUSTOMER);
     legacy_req.set_header("host", HOST);
@@ -303,8 +300,6 @@ async fn customer_host_is_refused_when_no_extras_are_configured() {
     assert_host_refused(&resp, "does not name this endpoint");
 }
 
-/// Other spellings of the customer host that name the same host: with a
-/// port, in another case, with the root's trailing dot.
 const CUSTOMER_SPELLINGS: [&str; 6] = [
     "s3.customer.test:443",
     "s3.customer.test:80",
@@ -314,8 +309,6 @@ const CUSTOMER_SPELLINGS: [&str; 6] = [
     "s3.customer.test.:443",
 ];
 
-/// `Host` values that are not a host name with an optional port. While
-/// a customer host is configured, each is taken as that host.
 const MALFORMED_HOSTS: [&str; 14] = [
     "s3.customer.test:abc",
     "s3.customer.test:",
@@ -333,7 +326,6 @@ const MALFORMED_HOSTS: [&str; 14] = [
     "s3.customer.test, s3.test",
 ];
 
-/// A bearer request with `host` (none when `None`).
 async fn bearer_call_opt(rig: &Rig, method: Method, target: &str, host: Option<&str>) -> Resp {
     let mut headers = vec![("authorization".to_string(), format!("Bearer {TOKEN}"))];
     if let Some(host) = host {

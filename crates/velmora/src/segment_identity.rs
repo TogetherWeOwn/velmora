@@ -67,7 +67,6 @@ mod tests {
         assert!(!valid_segment_id(&id(251)));
         assert!(!valid_segment_id(&id(512)));
         assert!(!valid_segment_id(&id(513)));
-        // Refused spellings are refused, never normalized into acceptance.
         assert!(!valid_segment_id("<seg@synthetic.invalid>"));
         assert!(!valid_segment_id(" seg@synthetic.invalid"));
         assert!(!valid_segment_id("seg@synthetic.invalid "));
@@ -75,7 +74,6 @@ mod tests {
         assert!(!valid_segment_id("\tseg@synthetic.invalid"));
         assert!(!valid_segment_id("seg@synthetic.invalid\r"));
         assert!(!valid_segment_id("\nseg@synthetic.invalid"));
-        // Injection, malformed, and non-ASCII shapes stay refused.
         assert!(!valid_segment_id("x@y>\r\nQUIT\r\n<z"));
         assert!(!valid_segment_id("se g@synthetic.invalid"));
         assert!(!valid_segment_id("seg@@synthetic.invalid"));

@@ -1,10 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/mutation/control.rs. License: MIT.
-// Copied verbatim except: line 4 `use crate::s3::{...}` -> `use crate::{...}`; this header;
-// `parse_complete` names the part checksum element from `ChecksumAlgorithm::name`;
-// `parse_delete` answers `MalformedXML` (as S3 does) for a list that is empty or
-// longer than the maximum, and reads an optional `VersionId` per entry;
-// `DeleteOutcome` and `delete_result` are added.
 
 use quick_xml::{events::Event, Reader};
 
@@ -59,7 +54,6 @@ pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<N
     read_tree(bytes, max_bytes, max_nodes, false)
 }
 
-/// [`tree`] that reads a self-closing element (`<A/>`) as `<A></A>`.
 pub(super) fn tree_expanding_empty(
     bytes: &[u8],
     max_bytes: usize,
@@ -201,8 +195,6 @@ fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: boo
 }
 
 pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<DeleteRequest> {
-    // The root, one `Quiet`, and an `Object` with its `Key` and
-    // `VersionId` per entry.
     let root = tree(
         bytes,
         policy.limits.control_xml_bytes,
@@ -226,8 +218,6 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
             }
             "Object" => {
                 node.container()?;
-                // A condition on the key (delete it only if it is this
-                // object) is not evaluated: it is refused, never dropped.
                 if node
                     .children
                     .iter()
@@ -269,27 +259,20 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     })
 }
 
-/// What became of one key of a DeleteObjects request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     Deleted,
-    /// Deleted on a bucket with versioning: the version removed, or the
-    /// delete marker written (`delete_marker` with its version id).
     Removed {
         version_id: Option<String>,
         delete_marker: bool,
         delete_marker_version_id: Option<String>,
     },
-    /// An S3 error code and its message, for this key only.
     Failed {
         code: &'static str,
         message: &'static str,
     },
 }
 
-/// The `DeleteResult` document, one entry per key in request order. Quiet
-/// mode lists only the keys that failed. Every key came out of the
-/// request XML, so XML can carry it back.
 pub fn delete_result(
     keys: &[String],
     outcomes: &[DeleteOutcome],
@@ -298,9 +281,6 @@ pub fn delete_result(
     delete_result_versions(keys, &[], outcomes, quiet)
 }
 
-/// [`delete_result`] where an entry may name a version: an `Error` for it
-/// carries the `VersionId` it asked for. `version_ids` is in request order
-/// and may be shorter than `keys` (the rest name none).
 pub fn delete_result_versions(
     keys: &[String],
     version_ids: &[Option<String>],

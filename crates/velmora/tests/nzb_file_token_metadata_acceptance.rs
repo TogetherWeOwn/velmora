@@ -1,22 +1,3 @@
-//! Behavioral contract for subject-derived NZB metadata, through the public parser.
-//!
-//! Select the first complete, nonempty double-quoted filename span, never a
-//! first-to-last-quote join. That span alone supplies role/container hints via
-//! its case-insensitive terminal extension; unrelated prose cannot override it.
-//! An unsupported terminal suffix stays unknown/other, even when an earlier
-//! suffix is recognized. PAR2 around an audio name is par2/par2, not audio.
-//!
-//! With no complete nonempty quoted span, filename stays None (the existing
-//! unquoted-fixture contract); ordinary unquoted filename tokens still supply
-//! hints. Empty pairs and dangling quotes without a filename token fall back
-//! to None/unknown/other without panicking. A dangling quote after a complete
-//! filename cannot invalidate or extend that filename. No new formats implied.
-//!
-//! Controls retain raw subjects, Message-IDs, segment accounting, limits and
-//! the existing length-prefixed segment fingerprint. All fixtures are local.
-//! Builder must preserve this acceptance file and add production parser docs
-//! alongside the implementation; these tests intentionally precede that work.
-
 use velmora::nzb::{parse, Document, Limits, Parser};
 
 fn document(subject: &str) -> String {
@@ -319,7 +300,6 @@ fn subject_metadata_does_not_change_ids_accounting_or_fingerprint() {
             assert_eq!(segment.message_id, id);
             assert_eq!(segment.encoded_bytes, bytes);
         }
-        // Existing Go-reference vector in tests/nzb.rs; independent of subject.
         let hex: String = doc
             .segment_digest
             .iter()

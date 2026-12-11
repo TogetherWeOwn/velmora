@@ -1,4 +1,3 @@
-//! Native wrapper behavior, using only fake executables in owned directories.
 #![cfg(target_os = "linux")]
 
 #[path = "review_support/repair.rs"]
@@ -29,9 +28,6 @@ fn full_healthy_sentence_reports_zero_blocks() {
 
 #[test]
 fn needed_recovery_blocks_line_reports_unknown_at_quiet_verbosity() {
-    // The real binary suppresses the `<N> more recovery blocks` count line at
-    // single `-q`; a count must never be extracted from it (and never from a
-    // `Target:` filename echo). Success without a healthy line is -1.
     let f = Fixture::new(
         "printf 'Need 7 more recovery blocks to be able to repair.\\nRepair complete.\\n'",
     );
@@ -42,8 +38,6 @@ fn needed_recovery_blocks_line_reports_unknown_at_quiet_verbosity() {
 
 #[test]
 fn used_recovery_blocks_line_reports_unknown_at_quiet_verbosity() {
-    // Same as above: `<N> recovery blocks will be used to repair.` is not
-    // printed at `-q` by par2cmdline-turbo, so it reports -1 here.
     let f =
         Fixture::new("printf '7 recovery blocks will be used to repair.\\nRepair complete.\\n'");
     let result = repair_with_binary(&f.binary, &f.scratch, &[f.input()]).unwrap();
@@ -53,8 +47,6 @@ fn used_recovery_blocks_line_reports_unknown_at_quiet_verbosity() {
 
 #[test]
 fn hostile_target_name_cannot_spoof_healthy_zero() {
-    // par2 echoes untrusted PAR2 target names in `Target: "<name>"` lines.
-    // A file named `x - repair is not required.bin` must not report 0.
     let f = Fixture::new(
         "printf 'Target: \"x - repair is not required.bin\" - damaged.\\nRepair complete.\\n'",
     );
@@ -65,7 +57,6 @@ fn hostile_target_name_cannot_spoof_healthy_zero() {
 
 #[test]
 fn hostile_target_name_cannot_spoof_block_count() {
-    // A file named `9 more recovery blocks.bin` must not report 9.
     let f = Fixture::new(
         "printf 'Target: \"9 more recovery blocks.bin\" - damaged.\\nRepair complete.\\n'",
     );

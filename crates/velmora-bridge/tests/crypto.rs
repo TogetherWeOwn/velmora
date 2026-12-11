@@ -1,8 +1,3 @@
-//! Key wrapping and extent sealing tests.
-//!
-//! Test keys are never literals: each is the SHA-256 of a label, and the
-//! "random" source is a SHA-256 counter stream, so runs are reproducible.
-
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
@@ -18,23 +13,16 @@ use velmora_bridge::{
     BridgeError, BucketId, ExtentId, ExtentRow, ExtentState, Kek, KekBytes, SafetyState, UnixMs,
 };
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 const CHUNK: usize = PLAIN_CHUNK_SIZE as usize;
 const SEALED_CHUNK: usize = CIPHER_CHUNK_SIZE as usize;
 const HEADER: usize = HEADER_SIZE as usize;
-/// Chunks per article: an article boundary falls every 11 sealed chunks.
 const ARTICLE_CHUNKS: usize = 11;
 const MIB: usize = 1024 * 1024;
 
-/// 32 test-key bytes derived from a label.
 fn derived(label: &str) -> [u8; 32] {
     Sha256::digest(label.as_bytes()).into()
 }
 
-/// Deterministic byte stream: SHA-256(seed ‖ counter) blocks.
 struct TestRng {
     seed: [u8; 32],
     counter: u64,
@@ -62,7 +50,6 @@ impl FillRandom for TestRng {
     }
 }
 
-/// A source that always fails.
 struct BrokenRng;
 
 impl FillRandom for BrokenRng {
@@ -87,7 +74,6 @@ fn bdk(label: &str) -> DataKey {
     DataKey::from_bytes(derived(label))
 }
 
-/// Cheap, non-repeating plaintext.
 fn pattern(len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] ^ (i >> 16) as u8)
@@ -145,7 +131,6 @@ fn fixture(len: usize) -> Fixture {
 }
 
 impl Fixture {
-    /// Reads `[off, off + len)` from the whole ciphertext.
     fn read(&self, off: usize, len: usize) -> Result<Vec<u8>, BridgeError> {
         self.read_from(0, &self.sealed.ciphertext, off, len)
     }
@@ -171,7 +156,6 @@ impl Fixture {
         Ok(dst)
     }
 
-    /// Reads `[off, off + len)` from exactly the span `cipher_span` asks for.
     fn read_span(&self, off: usize, len: usize) -> Result<Vec<u8>, BridgeError> {
         let span = cipher_span(self.plain.len() as u64, off as u64, len as u64).unwrap();
         let src = &self.sealed.ciphertext[span.start as usize..span.end() as usize];
@@ -187,7 +171,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// True if `text` shows `secret` in any common rendering.
 fn leaks(text: &str, secret: &[u8]) -> bool {
     let lower = text.to_lowercase();
     let decimal = format!("{secret:?}");
@@ -197,7 +180,6 @@ fn leaks(text: &str, secret: &[u8]) -> bool {
         || text.contains(decimal.trim_matches(['[', ']']))
 }
 
-/// Opens a wrap with an independent XChaCha20-Poly1305 call.
 fn independent_open(key: &[u8; 32], aad: &str, wrapped: &[u8]) -> Option<Vec<u8>> {
     assert_eq!(wrapped[0], 0x01, "version byte");
     let nonce: [u8; 24] = wrapped[1..25].try_into().unwrap();
@@ -216,10 +198,6 @@ fn independent_open(key: &[u8; 32], aad: &str, wrapped: &[u8]) -> Option<Vec<u8>
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Bucket data keys
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bdk_wrap_roundtrips_and_matches_the_documented_format() {
     let kek = kek_v1();
@@ -236,13 +214,10 @@ fn bdk_wrap_roundtrips_and_matches_the_documented_format() {
     assert_eq!(wrapped.as_bytes().len(), 73);
     assert_eq!(WRAPPED_KEY_LEN, 73);
 
-    // 0x01 ‖ nonce[24] ‖ ct[32] ‖ tag[16] under AAD "velmora/bdk/v1|<bucket>|<v>".
     let aad = format!("velmora/bdk/v1|{}|1", b.as_str());
     let opened = independent_open(&derived("kek v1"), &aad, wrapped.as_bytes()).unwrap();
     assert_eq!(opened, key_bytes);
 
-    // The unwrapped key behaves as the original: it opens a file-key wrap
-    // made under the original.
     let unwrapped = unwrap_bdk(&kek, 1, &b, wrapped.as_bytes()).unwrap();
     let fk = FileKey::from_bytes(derived("fk"));
     let w = wrap_file_key(
@@ -275,8 +250,6 @@ fn bdk_wrong_bucket_rejected() {
 
 #[test]
 fn bdk_kek_version_is_bound_into_the_aad() {
-    // The same key bytes under two version numbers: a wrap made as v1 must
-    // not open when the row claims v2.
     let same = derived("kek v1");
     let ring = TestKek::with_versions(1, &[(1, same), (2, same)]);
     let b = bucket(1);
@@ -301,7 +274,6 @@ fn unwrap_with_non_active_kek_version_works() {
     let (_, secret_old) = wrap_secret(&old, "AKIDEXAMPLE", b"s3-secret", &mut TestRng::new("s"))
         .expect("wrap secret");
 
-    // After a rotation v2 is active; v1 rows still open, new wraps use v2.
     let ring = TestKek::with_versions(2, &[(1, derived("kek v1")), (2, derived("kek v2"))]);
     assert_eq!(ring.active().0, 2);
     let reopened = unwrap_bdk(&ring, v_old, &b, wrapped_old.as_bytes()).unwrap();
@@ -317,15 +289,10 @@ fn unwrap_with_non_active_kek_version_works() {
         b"s3-secret"
     );
 
-    // A version the ring does not hold fails closed.
     let err = unwrap_bdk(&ring, 3, &b, wrapped_old.as_bytes()).unwrap_err();
     assert!(is_crypto(&err));
     assert!(unwrap_secret(&ring, 3, "AKIDEXAMPLE", &secret_old).is_err());
 }
-
-// ---------------------------------------------------------------------------
-// File keys
-// ---------------------------------------------------------------------------
 
 #[test]
 fn file_key_wrap_roundtrips_and_matches_the_documented_format() {
@@ -366,8 +333,6 @@ fn file_key_wrong_binding_rejected() {
 
 #[test]
 fn wrap_purposes_do_not_cross() {
-    // One KEK, one id string used as a bucket id and as an access key id:
-    // a wrap made for one purpose must not open as the other.
     let kek = kek_v1();
     let id = "b_0101010101010101";
     let b = BucketId::new(id);
@@ -386,8 +351,6 @@ fn wrap_purposes_do_not_cross() {
     assert_eq!(as_secret.len(), WRAPPED_KEY_LEN);
     assert!(unwrap_bdk(&kek, 1, &b, &as_secret).is_err());
 
-    // A file-key wrap under a BDK whose bytes equal the KEK still does not
-    // open as a BDK wrap.
     let shared = DataKey::from_bytes(derived("kek v1"));
     let fk = FileKey::from_bytes(key_bytes);
     let as_fk = wrap_file_key(&shared, &b, &extent(1), &fk, &mut TestRng::new("n")).unwrap();
@@ -401,7 +364,6 @@ fn ids_that_would_make_the_aad_ambiguous_are_refused() {
     let fk = FileKey::from_bytes(derived("fk"));
     let rng = &mut TestRng::new("n");
 
-    // ("a|b", "c") and ("a", "b|c") would encode to one AAD.
     for (b, x) in [("a|b", "c"), ("a", "b|c"), ("", "c"), ("a", "")] {
         let (b, x) = (BucketId::new(b), ExtentId::new(x));
         assert!(wrap_file_key(&k, &b, &x, &fk, rng).is_err());
@@ -414,10 +376,6 @@ fn ids_that_would_make_the_aad_ambiguous_are_refused() {
     assert!(wrap_secret(&kek, "", b"secret", rng).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// Tampered wraps
-// ---------------------------------------------------------------------------
-
 #[test]
 fn tampered_wrapped_key_rejected() {
     let kek = kek_v1();
@@ -426,7 +384,6 @@ fn tampered_wrapped_key_rejected() {
     let good = wrapped.to_vec();
     assert!(unwrap_bdk(&kek, 1, &b, &good).is_ok());
 
-    // Every single-bit change: version byte, nonce, ciphertext and tag.
     for i in 0..good.len() {
         for bit in 0..8 {
             let mut bad = good.clone();
@@ -434,14 +391,12 @@ fn tampered_wrapped_key_rejected() {
             assert!(unwrap_bdk(&kek, 1, &b, &bad).is_err(), "byte {i} bit {bit}");
         }
     }
-    // Wrong lengths.
     assert!(unwrap_bdk(&kek, 1, &b, &good[..72]).is_err());
     assert!(unwrap_bdk(&kek, 1, &b, &[]).is_err());
     let mut long = good.clone();
     long.push(0);
     assert!(unwrap_bdk(&kek, 1, &b, &long).is_err());
 
-    // `WrappedKey::from_slice` checks the shape only.
     assert!(WrappedKey::from_slice(&good).is_ok());
     assert!(WrappedKey::from_slice(&good[..72]).is_err());
     let mut v2 = good.clone();
@@ -498,10 +453,6 @@ fn failing_random_source_fails_closed() {
     assert!(seal_extent(&k, &bucket(1), &extent(1), b"data", &mut BrokenRng).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// S3 secret access keys
-// ---------------------------------------------------------------------------
-
 #[test]
 fn secret_wrap_roundtrips_and_matches_the_documented_format() {
     let kek = kek_v1();
@@ -526,11 +477,6 @@ fn secret_wrap_roundtrips_and_matches_the_documented_format() {
     );
 }
 
-/// An app password's secret is wrapped under its own domain. A Worker
-/// built before key kinds opens every secret with the `velmora/ak/v1`
-/// AAD; that AAD must not open an app password, so a rollback below the
-/// kinds leaves app passwords unusable (fail closed) rather than turning
-/// them into S3 keys on the public endpoint. S3 keys keep their AAD.
 #[test]
 fn app_password_secret_does_not_open_under_the_s3_key_aad() {
     let kek = kek_v1();
@@ -540,14 +486,12 @@ fn app_password_secret_does_not_open_under_the_s3_key_aad() {
         wrap_secret(&kek, id, secret.as_bytes(), &mut TestRng::new("n")).unwrap();
     assert_eq!(version, 1);
 
-    // What a Worker without key kinds would try: refused.
     assert!(independent_open(
         &derived("kek v1"),
         &format!("velmora/ak/v1|{id}|1"),
         &wrapped
     )
     .is_none());
-    // The documented app-password AAD opens it, and so does this build.
     assert_eq!(
         independent_open(
             &derived("kek v1"),
@@ -562,8 +506,6 @@ fn app_password_secret_does_not_open_under_the_s3_key_aad() {
         secret.as_bytes()
     );
 
-    // An S3 key minted by the admin API keeps the AAD every stored key
-    // was wrapped under.
     let s3 = "AKVLEXAMPLE0000000001";
     let (_, wrapped) = wrap_secret(&kek, s3, secret.as_bytes(), &mut TestRng::new("m")).unwrap();
     assert_eq!(
@@ -607,7 +549,6 @@ fn secret_wrong_binding_or_tamper_rejected() {
             "byte {i}"
         );
     }
-    // Truncation, including down to an empty secret.
     assert!(unwrap_secret(&kek, 1, "AKIDEXAMPLE", &wrapped[..wrapped.len() - 1]).is_err());
     assert!(unwrap_secret(&kek, 1, "AKIDEXAMPLE", &wrapped[..WRAP_OVERHEAD]).is_err());
     assert!(unwrap_secret(&kek, 1, "AKIDEXAMPLE", &[]).is_err());
@@ -625,10 +566,6 @@ fn secret_length_limits() {
         MAX_SECRET_LEN
     );
 }
-
-// ---------------------------------------------------------------------------
-// List-token MAC key
-// ---------------------------------------------------------------------------
 
 #[test]
 fn list_token_key_is_derived_per_kek() {
@@ -650,10 +587,6 @@ fn list_token_key_is_derived_per_kek() {
     assert!(!key.verify(token, &bad));
     assert!(!list_token_key(&k2).verify(token, &tag));
 }
-
-// ---------------------------------------------------------------------------
-// Sealing and opening extents
-// ---------------------------------------------------------------------------
 
 #[test]
 fn profile_is_the_bridge_context_random_only() {
@@ -678,8 +611,6 @@ fn check_size(len: usize) {
     assert_eq!(f.sealed.plain_sha256[..], Sha256::digest(&f.plain)[..]);
     assert_eq!(f.sealed.cipher_sha256[..], Sha256::digest(ct)[..]);
 
-    // The engine's full verification accepts the stream and agrees on the
-    // plaintext digest.
     let fk = unwrap_file_key(
         &f.bdk,
         &f.bucket,
@@ -697,9 +628,7 @@ fn check_size(len: usize) {
         .unwrap();
     assert_eq!(digest, f.sealed.plain_sha256);
 
-    // Whole read, with a destination larger than the plaintext.
     assert_eq!(f.read(0, len + 10).unwrap(), f.plain);
-    // Reading at the end returns nothing; past the end is an error.
     assert_eq!(f.read(len, 16).unwrap(), Vec::<u8>::new());
     assert!(f.read(len + 1, 16).is_err());
     assert_eq!(f.read(0, 0).unwrap(), Vec::<u8>::new());
@@ -708,7 +637,6 @@ fn check_size(len: usize) {
         assert_eq!(f.read(len - 1, 1).unwrap(), f.plain[len - 1..]);
         assert_eq!(f.read_span(0, len).unwrap(), f.plain);
         assert_eq!(f.read_span(len - 1, 100).unwrap(), f.plain[len - 1..]);
-        // The plaintext does not appear in the ciphertext.
         if len >= 16 {
             assert!(!ct.windows(16).any(|w| w == &f.plain[..16]));
         }
@@ -719,11 +647,8 @@ fn check_size(len: usize) {
 fn empty_object() {
     check_size(0);
     let f = fixture(0);
-    // Header plus one empty final chunk (tag only).
     assert_eq!(f.sealed.ciphertext.len(), HEADER + 16);
     assert_eq!(cipher_span(0, 0, 1), None);
-    // The empty stream is still authenticated: a changed tag is caught by a
-    // full verification even though no plaintext byte exists to read.
     let fk = unwrap_file_key(
         &f.bdk,
         &f.bucket,
@@ -751,7 +676,6 @@ fn size_1_byte() {
 #[test]
 fn size_64_kib() {
     check_size(CHUNK);
-    // Exactly one full chunk, flagged final: no empty trailing chunk.
     assert_eq!(
         fixture(CHUNK).sealed.ciphertext.len(),
         HEADER + SEALED_CHUNK
@@ -795,13 +719,11 @@ fn open_range_equals_plaintext_slice_across_chunk_boundaries() {
         assert_eq!(f.read(off, n).unwrap(), want, "whole source {off}+{n}");
         assert_eq!(f.read_span(off, n).unwrap(), want, "exact span {off}+{n}");
     }
-    // Clamped at the end of the plaintext.
     assert_eq!(f.read_span(len - 10, 500).unwrap(), f.plain[len - 10..]);
 }
 
 #[test]
 fn open_range_across_article_boundaries() {
-    // Three articles' worth of chunks plus a short tail.
     let len = 3 * ARTICLE_CHUNKS * CHUNK + 4321;
     let f = fixture(len);
     let ct = &f.sealed.ciphertext;
@@ -814,8 +736,6 @@ fn open_range_across_article_boundaries() {
     };
     assert_eq!(article_start(1), 721_120);
 
-    // A range straddling the article 0 / article 1 boundary, read from the
-    // exact span and from the two whole articles.
     let boundary = ARTICLE_CHUNKS * CHUNK;
     let (off, n) = (boundary - 300, 600);
     assert_eq!(f.read_span(off, n).unwrap(), f.plain[off..off + n]);
@@ -825,8 +745,6 @@ fn open_range_across_article_boundaries() {
         f.plain[off..off + n]
     );
 
-    // A range inside article 1 only, from a source that holds only article
-    // 1 (no header in the fetched bytes).
     let a1 = &ct[article_start(1)..article_start(2)];
     let (off, n) = (boundary + 5, 3 * CHUNK);
     assert_eq!(
@@ -834,7 +752,6 @@ fn open_range_across_article_boundaries() {
         f.plain[off..off + n]
     );
 
-    // Articles 1..=3 (to the end), a range across two article boundaries.
     let tail = &ct[article_start(1)..];
     let (off, n) = (2 * boundary - 10, ARTICLE_CHUNKS * CHUNK + 4321 + 10 - 1);
     assert_eq!(
@@ -847,11 +764,9 @@ fn open_range_across_article_boundaries() {
         f.plain[off..]
     );
 
-    // A range that needs article 0 cannot be served from article 1 alone.
     assert!(f
         .read_from(article_start(1) as u64, a1, boundary - 1, 2)
         .is_err());
-    // Nor one that runs past the fetched bytes.
     assert!(f
         .read_from(article_start(1) as u64, a1, 2 * boundary - 1, 2)
         .is_err());
@@ -896,27 +811,20 @@ fn offset_buf_reads_only_inside_its_span() {
     assert!(src.read_at(&mut buf, 0).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// Tamper, truncation, reordering, splicing
-// ---------------------------------------------------------------------------
-
 #[test]
 fn tampered_ciphertext_rejected() {
     let len = 3 * CHUNK + 500;
     let f = fixture(len);
     let good = &f.sealed.ciphertext;
 
-    // One changed bit in chunk 1 (body, then tag).
     for pos in [HEADER + SEALED_CHUNK + 5, HEADER + 2 * SEALED_CHUNK - 1] {
         let mut bad = good.clone();
         bad[pos] ^= 0x01;
-        // Reads that touch chunk 1 fail and release nothing.
         let mut dst = vec![0xAA; len];
         let err = open_range(&f.bdk, &f.bucket, &f.row, 0, &bad, 0, &mut dst).unwrap_err();
         assert!(is_crypto(&err));
         assert!(dst.iter().all(|b| *b == 0), "no bytes released on failure");
         assert!(f.read_from(0, &bad, CHUNK + 10, 10).is_err());
-        // Reads that touch only intact chunks still succeed.
         assert_eq!(f.read_from(0, &bad, 0, CHUNK).unwrap(), f.plain[..CHUNK]);
         assert_eq!(
             f.read_from(0, &bad, 2 * CHUNK, CHUNK + 500).unwrap(),
@@ -929,7 +837,6 @@ fn tampered_ciphertext_rejected() {
 fn tampered_header_rejected() {
     let f = fixture(CHUNK + 10);
 
-    // The catalogued header: every byte (nonce and commitment).
     for i in 0..HEADER {
         let mut bad = f.row.clone();
         bad.media_header[i] ^= 0x01;
@@ -948,7 +855,6 @@ fn tampered_header_rejected() {
             "record header byte {i}"
         );
     }
-    // A header of the wrong length.
     let mut short = f.row.clone();
     short.media_header.pop();
     let mut dst = vec![0u8; 10];
@@ -963,14 +869,11 @@ fn tampered_header_rejected() {
     )
     .is_err());
 
-    // The header as fetched (first 48 ciphertext bytes) must equal the
-    // record, even though no chunk depends on those bytes.
     for i in [0, 15, 16, 47] {
         let mut bad = f.sealed.ciphertext.clone();
         bad[i] ^= 0x01;
         assert!(f.read_from(0, &bad, 0, 10).is_err(), "wire header byte {i}");
     }
-    // Also when the fetched bytes start inside the header.
     let mut bad = f.sealed.ciphertext.clone();
     bad[40] ^= 0x01;
     assert!(f.read_from(20, &bad[20..], 0, 10).is_err());
@@ -1009,19 +912,14 @@ fn wrong_bucket_or_extent_binding_rejected() {
     let ct = &f.sealed.ciphertext;
     let mut dst = vec![0u8; 1000];
 
-    // The row is presented under another (authorized) bucket.
     assert!(open_range(&f.bdk, &bucket(2), &f.row, 0, ct, 0, &mut dst).is_err());
-    // The row itself is rewritten to that bucket.
     let mut moved = f.row.clone();
     moved.bucket_id = bucket(2);
     assert!(open_range(&f.bdk, &bucket(2), &moved, 0, ct, 0, &mut dst).is_err());
-    // The row is renamed to another extent id.
     let mut renamed = f.row.clone();
     renamed.id = extent(2);
     assert!(open_range(&f.bdk, &f.bucket, &renamed, 0, ct, 0, &mut dst).is_err());
-    // Another bucket's data key.
     assert!(open_range(&bdk("other bdk"), &f.bucket, &f.row, 0, ct, 0, &mut dst).is_err());
-    // Unchanged, it opens.
     assert_eq!(
         open_range(&f.bdk, &f.bucket, &f.row, 0, ct, 0, &mut dst).unwrap(),
         1000
@@ -1030,7 +928,6 @@ fn wrong_bucket_or_extent_binding_rejected() {
 
 #[test]
 fn cross_extent_splice_rejected() {
-    // Two extents of one bucket, same size, same data key.
     let k = bdk("bdk");
     let b = bucket(1);
     let len = 2 * CHUNK;
@@ -1047,23 +944,17 @@ fn cross_extent_splice_rejected() {
     assert!(open(&ra, &sa.ciphertext));
     assert!(open(&rb, &sb.ciphertext));
 
-    // B's ciphertext under A's record.
     assert!(!open(&ra, &sb.ciphertext));
-    // A chunk of B spliced into A's ciphertext.
     let mut spliced = sa.ciphertext.clone();
     spliced[HEADER + SEALED_CHUNK..].copy_from_slice(&sb.ciphertext[HEADER + SEALED_CHUNK..]);
     assert!(!open(&ra, &spliced));
-    // B's wrapped key in A's record.
     let mut key_swapped = ra.clone();
     key_swapped.wrapped_file_key = rb.wrapped_file_key.clone();
     assert!(!open(&key_swapped, &sa.ciphertext));
     assert!(!open(&key_swapped, &sb.ciphertext));
-    // B's wrapped key and header in A's record, with B's ciphertext: the
-    // whole of B presented as extent A.
     let mut all_swapped = key_swapped.clone();
     all_swapped.media_header = rb.media_header.clone();
     assert!(!open(&all_swapped, &sb.ciphertext));
-    // B's header only.
     let mut header_swapped = ra.clone();
     header_swapped.media_header = rb.media_header.clone();
     assert!(!open(&header_swapped, &sa.ciphertext));
@@ -1076,7 +967,6 @@ fn truncation_and_reordering_within_an_extent_rejected() {
     let ct = &f.sealed.ciphertext;
     let chunk = |i: usize| HEADER + i * SEALED_CHUNK..HEADER + (i + 1) * SEALED_CHUNK;
 
-    // Two chunks swapped.
     let mut swapped = ct.clone();
     let (c1, c2) = (ct[chunk(1)].to_vec(), ct[chunk(2)].to_vec());
     swapped[chunk(1)].copy_from_slice(&c2);
@@ -1084,26 +974,20 @@ fn truncation_and_reordering_within_an_extent_rejected() {
     assert!(f.read_from(0, &swapped, CHUNK, CHUNK).is_err());
     assert!(f.read_from(0, &swapped, 2 * CHUNK, CHUNK).is_err());
 
-    // A chunk duplicated over its neighbour.
     let mut duplicated = ct.clone();
     duplicated[chunk(2)].copy_from_slice(&c1);
     assert!(f.read_from(0, &duplicated, 2 * CHUNK, CHUNK).is_err());
 
-    // The stream cut short: the missing chunk cannot be read.
     let cut = &ct[..HEADER + 3 * SEALED_CHUNK];
     assert!(f.read_from(0, cut, 0, len).is_err());
     assert!(f.read_from(0, cut, 3 * CHUNK, 1).is_err());
 
-    // Cut short *and* the record's size lowered to match: chunk 2 is now
-    // claimed to be final, but it was not sealed with the final flag.
     let mut shrunk = f.row.clone();
     shrunk.plain_size = (3 * CHUNK) as u64;
     shrunk.cipher_size = cut.len() as u64;
     let mut dst = vec![0u8; len];
     assert!(open_range(&f.bdk, &f.bucket, &shrunk, 0, cut, 0, &mut dst).is_err());
     assert!(dst.iter().all(|b| *b == 0));
-    // Size lowered inside the final chunk: the final chunk no longer
-    // authenticates.
     let mut shorter = f.row.clone();
     shorter.plain_size = (len - 1) as u64;
     shorter.cipher_size = (ct.len() - 1) as u64;
@@ -1117,7 +1001,6 @@ fn truncation_and_reordering_within_an_extent_rejected() {
         &mut dst
     )
     .is_err());
-    // Size raised: the true final chunk is no longer final.
     let mut longer = f.row.clone();
     longer.plain_size = (len + 1) as u64;
     longer.cipher_size = (ct.len() + 1 + 16) as u64;
@@ -1132,13 +1015,11 @@ fn inconsistent_extent_records_rejected() {
     let ct = &f.sealed.ciphertext;
     let mut dst = vec![0u8; 1000];
 
-    // Shredded key.
     let mut shredded = f.row.clone();
     shredded.wrapped_file_key = None;
     let err = open_range(&f.bdk, &f.bucket, &shredded, 0, ct, 0, &mut dst).unwrap_err();
     assert!(is_crypto(&err));
 
-    // Key modes other than random are refused, known or not.
     for mode in [0u8, 2, 3, 0xff] {
         let mut bad = f.row.clone();
         bad.key_mode = mode;
@@ -1148,7 +1029,6 @@ fn inconsistent_extent_records_rejected() {
         );
     }
 
-    // Sizes that disagree with each other.
     let mut bad = f.row.clone();
     bad.cipher_size += 1;
     assert!(open_range(&f.bdk, &f.bucket, &bad, 0, ct, 0, &mut dst).is_err());
@@ -1161,7 +1041,6 @@ fn sealing_twice_never_reuses_a_key_or_nonce() {
     let plain = pattern(CHUNK + 5);
     let mut rng = SystemRng;
 
-    // The same plaintext, even under the same extent id.
     let s1 = seal_extent(&k, &b, &extent(1), &plain, &mut rng).unwrap();
     let s2 = seal_extent(&k, &b, &extent(1), &plain, &mut rng).unwrap();
 
@@ -1170,7 +1049,6 @@ fn sealing_twice_never_reuses_a_key_or_nonce() {
     assert_ne!(s1.wrapped_file_key, s2.wrapped_file_key);
     assert_ne!(s1.cipher_sha256, s2.cipher_sha256);
     assert_eq!(s1.plain_sha256, s2.plain_sha256);
-    // No sealed chunk repeats (a repeat would mean a reused key stream).
     assert_ne!(
         s1.ciphertext[HEADER..HEADER + 64],
         s2.ciphertext[HEADER..HEADER + 64]
@@ -1180,7 +1058,6 @@ fn sealing_twice_never_reuses_a_key_or_nonce() {
     let fk2 = unwrap_file_key(&k, &b, &extent(1), s2.wrapped_file_key.as_bytes()).unwrap();
     assert_ne!(fk1.expose_secret(), fk2.expose_secret(), "file key");
 
-    // Each record opens its own ciphertext only.
     let r1 = row(&b, &extent(1), plain.len(), &s1);
     let mut dst = vec![0u8; plain.len()];
     assert!(open_range(&k, &b, &r1, 0, &s1.ciphertext, 0, &mut dst).is_ok());
@@ -1188,12 +1065,6 @@ fn sealing_twice_never_reuses_a_key_or_nonce() {
     assert!(open_range(&k, &b, &r1, 0, &s2.ciphertext, 0, &mut dst).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// ExtentSealer: the same stream, sealed piece by piece
-// ---------------------------------------------------------------------------
-
-/// Seals `plain` through an [`ExtentSealer`] in chunks, as a body that
-/// arrives would be.
 fn seal_in_pieces(
     k: &DataKey,
     b: &BucketId,
@@ -1207,8 +1078,6 @@ fn seal_in_pieces(
         media::ciphertext_size(plain.len() as u64).unwrap()
     );
     let mut pieces = Vec::new();
-    // New until the first piece is asked for, also for an empty extent,
-    // and never again afterwards.
     assert!(sealer.is_new());
     if plain.is_empty() {
         pieces.push(sealer.seal_next(&[]).unwrap());
@@ -1240,7 +1109,6 @@ fn extent_sealer_gives_the_stream_seal_extent_gives() {
         MIB + 1,
     ] {
         let plain = pattern(len);
-        // The same draws for both: the two must agree byte for byte.
         let whole = seal_extent(&k, &b, &e, &plain, &mut TestRng::new("stream")).unwrap();
         let (pieces, sealed) = seal_in_pieces(&k, &b, &e, &plain, &mut TestRng::new("stream"));
 
@@ -1255,7 +1123,6 @@ fn extent_sealer_gives_the_stream_seal_extent_gives() {
         assert_eq!(sealed.cipher_sha256, whole.cipher_sha256);
         assert_eq!(sealed.cipher_md5, md5::compute(&stream).0);
 
-        // And it opens under the record a handler would write for it.
         let r = row(&b, &e, len, &whole);
         let mut dst = vec![0u8; len];
         open_range(&k, &b, &r, 0, &stream, 0, &mut dst).unwrap();
@@ -1272,9 +1139,6 @@ fn extent_sealer_refuses_a_chunk_of_the_wrong_length_and_then_everything() {
         ExtentSealer::begin(&k, &b, &extent(1), len as u64, &mut TestRng::new("r")).unwrap()
     };
 
-    // A short chunk that is not the final one. The sealer still lacks
-    // the whole extent afterwards, and it is not a new one any more:
-    // nothing may make a stream of it.
     let mut s = begin(plain.len());
     assert!(s.is_new());
     assert!(is_crypto(&s.seal_next(&plain[..CHUNK - 1]).unwrap_err()));
@@ -1286,19 +1150,16 @@ fn extent_sealer_refuses_a_chunk_of_the_wrong_length_and_then_everything() {
     );
     assert!(s.finish().is_err());
 
-    // More than one chunk at once, even when it is exactly the rest.
     let mut s = begin(plain.len());
     assert!(s.seal_next(&plain).is_err());
     let mut s = begin(CHUNK + 1);
     assert!(s.seal_next(&plain[..CHUNK + 1]).is_err());
 
-    // More than the declared length.
     let mut s = begin(CHUNK + 100);
     s.seal_next(&plain[..CHUNK]).unwrap();
     assert!(s.seal_next(&plain[..101]).is_err());
     assert!(s.finish().is_err());
 
-    // An empty chunk where bytes are due.
     let mut s = begin(100);
     assert!(s.seal_next(&[]).is_err());
     assert!(s.remaining() == 100 && !s.is_new());
@@ -1307,7 +1168,6 @@ fn extent_sealer_refuses_a_chunk_of_the_wrong_length_and_then_everything() {
         "nothing after a refusal"
     );
 
-    // Anything after the final chunk, and an empty extent sealed twice.
     let mut s = begin(100);
     s.seal_next(&plain[..100]).unwrap();
     assert!(s.seal_next(&[]).is_err());
@@ -1324,15 +1184,10 @@ fn extent_sealer_does_not_finish_a_stream_that_lacks_its_final_chunk() {
     let plain = pattern(2 * CHUNK + 100);
     let mut rng = TestRng::new("r");
 
-    // Nothing sealed.
     let s = ExtentSealer::begin(&k, &b, &extent(1), plain.len() as u64, &mut rng).unwrap();
     assert!(!s.is_complete());
     assert!(is_crypto(&s.finish().unwrap_err()));
 
-    // Every chunk but the final one. With the same draws, a stream of
-    // just those two chunks has the same key, header and first chunk;
-    // it opens, and the pieces given so far do not: their second chunk
-    // is not sealed as a final one. A cut stream is no shorter stream.
     let mut s = ExtentSealer::begin(
         &k,
         &b,
@@ -1370,7 +1225,6 @@ fn extent_sealer_fails_closed_and_binds_like_seal_extent() {
         "a length whose stream length overflows"
     );
 
-    // Two streams for the same plaintext share no key, nonce or chunk.
     let plain = pattern(CHUNK + 5);
     let mut rng = SystemRng;
     let seal = |rng: &mut SystemRng| {
@@ -1385,20 +1239,16 @@ fn extent_sealer_fails_closed_and_binds_like_seal_extent() {
     assert_ne!(s1.wrapped_file_key, s2.wrapped_file_key);
     assert_ne!(c1[HEADER..HEADER + 64], c2[HEADER..HEADER + 64]);
 
-    // The wrapped key opens for this bucket and extent only.
     assert!(unwrap_file_key(&k, &b, &extent(1), s1.wrapped_file_key.as_bytes()).is_ok());
     assert!(unwrap_file_key(&k, &b, &extent(2), s1.wrapped_file_key.as_bytes()).is_err());
     assert!(unwrap_file_key(&k, &bucket(2), &extent(1), s1.wrapped_file_key.as_bytes()).is_err());
 
-    // Debug output names sizes only.
     let text = format!("{s1:?}");
     assert!(!leaks(&text, s1.wrapped_file_key.as_bytes()));
 }
 
 #[test]
 fn media_context_separates_products() {
-    // A stream sealed under the bridge profile does not verify under
-    // another product's profile, even with the right file key.
     let f = fixture(100);
     let fk = unwrap_file_key(
         &f.bdk,
@@ -1417,10 +1267,6 @@ fn media_context_separates_products() {
         media::VerifiedHeader::verify(&profile(), media::KeyMode::Random, &fk, &header).is_ok()
     );
 }
-
-// ---------------------------------------------------------------------------
-// Secrets stay out of Debug and errors
-// ---------------------------------------------------------------------------
 
 #[test]
 fn debug_output_contains_no_key_bytes() {
@@ -1497,15 +1343,10 @@ fn errors_contain_no_key_bytes() {
         ] {
             assert!(!leaks(&text, secret), "{text}");
         }
-        // Fixed strings only: no id either.
         assert!(!text.contains(b.as_str()), "{text}");
         assert!(!text.contains("AKID"), "{text}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Recovery records
-// ---------------------------------------------------------------------------
 
 #[test]
 fn recovery_record_opens_only_under_its_name_and_key() {
@@ -1519,8 +1360,6 @@ fn recovery_record_opens_only_under_its_name_and_key() {
     let sealed = seal_manifest(&old, "m/g_1", plain, &mut SystemRng).unwrap();
     assert_eq!(&sealed[..4], &1u32.to_be_bytes());
     assert_eq!(&open_manifest(&old, "m/g_1", &sealed).unwrap()[..], plain);
-    // A record of an older KEK version still opens after a rotation, and
-    // a new one names the active version.
     assert_eq!(
         &open_manifest(&rotated, "m/g_1", &sealed).unwrap()[..],
         plain
@@ -1529,7 +1368,6 @@ fn recovery_record_opens_only_under_its_name_and_key() {
     assert_eq!(&newer[..4], &2u32.to_be_bytes());
     assert!(open_manifest(&old, "m/g_2", &newer).is_err());
 
-    // Nothing of the plaintext shows, and two seals differ.
     assert!(!sealed.windows(7).any(|w| w == b"private"));
     assert_ne!(
         sealed,

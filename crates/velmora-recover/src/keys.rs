@@ -54,8 +54,6 @@ impl Kek for RecoveryKeys {
     }
 }
 
-/// Single-key input defaults to version 1. A ring defaults to its declared
-/// active version or, if absent, its highest present version.
 pub fn read_keyring(
     reader: impl Read,
     requested: Option<u32>,

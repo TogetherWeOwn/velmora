@@ -1,12 +1,3 @@
-//! Pin for the PAR2 precheck segment-sum overflow arm
-//! (`crates/velmora/src/par2.rs:457-458`): segment lengths summing past
-//! `u64::MAX` must surface the exact overflow message, never wrap.
-//!
-//! Controls:
-//! - just below `u64::MAX` avoids the overflow arm (length-mismatch arm
-//!   fires instead);
-//! - an empty IFSC (no block checksums) hits the adjacent early return.
-
 use velmora::error::Error;
 use velmora::par2::RecoverySet;
 
@@ -124,7 +115,6 @@ fn malformed_message(err: &Error) -> &str {
 #[test]
 fn segment_lengths_summing_past_u64_max_yield_exact_overflow_message() {
     let set = RecoverySet::parse(&healthy_set_bytes()).expect("valid set parses");
-    // 0 + u64::MAX fits; +1 more wraps past u64::MAX.
     let segments = [(0x1234_5678u32, u64::MAX), (0x9abc_def0u32, 1u64)];
     let err = set.precheck(FILENAME, &segments).unwrap_err();
     assert_eq!(
@@ -137,8 +127,6 @@ fn segment_lengths_summing_past_u64_max_yield_exact_overflow_message() {
 #[test]
 fn just_below_u64_max_avoids_the_overflow_arm() {
     let set = RecoverySet::parse(&healthy_set_bytes()).expect("valid set parses");
-    // Sums to u64::MAX - 1: no checked_add can fail, so the length-mismatch
-    // arm (not the overflow arm) must fire.
     let segments = [(0x1234_5678u32, u64::MAX - 1)];
     let err = set.precheck(FILENAME, &segments).unwrap_err();
     assert_eq!(

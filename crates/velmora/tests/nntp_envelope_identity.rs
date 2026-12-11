@@ -1,16 +1,3 @@
-//! Protected behavioral acceptance for successful NNTP envelope correlation.
-//!
-//! STAT, ARTICLE, BODY and every pipelined ARTICLE must validate an unsigned
-//! decimal u64 article number and the next, bracketed Message-ID token before
-//! accepting success. IDs match exactly; explanatory text after the ID is not
-//! identity. Zero is valid when requesting by Message-ID. Invalid envelopes
-//! return a generic Malformed, never foreign bytes or a partial batch.
-//!
-//! Removing identity/number validation, validating only the first batch reply,
-//! appending an unverified block, or reusing an unsynchronized client must fail
-//! these tests. Only the transport is scripted; all client behavior is real.
-//! No sockets, provider credentials or production implementation changes.
-
 #[path = "review_support/nntp.rs"]
 mod support;
 
@@ -118,8 +105,6 @@ async fn rejects(method: Method, envelope: &str) {
     }
 }
 
-// Each case has its own test name for assertion-RED evidence, including the
-// second reply of a real two-command pipeline (not a sequential batch of one).
 macro_rules! envelope_cases {
     ($module:ident, $method:expr) => {
         mod $module {

@@ -1,20 +1,8 @@
-//! Pin `Error` rendering and redaction.
-//!
-//! Snapshots every `Display` arm, pins `Debug` redaction for the
-//! credential-bearing variants, and covers `source()`, `From<io::Error>`,
-//! and `code()` for all 12 variants. No network, no credentials.
-//!
-//! Out of scope: no error-type, message-text, redaction-policy, or
-//! call-site changes. Any `Display`/`Debug` string change here is a
-//! deliberate contract break and must fail this file first.
-
 use std::error::Error as StdError;
 use std::io;
 
 use velmora::error::{Error, PROVIDER_AUTH_EXPIRED_CODE};
 
-/// Exhaustive match with no wildcard arm: adding a new `Error` variant breaks
-/// compilation here, forcing this file to pin the new variant's rendering.
 fn assert_all_variants_known(err: &Error) {
     match err {
         Error::Io(_)
@@ -31,10 +19,6 @@ fn assert_all_variants_known(err: &Error) {
         | Error::UnsupportedOnWasm(_) => {}
     }
 }
-
-// ---------------------------------------------------------------------------
-// Display: exact snapshot of every arm
-// ---------------------------------------------------------------------------
 
 #[test]
 fn display_io_prefixes_transport() {
@@ -89,7 +73,6 @@ fn display_malformed_echoes_reason() {
 
 #[test]
 fn display_crc_mismatch_uses_zero_padded_hex() {
-    // `:08x` padding is the contract: small values must left-pad with zeros.
     let err = Error::CrcMismatch {
         message_id: "<seg-7@example.com>".to_string(),
         want: 0x1a,
@@ -153,10 +136,6 @@ fn display_unsupported_on_wasm_is_native_only_wording() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Debug: redaction for credential-bearing variants, shape for the rest
-// ---------------------------------------------------------------------------
-
 #[test]
 fn debug_auth_failed_redacts_exactly_like_display() {
     let secret = "s3cret-provider-password";
@@ -179,8 +158,6 @@ fn debug_no_permission_redacts_exactly_like_display() {
 
 #[test]
 fn debug_post_prohibited_redacts_reply_text() {
-    // The 440 reply text is attacker-influenced server prose: redacted like
-    // the auth-exchange variants, and never an auth-failure signal.
     let err = Error::PostProhibited("440 posting not allowed here".to_string());
     let rendered = format!("{err:?}");
     assert_eq!(rendered, r#"PostProhibited("<redacted>")"#);
@@ -191,8 +168,6 @@ fn debug_post_prohibited_redacts_reply_text() {
 
 #[test]
 fn debug_credential_variants_never_leak_in_either_format() {
-    // Belt-and-braces: neither `Display` nor `Debug` may carry the secret
-    // or the raw server reply text for the two credential-bearing variants.
     let secret = "s3cret-provider-password";
     for err in [
         Error::AuthFailed(format!("481 bad login for {secret}")),
@@ -210,8 +185,6 @@ fn debug_credential_variants_never_leak_in_either_format() {
 
 #[test]
 fn debug_non_credential_variants_echo_payload() {
-    // Non-credential variants are NOT redacted: Debug must keep echoing the
-    // payload so diagnostics stay useful. Pin the exact shapes.
     assert_eq!(
         format!(
             "{:?}",
@@ -284,10 +257,6 @@ fn debug_io_echoes_inner_error_without_redaction_marker() {
         "Io Debug must echo the inner error: {rendered}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// source(), From<io::Error>, code()
-// ---------------------------------------------------------------------------
 
 #[test]
 fn source_is_some_only_for_io() {
@@ -382,11 +351,9 @@ fn code_covers_all_twelve_variants() {
     ];
     assert_eq!(cases.len(), 12, "all 12 Error variants must be covered");
     for (err, expected) in &cases {
-        // Compile-time guard: a new variant breaks `assert_all_variants_known`.
         assert_all_variants_known(err);
         assert_eq!(err.code(), *expected, "wrong code for {err}");
     }
-    // Only AuthFailed is the auth failure signal.
     assert!(Error::AuthFailed("x".to_string()).is_auth_failure());
     for (err, _) in &cases {
         if !matches!(err, Error::AuthFailed(_)) {

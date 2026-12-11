@@ -1,17 +1,4 @@
 #!/usr/bin/env node
-// Times the stages of velmora-cpu-bench.wasm under node (V8).
-//
-//   node run.mjs <bench.wasm> [--mib 16] [--reps 7] [--json out.json] [--unchecked]
-//                [--expect-simd on|off] [--check-only]
-//
-// --expect-simd fails unless the module's simd128 state is the one named;
-// --check-only stops after the self-check (no timing).
-//
-// Prints milliseconds per MiB of object data for each stage: the median
-// of `reps` runs after one warm-up run. The module is single threaded and
-// does no I/O, so on an idle host this elapsed time is its CPU time; on a
-// busy host it also counts the time the thread was descheduled, so
-// compare runs taken on the same idle host.
 import { readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
@@ -22,7 +9,6 @@ const flag = (name, fallback) => {
 };
 const mib = Number(flag("--mib", "16"));
 const reps = Number(flag("--reps", "7"));
-// The extent size goes to wasm as a u32 of bytes.
 if (!Number.isInteger(mib) || mib < 1 || mib > 4095) {
   console.error("--mib takes a whole number from 1 to 4095");
   process.exit(2);
@@ -51,8 +37,6 @@ if (!wasmPath || args.length !== 1) {
 
 const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);
-// The module is self-contained. Any import is a function nothing here
-// calls (the system RNG of the engine crate); it traps if it ever is.
 const imports = {};
 for (const { module: m, name } of WebAssembly.Module.imports(module)) {
   (imports[m] ??= {})[name] = () => {
@@ -61,9 +45,6 @@ for (const { module: m, name } of WebAssembly.Module.imports(module)) {
 }
 const wasm = new WebAssembly.Instance(module, imports).exports;
 
-// Refuse to time a build whose outputs differ from the pinned ones.
-// `--unchecked` times a module built from a tree older than the
-// self-check (the "before" side of a comparison).
 let checked = "passed";
 if (unchecked && !wasm.selfcheck) {
   console.error(`${wasmPath}: no self-check in this module; timing it unchecked`);
@@ -74,7 +55,6 @@ if (unchecked && !wasm.selfcheck) {
 }
 const state = wasm.simd128?.();
 const simd = state === 1;
-// A state that is asked for must be stated by the module: 0 or 1.
 if (expectSimd !== null && state !== 0 && state !== 1) {
   console.error(`${wasmPath}: the module does not state its simd128 build`);
   process.exit(1);
@@ -90,8 +70,6 @@ if (checkOnly) {
 
 const articles = wasm.setup(mib * 1048576);
 
-// Socket chunk sizes for the stages that read from the transport: the
-// size of the pieces the runtime hands over.
 const CHUNKS = [4096, 65536];
 const stages = [
   ["ingest", "seal + MD5 + 2x SHA-256 (seal_extent)", () => wasm.ingest()],

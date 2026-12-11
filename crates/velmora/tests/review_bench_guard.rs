@@ -26,7 +26,6 @@ const FILENAME: &str = "guard.bin";
 /// reference machine). Re-pin per the instructions above.
 const BASELINE_RATIO: f64 = 1.0;
 
-/// Fails when the ratio regresses more than 20% past [`BASELINE_RATIO`].
 const REGRESSION_FACTOR: f64 = 1.2;
 
 const ROUNDS: usize = 11;
@@ -112,8 +111,6 @@ fn recovery_set_bytes(data: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// The unavoidable floor: whole-file MD5 plus per-block CRC32 with the
-/// zero-padded last slice, timed standalone.
 fn reference_work(data: &[u8]) -> Duration {
     let started = Instant::now();
     let _ = md5::compute(data);
@@ -184,7 +181,6 @@ fn par2_verify_has_no_regression_beyond_twenty_percent() {
     let data = fixture_bytes();
     let set = RecoverySet::parse(&recovery_set_bytes(&data)).expect("set parses");
 
-    // Warm up allocators and the instruction cache before measuring.
     set.verify(FILENAME, &data).expect("healthy verifies");
     reference_work(&data);
 

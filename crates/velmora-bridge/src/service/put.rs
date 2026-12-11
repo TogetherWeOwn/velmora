@@ -50,9 +50,6 @@ use crate::types::{
     GenerationState, Precondition, S3Request, S3Response, SafetyState, WriteId,
 };
 
-/// How often a PUT is published before it answers `SlowDown`: once
-/// under the id it minted, then under ids minted after whatever was
-/// newer on the key.
 const COMMIT_ATTEMPTS: u32 = 4;
 
 /// Key mode of a per-extent random file key.
@@ -90,7 +87,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
-    // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
         return super::copy::copy_object(bridge, &authed, declared, req.body, condition, observed)
@@ -103,7 +99,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
     }
     let metadata = UploadMetadata::from_headers(&authed.headers).map_err(s3_error)?;
-    // For aws-chunked bodies every length below is the decoded one.
     let lengths =
         upload_lengths(&req.headers, bridge.cfg.max_put_bytes).map_err(|e| e.response())?;
     let len = lengths.decoded;
@@ -165,7 +160,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         UploadReadError::Ingress(e) => e.response(),
         UploadReadError::Proto(e) => s3_error(e),
     })?;
-    // Nothing of the body is held any more.
     drop(charge);
 
     let now = bridge.clock.now();
@@ -328,7 +322,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     Ok(response)
 }
 
-/// A body above one extent, after authentication and the length check.
 struct SlicedUpload<'a> {
     bucket: &'a Bucket,
     key: &'a str,
@@ -401,7 +394,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     // to this request from here on, the catalogue names what it stored.
     match bridge.catalog.open_intents(&write, &ids, started).await {
         Ok(Guard::Applied(())) => {}
-        // A replay started after this request passed the gate.
         Ok(Guard::Lost) => {
             restore_gate_observed(bridge, observed).await?;
             return Err(writes_refused());

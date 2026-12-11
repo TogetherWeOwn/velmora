@@ -1,4 +1,3 @@
-# Same whitespace rules in every editor; the formatter is the source of truth for the rest.
 root = true
 
 [*]

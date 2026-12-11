@@ -25,7 +25,6 @@ for placeholder, (name, pattern) in values.items():
         sys.exit(f"missing production alerts config marker: {name}")
     source = source.replace(marker, json.dumps(value, ensure_ascii=False))
 
-# Mail ingress is enabled in the production Worker.
 source = source.replace('MAIL_ALERTS_ENABLED = "off"', 'MAIL_ALERTS_ENABLED = "on"')
 config = tomllib.loads(source)
 if (

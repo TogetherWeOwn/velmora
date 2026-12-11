@@ -1,12 +1,3 @@
-//! S3 bucket versioning: `GET|PUT /<bucket>?versioning`,
-//! `GET /<bucket>?versions` and the `versionId` helpers of the object
-//! routes. Served only where [`Catalog::bucket_versioning_enabled`]
-//! (the PostgreSQL catalogue); elsewhere the router answers
-//! `NotImplemented` before any of this runs.
-//!
-//! A bucket opts in with PutBucketVersioning. Until it does, nothing here
-//! changes what its requests do or answer.
-
 use std::rc::Rc;
 
 use velmora_s3_proto::mutation::{parse_versioning, versioning_response, MAX_VERSIONING_BYTES};
@@ -26,13 +17,8 @@ use crate::types::{
     VersionRef, VersionStamp, VersioningStatus,
 };
 
-/// Catalogue reads one ListObjectVersions page may spend; a page that
-/// runs out is returned truncated with valid markers.
 const QUERY_BUDGET: u32 = 50;
 
-/// The `versionId` of an object request, if it names one. Present more
-/// than once: `InvalidRequest`. Neither `null` nor an id this service
-/// mints: `InvalidArgument`, as S3 answers an ill-formed version id.
 pub(super) fn requested_version(target: &Target) -> Result<Option<VersionRef>, S3Response> {
     let mut values = target
         .query()
@@ -61,7 +47,6 @@ fn invalid_version() -> S3Response {
     )
 }
 
-/// Adds `x-amz-version-id` for a version that has one to show.
 pub(super) fn with_version(response: &mut S3Response, stamp: &VersionStamp) {
     if let Some(id) = stamp.header() {
         response
@@ -70,7 +55,6 @@ pub(super) fn with_version(response: &mut S3Response, stamp: &VersionStamp) {
     }
 }
 
-/// Marks a response as about the delete marker `stamp`.
 pub(super) fn with_marker(response: &mut S3Response, stamp: &VersionStamp) {
     response
         .headers
@@ -86,8 +70,6 @@ pub(super) fn no_such_version() -> S3Response {
     )
 }
 
-/// A GET or HEAD of a delete marker by its version id, with the time the
-/// marker was written.
 pub(super) fn marker_not_allowed(stamp: &VersionStamp, written: UnixMs) -> S3Response {
     let mut response = S3Response::error(
         405,
@@ -101,12 +83,10 @@ pub(super) fn marker_not_allowed(stamp: &VersionStamp, written: UnixMs) -> S3Res
     response
 }
 
-/// The stamp a version shows: its id, or `null`.
 pub(super) fn stamp_of(versioned: bool, id: &GenerationId) -> VersionStamp {
     VersionStamp::of(id, versioned, true)
 }
 
-/// `GET|PUT /<bucket>?versioning`.
 pub(super) async fn configuration<
     C: Catalog,
     B: BlobStore,
@@ -219,7 +199,6 @@ fn bridge_status(status: velmora_s3_proto::mutation::VersioningStatus) -> Versio
     }
 }
 
-/// `GET /<bucket>?versions`: ListObjectVersions.
 pub(super) async fn list_versions<
     C: Catalog,
     B: BlobStore,
@@ -260,11 +239,6 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     let mut null_key = null_passed
         .then(|| after.as_ref().map(|(key, _)| key.clone()))
         .flatten();
-    // The key whose newest entry this page has passed: the rows of a
-    // key below a version-id-marker are not its latest. Known limit: if
-    // that newest entry is removed for good between the pages, the next
-    // row of the key is the latest but is still listed `IsLatest=false`;
-    // telling it needs the flag from the statement that reads the row.
     let mut seen = after
         .as_ref()
         .filter(|(_, below)| below.is_some())
@@ -274,8 +248,6 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     while page.wants_more() && queries < QUERY_BUDGET {
         queries += 1;
         if let Some((key, below)) = after.as_mut() {
-            // The rest of a key the page folds or that is outside the
-            // prefix is not read: only later keys are.
             let folded = page.skip_prefix().is_some_and(|p| key.starts_with(p));
             if folded || !key.starts_with(page.prefix()) {
                 *below = None;
@@ -323,8 +295,6 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
         }
         if !complete {
             if tail {
-                // That key has no more entries; the next read is of the
-                // keys after it.
                 if let Some((_, below)) = after.as_mut() {
                     *below = None;
                 }
@@ -337,10 +307,6 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     page.finish(exhausted).map(from_proto).map_err(s3_error)
 }
 
-/// Where a page starts: after its key-marker and, within that key, below
-/// its version-id-marker. `null` is the key's null entry; a marker that
-/// names nothing listed resumes after the whole key. `true` = the start is
-/// below the key's (newest) `null` entry, which an earlier page listed.
 async fn start<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &BucketId,

@@ -1,5 +1,3 @@
-//! Catalogue contract tests run on SQLite and on PostgreSQL via TestSql.
-
 use velmora_bridge::hotctl::{FIRST, HIT_KEY, MISS_KEYS, OLDER, REUSE_HOURS};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
@@ -96,7 +94,6 @@ async fn hot_ctl_load_preserves_order_missing_keys_and_duplicates_at_every_arity
     let keys = [HIT_KEY, AT, CAP, HIT_KEY];
     let values = [Some(BYTES + 7), None, Some(BYTES), Some(BYTES + 7)];
     for arity in 1..=MAX_SQL_PARAMS {
-        // The last parameter must be used even at the largest arity.
         let requested: Vec<_> = keys
             .into_iter()
             .cycle()

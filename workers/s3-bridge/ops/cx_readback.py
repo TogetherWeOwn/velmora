@@ -61,7 +61,6 @@ ATL BNA BOS BUF CHS CLE CLT CMH CVG DTW EWR IAD IND JAX MCI MCO MEM MIA MSP
 OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
-# A cold run is recorded when its read ends, after the GET's own point.
 COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
 EPOCH = date(1970, 1, 1)
@@ -234,8 +233,6 @@ def latency_summary(rows, cold_runs):
         if method == "GET":
             for key, sel in (("all", mine), ("enam", enam)):
                 pts = [(r["ms"], r["w"]) for r in sel]
-                # A sampled point stands for `w` GETs; a cold run behind it
-                # can hide that many, so trim the heaviest weight per run.
                 trim = cold_runs * max((float(w) for _, w in pts), default=1.0)
                 entry[key]["warm_p95_low_ms"] = quantile(pts, 0.95, trim)
                 entry[key]["warm_p95_high_ms"] = quantile(pts, 0.95, trim, low=True)
@@ -248,10 +245,6 @@ def error_summary(rows):
     total = sum(by.values())
     s5xx = sum(n for s, n in by.items() if 500 <= s < 600)
     s503 = by.get(503, 0.0)
-    # The count of sampled requests is an estimate. Rates divide by its
-    # lower bound (three standard deviations, as if every point had the
-    # heaviest weight), never less than the 5xx themselves: those always
-    # have their own point.
     wmax = max((float(r.get("w") or 1) for r in rows), default=1.0)
     low = max(total - 3 * math.sqrt(total * max(wmax - 1, 0)), s5xx)
     rate = (lambda n: n / low) if low else (lambda n: None)
@@ -344,7 +337,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
         rep["runtime"] = runtime_summary(graphql(tok, RUNTIME_GQL, {"a": acct, "s": start.isoformat(),
                                                                     "e": end.isoformat(), "n": SCRIPT}),
                                          rep["errors"]["requests_low"])
-    except Exception as e:  # noqa: BLE001 - reported, not fatal
+    except Exception as e:
         rep["runtime"] = {"error": type(e).__name__}
     rep["tenants"] = None
     rep["targets"] = TARGETS

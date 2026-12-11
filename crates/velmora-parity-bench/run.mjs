@@ -1,16 +1,4 @@
 #!/usr/bin/env node
-// Checks and times velmora_parity_bench.wasm under node (V8).
-//
-//   node run.mjs <bench.wasm> [--reps 15] [--check-only] [--expect-simd on|off]
-//
-// First the module's self-check: the bytes this build produces must be the
-// ones the native build pins. A build that fails it is not timed and the
-// script exits 1. Then, for each configured geometry, CPU milliseconds per
-// MiB of extent plaintext for encoding all parity shards and for rebuilding
-// 1..m lost data shards: the median of `reps` runs after one warm-up run.
-// What is timed is elapsed time. The module is single threaded and does no
-// I/O, so on an idle host that is its CPU time; on a busy host it also
-// counts time the process was not running, and is an upper bound.
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
@@ -30,9 +18,6 @@ if (!wasmPath || (expectSimd !== null && expectSimd !== "on" && expectSimd !== "
 
 const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);
-// The module is self-contained. Its imports are wasm-bindgen
-// placeholders that the engine crate's dependencies leave in the module
-// and that nothing here calls; each one throws if it ever is.
 const imports = {};
 for (const { module: m, name } of WebAssembly.Module.imports(module)) {
   (imports[m] ??= {})[name] = () => {
@@ -55,8 +40,6 @@ if (checkOnly) process.exit(0);
 
 const median = (xs) => [...xs].sort((a, b) => a - b)[xs.length >> 1];
 const time = (run, want) => {
-  // Every call must return the expected byte count: the warm-up and each
-  // timed one. The result is compared outside the timed span.
   if (run() !== want) throw new Error("benchmark step failed");
   const times = [];
   for (let i = 0; i < reps; i++) {
@@ -68,7 +51,6 @@ const time = (run, want) => {
   return median(times);
 };
 
-// (extent MiB, parity shards): the configured geometries.
 const FIRST = 721120;
 const NEXT = 721072;
 console.log(`median of ${reps}; elapsed ms per MiB of extent plaintext (ms per call)`);

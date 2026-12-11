@@ -19,7 +19,6 @@ use velmora_bridge::{
 
 #[derive(Default, Deserialize)]
 pub struct BuildAnnotations {
-    /// Optional independent whole-object digests, indexed by generation ID.
     #[serde(default)]
     pub source_md5: BTreeMap<String, Vec<u8>>,
     /// Optional Drive manifest identities, scoped to the named destination
@@ -154,7 +153,6 @@ pub fn build_entries(
 
 #[derive(Default)]
 pub struct BuildStats {
-    /// Number of selected plans whose parity addendum could not be used.
     pub parity_omitted: u64,
 }
 

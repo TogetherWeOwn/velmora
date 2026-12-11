@@ -1,6 +1,3 @@
-//! Opt-in bucket versioning through the real S3 router and SQL catalogue
-//! (the SQLite twin, or PostgreSQL with `VELMORA_TEST_PG_URL`).
-
 mod service_support;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -82,8 +79,6 @@ async fn enabled_rig() -> (Rig, Bucket, Signer) {
     (rig, bucket, signer)
 }
 
-/// Every `(key, versionId, latest, marker)` of a ListVersionsResult, in
-/// document order.
 fn listed(resp: &Resp) -> Vec<(String, String, bool, bool)> {
     let text = resp.text();
     let mut out = Vec::new();
@@ -133,7 +128,6 @@ async fn unversioned_bucket_answers_as_before() {
     assert_eq!(gone.header("x-amz-delete-marker"), None);
     assert_eq!(gone.header("x-amz-version-id"), None);
     get(&rig, &signer, "k", &[]).await.expect(404);
-    // `null` names the one object of a bucket without versioning.
     put(&rig, &signer, "n", b"null one").await;
     let got = get(&rig, &signer, "n", &[("versionId", "null")]).await;
     got.expect(200);
@@ -175,7 +169,6 @@ async fn configuration_is_read_back_and_never_removed() {
     let resp = set_versioning(&rig, &signer, &doc("Off")).await;
     assert_eq!(resp.status, 400, "{}", resp.text());
     assert_eq!(rig.count("bucket_versioning"), 0);
-    // Without a status nothing changes.
     set_versioning(&rig, &signer, b"<VersioningConfiguration/>")
         .await
         .expect(200);
@@ -195,7 +188,6 @@ async fn configuration_is_read_back_and_never_removed() {
         resp.expect(200);
         assert_eq!(resp.values("Status"), vec![status.to_owned()]);
     }
-    // Read-only access reads it and cannot change it.
     let ro = rig
         .key("AKIDVERSIONRO0000001", secret(), KeyStatus::Active)
         .await;
@@ -214,7 +206,6 @@ async fn versions_are_kept_read_and_deleted_by_id() {
     let v2 = version(&put(&rig, &signer, "k", b"second").await);
     assert_ne!(v1, v2);
     assert!(v1.starts_with("g_") && v2.starts_with("g_"));
-    // The overwritten version keeps its extents: nothing is collected.
     assert_eq!(rig.count("gc"), gc_before);
 
     let got = get(&rig, &signer, "k", &[]).await;
@@ -242,7 +233,6 @@ async fn versions_are_kept_read_and_deleted_by_id() {
     head.expect(200);
     assert_eq!(head.header("content-length"), Some("5"));
 
-    // Ill-formed, unknown and duplicated version ids.
     let bad = get(&rig, &signer, "k", &[("versionId", "nope")]).await;
     assert_eq!((bad.status, bad.code()), (400, "InvalidArgument".into()));
     let unknown = "g_00000000000000000000000000000";
@@ -254,7 +244,6 @@ async fn versions_are_kept_read_and_deleted_by_id() {
     let missing = get(&rig, &signer, "k", &[("versionId", "null")]).await;
     assert_eq!(missing.code(), "NoSuchVersion");
 
-    // A delete puts a marker on top.
     let gone = delete(&rig, &signer, "k", &[]).await;
     gone.expect(204);
     assert_eq!(gone.header("x-amz-delete-marker"), Some("true"));
@@ -267,14 +256,12 @@ async fn versions_are_kept_read_and_deleted_by_id() {
     let of_marker = get(&rig, &signer, "k", &[("versionId", &marker)]).await;
     assert_eq!(of_marker.status, 405, "{}", of_marker.text());
     assert_eq!(of_marker.header("x-amz-delete-marker"), Some("true"));
-    // The versions under it are all still there.
     assert_eq!(
         get(&rig, &signer, "k", &[("versionId", &v2)]).await.body,
         b"second"
     );
     let gc_before = rig.count("gc");
 
-    // Removing the marker brings back the newest version.
     let undo = delete(&rig, &signer, "k", &[("versionId", &marker)]).await;
     undo.expect(204);
     assert_eq!(undo.header("x-amz-delete-marker"), Some("true"));
@@ -285,8 +272,6 @@ async fn versions_are_kept_read_and_deleted_by_id() {
         (&b"second"[..], v2.clone())
     );
 
-    // Deleting the current version for good makes the one before current,
-    // and its extents are collected.
     let purge = delete(&rig, &signer, "k", &[("versionId", &v2)]).await;
     purge.expect(204);
     assert_eq!(purge.header("x-amz-delete-marker"), None);
@@ -300,21 +285,18 @@ async fn versions_are_kept_read_and_deleted_by_id() {
     get(&rig, &signer, "k", &[("versionId", &v2)])
         .await
         .expect(404);
-    // A version that is not there is deleted too.
     delete(&rig, &signer, "k", &[("versionId", &v2)])
         .await
         .expect(204);
     delete(&rig, &signer, "k", &[("versionId", "bad")])
         .await
         .expect(400);
-    // The last version gone, the key is gone.
     delete(&rig, &signer, "k", &[("versionId", &v1)])
         .await
         .expect(204);
     let none = get(&rig, &signer, "k", &[]).await;
     assert_eq!(none.code(), "NoSuchKey");
     assert_eq!(none.header("x-amz-delete-marker"), None);
-    // A conditional delete is not served on a versioned bucket.
     put(&rig, &signer, "c", b"x").await;
     let cond = rig
         .call(
@@ -333,7 +315,6 @@ async fn versions_are_kept_read_and_deleted_by_id() {
 async fn suspended_versioning_writes_the_null_version() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // An object from before versioning is the `null` version.
     put(&rig, &signer, "k", b"before").await;
     set_versioning(&rig, &signer, &doc("Enabled"))
         .await
@@ -350,7 +331,6 @@ async fn suspended_versioning_writes_the_null_version() {
         .expect(200);
     let null = put(&rig, &signer, "k", b"suspended").await;
     assert_eq!(null.header("x-amz-version-id"), Some("null"));
-    // The new null version replaced the old one; the enabled one stays.
     let got = get(&rig, &signer, "k", &[("versionId", "null")]).await;
     assert_eq!(got.body, b"suspended");
     assert_eq!(
@@ -365,7 +345,6 @@ async fn suspended_versioning_writes_the_null_version() {
             ("k".into(), v1.clone(), false, false),
         ]
     );
-    // A delete writes a null marker in place of the null version.
     let gone = delete(&rig, &signer, "k", &[]).await;
     assert_eq!(gone.header("x-amz-delete-marker"), Some("true"));
     assert_eq!(gone.header("x-amz-version-id"), Some("null"));
@@ -413,7 +392,6 @@ async fn list_object_versions_pages_with_markers() {
             ("c".into(), ids[4].1.clone(), false, false),
         ]
     );
-    // One entry a page, from marker to marker, gives the same list.
     let mut paged = Vec::new();
     let mut next: Option<(String, String)> = None;
     for _ in 0..10 {
@@ -434,13 +412,11 @@ async fn list_object_versions_pages_with_markers() {
         ));
     }
     assert_eq!(paged, all);
-    // A prefix and a delimiter.
     let page = list(&rig, &signer, &[("prefix", "b/")]).await;
     assert_eq!(listed(&page).len(), 2);
     let page = list(&rig, &signer, &[("delimiter", "/")]).await;
     assert!(page.values("Prefix").contains(&"b/".to_owned()));
     assert_eq!(listed(&page).len(), 4);
-    // After a key, by key-marker alone.
     let page = list(&rig, &signer, &[("key-marker", "b/x")]).await;
     assert_eq!(listed(&page)[0].0, "b/y");
 }
@@ -477,7 +453,6 @@ async fn copy_reads_a_version_by_id() {
         (got.body.as_slice(), version(&got)),
         (&b"old bytes"[..], dst)
     );
-    // Onto its own key: the old version becomes current again.
     let restored = rig
         .call(
             &signer,
@@ -659,9 +634,7 @@ async fn a_catalogue_without_versioning_does_not_serve_it() {
     let body = delete_body(&[("k", Some("null"))]);
     let resp = delete_objects(&rig, &signer, &body).await;
     assert_eq!(resp.status, 400, "{}", resp.text());
-    // Everything else is as before.
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"x");
-    // A plain delete reads the newest generation or floor without versioning.
     delete(&rig, &signer, "k", &[]).await.expect(204);
     let gone = get(&rig, &signer, "k", &[]).await;
     gone.expect(404);
@@ -704,10 +677,6 @@ async fn a_bucket_goes_once_its_only_markers_are_removed() {
     assert_eq!(rig.count("bucket_versioning"), 1);
 }
 
-/// A plain delete reads the versioning status before its batch. When
-/// versioning is configured in between, the batch is refused rather
-/// than retiring the current version for good; the retry reads the
-/// status again and leaves a delete marker.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unversioned_delete_is_refused_once_versioning_is_configured() {
     use velmora_bridge::ports::{Catalog as _, SqlValue};
@@ -737,7 +706,6 @@ async fn an_unversioned_delete_is_refused_once_versioning_is_configured() {
     let (still, _) = rig.live(&b, "k").await.unwrap();
     assert_eq!(still.id, live.id);
     assert_eq!(rig.count("gc"), 0);
-    // The client's retry takes the versioned path: a marker, the version kept.
     let resp = delete(&rig, &signer, "k", &[]).await;
     resp.expect(204);
     assert_eq!(resp.header("x-amz-delete-marker"), Some("true"));
@@ -746,8 +714,6 @@ async fn an_unversioned_delete_is_refused_once_versioning_is_configured() {
     assert_eq!(resp.body, b"one");
 }
 
-/// The DeleteObjects form of the test above: its chunk batch is refused
-/// too, and the keys answered by the retry carry markers.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unversioned_delete_objects_batch_is_refused_once_versioning_is_configured() {
     use velmora_bridge::ports::{Catalog as _, SqlValue};
@@ -794,8 +760,6 @@ async fn an_unversioned_delete_objects_batch_is_refused_once_versioning_is_confi
     }
 }
 
-/// A new version sorts after every version and marker of its key, also
-/// after the current version was deleted for good and left no pointer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_new_version_sorts_after_every_listed_entry() {
     let (rig, _, signer) = enabled_rig().await;
@@ -805,7 +769,6 @@ async fn a_new_version_sorts_after_every_listed_entry() {
     delete(&rig, &signer, "k", &[("versionId", &v)])
         .await
         .expect(204);
-    // The marker is current again; the clock has not moved.
     assert_eq!(get(&rig, &signer, "k", &[]).await.code(), "NoSuchKey");
     let next = version(&put(&rig, &signer, "k", b"third").await);
     assert!(next > marker, "{next} must sort after {marker}");
@@ -817,7 +780,6 @@ async fn a_new_version_sorts_after_every_listed_entry() {
     let versions = listed(&list(&rig, &signer, &[]).await);
     assert_eq!(versions[0], ("k".into(), next.clone(), true, false));
     assert_eq!(versions[1], ("k".into(), marker, false, true));
-    // Deleting an older version leaves the current one in place.
     let first = versions[2].1.clone();
     delete(&rig, &signer, "k", &[("versionId", &first)])
         .await
@@ -825,17 +787,12 @@ async fn a_new_version_sorts_after_every_listed_entry() {
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"third");
 }
 
-/// A replay of the records into a catalogue that keeps versions (a
-/// restored branch) publishes as the write did: the versions stay, and a
-/// tombstone is the delete marker it was written for.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
     let (rig, b, signer) = enabled_rig().await;
     let v1 = version(&put(&rig, &signer, "k", b"first").await);
     let v2 = version(&put(&rig, &signer, "k", b"second").await);
     let (current, extents) = rig.live(&b, "k").await.unwrap();
-    // A later generation of the key on record: here, one that shares the
-    // extents of the current version.
     let id = velmora_bridge::recovery::id_after(rig.now(), Some(&current.id), [9; 8]);
     let replayed = GenerationRow {
         id: id.clone(),
@@ -868,7 +825,6 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         (got.body.as_slice(), version(&got)),
         (&b"second"[..], id.as_str().to_owned())
     );
-    // An older record is refused under newer versions.
     let older = GenerationRow {
         id: velmora_bridge::recovery::id_after(UnixMs(1), None, [3; 8]),
         ..current.clone()
@@ -884,7 +840,6 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         velmora_bridge::replay::ReplayPublish::Published
     ));
 
-    // A tombstone after them is a current delete marker.
     let tomb = velmora_bridge::recovery::id_after(rig.now(), Some(&id), [5; 8]);
     assert!(rig
         .bridge
@@ -899,7 +854,6 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         get(&rig, &signer, "k", &[("versionId", &v1)]).await.body,
         b"first"
     );
-    // Applied again, it changes nothing.
     assert!(!rig
         .bridge
         .catalog
@@ -908,9 +862,6 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         .unwrap());
 }
 
-/// Two live null versions on a key, as a Worker from before versioning
-/// can leave them: `null` names the newer, and a Suspended write
-/// replaces both.
 #[tokio::test(flavor = "current_thread")]
 async fn two_null_versions_are_tolerated() {
     let (rig, _, signer) = enabled_rig().await;
@@ -922,7 +873,6 @@ async fn two_null_versions_are_tolerated() {
         .await
         .expect(200);
     put(&rig, &signer, "k", b"numbered").await;
-    // The old Worker's PUT: it knows no versioning.
     rig.bridge.catalog.sql.no_versioning.set(true);
     put(&rig, &signer, "k", b"null two").await;
     rig.bridge.catalog.sql.no_versioning.set(false);
@@ -943,8 +893,6 @@ async fn two_null_versions_are_tolerated() {
     );
 }
 
-/// A retried Complete answers as the original did, whatever the bucket's
-/// versioning became in between.
 #[tokio::test(flavor = "current_thread")]
 async fn a_complete_retry_answers_as_the_original() {
     let rig = rig_selected();
@@ -974,8 +922,6 @@ async fn a_complete_retry_answers_as_the_original() {
     assert_eq!(again.header("x-amz-version-id"), None);
 }
 
-/// With a delimiter, a CommonPrefix at or before the key-marker is not
-/// listed again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_group_before_the_key_marker_is_not_listed_again() {
     let (rig, _, signer) = enabled_rig().await;
@@ -986,7 +932,6 @@ async fn a_group_before_the_key_marker_is_not_listed_again() {
     assert_eq!(page.values("Prefix"), ["", "b/"], "{}", page.text());
 }
 
-/// GET and HEAD of a delete marker by its id say when it was written.
 #[tokio::test(flavor = "current_thread")]
 async fn a_named_marker_answers_with_its_time() {
     let (rig, _, signer) = enabled_rig().await;
@@ -1012,7 +957,6 @@ async fn a_named_marker_answers_with_its_time() {
     }
 }
 
-/// The tombstone records in the safety store.
 fn tombstones(rig: &Rig) -> usize {
     let prefix = rig.bridge.cfg.records.tombstone_prefix();
     rig.bridge
@@ -1023,14 +967,10 @@ fn tombstones(rig: &Rig) -> usize {
         .count()
 }
 
-/// Configures `Enabled` on `bucket`, as another request does, just before
-/// this request's next read of the key's newest id: after it read the
-/// bucket's status and before its batch.
 fn enable_before_newest_id(rig: &Rig, bucket: &Bucket) {
     enable_before(rig, bucket, "UNION ALL SELECT max(id) FROM generations");
 }
 
-/// As [`enable_before_newest_id`], before the next read containing `read`.
 fn enable_before(rig: &Rig, bucket: &Bucket, read: &'static str) {
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         read,
@@ -1043,9 +983,6 @@ fn enable_before(rig: &Rig, bucket: &Bucket, read: &'static str) {
     ));
 }
 
-/// `BUCKET_VERSIONING` off: PutBucketVersioning answers NotImplemented and
-/// stores nothing, while everything else follows the stored configuration
-/// (here one stored by another Worker).
 #[tokio::test(flavor = "current_thread")]
 async fn configuring_versioning_waits_for_its_switch() {
     use velmora_bridge::ports::SqlValue;
@@ -1084,15 +1021,10 @@ async fn configuring_versioning_waits_for_its_switch() {
     let v = version(&put(&rig, &signer, "k", b"two").await);
     assert_ne!(v, "null");
     assert_eq!(listed(&list(&rig, &signer, &[]).await).len(), 3);
-    // Still no change of the configuration.
     let resp = set_versioning(&rig, &signer, &doc("Suspended")).await;
     assert_eq!(resp.code(), "NotImplemented");
 }
 
-/// DeleteObjects that names a version id for one key, on a bucket that
-/// never had versioning: the key without one is deleted plainly, under a
-/// tombstone that the delete applied; nothing is left on record above a
-/// live object.
 #[tokio::test(flavor = "current_thread")]
 async fn a_mixed_delete_objects_on_an_unversioned_bucket_deletes_plainly() {
     let rig = rig_selected();
@@ -1111,16 +1043,12 @@ async fn a_mixed_delete_objects_on_an_unversioned_bucket_deletes_plainly() {
     for key in ["a", "b"] {
         assert_eq!(get(&rig, &signer, key, &[]).await.code(), "NoSuchKey");
     }
-    // One tombstone per delete, each applied: a replay of it finds
-    // nothing left to delete.
     assert_eq!(tombstones(&rig), 2);
     assert_eq!(rig.count("generations WHERE state = 'live'"), 0);
     assert_eq!(rig.count("bucket_versioning"), 0);
     assert_eq!(rig.live(&b, "b").await, None);
 }
 
-/// A replayed tombstone older than an entry the key lists changes
-/// nothing: it neither becomes a marker nor retires the null version.
 #[tokio::test(flavor = "current_thread")]
 async fn an_older_replayed_tombstone_changes_nothing() {
     let rig = rig_selected();
@@ -1140,7 +1068,6 @@ async fn an_older_replayed_tombstone_changes_nothing() {
         .unwrap());
     assert_eq!(listed(&list(&rig, &signer, &[]).await), before);
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"one");
-    // Enabled, the same.
     set_versioning(&rig, &signer, &doc("Enabled"))
         .await
         .expect(200);
@@ -1158,9 +1085,6 @@ async fn an_older_replayed_tombstone_changes_nothing() {
     assert_eq!(version(&get(&rig, &signer, "k", &[]).await), v);
 }
 
-/// Two null entries on a key (a Worker from before versioning can leave
-/// them): the listing shows the newest only, as `versionId=null` names
-/// it, and pages of one entry each end without looping.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listing_pages_over_two_null_entries() {
     let (rig, _, signer) = enabled_rig().await;
@@ -1172,7 +1096,6 @@ async fn a_listing_pages_over_two_null_entries() {
         .await
         .expect(200);
     let numbered = version(&put(&rig, &signer, "k", b"numbered").await);
-    // The old Worker's DELETE and PUT: they know no versioning.
     rig.bridge.catalog.sql.no_versioning.set(true);
     put(&rig, &signer, "k", b"null two").await;
     rig.bridge.catalog.sql.no_versioning.set(false);
@@ -1202,10 +1125,6 @@ async fn a_listing_pages_over_two_null_entries() {
     assert!(whole.iter().all(|(_, v, _, _)| v != &numbered), "{whole:?}");
 }
 
-/// Two live null generations of a key that share their extents (the old
-/// Worker's fallback), retired together by a Suspended PUT and by a
-/// delete of `versionId=null`: the shared extents leave service, with
-/// GC rows and their outbox cancelled.
 #[tokio::test(flavor = "current_thread")]
 async fn retiring_two_null_versions_collects_their_shared_extents() {
     use velmora_bridge::ports::SqlValue;
@@ -1282,7 +1201,6 @@ async fn retiring_two_null_versions_collects_their_shared_extents() {
     }
 }
 
-/// The ids of the tombstone records in the safety store, in id order.
 fn tombstone_ids(rig: &Rig) -> Vec<GenerationId> {
     let prefix = format!("{}del/", rig.bridge.cfg.records.root());
     let mut ids: Vec<GenerationId> = rig
@@ -1297,10 +1215,6 @@ fn tombstone_ids(rig: &Rig) -> Vec<GenerationId> {
     ids
 }
 
-/// A refused delete's record stays, and a replay of it into the bucket,
-/// which has versioning now, is at most a delete marker over the kept
-/// version: the version stays readable by id, and removing the marker
-/// brings the object back.
 async fn a_kept_record_replays_as_a_marker(rig: &Rig, signer: &Signer, b: &Bucket, key: &str) {
     let ids = tombstone_ids(rig);
     assert_eq!(ids.len(), 1, "the refused delete's record stays");
@@ -1332,9 +1246,6 @@ async fn a_kept_record_replays_as_a_marker(rig: &Rig, signer: &Signer, b: &Bucke
     assert_eq!(back.body, kept.body);
 }
 
-/// A DeleteObject that read the bucket unconfigured, refused because
-/// versioning was configured before its batch: nothing is deleted, and
-/// its tombstone record stays, as for every delete that was not done.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_unversioned_delete_keeps_its_record() {
     let rig = rig_selected();
@@ -1348,7 +1259,6 @@ async fn a_refused_unversioned_delete_keeps_its_record() {
     a_kept_record_replays_as_a_marker(&rig, &signer, &b, "k").await;
 }
 
-/// The same for a conditional DeleteObject, answered NotImplemented.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_conditional_delete_keeps_its_record() {
     let rig = rig_selected();
@@ -1375,14 +1285,11 @@ async fn a_refused_conditional_delete_keeps_its_record() {
     a_kept_record_replays_as_a_marker(&rig, &signer, &b, "k").await;
 }
 
-/// The same for DeleteObjects: its chunk batch is refused, then each key
-/// on its own, and the record of each stays.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_unversioned_delete_objects_keeps_its_records() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "a", b"one").await;
-    // The chunk reads the heads of its keys after the status.
     enable_before(&rig, &b, "LEFT JOIN key_floors f ON f.bucket_id");
     let resp = delete_objects(&rig, &signer, &delete_body(&[("a", None)])).await;
     resp.expect(200);
@@ -1392,9 +1299,6 @@ async fn a_refused_unversioned_delete_objects_keeps_its_records() {
     a_kept_record_replays_as_a_marker(&rig, &signer, &b, "a").await;
 }
 
-/// Replaying the same records twice, in id order, leaves the same
-/// listing: a kept record of a refused delete, a marker, a newer version,
-/// and an older tombstone that changes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn replaying_the_same_records_twice_lists_the_same() {
     let rig = rig_selected();
@@ -1433,23 +1337,16 @@ async fn replaying_the_same_records_twice_lists_the_same() {
         listings.push(listed(&list(&rig, &signer, &[]).await));
     }
     assert_eq!(listings[0], listings[1]);
-    // `k`: the kept record's marker over the null version; `j`: its
-    // newer version over its marker over its null version.
     let markers: Vec<_> = listings[0].iter().filter(|e| e.3).collect();
     assert_eq!(markers.len(), 2, "{:?}", listings[0]);
     assert_eq!(get(&rig, &signer, "j", &[]).await.body, b"jay two");
 }
 
-/// A replay of a tombstone that a concurrent retry of the same page puts
-/// between this replay's check of the id and its batch: the batch itself
-/// refuses (`GUARD_NEWER_LISTED`, same id), a no-op and not an error.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replayed_marker_put_meanwhile_is_refused_in_the_batch() {
     let (rig, b, signer) = enabled_rig().await;
     let v = version(&put(&rig, &signer, "k", b"one").await);
     let marker = velmora_bridge::recovery::id_after(rig.now().plus_ms(5), None, [9; 8]);
-    // After the check of the id (no generation has it yet), before the
-    // read of the newest listed entry and the batch.
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         "SELECT max(id) FROM generations WHERE bucket_id",
         0,
@@ -1484,9 +1381,6 @@ async fn a_replayed_marker_put_meanwhile_is_refused_in_the_batch() {
     );
 }
 
-/// A copy of the current source names the version it copied: its id, or
-/// `null` for a version from before versioning, and nothing on a bucket
-/// that never had versioning configured.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_of_the_current_source_names_its_version() {
     async fn copy(rig: &Rig, signer: &Signer, from: &str) -> Resp {
@@ -1531,8 +1425,6 @@ async fn a_copy_of_the_current_source_names_its_version() {
     );
 }
 
-/// An entry of DeleteObjects that names a version and fails says which
-/// version it asked for.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_version_entry_names_its_version() {
     let (rig, _, signer) = enabled_rig().await;
@@ -1554,16 +1446,12 @@ async fn a_failed_version_entry_names_its_version() {
     );
 }
 
-/// A NUL in a bound of ListObjectVersions names no stored key (none has
-/// one), as in ListObjects: nothing under such a prefix, and the keys
-/// after such a marker.
 #[tokio::test(flavor = "current_thread")]
 async fn a_nul_in_a_listing_bound_names_no_key() {
     let (rig, _, signer) = enabled_rig().await;
     put(&rig, &signer, "a", b"x").await;
     put(&rig, &signer, "b", b"y").await;
-    // Echoed in the document, a NUL needs `encoding-type=url`; without it
-    // the answer is `InvalidArgument`, not a catalogue error.
+    // Echoed in the document, a NUL needs `encoding-type=url`.
     let plain = rig
         .call(
             &signer,
@@ -1597,8 +1485,6 @@ async fn a_nul_in_a_listing_bound_names_no_key() {
     assert_eq!(keys(&page), ["b"]);
 }
 
-/// Catalogue overload during the scan of a page answers SlowDown, as it
-/// does during the lookup of its marker.
 #[tokio::test(flavor = "current_thread")]
 async fn an_overloaded_version_scan_answers_slow_down() {
     let (rig, _, signer) = enabled_rig().await;
@@ -1623,9 +1509,6 @@ async fn an_overloaded_version_scan_answers_slow_down() {
     assert_eq!(resp.code(), "SlowDown");
 }
 
-/// A write that reserved an id below a delete marker and never published
-/// does not keep the bucket once the marker is removed: storing the
-/// marker's tombstone settled the floor that write raised.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_write_below_a_removed_marker_does_not_keep_the_bucket() {
     let (rig, bucket, signer) = enabled_rig().await;

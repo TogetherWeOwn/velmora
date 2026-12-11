@@ -1,7 +1,3 @@
-//! UploadPart above one extent: the part is stored in slices, the object
-//! reads back whole, and nothing of a part that was refused, replaced,
-//! aborted or lost is left behind.
-
 mod intent_support;
 mod service_support;
 
@@ -13,7 +9,6 @@ const SLICE_8M: usize = 8 * MIB;
 const KEY: &str = "big";
 const DAY_MS: i64 = 25 * HOUR_MS;
 
-/// Production body limit with an explicit 8 MiB slice size.
 fn big_rig() -> Rig {
     let mut cfg = config(Vec::new());
     cfg.max_put_bytes = 99 * MIB as u64;
@@ -21,8 +16,6 @@ fn big_rig() -> Rig {
     rig_with_selected(NoNntp, cfg)
 }
 
-/// A body whose slices all differ: the seed picks the byte of the
-/// pattern with the longest period.
 fn body(seed: u8, len: usize) -> Vec<u8> {
     pattern(4 * seed + 3, len)
 }
@@ -59,7 +52,6 @@ async fn send_part(rig: &Rig, signer: &Signer, id: &str, n: u16, bytes: &[u8]) -
         .await
 }
 
-/// Uploads a part and returns its ETag, which is the MD5 of its body.
 async fn part(rig: &Rig, signer: &Signer, id: &str, n: u16, bytes: &[u8]) -> String {
     let sent = send_part(rig, signer, id, n, bytes).await;
     assert_eq!(sent.status, 200, "part {n}: {}", sent.text());
@@ -123,7 +115,6 @@ fn multipart_etag(parts: &[Vec<u8>]) -> String {
     format!("\"{:x}-{}\"", md5::compute(&md5s), parts.len())
 }
 
-/// How many extents a part of `len` bytes is stored in.
 fn pieces(len: usize, extent: usize, slice: usize) -> usize {
     if len <= extent {
         1
@@ -132,7 +123,6 @@ fn pieces(len: usize, extent: usize, slice: usize) -> usize {
     }
 }
 
-/// Extents of parts of open uploads, in part and body order.
 fn staged(rig: &Rig) -> Vec<String> {
     column(
         rig,
@@ -142,12 +132,10 @@ fn staged(rig: &Rig) -> Vec<String> {
     )
 }
 
-/// Extents with garbage-collection rows.
 fn in_gc(rig: &Rig) -> Vec<String> {
     column(rig, "SELECT DISTINCT extent_id FROM gc ORDER BY extent_id")
 }
 
-/// Runs garbage collection with everything in it due.
 async fn collect(rig: &Rig) {
     rig.bridge.clock.advance_secs(7 * 86_400);
     assert_eq!(
@@ -160,10 +148,6 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort();
     v
 }
-
-// ---------------------------------------------------------------------------
-// Production sizes
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
@@ -183,8 +167,6 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
     let len = 96 * MIB as u64;
     let started = Rc::new(Cell::new(0));
     let all_reading = Rc::new(Notify::new());
-    // Let each request reach its first body read, then keep it there so
-    // all eight must hold their admission charges at the same time.
     let uploads = (1..=8).map(|number| {
         let mut req = part_req(&rig, &signer, &id, number, b"", Mode::Unsigned);
         req.set_header("content-length", &len.to_string());
@@ -213,7 +195,6 @@ async fn eight_96_mib_parts_can_read_their_bodies_in_one_isolate() {
         })
     });
     let mut uploads: FuturesUnordered<_> = uploads.collect();
-    // PostgreSQL lookups and intent writes can yield before body polling.
     tokio::select! {
         response = uploads.next() => {
             let response = response.expect("one of the uploads responded");
@@ -244,7 +225,6 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
 
-    // 95 MiB first, and what the request was charged for its window.
     let lens = [
         95 * MIB,
         5 * MIB,
@@ -283,11 +263,9 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     assert!(intents(&rig).is_empty(), "every part took its intents");
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
     assert!(records(&rig).is_empty(), "no record before Complete");
-    // One stamp per part above one extent.
     assert_eq!(stamps(&rig).len(), 3);
     assert!(rig.bridge.jobs.inner.take().is_empty(), "nothing is posted");
 
-    // ListParts gives the size and the ETag of the whole part.
     let listed = rig
         .call(
             &signer,
@@ -334,7 +312,6 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     assert_eq!(records(&rig), [generation.id.as_str().to_string()]);
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
     assert!(in_gc(&rig).is_empty());
-    // One posting job per extent, and every row marked as sent.
     assert_eq!(rig.bridge.jobs.inner.take().len(), extents.len());
     assert_eq!(
         rig.count("outbox WHERE sent_at = next_at"),
@@ -353,8 +330,6 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     assert_eq!(sha256(&read.body), sha256(&whole));
     drop(read);
 
-    // Ranges over the boundary of two slices, of two parts, of a large
-    // part and a small one, and to the end.
     let p1 = lens[0];
     let p3 = lens[0] + lens[1];
     let p5 = p3 + lens[2] + lens[3];
@@ -374,9 +349,6 @@ async fn parts_of_64_and_95_mib_among_small_ones_read_back() {
     }
 }
 
-/// A queue that refuses the posting jobs of a Complete: the upload is
-/// completed all the same, and no row keeps a mark, so the next
-/// dispatcher run sends every job.
 #[tokio::test(flavor = "current_thread")]
 async fn a_complete_whose_send_is_refused_leaves_its_rows_unmarked() {
     let rig = big_rig();
@@ -406,7 +378,6 @@ async fn the_limit_of_a_part_is_that_of_a_put_and_one_extent_is_stored_as_before
     let (_, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
 
-    // One byte above the limit is refused from the headers alone.
     for mode in MODES {
         let req = declared_req_at(
             &rig,
@@ -423,9 +394,6 @@ async fn the_limit_of_a_part_is_that_of_a_put_and_one_extent_is_stored_as_before
     assert_eq!(rig.count("write_intents"), 0);
     assert!(blobs(&rig).is_empty() && staged(&rig).is_empty());
 
-    // A part of exactly one extent takes the path it always took: no
-    // statement of the request names `write_intents`, and no stamp is
-    // raised.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("write_intents", 0));
     let one = body(1, 16 * MIB);
     part(&rig, &signer, &id, 1, &one).await;
@@ -433,10 +401,8 @@ async fn the_limit_of_a_part_is_that_of_a_put_and_one_extent_is_stored_as_before
     assert_eq!(staged(&rig).len(), 1);
     assert_eq!(rig.count("upload_part_extents"), 0);
     assert!(stamps(&rig).is_empty());
-    // Sealed and stored while it arrives: charged for a window of it.
     assert_eq!(rig.bridge.budget.peak(), ingress::STREAM_CHARGE_BYTES);
 
-    // Where no body is sliced, a part stays at one extent.
     let mut cfg = config(Vec::new());
     cfg.intent_sweep = true;
     let rig = rig_with_selected(NoNntp, cfg);
@@ -475,12 +441,10 @@ async fn an_object_of_sliced_parts_comes_back_after_the_catalogue_is_lost() {
     let digest = sha256(&whole);
     let etag = multipart_etag(&parts);
 
-    // A second upload is still open, with a sliced part.
     let open = create(&rig, &signer, KEY).await;
     part(&rig, &signer, &open, 1, &body(5, 17 * MIB)).await;
     let all = blobs(&rig);
 
-    // The catalogue is lost and replayed from the recovery records.
     sql(
         &rig,
         "DELETE FROM upload_part_extents; DELETE FROM upload_parts; DELETE FROM uploads; \
@@ -502,8 +466,6 @@ async fn an_object_of_sliced_parts_comes_back_after_the_catalogue_is_lost() {
     got.expect(206);
     assert!(got.body == whole[first..=first + 20]);
     assert!(broken(&rig).is_empty());
-    // The open upload is not in any record: it is gone, and its part
-    // has to be sent again. Its blobs stay where they are.
     send_part(&rig, &signer, &open, 2, b"x")
         .await
         .expect_error(404, "NoSuchUpload");
@@ -523,8 +485,6 @@ async fn a_range_of_an_object_of_sliced_parts_is_copied_into_a_part() {
     complete(&rig, &signer, &id, &etags).await.expect(200);
     let whole = parts.concat();
 
-    // Over two slices of the first part, over the boundary of the two
-    // parts, and the tail.
     let spans = [
         (SLICE_8M - 3 * MIB, SLICE_8M + 3 * MIB - 1),
         (20 * MIB - 4 * MIB, 20 * MIB + 9 * MIB),
@@ -554,7 +514,6 @@ async fn a_range_of_an_object_of_sliced_parts_is_copied_into_a_part() {
         assert_eq!(etag, md5_etag(&whole[first..=last]));
         copied.push(etag);
     }
-    // A copied part stays at one extent.
     let r = rig
         .call(
             &signer,
@@ -598,11 +557,6 @@ async fn a_range_of_an_object_of_sliced_parts_is_copied_into_a_part() {
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// The same path with small limits
-// ---------------------------------------------------------------------------
-
-/// A small rig with one open upload.
 struct Setup {
     rig: Rig,
     signer: Signer,
@@ -626,7 +580,6 @@ impl Setup {
         part(&self.rig, &self.signer, &self.id, n, bytes).await
     }
 
-    /// An UploadPart of part 1, not yet started.
     fn start(&self, bytes: &[u8]) -> Running<'static, Resp> {
         let req = part_req(&self.rig, &self.signer, &self.id, 1, bytes, Mode::Literal);
         start(&self.rig, req)
@@ -644,7 +597,6 @@ impl Setup {
             .clone()
     }
 
-    /// Runs the sweep until a tick finds nothing to do.
     async fn sweep_out(&self) {
         for _ in 0..4 {
             if sweep_tick(&self.rig).await == 0 {
@@ -686,7 +638,6 @@ async fn every_mode_and_every_cut_of_a_part_reads_back() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_part_sent_again_replaces_every_slice_of_the_earlier_one() {
     let s = setup().await;
-    // Five slices, two, one extent, three: each replaces the one before.
     let lens = [5 * SLICE, 2 * SLICE - 1, EXTENT, 3 * SLICE];
     let mut replaced: Vec<String> = Vec::new();
     let mut last = Vec::new();
@@ -702,24 +653,19 @@ async fn a_part_sent_again_replaces_every_slice_of_the_earlier_one() {
             now.len() - 1,
             "{len}"
         );
-        // What was replaced is in garbage collection, and nothing else.
         assert_eq!(in_gc(&s.rig), sorted(replaced.clone()), "{len}");
         assert_eq!(s.rig.count("upload_parts"), 1);
         last = bytes;
     }
-    // A second part, so that the first is checked against its size.
     let tail = body(9, 2 * SLICE + 1);
     let etags = [md5_etag(&last), s.part(2, &tail).await];
     // Part 1 is below the smallest part S3 allows before the last.
     s.complete(&etags).await.expect_error(400, "EntityTooSmall");
     s.complete(&etags[..1]).await.expect(200);
     assert!(s.read().await == last);
-    // The part that was not listed went to garbage collection too.
     assert_eq!(in_gc(&s.rig).len(), replaced.len() + 3);
     assert!(broken(&s.rig).is_empty() && intents(&s.rig).is_empty());
 
-    // Garbage collection deletes what was replaced and nothing of the
-    // object.
     collect(&s.rig).await;
     assert_eq!(blobs(&s.rig).len(), 3);
     assert!(s.read().await == last);
@@ -760,7 +706,6 @@ async fn abort_sends_every_slice_to_garbage_collection() {
 }
 
 impl Setup {
-    /// A part sent to the upload after it was closed.
     async fn part_refused(&self) {
         let before = (blobs(&self.rig), staged(&self.rig));
         send_part(&self.rig, &self.signer, &self.id, 1, &body(8, 3 * SLICE))
@@ -776,8 +721,6 @@ async fn slices_in_service_are_kept_while_the_upload_is_open() {
     let s = setup().await;
     s.part(1, &body(1, 3 * SLICE)).await;
     let ids = staged(&s.rig);
-    // Rows as a wrong collection would leave them: due, for extents of
-    // an open upload. Neither the blob nor the key goes.
     for id in &ids {
         sql(
             &s.rig,
@@ -789,9 +732,6 @@ async fn slices_in_service_are_kept_while_the_upload_is_open() {
     }
     collect(&s.rig).await;
     assert_eq!(blobs(&s.rig).len(), 3);
-    // The triggers refuse a shred of a slice after the first as well;
-    // the same for the article rows of a slice whose plan is not
-    // packed, and for the plan of one whose plan is.
     let db = &s.rig.bridge.catalog.sql.inner;
     let run = |q: String| db.fixture_script(&q);
     let refused = |q: &str| {
@@ -818,7 +758,6 @@ async fn slices_in_service_are_kept_while_the_upload_is_open() {
             "UPDATE extents SET plan = {blob} WHERE id = '{id}'"
         ))
         .unwrap();
-        // Packed: the rows are a copy and may go; the plan stays.
         run(rows).unwrap();
         refused(&format!("UPDATE extents SET plan = NULL WHERE id = '{id}'"));
     }
@@ -848,8 +787,6 @@ async fn an_upload_never_holds_more_extents_than_one_object_may_have() {
     cfg.max_object_extents = 5;
     let s = setup_with(cfg).await;
 
-    // A part of several extents that would take the upload past the
-    // limit is refused before anything of it is stored.
     let refused = |r: Resp| {
         r.expect_error(400, "EntityTooLarge");
         assert!(r.message().contains("more than 5 stored extents"));
@@ -861,22 +798,17 @@ async fn an_upload_never_holds_more_extents_than_one_object_may_have() {
     let first = s.part(1, &three).await;
     refused(send_part(&s.rig, &s.signer, &s.id, 2, &body(3, 3 * SLICE)).await);
     assert_eq!((blobs(&s.rig).len(), staged(&s.rig).len()), (3, 3));
-    // The part being replaced does not count against its replacement.
     let five = body(4, 5 * SLICE);
     let first_of_five = s.part(1, &five).await;
     assert_ne!(first, first_of_five);
 
-    // A part of one extent is not counted when it arrives. Complete
-    // counts everything the upload holds, listed or not.
     let small = body(5, 100);
     s.part(2, &small).await;
     refused(s.complete(std::slice::from_ref(&first_of_five)).await);
-    // Nothing was published and the upload is still open.
     assert!(records(&s.rig).is_empty());
     assert_eq!(s.rig.count("generations"), 0);
     assert_eq!(staged(&s.rig).len(), 6);
 
-    // With the first part in four slices the upload is published.
     let four = body(6, 4 * SLICE);
     let etag = s.part(1, &four).await;
     s.complete(&[etag]).await.expect(200);
@@ -888,25 +820,18 @@ async fn an_upload_never_holds_more_extents_than_one_object_may_have() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Requests that fail, stop, or lose their upload
-// ---------------------------------------------------------------------------
-
 const SLICES: usize = 4;
 
 fn four() -> Vec<u8> {
     body(1, SLICES * SLICE)
 }
 
-/// After a part that did not come through: one sweep, nothing is left
-/// of it, and the upload takes the part again.
 async fn settles(s: &Setup, what: &str) {
     s.rig.trip().disarm();
     s.rig.bridge.clock.advance_ms(DAY_MS);
     s.sweep_out().await;
     assert!(intents(&s.rig).is_empty(), "{what}");
     assert!(broken(&s.rig).is_empty(), "{what}");
-    // Whatever is stored is named by a part or by garbage collection.
     let named = sorted([staged(&s.rig), in_gc(&s.rig)].concat());
     assert_eq!(orphans(&s.rig).len(), 0, "{what}");
     assert_eq!(blobs(&s.rig).len(), named.len(), "{what}");
@@ -927,7 +852,6 @@ async fn a_part_that_stops_at_any_call_leaves_nothing_broken() {
             let ran = run_until(&s.rig, s.start(&four()), n, trip).await;
             let reached = s.rig.trip().tripped();
             s.rig.trip().disarm();
-            // A stalled request is dropped here: its handler was killed.
             let answered = ran.done().map(|r| r.status);
             if !reached {
                 assert_eq!(answered, Some(200));
@@ -936,7 +860,6 @@ async fn a_part_that_stops_at_any_call_leaves_nothing_broken() {
             }
             let what = format!("{trip:?} at call {n}");
             if answered == Some(200) {
-                // Acknowledged: the part is whole.
                 assert_eq!(staged(&s.rig).len(), SLICES, "{what}");
                 assert!(intents(&s.rig).is_empty(), "{what}");
             }
@@ -961,7 +884,6 @@ async fn a_part_killed_after_slice_k_is_swept_after_the_grace_period() {
         assert_eq!(orphans(&s.rig).len(), k);
         assert!(staged(&s.rig).is_empty());
 
-        // Not before the grace period is over.
         s.rig.bridge.clock.advance_ms(24 * HOUR_MS);
         assert_eq!(sweep_tick(&s.rig).await, 0);
         assert_eq!(orphans(&s.rig).len(), k);
@@ -979,7 +901,6 @@ async fn a_part_whose_upload_closes_under_it_is_refused_and_swept() {
         let s = setup().await;
         let small = body(5, 10);
         let etag = s.part(2, &small).await;
-        // All four slices are stored; the part is not yet committed.
         let fut = step_to(&s.rig, s.start(&four()), |rig| {
             blobs(rig).len() == 1 + SLICES
         })
@@ -1007,7 +928,6 @@ async fn a_part_whose_upload_closes_under_it_is_refused_and_swept() {
             abort(&s.rig, &s.signer, &s.id).await.expect(204);
         }
         resume(&s.rig, fut).await.expect_error(404, "NoSuchUpload");
-        // The rows are given up: the sweep need not wait a day.
         assert_eq!(states(&s.rig), [("abandoned".to_string(), SLICES)]);
         assert_eq!(orphans(&s.rig).len(), SLICES);
         assert_eq!(sweep_tick(&s.rig).await, 1);
@@ -1022,7 +942,6 @@ async fn a_part_whose_upload_closes_under_it_is_refused_and_swept() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_part_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
     let s = setup().await;
-    // The declared digest is that of another body.
     let bytes = four();
     let mut req = part_req(
         &s.rig,
@@ -1062,8 +981,6 @@ async fn a_bad_r2_receipt_cannot_publish_or_acknowledge_a_part() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_part_whose_commit_fails_is_swept_and_can_be_sent_again() {
     let s = setup().await;
-    // Two slices are stored; the next batch of the request is the one
-    // that stores the part.
     let fut = step_to(&s.rig, s.start(&four()), |rig| blobs(rig).len() == 2)
         .await
         .stalled();
@@ -1091,12 +1008,10 @@ async fn a_part_without_its_stamp_is_not_acknowledged_and_is_replaced_by_the_ret
         .await
         .expect_error(503, "SlowDown");
     *s.rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
-    // The part is committed all the same; its rows are gone.
     let first = staged(&s.rig);
     assert_eq!(first.len(), SLICES);
     assert!(intents(&s.rig).is_empty() && stamps(&s.rig).is_empty());
 
-    // The client sends it again.
     let etag = s.part(1, &bytes).await;
     assert_eq!(stamps(&s.rig).len(), 1);
     assert_eq!(in_gc(&s.rig), sorted(first));
@@ -1113,7 +1028,6 @@ async fn complete_publishes_a_sliced_part_only_with_a_raised_stamp() {
     send_part(&s.rig, &s.signer, &s.id, 1, &bytes)
         .await
         .expect_error(503, "SlowDown");
-    // The client does not send the part again: it is in ListParts.
     let etag = md5_etag(&bytes);
     s.complete(std::slice::from_ref(&etag))
         .await
@@ -1162,8 +1076,6 @@ async fn the_sweep_first_then_the_commit_stores_no_part() {
         .await
         .stalled();
     s.rig.trip().disarm();
-    // The request hangs for more than a day and the sweep takes its
-    // rows and its slices.
     let write = intents(&s.rig)[0].write.clone();
     sql(
         &s.rig,
@@ -1175,7 +1087,6 @@ async fn the_sweep_first_then_the_commit_stores_no_part() {
     assert_eq!(sweep_tick(&s.rig).await, 1);
     assert!(blobs(&s.rig).is_empty() && intents(&s.rig).is_empty());
 
-    // Its commit then finds no row of its own, and names no blob.
     let r = resume(&s.rig, fut).await;
     r.expect_error(503, "SlowDown");
     assert!(staged(&s.rig).is_empty());
@@ -1186,8 +1097,6 @@ async fn the_sweep_first_then_the_commit_stores_no_part() {
 #[tokio::test(flavor = "current_thread")]
 async fn under_a_replay_no_part_is_stored() {
     let s = setup().await;
-    // The replay starts after the request passed the gate, with two
-    // slices stored.
     let fut = step_to(&s.rig, s.start(&four()), |rig| blobs(rig).len() == 2)
         .await
         .stalled();
@@ -1202,9 +1111,6 @@ async fn under_a_replay_no_part_is_stored() {
     assert_eq!(s.rig.count("extents"), 0);
 }
 
-/// The catalogue is taken back to a point inside an UploadPart that
-/// was acknowledged later. The stamp of the part says so: the sweep
-/// refuses, the gate closes, and the slices stay.
 #[tokio::test(flavor = "current_thread")]
 async fn a_catalogue_restored_into_a_part_keeps_its_slices() {
     let s = setup().await;
@@ -1239,8 +1145,6 @@ async fn a_catalogue_restored_into_a_part_keeps_its_slices() {
     assert_eq!(part.len(), SLICES);
 }
 
-/// Stages synthetic extents through the normal catalogue schema. Only
-/// their metadata is synthetic, so no test allocates TiB of plaintext.
 async fn stage_large_upload(
     rig: &Rig,
     bucket: &Bucket,
@@ -1446,8 +1350,6 @@ async fn completes_five_tib_with_the_same_order_in_recovery_and_catalogue() {
         }
     }
     assert_eq!(complete(&rig, &signer, &id, &etags).await.body, done.body);
-    // Model the replay boundary after its bounded reads have populated
-    // staged extents. The publication inputs come from the sealed notes.
     sql(
         &rig,
         "DELETE FROM upload_parts; DELETE FROM uploads; DELETE FROM outbox;
@@ -1484,8 +1386,6 @@ async fn a_failed_segment_never_publishes_and_retry_recovers_the_actual_bytes() 
     let (bucket, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, KEY).await;
     stage_large_upload(&rig, &bucket, &id, 128, [39, 41]).await;
-    // Replace part 1 with real data. The other staged parts force the
-    // paged route, but the client only asks to publish part 1.
     let actual = body(5, 17 * MIB);
     let etags = [part(&rig, &signer, &id, 1, &actual).await];
     let layout = &rig.bridge.cfg.records;
@@ -1647,7 +1547,6 @@ fn deferred() -> config::BridgeConfig {
     cfg
 }
 
-/// With the intent sweep on, every part still raises.
 #[tokio::test(flavor = "current_thread")]
 async fn deferral_does_not_apply_while_the_intent_sweep_is_on() {
     let mut cfg = deferred();
@@ -1657,8 +1556,6 @@ async fn deferral_does_not_apply_while_the_intent_sweep_is_on() {
     assert_eq!(stamps(&s.rig).len(), 1);
 }
 
-/// With `GC_MODE` collecting, a replaced part could be deleted before
-/// any raise covers its replacement, so every part still raises.
 #[tokio::test(flavor = "current_thread")]
 async fn deferral_does_not_apply_while_collection_is_on() {
     let mut cfg = deferred();
@@ -1670,15 +1567,11 @@ async fn deferral_does_not_apply_while_collection_is_on() {
     assert_eq!(stamps(&s.rig).len(), 2);
 }
 
-/// `DEFER_PART_STAMPS`: the parts raise no stamp, the completion raises
-/// one, and the object reads back.
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_parts_share_the_stamp_of_their_completion() {
     let s = setup_with(deferred()).await;
     let first = four();
     let etag = s.part(1, &first).await;
-    // A second part, left out of the completion: the minimum part size
-    // keeps a small test to one listed part.
     s.part(2, &body(2, 3 * SLICE + 1)).await;
     assert!(intents(&s.rig).is_empty(), "every part took its intents");
     assert!(stamps(&s.rig).is_empty(), "no part raised a stamp");
@@ -1688,8 +1581,6 @@ async fn deferred_parts_share_the_stamp_of_their_completion() {
     assert!(broken(&s.rig).is_empty());
 }
 
-/// Deferred, a part is acknowledged while the stamp cannot be raised;
-/// its completion still waits for one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deferred_part_is_acknowledged_and_its_completion_waits_for_the_stamp() {
     let s = setup_with(deferred()).await;
@@ -1709,9 +1600,6 @@ async fn a_deferred_part_is_acknowledged_and_its_completion_waits_for_the_stamp(
     assert!(broken(&s.rig).is_empty());
 }
 
-/// Deferred, a catalogue restored to before an acknowledged part has no
-/// row of it: the completion that names it fails, nothing is published,
-/// and the client's new upload of the same bytes reads back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_before_a_deferred_part_fails_its_completion() {
     let s = setup_with(deferred()).await;

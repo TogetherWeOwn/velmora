@@ -19,15 +19,10 @@ workers_dev = true
 MAIL_ALERTS_ENABLED = "off"
 # Sender: any address on a zone of this account with Email Routing enabled.
 ALERT_FROM = "alerts@<zone with email routing>"
-# Optional thresholds (seconds unless named otherwise); defaults in src/checks.js:
-#   POST_STALL_SECS (1800), VERIFY_BACKLOG_ALERT_SECS (43200),
-#   PROVIDER_COOLDOWN_ALERT_SECS (900), DLQ_ALERT_MIN (1 message an hour),
-#   EXPORT_MAX_AGE_SECS (93600), FAILING_ATTEMPTS (3), DAILY_EMAIL_CAP (30 alert emails a day)
 
 [[send_email]]
 name = "ALERT_EMAIL"
 
-# Own state: dedupe, rate limits, digest. Apply migrations/ to it.
 [[d1_databases]]
 binding = "STATE"
 database_name = "velmora-alerts"
@@ -39,12 +34,10 @@ migrations_dir = "migrations"
 binding = "CATALOG_PG_R"
 id = "<read Hyperdrive config ID>"
 
-# The catalogue export bucket, listed once an hour. Optional.
 [[r2_buckets]]
 binding = "EXPORTS"
 bucket_name = "velmora-catalog-export"
 
-# The S3 Worker's dead-letter queue. Nothing else consumes it.
 [[queues.consumers]]
 queue = "velmora-dlq"
 max_batch_size = 100
@@ -55,7 +48,6 @@ max_retries = 100
 retry_delay = 300
 
 [triggers]
-# Checks every 5 minutes; the digest daily at 07:30 UTC (DIGEST_CRON).
 crons = ["*/5 * * * *", "30 7 * * *"]
 
 [observability]

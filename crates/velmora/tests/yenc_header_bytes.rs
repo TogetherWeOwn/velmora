@@ -1,31 +1,3 @@
-//! Acceptance tests: valid ASCII yEnc control fields in the `=ybegin`
-//! header must be read without requiring the `name=` filename suffix to
-//! be valid UTF-8.
-//!
-//! Contract under test (for the Builder):
-//! - Decoder entry point: `velmora::yenc::decode_to` (single-part and
-//!   multi-part paths).
-//! - An otherwise valid article whose filename carries legacy
-//!   Latin-1/CP1252 bytes (or other invalid-UTF-8 byte sequences) decodes
-//!   to the exact expected payload. The ASCII control fields before
-//!   `name=` (`line=`, `size=`, and for multipart `part=`/`total=`) keep
-//!   their meaning.
-//! - The filename is the last field on the `=ybegin` line: bytes after
-//!   `name=` are filename bytes only and must never be reinterpreted as
-//!   new control tags (`size=`, `part=`, …), even when they contain
-//!   tag-looking ASCII after a non-UTF-8 byte.
-//! - Nothing else loosens: malformed or wrong numeric header fields,
-//!   destination bounds, checksum mismatches, and the strict
-//!   malformed-trailer-size behaviour are all preserved when the
-//!   filename is non-UTF-8.
-//! - Filenames are not transcoded or rewritten by these tests; only the
-//!   decoded payload is asserted, so no display/encoding policy is pinned.
-//!
-//! Each article is produced by the crate's own encoder and then mutated
-//! only in the `name=` bytes of the `=ybegin` line (except the rejection
-//! controls, which additionally mutate exactly the field named by the
-//! test), so header/ypart/trailer sizes and CRCs stay self-consistent.
-
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Error;
 
@@ -36,8 +8,6 @@ fn single(payload: &[u8]) -> Vec<u8> {
 }
 
 fn multipart(payload: &[u8]) -> Vec<u8> {
-    // Part 1 of 2 covering the first `payload.len()` bytes of a file twice
-    // that size, so the =ypart range is consistent with the payload.
     let len = payload.len() as u64;
     let mut article = Vec::new();
     let params = SegmentParams {
@@ -52,8 +22,6 @@ fn multipart(payload: &[u8]) -> Vec<u8> {
     article
 }
 
-/// Replace only the filename bytes after `name=` on the `=ybegin` line
-/// (up to the line's `\r`). Every other byte of the article is untouched.
 fn with_name_bytes(article: &[u8], name: &[u8]) -> Vec<u8> {
     assert!(
         !name.contains(&b'\r') && !name.contains(&b'\n'),
@@ -77,7 +45,6 @@ fn with_name_bytes(article: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Replace the `=ybegin … size=` value (the header size, not the trailer).
 fn with_header_size(article: &[u8], size: &str) -> Vec<u8> {
     let needle = b"=ybegin";
     let begin = article
@@ -118,33 +85,21 @@ fn assert_rejected(article: &[u8], payload_len: usize, label: &str) {
     }
 }
 
-/// Filename byte sequences that are not valid UTF-8 but occur in legacy
-/// postings. Each must decode exactly like the ASCII control.
 const NON_UTF8_NAMES: &[(&str, &[u8])] = &[
-    // Latin-1 ö (0xF6) — the motivating example.
     ("latin-1 o-umlaut", b"Bj\xf6rk.flac"),
-    // Latin-1 é (0xE9) and ü (0xFC).
     ("latin-1 e-acute", b"caf\xe9.flac"),
     ("latin-1 u-umlaut", b"\xfcber.flac"),
-    // CP1252-only bytes: € (0x80) and curly quotes (0x93/0x94), which are
-    // bare continuation bytes in UTF-8 terms.
     ("cp1252 euro sign", b"price \x805.flac"),
     ("cp1252 curly quotes", b"\x93song\x94.flac"),
-    // Bytes that are never valid UTF-8 anywhere.
     ("0xff 0xfe", b"\xff\xfetrack.flac"),
-    // Truncated UTF-8: lead byte at end of name, and lead byte followed by
-    // a non-continuation byte.
     ("truncated utf-8 lead at end", b"track\xc3"),
     ("invalid utf-8 continuation", b"track\xc3(.flac"),
-    // Overlong / lone continuation runs.
     ("lone continuations", b"\x80\x80\x80.flac"),
 ];
 
 #[test]
 fn ascii_and_utf8_names_still_decode() {
     let payload = b"hello";
-    // Positive controls: plain ASCII and valid UTF-8 (ö as 0xC3 0xB6)
-    // names already work and must keep working.
     assert_decodes_to(&single(payload), payload, "ascii name control");
     let utf8 = with_name_bytes(&single(payload), "Björk.flac".as_bytes());
     assert_decodes_to(&utf8, payload, "valid utf-8 name control");
@@ -176,7 +131,6 @@ fn single_part_non_utf8_names_decode_to_payload() {
 
 #[test]
 fn tiny_single_byte_article_with_latin1_name_decodes() {
-    // The smallest motivating case: size=1 followed by a Latin-1 name.
     let payload = b"X";
     let article = with_name_bytes(&single(payload), b"Bj\xf6rk.flac");
     assert_decodes_to(&article, payload, "size=1 latin-1 name");
@@ -199,16 +153,10 @@ fn multipart_non_utf8_name_decodes_to_payload() {
 fn tag_looking_bytes_inside_filename_are_not_control_fields() {
     let payload = b"hello";
     let good = single(payload);
-    // Everything after name= is filename, even ASCII that looks like a
-    // control tag after a non-UTF-8 byte. The real size=5 before name=
-    // must win over the size=999 inside the filename.
     let article = with_name_bytes(&good, b"Bj\xf6rk size=999 part=9 total=9 line=1.flac");
     assert_decodes_to(&article, payload, "tag-looking filename after space");
-    // Same without a separating space.
     let article = with_name_bytes(&good, b"\xf6size=999.flac");
     assert_decodes_to(&article, payload, "tag-looking filename no space");
-    // A filename containing =ypart text must not turn a single-part
-    // article into a multipart one.
     let article = with_name_bytes(&good, b"\xf6 =ypart begin=1 end=999.flac");
     assert_decodes_to(&article, payload, "ypart-looking filename");
 }
@@ -223,8 +171,6 @@ fn malformed_header_sizes_stay_rejected_with_non_utf8_name() {
         ("negative", "-1"),
         ("overflow", "999999999999999999999999999999999999999"),
     ] {
-        // ASCII-name control and Latin-1-name variant must both reject:
-        // tolerating non-UTF-8 filenames must not soften numeric parsing.
         let ascii = with_header_size(&single(payload), size);
         assert_rejected(&ascii, payload.len(), &format!("ascii size {label}"));
         let latin1 = with_name_bytes(&ascii, b"Bj\xf6rk.flac");
@@ -249,13 +195,11 @@ fn wrong_but_numeric_header_size_stays_rejected_with_non_utf8_name() {
 fn destination_bounds_stay_enforced_with_non_utf8_name() {
     let payload = b"hello";
     let article = with_name_bytes(&single(payload), b"Bj\xf6rk.flac");
-    // One byte short: must error, never panic or overrun.
     let mut dst = vec![0u8; payload.len() - 1];
     assert!(
         decode_to("header-bytes", &article, &mut dst).is_err(),
         "short destination must be rejected"
     );
-    // Exact fit still decodes.
     let mut dst = vec![0u8; payload.len()];
     let n = decode_to("header-bytes", &article, &mut dst).expect("exact-fit destination decodes");
     assert_eq!(&dst[..n], payload);
@@ -281,9 +225,6 @@ fn crc_mismatch_stays_reported_with_non_utf8_name() {
 
 #[test]
 fn malformed_trailer_size_stays_malformed_with_non_utf8_name() {
-    // The strict malformed-trailer correction must be preserved: a
-    // present-but-invalid =yend size= is Error::Malformed even when the
-    // header filename is non-UTF-8.
     let payload = b"hello";
     let mut article = with_name_bytes(&single(payload), b"Bj\xf6rk.flac");
     let needle = b"=yend size=";

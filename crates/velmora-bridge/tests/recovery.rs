@@ -1,9 +1,3 @@
-//! Catalogue recovery (DESIGN §A.8): the recovery records are written
-//! before a commit, are never deleted, and rebuild the catalogue.
-//!
-//! "Export" here is a copy of every catalogue table inside the same
-//! test database; "loss" deletes every row.
-
 mod service_support;
 
 use serde_json::{json, Value};
@@ -33,10 +27,6 @@ const TABLES: [&str; 14] = [
     "access_keys",
     "buckets",
 ];
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn sql(rig: &Rig, script: &str) {
     rig.bridge.catalog.sql.inner.fixture_script(script).unwrap();
@@ -71,7 +61,6 @@ fn fixture_texts(rig: &Rig, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Copies every table aside (the export).
 fn export(rig: &Rig) {
     for t in TABLES {
         sql(
@@ -81,7 +70,6 @@ fn export(rig: &Rig) {
     }
 }
 
-/// Deletes every catalogue row (the loss).
 fn wipe(rig: &Rig) {
     for t in TABLES {
         sql(rig, &format!("DELETE FROM {t};"));
@@ -91,17 +79,14 @@ fn wipe(rig: &Rig) {
     }
 }
 
-/// Loads the export back. Tables go in parent-first order.
 fn import(rig: &Rig) {
     for t in TABLES.iter().rev() {
-        // The `extents` rows have already written their own references.
         let sqlite = format!("INSERT OR IGNORE INTO {t} SELECT * FROM bak_{t};");
         let pg = format!("INSERT INTO {t} SELECT * FROM bak_{t} ON CONFLICT DO NOTHING;");
         sql(rig, rig.bridge.catalog.sql.inner.fixture(&sqlite, &pg));
     }
 }
 
-/// Everything the catalogue says, for "nothing changed" checks.
 fn dump(rig: &Rig) -> String {
     dump_rows(rig, false)
 }
@@ -109,8 +94,6 @@ fn dump(rig: &Rig) -> String {
 fn dump_rows(rig: &Rig, rebuilt: bool) -> String {
     let mut out = String::new();
     for t in TABLES {
-        // A fresh rebuild allocates new internal identities for the
-        // posting and GC jobs; compare their actual work and state.
         let columns = match (rebuilt, t) {
             (true, "outbox") => {
                 "extent_id, generation_id, stage, attempts, next_at, lease_token, lease_owner, \
@@ -155,7 +138,6 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.damaged = step.damaged;
 }
 
-/// Replays to the end. Returns the summed report and the number of calls.
 async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport, u32) {
     let mut total = ReplayReport::default();
     let mut cursor = Some(ReplayCursor::start(since));
@@ -238,7 +220,6 @@ async fn complete(rig: &Rig, signer: &Signer, key: &str, id: &str, etags: &[Stri
     .await
 }
 
-/// A two-extent object: parts of 5 MiB and 1 KiB.
 async fn multipart(rig: &Rig, signer: &Signer, key: &str, seed: u8) -> Vec<u8> {
     let first = pattern(seed, 5 * MIB);
     let last = pattern(seed.wrapping_add(1), 1024);
@@ -260,8 +241,6 @@ fn records(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// The access key and its grant are not in the recovery records: an
-/// operator issues them again.
 async fn reissue_key(rig: &Rig) -> Signer {
     let bucket = rig
         .bridge
@@ -279,10 +258,6 @@ fn tick(rig: &Rig) {
     rig.bridge.clock.advance_ms(1000);
 }
 
-// ---------------------------------------------------------------------------
-// A record that cannot be written stops the request before the commit
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn manifest_write_failure_commits_nothing() {
     let rig = rig_selected();
@@ -291,42 +266,33 @@ async fn manifest_write_failure_commits_nothing() {
     tick(&rig);
     let upload = create_upload(&rig, &signer, "mp").await;
     let etag = upload_part(&rig, &signer, "mp", &upload, 1, b"part one").await;
-    // A first read stamps the extent's last read time; the reads below
-    // fall within the same hour and write nothing.
     assert_eq!(get(&rig, &signer, "kept").await.expect(200).body, b"kept");
     let before = dump(&rig);
     let records_before = records(&rig);
 
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some("m/".to_string());
 
-    // PUT: the extent blob is stored, the catalogue never hears of it.
     let put = rig.put(&signer, BUCKET, "k", b"payload").await;
     put.expect_error(500, "InternalError");
     assert_eq!(put.header("etag"), None);
     assert!(rig.live(&bucket, "k").await.is_none());
     rig.head(&signer, BUCKET, "k").await.expect(404);
 
-    // An overwrite leaves the old object in place.
     rig.put(&signer, BUCKET, "kept", b"newer")
         .await
         .expect_error(500, "InternalError");
     assert_eq!(get(&rig, &signer, "kept").await.expect(200).body, b"kept");
 
-    // Complete: the upload stays open and nothing is published.
     complete(&rig, &signer, "mp", &upload, std::slice::from_ref(&etag))
         .await
         .expect_error(500, "InternalError");
     assert!(rig.live(&bucket, "mp").await.is_none());
 
-    // DELETE: the object stays.
     delete(&rig, &signer, "kept")
         .await
         .expect_error(500, "InternalError");
     assert_eq!(get(&rig, &signer, "kept").await.expect(200).body, b"kept");
 
-    // Each of them raised the floor of its key before the store refused
-    // the record, and that is all: the next id on the key sorts after
-    // the one that failed.
     let rows = |dump: String| -> Vec<String> {
         let rows = dump.lines().filter(|l| !l.starts_with("key_floors|"));
         rows.map(str::to_owned).collect()
@@ -336,7 +302,6 @@ async fn manifest_write_failure_commits_nothing() {
     assert_eq!(records(&rig), records_before, "no record was written");
     assert_eq!(rig.bridge.budget.in_use(), 0);
 
-    // The store recovers and the same requests go through.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
     tick(&rig);
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
@@ -348,7 +313,6 @@ async fn manifest_write_failure_commits_nothing() {
     assert_eq!(records(&rig).len(), records_before.len() + 3);
 }
 
-/// A delete of nothing writes no tombstone.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_of_a_missing_key_writes_no_record() {
     let rig = rig_selected();
@@ -356,10 +320,6 @@ async fn delete_of_a_missing_key_writes_no_record() {
     delete(&rig, &signer, "never").await.expect(204);
     assert!(records(&rig).is_empty());
 }
-
-// ---------------------------------------------------------------------------
-// Records are never deleted
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn recovery_records_survive_gc_and_eviction() {
@@ -394,8 +354,6 @@ async fn recovery_records_survive_gc_and_eviction() {
         .count();
     assert_eq!(extents_before, 3);
 
-    // GC runs every row of the two retired generations, key shredding
-    // included.
     rig.bridge.clock.advance_secs(3 * 24 * 60 * 60);
     for _ in 0..4 {
         assert_eq!(
@@ -413,7 +371,6 @@ async fn recovery_records_survive_gc_and_eviction() {
     assert_eq!(extents_after, 1, "GC deleted the retired extents");
     assert_eq!(records(&rig), kept, "GC deleted no record");
 
-    // Eviction with the pinned copy included.
     let mut evict = Req {
         method: Method::Post,
         target: format!("/_admin/evict/{BUCKET}/k?include_safety=1"),
@@ -428,9 +385,6 @@ async fn recovery_records_survive_gc_and_eviction() {
     rig.send(evict).await.expect(200);
     assert_eq!(records(&rig), kept, "eviction deleted no record");
 
-    // A delete of a record is refused whatever asks: by the function
-    // that release, collection and evict delete through, and by the
-    // store itself for a caller that goes around it.
     for key in kept.iter().map(String::as_str).chain(["m/", "m/art/x"]) {
         for store in [&rig.bridge.safety, &rig.bridge.cache] {
             assert!(matches!(
@@ -460,7 +414,6 @@ async fn only_a_refused_publication_gives_its_record_up() {
         .unwrap();
     let kept = records(&rig);
 
-    // A generation that sorts before the live one, recorded and offered.
     let mut older = live.clone();
     older.id = GenerationId::mint(UnixMs(rig.now().0 - 1000), [1; 8]);
     let mut rows = extents.clone();
@@ -485,7 +438,6 @@ async fn only_a_refused_publication_gives_its_record_up() {
         )
     };
 
-    // The proof of one generation publishes no other.
     let mut other = commit.clone();
     other.generation.id = GenerationId::mint(UnixMs(rig.now().0 + 1000), [2; 8]);
     for row in &mut other.extents {
@@ -501,7 +453,6 @@ async fn only_a_refused_publication_gives_its_record_up() {
     ));
     assert_eq!(rig.count("generations"), 1);
 
-    // Refused: the proof comes back, and it is what removes the record.
     let proof = write().await.unwrap();
     assert_eq!(records(&rig).len(), kept.len() + 1);
     let PublishOutcome::Refused(refused) = rig
@@ -520,10 +471,6 @@ async fn only_a_refused_publication_gives_its_record_up() {
     assert_eq!(records(&rig), kept);
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, b"v1");
 }
-
-// ---------------------------------------------------------------------------
-// Export, later writes, loss, restore
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn export_plus_replay_restores_later_writes() {
@@ -552,7 +499,6 @@ async fn export_plus_replay_restores_later_writes() {
 
     wipe(&rig);
     import(&rig);
-    // The export alone is the old state.
     assert_eq!(get(&rig, &signer, "a").await.expect(200).body, b"a-old");
     get(&rig, &signer, "b").await.expect(200);
     get(&rig, &signer, "c").await.expect(404);
@@ -568,8 +514,6 @@ async fn export_plus_replay_restores_later_writes() {
     assert_eq!(get(&rig, &signer, "c").await.expect(200).body, b"c");
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, big);
     assert_eq!(get(&rig, &signer, "late").await.expect(200).body, late);
-    // Every table equals the catalogue before the loss, but for clock
-    // columns the replay stamps and the upload that was open.
     for t in ["buckets", "objects", "access_keys", "grants", "articles"] {
         let rows = |d: &str| -> Vec<String> {
             d.lines()
@@ -584,7 +528,6 @@ async fn export_plus_replay_restores_later_writes() {
         assert_eq!(rig.count(t), was.count() as i64, "{t}");
     }
 
-    // A second replay changes nothing.
     let settled = dump(&rig);
     let (again, _) = replay(&rig, exported_at, ReplayLimits::default()).await;
     assert_eq!((again.published, again.deleted), (0, 0), "{again:?}");
@@ -592,20 +535,12 @@ async fn export_plus_replay_restores_later_writes() {
     assert_eq!(dump(&rig), settled);
 }
 
-// ---------------------------------------------------------------------------
-// Total loss: the records alone rebuild the catalogue
-// ---------------------------------------------------------------------------
-
 fn read_ahead_config() -> velmora_bridge::config::BridgeConfig {
     let mut cfg = config(Vec::new());
     cfg.replay_read_ahead = true;
     cfg
 }
 
-/// A call asks the store ahead for the records it lists and for what
-/// their extents have there. The step then works with those answers:
-/// no record is read twice, the report is the one of a replay that
-/// takes one record and one extent a call, and so is the catalogue.
 #[tokio::test(flavor = "current_thread")]
 async fn a_call_reads_each_record_once_and_changes_nothing_of_the_result() {
     let rig = rig_with_selected(NoNntp, read_ahead_config());
@@ -617,7 +552,6 @@ async fn a_call_reads_each_record_once_and_changes_nothing_of_the_result() {
             .expect(200);
         tick(&rig);
     }
-    // Some keys have an older generation, some a tombstone.
     for i in 0..10 {
         rig.put(&signer, BUCKET, &format!("k{i:02}"), b"again")
             .await
@@ -652,8 +586,6 @@ async fn a_call_reads_each_record_once_and_changes_nothing_of_the_result() {
         records: 100,
         extents: 1000,
     };
-    // The store answers a turn later, as a real one does: the reads
-    // made ahead are under way together, and while the step works.
     store.slow_reads.set(true);
     let (fast, calls) = replay(&rig, UnixMs(0), limits).await;
     assert_eq!(calls, 3, "manifests, tombstones, pinned copies");
@@ -670,8 +602,6 @@ async fn a_call_reads_each_record_once_and_changes_nothing_of_the_result() {
     assert_eq!((fast.tombstones, fast.deleted), (10, 10), "{fast:?}");
     assert_eq!(dump_rows(&rig, true), by_one);
 
-    // Calls that end inside a run of records that was asked ahead, and
-    // inside a record.
     for (records, extents) in [(100, 7), (5, 1000), (3, 2)] {
         wipe(&rig);
         let limits = ReplayLimits { records, extents };
@@ -681,8 +611,6 @@ async fn a_call_reads_each_record_once_and_changes_nothing_of_the_result() {
     }
 }
 
-/// A read that fails ahead decides nothing: the step asks the store
-/// again, and the replay is the one of a store that never failed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     let rig = rig_with(NoNntp, read_ahead_config());
@@ -711,7 +639,6 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     assert_eq!(format!("{report:?}"), format!("{whole:?}"));
     assert_eq!(dump(&rig), reference);
 
-    // Twice: the step fails as it would have without the reads ahead.
     wipe(&rig);
     *store.fail_gets.borrow_mut() = Some((record, 2));
     let failed = rig
@@ -721,10 +648,6 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     assert!(matches!(failed, Err(BridgeError::Blob(_))), "{failed:?}");
 }
 
-/// A record is read at the start of its run, before the step comes to
-/// it. One that was removed in between (by a write that was under way
-/// and that the catalogue refused) is not published from memory, and
-/// no row of it is written.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_removed_after_it_was_read_is_not_published() {
     let rig = rig_with(NoNntp, read_ahead_config());
@@ -747,16 +670,11 @@ async fn a_record_removed_after_it_was_read_is_not_published() {
     assert_eq!(report.manifests, 19, "{report:?}");
     assert!(report.unreadable.is_empty(), "{report:?}");
     assert!(rig.live(&bucket, "k07").await.is_none());
-    // Nothing of it was staged either.
     assert_eq!(rig.count("extents"), 19);
     assert_eq!(rig.count("generations"), 19);
     assert!(rig.live(&bucket, "k08").await.is_some());
 }
 
-/// The presence HEAD at a record's turn is needed only for a record the
-/// catalogue does not have. With read-ahead on, a HEAD that fails for a
-/// record the catalogue has does not fail the step; one that fails for
-/// a record still to publish does, and publishes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_presence_head_fails_the_step_only_when_it_is_needed() {
     let rig = rig_with(NoNntp, read_ahead_config());
@@ -805,27 +723,15 @@ async fn a_failed_pinned_head_does_not_wait_for_a_plan_read() {
     );
 }
 
-/// What the catalogue says of the record that goes while the record
-/// before it is staged.
 #[derive(Clone, Copy, Debug)]
 enum Removed {
-    /// Nothing: the catalogue was lost.
     Unpublished,
-    /// A newer generation of its key is live.
     Superseded,
-    /// Its bucket's name now belongs to a bucket made again.
     OtherBucket,
-    /// It is published already (only an operator removes such a record).
     Present,
-    /// Nothing, and the catalogue fails every probe of its generation.
     ProbeFails,
 }
 
-/// A record (N) is removed while the step is still staging the record
-/// before it (N-1), after both were read ahead. Presence is decided at
-/// N's own turn in both modes, so both skip N whatever the catalogue
-/// says of it, as main's record GET does, and both give the same report
-/// and leave the same rows.
 async fn removal_during_the_prior_record(case: Removed) {
     let mut rig = rig();
     let (vault, signer) = rig.standard(BUCKET).await;
@@ -868,8 +774,6 @@ async fn removal_during_the_prior_record(case: Removed) {
                 "UPDATE buckets SET name = 'vault' WHERE name = 'vault-again'",
             );
         }
-        // The catalogue no longer has the old generation, only the
-        // newer one that is live.
         Removed::Superseded => {
             let g = refused.id.as_str();
             let of = format!("(SELECT id FROM extents WHERE generation_id = '{g}')");
@@ -888,7 +792,6 @@ async fn removal_during_the_prior_record(case: Removed) {
         }
         Removed::Present => {}
     }
-    // Both modes start from this catalogue.
     export(&rig);
 
     let mut reports = Vec::new();
@@ -913,8 +816,6 @@ async fn removal_during_the_prior_record(case: Removed) {
             )
             .await
             .unwrap();
-        // Reads answer a turn later, so the reads ahead of N are under
-        // way together and done before N-1 is staged.
         store.slow_reads.set(true);
         let sql = &rig.bridge.catalog.sql;
         if let Removed::ProbeFails = case {
@@ -935,7 +836,6 @@ async fn removal_during_the_prior_record(case: Removed) {
             }
             store.inner.lose(&name);
             sql.selected_batch.release();
-            // The tripwire observes the release on its next poll.
             tokio::task::yield_now().await;
         };
         let (step, ()) = futures_util::future::join(
@@ -982,16 +882,11 @@ async fn removal_of_a_published_record_matches_the_sequential_path() {
     removal_during_the_prior_record(Removed::Present).await;
 }
 
-/// The store's answer that the record is gone decides first: main never
-/// asks the catalogue about a record its GET does not find.
 #[tokio::test(flavor = "current_thread")]
 async fn removal_of_a_record_whose_probe_fails_matches_the_sequential_path() {
     removal_during_the_prior_record(Removed::ProbeFails).await;
 }
 
-/// A replay over a catalogue that has the objects already asks the
-/// store nothing about the extents of the records a newer one is over:
-/// the step leaves them out, and so do the reads ahead.
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_is_asked_ahead_about_the_extents_of_a_superseded_record() {
     let rig = rig_with(NoNntp, read_ahead_config());
@@ -1011,9 +906,6 @@ async fn nothing_is_asked_ahead_about_the_extents_of_a_superseded_record() {
     let store = &rig.bridge.safety;
     let plans = store.gets_under("m/art/");
     assert!(plans >= 60, "{plans} reads of article plans");
-    // Again, over a catalogue that has the live generations only, as
-    // one has that was exported after the older ones were collected:
-    // fifty records are of generations that a newer one is over.
     let live = "(SELECT generation_id FROM objects)";
     let old = format!("(SELECT id FROM extents WHERE generation_id NOT IN {live})");
     for table in ["outbox", "articles", "verifications", "generation_extents"] {
@@ -1050,7 +942,6 @@ async fn records_alone_rebuild_the_catalogue() {
     tick(&rig);
     delete(&rig, &signer, "gone").await.expect(204);
     tick(&rig);
-    // Deleted and written again: the tombstone is older than the object.
     rig.put(&signer, BUCKET, "back", b"first").await.expect(200);
     tick(&rig);
     delete(&rig, &signer, "back").await.expect(204);
@@ -1064,7 +955,6 @@ async fn records_alone_rebuild_the_catalogue() {
     let live_before = rig.live(&bucket, "dir/big").await.unwrap();
 
     wipe(&rig);
-    // One record and one extent per call: every resume point is used.
     let limits = ReplayLimits {
         records: 1,
         extents: 1,
@@ -1102,12 +992,9 @@ async fn records_alone_rebuild_the_catalogue() {
         .await;
     assert_eq!(listed.expect(200).values("Key"), ["a", "back", "dir/big"]);
 
-    // History is back too: the overwritten and the deleted generations
-    // are retired, and their extents wait for garbage collection.
     assert_eq!(rig.count("generations"), 6);
     assert_eq!(rig.count("objects"), 3);
     assert!(rig.count("gc") > 0);
-    // Every live extent is back in the pipeline, at its first stage.
     let posting: i64 = fixture_int(
         &fixture_row(
             &rig.bridge.catalog.sql,
@@ -1118,7 +1005,6 @@ async fn records_alone_rebuild_the_catalogue() {
     );
     assert_eq!(posting, 4);
 
-    // The same replay again, in one call per phase.
     let settled = dump(&rig);
     let (again, calls) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!(calls, 3);
@@ -1130,11 +1016,8 @@ async fn records_alone_rebuild_the_catalogue() {
     assert_eq!(dump(&rig), settled);
 }
 
-/// A real bucket comes back from the records as a real bucket: it takes
-/// writes, and its pinned copies are still not given up by an evict.
 #[tokio::test(flavor = "current_thread")]
 async fn a_real_bucket_stays_real_through_a_replay() {
-    // This test describes the open gate; closing it must revisit it.
     const { assert!(REAL_DATA_READY) }
     let rig = rig_selected();
     let real = rig.bucket(BUCKET, false).await;
@@ -1173,10 +1056,6 @@ async fn a_real_bucket_stays_real_through_a_replay() {
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, b"before");
 }
 
-// ---------------------------------------------------------------------------
-// Copies: two generations share extents
-// ---------------------------------------------------------------------------
-
 async fn copy(rig: &Rig, signer: &Signer, from: &str, to: &str) -> Resp {
     let source = format!("/{BUCKET}/{from}");
     rig.call(
@@ -1194,17 +1073,13 @@ fn count(rig: &Rig, query: &str) -> i64 {
     fixture_int(&fixture_row(&rig.bridge.catalog.sql, query, &[])[0])
 }
 
-/// Open GC rows for an extent a live object references.
 const LIVE_IN_GC: &str = "SELECT COUNT(*) FROM gc WHERE done_at IS NULL AND extent_id IN \
      (SELECT ge.extent_id FROM generation_extents ge \
         JOIN objects o ON o.generation_id = ge.generation_id)";
-/// Extents of live objects whose posting obligation is at its first stage.
 const LIVE_POSTING: &str = "SELECT COUNT(DISTINCT ge.extent_id) FROM generation_extents ge \
      JOIN objects o ON o.generation_id = ge.generation_id \
      JOIN outbox x ON x.extent_id = ge.extent_id WHERE x.stage = 'post'";
 
-/// A copy is rebuilt with its shared extents, and it stays when the
-/// source it was made from is deleted or overwritten.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_outlives_its_source_through_a_replay() {
     let rig = rig_selected();
@@ -1219,7 +1094,6 @@ async fn a_copy_outlives_its_source_through_a_replay() {
     tick(&rig);
     copy(&rig, &signer, "big", "big-copy").await.expect(200);
     tick(&rig);
-    // A copy of a copy, and a copy that is itself removed again.
     copy(&rig, &signer, "dst", "dst-2").await.expect(200);
     tick(&rig);
     copy(&rig, &signer, "src", "short-lived").await.expect(200);
@@ -1265,8 +1139,6 @@ async fn a_copy_outlives_its_source_through_a_replay() {
     let head_after = rig.head(&signer, BUCKET, "big-copy").await;
     assert_eq!(head_after.header("etag"), head.header("etag"));
 
-    // No extent was duplicated, every live one is in service and back in
-    // the pipeline, and none waits for garbage collection.
     assert_eq!(rig.count("extents"), 4);
     assert_eq!(rig.count("generations"), 7);
     assert_eq!(rig.count("objects"), 4);
@@ -1274,7 +1146,6 @@ async fn a_copy_outlives_its_source_through_a_replay() {
     assert_eq!(count(&rig, LIVE_POSTING), 4);
     assert_eq!(rig.count("gc"), 0);
 
-    // The same replay again changes nothing.
     let settled = dump(&rig);
     let (again, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!(
@@ -1284,8 +1155,6 @@ async fn a_copy_outlives_its_source_through_a_replay() {
     );
     assert_eq!(dump(&rig), settled);
 
-    // The reference count is intact: the extent goes when its last
-    // reference does, not before.
     delete(&rig, &signer, "dst").await.expect(204);
     assert_eq!(rig.count("gc"), 0);
     assert_eq!(
@@ -1296,8 +1165,6 @@ async fn a_copy_outlives_its_source_through_a_replay() {
     assert_eq!(rig.count("gc"), 3);
 }
 
-/// A copy's record describes its extents in full: it rebuilds the copy
-/// when the source's record is gone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_is_rebuilt_without_the_record_of_its_source() {
     let rig = rig_selected();
@@ -1328,8 +1195,6 @@ async fn a_copy_is_rebuilt_without_the_record_of_its_source() {
     assert_eq!(count(&rig, LIVE_POSTING), 1);
 }
 
-/// A replay over an export taken before the copy adds the copy to the
-/// extents the catalogue already holds.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_made_after_the_export_is_replayed_onto_it() {
     let rig = rig_selected();
@@ -1359,10 +1224,6 @@ async fn a_copy_made_after_the_export_is_replayed_onto_it() {
     assert_eq!(count(&rig, LIVE_POSTING), 1);
 }
 
-/// The record that retires the source can sort before the copy's: the
-/// writer of the newer source had a clock that was behind. The replay
-/// retires the source first and still publishes the copy over its
-/// extent, back in service and back in the pipeline.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_is_replayed_after_the_record_that_retired_its_source() {
     let rig = rig_selected();
@@ -1373,7 +1234,6 @@ async fn a_copy_is_replayed_after_the_record_that_retired_its_source() {
         .expect(200);
     rig.bridge.clock.advance_secs(60);
     copy(&rig, &signer, "src", "dst").await.expect(200);
-    // Overwritten later, by an isolate whose clock says it is earlier.
     rig.bridge.clock.set(UnixMs(start.0 + 1000));
     rig.put(&signer, BUCKET, "src", b"newer").await.expect(200);
     rig.bridge.clock.advance_secs(120);
@@ -1390,8 +1250,6 @@ async fn a_copy_is_replayed_after_the_record_that_retired_its_source() {
     assert_eq!(get(&rig, &signer, "dst").await.expect(200).body, b"payload");
     assert_eq!(count(&rig, LIVE_POSTING), 2);
 
-    // The collection queued when the source was retired is called off:
-    // the copy brought the extent back into service.
     assert_eq!(count(&rig, LIVE_IN_GC), 0);
     assert_eq!(rig.count("gc WHERE done_at IS NULL"), 0);
     assert_eq!(rig.count("gc"), 3);
@@ -1400,16 +1258,11 @@ async fn a_copy_is_replayed_after_the_record_that_retired_its_source() {
     assert!(due.await.unwrap().is_empty());
     assert_eq!(get(&rig, &signer, "dst").await.expect(200).body, b"payload");
 
-    // With its last reference the extent leaves service again, and that
-    // retirement queues its own rows.
     delete(&rig, &signer, "dst").await.expect(204);
     assert_eq!(rig.count("gc WHERE done_at IS NULL"), 3);
     assert_eq!(rig.count("gc"), 6);
 }
 
-/// The extent a copy brings back into service can be one whose release
-/// was begun and not finished. Its obligation restarts at the release
-/// stage, the only one that finishes it, with a fresh lease token.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_takes_up_the_unfinished_release_of_its_extent() {
     let rig = rig_selected();
@@ -1427,7 +1280,6 @@ async fn a_copy_takes_up_the_unfinished_release_of_its_extent() {
     export(&rig);
     rig.bridge.clock.advance_secs(60);
     copy(&rig, &signer, "src", "dst").await.expect(200);
-    // Overwritten later, by an isolate whose clock says it is earlier.
     rig.bridge.clock.set(UnixMs(start.0 + 1000));
     rig.put(&signer, BUCKET, "src", b"newer").await.expect(200);
     rig.bridge.clock.advance_secs(120);
@@ -1457,10 +1309,6 @@ async fn a_copy_takes_up_the_unfinished_release_of_its_extent() {
     assert_eq!(count(&rig, LIVE_IN_GC), 0);
 }
 
-/// A copy onto an existing key is the newest generation of that key by
-/// id, also when the copying isolate's clock is behind the one that wrote
-/// the destination. A replay therefore ends with the copy, not with the
-/// object it replaced.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_stays_over_the_object_it_replaced() {
     let rig = rig_selected();
@@ -1489,8 +1337,6 @@ async fn a_copy_stays_over_the_object_it_replaced() {
     assert_eq!(rig.live(&bucket, "dst").await.unwrap().0, copied);
 }
 
-/// A record older than a live generation of its key is not published
-/// over it when the older generation is unknown to the catalogue.
 #[tokio::test(flavor = "current_thread")]
 async fn an_older_record_never_replaces_a_newer_object() {
     let rig = rig_selected();
@@ -1498,7 +1344,6 @@ async fn an_older_record_never_replaces_a_newer_object() {
     rig.put(&signer, BUCKET, "k", b"old").await.expect(200);
     tick(&rig);
     wipe(&rig);
-    // The catalogue restarts empty and only the newer write reaches it.
     let (first, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!(first.published, 1);
     let signer2 = reissue_key(&rig).await;
@@ -1523,10 +1368,6 @@ async fn an_older_record_never_replaces_a_newer_object() {
     assert_eq!(rig.count("generations"), 1);
 }
 
-// ---------------------------------------------------------------------------
-// Damage is reported, never hidden
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_lost_extent_and_a_broken_record_are_reported() {
     let rig = rig_selected();
@@ -1539,8 +1380,6 @@ async fn a_lost_extent_and_a_broken_record_are_reported() {
     rig.put(&signer, BUCKET, "torn", b"torn").await.expect(200);
     let (torn_generation, _) = rig.live(&bucket, "torn").await.unwrap();
 
-    // The extent of `lost` has no copy anywhere, and the record of
-    // `torn` does not open.
     for x in &lost_extents {
         rig.bridge
             .safety
@@ -1571,7 +1410,6 @@ async fn a_lost_extent_and_a_broken_record_are_reported() {
 
     let signer = reissue_key(&rig).await;
     assert_eq!(get(&rig, &signer, "fine").await.expect(200).body, b"fine");
-    // Known to exist, and unreadable: an error, not "no such key".
     let lost = get(&rig, &signer, "lost").await;
     assert!(
         lost.status >= 500 || lost.stream_error.is_some(),
@@ -1582,9 +1420,6 @@ async fn a_lost_extent_and_a_broken_record_are_reported() {
     get(&rig, &signer, "torn").await.expect(404);
 }
 
-/// The record of a Complete that failed can linger after its parts are
-/// gone. A replay does not put it over the object the key holds: a
-/// generation that cannot be read replaces nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_without_its_extents_does_not_replace_a_good_object() {
     let rig = rig_selected();
@@ -1595,7 +1430,6 @@ async fn a_record_without_its_extents_does_not_replace_a_good_object() {
     let (id, etags, _) = two_parts(&rig, &signer, "big").await;
     tick(&rig);
 
-    // The Complete is refused and the store keeps its record.
     rig.bridge.safety.fail_record_deletes.set(3);
     rig.bridge
         .catalog
@@ -1608,26 +1442,21 @@ async fn a_record_without_its_extents_does_not_replace_a_good_object() {
     let lingering = records(&rig).into_iter().max().unwrap()["m/".len()..].to_owned();
     assert!(lingering.as_str() > good.id.as_str());
 
-    // The parts are collected before they were posted: no pinned copy,
-    // no article plan.
     let parts: Vec<String> =
         fixture_texts(&rig, "SELECT id FROM extents WHERE generation_id IS NULL");
     assert_eq!(parts.len(), 2);
     for part in &parts {
         let id = velmora_bridge::ExtentId::new(part.clone());
         assert!(rig.bridge.safety.lose(&id.safety_key()));
-        // Not posted yet, so no article plan record was written.
         assert!(!rig
             .bridge
             .safety
             .contains(&velmora_bridge::recovery::article_key(&id)));
     }
 
-    // The second replay runs over what the first one left.
     wipe(&rig);
     for _ in 0..2 {
         let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
-        // Listed with its bucket and key.
         assert_eq!(
             report.damaged_unpublished,
             [RecordRef {
@@ -1644,7 +1473,6 @@ async fn a_record_without_its_extents_does_not_replace_a_good_object() {
     let signer = reissue_key(&rig).await;
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, b"good");
 
-    // With nothing older live it is published, and reads fail loudly.
     wipe(&rig);
     assert!(rig.bridge.safety.lose(&format!("m/{}", good.id.as_str())));
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
@@ -1652,11 +1480,6 @@ async fn a_record_without_its_extents_does_not_replace_a_good_object() {
     assert_eq!(report.damaged, [lingering.as_str()], "{report:?}");
 }
 
-/// A good object, a delete, then a record whose extents are gone. The
-/// tombstone removes the object after the record was refused; a second
-/// replay must not take the empty key for one without a history and
-/// publish the record. And what is acknowledged after the replay sorts
-/// after the refused record, also from a clock that runs behind.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_record_stays_refused_after_the_tombstone_before_it() {
     let rig = rig_selected();
@@ -1695,16 +1518,9 @@ async fn a_refused_record_stays_refused_after_the_tombstone_before_it() {
     get(&rig, &signer, "k").await.expect(404);
     assert_eq!(get(&rig, &signer, "j").await.expect(200).body, b"good");
 
-    // The runbook's way out. A PUT on the key that is acknowledged ends
-    // the report in a replay over a catalogue where the object of that
-    // PUT is live. A rebuild from the records alone lists the record
-    // again, and the key ends with the object of that PUT all the same.
-    // So does a replay after a delete of the key.
     tick(&rig);
     rig.put(&signer, BUCKET, "k", b"again").await.expect(200);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
-    // The two failed writes can share a millisecond, so the order of
-    // their ids says nothing about which key each one is on.
     let on = |key: &str| lost.iter().find(|r| r.key == key).cloned().unwrap();
     assert_eq!(report.damaged_unpublished, [on("j")], "only `j` is left");
     wipe(&rig);
@@ -1722,8 +1538,6 @@ async fn a_refused_record_stays_refused_after_the_tombstone_before_it() {
     assert_eq!(report.damaged_unpublished, lost, "`k` is listed again");
     get(&rig, &signer, "k").await.expect(404);
 
-    // The floor of a key is its refused record: a write and a delete
-    // from a clock that runs behind sort after it.
     rig.bridge.clock.advance_ms(-1500);
     for key in ["j", "k"] {
         rig.put(&signer, BUCKET, key, b"new").await.expect(200);
@@ -1738,10 +1552,6 @@ async fn a_refused_record_stays_refused_after_the_tombstone_before_it() {
     }
 }
 
-/// A packed plan that cannot be read is no plan. A generation with such
-/// an extent, and no pinned copy of it, cannot be read in full: like
-/// one whose extent has no plan at all, it does not take the place of
-/// an older generation of the key.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_packed_plan_does_not_replace_a_good_object() {
     let rig = rig_selected();
@@ -1752,7 +1562,6 @@ async fn an_unreadable_packed_plan_does_not_replace_a_good_object() {
     let (id, etags, _) = two_parts(&rig, &signer, "big").await;
     tick(&rig);
 
-    // The Complete is refused and the store keeps its record.
     rig.bridge.safety.fail_record_deletes.set(3);
     rig.bridge
         .catalog
@@ -1774,9 +1583,6 @@ async fn an_unreadable_packed_plan_does_not_replace_a_good_object() {
         assert!(rig.bridge.safety.lose(&id.safety_key()));
     }
 
-    // The replay brings the parts back without a pinned copy. Each
-    // then holds a value that is not a plan, and no record has a plan
-    // for it.
     wipe(&rig);
     replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     let db = &rig.bridge.catalog.sql.inner;
@@ -1811,16 +1617,10 @@ async fn an_unreadable_packed_plan_does_not_replace_a_good_object() {
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, b"good");
 }
 
-/// An unreadable packed plan keeps a generation from its key only when
-/// the extent has no pinned copy and the key has an older generation.
-/// With the pinned copy the object reads, so it takes its key; with no
-/// older generation there is nothing to keep in its place.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_packed_plan_alone_keeps_no_object_from_its_key() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
-    // "big": a good object, then a Complete that is refused and leaves
-    // its record. The pinned copies of its parts stay.
     rig.put(&signer, BUCKET, "big", b"good").await.expect(200);
     let (good, _) = rig.live(&bucket, "big").await.unwrap();
     tick(&rig);
@@ -1842,7 +1642,6 @@ async fn an_unreadable_packed_plan_alone_keeps_no_object_from_its_key() {
         "SELECT id FROM extents WHERE generation_id IS NULL ORDER BY id",
     );
     assert_eq!(damaged.len(), 2);
-    // "solo": written once, and its pinned copy is lost.
     tick(&rig);
     rig.put(&signer, BUCKET, "solo", b"solo").await.expect(200);
     let (solo, lost) = rig.live(&bucket, "solo").await.unwrap();
@@ -1850,8 +1649,6 @@ async fn an_unreadable_packed_plan_alone_keeps_no_object_from_its_key() {
     let lost = lost[0].id.as_str().to_owned();
     damaged.push(lost.clone());
 
-    // Each of the three extents comes back holding a value that is not
-    // a plan, before its generation is published.
     wipe(&rig);
     let ids = damaged
         .iter()
@@ -1874,8 +1671,6 @@ async fn an_unreadable_packed_plan_alone_keeps_no_object_from_its_key() {
     for pass in 0..2 {
         let (mut report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
         assert!(report.damaged_unpublished.is_empty(), "{report:?}");
-        // The first pass wrote the rows, and the values went in behind
-        // its back; the second one finds them.
         if pass == 1 {
             report.unreadable.sort();
             assert_eq!(report.unreadable, names, "{report:?}");
@@ -1905,9 +1700,6 @@ async fn an_unreadable_packed_plan_alone_keeps_no_object_from_its_key() {
     assert!(get(&rig, &signer, "big").await.expect(200).body == body);
 }
 
-/// An article plan record that does not open is reported and does not
-/// stop the replay: the extent comes back without a plan, from its
-/// pinned copy.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_article_plan_does_not_stop_the_replay() {
     let rig = rig_selected();
@@ -1944,10 +1736,6 @@ async fn an_unreadable_article_plan_does_not_stop_the_replay() {
     assert_eq!(get(&rig, &signer, "two").await.expect(200).body, b"two");
 }
 
-/// A packed plan in the catalogue that cannot be read, on an extent
-/// whose record has no plan to put in its place, stays as it is and is
-/// named by every replay: nothing else says that the extent cannot be
-/// read from Usenet.
 #[tokio::test(flavor = "current_thread")]
 async fn a_packed_plan_that_nothing_replaces_is_named() {
     let rig = rig_selected();
@@ -1956,7 +1744,6 @@ async fn a_packed_plan_that_nothing_replaces_is_named() {
     let (_, extents) = rig.live(&bucket, "one").await.unwrap();
     tick(&rig);
     rig.put(&signer, BUCKET, "two", b"two").await.expect(200);
-    // Nothing was posted: no extent has a plan record.
     let id = extents[0].id.as_str();
     let record = format!("m/art/{id}");
     assert!(!rig.bridge.safety.inner.contains(&record));
@@ -1975,9 +1762,6 @@ async fn a_packed_plan_that_nothing_replaces_is_named() {
         assert_eq!(rig.count(&stored), 1, "the value stays as it is");
     }
 
-    // A record that does not open has no plan to give either. The
-    // extent is named once: not once for its record and once for the
-    // plan in the catalogue.
     let garbage = b"not a sealed record".to_vec();
     let digest = sha256(&garbage);
     let meta = BlobMeta {
@@ -1996,11 +1780,6 @@ async fn a_packed_plan_that_nothing_replaces_is_named() {
     assert_eq!(rig.count(&stored), 1, "the value stays as it is");
 }
 
-/// A generation that is in the catalogue stays what it is when the
-/// packed plan of its extent cannot be read and the extent has no
-/// pinned copy: the extent is named, and the generation is not listed
-/// as a record that was kept from its key, though the key has an older
-/// generation.
 #[tokio::test(flavor = "current_thread")]
 async fn a_live_generation_with_an_unreadable_packed_plan_is_not_listed_as_kept_back() {
     let rig = rig_selected();
@@ -2033,8 +1812,6 @@ async fn a_live_generation_with_an_unreadable_packed_plan_is_not_listed_as_kept_
     }
 }
 
-/// A record sealed under another key or stored under another name does
-/// not open.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_is_bound_to_its_name() {
     let rig = rig_selected();
@@ -2048,12 +1825,10 @@ async fn a_record_is_bound_to_its_name() {
         format!("m/{}", one.id.as_str()),
         format!("m/{}", two.id.as_str()),
     );
-    // Swap the two records.
     let a = rig.bridge.safety.stored(&name_one).unwrap().bytes;
     let b = rig.bridge.safety.stored(&name_two).unwrap().bytes;
     assert!(rig.bridge.safety.corrupt(&name_one, |x| *x = b));
     assert!(rig.bridge.safety.corrupt(&name_two, |x| *x = a));
-    // No plaintext of the object's name or bucket in a record.
     let sealed = rig.bridge.safety.stored(&name_one).unwrap().bytes;
     for word in [&b"vault"[..], b"one", b"two", b"bdk_wrapped"] {
         assert!(!sealed.windows(word.len()).any(|w| w == word));
@@ -2065,10 +1840,6 @@ async fn a_record_is_bound_to_its_name() {
     assert_eq!(report.unreadable, [name_one, name_two]);
     assert_eq!(rig.count("generations"), 0);
 }
-
-// ---------------------------------------------------------------------------
-// The admin route
-// ---------------------------------------------------------------------------
 
 async fn admin(rig: &Rig, path: &str, body: Value) -> Resp {
     let mut req = Req {
@@ -2112,7 +1883,6 @@ async fn restore_route_refuses_to_replay_an_incomplete_import() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn restore_route_runs_only_in_maintenance() {
-    // A serving bridge writes two objects and deletes one.
     let serving = rig_selected();
     let (_, signer) = serving.standard(BUCKET).await;
     serving.put(&signer, BUCKET, "a", b"a").await.expect(200);
@@ -2125,7 +1895,6 @@ async fn restore_route_runs_only_in_maintenance() {
     refused.expect(409);
     assert!(refused.text().contains("NotInMaintenance"));
 
-    // A bridge in maintenance over the same blobs and an empty catalogue.
     let mut cfg = config(Vec::new());
     cfg.maintenance = Maintenance::Restore;
     let restoring = rig_with_selected(NoNntp, cfg);
@@ -2173,21 +1942,17 @@ async fn restore_route_runs_only_in_maintenance() {
         let report: Value = serde_json::from_slice(&r.body).unwrap();
         published += report["published"].as_u64().unwrap();
         deleted += report["deleted"].as_u64().unwrap();
-        // Counts and ids only: never an object key.
         assert!(!r.text().contains("\"key\""));
         if report["next"].is_null() {
             assert_eq!(report["damaged_total"], 0);
             break;
         }
-        // Started and not ended: the catalogue says so.
         assert_eq!(restore_state(&restoring), ["replaying"]);
         body = json!({ "cursor": report["next"] });
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!((published, deleted, calls), (2, 1, 3));
 
-    // A cursor of this replay that arrives after another replay was
-    // started does not end the other one.
     let first = admin(&restoring, "/restore", json!({ "since_ms": 0 })).await;
     first.expect(200);
     let first: Value = serde_json::from_slice(&first.body).unwrap();
@@ -2218,18 +1983,11 @@ async fn restore_route_runs_only_in_maintenance() {
     assert_eq!(restoring.count("objects"), 1);
     assert_eq!(restoring.count("generations"), 2);
 
-    // Maintenance still refuses everything else.
     let signer = reissue_key(&restoring).await;
     let put = restoring.put(&signer, BUCKET, "c", b"c").await;
     assert_eq!(put.status, 503, "{}", put.text());
 }
 
-// ---------------------------------------------------------------------------
-// The order of ids on a key is the order of its commits
-// ---------------------------------------------------------------------------
-
-/// What every key answers now; then the catalogue is lost and rebuilt
-/// from the records alone, and every key must answer the same.
 async fn replay_answers_the_same(rig: &Rig, signer: &Signer, keys: &[&str]) {
     let mut before = Vec::new();
     for key in keys {
@@ -2262,12 +2020,10 @@ async fn an_overwrite_from_a_slow_clock_stays_on_top_in_a_replay() {
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "k", b"v1").await.expect(200);
     let v1 = live_ids(&rig).remove(0);
-    // The isolate that takes the overwrite runs half a second behind.
     rig.bridge.clock.advance_ms(-500);
     rig.put(&signer, BUCKET, "k", b"v2").await.expect(200);
     let v2 = live_ids(&rig).remove(0);
     assert!(v2 > v1, "{v2} sorts after {v1}");
-    // The record of the first try is gone: one record per generation.
     assert_eq!(
         records(&rig)
             .iter()
@@ -2295,7 +2051,6 @@ async fn a_put_after_a_delete_sorts_after_the_tombstone() {
     rig.put(&signer, BUCKET, "k", b"v2").await.expect(200);
     let v2 = live_ids(&rig).remove(0);
     assert!(v2 > tombstone, "{v2} sorts after {tombstone}");
-    // The key lives again: the catalogue keeps no tombstone for it.
     assert_eq!(rig.count("key_floors"), 0);
     rig.bridge.clock.advance_ms(2000);
     replay_answers_the_same(&rig, &signer, &["k"]).await;
@@ -2305,8 +2060,6 @@ async fn a_put_after_a_delete_sorts_after_the_tombstone() {
 async fn writes_in_one_millisecond_replay_in_commit_order() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // The clock does not move: every id below is minted in the same
-    // millisecond, where only random bytes would order them.
     let keys: Vec<String> = (0..12).map(|i| format!("k{i}")).collect();
     for key in &keys {
         rig.put(&signer, BUCKET, key, b"v1").await.expect(200);
@@ -2331,9 +2084,6 @@ async fn writes_in_one_millisecond_replay_in_commit_order() {
     }
     tick(&rig);
     replay_answers_the_same(&rig, &signer, &all).await;
-    // The replay raises a floor for every tombstone it reads: "gone", and
-    // "back", whose floor sits under its live generation and holds
-    // nothing back.
     assert_eq!(rig.count("key_floors"), 2);
 }
 
@@ -2365,10 +2115,6 @@ async fn a_complete_from_a_slow_clock_stays_on_top_in_a_replay() {
     replay_answers_the_same(&rig, &signer, &["big"]).await;
 }
 
-// ---------------------------------------------------------------------------
-// An upload that the export saw open, completed after it
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn an_abort_after_the_replay_of_its_complete_harms_nothing() {
     let rig = rig_selected();
@@ -2396,8 +2142,6 @@ async fn an_abort_after_the_replay_of_its_complete_harms_nothing() {
     let whole = [first, last].concat();
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
 
-    // The export still says the upload is open. The client's Abort of
-    // it must not queue the published extents for collection.
     rig.call(
         &signer,
         Method::Delete,
@@ -2418,10 +2162,6 @@ async fn an_abort_after_the_replay_of_its_complete_harms_nothing() {
     assert_eq!(collected, 0);
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
 }
-
-// ---------------------------------------------------------------------------
-// A Complete whose publication the catalogue did not answer
-// ---------------------------------------------------------------------------
 
 async fn abort(rig: &Rig, signer: &Signer, key: &str, id: &str) -> Resp {
     rig.call(
@@ -2454,8 +2194,6 @@ async fn a_failed_complete_that_is_then_aborted_does_not_come_back() {
     let before = records(&rig);
     tick(&rig);
 
-    // The catalogue fails before it wrote anything. Complete shows that
-    // nothing was published, and takes its record back.
     rig.bridge
         .catalog
         .sql
@@ -2499,7 +2237,6 @@ async fn the_record_of_a_failed_complete_is_deleted_again_when_the_store_fails()
             .fail_publish
             .set(Some(PublishFault::NotApplied));
     };
-    // Two failures of the store: the third delete removes the record.
     fail(2);
     complete(&rig, &signer, "big", &id, &etags)
         .await
@@ -2507,7 +2244,6 @@ async fn the_record_of_a_failed_complete_is_deleted_again_when_the_store_fails()
     assert_eq!(records(&rig), before);
     assert_eq!(rig.bridge.safety.fail_record_deletes.get(), 0);
 
-    // A store that stays down leaves the record: the known remainder.
     tick(&rig);
     fail(3);
     complete(&rig, &signer, "big", &id, &etags)
@@ -2548,8 +2284,6 @@ async fn a_complete_that_applied_without_an_answer_keeps_its_record() {
     let before = records(&rig).len();
     tick(&rig);
 
-    // The catalogue committed, and the answer was lost. The upload is
-    // no longer open, so nothing shows that the batch did not apply.
     rig.bridge
         .catalog
         .sql
@@ -2572,8 +2306,6 @@ async fn two_records_of_one_object_are_not_reported_as_a_loss() {
     let before = records(&rig).len();
     tick(&rig);
 
-    // The catalogue answers neither the publication nor the question
-    // whether it applied, so the record of this attempt stays.
     rig.bridge
         .catalog
         .sql
@@ -2591,8 +2323,6 @@ async fn two_records_of_one_object_are_not_reported_as_a_loss() {
 
     wipe(&rig);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
-    // Both records are published, the later over the earlier: they
-    // share the extents.
     assert_eq!((report.published, report.duplicate), (2, 0), "{report:?}");
     assert!(report.unpublishable.is_empty(), "{report:?}");
     let signer = reissue_key(&rig).await;
@@ -2611,8 +2341,6 @@ async fn an_overloaded_catalogue_after_a_failed_complete_keeps_the_record() {
     let before = records(&rig).len();
     tick(&rig);
 
-    // The batch gets no answer, and neither the fence nor anything
-    // asked after it in this request gets one that says something.
     let sql = &rig.bridge.catalog.sql;
     sql.fail_publish.set(Some(PublishFault::Overloaded(1_000)));
     complete(&rig, &signer, "big", &id, &etags)
@@ -2621,13 +2349,11 @@ async fn an_overloaded_catalogue_after_a_failed_complete_keeps_the_record() {
     assert!(sql.overloaded.get() < 1_000, "the fence was sent");
     sql.overloaded.set(0);
     assert_eq!(records(&rig).len(), before + 1);
-    // Nothing is published, and the upload is open as it was.
     get(&rig, &signer, "big").await.expect(404);
     let row = fixture_row(sql, "SELECT state, revision FROM uploads", &[]);
     let (state, revision) = (fixture_text(&row[0]), fixture_int(&row[1]));
     assert_eq!((state.as_str(), revision), ("open", 2));
 
-    // The same Complete then goes through.
     tick(&rig);
     complete(&rig, &signer, "big", &id, &etags)
         .await
@@ -2636,8 +2362,6 @@ async fn an_overloaded_catalogue_after_a_failed_complete_keeps_the_record() {
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
     tick(&rig);
 
-    // From the records alone: both name the same extents, the later
-    // one stands.
     wipe(&rig);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!((report.published, report.duplicate), (2, 0), "{report:?}");
@@ -2646,9 +2370,6 @@ async fn an_overloaded_catalogue_after_a_failed_complete_keeps_the_record() {
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
 }
 
-/// The same after a batch that a guard refused: the catalogue said that
-/// nothing was published, but cannot be asked whether a row stands
-/// under the id. The record goes only on that answer, so here it stays.
 #[tokio::test(flavor = "current_thread")]
 async fn an_overloaded_catalogue_after_a_refused_complete_keeps_the_record() {
     let rig = rig_selected();
@@ -2663,7 +2384,6 @@ async fn an_overloaded_catalogue_after_a_refused_complete_keeps_the_record() {
     complete(&rig, &signer, "big", &id, &etags)
         .await
         .expect(500);
-    // Asked more than once, and never answered.
     assert!(sql.overloaded.get() < 999);
     sql.overloaded.set(0);
     assert_eq!(records(&rig).len(), before + 1);
@@ -2692,9 +2412,6 @@ async fn an_overloaded_catalogue_after_a_refused_complete_keeps_the_record() {
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
 }
 
-/// One overloaded answer, and then the catalogue says that no row
-/// stands under the id: only then is the record of the refused attempt
-/// removed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_complete_drops_its_record_once_the_catalogue_answers() {
     let rig = rig_selected();
@@ -2706,8 +2423,6 @@ async fn a_refused_complete_drops_its_record_once_the_catalogue_answers() {
     let sql = &rig.bridge.catalog.sql;
     sql.fail_publish
         .set(Some(PublishFault::RefusedOverloaded(1)));
-    // Nothing changed the upload, so the refusal is put down to its
-    // parts: the injected guard looks like that to the service.
     complete(&rig, &signer, "big", &id, &etags)
         .await
         .expect(400);
@@ -2724,10 +2439,6 @@ async fn a_refused_complete_drops_its_record_once_the_catalogue_answers() {
     replay_answers_the_same(&rig, &signer, &["big"]).await;
 }
 
-/// A Complete that got no answer leaves its record; a delete of the key
-/// lands; the Complete is sent again and succeeds. The object must
-/// stand under the id of the second record, or the tombstone, which
-/// sorts between the two, removes it in a replay.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_between_two_records_of_one_object_does_not_remove_it() {
     let rig = rig_selected();
@@ -2771,15 +2482,10 @@ async fn a_delete_between_two_records_of_one_object_does_not_remove_it() {
     let (restored, generations) = (fixture_text(&row[0]), fixture_int(&row[1]));
     assert_eq!((restored, generations), (live, 1));
 
-    // A second replay over the result changes nothing.
     let (again, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!((again.published, again.deleted), (0, 0), "{again:?}");
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
 }
-
-// ---------------------------------------------------------------------------
-// A bucket that was made again under the same name
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn records_of_a_bucket_whose_name_is_taken_are_reported_and_skipped() {
@@ -2793,7 +2499,6 @@ async fn records_of_a_bucket_whose_name_is_taken_are_reported_and_skipped() {
     tick(&rig);
     wipe(&rig);
 
-    // Before the replay, somebody makes the bucket again.
     let mut new = rig.bucket("vault-again", true).await;
     assert_ne!(new.id, old.id);
     sql(
@@ -2815,18 +2520,12 @@ async fn records_of_a_bucket_whose_name_is_taken_are_reported_and_skipped() {
     assert_eq!(get(&rig, &signer, "c").await.expect(200).body, b"three");
 }
 
-// ---------------------------------------------------------------------------
-// A replay that was started and did not end
-// ---------------------------------------------------------------------------
-
 fn restore_state(rig: &Rig) -> Vec<String> {
     fixture_texts(rig, "SELECT state FROM restore_state")
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_unfinished_replay_refuses_writes_without_maintenance() {
-    // Maintenance is off in this rig, as after a deploy that came too
-    // early.
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "a", b"one").await.expect(200);
@@ -2858,12 +2557,9 @@ async fn an_unfinished_replay_refuses_writes_without_maintenance() {
         )
         .await;
     assert_eq!(r.status, 503, "{}", r.text());
-    // Nothing was recorded, and reads go on.
     assert_eq!(records(&rig), before);
     assert_eq!(get(&rig, &signer, "a").await.expect(200).body, b"one");
 
-    // Neither do the admin routes that change something, the queue
-    // jobs, or the dispatcher.
     admin(&rig, "/buckets", json!({ "name": "second" }))
         .await
         .expect(503);
@@ -2895,7 +2591,6 @@ async fn an_unfinished_replay_refuses_writes_without_maintenance() {
     );
     assert_eq!(rig.count("buckets"), 1);
 
-    // The end of another replay does not end this one.
     assert!(!rig
         .bridge
         .catalog
@@ -2922,8 +2617,6 @@ async fn an_unfinished_replay_refuses_writes_without_maintenance() {
         .await
         .expect(200);
 
-    // A second restore arms the gate again, under a later mark, also
-    // within the same millisecond.
     let second = rig
         .bridge
         .catalog
@@ -2936,10 +2629,6 @@ async fn an_unfinished_replay_refuses_writes_without_maintenance() {
     rig.put(&signer, BUCKET, "a", b"three").await.expect(503);
 }
 
-/// The runbook closes a database that was just brought back with one
-/// statement file, before any replay has run. It must hold with
-/// maintenance off, over an empty table and over the row of a finished
-/// replay, and make the cursors of that replay void.
 #[tokio::test(flavor = "current_thread")]
 async fn the_runbook_statement_closes_a_restored_catalogue() {
     let rig = rig_selected();
@@ -2953,11 +2642,9 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
     rig.put(&signer, BUCKET, "a", b"two").await.expect(503);
     delete(&rig, &signer, "a").await.expect(503);
     assert_eq!(get(&rig, &signer, "a").await.expect(200).body, b"one");
-    // Twice is as good as once.
     arm();
     rig.put(&signer, BUCKET, "a", b"two").await.expect(503);
 
-    // A replay that runs to its end opens it.
     let run = catalog
         .restore_begin(UnixMs(0), rig.now())
         .await
@@ -2970,9 +2657,6 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
         .unwrap());
     rig.put(&signer, BUCKET, "a", b"two").await.expect(200);
 
-    // Brought back once more (the row of the finished replay came with
-    // the copy): closed again, and the old replay cannot end the new
-    // state.
     arm();
     assert_eq!(restore_state(&rig), ["replaying"]);
     rig.put(&signer, BUCKET, "a", b"three").await.expect(503);
@@ -2984,9 +2668,6 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
     assert_eq!(restore_state(&rig), ["replaying"]);
 }
 
-/// A request that passed the gate before a replay started must not
-/// commit under it: the batch itself is refused, and the client is told
-/// to come back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_that_starts_after_the_gate_refuses_the_commit() {
     let rig = rig_selected();
@@ -2996,8 +2677,6 @@ async fn a_replay_that_starts_after_the_gate_refuses_the_commit() {
     let before = records(&rig);
     let live = live_ids(&rig);
 
-    // The replay starts when the request stores its first blob: after
-    // its gate, before its batch.
     let arm = || {
         let bridge = rig.bridge.clone();
         let hook = move |_: &str| {
@@ -3030,19 +2709,15 @@ async fn a_replay_that_starts_after_the_gate_refuses_the_commit() {
         .await
         .expect(503);
     disarm();
-    // Nothing was published, and no record of these writes is left.
     assert_eq!(live_ids(&rig), live);
     assert_eq!(records(&rig), before);
 
-    // A delete answers 503 as well, and the object stays. Its tombstone
-    // is on record, as that of any delete that failed.
     arm();
     delete(&rig, &signer, "a").await.expect_writes_refused();
     disarm();
     assert_eq!(live_ids(&rig), live);
     assert_eq!(get(&rig, &signer, "a").await.expect(200).body, b"one");
 
-    // With no replay under way, each of them goes through.
     rig.put(&signer, BUCKET, "a", b"two").await.expect(200);
     copy(&rig, &signer, "a", "copy").await.expect(200);
     complete(&rig, &signer, "big", &id, &etags)
@@ -3052,10 +2727,6 @@ async fn a_replay_that_starts_after_the_gate_refuses_the_commit() {
     get(&rig, &signer, "a").await.expect(404);
 }
 
-/// The restore route takes a cursor only up to the place the replay has
-/// come to. A cursor that is ahead (a later phase, a later record,
-/// another restore point) would end the replay with records left out,
-/// and open the catalogue for writes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cursor_ahead_of_the_replay_is_refused() {
     let serving = rig_selected();
@@ -3102,26 +2773,19 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
         json!({ "cursor": cursor })
     };
     for ahead in [
-        // A phase the replay has not come to.
         with("phase", json!("held")),
-        // A record further on in this phase.
         with("after", json!("m/del/zzzz")),
         with("extent", json!(1)),
-        // A later restore point: fewer records.
         with("since_ms", json!(1)),
     ] {
         let (status, _) = step(ahead.clone()).await;
         assert_eq!(status, 400, "{ahead}");
         assert_eq!(restore_state(&restoring), ["replaying"]);
     }
-    // Nothing of the tombstone phase has run.
     assert_eq!(restoring.count("objects"), 2);
-    // Another replay's mark.
     let (status, _) = step(with("run_ms", json!(1))).await;
     assert_eq!(status, 409);
 
-    // A cursor that is behind repeats a step and changes nothing: the
-    // place on record stays where it was.
     let behind = json!({ "cursor": {
         "since_ms": 0, "phase": "manifests", "after": "", "extent": 0,
         "run_ms": next["run_ms"],
@@ -3132,7 +2796,6 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
     assert_eq!(again["published"], 0);
     assert_eq!(again["present"], 2);
 
-    // Neither does the place on record move backwards.
     let run = UnixMs(next["run_ms"].as_i64().unwrap());
     let catalog = &restoring.bridge.catalog;
     let reached = catalog.restore_progress(run).await.unwrap().unwrap();
@@ -3145,7 +2808,6 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
     catalog.restore_advance(run, &back).await.unwrap();
     assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(reached));
 
-    // From the place on record, the replay runs to its end.
     let mut body = json!({ "cursor": next });
     loop {
         let (status, report) = step(body).await;
@@ -3153,17 +2815,11 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
         if report["next"].is_null() {
             break;
         }
-        // A cursor the route handed out is taken once more, also after
-        // the replay went past it.
         body = json!({ "cursor": report["next"] });
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!(restoring.count("objects"), 1);
 }
-
-// ---------------------------------------------------------------------------
-// A catalogue that is older than the release of a pinned copy
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_copy_released_after_the_export_is_found() {
@@ -3178,8 +2834,6 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     let exported_at = rig.now();
     tick(&rig);
 
-    // After the export the pipeline released the pinned copy of `old`.
-    // The export still says it is held.
     for x in &extents {
         rig.bridge
             .safety
@@ -3191,14 +2845,11 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     wipe(&rig);
     import(&rig);
 
-    // A replay from the restore point does not read the record of
-    // `old`, and reports the extent.
     let (report, _) = replay(&rig, exported_at, ReplayLimits::default()).await;
     assert_eq!(report.held_checked, 2, "{report:?}");
     assert_eq!(report.held_missing_total, 1, "{report:?}");
     assert_eq!(report.held_missing, [extents[0].id.as_str()]);
 
-    // A replay from 0 reads it and sets the row right.
     let (report, _) = replay(
         &rig,
         UnixMs(0),
@@ -3213,11 +2864,6 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     assert_eq!(report.safety_missing, 1, "{report:?}");
 }
 
-/// The pinned copies are found by a listing, and one the listing does
-/// not name is asked for by its key. Copies of extents the catalogue
-/// does not hold, however many lie before and between the ones it
-/// holds, hide none: every held extent is checked once, and the one
-/// whose copy is gone is the one reported.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_held_listing_falls_back_to_point_heads() {
     use velmora_bridge::replay::ReplayPhase;
@@ -3259,8 +2905,6 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
     let exported_at = rig.now();
     tick(&rig);
     let store = &rig.bridge.safety.inner;
-    // More copies of no extent of the catalogue than a call lists,
-    // before the first held one, and some after each of the first.
     let sha: [u8; 32] = sha2::Sha256::digest(b"").into();
     let mut strays: Vec<String> = (0..8500).map(|i| format!("x/x_{i:026}")).collect();
     strays.extend(
@@ -3281,13 +2925,9 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
     wipe(&rig);
     import(&rig);
 
-    // With the strays between only, one listing names every copy but
-    // the lost one.
     let (report, _) = replay(&rig, exported_at, ReplayLimits::default()).await;
     assert_eq!(report.held_checked, 12, "{report:?}");
     assert_eq!(report.held_missing, [lost.as_str()]);
-    // With more of them than one listing holds between the held ones,
-    // the second listing goes on where the first ended.
     let between: Vec<String> = (0..1500)
         .map(|i| format!("{}-{i:04}", held[5].safety_key()))
         .collect();
@@ -3308,8 +2948,6 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
     assert_eq!(report.held_checked, 12, "{report:?}");
     assert_eq!(report.held_missing, [lost.as_str()]);
     assert_eq!(copies(&rig) - lists, 2, "two listings");
-    // With more before the first than a call lists, every copy is asked
-    // for by its key.
     for key in strays.iter().take(8500) {
         let meta = BlobMeta {
             bucket: &bucket.id,
@@ -3330,11 +2968,6 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Random histories inside one millisecond replay to the same answers
-// ---------------------------------------------------------------------------
-
-/// splitmix64: the histories below are the same on every run.
 struct Dice(u64);
 
 impl Dice {
@@ -3349,11 +2982,6 @@ impl Dice {
 
 const DICE_KEYS: [&str; 4] = ["k0", "k1", "k2", "k3"];
 
-/// One random write: a PUT, a copy (onto another key, or onto itself
-/// with new metadata), a delete or a one-part multipart upload. The
-/// clock mostly stands still, so ids are minted in one millisecond;
-/// now and then it moves a little, also backwards (an isolate whose
-/// clock is behind).
 async fn random_write(
     rig: &Rig,
     signer: &Signer,
@@ -3398,11 +3026,9 @@ async fn random_write(
             complete(rig, signer, key, &id, &[etag]).await.status
         }
     };
-    // A copy of a key that is not there answers 404; nothing else fails.
     assert!(matches!(status, 200 | 204 | 404), "{status}: {log:?}");
 }
 
-/// What a client sees of every key.
 async fn answers(
     rig: &Rig,
     signer: &Signer,
@@ -3423,9 +3049,6 @@ async fn answers(
     all
 }
 
-// The full SQLite history sweep is inexpensive in memory. Use the same
-// 40 operations and replay assertions for eight PostgreSQL seeds per
-// shape: the native run with every SQLite seed timed out after 15 min.
 fn recovery_seeds(start: u64, end: u64) -> std::ops::Range<u64> {
     if velmora_bridge::testkit::TestSql::postgres_selected() {
         start..start + 8
@@ -3468,8 +3091,6 @@ async fn random_histories_across_an_export_replay_to_the_same_answers() {
             random_write(&rig, &signer, &mut dice, n, &mut log).await;
         }
         export(&rig);
-        // The restore point lies before the export by more than any
-        // clock in the history runs behind.
         let since = rig.now().plus_ms(-1000);
         log.push("export".into());
         for n in cut..40 {
@@ -3487,19 +3108,14 @@ async fn random_histories_across_an_export_replay_to_the_same_answers() {
     }
 }
 
-/// Clears what a fault left armed, so the next request starts clean.
 async fn disarm(rig: &Rig) {
     let sql = &rig.bridge.catalog.sql;
     sql.fail_publish.set(None);
     sql.fail_batches.set(0);
     rig.bridge.safety.fail_record_deletes.set(0);
-    // `Down` fails the batch after the publication too: this is it.
     let _ = sql.batch(Vec::new()).await;
 }
 
-/// The first half of a DeleteObject, as the service does it: the
-/// tombstone is on record and the batch has not run. `None` = nothing
-/// to delete.
 async fn begin_delete(
     rig: &Rig,
     bucket: &BucketId,
@@ -3522,11 +3138,6 @@ async fn begin_delete(
     Some(id)
 }
 
-/// One random request with a random fault: a publication batch that
-/// fails before or after it applied, or with the batch after it; a
-/// batch that fails; a store that does not delete a refused record; a
-/// clock that runs well behind. A delete can stop after its tombstone
-/// and finish later, or never.
 async fn random_faulty_write(
     rig: &Rig,
     signer: &Signer,
@@ -3546,7 +3157,6 @@ async fn random_faulty_write(
     let key = DICE_KEYS[dice.roll(4) as usize];
     let body = format!("body {n}");
     let op = dice.roll(8);
-    // A Complete arms its fault after the upload exists.
     let upload = match op {
         7 => {
             let id = create_upload(rig, signer, key).await;
@@ -3630,9 +3240,6 @@ async fn random_faulty_write(
     }
 }
 
-/// Whatever failed on a key and whatever was left half done, the next
-/// acknowledged write or delete of the key decides what a replay
-/// restores: it sorts after every record stored before it.
 #[tokio::test(flavor = "current_thread")]
 async fn random_histories_with_faults_replay_to_the_same_answers() {
     for seed in recovery_seeds(2000, 2200) {
@@ -3670,10 +3277,6 @@ async fn random_histories_with_faults_replay_to_the_same_answers() {
     }
 }
 
-/// Two deletes that both saw the same live generation: the first one
-/// commits, the second one stores its tombstone and then finds nothing
-/// left to delete. Both are acknowledged. A PUT after them must sort
-/// after both tombstones, or a replay applies the second tombstone to it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_sorts_after_a_tombstone_whose_delete_found_nothing() {
     let rig = rig_selected();
@@ -3707,7 +3310,6 @@ async fn a_put_sorts_after_a_tombstone_whose_delete_found_nothing() {
     replay_answers_the_same(&rig, &signer, &["k"]).await;
 }
 
-/// The newest generation record there is, and how many there are.
 fn newest_record(rig: &Rig) -> (String, usize) {
     let all = records(rig);
     let ids = all
@@ -3718,11 +3320,6 @@ fn newest_record(rig: &Rig) -> (String, usize) {
     (newest[GENERATION_PREFIX.len()..].to_owned(), ids.len())
 }
 
-/// A PUT whose record is stored and whose batch then fails for the
-/// database answers 500, and its record stays: nobody knows whether the
-/// batch went through. An acknowledged PUT after it, from an isolate
-/// whose clock is behind, must still sort after that record, or a replay
-/// publishes the failed write over it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_sorts_after_the_record_of_a_put_whose_commit_failed() {
     let rig = rig_selected();
@@ -3738,7 +3335,6 @@ async fn a_put_sorts_after_the_record_of_a_put_whose_commit_failed() {
         let (failed, after) = newest_record(&rig);
         assert_eq!(after, before + 1, "the record of the failed PUT stays");
 
-        // The next writer's clock is half a second behind.
         rig.bridge.clock.advance_ms(-500);
         rig.put(&signer, BUCKET, key, b"v2").await.expect(200);
         let live = fixture_text(
@@ -3754,7 +3350,6 @@ async fn a_put_sorts_after_the_record_of_a_put_whose_commit_failed() {
     replay_answers_the_same(&rig, &signer, &["new", "over"]).await;
 }
 
-/// The same for a copy whose batch failed for the database.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_sorts_after_the_record_of_a_copy_whose_commit_failed() {
     let rig = rig_selected();
@@ -3774,10 +3369,6 @@ async fn a_put_sorts_after_the_record_of_a_copy_whose_commit_failed() {
     replay_answers_the_same(&rig, &signer, &["src", "dst"]).await;
 }
 
-/// A copy whose batch was refused because its source changed removes
-/// its record, and here the store refuses that. The copy fails; its
-/// record stays. A PUT on the destination from a slower clock sorts
-/// after it all the same.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_sorts_after_the_record_a_refused_copy_could_not_remove() {
     let rig = rig_selected();
@@ -3796,8 +3387,6 @@ async fn a_put_sorts_after_the_record_a_refused_copy_could_not_remove() {
     let source = rig.live(&bucket, "src").await.unwrap().0.etag;
     let bridge = rig.bridge.clone();
     let hook = move |key: &str| {
-        // The source changes between the read and the batch, and the
-        // record written here cannot be removed afterwards.
         bridge
             .catalog
             .sql
@@ -3823,10 +3412,6 @@ async fn a_put_sorts_after_the_record_a_refused_copy_could_not_remove() {
     replay_answers_the_same(&rig, &signer, &["src", "dst"]).await;
 }
 
-/// A Complete whose batch was refused because the upload changed removes
-/// its record as a best effort. When that fails and the request then
-/// ends in an error, the record stays, and a PUT on the key from a
-/// slower clock sorts after it all the same.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_sorts_after_the_record_a_refused_complete_could_not_remove() {
     let rig = rig_selected();
@@ -3837,8 +3422,6 @@ async fn a_put_sorts_after_the_record_a_refused_complete_could_not_remove() {
 
     let bridge = rig.bridge.clone();
     let hook = move |key: &str| {
-        // The upload changes between the read and the batch; the record
-        // cannot be removed; and the next read of the upload fails.
         bridge
             .catalog
             .sql
@@ -3867,9 +3450,6 @@ async fn a_put_sorts_after_the_record_a_refused_complete_could_not_remove() {
     replay_answers_the_same(&rig, &signer, &["big"]).await;
 }
 
-/// A delete after a write that failed with its record stored: the
-/// tombstone sorts after that record, so a replay cannot publish the
-/// failed write over the acknowledged delete.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_sorts_after_the_record_of_a_put_whose_commit_failed() {
     let rig = rig_selected();
@@ -3899,15 +3479,10 @@ fn tombstones(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// A delete of a key with nothing live, after a write that failed with
-/// its record stored: the delete is acknowledged, so a replay must not
-/// publish the failed write. The delete leaves a tombstone above that
-/// record, once: a repeated delete of the key records nothing more.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_of_nothing_live_covers_the_record_of_a_failed_put() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // A key that was never written and one that is: no tombstone.
     delete(&rig, &signer, "k").await.expect(204);
     assert!(tombstones(&rig).is_empty());
 
@@ -3916,7 +3491,6 @@ async fn a_delete_of_nothing_live_covers_the_record_of_a_failed_put() {
         .await
         .expect_error(500, "InternalError");
     let (failed, _) = newest_record(&rig);
-    // From a clock that runs behind, all the same.
     rig.bridge.clock.advance_ms(-500);
     delete(&rig, &signer, "k").await.expect(204);
     let written = tombstones(&rig);
@@ -3932,13 +3506,10 @@ async fn a_delete_of_nothing_live_covers_the_record_of_a_failed_put() {
     rig.bridge.clock.advance_ms(1000);
     replay_answers_the_same(&rig, &signer, &["k"]).await;
 
-    // After the replay the same holds: nothing live, nothing to cover.
     delete(&rig, &signer, "k").await.expect(204);
     assert_eq!(tombstones(&rig), written);
 }
 
-/// The same for a copy and for a write that failed after a delete: each
-/// failed write is covered by the next acknowledged delete.
 #[tokio::test(flavor = "current_thread")]
 async fn each_failed_write_on_a_deleted_key_is_covered_by_the_next_delete() {
     let rig = rig_selected();
@@ -3966,13 +3537,6 @@ async fn each_failed_write_on_a_deleted_key_is_covered_by_the_next_delete() {
     replay_answers_the_same(&rig, &signer, &["src", "k"]).await;
 }
 
-/// A delete has raised the floor of the key to its tombstone and has
-/// not stored it yet. A PUT fails now, with its record stored: the
-/// record sorts above the tombstone, so the tombstone does not cover it,
-/// and the delete must not take the mark of the record off the floor
-/// when it finishes. The delete finds the newer id on the key and
-/// starts again above it: it leaves a second tombstone, above the
-/// record, and a replay does not publish the failed write.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_does_not_settle_a_record_stored_above_its_tombstone() {
     let rig = rig_selected();
@@ -3995,9 +3559,6 @@ async fn a_delete_does_not_settle_a_record_stored_above_its_tombstone() {
             tokio::task::yield_now().await;
         }
         assert!(tombstones(&rig).is_empty(), "the tombstone is not stored");
-        // A PUT takes its first id from the clock alone. One in the
-        // millisecond of the tombstone would sort above or below it as
-        // its random part falls; this one is later.
         tick(&rig);
         rig.bridge.catalog.sql.fail_batches.set(1);
         rig.put(&signer, BUCKET, "k", b"failed")
@@ -4021,7 +3582,6 @@ async fn a_delete_does_not_settle_a_record_stored_above_its_tombstone() {
     );
     assert!(live_ids(&rig).is_empty());
 
-    // The failed write is covered: a later delete has nothing to record.
     delete(&rig, &signer, "k").await.expect(204);
     assert_eq!(tombstones(&rig).len(), 2, "and only one above the write");
 
@@ -4033,10 +3593,6 @@ async fn a_delete_does_not_settle_a_record_stored_above_its_tombstone() {
     get(&rig, &signer, "k").await.expect(404);
 }
 
-/// The delete of a key with nothing live runs the catalogue batch as
-/// well: a PUT that is published under an id below the tombstone, after
-/// the delete looked and before its batch, is deleted here as it is in
-/// a replay.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_published_under_the_tombstone_of_such_a_delete_is_deleted() {
     let rig = rig_selected();
@@ -4045,9 +3601,6 @@ async fn a_put_published_under_the_tombstone_of_such_a_delete_is_deleted() {
     rig.put(&signer, BUCKET, "k", b"failed")
         .await
         .expect_error(500, "InternalError");
-    // The PUT lands when the delete stores its tombstone: its id is
-    // above the record of the failed write and below the tombstone,
-    // which is minted one millisecond after the floor at the least.
     let (failed, _) = newest_record(&rig);
     let between = format!("{}ffffffffffffffff", &failed[..15]);
     let bridge = rig.bridge.clone();
@@ -4065,9 +3618,6 @@ async fn a_put_published_under_the_tombstone_of_such_a_delete_is_deleted() {
     get(&rig, &signer, "k").await.expect(404);
 }
 
-/// A replay leaves the floors as the records say, also for a tombstone
-/// that deletes nothing in it: a PUT after the replay sorts after every
-/// tombstone on record, and a second replay keeps it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_put_after_a_replay_sorts_after_every_tombstone_on_record() {
     let rig = rig_selected();
@@ -4076,7 +3626,6 @@ async fn a_put_after_a_replay_sorts_after_every_tombstone_on_record() {
     rig.put(&signer, BUCKET, "k", b"v1").await.expect(200);
     let v1 = GenerationId::new(live_ids(&rig).remove(0));
     rig.bridge.clock.advance_ms(10);
-    // The second delete of two, as above: its tombstone is the later one.
     let now_b = UnixMs(rig.bridge.clock.now().0 + 1);
     let t_b = recovery::tombstone_id(now_b, &v1, [0xff; 8]);
     let (cat, safety) = (&rig.bridge.catalog, &rig.bridge.safety);
@@ -4109,10 +3658,6 @@ async fn a_put_after_a_replay_sorts_after_every_tombstone_on_record() {
     replay_answers_the_same(&rig, &signer, &["k"]).await;
 }
 
-/// A Complete that the catalogue refuses while nothing changed the
-/// upload and nothing outran its id is not tried again: the parts are
-/// not adoptable. The floor the request raised for its own record does
-/// not count as a newer id on the key.
 #[tokio::test(flavor = "current_thread")]
 async fn a_complete_refused_for_its_parts_is_not_taken_for_an_id_race() {
     let rig = rig_selected();
@@ -4121,8 +3666,6 @@ async fn a_complete_refused_for_its_parts_is_not_taken_for_an_id_race() {
     let etag = upload_part(&rig, &signer, "big", &id, 1, b"part one").await;
     let bridge = rig.bridge.clone();
     let hook = move |_: &str| {
-        // The part is no longer what was listed when the batch runs,
-        // and the upload itself says nothing of it.
         bridge
             .catalog
             .sql
@@ -4137,12 +3680,6 @@ async fn a_complete_refused_for_its_parts_is_not_taken_for_an_id_race() {
     assert!(records(&rig).is_empty(), "the refused record is removed");
 }
 
-// ---------------------------------------------------------------------------
-// Article plans: each row's yEnc form
-// ---------------------------------------------------------------------------
-
-/// Stores a plan record for the only extent of `key`, one row per
-/// article, row `i` under `names[i]`. Returns the extent and the plan.
 async fn plan_record(
     rig: &Rig,
     bucket: &Bucket,
@@ -4236,9 +3773,6 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
     assert_eq!(rebuilt.parity, Some(parity));
 }
 
-/// A replay through the SQL catalogue restores each row's yEnc name: a
-/// standalone row keeps its own, an older multi-part row stays NULL, so
-/// each reposts in the form it was posted in.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replayed_plan_keeps_each_rows_yenc_form() {
     let rig = rig_selected();
@@ -4263,8 +3797,6 @@ async fn a_replayed_plan_keeps_each_rows_yenc_form() {
     assert_eq!(ids, want);
 }
 
-/// A plan record whose yEnc name the catalogue would refuse is reported
-/// unreadable, not skipped without a word by the replay's insert.
 #[tokio::test(flavor = "current_thread")]
 async fn a_plan_record_with_a_bad_yenc_name_is_unreadable() {
     let rig = rig_selected();
@@ -4289,14 +3821,10 @@ async fn a_plan_record_with_a_bad_yenc_name_is_unreadable() {
         .is_empty());
 }
 
-/// The stamp counter as the last step of a replay would read it.
 async fn stamp_seen(rig: &Rig) -> Option<u64> {
     rig.bridge.catalog.stamp("main").await.unwrap().counter
 }
 
-/// The recovery copy sends a new generation record after the article
-/// plans it names, which it finds by the extents of the record as the
-/// service writes it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_generation_record_names_the_article_plans_of_its_extents() {
     use velmora_bridge::crypto::open_manifest;
@@ -4340,15 +3868,8 @@ async fn a_generation_record_names_the_article_plans_of_its_extents() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The two layouts of record names: `m/…` and `m/x/<tenant id>/…`
-// ---------------------------------------------------------------------------
-
-/// The directory of the tenant layout as this version writes it.
 const TENANT: &str = "m/x/t_0000000000000000/";
 
-/// New records are written in `layout` from here on, as after a deploy
-/// with another `RECORD_LAYOUT`. What is stored stays where it is.
 fn write_in(rig: &mut Rig, layout: Layout) {
     std::rc::Rc::get_mut(&mut rig.bridge)
         .expect("no request is under way")
@@ -4356,17 +3877,12 @@ fn write_in(rig: &mut Rig, layout: Layout) {
         .records = layout;
 }
 
-/// The records of the flat layout and those of the tenant layout.
 fn by_layout(rig: &Rig) -> (Vec<String>, Vec<String>) {
     records(rig)
         .into_iter()
         .partition(|k| !k.starts_with("m/x/"))
 }
 
-/// `RECORD_LAYOUT=tenant`: every record of every kind of write is under
-/// the directory of the tenant, with the name the flat layout gives it
-/// after `m/`, and the flat layout gets nothing new. Flat, the default,
-/// writes nothing under `m/x/`.
 #[tokio::test(flavor = "current_thread")]
 async fn the_tenant_layout_puts_every_new_record_under_the_tenant() {
     use velmora_bridge::recovery::{is_protected_key, record_name, RecordKind};
@@ -4392,8 +3908,6 @@ async fn the_tenant_layout_puts_every_new_record_under_the_tenant() {
     let mut kinds = Vec::new();
     for key in &tenant {
         assert!(key.starts_with(TENANT), "{key}");
-        // No delete removes it, in this version or in one that knows
-        // the flat layout only: it is under `m/`.
         assert!(is_protected_key(key) && key.starts_with("m/"), "{key}");
         assert!(matches!(
             delete_blob(&rig.bridge.safety, key).await,
@@ -4401,7 +3915,6 @@ async fn the_tenant_layout_puts_every_new_record_under_the_tenant() {
         ));
         let name = record_name(key).expect("a record name");
         assert_eq!(name.layout, Layout::default_tenant());
-        // The same name as the flat layout has, after the directory.
         assert_eq!(key[TENANT.len()..], name.flat()["m/".len()..]);
         kinds.push(name.kind);
     }
@@ -4417,9 +3930,6 @@ async fn the_tenant_layout_puts_every_new_record_under_the_tenant() {
     );
     assert!(tenant.contains(&format!("{TENANT}art/{}", plan_of.id.as_str())));
 
-    // What an older Worker lists for a replay (`m/g_`, `m/del/g_`) and
-    // what its sweep of unpublished writes asks for (`m/<generation>`)
-    // does not see them: the rollback floor of the ops README.
     for key in &tenant {
         assert!(
             !key.starts_with(GENERATION_PREFIX) && !key.starts_with(TOMBSTONE_PREFIX),
@@ -4428,7 +3938,6 @@ async fn the_tenant_layout_puts_every_new_record_under_the_tenant() {
     }
 }
 
-/// As [`plan_record`], in `layout`.
 async fn plan_record_in(
     rig: &Rig,
     bucket: &Bucket,
@@ -4467,11 +3976,6 @@ async fn plan_record_in(
     (extent, plan)
 }
 
-/// What a replay of the records alone gives a client, with the records
-/// listed `page` at a time. Also: no record is unreadable, none is
-/// stored twice, and no cursor names a key of the tenant layout (a
-/// cursor over records in one part, each under one name, is the same
-/// whichever layout the records are in).
 async fn answers_of_a_replay(
     rig: &Rig,
     page: Option<u32>,
@@ -4507,14 +4011,6 @@ async fn answers_of_a_replay(
     answers(rig, &signer).await
 }
 
-/// The same random history written twice: once with every record in
-/// the flat layout, once with the layout changed back and forth while
-/// it runs (deploys with another `RECORD_LAYOUT`, in both directions).
-/// A replay of the records alone gives the same objects in both, and
-/// the ones the clients had before the loss: the same bodies, metadata
-/// and ETags, and the same keys deleted. Also with the records listed
-/// one or a few at a time, so that the pages of the two layouts end at
-/// different records.
 #[tokio::test(flavor = "current_thread")]
 async fn random_histories_in_both_layouts_replay_to_the_same_objects() {
     let (mut in_flat, mut in_tenant) = (0, 0);
@@ -4553,13 +4049,11 @@ async fn random_histories_in_both_layouts_replay_to_the_same_objects() {
                 let after = answers_of_a_replay(&rig, page).await;
                 assert_eq!(after, before, "seed {seed}, page {page:?}: {log:?}");
             }
-            // No replay wrote, moved or removed a record.
             assert_eq!(by_layout(&rig), (flat, tenant));
             had.push(before);
         }
         assert_eq!(had[0], had[1], "seed {seed}");
     }
-    // The histories did put records in both layouts.
     let minimum = if velmora_bridge::testkit::TestSql::postgres_selected() {
         8
     } else {
@@ -4571,15 +4065,10 @@ async fn random_histories_in_both_layouts_replay_to_the_same_objects() {
     );
 }
 
-/// A delete is a tombstone, and it removes what was written before it
-/// whichever layout either record is in. What was written after it
-/// stays.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deleted_key_stays_deleted_across_the_layouts() {
     let flat = Layout::flat;
     let tenant = Layout::default_tenant;
-    // (key, the layout of the write, of the delete, and of a write
-    // after the delete)
     let cases: [(&str, Layout, Layout, Option<Layout>); 4] = [
         ("k0", flat(), tenant(), None),
         ("k1", tenant(), flat(), None),
@@ -4626,15 +4115,10 @@ async fn a_deleted_key_stays_deleted_across_the_layouts() {
 
     for page in [None, Some(1), Some(3)] {
         assert_eq!(answers_of_a_replay(&rig, page).await, before, "{page:?}");
-        // The first write of each key is not live, and not reported.
         assert_eq!(rig.count("objects"), 2);
     }
 }
 
-/// The article plan of an extent is found under the name of either
-/// layout, whichever layout the generation record is in: the plan is
-/// written when the extent is posted, which can be after a deploy that
-/// changed the layout, and a copy shares the extents of its source.
 #[tokio::test(flavor = "current_thread")]
 async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
     for (record, plan) in [
@@ -4669,8 +4153,6 @@ async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
         };
         assert_eq!(ids(&stored), ids(&rows));
 
-        // A plan under one name that does not open, and the plan under
-        // the other: the plan is restored, and the broken one is named.
         let broken = record.article_key(&extent.id);
         let garbage = b"not a sealed record".to_vec();
         let digest = sha256(&garbage);
@@ -4692,9 +4174,6 @@ async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
     }
 }
 
-/// A record is sealed under its whole name: the bytes of a record of
-/// one layout, stored under its name in the other, do not open. They
-/// are reported, and publish nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_moved_to_the_other_layout_does_not_open() {
     for (from, to) in [
@@ -4730,10 +4209,6 @@ async fn a_record_moved_to_the_other_layout_does_not_open() {
     }
 }
 
-/// One id under the names of both layouts (no writer makes that: an id
-/// is minted once and written in one layout): the flat record is the
-/// one replayed, once, and the other name is reported. (When the flat
-/// name does not open, the other one is replayed: the test below.)
 #[tokio::test(flavor = "current_thread")]
 async fn one_id_in_both_layouts_is_replayed_once_and_reported() {
     let rig = rig_selected();
@@ -4775,11 +4250,6 @@ async fn one_id_in_both_layouts_is_replayed_once_and_reported() {
     }
 }
 
-/// A blob under the flat name of an id whose record is stored in the
-/// tenant layout (put there by hand; it cannot open, a record is sealed
-/// under its name) does not hide the record: the replay reads the
-/// tenant name when the flat one gives nothing, for a write and for a
-/// delete, and reports both names.
 #[tokio::test(flavor = "current_thread")]
 async fn a_flat_name_that_does_not_open_does_not_hide_the_tenant_record() {
     let mut rig = rig_selected();
@@ -4798,7 +4268,6 @@ async fn a_flat_name_that_does_not_open_does_not_hide_the_tenant_record() {
         .filter(|k| !k.contains("/art/"))
         .collect();
     real.sort();
-    // Two writes and one delete.
     assert_eq!(real.len(), 3, "{real:?}");
     let extent = ExtentId::new("x_none");
     let mut shadows = Vec::new();
@@ -4843,8 +4312,6 @@ async fn a_flat_name_that_does_not_open_does_not_hide_the_tenant_record() {
     }
 }
 
-/// A publication that the catalogue refuses gives up its record under
-/// the name it was written, in the tenant layout as in the flat one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_record_of_the_tenant_layout_is_removed_under_its_name() {
     let mut rig = rig_selected();
@@ -4852,8 +4319,6 @@ async fn a_refused_record_of_the_tenant_layout_is_removed_under_its_name() {
     let (_, signer) = rig.standard(BUCKET).await;
     let id = create_upload(&rig, &signer, "big").await;
     let etag = upload_part(&rig, &signer, "big", &id, 1, b"part one").await;
-    // The part is no longer what was listed when the batch runs: the
-    // catalogue refuses the publication after the record is written.
     let bridge = rig.bridge.clone();
     let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = written.clone();
@@ -4879,8 +4344,6 @@ async fn a_refused_record_of_the_tenant_layout_is_removed_under_its_name() {
     assert!(records(&rig).is_empty(), "the refused record is removed");
 }
 
-/// The record names the copy job reads out of a generation record are
-/// those of the layout the record is in.
 #[tokio::test(flavor = "current_thread")]
 async fn plan_keys_are_named_in_the_layout_asked_for() {
     use velmora_bridge::recovery::{other_plan_key, plan_keys};
@@ -4896,7 +4359,6 @@ async fn plan_keys_are_named_in_the_layout_asked_for() {
         keys,
         [format!("{TENANT}art/x_1"), format!("{TENANT}art/x_2")]
     );
-    // Each names the plan of the same extent in the other layout.
     assert_eq!(other_plan_key("m/art/x_1"), Some(keys[0].clone()));
     assert_eq!(other_plan_key(&keys[1]).as_deref(), Some("m/art/x_2"));
     for none in [

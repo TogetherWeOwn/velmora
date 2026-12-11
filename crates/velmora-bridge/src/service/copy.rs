@@ -43,13 +43,8 @@ use crate::types::{
     Precondition, S3Response, VersionRef, VersionStamp,
 };
 
-/// Times the copy is re-planned when the source changes under it.
 const ATTEMPTS: usize = 3;
 
-/// The key `x-amz-copy-source` names, in the request's own bucket.
-///
-/// The value is `/bucket/key` or `bucket/key`, percent-encoded like a
-/// request path, so it is parsed by the same rules.
 pub(super) fn source_key(
     headers: &Headers,
     policy: &Policy,
@@ -61,9 +56,6 @@ pub(super) fn source_key(
     }
 }
 
-/// [`source_key`] with the `versionId` the source names, read only where
-/// `versions` (the catalogue has versioning); elsewhere one is
-/// `NotImplemented`.
 fn source_version(
     headers: &Headers,
     policy: &Policy,
@@ -109,8 +101,6 @@ fn source_version(
     Ok((key, version))
 }
 
-/// Judges the `x-amz-copy-source-if-*` conditions of a copy on the
-/// generation it reads from.
 fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3Response> {
     let metadata = ObjectMetadata::new(
         generation.id.as_str().to_owned(),
@@ -126,10 +116,6 @@ fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3R
         .map_err(s3_error)
 }
 
-/// The live generation a copy reads from, after its
-/// `x-amz-copy-source-if-*` conditions held: the generation row alone.
-/// UploadPartCopy reads the extents of its range by the id of this
-/// generation, as a GET does.
 pub(super) async fn source_generation<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     headers: &Headers,
@@ -230,9 +216,6 @@ where
     Ok((generation, extents, stamp))
 }
 
-/// The version the current source of a copy is, by the id of the
-/// generation copied (so a later write to the key does not change it):
-/// none where the bucket never had versioning configured.
 async fn current_stamp<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -317,14 +300,11 @@ where
         .await
         .map_err(|e| noted(fault, e))?;
     if u32::try_from(extents.len()).ok() != Some(generation.extent_count) {
-        // Taken by a delete of the version since it was read.
         return Err(super::versioning::no_such_version());
     }
     Ok((generation, extents, stamp))
 }
 
-/// `PUT /bucket/key` with `x-amz-copy-source`. The caller authenticated
-/// the request and passed the mutation gates.
 pub(super) async fn copy_object<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     authed: &Authed,
@@ -350,16 +330,12 @@ where
             "Server-side copy is not enabled.",
         ));
     }
-    // A copy has no body; one that was sent would be silently dropped.
-    // It can come without a declared length, so the stream is asked too.
     if declared.is_some_and(|len| len != 0) || !crate::ingress::body_is_empty(body).await {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
     if authed.headers.get("x-amz-copy-source-range").is_some() {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
-    // No bytes arrive, so there is nothing a checksum value could be
-    // checked against.
     if ChecksumAlgorithm::ALL
         .iter()
         .any(|a| authed.headers.get(a.header()).is_some())
@@ -415,8 +391,6 @@ where
         .await
         .inspect_err(|_| mark_noted(observed, Stage::Lookup, &fault))?;
         observed.record_size(from.size);
-        // The copy keeps the checksum stored with the source. Computing
-        // another one would mean reading every byte.
         if wanted.is_some_and(|a| stored_checksum(&from).map(|c| c.algorithm()) != Some(a)) {
             return Err(S3Response::error(
                 501,
@@ -452,7 +426,6 @@ where
             state: GenerationState::Live,
             size: from.size,
             etag: from.etag.clone(),
-            // The bytes are the source's, whatever the directive says.
             checksum_json: from.checksum_json.clone(),
             content_json,
             user_meta_json,
@@ -546,7 +519,6 @@ where
         // Refused as well when a replay started after this request
         // passed the gate.
         restore_gate_observed(bridge, observed).await?;
-        // Plan again against what is live now.
     }
     observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(unavailable())

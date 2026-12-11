@@ -1,5 +1,3 @@
-//! Close both handshake and established sockets when a read probe times out.
-
 use std::{
     future::{ready, Ready},
     io,
