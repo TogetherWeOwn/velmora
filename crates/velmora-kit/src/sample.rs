@@ -673,4 +673,43 @@ mod tests {
         assert!(timeline_case(90, 2, Some(101)).is_empty());
         assert!(timeline_case(90, 2, None).is_empty());
     }
+
+    #[test]
+    fn evidence_matches_only_the_generation_with_its_md5() {
+        let object = |generation: &str, md5: u8| {
+            Entry::Object(Object {
+                bucket_id: "bucket".into(),
+                generation_id: generation.into(),
+                key: "k".into(),
+                size: 1,
+                etag: "etag".into(),
+                content_type: None,
+                headers: BTreeMap::new(),
+                checksum: None,
+                user_meta: BTreeMap::new(),
+                source_md5: Some(serde_bytes::ByteBuf::from(vec![md5; 16])),
+                extents: vec![],
+            })
+        };
+        let entries = vec![
+            Entry::Bucket(velmora_kit::Bucket {
+                id: "bucket".into(),
+                name: "name".into(),
+                bdk_wrapped: vec![0; 73],
+                kek_version: 1,
+            }),
+            object("earlier", 1),
+            object("later", 2),
+        ];
+        let evidence = [Evidence {
+            bucket_name: "name".into(),
+            key: "k".into(),
+            size: 1,
+            md5: vec![2; 16],
+            evidence_at: 100,
+            source: EvidenceSource::Run48Released,
+        }];
+        let matched: Vec<_> = match_candidates(&entries, &evidence).into_keys().collect();
+        assert_eq!(matched, ["later"]);
+    }
 }

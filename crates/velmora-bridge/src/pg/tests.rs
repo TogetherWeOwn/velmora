@@ -189,6 +189,26 @@ fn bound_values_are_validated_before_connection() {
 }
 
 #[test]
+fn debug_output_shows_no_bound_value() {
+    use crate::SqlValue;
+    let shown = |value: SqlValue| {
+        let params = super::value::Params::encode(&[value]).unwrap();
+        params
+            .typed()
+            .map(|(bound, _)| format!("{bound:?}"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        shown(SqlValue::Text("secret-a".into())),
+        shown(SqlValue::Text("secret-b".into()))
+    );
+    assert_eq!(
+        shown(SqlValue::Blob(b"a".to_vec())),
+        shown(SqlValue::Blob(b"b".to_vec()))
+    );
+}
+
+#[test]
 fn numeric_accepts_only_finite_integral_i64_values() {
     fn raw(weight: i16, sign: u16, digits: &[u16]) -> Vec<u8> {
         [digits.len() as u16, weight as u16, sign, 4]

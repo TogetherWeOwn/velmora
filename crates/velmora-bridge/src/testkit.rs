@@ -1110,3 +1110,15 @@ pub fn post_jobs(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_worker_build_never_enables_the_testkit() {
+        let manifest = include_str!("../../../workers/s3-bridge/Cargo.toml");
+        let build = manifest
+            .split_once("[dev-dependencies]")
+            .map_or(manifest, |(build, _)| build);
+        assert!(!build.contains("testkit"));
+    }
+}

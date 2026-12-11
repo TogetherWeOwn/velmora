@@ -677,4 +677,9 @@ mod tests {
             .unwrap();
         assert!(read_tenant_record(&safety, &kek, &other).await.is_err());
     }
+
+    #[test]
+    fn the_tenant_id_of_a_reference_is_pinned() {
+        assert_eq!(tenant_id_for("ws_alpha").unwrap(), "t_933b75ef95c609cb");
+    }
 }

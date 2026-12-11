@@ -1105,6 +1105,33 @@ fn create_request(reference: &str, idem: &str) -> S3Request {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_tenant_in_a_jurisdiction_not_served_is_refused() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let create = |jurisdiction: &str| {
+        let body = json!({"external_ref": "ws_eu", "jurisdiction": jurisdiction});
+        let body = body.to_string();
+        request(
+            "POST",
+            "/v1/tenants",
+            CONF,
+            None,
+            Some(jurisdiction),
+            Some(&body),
+        )
+    };
+
+    let refused = send_with_safety(&cat, &safety, create("eu")).await;
+    assert_eq!(
+        (refused.status, refused.code),
+        (400, "jurisdiction_not_served")
+    );
+    assert!(safety.keys().is_empty());
+    let created = send_with_safety(&cat, &safety, create("none")).await;
+    assert_eq!(created.status, 201);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn operator_monitoring_tenant_is_hidden_from_management() {
     let cat = fixture().await;
     let safety = MemBlobStore::new();

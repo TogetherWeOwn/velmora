@@ -1767,35 +1767,8 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
     let mut shard = vec![0u8; old.cipher_len as usize];
     let part = decode_part_to(&old.message_id, &article, &mut shard).unwrap();
     assert_eq!(part.written as u64, old.cipher_len);
-    rig.bridge.catalog.edit(&st.s.extent, |e| {
-        let packed = e.packed.clone().unwrap();
-        let other = parity::build(
-            &mut SystemRng,
-            T0.secs().0,
-            &["alt.binaries.test"],
-            &st.s.extent,
-            st.s.cipher.len() as u64,
-            &packed,
-            &[(5, sha256(&shard))],
-        );
-        e.parity = Some(other.unwrap());
-    });
-    let stored = rig.bridge.catalog.stored_plan(&st.s.extent).await.unwrap();
-    let renamed = stored
-        .parity_plan(&st.s.extent, st.s.cipher.len() as u64)
-        .unwrap()
-        .unwrap()
-        .articles;
-    let row = &renamed[0];
-    let mut bytes = vec![0u8; (row.cipher_offset + row.cipher_len) as usize];
-    bytes[row.cipher_offset as usize..].copy_from_slice(&shard);
-    let all: Vec<ArticleRow> = st.data.iter().chain(&renamed).cloned().collect();
-    let planted = render(&all, row, &bytes, false);
-    client
-        .post_article(&row.message_id, &planted)
-        .await
-        .unwrap();
     client.quit().await;
+    let row = plant_parity(&st, 5, &shard).await;
 
     let (read, _) = st.read().await;
     assert_eq!(read, ColdFetch::Filled(st.s.cipher.clone()));
@@ -1826,6 +1799,65 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
     }
     assert_eq!(verified(&stats), 3);
     assert_eq!(rig.bridge.budget.in_use(), 0);
+}
+
+#[tokio::test]
+async fn a_rebuilt_article_from_other_bytes_is_not_used() {
+    let st = posted(17, THREE, 1).await;
+    let lost = &st.data[1];
+    let mut other = st.s.cipher.clone();
+    other[lost.cipher_offset as usize] ^= 1;
+    let shards: Vec<&[u8]> = st
+        .data
+        .iter()
+        .map(|row| &other[row.cipher_offset as usize..][..row.cipher_len as usize])
+        .collect();
+    let shard = velmora::rs::encode(&shards, &[0]).unwrap().remove(0);
+    plant_parity(&st, 0, &shard).await;
+    st.rig.servers[0].hide(&lost.message_id).await;
+
+    let (read, stats) = st.read().await;
+
+    assert_eq!(read, ColdFetch::Unrecoverable);
+    assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 1));
+}
+
+async fn plant_parity(st: &Stripe, row: u16, shard: &[u8]) -> ArticleRow {
+    let rig = &st.rig;
+    let cipher_len = st.s.cipher.len() as u64;
+    rig.bridge.catalog.edit(&st.s.extent, |e| {
+        let packed = e.packed.clone().unwrap();
+        let groups = ["alt.binaries.test"];
+        let rows = [(row, sha256(shard))];
+        let plan = parity::build(
+            &mut SystemRng,
+            T0.secs().0,
+            &groups,
+            &st.s.extent,
+            cipher_len,
+            &packed,
+            &rows,
+        );
+        e.parity = Some(plan.unwrap());
+    });
+    let stored = rig.bridge.catalog.stored_plan(&st.s.extent).await.unwrap();
+    let renamed = stored
+        .parity_plan(&st.s.extent, cipher_len)
+        .unwrap()
+        .unwrap()
+        .articles;
+    let planted = renamed[0].clone();
+    let mut bytes = vec![0u8; (planted.cipher_offset + planted.cipher_len) as usize];
+    bytes[planted.cipher_offset as usize..].copy_from_slice(shard);
+    let all: Vec<ArticleRow> = st.data.iter().chain(&renamed).cloned().collect();
+    let mut client = rig.raw_client(0).await;
+    let article = render(&all, &planted, &bytes, false);
+    client
+        .post_article(&planted.message_id, &article)
+        .await
+        .unwrap();
+    client.quit().await;
+    planted
 }
 
 #[tokio::test]

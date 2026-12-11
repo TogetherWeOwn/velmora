@@ -915,6 +915,10 @@ mod tests {
             let bucket = observed.tenant_bucket();
             assert!(bucket.starts_with("managed_") && bucket.len() == 9);
             assert_eq!(observed.tenant_bucket(), bucket);
+            assert_eq!(
+                format!("{:?}", observed.meter_tenant()),
+                "Some(MeterTenant)"
+            );
             buckets.insert(bucket);
         }
         assert!(buckets.len() > 1 && buckets.len() <= 16);
