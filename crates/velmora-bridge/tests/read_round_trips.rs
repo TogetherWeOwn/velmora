@@ -1,14 +1,7 @@
-//! Catalogue round trips of GET and HEAD, measured on the real bridge over
-//! the test catalogue (SQLite, or PostgreSQL with `VELMORA_TEST_PG_URL` and
-//! the `testkit-pg` feature).
-//!
-//! A request signed under a secret this isolate has verified asks for its
-//! object in the statement that reads its authority. The first request of
-//! a key in an isolate (most requests of production, which runs in many
-//! short-lived isolates) cannot: nothing of an object is read before its
-//! signature is judged. It reads the authority, judges the signature, then
-//! reads the live generation and the extents of its range as one statement
-//! (not the generation and its extents in turn). Both must answer alike.
+//! Catalogue round trips of GET and HEAD on the real bridge over the test
+//! catalogue (SQLite, or PostgreSQL with `VELMORA_TEST_PG_URL` and the
+//! `testkit-pg` feature): a key's first request in an isolate must answer
+//! as its second does, in fewer round trips than before.
 
 mod service_support;
 

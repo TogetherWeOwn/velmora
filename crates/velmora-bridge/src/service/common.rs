@@ -887,14 +887,9 @@ where
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
     }
-    // A GET signed under a secret this isolate had not verified read its
-    // authority alone. Now that the signature is judged, its object and
-    // the extents of its range come in one statement, as they come with
-    // the authority of a request under a verified secret: one catalogue
-    // round trip, not the live generation and its extents in two. The
-    // statement joins the object only for an active key with a grant on
-    // a bucket of its own principal, so a key revoked since the first
-    // read gets nothing; without an answer the plan reads as it did.
+    // Once the signature is judged, the object and the extents of its
+    // range come in one statement; without an answer the plan reads as
+    // before, and the statement's own gate refuses a key revoked since.
     if let (Some(read), Some(key), Some(row)) = (read, target.key.as_deref(), &verified_row) {
         let cold = read.found.is_none()
             && !read.head
