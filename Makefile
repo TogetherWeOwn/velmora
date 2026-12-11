@@ -1,5 +1,5 @@
 SHELL := bash
-.DEFAULT_GOAL := check
+.DEFAULT_GOAL := check-changed
 TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
@@ -36,4 +36,5 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: fmt-check lint
+staged:
+	bash scripts/check-changed.sh --staged

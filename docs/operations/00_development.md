@@ -5,8 +5,9 @@
 ```sh
 git clone https://github.com/TogetherWeOwn/velmora
 cd velmora
-make setup   # cargo fetch --locked, and the pre-commit hook
-make check   # fmt, clippy, cargo check, tests, cargo-deny
+make setup          # cargo fetch --locked, and the pre-commit hook
+make check-changed  # comment length, fmt, then clippy and tests of each package you changed
+make check          # the whole workspace: fmt, clippy, cargo check, tests, cargo-deny
 ```
 
 Tools:
