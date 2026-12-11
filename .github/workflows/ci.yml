@@ -161,6 +161,7 @@ jobs:
                 workers/pg-load/*)
                   affected[rust]=true
                   affected[wasm]=true
+                  affected[msrv]=true
                   ;;
                 crates/velmora-cpu-bench/*|crates/velmora-parity-bench/*)
                   affected[rust]=true
@@ -173,6 +174,7 @@ jobs:
                   ;;
                 crates/velmora-recover/*)
                   affected[rust]=true
+                  affected[msrv]=true
                   ;;
                 *)
                   all=true
@@ -409,20 +411,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo check --locked -p velmora
       - run: cargo check --locked -p velmora --no-default-features
       - run: cargo check --locked -p velmora-ssrf-guard
-      - run: cargo check --locked -p velmora-s3-proto -p velmora-bridge
-      - run: cargo check --locked -p velmora-parity-bench
-      - run: cargo check --locked -p velmora-cpu-bench
-      - run: cargo check --locked -p velmora-kit
+      - name: Check each package at its rust-version
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.rust_version) | "\(.rust_version) \(.name)"' |
+            while read -r version package; do
+              rustup toolchain install "$version" --profile minimal --no-self-update < /dev/null
+              cargo "+$version" check --locked -p "$package" < /dev/null
+            done
       - name: Install Rust 1.91 (Worker SDK minimum)
         run: |
           rustup toolchain install 1.91 --profile minimal --no-self-update
           rustup default 1.91
       - run: cargo check --locked -p velmora --features worker-pinned-tls
       - run: cargo check --locked -p velmora --features worker-socks5-tls
-      - run: cargo check --locked -p velmora-s3-bridge
 
   cargo-deny:
     name: cargo-deny
@@ -653,36 +658,25 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
-      - name: Test the wasm section stripper
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_strip_wasm.py
       - name: Test the entry module (entry.mjs)
         working-directory: workers/s3-bridge
         run: node --test test/*.test.mjs
-      - name: Test the registry path remap of bundle.sh
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_registry_src_dirs.py
-      - name: Test the bundle size check and report
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_bundle_size.py
-      - name: Test the production config generator
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_deploy_config.py
-      - name: Test the production D1 migration guard and the recovery drill
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_deploy_d1_guard.py && python3 -I tools/test_dr_drill.py
-      - name: Test the CX readback
-        working-directory: workers/s3-bridge
-        run: python3 -I tools/test_cx_readback.py
       - name: Install pinned wrangler (npm ci)
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test the catalogue export and import scripts
+      - name: Test the tools and ops scripts
         working-directory: workers/s3-bridge
-        run: python3 -I tools/test_catalog_export.py
+        run: |
+          set -euo pipefail
+          for dir in tools ops ops/canary; do
+            python3 -I -m unittest discover -s "$dir" -p 'test_*.py'
+          done
       - name: Build the Worker bundle
         working-directory: workers/s3-bridge
         run: bash bundle.sh
+      - name: Test the queue handler of the built Worker
+        working-directory: workers/s3-bridge
+        run: node tools/test_queue_metrics.mjs
       - name: Bundle contents (stripped, no registry path)
         working-directory: workers/s3-bridge
         run: |
