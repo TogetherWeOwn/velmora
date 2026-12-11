@@ -489,7 +489,7 @@ class CopyTests(unittest.TestCase):
         stale = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
         self.assertNotEqual(stale.returncode, 0, "a stale F1 receipt accepted an already-started F7")
         self.assertEqual(d1("SELECT * FROM restore_state"), [ARMED])
-        d1("DELETE FROM meta")
+        d1("DELETE FROM meta")  # fixture reset only; operators never clear it
         result = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(d1("SELECT * FROM restore_state"), [BEFORE])

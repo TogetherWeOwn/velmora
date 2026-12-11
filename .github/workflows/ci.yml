@@ -18,6 +18,8 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  # Re-pin the digest deliberately, checked out of band (the release's .sha256
+  # file and the GitHub asset digest agreed on 2026-11-21).
   NEXTEST_VERSION: "0.9.152"
   NEXTEST_SHA256: "521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
 
@@ -43,6 +45,9 @@ jobs:
       - name: Install gitleaks
         env:
           GITLEAKS_VERSION: 8.30.1
+          # SHA-256 of gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz, copied
+          # from the release's gitleaks_${GITLEAKS_VERSION}_checksums.txt.
+          # Bump together with GITLEAKS_VERSION, never on its own.
           GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
           set -euo pipefail
@@ -65,6 +70,10 @@ jobs:
       # It runs AFTER the scan: on pull_request it is the PR's copy, so it
       # must not get a chance to touch the pinned policy or the binary
       # before the scan has already passed or failed under `set -e`.
+      # Side effect: a finding merged in from another branch is reported
+      # again under the merge commit's SHA, so a `.gitleaksignore` entry for
+      # it does not cover a branch that merges main into itself. Rebase
+      # instead, or allowlist by rule/path in .gitleaks.toml.
       - name: Scan the full history
         env:
           GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
@@ -221,6 +230,9 @@ jobs:
   public-pr-security:
     needs: changes
     if: github.event_name == 'pull_request' && github.event.repository.private == false
+    # The nested OSV reusable requires this exact permission ceiling: actions
+    # reads same-run comparison artifacts, contents reads the PR tree/history,
+    # and security-events uploads comparison SARIF. No secrets are passed.
     permissions:
       actions: read # Nested OSV reads same-run comparison artifacts.
       contents: read
@@ -322,6 +334,8 @@ jobs:
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features
       - run: cargo check --locked -p velmora-pg-load --target wasm32-unknown-unknown
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-transport -- -D warnings
+      # The simd128 yEnc fast path must keep compiling (Workers run V8 with
+      # Wasm SIMD; workers/s3-bridge/bundle.sh builds with this RUSTFLAGS).
       - run: RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p velmora --target wasm32-unknown-unknown --no-default-features
       - name: Parity codec self-check under wasm (scalar, then simd128)
         run: |
@@ -352,6 +366,7 @@ jobs:
       AR_wasm32_unknown_unknown: llvm-ar-18
       # Must equal the locked wasm-bindgen; the runner refuses another schema.
       WASM_BINDGEN_VERSION: "0.2.129"
+      # The release's published .sha256sum for the x86_64 musl archive.
       WASM_BINDGEN_SHA256: 82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -370,9 +385,12 @@ jobs:
           wasm-ld-18 --version
       - run: cargo fetch --locked
       - run: cargo check --locked -p velmora-ssrf-guard --target wasm32-unknown-unknown
+      # Check default native-tls alone before Worker features can mask missing
+      # Wasm backend wiring through Cargo feature unification.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-pinned-tls -- -D warnings
       - run: cargo clippy --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-socks5-tls -- -D warnings
+      # Retain compatibility when consumers leave native-tls enabled on wasm.
       - run: cargo check --locked -p velmora --target wasm32-unknown-unknown --all-features
       - name: Install pinned wasm-bindgen-test-runner
         run: |
@@ -450,6 +468,9 @@ jobs:
           deny_version="0.20.2"
           asset="cargo-deny-${deny_version}-x86_64-unknown-linux-musl.tar.gz"
           base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${deny_version}"
+          # Pinned digest recorded in-repo so a replaced release artifact
+          # fails closed instead of executing. Re-pin deliberately when the
+          # version above changes, verifying the digest out-of-band first.
           expected_sha256="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
           curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 \
             -o "/tmp/${asset}" "${base}/${asset}"
@@ -688,6 +709,14 @@ jobs:
             echo "index_bg.wasm still names a registry source path"
             exit 1
           fi
+      # The only blocking size check is Cloudflare's own limit: 64 MiB
+      # uncompressed on every plan, no compressed limit
+      # (developers.cloudflare.com/workers/platform/limits/#worker-size),
+      # on what `wrangler deploy --dry-run` would upload (its "Total
+      # Upload"). The other limit, 1 s of start-up, has no CI measurement:
+      # the dry run reports none. Cloudflare measures it on each upload and
+      # refuses a deploy over it (error 10021); it reported 3 to 6 ms for
+      # every bundle from 2.8 to 16.0 MB (2026-11-21).
       - name: Worker size limit (64 MiB uncompressed upload)
         working-directory: workers/s3-bridge
         run: |
@@ -769,6 +798,10 @@ jobs:
         run: |
           set -euo pipefail
           zip="awscli-exe-linux-x86_64-2.31.23.zip"
+          # Digest of the release zip, recorded after verifying its PGP
+          # signature against the AWS CLI Team key (fingerprint
+          # FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C) out of band.
+          # A replaced artifact fails closed here.
           expected_sha256="eca61882437a815d7a7df9e70982a71cdaef0c4061cf4fb63a07726bd6dfee08"
           curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 -o "/tmp/${zip}" "https://awscli.amazonaws.com/${zip}"
           echo "${expected_sha256}  /tmp/${zip}" | (cd /tmp && sha256sum -c -)

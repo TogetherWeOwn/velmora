@@ -76,6 +76,7 @@ fn a_delete_document_names_its_keys_in_order() {
 fn a_delete_document_that_is_not_one_is_refused() {
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
     assert_eq!(malformed(&delete_xml(1001)), ErrorCode::MalformedXML);
+    // The caller's own limit holds too, and S3's caps it.
     assert_eq!(
         parse_delete(delete_xml(3).as_bytes(), &policy(), 2).unwrap_err(),
         ErrorCode::MalformedXML

@@ -127,6 +127,7 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
         );
       }
     }
+    // Without a ray ID (a service binding) the answer has an ID of its own.
     const local = await new entry.default(ctx, env).fetch(
       new Request("https://s3.test/b/k", { headers: { "x-stub-throw": "1" } }),
     );

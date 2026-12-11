@@ -1286,6 +1286,9 @@ async fn hot_shape_counts_only_evictable_bytes_and_separates_never_read() {
     );
 }
 
+/// Count meta-row writes on either backend. SQLite uses its committed-write
+/// meter. The PostgreSQL fixture's row trigger advances a sequence, so a
+/// subsequent rollback cannot hide that a statement wrote a row.
 struct MetaWrites<'a>(&'a TestSql);
 
 impl<'a> MetaWrites<'a> {

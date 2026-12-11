@@ -2,9 +2,13 @@ use sha2::{Digest, Sha256};
 use velmora_s3_proto::sign::{sign_request, SignedRequest, SigningKey, Unsigned, EMPTY_SHA256};
 use velmora_s3_proto::{verify, Authority, Credential, ErrorCode, Headers, Limits, Policy, Target};
 
+/// 2013-05-24T00:00:00Z, the time of the published examples.
 const NOW: i64 = 1_369_353_600;
 const HOST: &str = "store.example";
 
+/// The example credentials of the AWS SigV4 documentation ("Signature
+/// Calculations for the Authorization Header"): published test values,
+/// not credentials.
 const DOC_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const DOC_SECRET: &[u8] = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const DOC_HOST: &str = "examplebucket.s3.amazonaws.com";
@@ -191,6 +195,8 @@ fn sigv4_signed_request_passes_own_verifier() {
     assert_eq!(check("GET", &list), Ok(()));
 }
 
+/// The published "GET Bucket Lifecycle" example: a query key without a
+/// value is signed as `lifecycle=`.
 #[test]
 fn sigv4_empty_query_value_matches_aws_test_vector() {
     let signed = sign_request(

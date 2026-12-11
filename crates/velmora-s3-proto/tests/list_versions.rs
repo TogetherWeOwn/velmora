@@ -102,6 +102,7 @@ fn parameters_are_validated() {
         ErrorCode::InvalidArgument
     );
     assert!(page("&max-keys=x").is_err());
+    // Capped at 1000, as S3 does.
     assert_eq!(page("&max-keys=5000").unwrap().wanted(), 1001);
     assert_eq!(page("").unwrap().wanted(), 1001);
 }

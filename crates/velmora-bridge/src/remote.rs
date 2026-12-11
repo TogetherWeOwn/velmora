@@ -405,6 +405,7 @@ impl<H: HttpSend> S3Remote<H> {
         let tries = if op == Operation::Get { 1 } else { TRIES };
         let mut pause = FIRST_PAUSE_MS;
         for attempt in 1..=tries {
+            // Signed anew for each try: the date is part of the signature.
             let now = clock.now().0;
             let signed = sign_request(&key, &self.cfg.host, now.div_euclid(1000), &unsigned)
                 .map_err(|_| {

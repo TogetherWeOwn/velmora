@@ -16,6 +16,8 @@ _spec = importlib.util.spec_from_file_location("bundle_size", os.path.join(_HERE
 bs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bs)
 
+# What wrangler 4.161.0 printed for a real dry run (2,905,738 B wasm +
+# 62,623 B shim.js = 2,968,361 B), with its colour codes.
 LOG = "\x1b[2m...\x1b[0m\nTotal Upload: 2898.79 KiB / gzip: 1221.25 KiB\nYour Worker has access to\n"
 
 

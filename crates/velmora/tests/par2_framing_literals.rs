@@ -3,6 +3,9 @@ use velmora::par2::RecoverySet;
 
 const PAR2_RS: &str = include_str!("../src/par2.rs");
 
+/// Local mirror of the crate's IFSC stride, used to build fixtures below (not
+/// imported: the constant is private). Must stay 20: 16-byte MD5 + 4-byte LE
+/// CRC32 per slice checksum.
 const IFSC_ENTRY_SIZE: usize = 20;
 const ZERO_CHUNK_SIZE: usize = 8192;
 
