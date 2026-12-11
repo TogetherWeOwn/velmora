@@ -4,8 +4,13 @@ use crate::types::{
     BridgeError, DispatchReport, IntentFence, Job, JobOutcome, Result, UnixMs, WriteId, JOB_VERSION,
 };
 
+/// How long the `open` rows of a write wait before the sweep takes them.
+/// A request lives minutes; the distance to [`WRITER_MAX_AGE_MS`] is the
+/// time a writer that passed its age check may still take to publish.
 pub const SWEEP_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// A sliced write older than this does not write a recovery record any
+/// more: it gives up and leaves its rows to the sweep.
 pub const WRITER_MAX_AGE_MS: i64 = 12 * 60 * 60 * 1000;
 
 pub const SWEEP_BATCH: u32 = 20;
@@ -37,6 +42,8 @@ where
         match self.stamp_checked().await {
             Ok(Some(counter)) => Ok(counter),
             Ok(None) => Err(JobOutcome::Ack),
+            // The check could not be made: the same as a rollback for
+            // this run.
             Err(e) => {
                 job_failed(&e);
                 Err(crate::jobs::RETRY)
@@ -79,6 +86,8 @@ where
                 return Ok(JobOutcome::Ack);
             }
         }
+        // The checks once more, as late as possible: a restore of the
+        // catalogue or a replay may have started since the fence.
         let stamp = match self.sweep_allowed().await {
             Ok(stamp) => stamp,
             Err(outcome) => return Ok(outcome),

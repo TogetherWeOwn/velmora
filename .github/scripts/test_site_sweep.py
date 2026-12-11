@@ -1,4 +1,29 @@
 #!/usr/bin/env python3
+"""Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
+
+Test sites live on *.workers.dev only and are cleaned up automatically.
+
+Owner tag = name prefix. Every test-site resource is named
+    ts-<project>-<key>[-<role>]
+where <key> is `pr<N>` for a pull request or a row slug of lower-case
+letters and digits only (no hyphens: the first hyphen after the key starts
+the role). The Worker
+and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
+share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
+(Worker secrets go with the Worker).
+
+A key is deleted when ANY of:
+  * its PR is merged or closed;
+  * nothing under it changed for --idle-hours (default 24);
+  * it is older than --max-hours (default 72), counted from first creation;
+    a longer-lived site is deleted and recreated, never kept.
+A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
+is detached, the site deleted, and the run exits 2 so it shows red.
+
+Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
+GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
+first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
+"""
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 CF = "https://api.cloudflare.com/client/v4"
@@ -68,7 +93,7 @@ class Cloudflare:
             except Exception:
                 pass
         elif code != 404:
-            return None
+            return None  # cannot read: age unknown, keep it this run
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
         return now if c == 200 else None
     def delete(self, path):

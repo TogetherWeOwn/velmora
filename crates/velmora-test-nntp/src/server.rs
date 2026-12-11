@@ -381,6 +381,8 @@ async fn handle_connection(
         .await;
 
     let mut buf = String::new();
+    // Group selected by a successful GROUP (RFC 3977 s5.1): XOVER with a
+    // range requires one, otherwise the server answers 412.
     let mut selected: Option<String> = None;
     loop {
         buf.clear();
@@ -490,6 +492,10 @@ async fn handle_connection(
                     arg.clone()
                 };
                 let spool = shared.spool.lock().await;
+                // RFC 3977 s3.1.2: a group that is neither the configured
+                // group nor carried by any stored article does not exist.
+                // Stored, not visible: a group whose articles are all hidden
+                // is still available, just empty (`211 0 0 0` below).
                 let known = g == shared.config.group
                     || shared.config.articles.iter().any(|a| a.group == g)
                     || spool.posted.iter().any(|a| a.group == g);
@@ -518,6 +524,12 @@ async fn handle_connection(
                 if !check_auth(&shared.config, &authed, &mut writer).await {
                     continue;
                 }
+                // RFC 3977 §7.6.3: `group high low status` (high first), one
+                // line per group. Advertise the configured group plus every
+                // group carried by stored articles (fixtures or spool), so a
+                // group introduced by POST is discoverable. Bounds cover
+                // visible articles only, matching GROUP (a fully-hidden group
+                // reports 0 0).
                 let spool = shared.spool.lock().await;
                 let mut names: Vec<String> = shared
                     .config

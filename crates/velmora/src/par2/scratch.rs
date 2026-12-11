@@ -1,10 +1,39 @@
+//! Scratch-object contract for Container repair, shared by the ingest
+//! Worker (which stages inputs), the repair Worker (which streams them
+//! into the Container) and the Container server (which materialises them
+//! in its scratch directory).
+//!
+//! Layout under the `INGEST_SCRATCH` R2 bucket:
+//!
+//! - inputs: `ingest-scratch/{job_id}/r{round}/in/{sha256(file_name)}`
+//!   plus `ingest-scratch/{job_id}/r{round}/in/manifest.json`
+//! - outputs: `ingest-scratch/{job_id}/r{round}/out/{sha256(file_name)}`
+//!   plus `ingest-scratch/{job_id}/r{round}/out/result.json`
+//!
+//! The prefix is derived, never trusted: callers validate an incoming
+//! prefix by rebuilding it from `(job_id, round)` and comparing, so a
+//! crafted prefix cannot point repair at another job's objects.
+//!
+//! `manifest.json` also carries a `staging_id`: the writer (verify)
+//! derives it from every staged file's content hash, so identical
+//! bytes keep the id and any byte change yields a new one. File names
+//! and sizes alone do not identify a staging — a damaged file usually
+//! keeps its full length — so repair idempotency keys on a digest that
+//! includes the `staging_id`; otherwise a redriven job (which reuses
+//! round 1) would replay the previous generation's verdict.
+
 use sha2::{Digest, Sha256};
 
+/// Root segment of every scratch prefix (matches the buckets' 7-day
+/// lifecycle rule prefix).
 pub const SCRATCH_ROOT: &str = "ingest-scratch";
 pub const MAX_SCRATCH_FILES: usize = 1024;
 pub const MAX_SCRATCH_TOTAL_BYTES: u64 = 8 << 30;
+/// File names arrive from NZB/PAR2 metadata: one path component, bounded.
 pub const MAX_FILE_NAME_BYTES: usize = 255;
 
+/// Job ids travel in URLs and R2 keys: keep them narrow (same shape the
+/// ingest job machine accepts).
 fn validate_job_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 64
@@ -50,6 +79,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Scratch object key for a staged file: lowercase hex sha256 of the
+/// file name, so object keys never carry untrusted name bytes.
 pub fn object_key_for_file_name(file_name: &str) -> String {
     sha256_hex(file_name.as_bytes())
 }

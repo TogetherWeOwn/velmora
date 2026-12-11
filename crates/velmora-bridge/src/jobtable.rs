@@ -1,3 +1,6 @@
+//! The jobs an isolate runs, held where a later invocation can reach
+//! them.
+//!
 //! A job holds a [`Charge`](crate::ingress::Charge) against the
 //! isolate's byte budget, an extent in memory and its sockets. All of it
 //! is given back when the future of the job is dropped. An invocation
@@ -6,6 +9,25 @@
 //! nothing ever runs its destructors. The isolate lives on and serves
 //! the next invocations with those bytes still charged; after a few such
 //! jobs every job waits for room that never comes.
+//!
+//! So a job does not live in the frame of its invocation. The invocation
+//! puts it in the isolate's [`JobTable`] and polls it there
+//! ([`JobTable::run`]). A job that ends, or whose invocation is dropped,
+//! leaves the table. One that is still there after
+//! [`JOB_MAX_AGE_MS`] belongs to an invocation that is gone, since the
+//! platform ends every invocation before that: [`JobTable::reap`] drops
+//! it, which gives back its charge and its memory together. A charge is
+//! therefore never given back while its memory may still be in use.
+//!
+//! Sixteen minutes is long: cancelled invocations come in bursts, and a
+//! few of them hold the budget of an isolate until then. So a live
+//! invocation also marks its job every [`JOB_BEAT_MS`]
+//! ([`Running::seen`]), on a timer of its own. The timers of a cancelled
+//! invocation never fire, so its job stops being marked, and
+//! [`JobTable::reap_quiet`] drops a job not marked for [`JOB_QUIET_MS`].
+//! Should a live invocation be that late once, its job is dropped and
+//! its message is tried again: nothing is given back twice, and no
+//! memory stays in use behind a charge that was returned.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -26,9 +48,19 @@ pub const JOB_BEAT_MS: i64 = 5_000;
 
 pub const JOB_QUIET_MS: i64 = 60_000;
 
+/// How long an invocation waits for its job: 13 minutes. After that it
+/// drops the job and has the message tried again.
+///
 /// The beat is a timer that is always pending, so the runtime never
 /// sees an invocation whose job waits on something that cannot come as
-/// hung, which it ended at once when the job was awaited alone.
+/// hung, which it ended at once when the job was awaited alone. This
+/// limit ends such an invocation instead. It is under the 15 minutes
+/// the platform gives an invocation of a queue consumer, so the job is
+/// dropped inside its own invocation and the retry is asked for rather
+/// than left to the platform; and it is about twice the longest
+/// invocation that succeeded in a day of production (393 s), so no job
+/// that was going to end is cut short. A job has no shorter limit of
+/// its own to go by: it renews its lease for as long as it runs.
 pub const JOB_WAIT_MS: i64 = 13 * 60 * 1000;
 
 pub const JOB_GROUP_START_MS: i64 = 60_000;

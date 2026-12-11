@@ -6,7 +6,8 @@
 //! client share `ek (1184) || x25519 (32)`, server share
 //! `ciphertext (1088) || x25519 (32)`, secret `ml-kem (32) || x25519 (32)`.
 //! Neither half needs aws-lc-rs, so the same group runs natively and in
-//! wasm32 (Workers).
+//! wasm32 (Workers). Randomness comes from ring's `SystemRandom`, the
+//! source the rest of the TLS stack already uses on both targets.
 //!
 //! The client also offers its X25519 half as a plain X25519 share
 //! (`hybrid_component`), so a classic-only server completes in one round
@@ -32,6 +33,8 @@ fn x25519() -> &'static dyn SupportedKxGroup {
     rustls::crypto::ring::kx_group::X25519
 }
 
+/// Fills the caller's buffer in place, so the secret randomness (the
+/// ML-KEM seed or `m`) lives only where the caller wipes it.
 fn fill_random(out: &mut [u8]) -> Result<(), Error> {
     SystemRandom::new()
         .fill(out)
@@ -109,6 +112,8 @@ impl ActiveKeyExchange for Active {
         }
         let (ct, classical_share) = server_share.split_at(CT_LEN);
         let ct = ml_kem_768::Ciphertext::try_from(ct).map_err(|_| INVALID_KEY_SHARE)?;
+        // X25519 first: a bad classic share fails before any ML-KEM secret
+        // exists.
         let Active { classical, dk, .. } = *self;
         let classical = classical.complete(classical_share)?;
         let mut pq_secret = dk.decapsulate(&ct);

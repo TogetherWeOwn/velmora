@@ -1,3 +1,107 @@
+//! Provider connection permits held in memory by a gate.
+//!
+//! The catalogue's permits ([`crate::sql`], table `provider_permits`) cost
+//! database rows for every connection a job opens. A gate hands out the
+//! same permits from memory: a long-lived object (a Durable Object on
+//! Workers), asked over a request, with nothing written when a permit is
+//! taken, renewed or given back.
+//!
+//! There is a gate per provider account, or per pool of accounts that
+//! share a limit: what a limit covers is the smallest unit one gate can
+//! keep it for. One object answers its requests in turn, so an account
+//! busier than one object can serve is divided over several gates
+//! ([`GateProvider::part`]): each takes the slots `n` with
+//! `n % shards == shard` and the matching part of every limit, and the
+//! parts add up to the account. A gate is named
+//! `permits:<unit>:<shard>` ([`gate_name`]).
+//!
+//! A permit is a limit on connections and source addresses, not a
+//! correctness fence. What a job may write is still decided by the lease
+//! token of its outbox row and by nothing in here.
+//!
+//! # The same rules as the catalogue
+//!
+//! [`Core`] keeps numbered slots per provider and applies the rules of
+//! the SQL statements one for one: `max_conns`, the slot kept back for
+//! reads, the limit a pool of accounts shares, `max_ips` and the address
+//! kept back for reads, a lifetime per class, a token per acquisition
+//! that renew and release must name.
+//!
+//! # Sessions
+//!
+//! A holder talks to a gate over a **session**: a connection the object
+//! keeps open without staying in memory (a hibernatable WebSocket on
+//! Workers). The first request opens it, what follows are messages on
+//! it, and its end, however it comes, frees its slots at once. The
+//! slots of a session are kept with its connection ([`SessionState`]),
+//! not in storage: the host hands them back when the object comes into
+//! memory again ([`Gate::resume`]), so a pause between two messages
+//! costs nothing and loses nothing.
+//!
+//! # Losing the memory
+//!
+//! What a pause does not lose, a deploy may: new code can cut every
+//! session, and the object then starts with no slots while holders of
+//! the old ones may still have connections open. Three things make that
+//! safe:
+//!
+//! - **Tokens never repeat.** They start from the time of the start, so
+//!   a holder from before cannot renew or free a slot handed out after.
+//!   Its next renewal is refused and it drops its socket.
+//! - **A horizon is stored before any slot is promised**: one small
+//!   record ([`GateRecord`]) with the latest time a job's slot and a
+//!   read's slot may still be held. It moves in steps of
+//!   [`HORIZON_STEP_MS`], so it is written once per step under load and
+//!   never otherwise.
+//! - **The first start of new code inside the horizon waits it out.**
+//!   The record names the code that last ran (`boot`). A start under
+//!   another name that finds no session, inside the horizon, counts the
+//!   places of each class as taken for one lifetime of the class (no
+//!   old slot was renewed since), and stores that wait with the new
+//!   name. Reads have short slots: after their wait, a read may use
+//!   what jobs could never hold (the slot and the address kept back
+//!   for reads) while the jobs' wait still runs. Every first start of
+//!   new code also forgets which slot rows the gate had seized and
+//!   asks the catalogue again: two writes per deploy, and one more
+//!   for every further account or pool the gate serves.
+//!
+//! A start of the same code waits for nothing: its sessions are its
+//! slots. What that leaves open is a reset that cuts sessions without a
+//! deploy (the object crashed, its machine was lost) while their
+//! holders live on: until such a holder's next renewal is refused (one
+//! renewal interval) the gate may hand its place out again, and the
+//! provider refuses a connection over its limit. Closing that needs a
+//! write at the start and at the end of every busy period, which is
+//! the cost this design removes.
+//!
+//! # Old and new side by side
+//!
+//! During a rollout some Workers still take permits from the catalogue
+//! while others ask the gate. Both together must stay under the limits,
+//! so the catalogue's slot rows stay the one arbiter of who owns a
+//! connection:
+//!
+//! - The gate **seizes** the free slot rows of a provider: it takes them
+//!   as an ordinary holder named after itself ([`gate_holder`]) with an
+//!   expiry far in the future. A catalogue caller cannot take a seized
+//!   row, and the gate cannot seize a row a catalogue caller holds.
+//! - The gate hands out nothing on a provider until it owns **every**
+//!   row of it and of every account that shares its pool. Until then the
+//!   catalogue callers drain: they finish or expire, and find fewer and
+//!   fewer free rows.
+//! - Going back, the catalogue side asks the gate to **retire**. The
+//!   gate stops handing out, waits for its own slots to end, and only
+//!   then frees the rows.
+//!
+//! So at every moment each connection of an account is owned by exactly
+//! one side. The seizure is written once, not per permit.
+//!
+//! The same holds between gates. A gate seizes only the rows of its own
+//! part and hands out a slot only while its row is its own, so Workers
+//! that divide an account differently (a rollout that changes the
+//! number of gates) still cannot hold one connection twice. The shares
+//! of `max_ips` and of a pool are tied to slots for the same reason.
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -34,6 +138,8 @@ pub const SESSION_STATE_MAX: usize = 12_000;
 
 pub const SESSION_IDLE_MS: i64 = 30_000;
 
+/// Margin for the difference between the clocks of two machines the
+/// object ran on, added to every wait after a start.
 pub const SKEW_MS: i64 = 5_000;
 
 pub const SEIZE_EVERY_MS: i64 = 2_000;
@@ -49,6 +155,8 @@ fn reserve(max: u32) -> u32 {
     u32::from(max >= 2)
 }
 
+/// The limits of one provider account, as the caller's configuration
+/// has them. No host and no credentials cross to the gate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateProvider {
     pub id: String,
@@ -533,6 +641,7 @@ pub struct GateRecord {
 #[allow(async_fn_in_trait)]
 pub trait GateStore {
     async fn load(&self) -> Result<Option<GateRecord>>;
+    /// Returns once the record is durable.
     async fn save(&self, record: &GateRecord) -> Result<()>;
 }
 
@@ -592,6 +701,9 @@ fn int(row: &[SqlValue], i: usize) -> Result<i64> {
 }
 
 impl<S: Sql, D: GateStore> Gate<S, D> {
+    /// `boot` names the code the object runs (on Workers the id of the
+    /// deployed version): a start under another `boot` than the stored
+    /// one is the first after a deploy.
     pub fn new(sql: S, store: D, boot: impl Into<String>) -> Self {
         Gate {
             sql,
@@ -652,6 +764,8 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(self.with(|i| i.core.next()))
     }
 
+    /// The session as the host keeps it with the connection. Written
+    /// after every request on the session, before its reply leaves.
     pub fn session(&self, id: u64, now: UnixMs) -> SessionState {
         let held = match self.started() {
             true => self.with(|i| i.core.of_session(id, now.0)),
@@ -781,6 +895,7 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             && part >= i64::from(p.count(0..p.max_conns))
             && all == gates
             && all >= i64::from(p.max_conns);
+        // Under the lock still: a retirement has not come between.
         self.with(|i| match whole && i.record.mode == GateMode::Active {
             true => {
                 let n = u32::try_from(part).unwrap_or(u32::MAX);
@@ -802,6 +917,8 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             }
         }
         self.persist().await?;
+        // Checked again as one step: a retirement may have come in
+        // while the catalogue was asked.
         Ok(all && core::iter::once(p).chain(peers).all(|q| self.owned(q)))
     }
 
@@ -835,6 +952,8 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         }
         self.cover(background, now.0 + ttl_ms(background)).await?;
         let warm = self.warm(now);
+        // One step, with nothing awaited: the mode, the ownership and
+        // the horizon are those of this moment.
         Ok(self.with(|i| {
             let horizon = match background {
                 true => i.saved.jobs_until.min(i.record.jobs_until),

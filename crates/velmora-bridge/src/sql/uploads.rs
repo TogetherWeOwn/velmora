@@ -1,3 +1,12 @@
+//! Multipart uploads: guarded batches and the completion receipt (catalogue lane B).
+//!
+//! Every mutation is one atomic [`Sql::batch`] whose first statement is a
+//! `tx_guard` insert naming the full authorized target `(id, bucket, key)`
+//! and the expected state. A failed guard rolls the whole batch back and is
+//! reported as [`Guard::Lost`]. UploadPart, Abort and Complete each bump
+//! `uploads.revision`, so `revision = R` pins the exact part set a Complete
+//! validated. Statements are fixed-shape and bind at most 21 parameters.
+
 use super::intents::{part_intents_close, part_intents_open};
 use super::objects::{
     before_nul, clear_floor, guard_newest, guard_precondition, skip_prefix_bound, successor,
@@ -12,6 +21,8 @@ use crate::types::{
     UploadListQuery, UploadPartRow, UploadRow, UploadState, VersionStamp, WriteId,
 };
 
+/// A retired extent's key is shredded this long after retirement; its
+/// pinned ciphertext is due for deletion immediately.
 const SHRED_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub(super) type Stmt = (&'static str, Vec<SqlValue>);
@@ -108,6 +119,12 @@ pub(super) async fn guarded<S: Sql>(c: &SqlCatalog<S>, stmts: Vec<Stmt>) -> Resu
     }
 }
 
+/// Runs the batch that publishes the generation `id`. It runs only
+/// against the proof of that generation's recovery record, and turns the
+/// proof into the one that deletes only when the guard failed and
+/// nothing was written. With `stamped` the batch ends with
+/// [`super::versioning::stamp_stmts`] of `id`, and the answer says which
+/// version it published.
 pub(super) async fn published_stamped<S: Sql>(
     c: &SqlCatalog<S>,
     stmts: Vec<Stmt>,
@@ -161,6 +178,9 @@ fn gc_staged_parts(dialect: Dialect, id: &UploadId, part_number: Option<u16>, no
     (sql, params)
 }
 
+/// Removes the rows naming the extents after the first of every part.
+/// For a batch that closes the upload, after the extents were adopted or
+/// sent to GC.
 fn drop_pieces(id: &UploadId) -> Stmt {
     (DROP_PIECES, vec![text(id.as_str())])
 }
@@ -192,6 +212,7 @@ pub(super) async fn create_upload<S: Sql>(c: &SqlCatalog<S>, u: &UploadRow) -> R
     Ok(())
 }
 
+/// An upload id is lowercase hex: this sorts after every one of them.
 const AFTER_EVERY_UPLOAD_ID: &str = "~";
 
 pub(super) async fn list_uploads<S: Sql>(
@@ -363,6 +384,7 @@ fn part_statements(
     }
     let number = || SqlValue::Int(i64::from(part.part_number));
     let mut stmts = Vec::with_capacity(2 * extents.len() + 2);
+    // Before the upsert: this still names the part being replaced.
     stmts.push(gc_staged_parts(
         sql.dialect(),
         t.id,
@@ -429,6 +451,11 @@ pub(super) async fn put_upload_part<S: Sql>(
     guarded(c, stmts).await
 }
 
+/// Stores one part whose body was stored as slices, the write `write`:
+/// one staged extent per slice, in body order. Like [`put_upload_part`],
+/// and in the same batch the intents of the write go: every one of them
+/// is still `open` and names an extent this batch inserted. A write the
+/// sweep took, or one a replay removed, is `Lost` and nothing is written.
 pub(super) async fn put_upload_part_sliced<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -500,6 +527,22 @@ macro_rules! adopted_pg {
     };
 }
 
+/// Publishes the upload as one generation, in one batch.
+///
+/// - Guard: the target is `open` at exactly `revision`, so the parts are
+///   the ones the caller validated. A completed or aborted upload is
+///   `Lost` and nothing is published again; the caller answers a retry
+///   from the stored receipt.
+/// - A placement adopts an extent only if it is a still-staged extent of
+///   a part of **this** upload in this bucket. The placements are bound
+///   as a few JSON values ([`super::publish`]), so the batch does not
+///   grow with the extents. A second guard then requires that
+///   exactly `extent_count` extents were adopted and that they tile
+///   `size` bytes in `seq` order; a foreign, repeated or misplaced extent
+///   id therefore rolls everything back (`Lost`). So does a part of
+///   several extents that is not adopted whole and in body order.
+/// - Parts the request did not list go to GC; the key's previous
+///   generation is retired; the receipt is stored with `revision + 1`.
 #[derive(Clone, Copy)]
 pub(super) enum Completion<'a> {
     Extents(&'a CompleteUpload),
@@ -568,6 +611,8 @@ pub(super) async fn complete_upload<S: Sql>(
     let gen_id = || text(g.id.as_str());
     let key = || vec![text(t.bucket.as_str()), text(t.key)];
 
+    // Built before any statement runs: placements that do not fit the
+    // database's statements are refused here, with nothing written.
     let dialect = c.sql.dialect();
     let adopt = match commit {
         Completion::Extents(commit) => {
@@ -617,6 +662,14 @@ pub(super) async fn complete_upload<S: Sql>(
         ],
     ));
     stmts.extend(adopt);
+    // The references reads go through. `OR IGNORE`: the migration's
+    // trigger records the same rows for the adoptions above.
+    //
+    // No statement of this batch filters `extents` by generation: no
+    // index serves that. The extents this generation adopted are found
+    // by primary key instead. Here from the parts of the upload, which
+    // an adopted extent always is one of ([`super::publish`]); below
+    // from the references this statement leaves, one per adopted extent.
     stmts.push((
         c.sql
             .dialect()
@@ -633,6 +686,7 @@ pub(super) async fn complete_upload<S: Sql>(
             int(g.size)?,
         ],
     ));
+    // A part of several extents is adopted whole and in body order.
     stmts.push((
         c.sql
             .dialect()
@@ -646,6 +700,8 @@ pub(super) async fn complete_upload<S: Sql>(
     ));
     stmts.push(gc_staged_parts(c.sql.dialect(), t.id, None, now));
     stmts.push(drop_pieces(t.id));
+    // Retire the generation the live pointer names, before moving it
+    // (with versioning configured: what the new version replaces).
     let versioning = c.sql.supports_bucket_versioning();
     if versioning {
         stmts.extend(super::versioning::replaced_in(t.bucket, t.key, &g.id, now));
@@ -700,6 +756,12 @@ pub(super) async fn complete_upload<S: Sql>(
         }
         Err(e) => e,
     };
+    // The outcome is unknown: the batch may have applied, or may still.
+    // Moving the upload to its next revision settles it. If that applies,
+    // the upload was still open at `revision`, so the batch had not
+    // applied, and its own guard on `revision` fails from here on. Then
+    // nothing is published under this id, and its record may go, so
+    // that a replay cannot publish an upload the client aborts later.
     let mut open_at = target(t);
     open_at.push(int(revision)?);
     let fence = vec![(GUARD_REVISION, open_at.clone()), (FENCE_REVISION, open_at)];
@@ -713,6 +775,7 @@ pub(super) async fn complete_upload<S: Sql>(
             };
             Ok((outcome, VersionStamp::Unversioned))
         }
+        // Still unknown, or it had applied: the record stays.
         Err(_) => Err(failed),
     }
 }

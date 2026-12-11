@@ -1,3 +1,23 @@
+//! Catalogue statements of a recovery replay (DESIGN §A.8).
+//!
+//! A generation manifest is applied in two idempotent steps:
+//!
+//! 1. [`replay_extents`], any number of times, in chunks: the bucket and
+//!    the extents exist (new ones as `staged` rows without a generation,
+//!    like the parts of an open upload), their article plans exist (a
+//!    packed plan that cannot be read is replaced by its record's), and
+//!    an extent whose pinned copy is gone says so.
+//! 2. [`replay_publish`], once: one guarded batch that publishes the
+//!    generation. An extent no generation holds yet is adopted, exactly
+//!    like a multipart Complete adopts its parts. An extent another
+//!    generation already holds (the two share it through a copy) gets a
+//!    second reference in `generation_extents` and is otherwise left as
+//!    it is. Which of the two manifests comes first does not matter.
+//!
+//! A generation row therefore exists only when the whole generation was
+//! published, which is what makes "already present" a safe reason to
+//! skip a manifest.
+
 use super::objects::{clear_floor, ms, opt, retire_live_in, text, uint};
 use super::uploads::int;
 use super::SqlCatalog;
@@ -12,6 +32,13 @@ use crate::types::{
 
 type Stmt = (&'static str, Vec<SqlValue>);
 
+/// Ends every claim on extent `?1` while its row still holds the plan
+/// `?2`, the addendum `?3` and the count whose literal is `?4`: the
+/// lease token moves on, as when a lease is given up, so every write of
+/// a job that holds the row is refused (`held!` in `sql/outbox.rs`).
+/// A verify that had got past a backbone starts at the first again: the
+/// passes it would skip are the ones deleted here.
+/// Run before the statement that changes those values, in its batch.
 const FENCE_CLAIMS: &str =
     "UPDATE outbox SET lease_token = lease_token + 1, lease_owner = NULL, lease_until = NULL, \
        cursor = CASE stage WHEN 'verify' THEN 0 ELSE cursor END \
@@ -77,6 +104,8 @@ fn article_insert(dialect: crate::ports::Dialect, a: &ArticleRow) -> Result<Stmt
     ))
 }
 
+/// The statements for one extent. Every one is a no-op on a catalogue
+/// that already has what it would write.
 fn extent_stmts(
     dialect: crate::ports::Dialect,
     x: &ReplayExtent,
@@ -109,6 +138,11 @@ fn extent_stmts(
         ],
     ));
     match (&x.plan, &x.packed) {
+        // The packed plan goes on the extent's row, and no article row
+        // is written. An extent that has a plan keeps it, as with rows;
+        // one that lost its plan (the count is all that is left of it)
+        // gets it back. Its parity addendum goes with it, by the same
+        // statement, and never without it.
         (Some(plan), Some(packed)) => {
             let (parity, parity_count) = parity_of(x, packed);
             out.push((
@@ -139,6 +173,9 @@ fn extent_stmts(
         (None, _) => {}
     }
     if !x.safety_present {
+        // The pinned copy is given up only after the articles were read
+        // back, so what is left of the pipeline has nothing to do. Reads
+        // verify every byte against the digests either way.
         out.push((SET_ABSENT_SAFETY, vec![id()]));
         out.push((TERMINATE_ABSENT_OUTBOX, vec![id(), ms(now)]));
         out.push((RESTORE_ARTICLES_POSTED, vec![id()]));
@@ -150,6 +187,11 @@ fn extent_stmts(
     Ok(())
 }
 
+/// The parity addendum of the record of `x` and the number of its
+/// articles, as the values of `extents.parity` and `parity_count`
+/// beside the packed plan `packed`. Both are NULL when the record has
+/// none, and when the one it has is not an addendum of that plan: such
+/// an extent is restored without parity, and the replay goes on.
 fn parity_of(x: &ReplayExtent, packed: &[u8]) -> (SqlValue, SqlValue) {
     addendum_of(x, packed, x.parity.as_deref())
 }
@@ -181,6 +223,21 @@ struct LostAddendum {
     parity_count: SqlValue,
 }
 
+/// The extents of `extents` whose packed plan in the catalogue cannot be
+/// read (a damaged value, the plan of another extent), and those whose
+/// plan can be read but whose parity addendum cannot, or is not the one
+/// the row counts, where the record has the addendum of that plan.
+///
+/// An addendum that cannot be read fails every job that verifies or
+/// releases the extent, so the record is the only way back for it too.
+/// Where the record has none that is an addendum of the stored plan,
+/// the row is left as it is: its jobs keep failing, and the extent is
+/// never taken for one without parity.
+///
+/// A plan the catalogue has is kept, in whatever form, as long as it
+/// can be read. One that cannot is no plan: every reader of the extent
+/// fails on it, and the schema keeps it from being dropped while the
+/// extent is in service, so the record is the only way back.
 async fn unreadable_plans<S: Sql>(
     c: &SqlCatalog<S>,
     extents: &[ReplayExtent],
@@ -204,6 +261,10 @@ async fn unreadable_plans<S: Sql>(
             let cipher_size: u64 = r.num()?;
             let stored = r.blob()?;
             let parity = r.opt_blob()?;
+            // On D1, an invalid numeric value is projected as text so
+            // damage to one row does not stop replay of the others.
+            // The CAS binds the SQLite storage literal, or the exact
+            // nullable BIGINT on Postgres (with null-safe equality).
             let count = r.value()?;
             let count_cas = r.value()?;
             let Some(x) = chunk.iter().find(|x| x.row.id == id) else {
@@ -268,11 +329,20 @@ pub(super) async fn replay_extents<S: Sql>(
         extent_stmts(c.sql.dialect(), x, now, &mut stmts)?;
         for u in unreadable.iter().filter(|u| u.extent == x.row.id) {
             let Some(plan) = &u.plan else { continue };
+            // Keyed on the very value that was read: a plan that
+            // changed since is another plan, and is left alone. The
+            // record's addendum, when it is one of this plan, goes in
+            // with it; failing that the row keeps the addendum it has,
+            // when that is one of this plan. Any other addendum is of
+            // another plan and goes: the extent has no parity.
             let from_record = addendum_of(x, plan, x.parity.as_deref());
             let (parity, parity_count) = match from_record {
                 (SqlValue::Null, _) => addendum_of(x, plan, u.parity.as_deref()),
                 found => found,
             };
+            // Where that writes another addendum than the row has, the
+            // passes on record and the claims in flight are of the old
+            // one: both go first, in this batch, as below.
             let swapped = || {
                 vec![
                     text(x.row.id.as_str()),
@@ -306,6 +376,11 @@ pub(super) async fn replay_extents<S: Sql>(
             ));
         }
         for a in addenda.iter().filter(|a| a.extent == x.row.id) {
+            // Keyed on the very values that were read. A pass on record
+            // is bound to the plan revision and the number of articles,
+            // not to the addendum: whoever writes another addendum on
+            // an extent drops its passes in the same batch, so that
+            // none of them speaks for parity articles it never saw.
             let read = || {
                 vec![
                     text(a.extent.as_str()),
@@ -320,6 +395,12 @@ pub(super) async fn replay_extents<S: Sql>(
                     .pick(DROP_PASSES_FOR_ADDENDUM, DROP_PASSES_FOR_ADDENDUM_PG),
                 read(),
             ));
+            // And ends every claim on the extent: a job in flight read
+            // the plan before this batch and asks the backbones for the
+            // articles of the old addendum. Its lease is dead from here
+            // on, so what it finds is not recorded and it releases
+            // nothing; the row is free for a job that reads the plan as
+            // it is now.
             stmts.push((c.sql.dialect().pick(FENCE_CLAIMS, FENCE_CLAIMS_PG), read()));
             let mut params = read();
             params.extend([a.parity.clone(), a.parity_count.clone()]);
@@ -395,10 +476,20 @@ pub(super) async fn restore_begin<S: Sql>(
     now: UnixMs,
 ) -> Result<std::result::Result<UnixMs, UnixMs>> {
     for _ in 0..BEGIN_ATTEMPTS {
+        // The mark is the start time, moved past the mark of the replay
+        // before it when the two fall into one millisecond. It is read
+        // first and the batch commits only if it is still the same, so
+        // that the batch needs no result row: the mark it wrote is known.
         let rows = c.sql.query(REPLAY_STATE, &[]).await?;
         let before = match rows.first().map(Vec::as_slice) {
             None => None,
             Some([SqlValue::Int(mark), SqlValue::Int(ended), SqlValue::Int(point)]) => {
+                // A replay that has not ended is replaced only by one
+                // that starts no later than it: the catalogue holds no
+                // more than the records up to that point, whatever was
+                // restored since. A row that the runbook's arming
+                // statement wrote over no unfinished replay has no such
+                // point (`since_ms` -1).
                 if *ended == 0 && *point >= 0 && since.0 > *point {
                     return Ok(Err(UnixMs(*point)));
                 }
@@ -416,7 +507,20 @@ pub(super) async fn restore_begin<S: Sql>(
                 c.sql.dialect().pick(GUARD_REPLAY_RUN, GUARD_REPLAY_RUN_PG),
                 vec![opt(before, SqlValue::Int)],
             ),
+            // The rule above, held by the batch itself: it does not
+            // rest on the row that was read.
             (GUARD_REPLAY_WINDOW, vec![ms(since)]),
+            // The intents of a restored catalogue can name the blobs of
+            // objects that were acknowledged after its backup; their
+            // rows only come back with the replay. No sweep may read
+            // these intents: they go in the batch that starts the
+            // replay. Losing them leaves at most the blobs of writes
+            // that were under way.
+            //
+            // A `kept` row stays when this replay does not read its
+            // record (one minted before `since`): the row is then still
+            // the only sign of a record without an object, and no sweep
+            // deletes anything of a `kept` write.
             (PRUNE_WRITE_INTENTS, vec![text(first_read)]),
             (ARM_REPLAY, vec![ms(since), SqlValue::Int(run)]),
         ];
@@ -437,6 +541,18 @@ pub(super) async fn restore_finish<S: Sql>(
     seen: Option<u64>,
     catalogue: &str,
 ) -> Result<bool> {
+    // Ending the same replay twice is the same as ending it once.
+    // The stamp is made level in the same batch, before the state is
+    // changed and only while it says `replaying`: this call is then the
+    // one that ends the replay, and the catalogue holds every record.
+    // A second call for a replay that has ended changes no stamp. Its
+    // cursor may be an old one, sent again after the catalogue was
+    // rolled back to a point after that replay: the rollback that was
+    // found then stays on record. The counter never moves down.
+    // `stamp` was chosen from the counter `seen`. If the database was
+    // brought back to an earlier point since that read, the counter is
+    // another one: the stamp is left alone, and so is the state, which
+    // is changed only over a stamp that is level and not marked.
     let seen = match seen {
         Some(counter) => int(counter)?,
         None => SqlValue::Null,
@@ -461,6 +577,8 @@ pub(super) async fn stamp<S: Sql>(c: &SqlCatalog<S>, catalogue: &str) -> Result<
             counter: None,
             rolled_back: false,
         }),
+        // The stamp objects of this database are under another id: the
+        // ones under `catalogue` say nothing about it.
         Some([_, _, SqlValue::Int(0)]) => Err(crate::stamp::ERR_CATALOGUE_ID),
         Some([SqlValue::Int(counter), SqlValue::Int(rolled), SqlValue::Int(_)]) => Ok(StampRow {
             counter: Some(
@@ -491,7 +609,11 @@ pub(super) async fn stamp_rolled_back<S: Sql>(
     now: UnixMs,
     catalogue: &str,
 ) -> Result<bool> {
+    // Only while the counter is what the caller compared the stamp
+    // objects with. A raise that ran in between moved it and put an
+    // object of its own: that object is no sign of a rollback.
     let changed = match seen {
+        // Without a row the counter is 0: behind every stamp object.
         None => {
             c.sql
                 .exec(SEED_ROLLBACK_MARK, &[ms(now), text(catalogue)])
@@ -510,6 +632,11 @@ pub(super) async fn restore_pending<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
     }
 }
 
+/// Fails the batch it is in while a replay is under way, or while a
+/// rollback of the catalogue was found and not yet replayed. Every batch
+/// that publishes or deletes for a client carries it: the gate at the
+/// start of a request is read before the batch runs, and a replay that
+/// started in between must not find a write committed under it.
 pub(super) fn guard_no_replay() -> Stmt {
     (GUARD_NO_REPLAY, Vec::new())
 }
@@ -565,6 +692,11 @@ pub(super) async fn restore_advance<S: Sql>(
 
 const LOST_CHUNK: usize = 50;
 
+/// Extents per query of [`has_unread_extent`] that asks for the sizes
+/// of their packed plans. The plans themselves are asked for in runs
+/// bounded by their bytes ([`SqlLimits::result_bytes`]): a plan grows
+/// with the articles of its extent, so a number of rows does not bound
+/// an answer that carries plans.
 const UNREAD_ROWS: usize = 500;
 
 async fn has_lost_extent<S: Sql>(c: &SqlCatalog<S>, values: &[String]) -> Result<bool> {
@@ -585,6 +717,10 @@ async fn has_lost_extent<S: Sql>(c: &SqlCatalog<S>, values: &[String]) -> Result
     Ok(false)
 }
 
+/// Whether one of the extents has no pinned copy and a packed plan that
+/// cannot be read. Such a value is no plan ([`unreadable_plans`]), so
+/// the extent has no copy anywhere, though its row holds a value and
+/// [`NO_COPY`] does not see it.
 async fn has_unread_extent<S: Sql>(
     c: &SqlCatalog<S>,
     placements: &[ExtentPlacement],
@@ -661,6 +797,13 @@ fn plan_runs(sized: &[(String, u64)], limits: SqlLimits) -> Result<Vec<String>> 
     Ok(runs)
 }
 
+/// The id of the live generation of the key of `g`, if it is the same
+/// object: the same size and ETag, and exactly the extents of
+/// `placements` at their places. The placements are compared in SQL, a
+/// value at a time; no extent row is loaded.
+///
+/// A replay asks this of a record whose batch was just refused, so
+/// every read goes through [`Sql::query_after_refusal`].
 pub(super) async fn replay_twin<S: Sql>(
     c: &SqlCatalog<S>,
     g: &GenerationRow,
@@ -728,6 +871,17 @@ async fn has_older<S: Sql>(
     Ok(!older.is_empty())
 }
 
+/// Step 2. `Refused` = the generation is already there, a newer
+/// generation of the key is live, or the extents do not tile it (one of
+/// them is missing, in another bucket, still a part of an upload under
+/// another generation's name, or its key was shredded). `Damaged` = the
+/// catalogue knows an older generation of the key, live or not, and
+/// this one cannot be read in full: a record that lingers from a write
+/// that failed must not take the place of a good object, nor that of a
+/// delete. The rule looks at rows that stay, not at what is live at the
+/// moment, so a second replay over the same records decides the same:
+/// tombstones are applied after the manifests, and the object that was
+/// live when this generation was refused may be deleted by then.
 pub(super) async fn replay_publish<S: Sql>(
     c: &SqlCatalog<S>,
     g: &GenerationRow,
@@ -742,6 +896,11 @@ pub(super) async fn replay_publish<S: Sql>(
             "replay does not describe one live generation",
         ));
     }
+    // A packed plan that cannot be read is no plan, and the guard of
+    // the batch below cannot tell: it sees a value. So it is asked
+    // here, of the rows the batch will find (nothing else writes during
+    // a replay), and only for a key that has an older generation: the
+    // one case in which it decides.
     let limits = c.sql.limits();
     if has_older(c, g, false).await? && has_unread_extent(c, placements, limits).await? {
         return Ok(ReplayPublish::Damaged);
@@ -768,6 +927,7 @@ pub(super) async fn replay_publish<S: Sql>(
         super::publish::Source::Record,
         &values,
     ));
+    // The referenced extents tile the object exactly, each with its key.
     stmts.push((
         GUARD_REPLAY_TILING,
         vec![
@@ -776,15 +936,33 @@ pub(super) async fn replay_publish<S: Sql>(
             uint(g.size)?,
         ],
     ));
+    // A generation that cannot be read in full replaces nothing. On a
+    // key without an older generation it is published, so that the key
+    // answers with an error and not with "no such key".
     stmts.push((GUARD_DAMAGED_REPLAY, vec![gen_id(), bucket(), text(&g.key)]));
+    // An extent whose pinned copy is held goes through post and verify
+    // again: posting a planned article twice is harmless, and the read
+    // back is the evidence a release needs. The obligation stays under
+    // the generation the extent was first written for.
     stmts.push((
         c.sql
             .dialect()
             .pick(INSERT_REPLAY_OUTBOX, INSERT_REPLAY_OUTBOX_PG),
         vec![gen_id(), ms(now)],
     ));
+    // A shared extent can have left service earlier in this replay: the
+    // generation it was written for was retired by a manifest that sorts
+    // before this one. It is back in service now, so its obligation runs
+    // again, and the collection queued for it is called off below.
+    // Nothing collects while a restore runs, so no delete is under way.
     stmts.push((REARM_REPLAY_OUTBOX, vec![gen_id(), ms(now)]));
+    // Its open GC rows are closed: they were queued for a retirement
+    // that this reference undoes. When the extent really leaves service,
+    // the retirement that takes its last reference queues fresh rows.
     stmts.push((CLOSE_REPLAY_GC, vec![gen_id(), ms(now)]));
+    // What a publication replaces: on a bucket with versioning
+    // configured (a restored branch that has it), the versions stay and
+    // the generation is published as a version, as its write was.
     if versions {
         stmts.extend(super::versioning::replaced_in(
             &g.bucket_id,
@@ -811,6 +989,8 @@ pub(super) async fn replay_publish<S: Sql>(
     match c.sql.batch(stmts).await {
         Ok(_) => Ok(ReplayPublish::Published),
         Err(BridgeError::GuardFailed) => {
+            // Which guard refused it. Nothing else writes during a
+            // replay, so the catalogue is as the batch found it.
             if has_older(c, g, true).await? && has_lost_extent(c, &values).await? {
                 Ok(ReplayPublish::Damaged)
             } else {

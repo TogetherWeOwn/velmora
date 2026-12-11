@@ -1,3 +1,6 @@
+//! Read-only hot-tier shape and isolated controller metadata. The eviction
+//! predicate and byte expression below match the existing covering index.
+
 use super::uploads::{guarded, text, Cols};
 use super::SqlCatalog;
 use crate::hotctl::{HIT_KEY, MISS_KEYS, REUSE_HOURS};
@@ -32,6 +35,10 @@ const GHOST: &str = "INSERT INTO meta(k, v) SELECT CASE \
     ON CONFLICT(k) DO UPDATE SET v = meta.v + excluded.v";
 const COUNTER_ADD: &str = "INSERT INTO meta(k, v) VALUES (?1, ?2) \
     ON CONFLICT(k) DO UPDATE SET v = meta.v + excluded.v";
+// An absent row is a valid initial version. Check it inside the same
+// transaction as all state writes, including the new version timestamp.
+// On PostgreSQL this relies on the global writer advisory lock in PgSql::write:
+// without it, two stores can both check the same version and both commit.
 const STORE_GUARD: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
     (SELECT v FROM meta WHERE k = 'hot_ctl_at') IS DISTINCT FROM ?1";
 const STORE: &str = "INSERT INTO meta(k, v) VALUES (?1, ?2) \

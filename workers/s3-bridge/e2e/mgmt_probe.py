@@ -67,6 +67,7 @@ def main():
     def check(what, ok, got):
         nonlocal checks
         if not ok:
+            # The answer only: never a header that was sent.
             raise SystemExit(f"mgmt probe: {what}: got {got}")
         checks += 1
 

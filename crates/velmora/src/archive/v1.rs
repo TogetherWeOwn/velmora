@@ -173,6 +173,8 @@ impl WriteIntent {
 
     pub fn binding(&self) -> Result<[u8; 32]> {
         self.validate()?;
+        // Struct fields, byte arrays and vectors have deterministic order; there
+        // are no maps or floats. Version labels prevent cross-contract replays.
         let mut hash = Sha256::new();
         hash.update(b"velmora.archive.v1/intent\0");
         hash.update(serde_json::to_vec(self).map_err(|_| Failure::Invalid)?);

@@ -1,3 +1,17 @@
+//! Which entry point a request came in by, and which kind of credential
+//! each entry point accepts.
+//!
+//! An access key has a kind, fixed when it is minted and never changed:
+//!
+//! | Kind | Id prefix | Accepted by |
+//! |---|---|---|
+//! | S3 key | anything but [`APP_PASSWORD_PREFIX`] (minted with [`S3_KEY_PREFIX`]) | the S3 entry point only |
+//! | App password | [`APP_PASSWORD_PREFIX`] | the WebDAV entry point only |
+//!
+//! The kind is read from the id, so it needs no column and no extra read,
+//! cannot be changed after the key is minted, and every key minted
+//! before app passwords existed (`AKVL…`) stays an S3 key.
+//!
 //! **The entry point.** A WebDAV gateway calls this Worker over a service
 //! binding to a named entrypoint (`DavEntry` in the Worker's
 //! `entry.mjs`; the header in `entry-marker.mjs`). That entrypoint sets [`ENTRY_HEADER`] to `webdav`; the
@@ -9,7 +23,26 @@
 //! request over a service binding carries none. A request without the
 //! header is an S3 request; one that carries it but fails either test
 //! admits no key at all ([`Entry::Refused`]).
+//!
+//! A credential of the wrong kind for its entry point is treated as an
+//! unknown key (`InvalidAccessKeyId`): it says nothing about whether the
+//! key exists.
+//!
+//! **The management entry point.** `MgmtEntry` in `entry.mjs` sets the
+//! marker to [`MGMT`]. The Worker hands a request that is
+//! [`Entry::Mgmt`] to the management plane (`crate::mgmt`) and never to
+//! the S3 handler; every other request goes to the S3 handler, which has
+//! no `/v1` router. The same two tests apply: the default entrypoint
+//! deletes the marker, and a marker beside an edge header is
+//! [`Entry::Refused`]. [`Entry::Mgmt`] admits no access key: its caller
+//! holds a service token.
+//!
+//! **After a rollback.** An app password's secret is wrapped under its own
+//! AAD domain (`crate::crypto`), which a build from before key kinds
+//! cannot open: on such a build an app password fails closed instead of
+//! passing as an S3 key.
 
+/// Set by the named WebDAV entrypoint, deleted by the default one.
 pub const ENTRY_HEADER: &str = "x-velmora-entry";
 
 pub const WEBDAV: &str = "webdav";
@@ -91,6 +124,9 @@ pub fn from_edge(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, _)| edge_header(name))
 }
 
+/// A header that is dropped before signature verification: one the edge
+/// adds, or the entry marker. Dropping a header can only fail a
+/// signature, never satisfy one.
 pub fn dropped_header(name: &str) -> bool {
     edge_header(name) || name == ENTRY_HEADER
 }

@@ -133,6 +133,8 @@ mod tests {
 
     #[test]
     fn the_fingerprint_is_fixed() {
+        // A change to this value breaks every stored reservation row: it
+        // is a breaking change of the crate.
         let f = fingerprint(
             TokenClass::Standard,
             "POST",

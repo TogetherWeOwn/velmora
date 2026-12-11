@@ -1,11 +1,105 @@
+//! Scrub and repair (H5/H6): released extents are read back from Usenet
+//! alone, on a schedule, and what has been lost is put back.
+//!
+//! # A run
+//!
+//! The cron dispatcher sends one [`Job::Scrub`](crate::types::Job) while
+//! `SCRUB=on` and no run holds the scrub's lease. A run takes the lease
+//! (one run at a time; every write it makes names the lease's token),
+//! checks the extents that are due, the one due longest first, a page at
+//! a time, and ends after `SCRUB_EXTENTS_PER_RUN` extents, after
+//! `SCRUB_RUN_SECS`, when repair reconstruction has no slot, or when
+//! the breaker trips. An unavailable copy check defers only that copy.
+//! The lease lasts as long as a queue invocation can
+//! ([`JOB_MAX_AGE_MS`]), so a run that died frees it by itself.
+//!
+//! # A check
+//!
+//! - Each counting backbone has separate STAT and full read-back clocks.
+//!   STAT checks every article. A miss needs a 430 from HEAD on the same
+//!   connection, or from BODY when HEAD is unsupported. A full check
+//!   verifies every article and the assembled ciphertext on that backbone
+//!   alone, including the hashes of any parity articles.
+//! - Only a confirmed loss uses the multi-backbone cold reader to source
+//!   repair bytes. That reconstruction never advances another copy's clock.
+//!
+//! # A loss
+//!
 //! - Seen once, it is recorded `suspect` and checked again after
 //!   `SCRUB_CONFIRM_SECS`: a provider that answered `430` for a moment
 //!   costs one more read, not a repair.
+//! - Seen again, the extent is re-pinned ([`Catalog::scrub_repin`]): the
+//!   verified ciphertext goes back to the safety store, the extent back
+//!   to `held` and its outbox row back to `verify`. The verify stage
+//!   posts what a backbone lacks under the stored message-ids and reads
+//!   it back, and the release needs `REQUIRED_BACKBONES` and the minimum
+//!   age again, as for any upload. The bytes come from Usenet (another
+//!   backbone, or the extent's parity, which the reader rebuilds lost
+//!   articles from), else from the cache copy, else from the safety copy
+//!   if it is still in R2; each is checked against the extent's digest
+//!   first.
+//! - A loss is re-pinned only once its first sighting is at least
+//!   [`REPIN_MIN_LOSS_AGE_MS`] old. Eviction keeps the safety copy of an
+//!   extent with a loss on record, so an eviction that passed its check
+//!   before the loss was recorded has ended (a queue invocation lasts at
+//!   most [`JOB_MAX_AGE_MS`]) before the re-pin, and its delete cannot
+//!   take the copy the re-pin keeps.
+//! - Every safety copy the scrub writes after its last catalogue check
+//!   (after the re-pin, or in the repair watch) is followed by a guarded
+//!   GC row: garbage collection that ended before the PUT landed, or a
+//!   PUT whose reply was lost, cannot leave the copy behind.
+//! - No intact copy anywhere: `unrecoverable`, an alert line, and a
+//!   check again after `SCRUB_CONFIRM_SECS` (a backbone that was down
+//!   may come back).
+//! - A re-pinned extent is looked at again when its repair should have
+//!   ended ([`repair_bound_secs`]). Still pinned, it is `stalled`, with an
+//!   alert line; a safety copy that is gone meanwhile is written again.
+//!
+//! # Valves
+//!
 //! - The breaker: if 8 or more extents and more than 12% of the checks
 //!   of one kind on a backbone find loss, the run stops
 //!   and repairs nothing more there. That is a backbone event (an outage,
 //!   a purge, a provider answering `430` while throttled), not lost
-//!   articles: re-pinning would copy the store back into R2.
+//!   articles: re-pinning would copy the store back into R2. From then on
+//!   at most one loss a run on that backbone is re-pinned
+//!   ([`BLOCKED_REPINS_PER_RUN`]); the others stay `suspect`, until 8
+//!   checks in a row, across runs, find nothing lacking there. A BODY
+//!   incident requires clean BODY checks.
+//! - At most `SCRUB_REPAIRS_PER_RUN` re-pins per run.
+//!
+//! # Schedules
+//!
+//! - `SCRUB_INTERVAL_DAYS`: the STAT check of every copy.
+//! - `SCRUB_FULL_INTERVAL_DAYS`: the full read-back of every copy, or
+//!   `off`: none on a schedule. A loss still gets its confirming read in
+//!   full, and the age sample still reads its extents in full.
+//! - `SCRUB_AGE_SAMPLE_PER_WEEK` (the age sample): each week, each
+//!   counting backbone's copies of that many of the oldest live released
+//!   extents by the newest post of their articles are read in full,
+//!   through the same check as a scheduled full read-back, after the due
+//!   checks of the run and within [`SAMPLE_RESERVE`] extents of its quota
+//!   kept for it (fewer if the due checks would keep less than
+//!   [`INCIDENT_MIN_EXTENTS`], none once the week's reads are done). That time is set on each copy when it is enrolled, the
+//!   same for every plan kind, and never moves; a backbone with a copy
+//!   enrolled before the key existed is refused.
+//!   - Passed over, uncounted: a copy not enrolled or with no post time
+//!     on record; one with a loss (full or STAT) on record, which its own
+//!     deadline confirms, or a legacy recheck pending; an extent no
+//!     longer released or not live; one re-posted (its fresh copy says
+//!     nothing of retention); one whose plan or parity addendum cannot be
+//!     read, or whose articles are not all posted.
+//!   - The sample waits while extents wait for enrollment. A copy found
+//!     lacking is an alert (`scrub-sample-miss`) and a loss on record,
+//!     confirmed and repaired as any other. Each read is logged with the
+//!     age of its newest post, and the week's counts are kept in
+//!     `scan_cursors` (`scrub-sample:<backbone>`): the retention the
+//!     backbones keep for this data, measured.
+//!   - The count is taken before each read, so runs that die read no
+//!     more. A backbone reads at most `SCRUB_AGE_SAMPLE_PER_WEEK` + 1
+//!     times in a week: the extra one a read that began just past the
+//!     week's turn and was counted against the old week. A run reads at
+//!     most [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
 
 use futures_util::future::{select, Either};
 use sha2::{Digest, Sha256};
@@ -30,13 +124,31 @@ pub const SCRUB_PAGE: u32 = 8;
 
 const STAT_CONFIRM_COMMANDS_PER_RUN: u32 = 2 * crate::ports::ASK_MANY as u32;
 
+/// The breaker trips when at least this many extents of a run lack
+/// articles on one backbone...
 pub const INCIDENT_MIN_EXTENTS: u32 = 8;
+/// ...and they are more than this share, in percent, of the extents the
+/// run checked. 1 % of articles lost everywhere hits 11.4 % of extents
+/// of 12 articles (the repair-data design, section 5.4); beyond that the
+/// cause is the backbone, not the articles.
 pub const INCIDENT_PERCENT: u32 = 12;
 
+/// How old the first sighting of a loss must be before it is re-pinned:
+/// two queue invocations. Eviction keeps the safety copy of an extent
+/// with a loss on record (`EVICT_SAFETY_STILL_OK`), and an eviction
+/// that passed its check before the loss was recorded deletes within
+/// one invocation of that check. The second invocation covers the scrub
+/// run that wrote the record after it saw the loss. Production confirm
+/// intervals (at least an hour) are longer; this binds in dev only.
 pub const REPIN_MIN_LOSS_AGE_MS: i64 = 2 * JOB_MAX_AGE_MS;
 
 pub const RECONCILE_MAX: u32 = 256;
 
+/// Re-pins a run makes at most for losses on a backbone under an
+/// incident: one, the least that is not none. A loss that lasts on one
+/// backbone (a takedown of one large object) trips the breaker again on
+/// every run and would otherwise never be repaired; during a backbone
+/// outage this costs at most one extent pinned and verified per run.
 pub const BLOCKED_REPINS_PER_RUN: u32 = 1;
 
 pub fn repair_bound_secs(safety_min_age_secs: u32, confirm_secs: u32) -> u64 {
@@ -79,6 +191,9 @@ pub const WEEK_MS: i64 = 7 * DAY_MS;
 /// 2^53 - 1, exact wherever a number travels, and some 285,000 years away.
 pub const NEVER_MS: i64 = (1 << 53) - 1;
 
+/// The full phase of a deadline asked for once, under
+/// `SCRUB_FULL_INTERVAL_DAYS=off`: a pending loss of a legacy result,
+/// rechecked in full at enrollment. Read when due, then never again.
 pub const RETRY_PHASE_MS: i64 = 0;
 
 pub const SAMPLE_RESERVE: u32 = 2;
@@ -110,6 +225,7 @@ struct Found {
     cipher: Option<Vec<u8>>,
     rebuilt: u32,
     interrupted: bool,
+    /// The bytes the read holds, charged until the check is done with.
     _charge: Option<crate::ingress::Charge>,
 }
 
@@ -226,6 +342,9 @@ where
     K: Kek,
     T: Clock,
 {
+    /// The queue job of a scrub run. Always acked: the next cron run
+    /// sends another when the lease is free, and an extent that was not
+    /// recorded is due as it was.
     pub async fn run_scrub(&self) -> JobOutcome {
         if self.cfg.scrub.on {
             let _ = self.scrub_run().await;
@@ -496,6 +615,9 @@ where
             };
             left = left.saturating_add(per_week.saturating_sub(taken));
         }
+        // Never below what the breaker needs to trip: the due checks keep
+        // at least INCIDENT_MIN_EXTENTS of the quota, so a backbone-wide
+        // loss is still an incident at the smallest quota.
         Ok(left.min(SAMPLE_RESERVE).min(
             self.cfg
                 .scrub
@@ -518,6 +640,9 @@ where
             return None;
         }
         for backbone in backbones {
+            // Fail closed: a copy with no age key (enrolled before the
+            // catalogue had one) would never come up in the order, so the
+            // sample of this backbone would quietly leave it out.
             let unkeyed = self.catalog.scrub_sample_unkeyed(backbone);
             match self.idle(reader, walk.stats, unkeyed).await {
                 Ok(false) => {}
@@ -784,6 +909,8 @@ where
         }
         let reverify = watch_due && !self.releasable(extent, backbones);
         if watch_due && !reverify {
+            // A completed repair (or an old extent-wide deadline) is not
+            // evidence that any copy's scheduled read-back has passed.
             self.catalog.scrub_drop(token, &extent.id).await?;
         }
         if candidate.checks.is_empty() && !reverify {
@@ -1026,6 +1153,9 @@ where
         outcome
     }
 
+    /// Whether the extent is releasable under the backbones that count now,
+    /// by the release rule over its stored evidence (the rule eviction
+    /// applies too).
     fn releasable(&self, extent: &ExtentRow, backbones: &[String]) -> bool {
         crate::verify::evidence_releasable(
             extent.release_evidence.as_deref(),
@@ -1600,18 +1730,26 @@ where
             .await
         {
             Ok(repinned) => repinned,
-            Err(e) => match self.catalog.scrub_repin_landed(&extent.id, now).await {
-                Ok(true) => true,
-                Ok(false) => {
-                    let _ = self.collect_if_unreferenced(extent).await;
-                    return Err(e.into());
+            Err(e) => {
+                // The batch may have committed with its reply lost. One
+                // point read tells: re-pinned by this very batch, it goes
+                // on as after any re-pin (the copy written and checked,
+                // the watch moved up if it is not there). Not known either
+                // way, the copy is written all the same. A copy written
+                // here or above is not to outlive an extent GC collects.
+                match self.catalog.scrub_repin_landed(&extent.id, now).await {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        let _ = self.collect_if_unreferenced(extent).await;
+                        return Err(e.into());
+                    }
+                    Err(_) => {
+                        let _ = self.put_safety(extent, cipher.clone()).await;
+                        let _ = self.collect_if_unreferenced(extent).await;
+                        return Err(e.into());
+                    }
                 }
-                Err(_) => {
-                    let _ = self.put_safety(extent, cipher.clone()).await;
-                    let _ = self.collect_if_unreferenced(extent).await;
-                    return Err(e.into());
-                }
-            },
+            }
         };
         if repinned {
             let in_r2 = matches!(source, RepairSource::Safety | RepairSource::Cache);
@@ -1638,6 +1776,12 @@ where
                 )
             });
             if !there {
+                // Pinned without its copy: verify cannot post from it. The
+                // watch looks again after the confirm interval, not at the
+                // bound. An object left under the key that is not the
+                // extent's (never read on a Usenet repair) goes, or a
+                // catalogue replay would take it for a pinned copy: the
+                // repair holds the verified bytes.
                 if let Ok(Some(bytes)) = self.safety.get(&key, None).await {
                     if !digest_ok(extent, &bytes) {
                         self.drop_wrong_safety(extent, true).await;
@@ -1658,6 +1802,9 @@ where
             collected?;
             return Ok(());
         }
+        // A refusal or a failed safety GET is not permission to delete:
+        // another run may need this copy. Only GC may remove the write,
+        // and only if the catalogue proves the extent is unreferenced.
         if source == RepairSource::Cache {
             self.catalog
                 .gc_enqueue_scrub_safety(&extent.id, self.clock.now())
@@ -1715,6 +1862,29 @@ where
         }
     }
 
+    /// A safety object whose bytes are not the extent's, unless the store
+    /// checked them as the extent's when they were stored: no longer
+    /// counted, and, with `delete`, deleted. Eviction takes only a checked
+    /// blob for a pinned extent's copy, so the two never meet on one blob.
+    ///
+    /// `delete` only where the scrub holds verified bytes of the extent (a
+    /// repair, which read them). Elsewhere the object may be the last
+    /// readable bytes: each chunk is authenticated on its own, so a range
+    /// read of an intact chunk still serves verified bytes. It stays
+    /// where it is, uncounted, until a verified write replaces it or GC
+    /// takes it with the extent.
+    ///
+    /// The catalogue goes first, as one compare-and-set on the sequence
+    /// read before the check: the object is no longer counted and the
+    /// sequence moves, so an eviction that claimed the row before finds it
+    /// moved and deletes nothing. If anything changed the row since the
+    /// check (a cold fill that counted the copy it wrote, an eviction),
+    /// nothing is uncounted and nothing is deleted. Only then, with
+    /// `delete`, is the object deleted. A fill whose write lands after the check but is counted
+    /// after the compare-and-set loses its copy to the delete. Its bytes
+    /// came from Usenet, which still has them, so the next read fills
+    /// again. `false`: the object is still counted, or (with `delete`) it
+    /// was not deleted.
     async fn drop_wrong_safety(&self, extent: &ExtentRow, delete: bool) -> bool {
         let key = extent.id.safety_key();
         let Ok(seq) = self.catalog.hot_seq(&extent.id).await else {
@@ -1754,6 +1924,10 @@ where
         }
     }
 
+    /// The PUT intents whose PUT can no longer land (the invocation that
+    /// sent it has ended, [`JOB_MAX_AGE_MS`]): each gets the guarded GC
+    /// enqueue, a no-op while the extent is referenced, then goes. At most
+    /// [`SCRUB_PAGE`] a run; an intent that fails stays for the next.
     pub(crate) async fn reconcile_put_intents(&self, now: UnixMs) -> Result<()> {
         let page = SCRUB_PAGE
             .max(self.cfg.scrub.repairs_per_run.saturating_mul(4))
@@ -1824,6 +1998,8 @@ where
             self.catalog.scrub_drop(walk.token, &extent.id).await?;
             return Ok(None);
         }
+        // One charge for all this holds at once: the safety copy read
+        // back, or a read from Usenet and the copy written from it.
         let bytes = cold_step_bytes(extent.cipher_size, reader.sockets());
         let Ok(_charge) = self.budget.charge_job(bytes).await else {
             return Err(Halt::Busy);

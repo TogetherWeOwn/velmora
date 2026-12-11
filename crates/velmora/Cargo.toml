@@ -23,11 +23,16 @@ memchr = "2"
 quick-xml = "0.42"
 sha2 = "0.11"
 md5 = "0.8"
+# velmora.media.v1 (format decision §1.6): stable releases only, matching
+# the sha2 0.11 / digest 0.11 generation. No getrandom: keys and nonces come
+# in through `rng::FillRandom`.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 hkdf = "0.13"
+# `zeroize`: wipes the HKDF PRK and HMAC state on drop.
 hmac = { version = "0.13", features = ["zeroize"] }
 subtle = { version = "2", default-features = false }
 zeroize = "1"
+# Posting obfuscation mints randomness in this crate (`rng::SystemRng`).
 # The `js` feature is the wasm32-unknown-unknown backend (Workers posting
 # path); on native targets it selects the OS backend as usual.
 getrandom = { version = "0.2", features = ["js"] }
@@ -36,6 +41,9 @@ tokio-rustls = { version = "0.26", optional = true, default-features = false, fe
 # the X25519MLKEM768 group implements.
 rustls = { version = "0.23.20", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
+# ring backs rustls on every target; the hybrid key exchange group draws its
+# ML-KEM randomness from ring's SystemRandom too (wasm32 enables the js RNG
+# below).
 ring = { version = "0.17", optional = true }
 ml-kem = { version = "0.3.4", optional = true, features = ["hazmat", "zeroize"] }
 worker = { version = "0.8", optional = true }

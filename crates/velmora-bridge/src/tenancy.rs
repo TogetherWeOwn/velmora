@@ -1,3 +1,62 @@
+//! Recovery records of tenant state: tenant create and management
+//! token disable.
+//!
+//! The `tenants` and `mgmt_tokens_disabled` rows are catalogue rows. A
+//! catalogue restored to an earlier point (an export, a point-in-time
+//! restore) would lose a tenant created since, orphaning the `owner`
+//! of its buckets, and would serve a token disabled since. So each of
+//! the two writes stores a recovery record in `SAFETY` **before** its
+//! catalogue insert, as a key revocation does (`m/rk/`):
+//!
+//! | Blob key | Record | Written |
+//! |---|---|---|
+//! | `m/tc/<tenant id>` | [`TenantCreated`]: id, external reference, display name, time | before the `tenants` insert |
+//! | `m/td/<sha256>` | [`TokenDisabled`]: digest, class, reason, time | before the `mgmt_tokens_disabled` insert |
+//!
+//! Two rules are held by types, not by care at the call sites, as for
+//! generation records ([`crate::recovery::Recorded`]):
+//!
+//! - **Record before insert.** [`Catalog::tenant_create`] takes a
+//!   [`TenantRecorded`] and [`Catalog::mgmt_token_disable`] a
+//!   [`DisableRecorded`]. Only this module makes them, after the
+//!   record is stored or read back.
+//! - **Disable wins.** Nothing removes a disable: no catalogue call
+//!   deletes the row, and no delete removes a record under `m/`. A
+//!   replay only inserts. [`management_token_disabled`] refuses a
+//!   digest that has a row **or** a record, so a catalogue restored to
+//!   before a disable still refuses the token before any replay ran.
+//!   The catalogue's own row lookup has a name that says it is not the
+//!   check ([`Catalog::mgmt_token_row_exists`]).
+//!
+//! **The first record wins.** Both records are stored create-only
+//! ([`BlobStore::put_new`]): a call that finds one already there (a
+//! concurrent call, or an earlier one whose insert did not happen) reads
+//! it and inserts what it says. So the record, the row and what a
+//! replay restores are the first call's, whatever the others were given.
+//!
+//! A tenant id is derived from its external reference
+//! ([`tenant_id_for`]), not drawn at random, so concurrent creates of
+//! one reference name one record, and a replay cannot bind the
+//! reference to an id other than the one its buckets are owned by. A
+//! reference is never made again once its tenant is being deleted
+//! ([`TenantCreate::Retired`]).
+//!
+//! A replay begins with the tenant state ([`crate::replay`]): a phase
+//! of disables, then one of tenants, at most the replay's record limit
+//! of names per call across both ([`replay_disables_page`],
+//! [`replay_tenants_page`]), with the place kept in the replay's
+//! cursor, before the objects. Every record is
+//! applied, not only those newer than the restore point: a row that is
+//! present is left as it is (a tenant row is held to its record's
+//! reference), so nothing depends on the restore point being right. The
+//! replay is on record as started before its first page, so the
+//! management entrypoint, which serves only while [`management_open`]
+//! says so, stays closed until the replay has ended.
+//!
+//! What the records do not hold: later changes of a tenant's state
+//! (suspension, deletion). Those need records of their own when they
+//! are built.
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +70,8 @@ use crate::types::{BridgeError, BucketId, Result, Tenant, TenantCreate, TenantSt
 pub(crate) const OPS_TENANT_REF: &str = "ops-canary";
 
 const RECORD_VERSION: u32 = 1;
+/// Domain of the tenant id derivation. Never changed: every id derived
+/// so far depends on it.
 const TENANT_ID_DOMAIN: &[u8] = b"velmora tenant id v1\n";
 
 const ERR_FROZEN: &str = "catalogue is frozen";
@@ -404,6 +465,17 @@ pub async fn disable_management_token<C: Catalog, B: BlobStore, K: Kek>(
         .await
 }
 
+/// Whether the management token of digest `sha256` is refused: the
+/// catalogue has its row, or `SAFETY` has its record. By the record's
+/// name alone, as a revocation is read: forging one needs write access
+/// to `SAFETY` and could only refuse a token. Any failure is an error,
+/// and the caller refuses the request.
+///
+/// This is the only refusal check there is: the catalogue's own
+/// [`Catalog::mgmt_token_row_exists`] answers for the row alone, which a
+/// restored catalogue can lack. A caller of the name the row lookup had
+/// before does not compile:
+///
 /// ```compile_fail
 /// async fn stale<C: velmora_bridge::Catalog>(c: &C) {
 ///     let _ = c.mgmt_token_is_disabled("").await;

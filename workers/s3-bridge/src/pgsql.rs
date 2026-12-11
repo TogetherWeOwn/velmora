@@ -1,3 +1,6 @@
+//! Request-local connections over a Hyperdrive binding. This adapter never
+//! stores a Worker socket, client, driver, or parsed credentials.
+
 use std::future::{ready, Ready};
 use std::io;
 use std::pin::Pin;
@@ -52,6 +55,9 @@ thread_local! {
 impl Drop for CloseSocket {
     fn drop(&mut self) {
         if let Some(socket) = self.0.take() {
+            // Request close now, in this invocation. A rejection is handled
+            // in JS, so nothing in Rust waits on the close or sees provider
+            // or socket error strings.
             if let Ok(done) = socket.close() {
                 IGNORE_REJECTION.with(|ignore| {
                     let _ = done.catch(ignore);
@@ -152,5 +158,7 @@ impl AsyncWrite for ManagedSocket {
 }
 
 fn failed() -> BridgeError {
+    // Neither driver nor Cloudflare errors can be logged here: they can
+    // contain the database configuration or server message text.
     BridgeError::Sql("pg: statement failed".into())
 }

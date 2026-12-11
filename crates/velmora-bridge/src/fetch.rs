@@ -1,3 +1,11 @@
+//! NNTP reads: permit-scoped provider sessions, the checked article read
+//! shared by verify, release and cold reads, and the cold read itself.
+//!
+//! Every NNTP path holds a provider connection slot before it opens a
+//! socket ("no permit, no socket"). Every article is read with one `BODY`,
+//! decoded, and compared with the SHA-256 stored in its plan row before
+//! anything uses its bytes.
+
 use core::cell::Cell;
 
 use futures_util::future::{join_all, select, Either, LocalBoxFuture};
@@ -21,6 +29,13 @@ use crate::types::{
     SizeCommand, UnixMs,
 };
 
+/// One provider connection slot and the session opened under it.
+///
+/// The session connects lazily and is replaced after [`Self::discard`], so
+/// a caller reconnects by discarding and asking for the session again; the
+/// slot stays the same, so reconnects never add a connection. Call
+/// [`Self::close`] on every exit path: there is no async drop. If the job
+/// dies first, the slot frees itself when the permit expires.
 pub(crate) struct ProviderSession<'a, C: Catalog, N: NntpConnector, T: Clock> {
     catalog: &'a C,
     nntp: &'a N,
@@ -44,6 +59,11 @@ impl<C: Catalog, N: NntpConnector, T: Clock> Drop for ProviderSession<'_, C, N, 
     }
 }
 
+/// The permit holder of a job run. One claim of an outbox row is one
+/// Worker invocation, whose connections all leave from one address: every
+/// slot the run takes, on any provider and for any step (post, verify,
+/// repost), carries this name, and a provider with `max_ips` counts the
+/// run once. A later run of the job claims again, so it gets a new name.
 pub(crate) fn job_holder(lease: &Lease) -> String {
     format!(
         "job:{}:{}:{}",
@@ -136,11 +156,39 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }))
     }
 
+    /// With the host's timer, a renewal that is bounded for the permit's
+    /// class ([`PermitClass::renew_secs`]) is given up when the bound
+    /// passes, and not only found late once it returns: a catalogue call
+    /// that hangs cannot keep the socket open past the slot's expiry.
     pub(crate) fn with_timer(mut self, timer: Option<&Sleeper>) -> Self {
         self.timer = timer.cloned();
         self
     }
 
+    /// Renews the job's lease (if it has one) and then the permit. Call it
+    /// before every article and before every reconnect: no POST, read or
+    /// new socket happens on a lease or a slot that now belongs to someone
+    /// else. On a lost permit the socket is dropped at once, and so it is
+    /// when the renewal of a read's permit did not come back in time
+    /// ([`PermitClass::renew_secs`]).
+    ///
+    /// A background job is not renewed again while its last renewal is
+    /// less than [`KEEP_EVERY_MS`] old. That renewal holds the slot for
+    /// [`PERMIT_SECS`](crate::ports::PERMIT_SECS) and the lease for longer
+    /// ([`LEASE_SECS`](crate::ports::LEASE_SECS)), each counted from the
+    /// time read before its round trip, so a call that starts now ends
+    /// with [`POST_RESERVE_MS`](crate::post::POST_RESERVE_MS) minus its
+    /// own time to spare on both, as
+    /// in a post job. Nobody else can be given the slot or the row before
+    /// then.
+    ///
+    /// The permit of a read is short, and so is the time its renewal is
+    /// counted on: [`READ_RENEW_SECS`](crate::ports::READ_RENEW_SECS),
+    /// from the time read before the round trip. That is the bound a
+    /// renewal that was slow has always had (a call that starts this
+    /// long after that time ends with the goodbye and
+    /// [`READ_SLACK_SECS`](crate::ports::READ_SLACK_SECS) to spare), so
+    /// the articles that follow within it need no round trip each.
     pub(crate) async fn keep(&mut self, lease: Option<&Lease>) -> core::result::Result<(), Stop> {
         let now = self.clock.now();
         let every = match self.permit.class.renew_secs() {
@@ -168,12 +216,18 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
                     let limit = core::pin::pin!(async { sleep(secs * 1000).await });
                     match select(renewal, limit).await {
                         Either::Left((renewed, _)) => renewed,
+                        // Given up. If it lands after all, the slot is
+                        // extended once and then released or left to
+                        // expire: nothing here counts on it.
                         Either::Right(_) => Ok(false),
                     }
                 }
                 _ => renewal.await,
             }
         };
+        // The new expiry counts from `now`. A renewal that took too long
+        // has used up the time the next call needs. Without a timer, or
+        // with one that fired late, this is the only check.
         let late =
             self.permit.class.renew_secs().is_some_and(|secs| {
                 self.clock.now().0.saturating_sub(now.0) > i64::from(secs) * 1000
@@ -195,6 +249,23 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
+    /// The live session, connecting first when there is none.
+    ///
+    /// A provider that refuses the connection or the login with a text
+    /// that states a connection limit is reported as "no slot"
+    /// ([`Stop::NoPermit`]): no strike, and the caller waits as it does
+    /// for a permit. Those are the replies of an account at a limit:
+    /// "too many connections", and the address limit (`502 max number of
+    /// simultaneous IPs (3) reached`, `482 Already connected from
+    /// different IP`), which another client of the account or an address
+    /// the provider still counts can cause below `max_ips`.
+    ///
+    /// Any other refusal with `502`, `480`, `481` or `482` is about the
+    /// account itself (denied, suspended, out of quota, a wrong login) or
+    /// the service. It is a strike, with the stage as its reason
+    /// ([`ProviderFault::LoginRefused`], [`ProviderFault::ConnectRefused`]),
+    /// and [`Stop::Refused`]: asking again at once gets the same answer,
+    /// so the caller does not reconnect and goes on to another provider.
     pub(crate) async fn session(&mut self) -> core::result::Result<&mut N::Session, Stop> {
         if self.session.is_none() {
             crate::trace::job_note(|t| t.connecting(self.clock.now()));
@@ -262,6 +333,13 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
+    /// Ends the session and frees the slot. The release is fenced by the
+    /// permit token, so a holder that lost its slot frees nothing.
+    ///
+    /// A session whose last word from the provider was a failure is one
+    /// strike against it; a good session clears the strikes. The catalogue
+    /// decides on the provider's state at that moment, so a session that
+    /// started before another one failed still clears that failure.
     pub(crate) async fn close(self) {
         let (catalog, clock, id) = (self.catalog, self.clock, self.provider.id.as_str());
         let health = self.finish().await;
@@ -305,6 +383,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         if let Some(session) = self.session.take() {
             session.quit().await;
         }
+        // A failed release is safe: the permit expires on its own.
         self.freed = self.catalog.release_permit(&self.permit).await.is_ok();
         if self.freed {
             crate::trace::job_note(|t| t.released(self.clock.now()));
@@ -441,6 +520,16 @@ pub fn bench_place_payload(row: &ArticleRow, wire: &[u8], place: &mut [u8]) -> b
     place_payload(row, wire, place)
 }
 
+/// One `BODY`, checked, or one `STAT` (`ask`). A `430` leaves the session in use. Any session
+/// error drops the session and resumes at the same message-id on a new
+/// one, while `reconnects` lasts. A connect the provider refused is not
+/// tried again: the pass ends with [`Stop::NoPermit`] or
+/// [`Stop::Refused`].
+///
+/// The lease and the permit are renewed before each connect and again
+/// after it, before the `BODY`: each of the two may take a whole call
+/// ([`PermitClass::call_secs`]), and a permit is not counted on for more
+/// than one call past its last renewal.
 async fn read_one<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: Option<&Lease>,
@@ -526,11 +615,21 @@ fn check_size(row: &ArticleRow, answer: SizeOutcome) -> Checked {
         SizeOutcome::Missing => Checked::Missing,
         SizeOutcome::Present(None) => Checked::Present,
         SizeOutcome::Present(Some(size)) if fits(size) => Checked::Sized,
+        // A size that came with the article: one that cannot be the
+        // article that was posted is a failure, one that can says
+        // nothing of what is stored here.
         SizeOutcome::Carried(size) if fits(size) => Checked::Present,
         SizeOutcome::Present(Some(_)) | SizeOutcome::Carried(_) => Checked::Corrupt,
     }
 }
 
+/// Reads `rows` one `BODY` at a time on `session` and hands every verified
+/// payload to `sink`. Unverified bytes never reach the sink.
+///
+/// A `430` is retried once at the end of the pass, on the same session
+/// (a fresh article can be invisible for a moment). With a `lease`, the
+/// lease is renewed with the slot ([`ProviderSession::keep`]) and a stale
+/// lease stops the read.
 pub(crate) async fn read_articles<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: Option<&Lease>,
@@ -551,6 +650,25 @@ pub(crate) async fn stat_articles<C: Catalog, N: NntpConnector, T: Clock>(
     ask_articles(session, lease, rows, Ask::Stat, false, |_, _| {}).await
 }
 
+/// Asks the provider whether it has each of `rows`, with `STAT` (`how`
+/// is `None`, as [`stat_articles`]) or with its size command `how`,
+/// which also gives the size it reports: no article is read.
+/// `ReadTally::ok` counts the articles it has, `sized` those of them
+/// whose reported size fits ([`size_bounds`]), and `corrupt` those with
+/// a size that does not. The retry of a `430` and the lease are as in
+/// [`read_articles`].
+///
+/// The commands of up to [`ASK_MANY`] articles are written ahead of
+/// their replies ([`NntpSession::ask_many`]): a round trip for an extent
+/// instead of one per article.
+///
+/// This is not a check of the bytes: only [`read_articles`] proves an
+/// article can be read back.
+///
+/// The lease and the slot are renewed before every such call. A call
+/// that fails counts for nothing: the session is dropped, and its
+/// articles and those after them are asked one by one, as in
+/// [`stat_articles`], with the reconnects and the errors of that way.
 pub(crate) async fn ask_articles_together<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     lease: Option<&Lease>,
@@ -692,6 +810,8 @@ impl StatConfirms {
     }
 }
 
+/// Whether this copy has every planned article. `None` leaves the copy
+/// due when a STAT miss could not be confirmed within the run's budget.
 pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     mut rows: &[&ArticleRow],
@@ -713,6 +833,8 @@ pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
         }
         rows = rest;
     }
+    // A failed pipeline yields no evidence. As in the regular STAT pass,
+    // ask its rows individually, with the same reconnect limit.
     let mut reconnects = 0;
     for row in rows {
         session.keep(None).await?;
@@ -741,6 +863,9 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
     confirms: &mut StatConfirms,
     budget: &ByteBudget,
 ) -> core::result::Result<Option<bool>, Stop> {
+    // HEAD and BODY presence reads drain the bounded reply. Keep the
+    // socket charge, with no full reply buffer, and never wait for memory
+    // with a live connection.
     let Some(_charge) = budget.try_charge_job(COLD_SOCKET_BYTES) else {
         return Ok(None);
     };
@@ -748,6 +873,8 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
     let id = &row.message_id;
     let result = async {
         session.keep(None).await?;
+        // Use the live connection that answered STAT. `session()` could
+        // otherwise open a socket that never saw the original request.
         let client = session.session.as_mut().ok_or(Stop::NoPermit)?;
         if !confirms.take(clock.now()) {
             return Ok(None);
@@ -787,6 +914,8 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
 /// Longest a cold read keeps retrying while every provider slot it could
 /// use is taken, before `503 SlowDown`. Clients fan one download out into
 /// many concurrent range reads, more than a provider has connections.
+/// It is longer than a read's permit: a waiter outlasts the slot of a
+/// read that was dropped and released nothing.
 pub const COLD_WAIT_MS: u32 = 40_000;
 const _: () = assert!(COLD_WAIT_MS > crate::ports::READ_PERMIT_SECS * 1000);
 
@@ -833,17 +962,31 @@ pub enum ColdFetch {
 /// takes it may have grown to twice that.
 pub const COLD_SOCKET_BYTES: u64 = 1536 * 1024;
 
+/// What a cold read of one extent of `cipher_size` bytes over `sockets`
+/// connections charges to the byte budget. Two extents' worth is live at
+/// the peak (the ciphertext and its copy for the cache while that is
+/// written, then the ciphertext and the plaintext), and the wire text on
+/// every socket after the first; the first socket's was never charged.
 pub fn cold_read_bytes(cipher_size: u64, sockets: u32) -> u64 {
     cipher_size
         .saturating_mul(2)
         .saturating_add(u64::from(sockets.saturating_sub(1)) * COLD_SOCKET_BYTES)
 }
 
+/// Peak working bytes of a cold GET extent. Usenet fetch, cache fill and
+/// R2 readback are sequential. Beside one ciphertext-sized buffer, allow
+/// for another while filling or opening, or for the socket wire buffers
+/// (excluding the first socket, which has a separate allowance).
 pub fn cold_step_bytes(cipher_size: u64, sockets: u32) -> u64 {
     let wire = u64::from(sockets.saturating_sub(1)) * COLD_SOCKET_BYTES;
     cipher_size.saturating_add(cipher_size.max(wire))
 }
 
+/// What rebuilding `lost` data articles of an extent charges to the byte
+/// budget, on top of what the read of the extent holds: as many parity
+/// articles of `shard_len` bytes each as articles are lost (no more are
+/// kept at a time), the rebuilt articles, and the working memory of the
+/// codec ([`velmora::rs`]: `lost + 2` shards and two small matrices).
 pub fn cold_rebuild_bytes(shard_len: u64, lost: u64) -> u64 {
     let shards = lost.saturating_mul(3).saturating_add(2);
     shards
@@ -851,6 +994,10 @@ pub fn cold_rebuild_bytes(shard_len: u64, lost: u64) -> u64 {
         .saturating_add(lost.saturating_mul(lost).saturating_mul(4))
 }
 
+/// The most [`cold_rebuild_bytes`] is for an extent of `cipher_size`
+/// bytes: as many articles lost as a new extent of that size gets
+/// parity articles ([`crate::parity::parity_count`]). Nothing for a size
+/// that has no stripe.
 pub fn cold_rebuild_most(cipher_size: u64) -> u64 {
     match crate::parity::stripe_of(cipher_size) {
         Some((k, shard)) => {
@@ -867,6 +1014,7 @@ pub fn cold_rebuild_most(cipher_size: u64) -> u64 {
 /// for a moment).
 const MISSING_ASKS: u8 = 2;
 
+/// What a cold reader did, for the logs: no article names, no bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColdStats {
     pub extents: u32,
@@ -1083,6 +1231,9 @@ struct Desk<'a> {
 }
 
 impl Desk<'_> {
+    /// How a read ends that could not get every article of `rows`.
+    /// For each missing article, a counted provider must have answered
+    /// missing for that article, not just answered some other request.
     fn short(
         &self,
         readers: &[&ProviderConfig],
@@ -1131,6 +1282,16 @@ impl Desk<'_> {
     }
 }
 
+/// Reads extents from Usenet over several connections at once.
+///
+/// One reader belongs to one invocation: every slot it takes carries one
+/// holder name, so a provider with `max_ips` counts it once. It keeps up
+/// to `sockets` sessions and reuses them for the next extent, so a run
+/// of extents costs one login per socket, not one per extent. Call
+/// [`Self::close`] on every exit path. A reader must not sit idle with
+/// open sessions for longer than [`Self::idle_ms`]: between extents a
+/// slot is not renewed, so a caller that waits for something else ends
+/// the sessions when that time is over.
 pub(crate) struct ColdReader<'a, C: Catalog, N: NntpConnector, T: Clock> {
     catalog: &'a C,
     nntp: &'a N,
@@ -1143,6 +1304,10 @@ pub(crate) struct ColdReader<'a, C: Catalog, N: NntpConnector, T: Clock> {
     replacements: u32,
     stats: std::rc::Rc<core::cell::RefCell<ColdStats>>,
     drill: bool,
+    /// Providers that refused this drill's login. They are not asked
+    /// again by this reader: each ask would be one more refused login
+    /// on the account's record, and a cooldown begins only after
+    /// several. Always empty for a read.
     shunned: Vec<String>,
     room: std::rc::Rc<ByteBudget>,
     reserve: Option<Charge>,
@@ -1361,6 +1526,11 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     ) -> Result<()> {
         let drill = self.drill;
         loop {
+            // A drill opens several connections on one account at once,
+            // and an account that refuses the login would refuse each of
+            // them: that many strikes against a provider reads use too.
+            // So on a provider where this reader has no login yet, the
+            // drill logs one connection in before it takes the others.
             let unproven: Vec<bool> = order.iter().map(|p| drill && !self.logged_in(p)).collect();
             let room = |i: usize| {
                 let most = match retry_slot.get(i) {
@@ -1672,6 +1842,29 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         }
     }
 
+    /// Rebuilds the lost data articles of `extent` from its parity
+    /// articles. `None` = every lost article is in its place and equal to
+    /// the SHA-256 of its plan row; otherwise how the read ends. Only
+    /// verified articles are written to the data board.
+    ///
+    /// The parity articles are read like the data articles: each with one
+    /// `BODY` from the providers of the desk, accepted only when it is
+    /// exactly the payload the addendum names (length and SHA-256). As
+    /// many are asked for as articles are lost, and another for each
+    /// that no provider has intact, while the addendum has more; one
+    /// that was not read leaves its place to the next. The codec is
+    /// given verified shards only, and cannot tell a wrong one
+    /// ([`velmora::rs`]); what it rebuilds is used only once every
+    /// rebuilt article matches its own planned SHA-256.
+    ///
+    /// A rebuild is tried while a reader could not be asked, too
+    /// (`lost.end` is not [`ColdFetch::Unavailable`]): what the readers
+    /// that answered lack may be within the parity. Only then, a rebuild
+    /// that cannot be done ends the read as `lost.end`, never as
+    /// [`ColdFetch::Unrecoverable`]: the reader that was not asked may
+    /// have the articles.
+    ///
+    /// Nothing is written or posted for the extent being rebuilt.
     async fn rebuild(
         &mut self,
         extent: &ExtentRow,
@@ -1715,6 +1908,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         if !laid_out || t > m {
             return unrecoverable(end, &self.stats);
         }
+        // The rebuild is held beside the extent. Without room for it the
+        // read is tried again later, like one that got no connection;
+        // the caller is told how much was lacking ([`Self::settle`]).
         let need = cold_rebuild_bytes(u64::from(parity.shard_len), t as u64);
         let funded = self.reserve.take().filter(|room| room.bytes() >= need);
         let Some(_room) = funded.or_else(|| self.room.try_charge(need)) else {
@@ -1817,6 +2013,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let shards = board.cipher;
         let Board { cipher, have, .. } = data.get_mut();
         let rebuilt = {
+            // Every shard passed in was compared with its SHA-256 when it
+            // was read: the present data articles with their plan rows,
+            // the parity articles with the addendum.
             let data: Vec<DataShard<'_>> = plan
                 .iter()
                 .zip(have)
@@ -1842,6 +2041,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let Ok(rebuilt) = rebuilt else {
             return failed_rebuild(data.get_mut());
         };
+        // Nothing of a rebuild is used unless all of it is what the plan
+        // says: one article that differs means the stripe is not the one
+        // the parity was made of.
         let whole = rebuilt.len() == gaps.len()
             && gaps.iter().zip(&rebuilt).all(|(&a, bytes)| {
                 bytes.len() as u64 == plan[a].cipher_len && sha256(bytes) == plan[a].payload_sha256
@@ -1856,6 +2058,24 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         Ok(None)
     }
 
+    /// Reads one extent: every article with one `BODY`, each on whichever
+    /// socket is free, decoded into its place and compared with the
+    /// SHA-256 of its plan row; then the whole ciphertext against the
+    /// extent's digest. Nothing is returned that did not pass both.
+    ///
+    /// An article goes to the best tier of `read` providers that retains
+    /// it. One that a provider does not have, or has with other bytes, is
+    /// asked of the next provider; one whose connection broke goes back
+    /// to the other sockets, and the broken session reconnects (through
+    /// the next proxy, if the provider has several) while its reconnects
+    /// last ([`MAX_READ_RECONNECTS`]). A provider is not asked for an
+    /// article older than its retention unless it is past every reader's
+    /// retention. Then every reader counts, including those that cannot
+    /// be asked because they are cooling.
+    ///
+    /// Articles that were asked for but not found intact can be rebuilt
+    /// from the extent's parity articles, when it has any ([`Self::rebuild`]);
+    /// an extent that lost none reads no parity.
     pub(crate) async fn fetch(&mut self, extent: &ExtentRow) -> Result<ColdFetch> {
         self.fetch_at(extent, self.clock.now()).await
     }
@@ -1930,6 +2150,11 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let data = board.get_mut();
         if data.have.iter().any(|have| !have) {
             let end = desk.short(&readers, plan, data, &eligibility);
+            // The extent's parity, if it has any, is read only for
+            // articles that are lost where they were asked for: each by
+            // a provider that said it has it not, or sent other bytes.
+            // An article nobody answered for (no reader, or none that
+            // could be asked) is not known to be lost.
             let answered = |article: usize| (0..data.providers).any(|i| data.asks(article, i) > 0);
             if !(0..plan.len()).all(|a| data.have[a] || answered(a)) {
                 return Ok(end);
@@ -1963,6 +2188,10 @@ struct Pace {
     ms: i64,
 }
 
+/// How long a socket with nothing to read waits for an article to come
+/// back before it looks at its slot again. Under
+/// [`READ_RENEW_SECS`](crate::ports::READ_RENEW_SECS), so a slot is
+/// renewed at twice this age at most.
 const IDLE_KEEP_MS: u32 = 4_000;
 
 const SLOW_FACTOR: i64 = 3;
@@ -2015,6 +2244,13 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
     let mut pace = Pace::default();
     loop {
         let Some(article) = board.borrow_mut().take(provider, &wanted) else {
+            // Nothing is free for this provider. While another socket
+            // still reads, of this provider or not, the pass is not
+            // over: its article may come back to this socket, and this
+            // socket stays logged in until the pass ends either way. A
+            // host with a timer waits, and renews the slot meanwhile:
+            // the socket must not sit there while its slot runs out
+            // (another socket may be on its third attempt of a `BODY`).
             let timer = match board.borrow().reading() {
                 true => session.timer.clone(),
                 false => None,

@@ -28,6 +28,14 @@ pub const SLICE_ALIGNMENT: u64 = 128;
 
 pub const MAX_DATA_SLICES: u64 = 20_000;
 
+/// Upper bound on recovery accumulator bytes per file (32 MiB). `new`
+/// allocates the accumulators in full and `finish` holds them alive while
+/// retaining every recovery packet, so the finish peak is ≈2× the
+/// accumulators plus O(slice) scratch; sizing the cap here keeps even the
+/// accepted worst case (≈64 MiB peak) inside the 128 MB Worker-isolate
+/// budget this card streams within. Accumulators sit near 10% of the file,
+/// so 32 MiB still admits ~320 MB per file — far above the FLAC-track class
+/// this serves (≈3.5 MB accumulators); no honest caller is rejected.
 pub const MAX_ACCUMULATOR_BYTES: u64 = 32 << 20;
 
 pub const MAX_RECOVERY_SCRATCH_BYTES: u64 = 64 << 20;

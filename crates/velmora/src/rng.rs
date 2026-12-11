@@ -1,3 +1,12 @@
+//! CSPRNG bytes for posting obfuscation, portable across native and wasm.
+//!
+//! All posting randomness (message-IDs, subjects, yEnc names, From lines,
+//! date jitter, newsgroup picks) flows through [`FillRandom`]. Production
+//! code uses [`SystemRng`], which is `getrandom` with the `js` feature so it
+//! builds on `wasm32-unknown-unknown` (Workers) as well as native targets.
+//! Tests use deterministic byte sources instead and assert shape properties
+//! (length, charset, contract validity, uniqueness) against the real RNG.
+
 use std::io;
 
 use crate::error::{Error, Result};
@@ -7,6 +16,9 @@ pub trait FillRandom {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()>;
 }
 
+/// System CSPRNG via `getrandom` (with the `js` backend on wasm32, so this
+/// builds for the Workers posting path). There is deliberately no `Default`
+/// seedable constructor: every byte comes from the OS/browser entropy pool.
 pub struct SystemRng;
 
 impl FillRandom for SystemRng {
@@ -29,6 +41,8 @@ pub fn uniform_below<R: FillRandom>(rng: &mut R, bound: u64) -> Result<u64> {
             "RNG uniform bound must be non-zero".into(),
         ));
     }
+    // Largest multiple of `bound` that fits in u64: values at or above it
+    // are redrawn so the accepted range maps evenly onto [0, bound).
     let limit = u64::MAX - (u64::MAX % bound) - 1;
     loop {
         let mut raw = [0u8; 8];
@@ -51,6 +65,7 @@ pub fn fill_alphabet<R: FillRandom>(rng: &mut R, dest: &mut [u8], alphabet: &[u8
         ));
     }
     let width = alphabet.len();
+    // Accept bytes below the largest multiple of `width` fitting in a byte.
     let accept = 256 - (256 % width);
     let mut one = [0u8; 1];
     for slot in dest.iter_mut() {

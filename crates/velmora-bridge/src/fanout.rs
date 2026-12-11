@@ -1,7 +1,48 @@
-//! A sub-range that is refused, has another length than asked, or breaks
-//! while it is piped aborts the client's stream ([`Fanout::pump`]): the
-//! response has a declared length, so the client sees a failed transfer,
-//! never a short success.
+//! Large GETs served by several invocations.
+//!
+//! One invocation has a bounded CPU budget, and every byte of a GET is
+//! decrypted in it, so one invocation can only serve so much plaintext. A
+//! GET whose body is larger than `GET_FANOUT_BYTES` is therefore split:
+//! the invocation that received it (the *front*) authenticates it, plans
+//! the response and its headers as for any GET, and then asks for the body
+//! in consecutive sub-ranges, each from an invocation of its own. The
+//! front opens one sub-range ahead while the runtime pipes the current
+//! one into the client's response ([`SubPipe`]).
+//!
+//! # The sub-request
+//!
+//! A sub-request is `GET /_fanout` with one header, [`TOKEN_HEADER`]. It
+//! carries no S3 credential. What it may read is in the token, a
+//! [`Grant`]: bucket id, generation id, plaintext offset and length, and
+//! an expiry, under an HMAC-SHA256 whose key is derived from the active
+//! KEK (HKDF, its own label). A request is served only when
+//!
+//! 1. it carries no header that the edge adds to a request from the
+//!    Internet ([`from_edge`]): the front reaches the Worker through its
+//!    service binding, and such a request carries only the headers the
+//!    front set;
+//! 2. the tag verifies, in constant time, under the KEK version the token
+//!    names;
+//! 3. the token has not expired.
+//!
+//! Anything else is `403`, with one answer for every cause. The tag is the
+//! guard; the header rule only narrows who can even present one.
+//!
+//! The grant names a generation, not a key: every sub-range of one
+//! download comes from the generation the front planned, whatever is
+//! published to the key meanwhile. A generation whose extents are no
+//! longer readable fails the sub-request, and with it the download.
+//!
+//! # Failure
+//!
+//! The front opens the first sub-range before its own status line goes
+//! out, so an object that cannot be read is an error response
+//! ([`Fanout::open_first`]). Later, a sub-range that is refused, has
+//! another length than asked, or breaks while it is piped aborts the
+//! client's stream ([`Fanout::pump`]): the response has a declared
+//! length, so the client sees a failed transfer, never a short success. A
+//! `503` is retried a few times first, since nothing of that sub-range
+//! has been sent yet.
 
 use std::cell::Cell;
 use std::fmt;
@@ -25,6 +66,10 @@ pub const INTERNAL_TARGET: &str = "/_fanout";
 pub const TOKEN_HEADER: &str = "x-velmora-fanout-token";
 pub const NO_RETRY_HEADER: &str = "x-velmora-fanout-no-retry";
 pub const TOKEN_TTL_MS: i64 = 120_000;
+/// Smallest and largest `GET_FANOUT_BYTES`. The upper bound keeps one
+/// sub-range well inside the CPU budget of one invocation (300 s): a
+/// sub-range read from Usenet took 50 to 90 s of CPU per GiB on a
+/// deployed Worker, one read from the cache 20 to 40 s.
 pub const MIN_FANOUT_BYTES: u64 = 1024 * 1024;
 pub const MAX_FANOUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// With [`MAX_RETRIES`] and the catalogue round trips of the front it
@@ -182,6 +227,8 @@ impl MacKey {
         MacKey(key)
     }
 
+    /// The tag over every field, each with its length in front, so no two
+    /// grants share a message.
     fn tag(&self, kek_version: u32, grant: &Grant) -> [u8; 32] {
         let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&self.0[..])
             .expect("HMAC accepts a key of any length");

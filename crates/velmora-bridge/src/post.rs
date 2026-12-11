@@ -1,3 +1,33 @@
+//! Post stage: plan an extent's articles, persist the plan, then POST.
+//!
+//! Durability rules:
+//! - Message-ids and rendered headers are stored before the first POST and
+//!   the stored plan is the only thing ever posted. A retry or a crashed
+//!   job's successor re-sends the same message-id, so a repeat is answered
+//!   as a duplicate and can never create a second copy under a new id.
+//! - A duplicate reply the server cannot confirm (`435`/`441`, then `430`
+//!   on `STAT`) fails the job as `dup-unconfirmed`; it is retried later
+//!   with the same message-id.
+//! - A job posts over several connections at once, spread over the
+//!   `post` providers of one priority tier, all under one permit holder:
+//!   a provider that limits source addresses (`max_ips`) counts the job
+//!   once. Each article is posted once,
+//!   to one provider; the other backbones get it by propagation, which
+//!   the verify stage checks (and repairs, see `verify`).
+//! - A provider that refuses the post or cannot be reached hands its
+//!   articles to the other providers of the tier, then to the next tier,
+//!   again under the stored message-ids: failover never mints an id.
+//! - The lease and every provider permit are renewed on demand: before
+//!   each call to a provider, when the last renewal is older than a set
+//!   age. There is no timer; no call starts unless both were confirmed
+//!   recently enough to outlast it.
+//! - A job takes its slots on its first tier before it loads the extent,
+//!   and gives its lease back at once when there is none. Its sockets
+//!   connect while the extent loads; the first POST waits for the stored
+//!   plan record.
+//! - Every catalogue write carries the fenced [`Lease`]. A stale lease
+//!   stops the job at once.
+
 use core::cell::{Cell, RefCell};
 use core::task::{Poll, Waker};
 use std::collections::VecDeque;
@@ -28,6 +58,20 @@ use crate::types::{
     JobOutcome, OutboxStage, ProviderConfig, Result, SafetyState, SizeCommand, UnixMs,
 };
 
+/// Asks a provider whether it has an article and for the size it reports
+/// for it ([`SizeCommand`]), in one command.
+///
+/// - `430`: [`SizeOutcome::Missing`].
+/// - The command's own `2xx`: the article is there. The size is taken
+///   only from an answer that is about this article: a `HEAD` whose
+///   reply line names the message-id, an `OVER` line whose message-id
+///   field is the one asked for, an `HDR` answer of exactly one line.
+///   An answer without a size that can be read is `Present(None)`.
+/// - Any other reply (the provider does not know the command, or wants a
+///   group first): the article is asked for with `STAT`, so the answer
+///   is `Present(None)` or `Missing`, or the session's own error.
+///
+/// An `Err` leaves the session in an unknown state: drop it.
 pub async fn stored_size<T: Transport>(
     client: &mut NntpClient<T>,
     message_id: &str,
@@ -37,12 +81,23 @@ pub async fn stored_size<T: Transport>(
     sizes.pop().ok_or(BridgeError::Invalid("message-id"))
 }
 
+/// [`stored_size`] (or `STAT`, when `how` is `None`) for each of
+/// `message_ids`, in that order, with the commands written ahead of
+/// their replies: one round trip for all of them instead of one each.
+/// The answers are those of the commands sent one by one. Those that
+/// need a `STAT` after their own answer are asked again, together, once
+/// every reply has been read.
+///
+/// An `Err` leaves the session in an unknown state, with replies that
+/// may still be on their way: drop it. No answer of the call counts.
 pub async fn stored_sizes<T: Transport>(
     client: &mut NntpClient<T>,
     message_ids: &[&str],
     how: Option<SizeCommand>,
 ) -> Result<Vec<SizeOutcome>> {
     let plain = |c: char| c == '<' || c == '>' || c.is_whitespace() || c.is_control();
+    // Before anything is written: a refused id must not leave commands
+    // with unread replies behind it.
     for id in message_ids {
         if id.is_empty() || id.chars().any(plain) {
             return Err(BridgeError::Invalid("message-id"));
@@ -90,9 +145,14 @@ pub async fn stored_sizes<T: Transport>(
             Some(Reported::Own(size)) => Some(SizeOutcome::Present(Some(size))),
             Some(Reported::Carried(size)) => Some(SizeOutcome::Carried(size)),
             None if how == SizeCommand::Head => Some(SizeOutcome::Present(None)),
+            // An `HDR` or `OVER` answer that cannot be tied to the
+            // article (no line, more than one, another message-id) does
+            // not say the article is there either: `STAT` does.
             None => None,
         });
     }
+    // Those are asked together too: a provider that refuses the size
+    // command refuses it for every article.
     let asked = message_ids.iter().zip(&out);
     let again: Vec<&str> = asked
         .filter(|(_, answer)| answer.is_none())
@@ -265,6 +325,9 @@ impl Stop {
 impl From<BridgeError> for Stop {
     fn from(e: BridgeError) -> Stop {
         match e {
+            // `440`, or a `502` in answer to a command: the provider
+            // refuses this account. A refused connect never comes here
+            // (see `ProviderSession::session`).
             BridgeError::Nntp(
                 velmora::Error::PostProhibited(_) | velmora::Error::NoPermission(_),
             ) => Stop::fail(FailClass::PostRefused),
@@ -292,6 +355,11 @@ pub(crate) async fn settle<C: Catalog, T: Clock>(
     settle_at(catalog, clock, lease, stop, None).await
 }
 
+/// [`settle`] for a job that got further than its row says: `cursor`
+/// is the resume point it reached, stored with the write that gives the
+/// lease back, or just before it. Nothing is stored where nothing is
+/// written (a lost lease, a failing catalogue): the next job then
+/// starts where this one did, and only repeats work.
 pub(crate) async fn settle_at<C: Catalog, T: Clock>(
     catalog: &C,
     clock: &T,
@@ -338,6 +406,7 @@ pub(crate) async fn settle_at<C: Catalog, T: Clock>(
             }
         }
         Stop::Cooling(until) => {
+            // Rounded up: a job that arrives early cannot claim the row.
             let secs = (until.0 - now.0).saturating_add(999).div_euclid(1000);
             let delay_secs = u32::try_from(secs)
                 .unwrap_or(0)
@@ -349,6 +418,9 @@ pub(crate) async fn settle_at<C: Catalog, T: Clock>(
         }
         Stop::Fail(class, delay) => {
             let delay_secs = delay.unwrap_or_else(|| backoff_secs(lease.attempts));
+            // A failure keeps its own write. The resume point goes
+            // first, under the lease: if it is not stored, the failure
+            // is recorded all the same.
             if let Some(cursor) = cursor {
                 let _ = catalog.set_cursor(lease, cursor, now).await;
             }
@@ -397,6 +469,10 @@ fn parity_shards(cipher: &[u8], rows: &[u16]) -> Option<Vec<Vec<u8>>> {
     velmora::rs::encode(&data?, rows).ok()
 }
 
+/// The parity shards of a stored addendum, computed again from the
+/// ciphertext. `None` = one of them is not the shard the addendum
+/// describes (its length, its SHA-256): the addendum is not of this
+/// ciphertext, and nothing of it may be posted.
 fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     let shards = parity_shards(cipher, &parity.rows)?;
     let same = shards.len() == parity.articles.len()
@@ -418,6 +494,21 @@ struct Loaded {
     drawn: bool,
 }
 
+/// Renders the complete article for a stored row. Everything on the wire
+/// is a function of the stored row and the ciphertext, so a repost is
+/// byte-identical.
+///
+/// A row with its own yEnc name is a standalone single-part yEnc file:
+/// `=ybegin line=128 size=<payload> name=<name>`, the payload, then
+/// `=yend size=<payload> crc32=<payload crc>`. No part number, no range
+/// and no extent size: nothing on the wire ties the articles of one
+/// extent together. A row without one was planned before standalone
+/// articles and keeps the multi-part form it was posted in: part
+/// `idx + 1` of `total`, the extent's ciphertext range, `size=` of the
+/// whole extent, and the name taken from the head of the message-id.
+///
+/// Reads never depend on the form: they decode either one and accept only
+/// the stored length and SHA-256 (`fetch::check_payload`).
 fn render_article(row: &ArticleRow, total: u32, file_size: u64, payload: &[u8]) -> Result<Vec<u8>> {
     let params = match &row.yenc_name {
         Some(name) if valid_yenc_name(name) => SegmentParams::single(name.clone()),
@@ -555,6 +646,14 @@ where
         if held.is_empty() {
             return Err(Stop::NoPermit);
         }
+        // The lease and every permit are confirmed before any connect,
+        // as `Round::keep` does. A claim less than a renewal interval
+        // old is that confirmation, with nothing written: the lease
+        // holds from it, and every slot was taken after it, so each
+        // holds at least as long as after a renewal at the claim's
+        // time. Past that (a wait for memory, a slow catalogue) one
+        // renewal confirms them all, and a lease that is gone stops the
+        // job here, before it reads the extent.
         let kept_at = match lease.fresh_at(self.clock.now()) {
             true => Some(lease.claimed_at),
             false => match self.renew_held(lease, &held).await {
@@ -565,6 +664,11 @@ where
                 }
             },
         };
+        // The sockets connect while the extent is read, checked and
+        // planned and its record stored. Nothing is posted before that
+        // record is durable: posting starts only once both are done. The
+        // round renews before its first call once `kept_at` is older than
+        // the renewal interval, as after any renewal.
         let (turned_away, loaded) = join(
             self.connect_all(lease, &mut held, kept_at),
             self.load_planned(lease, extent, stored),
@@ -617,6 +721,24 @@ where
         Ok((confirmed && in_time).then_some(now))
     }
 
+    /// Connects every held session at once when `kept_at` says the lease
+    /// and their permits were confirmed: by the claim and the taking of
+    /// the slots, or by a renewal ([`Self::renew_held`]).
+    /// Returns the providers that turned a connect away.
+    ///
+    /// A session whose connect the provider refused is ended at once and
+    /// its slot given back, as the round would do:
+    /// - for its limit ("no slot"): that session alone;
+    /// - for the account, while another session of the job is logged in
+    ///   to the same provider: that session alone, without a strike. An
+    ///   account that takes one login is not refused, whatever the words
+    ///   of the reply: it is at a limit;
+    /// - for the account, with no session logged in: every session of
+    ///   the provider, with one strike. None of them connects again.
+    ///
+    /// Any other failed connect is left to the round: the session stays
+    /// unconnected, and the round connects it again and decides what the
+    /// failure means, as it does for any session.
     async fn connect_all<'a>(
         &self,
         lease: &Lease,
@@ -681,6 +803,14 @@ where
         }
     }
 
+    /// The verified ciphertext of the extent and its stored article plan,
+    /// with the recovery record of the plan written.
+    ///
+    /// A plan with a parity addendum comes with its parity shards. They
+    /// are computed from the ciphertext here, also for an addendum that
+    /// was stored before this job (a retry, a lost race), and each must
+    /// be the shard the stored addendum describes: one that is not fails
+    /// the job before anything is posted.
     async fn load_planned(
         &self,
         lease: &Lease,
@@ -691,6 +821,7 @@ where
         let loaded = self.safety.get(&extent.id.safety_key(), None).await;
         crate::trace::job_note(|t| t.load_ms += crate::trace::elapsed(started, self.clock.now()));
         let cipher = loaded?.ok_or(Stop::fail(FailClass::BlobError))?;
+        // Only the exact sealed ciphertext is ever posted.
         if cipher.len() as u64 != extent.cipher_size || sha256(&cipher) != extent.cipher_sha256 {
             return Err(Stop::fail(FailClass::Corrupt));
         }
@@ -699,6 +830,10 @@ where
         let parity = plan
             .parity_plan(&extent.id, extent.cipher_size)
             .map_err(|_| Stop::fail(FailClass::Corrupt))?;
+        // The shards this job built a moment ago, when the stored
+        // addendum is the one it built from them. Any others are dropped
+        // before the shards are computed again, so the job never holds
+        // two sets: its memory charge counts one encode.
         let mine = mine
             .filter(|mine| plan.parity.as_deref() == Some(&mine.addendum[..]))
             .map(|mine| mine.shards);
@@ -710,6 +845,9 @@ where
                 (parity.articles, shards)
             }
         };
+        // The message-ids exist nowhere but the catalogue until this
+        // record is stored: without it, a lost catalogue could not find
+        // the extent on Usenet. Nothing is posted before it is durable.
         write_stored_plan(&self.safety, &self.kek, &self.cfg.records, extent, &plan)
             .await
             .map_err(|_| Stop::fail(FailClass::BlobError))?;
@@ -753,6 +891,23 @@ where
         Some(DrawnParity { addendum, shards })
     }
 
+    /// The authoritative stored plan, created first when the extent has
+    /// none. Whatever this job planned in memory is discarded: a planner
+    /// that lost the insert race posts the winner's message-ids.
+    ///
+    /// `stored` is the plan this job read from the catalogue under its
+    /// lease. Only the lease holder writes a plan, so it is still the
+    /// stored one; a stale job that planned meanwhile is answered by the
+    /// fenced insert, which returns the plan that won.
+    ///
+    /// The flag: the stored plan is the one this job drew just now. Any
+    /// other plan was there before this job, and a run before it may
+    /// have sent articles of it that the catalogue does not know of.
+    ///
+    /// With the parity switch on, a new packed plan is stored with its
+    /// parity addendum, in the same write. The addendum this job built
+    /// is returned with its shards; it is the stored one only if this
+    /// job's plan won.
     async fn stored_plan(
         &self,
         lease: &Lease,
@@ -786,6 +941,9 @@ where
             };
             plan = match packed {
                 Some(packed) => {
+                    // Parity is stored beside a packed plan only. An
+                    // extent whose parity cannot be built is not posted
+                    // without it: the job fails instead.
                     if self.cfg.parity {
                         let parity = self
                             .draw_parity(extent, cipher, &packed, &groups, now_secs)
@@ -810,6 +968,7 @@ where
             };
             drawn = plan.rows.first().map(|a| &a.message_id) == rows.first().map(|a| &a.message_id);
         }
+        // The stored plan must describe this ciphertext article for article.
         let matches = plan.rows.len() == spans.len()
             && (0u32..)
                 .zip(&plan.rows)
@@ -844,6 +1003,14 @@ where
         let mut first = Some(first);
         let mut failed = None;
         let mut refused = false;
+        // Per article: a POST of it may have landed on a provider that
+        // then failed, so the next provider is asked before it is sent.
+        //
+        // Which articles a run posted is kept in the job, not in the
+        // catalogue, until all of them are posted. A job that finds a
+        // plan it did not draw itself comes after a run that failed,
+        // died or was put off (which spends no attempt): it finds every
+        // article planned, and asks before it sends any of them.
         let mut unknown = vec![!drawn; plan.len()];
         let mut posted_by: Vec<Option<String>> = vec![None; plan.len()];
         for tier in order.chunk_by(|a, b| a.priority == b.priority) {
@@ -907,6 +1074,8 @@ where
                     }
                     None => return Err(Stop::fail(FailClass::Internal)),
                     Some(stop @ Stop::Fail(FailClass::PostRefused | FailClass::NntpError, _)) => {
+                        // A connection failed: what this provider took,
+                        // now or in an earlier run, is not known.
                         if matches!(stop, Stop::Fail(FailClass::NntpError, _)) {
                             unknown.fill(true);
                         }
@@ -929,6 +1098,14 @@ where
         })
     }
 
+    /// Records the whole plan as posted: every article this job posted,
+    /// data and parity, in one fenced write. Until here the catalogue has every one of
+    /// them as planned, so a job that dies before this write posts the
+    /// plan again, under the same message-ids, and the providers answer
+    /// that they have it.
+    ///
+    /// A catalogue failure gets one more try: the providers took the
+    /// articles, and the write is what spares a second run.
     async fn record_posted(
         &self,
         lease: &Lease,
@@ -1023,6 +1200,27 @@ where
         Ok((sessions, busy))
     }
 
+    /// Posts the articles `missing` (by `ArticleRow::idx`) of a posted
+    /// extent once more, straight to `providers`, from the safety copy
+    /// and under the stored message-ids and headers: a provider that has
+    /// an article after all is not sent it again. The first provider
+    /// stays the recorded one; the articles are stamped as posted again
+    /// (`ArticleRow::reposted_at`), because the minimum age of the safety
+    /// copy counts from the newest post. The stamp is written before
+    /// anything is sent, so a job that dies after a POST leaves it
+    /// behind, and again as each article is accepted.
+    ///
+    /// `parity` is the extent's parity plan, when `missing` may name
+    /// parity articles of it (their `idx` follows the data articles').
+    /// A parity article is posted again from its shard, computed again
+    /// from the safety copy; every shard must be the one the addendum
+    /// describes. If one is not, no parity article is sent and the job
+    /// fails, after the data articles among `missing` were posted: they
+    /// do not depend on the addendum.
+    ///
+    /// `Ok(false)` = it cannot be done now (no provider that posts, no
+    /// intact safety copy, or the providers refused): the caller carries
+    /// on as if there were no repost.
     pub(crate) async fn repost(
         &self,
         lease: &Lease,
@@ -1198,6 +1396,11 @@ where
     }
 }
 
+/// What a posting job holds per socket: the rendered article and, while
+/// it is written, its dot-stuffed copy (`write_dot_block`), each about
+/// 0.74 MiB for a full article. Measured on a deployed Worker, three post
+/// jobs at 6 sockets charged at 1 MiB a socket held 3.6 MiB a job more
+/// than they charged.
 pub(crate) const POST_SOCKET_BYTES: u64 = 3 * 512 * 1024;
 
 struct Opened<'a, C: Catalog, N: NntpConnector, T: Clock> {
@@ -1219,9 +1422,17 @@ async fn close_all<C: Catalog, N: NntpConnector, T: Clock>(
     ProviderSession::close_all(sessions).await;
 }
 
+/// The lease and every permit of a posting job are renewed together, in
+/// one catalogue round trip, once the last renewal is this old. A job that
+/// reads (verify, repost) renews its lease and its permit at the same
+/// age ([`ProviderSession::keep`]).
 pub(crate) const KEEP_EVERY_MS: i64 = 20_000;
+/// The longest one call to the connector may take ([`NNTP_CALL_SECS`])
+/// plus a margin. No connect, lookup or POST starts with less than this
+/// left on the lease or on its permit.
 pub(crate) const POST_RESERVE_MS: i64 = 90_000;
 const _: () = assert!(POST_RESERVE_MS >= NNTP_CALL_SECS as i64 * 1000 + 10_000);
+// A renewal at most `KEEP_EVERY_MS` old leaves the reserve on both.
 const _: () = assert!(PERMIT_SECS as i64 * 1000 - KEEP_EVERY_MS >= POST_RESERVE_MS);
 const _: () = assert!(LEASE_SECS >= PERMIT_SECS);
 
@@ -1467,6 +1678,24 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         (provider, stop, health)
     }
 
+    /// The next article for a socket of `provider`. With an empty queue
+    /// it waits while another socket is still posting, because that
+    /// article may come back; `None` = nothing is left for this socket.
+    ///
+    /// Data articles go first. A parity article is left to the provider
+    /// that took the fewest data articles of the round, so that one
+    /// provider losing its articles does not take the data and the
+    /// parity with it: a socket of a provider that took more holds back
+    /// while the other has a socket in the round. No socket takes one
+    /// while a data article is still being posted: which provider took
+    /// fewer is known when each data article has its provider, and the
+    /// socket that posts the last one wakes the others when it is done
+    /// (an article that fails goes back to the queue, and data goes
+    /// first). That is a preference only. A provider counts while one of its sockets still holds its
+    /// slot and the provider is not closed; when its last socket is gone
+    /// the sockets that held back take the parity themselves. The
+    /// provider with the fewest never holds back, and each of its
+    /// sockets is posting or about to take, so the round always goes on.
     async fn take(&self, provider: &str) -> Option<usize> {
         poll_fn(|cx| {
             let mut state = self.state.borrow_mut();
@@ -1494,6 +1723,11 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         .await
     }
 
+    /// Whether a socket of `provider` leaves a parity article for now:
+    /// to the socket that is posting a data article, until it is done,
+    /// and then to another provider, one with a socket in the round
+    /// that took fewer data articles of it. Only a first post is placed; a repost goes to
+    /// the providers that miss the article.
     fn holds_back(&self, state: &RoundState<'a>, provider: &str) -> bool {
         if !matches!(self.record.get(), Record::Posted) {
             return false;
@@ -1533,6 +1767,12 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         post_one(self, slot, session, at, &article).await
     }
 
+    /// Call it before every connect, lookup and POST. It returns
+    /// `Ok` only while the lease and the permit of `slot` were both
+    /// confirmed by the catalogue less than [`KEEP_EVERY_MS`] ago, which
+    /// leaves [`POST_RESERVE_MS`] on each: no POST and no new socket
+    /// starts on a lease or a slot that could pass to someone else before
+    /// the POST ends. On any refusal the socket is dropped at once.
     async fn keep<N: NntpConnector>(
         &self,
         slot: usize,
@@ -1664,6 +1904,18 @@ async fn exchange<'a, C: Catalog, N: NntpConnector, T: Clock>(
     Ok(posted.map(|_| ()))
 }
 
+/// POSTs one article. `Posted` and a confirmed `Duplicate` both mean the
+/// provider has it. A stale connection is replaced and the same article
+/// re-sent, at most [`MAX_POST_ATTEMPTS`] tries in all; the lease and the
+/// permit are checked ([`Round::keep`]) before each reconnect. A server verdict is never
+/// retried here.
+///
+/// A POST whose reply never arrived is **unknown**, not failed: the
+/// provider may have stored the article. So before the article is sent
+/// again, on the reconnected provider or (`unknown`) on a failover
+/// provider, the message-id is looked up with `STAT`. An article that is
+/// there counts as posted; only an absent one is posted again, under the
+/// same message-id.
 async fn post_one<'a, C: Catalog, N: NntpConnector, T: Clock>(
     round: &Round<'a, C, T>,
     slot: usize,

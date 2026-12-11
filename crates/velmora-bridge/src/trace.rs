@@ -1,6 +1,15 @@
-//! Time is the runtime clock, which in a Worker only moves while the job
-//! waits on I/O: the phases measure the waits (catalogue, R2, providers),
-//! not CPU time.
+//! Phase timings of a post job, for the Worker's log.
+//!
+//! A post job notes how long each of its phases took; the Worker takes
+//! the record after the job and logs it as one line. The record holds
+//! milliseconds and counts only: no extent, key, message-id, provider or
+//! host, so the line is safe to log.
+//!
+//! Records are kept per extent in the isolate, because one isolate runs
+//! several jobs at once. A job's extent is leased to it alone, so two
+//! running jobs never share a record. Time is the runtime clock, which in
+//! a Worker only moves while the job waits on I/O: the phases measure the
+//! waits (catalogue, R2, providers), not CPU time.
 
 use core::fmt;
 use std::cell::RefCell;

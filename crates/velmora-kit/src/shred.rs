@@ -1,3 +1,8 @@
+//! Plan recovery record erasure from a complete, fenced inventory of one
+//! recovery store. Catalogue eligibility comes from the operator. Every
+//! deletion still needs independently authenticated record and tombstone
+//! evidence from this store.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +30,11 @@ pub struct Retirement {
     pub retired_at_ms: i64,
 }
 
+/// The catalogue must prove that every requested extent is past grace and
+/// has no live generation or open upload reference. The list includes
+/// each approved retired generation, including copies, and the settled
+/// key floor. The catalogue can raise that floor above the stored
+/// tombstone's ID. An unlisted generation is never eligible.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
@@ -33,6 +43,8 @@ pub struct Scope {
     pub retirements: Vec<Retirement>,
 }
 
+/// All versions and markers, with exactly one current row per name. For
+/// an unversioned store record the current object with no version ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
@@ -130,6 +142,10 @@ fn validate_inventory(versions: &[Version]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Authenticate every key-bearing record version, including unattached
+/// segments. A target wrap without catalogue and recovery provenance
+/// blocks the whole plan. The caller must fence writes and copying before
+/// taking the inventory and keep the fence through deletion and readback.
 pub fn plan(
     scope: &Scope,
     now_ms: i64,
@@ -288,6 +304,7 @@ fn select(
     let mut kept = BTreeSet::new();
     let mut wraps = 0;
     let mut tombstones_by_key = BTreeMap::<&str, Vec<&str>>::new();
+    // The map iterates in ID order, so each key's run stays sorted.
     for (id, key) in &tombstones {
         tombstones_by_key.entry(key).or_default().push(id);
     }

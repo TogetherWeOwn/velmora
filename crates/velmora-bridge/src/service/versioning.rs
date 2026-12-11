@@ -129,6 +129,9 @@ async fn handle_configuration<
             .map_err(catalog_error)?;
         return Ok(from_proto(versioning_response(status.map(proto_status))));
     }
+    // Configuring versioning waits for `BUCKET_VERSIONING=on`: the first
+    // row is the rollback floor, so it may only appear once a deploy
+    // whose own rollback target understands versioning has turned it on.
     if !bridge.catalog.bucket_versioning_puts() {
         return Err(S3Response::not_implemented());
     }
@@ -229,6 +232,10 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     };
     let mut page = ListObjectVersions::parse(&authed.target).map_err(s3_error)?;
     let (mut after, null_passed) = start(bridge, &bucket.id, &page).await?;
+    // The key whose `null` entry the listing has passed. A key lists one
+    // `null` entry, its newest, as `versionId=null` names it: an older
+    // one (two can be left by a Worker from before versioning) would
+    // share its continuation marker and loop the client.
     let mut null_key = null_passed
         .then(|| after.as_ref().map(|(key, _)| key.clone()))
         .flatten();

@@ -1,3 +1,33 @@
+//! The packed article plan: one value on the extent's row instead of one
+//! `articles` row per article.
+//!
+//! A plan says where the extent's ciphertext is on Usenet: per article a
+//! message-id, a newsgroup, the headers it is posted under, its yEnc name
+//! and the SHA-256 of its payload. The cuts are not stored: they are the
+//! engine's fixed boundaries ([`article_spans`]).
+//!
+//! Two forms, told apart by the first byte:
+//!
+//! - **Seeded** ([`TAG_SEEDED`]): a 16-byte random seed, the posting clock
+//!   and the newsgroup list the plan was made from, plus the payload
+//!   hashes. Every identifier is derived from the seed by the same
+//!   obfuscation code that draws them at random ([`obfuscate_article`]),
+//!   fed from a keyed stream ([`SeedRng`]).
+//! - **Explicit** ([`TAG_EXPLICIT`]): the identifiers themselves, for a
+//!   plan that was drawn at random before plans were seeded. The headers
+//!   are stored as their three variable fields when the stored bytes are
+//!   exactly what those fields render to, and as they are otherwise.
+//!
+//! Either form carries a digest of the plan it expands to and of the id
+//! of the extent it was made for. A value that expands to anything else
+//! (a derivation that came out different, a changed byte, the plan of
+//! another extent) is an error, never a different plan.
+//!
+//! Both expand to the same [`ArticleRow`]s the catalogue used to store,
+//! byte for byte, so every reader of a plan is unchanged. The sealed
+//! recovery record of a plan (`m/art/<extent_id>`) keeps the explicit
+//! rows whatever the form in the catalogue.
+
 use sha2::{Digest, Sha256};
 use velmora::article::{obfuscate_article, render_obfuscated_headers, ArticleHeaders};
 use velmora::rng::FillRandom;
@@ -232,6 +262,11 @@ pub fn draw<'a, R: FillRandom>(
     Ok((seed, rows))
 }
 
+/// The packed form of the plan `rows` that [`draw`] made from `seed`.
+///
+/// The packed form is expanded again before it is returned, so what is
+/// handed out is what a reader will get. Fails for a newsgroup list the
+/// form does not hold; such a plan is stored as rows.
 pub fn pack_seeded(
     seed: &PlanSeed,
     extent: &ExtentId,
@@ -296,6 +331,10 @@ fn render_fields(
 const HEADERS_FIELDS: u8 = 0;
 const HEADERS_RAW: u8 = 1;
 
+/// The explicit packed form of `rows`, the stored plan of a
+/// `cipher_size`-byte extent. Fails when the rows are not that plan, or
+/// when the packed form would not expand to the same rows; nothing is
+/// ever packed with a loss.
 pub fn pack_explicit(extent: &ExtentId, cipher_size: u64, rows: &[ArticleRow]) -> Result<Vec<u8>> {
     let mut groups: Vec<&str> = Vec::new();
     for a in rows {
@@ -524,6 +563,10 @@ pub fn expand(
     Ok(rows)
 }
 
+/// The digest a packed plan carries of the plan it expands to
+/// ([`check_of`]): the same for either form of the same plan. `None` =
+/// not a packed plan. Nothing is checked: a caller that needs the plan
+/// to be good expands it.
 pub(crate) fn check_digest(blob: &[u8]) -> Option<[u8; CHECK_LEN]> {
     let at = match *blob.first()? {
         TAG_SEEDED => 1 + SEED_LEN + 8,
@@ -659,6 +702,9 @@ mod tests {
         }
     }
 
+    /// The derivation is part of the stored format: this plan must expand
+    /// to these identifiers for as long as a catalogue holds a version-1
+    /// seed. A change here means stored plans no longer open.
     #[test]
     fn the_derivation_of_a_seed_is_pinned() {
         let cipher = cipher_size(MIB);

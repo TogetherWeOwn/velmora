@@ -121,8 +121,12 @@ $("new-bucket").addEventListener("submit", async (ev) => {
       await api("/buckets", { method: "POST", body: { name } });
       toast(`Bucket ${name} created`);
     } catch (e) {
+      // Exists already (made elsewhere, or a create whose grant failed):
+      // the console gets access to it only if the user says so.
       if (e.code !== "BucketAlreadyExists") throw e;
       const operatorMust = `${name} already exists; an operator must list it in ADOPT_BUCKETS to use it here.`;
+      // Offered only where the deploy allows adopting at all.
+      // Unknown (session not loaded) still offers it: the server decides.
       if (session.adopt === false) return toast(operatorMust);
       const answer = await dialog("Bucket exists", el("p", {}, `${name} already exists. Give this console read-write access to it? This cannot be undone from the console.`), [
         ["Cancel", "cancel", "ghost"],
@@ -317,8 +321,12 @@ function downloadUrl(key) {
   return "/api/download?" + new URLSearchParams({ bucket: state.bucket, key });
 }
 
+// One shared <dialog>: dialogs (some opened by background uploads) wait
+// their turn, so an answer never belongs to another question.
 let dialogChain = Promise.resolve();
 
+// A click that lands in the first 300 ms of a dialog was meant for what
+// was under the pointer before (a double click, a queued dialog).
 $("dialog-buttons").addEventListener(
   "click",
   (e) => {
@@ -468,6 +476,7 @@ async function renameFile(key) {
 }
 
 async function renameFolder(prefix) {
+  // The bucket is fixed when the operation starts, whatever is browsed meanwhile.
   const bucket = state.bucket;
   let to = await ask("Rename or move folder", "New folder path in this bucket", prefix);
   if (to === null || !to) return;
@@ -637,6 +646,7 @@ async function uploadFile(bucket, key, file) {
     }
     const count = Math.ceil(file.size / PART);
     if (count > 10000) throw new ApiError(400, "TooLarge", "larger than 10000 parts of 16 MiB");
+    // Ask before sending gigabytes; the conditional complete still guards a race.
     let overwrite = false;
     const { exists } = await api("/head", { query: { bucket, key } });
     if (exists) {
@@ -740,6 +750,8 @@ async function replaceOk(key) {
 
 let uploadChain = Promise.resolve();
 function uploadAll(items, bucket = state.bucket, base = state.prefix) {
+  // The destination is where the files were dropped, not where the user
+  // is by the time an earlier batch has finished.
   if (!bucket) return toast("Pick a bucket first");
   const run = uploadChain.then(() => uploadBatch(items, bucket, base));
   uploadChain = run.catch(() => {});
@@ -789,6 +801,7 @@ drop.addEventListener("dragleave", () => drop.classList.remove("over"));
 drop.addEventListener("drop", async (e) => {
   e.preventDefault();
   drop.classList.remove("over");
+  // Pinned before the (possibly long) walk of a dropped folder tree.
   const { bucket, prefix } = state;
   if (!bucket) return toast("Pick a bucket first");
   const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);

@@ -36,6 +36,7 @@ STAGES = ["0001", "0002", "0003"]
 
 
 def libpq_env():
+    # No PGHOSTADDR, PGSERVICE or other PG* setting can redirect psql.
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
     env.update({k: os.environ[k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD")
                 if k in os.environ})

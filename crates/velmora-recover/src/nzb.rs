@@ -1,3 +1,5 @@
+//! Emit standard NZBs without exposing logical object names.
+
 use crate::{
     catalogue::{hex, Catalogue, Selection},
     extent::{sha256, Article},
@@ -79,6 +81,7 @@ fn file(
     let mut start = BytesStart::new("file");
     let subject = format!("\"{filename}\" yEnc (1/{})", segments.len());
     start.push_attribute(("poster", "recovery@example.invalid"));
+    // The index need not record posting dates. Do not invent a timestamp.
     start.push_attribute(("date", "0"));
     start.push_attribute(("subject", &*subject));
     xml.write_event(Event::Start(start))?;

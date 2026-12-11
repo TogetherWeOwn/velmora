@@ -30,6 +30,7 @@ fn allow_origin(response: &mut S3Response, origin: &str) {
         .headers
         .push(("access-control-allow-origin".into(), origin.into()));
     // As in S3, only an explicitly echoed origin allows credentials mode.
+    // This changes no SigV4 or presign checks on the actual request.
     if origin != "*" {
         response
             .headers
@@ -58,6 +59,8 @@ fn single<'a>(req: &'a S3Request, header: &'static str) -> Option<&'a str> {
     values.next().is_none().then_some(value)
 }
 
+/// Shared by ingress and the router: only bodyless OPTIONS with both
+/// browser preflight headers on a configured S3 host and bucket path.
 pub(crate) fn preflight_bucket(config: &crate::BridgeConfig, req: &S3Request) -> Option<String> {
     if req.method.as_str() != "OPTIONS"
         || single(req, "origin").is_none()

@@ -1,4 +1,63 @@
 #!/usr/bin/env bash
+# Slice acceptance through aws-cli: e2e/slice.sh <base-url>
+#
+# Local (base URL on 127.0.0.1 or localhost): starts fakesrv, applies the D1
+# migrations to a throwaway local state, writes a throwaway .dev.vars, starts
+# `wrangler dev --env dev --local --test-scheduled` on the URL's port, then
+# runs the steps. An `https://` local URL serves TLS with a throwaway
+# self-signed certificate that aws-cli and curl are told to trust.
+#
+# aws-cli runs with its default checksum settings (CRC64NVME; over HTTPS the
+# bodies are aws-chunked with a trailing checksum, over HTTP the checksum is
+# a header). Step 0b repeats uploads with `when_required` (no checksum, no
+# aws-chunked), so both client settings are covered in every run. Step 7 restarts it with DEV_DROP_NOTIFY_N=1 so the next
+# queue send is refused, then calls the scheduled handler. Step 7b restarts it
+# with DEV_TOMBSTONE_PUT_DELAY_MS so a DeleteObjects outlasts aws-cli's read
+# timeout. Everything it started or wrote is removed on exit.
+#
+# Remote (any other base URL): runs against a deployed Worker. Nothing is
+# started or migrated. The admin bearer comes from the 0600 file named by
+# VELMORA_ADMIN_TOKEN_FILE. Differences from local, per the prod setup with
+# one backbone:
+#   - setup creates run-unique buckets (slice-, other- and empty-<8 hex>) and
+#     fails if a name is taken; the in-flight peak may be 0 (the status call
+#     can land on another isolate);
+#   - step 4 accepts `verify` (release waits for a second backbone) and polls
+#     up to STEP4_TIMEOUT_SECS (default 900: posting plus VERIFY_DELAY_SECS).
+#     In both modes each extent's stage must agree with required_backbones
+#     from /_admin/status: fewer counting backbones than required means no
+#     release and the pinned copy held;
+#   - step 5 also requires every pinned copy deleted and every cache copy
+#     absent before the cold GET, so it can only be served from Usenet, and
+#     logs the cold-read latency;
+#   - step 5b runs POST /_admin/drill (read from Usenet only, no cache) and
+#     requires match:true and the upload's sha256;
+#   - step 7 waits for CRON_RUNS (default 2) runs of the real cron, each one
+#     advancing last_dispatch_at, instead of calling the scheduled handler.
+#
+# No secret ever appears in argv, in xtrace output or in the log: the bearer
+# reaches curl through a 0600 header file (`-H @file`), the S3 key reaches
+# aws-cli through a 0600 credentials file, and wrangler output is redacted
+# before it is shown.
+#
+# Environment:
+#   FAKESRV_BIN               fakesrv binary (local; default: target/debug/fakesrv)
+#   FAKESRV_PORT              loopback port for fakesrv (local; default 11119)
+#   READY_TIMEOUT_SECS        wait for `wrangler dev` to answer (default 1200;
+#                             the first run compiles the Worker)
+#   VELMORA_ADMIN_TOKEN_FILE  admin bearer file, mode 0600 (remote only)
+#   STEP4_TIMEOUT_SECS        step 4 poll limit (default 180 local, 900 remote)
+#   CRON_RUNS                 cron runs step 7 waits for (remote; default 2)
+#   E2E_PERMITS               local: d1 or do, the PERMITS the Worker runs
+#                             with (default: the dev var in wrangler.toml)
+#   E2E_BODY_PROBE_ONLY       1 runs only the local BYOB body probes
+#   E2E_MGMT_ONLY             1 runs only the local management entry point
+#                             checks (step 0-mgmt)
+#   E2E_SLICED                0 skips step 0c (a 99 MiB PutObject) against a
+#                             remote that runs without MAX_PUT_BYTES
+#
+# Every failure prints `SLICE FAILED at step <n>: <what>` with the expected
+# and the actual value, and the script exits non-zero.
 
 set -euo pipefail
 set +x
@@ -62,6 +121,8 @@ not_running() { ! kill -0 "$1" 2>/dev/null; }
 cleanup() {
   local rc=$?
   set +e
+  # A remote run leaves no key behind, also when it failed. Best effort:
+  # a 404 is a key that is gone already.
   if [[ $MODE == remote && -f $T/admin.hdr ]]; then
     local id code
     for id in "${KEY_IDS[@]}"; do
@@ -122,9 +183,13 @@ if [[ $MODE == local ]]; then
   port_open "$PORT" && fail "port $PORT" "free for wrangler dev" "already in use"
   port_open "$FAKESRV_PORT" && fail "port $FAKESRV_PORT" "free for fakesrv" "already in use"
 
+  # Throwaway values, generated here and never printed.
   KEK=$(openssl rand -base64 32)
   ADMIN_TOKEN=$(openssl rand -hex 32)
   NNTP_PASS=$(openssl rand -hex 16)
+  # The management plane's service tokens (step 0-mgmt): a standard, a
+  # confirmed and a standard one that is disabled. The Worker gets their
+  # SHA-256 digests as secrets; `sha` reads its value from stdin.
   MGMT_STANDARD=$(openssl rand -hex 32)
   MGMT_CONFIRMED=$(openssl rand -hex 32)
   MGMT_DISABLED=$(openssl rand -hex 32)
@@ -144,11 +209,16 @@ if [[ $MODE == local ]]; then
   poll 30 0.2 port_open "$FAKESRV_PORT" ||
     { redacted_tail "$T/fakesrv.log"; fail "fakesrv listening" "port $FAKESRV_PORT open within 30 s" "closed"; }
 
+  # write_dev_vars <drop-notify-n> [<tombstone-put-delay-ms>]: the
+  # throwaway .dev.vars (0600). printf is a builtin, so the values never
+  # reach argv.
   write_dev_vars() {
     DEV_VARS_WRITTEN=1
     {
       printf 'VELMORA_KEK_1=%s\n' "$KEK"
       printf 'ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN"
+      # The management entry point, on for step 0-mgmt; .dev.vars values
+      # are secrets to the Worker.
       printf 'MGMT_ENTRY=on\n'
       printf 'MGMT_TOKEN_SHA256_STANDARD=%s,%s\n' "$MGMT_STANDARD_SHA" "$MGMT_DISABLED_SHA"
       printf 'MGMT_TOKEN_SHA256_CONFIRMED=%s\n' "$MGMT_CONFIRMED_SHA"
@@ -178,6 +248,9 @@ if [[ $MODE == local ]]; then
     redacted_tail "$T/migrate.log"
     fail "d1 migrations apply" "exit 0" "non-zero exit (log above)"
   fi
+  # Step 0-mgmt's catalogue: the tenant and reservation tables (SQLite
+  # twins for local tests only), one active tenant and the disabled
+  # token's digest. Through a 0600 file, never argv.
   {
     cat "$WORKER_DIR/migrations-local/0007_tenants.sql" "$WORKER_DIR/migrations-local/0011_mgmt_idempotency.sql"
     printf "INSERT INTO tenants (id, external_ref, state, created_at_ms, updated_at_ms) VALUES ('%s', 'e2e-workspace', 'active', 1, 1);\n" "$MGMT_TENANT"
@@ -300,6 +373,8 @@ adm_code() {
     fail "admin call" "an HTTP answer" "curl: $(<"$T/adm.err")"
 }
 
+# make_bucket <name>: a new disposable bucket. Any answer but 2xx fails the
+# run, a 409 (name taken) included: a run never reuses a bucket.
 make_bucket() {
   adm "POST /_admin/buckets $1" -XPOST "$BASE/_admin/buckets" -H 'content-type: application/json' \
     -d "{\"name\":\"$1\",\"disposable\":true}" >/dev/null
@@ -307,6 +382,10 @@ make_bucket() {
 
 STEP=0-setup
 log "step $STEP"
+# Remote runs get their own buckets, so a run never touches data it did
+# not write and overlapping runs cannot see each other's objects. Local
+# runs start from an empty throwaway state.
+# EB never holds anything: step 3c deletes it.
 if [[ $MODE == local ]]; then
   SB=slice OB=other EB=empty
 else
@@ -317,6 +396,7 @@ log "buckets: $SB, $OB, $EB"
 make_bucket "$SB"
 make_bucket "$OB"
 make_bucket "$EB"
+# The key secret goes straight from curl through jq into a 0600 file.
 adm "POST /_admin/keys" -XPOST "$BASE/_admin/keys" -H 'content-type: application/json' \
   -d "{\"buckets\":[\"$SB\",\"$OB\",\"$EB\"],\"perm\":\"rw\"}" >"$T/key.json"
 jq -e '(.access_key_id|type=="string") and (.secret|type=="string")' "$T/key.json" >/dev/null ||
@@ -366,6 +446,9 @@ if [[ $MODE == local ]]; then
   json=$(adm "POST /_admin/dev/guard-selftest" -XPOST "$BASE/_admin/dev/guard-selftest")
   jcheck "guard self-test rolls back" '.rolled_back == true' "$json"
 fi
+# Prove which framing the default client used: aws-chunked with a trailing
+# checksum over HTTPS, a checksum header over HTTP. The debug log stays in
+# the 0600 scratch directory and only a fixed verdict is ever printed.
 if [[ $SCHEME == https ]]; then
   WANT_FRAMING='aws-chunked.*STREAMING-UNSIGNED-PAYLOAD-TRAILER|STREAMING-UNSIGNED-PAYLOAD-TRAILER.*aws-chunked'
 else
@@ -553,6 +636,9 @@ rm -f "$T/fan.out"
 
 STEP=1b-signed-accept-encoding
 log "step $STEP"
+# The edge (and wrangler dev) rewrites Accept-Encoding before the Worker
+# runs; the Worker verifies against the client's own value. The helper reads
+# the 0600 credentials file itself and prints only status and error code.
 SIGV4_GET=(python3 -I "$WORKER_DIR/e2e/sigv4_get.py" "$BASE" "$SB/a/small.bin")
 got=$("${SIGV4_GET[@]}" gzip gzip "$T/got-ae.bin" 2>&1) ||
   fail "GET a/small.bin with Accept-Encoding: gzip signed" "the helper exits 0" "$got"
@@ -567,6 +653,8 @@ rm -f "$T/got-ae.bin"
 
 STEP=1b2-stored-content-encoding
 log "step $STEP"
+# An object uploaded already gzipped, with Content-Encoding: gzip, comes
+# back as the stored bytes: the runtime must not compress it again.
 for i in $(seq 1 200); do printf '<p>stored gzip line %d</p>\n' "$i"; done | gzip -n -c >"$T/enc.html.gz"
 run_aws "PUT a/enc.html (Content-Encoding: gzip)" "${S3API[@]}" put-object --bucket "$SB" --key a/enc.html \
   --body "$T/enc.html.gz" --content-type text/html --content-encoding gzip >/dev/null
@@ -587,6 +675,9 @@ rm -f "$T/enc.html.gz" "$T/got-enc.bin"
 
 STEP=1c-key-revoke
 log "step $STEP"
+# A second, read-only key. Its secret goes from curl through jq into its
+# own 0600 credentials file, as the first one did; the presigned URL stays
+# in a variable and is never printed.
 adm "POST /_admin/keys (second key)" -XPOST "$BASE/_admin/keys" -H 'content-type: application/json' \
   -d "{\"buckets\":[\"$SB\"],\"perm\":\"ro\"}" >"$T/key2.json"
 RK_ID=$(jq -r '.access_key_id // empty' "$T/key2.json")
@@ -598,6 +689,8 @@ rm -f "$T/key2.json"
 RK=(env AWS_SHARED_CREDENTIALS_FILE="$T/aws-credentials-2")
 run_aws "GET a/small.bin with the second key" "${RK[@]}" "${S3[@]}" cp "s3://$SB/a/small.bin" "$T/got-rk.bin" >/dev/null
 same_bytes "GET with the second key equals the upload" "$T/small.bin" "$T/got-rk.bin"
+# The URL is a read credential: it goes to curl through a 0600 config
+# file, never through argv.
 if ! "${RK[@]}" aws s3 presign "s3://$SB/a/small.bin" --endpoint-url "$BASE" --expires-in 900 \
   >"$T/presigned.url" 2>"$T/presign.err"; then
   fail "presign a/small.bin with the second key" "aws exits 0" "$(<"$T/presign.err")"
@@ -1040,6 +1133,9 @@ if [[ $MODE == local ]]; then
   jcheck "none of the slow keys is still listed" '(.Contents // []) | length == 0' "${json:-{\}}"
 
   if command -v rclone >/dev/null; then
+    # The remote comes from the environment of a subshell. The key goes
+    # from the 0600 credentials file into exported variables (export is a
+    # builtin), so it never reaches argv.
     rclone_env() (
       export RCLONE_CONFIG_E2E_TYPE=s3 RCLONE_CONFIG_E2E_PROVIDER=Other
       export RCLONE_CONFIG_E2E_ENDPOINT="$BASE" RCLONE_CONFIG_E2E_REGION=auto

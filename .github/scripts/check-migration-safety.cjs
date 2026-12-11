@@ -1,6 +1,25 @@
 #!/usr/bin/env node
 "use strict";
 
+// Fails a pull request whose SQL migration is not rollback-safe.
+//
+// Every merge to main deploys production, and a database change cannot be taken back
+// by redeploying the previous commit. So a migration may only expand the schema
+// (expand/contract): the release that stops using a table or column is never the
+// release that drops or renames it, and a new column cannot be NOT NULL without a
+// default, because the previous version keeps writing rows without it.
+//
+//   node .github/scripts/check-migration-safety.cjs <base-sha> [migration-dir ...]
+//
+// It reads the .sql files that the change adds or edits under the given directories
+// (default: migrations/) and flags:
+//   - DROP TABLE, DROP COLUMN, RENAME TABLE, RENAME COLUMN
+//       allowed only when no code outside migrations and docs still names the table
+//       or column, at the base commit (the live release) or at this change;
+//   - ADD COLUMN ... NOT NULL with no DEFAULT, and ALTER COLUMN ... SET NOT NULL.
+// A statement preceded by `-- rollback-safe: <reason>` is accepted as written; the
+// reason is the review record (for example a table rebuild that keeps its name).
+
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 

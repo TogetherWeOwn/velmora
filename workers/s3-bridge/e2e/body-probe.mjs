@@ -1,3 +1,5 @@
+// Local slice entrypoint only. Observe the same reader and allocation that
+// the generated Worker uses; the shipped entrypoint never imports this file.
 import Bridge from "../entry.mjs";
 export * from "../entry.mjs";
 

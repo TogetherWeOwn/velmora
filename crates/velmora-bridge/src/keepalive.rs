@@ -1,3 +1,5 @@
+//! A `200` whose XML document is computed after its headers can be sent.
+//!
 //! A request whose work can outlast a client's read timeout (DeleteObjects
 //! of many keys: one recovery record put a key) answers with a
 //! [`Deferred`] body once nothing can fail it with a status code any
@@ -8,6 +10,16 @@
 //! document is done, and then the document. That is how S3 keeps such a
 //! response alive. Whitespace between the declaration and the root
 //! element is `Misc` in the XML grammar, so a strict parser takes it.
+//!
+//! The work is apart from the body. The adapter takes it
+//! ([`Deferred::take_work`]) and drives it under `waitUntil`, so it does
+//! not stop when the body is dropped. The runtime gives it at most 30 s
+//! once the client is gone: what is left then is not done, and the client
+//! sends the request again. Untaken, the work is driven by whoever polls
+//! the body. The document never fails: a failure of the work is in it,
+//! and work that ends without one (it was dropped) is answered with the
+//! fallback document, as is work that is not done after
+//! [`MAX_STREAM_MS`]. The body always ends with a whole document.
 
 use std::cell::RefCell;
 use std::fmt;

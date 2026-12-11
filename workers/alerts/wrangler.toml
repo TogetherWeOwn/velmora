@@ -4,8 +4,20 @@ compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
+# The account id comes from the deploy environment (CLOUDFLARE_ACCOUNT_ID),
+# never from this file. Ids and addresses below are placeholders: deploy
+# from a copy with the real values (see README.md).
+#
+# Secrets (wrangler secret put, value on stdin):
+#   ALERT_EMAIL_TO   the operator's address; a verified Email Routing
+#                    destination address of this account
+#   INGEST_TOKEN     bearer token for POST /v1/alert
+#   HEARTBEAT_URL    optional: a dead-man URL pinged after every check run
+
 [vars]
+# Named service-binding ingress only; inert until explicitly enabled.
 MAIL_ALERTS_ENABLED = "off"
+# Sender: any address on a zone of this account with Email Routing enabled.
 ALERT_FROM = "alerts@<zone with email routing>"
 
 [[send_email]]
@@ -17,6 +29,7 @@ database_name = "velmora-alerts"
 database_id = "<from wrangler d1 create velmora-alerts>"
 migrations_dir = "migrations"
 
+# Use the S3 Worker's uncached read-only PostgreSQL pool.
 [[hyperdrive]]
 binding = "CATALOG_PG_R"
 id = "<read Hyperdrive config ID>"
@@ -29,6 +42,8 @@ bucket_name = "velmora-catalog-export"
 queue = "velmora-dlq"
 max_batch_size = 100
 max_batch_timeout = 30
+# A batch is acknowledged only after it is recorded. While the state
+# database is down the batch is retried, every 5 minutes for about 8 h.
 max_retries = 100
 retry_delay = 300
 

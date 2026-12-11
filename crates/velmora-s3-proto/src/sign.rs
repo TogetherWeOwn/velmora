@@ -1,3 +1,20 @@
+//! Client-side SigV4 for header authorization and presigned object GETs.
+//! The counterpart of [`crate::verify`].
+//!
+//! Narrow on purpose: what is signed must be what is sent, byte for
+//! byte, whatever HTTP client sends it. So a request that a client or
+//! the store could write in another form is refused instead of signed:
+//! For header authorization:
+//! - the path holds only the characters this service uses in its own
+//!   blob keys, and no empty, `.` or `..` segment (a URL parser removes
+//!   those);
+//! - the host is a lower-case name without a port;
+//! - only the headers of [`SIGNED_HEADERS`] and `x-amz-meta-*` are
+//!   taken, never one the client or the signer sets itself;
+//! - a query key is given once, and is not an `X-Amz-` parameter.
+//!
+//! Query keys and values are escaped by the signer.
+
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -8,6 +25,7 @@ use super::{hex, ErrorCode, Result};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
+/// Deliberately not Debug: the secret must not enter logs.
 pub struct SigningKey<'a> {
     pub access_key: &'a str,
     pub secret: &'a [u8],
@@ -53,6 +71,10 @@ fn valid_host(host: &str) -> bool {
             .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
+/// Headers a caller may have signed, besides `x-amz-meta-*`. The signer
+/// adds `host`, `x-amz-date` and `x-amz-content-sha256` itself and
+/// writes `authorization`; a header the HTTP client owns
+/// (`content-length`, `connection`, ...) is never signed.
 pub const SIGNED_HEADERS: [&str; 3] = ["content-md5", "content-type", "range"];
 
 fn allowed_header(name: &str) -> bool {
@@ -105,6 +127,8 @@ pub fn object_path(bucket: &str, key: &str) -> Result<String> {
     Ok(format!("/{bucket}/{key}"))
 }
 
+/// An authority that a client can use without rewriting the signed Host.
+/// Canonical IPv4 and explicit non-default ports are available for HTTP dev.
 pub fn valid_presign_host(host: &str, dev_host: bool) -> bool {
     let (name, port) = host
         .split_once(':')

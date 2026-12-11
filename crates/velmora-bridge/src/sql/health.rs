@@ -84,6 +84,8 @@ pub(super) async fn provider_health<S: Sql>(c: &SqlCatalog<S>) -> Result<Vec<Pro
 
 fn with_fault(mut load: ProviderLoad, r: &mut Cols) -> Result<ProviderLoad> {
     let reason = r.opt_text()?;
+    // A version from before the column can clear the strikes but leave
+    // the reason behind. Unknown reason codes also read as no reason.
     if !load.healthy() {
         load.fault = reason.as_deref().and_then(ProviderFault::parse);
     }

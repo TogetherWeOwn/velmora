@@ -36,7 +36,7 @@ type Cat<C> = SqlCatalog<PgSql<C>>;
 
 pub(crate) fn sql_error(step: &str, error: tokio_postgres::Error) -> String {
     let code = error.code().map_or("transport", |code| code.code());
-    format!("{step}: {code}")
+    format!("{step}: {code}") // never format SQL text, server detail, or connection strings
 }
 
 pub(crate) async fn seed(client: &Client, jobs: &[Job]) -> std::result::Result<(), String> {
@@ -381,6 +381,7 @@ async fn publish<C: PgConnect>(
 }
 
 pub(crate) fn provider() -> ProviderConfig {
+    // No provider credentials or transports in this Worker. Slots are SQL-only.
     serde_json::from_value(serde_json::json!({
         "id":PROVIDER,"host":"invalid.example","port":563,"tls":true,"user":"","pass":"",
         "backbone":PROVIDER,"post":true,"read":true,"max_conns":1_000_000

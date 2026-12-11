@@ -105,6 +105,7 @@ impl GcMode {
 /// stays off for this long ("After a restore").
 pub const ORPHAN_GRACE_MS: i64 = 31 * 24 * 60 * 60 * 1000;
 
+/// The same restore window applies to explicitly deleted objects.
 pub const FULL_GC_GRACE_MS: i64 = ORPHAN_GRACE_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,11 +262,35 @@ impl HotCtlConfig {
 pub const DEFAULT_POST_SOCKETS: u32 = 4;
 pub const DEFAULT_COLD_SOCKETS: u32 = 4;
 pub const MAX_COLD_SOCKETS: u32 = 8;
+/// `JOB_BUDGET_BYTES` may be at most `INFLIGHT_BUDGET_BYTES` times this
+/// ratio (3/2), or [`MAX_JOB_BUDGET_BYTES`] where that is more.
+///
+/// A request holds up to 1.5 bytes for each byte it charges: an upload
+/// charges plaintext plus ciphertext and the ciphertext is copied once
+/// more when it is handed to the blob store. A job holds about what it
+/// charges. The budget weighs a request byte at `JOB_BUDGET_BYTES /
+/// INFLIGHT_BUDGET_BYTES` job bytes. Up to 3/2 that weight is what a
+/// request holds; above it, jobs may charge more than requests alone
+/// could reach, which only [`MAX_JOB_BUDGET_BYTES`] allows.
 pub const MAX_JOB_BUDGET_NUM: u64 = 3;
 pub const MAX_JOB_BUDGET_DEN: u64 = 2;
+/// `JOB_BUDGET_BYTES` may be up to this much (90 MiB) whatever
+/// `INFLIGHT_BUDGET_BYTES` is, when 3/2 of that is less.
+///
+/// It is what three post jobs of a full extent with parity (29.13 MiB
+/// each at 6 sockets) and a verify job charge at once, so that one post
+/// queue's three invocations run together in their isolate with parity
+/// as they do without it; at 6 sockets a fourth post job, with parity or
+/// without, waits.
+///
 /// The charges bound what the jobs and requests of an isolate hold at
 /// once, not the wasm memory the allocator keeps: that only grows, a
-/// whole extent at a time once its free space is split.
+/// whole extent at a time once its free space is split. Measured on a
+/// deployed Worker (2026-11-22, one post queue, about 60 jobs per run): with
+/// three post jobs at once the wasm memory reached 78 to 92 MiB without
+/// parity and 85 to 103 MiB with it; with four jobs with parity at once
+/// (4 sockets each, 104.5 MiB charged), 119 MiB, and no invocation ran out
+/// of memory. Raise this limit only after measuring again.
 pub const MAX_JOB_BUDGET_BYTES: u64 = 90 * 1024 * 1024;
 
 pub const DEFAULT_PROPAGATION_GRACE_SECS: u32 = 21_600;
@@ -379,6 +404,13 @@ pub const DEFAULT_VERIFY_SAMPLE_PPM: u32 = 20_000;
 pub const MIN_VERIFY_SAMPLE_PPM: u32 = 10_000;
 pub const DEFAULT_VERIFY_ESCALATE_SECS: u32 = 86_400;
 
+/// The switches of the verify stage.
+///
+/// Rollout: every value is read by the job that runs, so Workers with
+/// different values may run side by side. An extent verified under
+/// `light` and released by a Worker under `body` is not released: it goes
+/// back to verify and is read in full. One verified under `body` is
+/// released by either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyConfig {
     pub mode: VerifyMode,
@@ -406,7 +438,13 @@ pub const DEFAULT_SCRUB_INTERVAL_DAYS: u32 = 30;
 pub const DEFAULT_SCRUB_FULL_INTERVAL_DAYS: u32 = 90;
 pub const DEFAULT_SCRUB_AGE_SAMPLE_PER_WEEK: u32 = 16;
 pub const MAX_SCRUB_AGE_SAMPLE_PER_WEEK: u32 = 1000;
+/// Seconds before a loss the scrub found is checked again, and repaired
+/// only if it is still there (`SCRUB_CONFIRM_SECS`): the repair-data
+/// design's rule of a second look at least an hour later, which is also
+/// far past the measured propagation between backbones (minutes).
 pub const DEFAULT_SCRUB_CONFIRM_SECS: u32 = 3600;
+/// Wall time one scrub run takes new extents for (`SCRUB_RUN_SECS`):
+/// under the 300 s between cron runs, so runs never overlap.
 pub const DEFAULT_SCRUB_RUN_SECS: u32 = 240;
 pub const DEFAULT_SCRUB_REPAIRS_PER_RUN: u32 = 8;
 
@@ -481,6 +519,9 @@ impl ScrubConfig {
                     30 * 86_400,
                 ),
             )?,
+            // Under the cron interval of 300 s: runs must not overlap. At
+            // least 30 s: 8 extents at the measured 3.3 s each, so a run
+            // can check what the breaker needs to trip or to clear.
             run_secs: number_or(get, "SCRUB_RUN_SECS", d.run_secs, (30, 290))?,
             repairs_per_run: number_or(
                 get,
@@ -669,6 +710,10 @@ fn hosts_ok(p: &ProviderConfig) -> bool {
         .all(|h| seen.insert(h.to_ascii_lowercase()))
 }
 
+/// An address a proxy may have: not loopback, private, shared
+/// (100.64.0.0/10, as overlay networks hand out), link-local,
+/// unspecified, multicast or broadcast. The runtime does not connect to
+/// those either; here they are a configuration mistake.
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -753,6 +798,9 @@ fn parse_s3_hosts(raw: Option<&str>, primary: &str) -> Result<Vec<S3Host>, Confi
     if out.len() > MAX_EXTRA_S3_HOSTS {
         return Err(invalid());
     }
+    // No host may be a subdomain of another: `<bucket>.<host>` is how a
+    // virtual-hosted request names its bucket, and it must stay refused
+    // as such, not be taken as a path-style request on a second host.
     let names: Vec<String> = core::iter::once(primary.to_ascii_lowercase())
         .chain(out.iter().map(|h| h.name.clone()))
         .collect();
@@ -957,9 +1005,14 @@ impl BridgeConfig {
         drop(parse_kek(&get, kek_active)?);
 
         let inflight_budget_bytes: u64 = number(&get, "INFLIGHT_BUDGET_BYTES")?;
+        // Plaintext and ciphertext of one maximal body must fit.
         if inflight_budget_bytes < max_extent_bytes.saturating_mul(2) {
             return Err(ConfigError::Invalid("INFLIGHT_BUDGET_BYTES".into()));
         }
+        // Only as many sockets as the budget has room for: what a cold
+        // read of the largest extent charges is counted from the
+        // ciphertext, which is a little larger than the plaintext. A
+        // read that could never be charged would fail every time.
         let cipher = velmora::media::ciphertext_size(max_extent_bytes)
             .ok_or_else(|| ConfigError::Invalid("MAX_EXTENT_BYTES".into()))?;
         let rebuild = crate::fetch::cold_rebuild_most(cipher);

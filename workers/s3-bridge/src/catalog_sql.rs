@@ -78,6 +78,20 @@ fn optional_text(
         .ok_or(invalid)
 }
 
+/// `SCRUB=on` needs a PostgreSQL catalogue, and with it
+/// `D1_ROLLBACK_RETIRED=1`.
+///
+/// The frozen D1 catalogue has none of the scrub's schema (it ships as
+/// PostgreSQL stages only), so on D1 the Worker refuses `SCRUB=on`; with
+/// it off nothing reads the scrub's tables or columns.
+///
+/// A scrub repair moves a released extent of any age back to `held` and
+/// writes its repair only to the catalogue it runs on. A rollback to the
+/// frozen D1 replays only extents created after the cutover, so it would
+/// bring such an extent back as released, counted on a backbone that
+/// lacks it.
+/// The setting says the frozen D1 is no longer a rollback target; until
+/// then the Worker refuses this configuration.
 pub fn scrub_backend_allowed(
     postgres: bool,
     scrub: bool,

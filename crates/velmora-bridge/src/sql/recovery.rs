@@ -6,6 +6,11 @@ use super::SqlCatalog;
 use crate::ports::{Dialect, Sql, SqlValue, UploadTarget};
 use crate::types::{BridgeError, BucketId, GenerationId, PartExtent, Precondition, Result, UnixMs};
 
+/// Retires the live generation of `(bucket, key)` if its id sorts before
+/// `before`. One batch: the guard and the delete see the same pointer.
+/// `client` = the delete of a client, which changes nothing while a
+/// replay is under way; the replay itself applies its tombstones without
+/// that guard.
 pub(super) async fn delete_object_before<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -36,6 +41,10 @@ pub(super) async fn delete_object_before<S: Sql>(
     }
 }
 
+/// [`delete_object_before`] of a client for every `(key, before, now)`,
+/// each key once, as one batch: the statements of that call for each
+/// key, in the order given, under one guard against a replay. A guard
+/// that fails for one key leaves every key as it was.
 pub(super) async fn delete_objects_before<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -64,6 +73,10 @@ pub(super) async fn delete_objects_before<S: Sql>(
     }
 }
 
+/// A client's unversioned delete chose its path from a versioning status
+/// it read before the batch. Versioning configured since then makes the
+/// delete a marker, never a permanent retirement: the batch is refused
+/// and the client's retry reads the status again.
 pub(super) fn guard_unversioned<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) -> Option<Stmt> {
     c.sql
         .supports_bucket_versioning()
@@ -80,6 +93,12 @@ fn delete_before(
     client: bool,
 ) {
     if client {
+        // A floor above the tombstone is a write that began after the
+        // tombstone was chosen. Its record sorts after the tombstone, so
+        // a replay would publish it over this delete; and where it is
+        // held to the object this delete removes, it must find the
+        // delete in its way (the floor this batch leaves below). The
+        // caller comes back with a tombstone above that id.
         stmts.push((
             GUARD_DELETE_FLOOR,
             vec![text(bucket.as_str()), text(key), text(before.as_str())],
@@ -90,6 +109,9 @@ fn delete_before(
         GUARD_DELETE_POINTER,
         vec![text(bucket.as_str()), text(key), text(before.as_str())],
     ));
+    // The service raised the floor to the tombstone before it stored
+    // the record. Here again for a caller that applies a tombstone it
+    // did not write; rolled back with the batch when nothing is deleted.
     stmts.push((
         dialect.pick(RAISE_TOMBSTONE, RAISE_TOMBSTONE_PG),
         vec![text(bucket.as_str()), text(key), text(before.as_str())],
@@ -98,6 +120,8 @@ fn delete_before(
     stmts.push((DELETE_POINTER, vec![text(bucket.as_str()), text(key)]));
 }
 
+/// Extent rows of the parts the upload holds now, by part number and,
+/// within a part, in body order.
 pub(super) async fn upload_extents<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,

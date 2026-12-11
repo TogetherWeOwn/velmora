@@ -50,6 +50,7 @@ fn cipher(key: &KekBytes) -> XChaCha20Poly1305 {
 }
 
 /// Write a full sealed index. Use a fresh kit ID for every invocation.
+/// The caller must not publish the destination unless this returns success.
 pub fn write_index<'a>(
     mut writer: impl Write,
     kit_id: &str,
@@ -197,6 +198,10 @@ fn open_frame<'a>(
     Ok(packed)
 }
 
+/// Authenticate a complete stream before interpreting any CBOR, then parse
+/// an authenticated second pass. Fingerprints pin the exact bytes to the
+/// first pass even if the underlying seekable source changes between reads.
+/// No plaintext is persisted by the reader.
 pub fn read_index(
     reader: impl Read + Seek,
     kit_id: &str,

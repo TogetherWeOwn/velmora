@@ -6,8 +6,11 @@ import { alertMessage, digestMessage, send } from "./email.js";
 
 const KEY_RE = /^[a-z0-9][a-z0-9._:-]{0,99}$/;
 const MAX_BODY = 16 * 1024;
+// Control characters (CR, LF ...) never reach a subject line.
 const oneLine = (s) => String(s).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
 const SOURCES = new Set(["host", "ci"]);
+// Keep the set finite: an alert can page once per code per hour. Never
+// persist caller-provided text, mail addresses, or message metadata.
 const MAIL_TITLES = new Map(Object.entries({
   delivery_dlq: "Mail delivery dead-lettered",
   delivery_failed: "Mail delivery exhausted its retries",
@@ -197,6 +200,7 @@ export async function ingest(request, env, now) {
   return ingestEvent(request, env, now);
 }
 
+/** Called only by the named service-binding entrypoint, never by default fetch. */
 export async function ingestMail(request, env, now, ctx) {
   if (env.MAIL_ALERTS_ENABLED !== "on") return json(503, { error: "mail alerts disabled" });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "body too large" });

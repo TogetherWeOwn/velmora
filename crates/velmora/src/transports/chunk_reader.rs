@@ -4,6 +4,12 @@ use std::task::{Context, Poll};
 pub(crate) trait ChunkPort {
     type Chunk;
 
+    /// Polls the read in flight; starts one when there is none. `Ok(None)`
+    /// is the end of the stream.
+    ///
+    /// A started read belongs to the port, not to the caller's future: it
+    /// stays in flight when the caller stops polling and the next call
+    /// picks it up, so no byte the stream handed over is ever dropped.
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Self::Chunk>>>;
 
     fn chunk_len(chunk: &Self::Chunk) -> usize;

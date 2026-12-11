@@ -28,6 +28,8 @@ pub const SINGLE_VALUE_HEADERS: [&str; 25] = [
     "x-amz-date",
     "x-amz-content-sha256",
     "x-amz-security-token",
+    // Ignored (`IGNORED_HEADERS`): its value is never acted on, so a
+    // comma in it carries no meaning to mistake.
     "x-amz-user-agent",
     "x-amz-copy-source",
     "x-amz-copy-source-if-modified-since",
@@ -63,6 +65,10 @@ pub struct Credential<'a> {
 /// disabled or revoked keys must return None (`verify` then answers
 /// `InvalidAccessKeyId`). Authorization must not disclose the existence of a
 /// bucket or object. Recheck it when queuing, publishing and admitting serving reads.
+///
+/// [`verify`] calls `authorize` only for a request whose signature it has
+/// verified, so an implementation may let the caller tell such a refusal
+/// apart from a failed authentication.
 pub trait Authority {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>>;
     fn authorize(&self, principal: &str, method: &str, target: &Target) -> bool;

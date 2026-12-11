@@ -68,6 +68,7 @@ pub trait HttpSend {
     fn observe(&self, _: Problem) {}
 }
 
+/// Safe diagnostic fields only, never a key, URL, or provider text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub operation: &'static str,
@@ -325,6 +326,9 @@ impl<H: HttpSend> S3Remote<H> {
         S3Remote { cfg, http }
     }
 
+    /// Names the place the copy goes to (host, bucket and prefix), so
+    /// that what is saved about one place is not read as being about
+    /// another. No secret is in it.
     pub fn place(&self) -> String {
         let cfg = &self.cfg;
         let named = [cfg.host.as_str(), cfg.bucket.as_str(), cfg.prefix.as_str()].join("\n");

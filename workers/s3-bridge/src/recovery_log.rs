@@ -1,3 +1,4 @@
+//! Short-lived, best-effort telemetry; never a copy checkpoint.
 use velmora_bridge::audit::AuditCounts;
 use velmora_bridge::copy::{JobReport, StepError};
 use velmora_bridge::remote::Problem;

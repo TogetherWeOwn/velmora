@@ -238,6 +238,9 @@ impl BodySource for RelaySource {
             }
             out.extend_from_slice(&chunk);
         }
+        // The relay returns exactly NntpClient::body_to bytes: the server's
+        // already de-stuffed BODY, without the status line or terminator.
+        // In particular, a line containing only '.' is now a payload byte.
         Ok(out)
     }
 }

@@ -287,6 +287,9 @@ pub unsafe fn madd_simd128(dst: *mut u16, src: *const u16, words: usize, t: &Nib
 /// Dispatches to the simd128 kernel where available, otherwise the scalar
 /// nibble loop. A zero factor is a no-op (matches the reference early-out).
 pub fn madd(dst: &mut [u16], src: &[u16], factor: u16) {
+    // Unconditional: this safe fn guards unsafe backend reads sized by
+    // `dst.len()`, so a shorter `src` must panic here, never read OOB in a
+    // release simd128 build.
     assert_eq!(dst.len(), src.len());
     if factor == 0 || dst.is_empty() {
         return;

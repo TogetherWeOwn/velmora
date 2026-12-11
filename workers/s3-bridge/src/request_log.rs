@@ -39,6 +39,8 @@ impl Answered<'_> {
     }
 }
 
+/// Logs the record as an object, so Workers Logs indexes its fields; as
+/// text if that fails.
 #[cfg(not(test))]
 fn write_line(line: &str) {
     use worker::js_sys::{global, Function, Reflect, JSON};

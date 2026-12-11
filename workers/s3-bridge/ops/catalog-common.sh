@@ -9,6 +9,8 @@ catalog_wrangler_get_is_404() {
     grep -Fx '✘ [ERROR] The specified key does not exist.' >/dev/null
 }
 
+# Remove staged SQL and parts regardless of the result. On failure, leave
+# only tool output in the separate private diagnostics directory.
 catalog_cleanup() {
   local status=$1 logs
   rm -r -- "$WORK"
@@ -24,7 +26,7 @@ catalog_cleanup() {
 
 # Limits are decimal, as published in the D1 platform limits table.
 readonly D1_LIMITS_URL=https://developers.cloudflare.com/d1/platform/limits/
-readonly D1_SQL_FILE_MAX_BYTES=5000000000
+readonly D1_SQL_FILE_MAX_BYTES=5000000000 # Per batch, not per snapshot.
 readonly D1_SQL_STATEMENT_MAX_BYTES=100000
 
 catalog_part_max_bytes() { printf '300000000\n'; }
@@ -85,6 +87,7 @@ catalog_warn_at_sixty_percent() {
 catalog_test_limit() {
   local name=$1 ceiling=$2 limit
   limit=${!name-$ceiling}
+  # Test overrides may only lower the caps. Validate before Bash arithmetic.
   if [[ ! $limit =~ ^[1-9][0-9]{0,9}$ ]] || (( limit > ceiling )); then
     printf '%s must be an integer from 1 to %s\n' "$name" "$ceiling" >&2
     return 1
@@ -115,6 +118,8 @@ catalog_limit_error() {
 }
 
 catalog_check_sql_size() {
+  # A validated manifest can still declare a number too large for Bash
+  # arithmetic (jq may render it in scientific notation). Reject it too.
   if [[ ! $1 =~ ^[0-9]{1,18}$ ]]; then
     catalog_error "invalid SQL byte count: $1"
     return 1

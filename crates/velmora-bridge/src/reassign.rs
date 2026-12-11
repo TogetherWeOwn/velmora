@@ -1,3 +1,90 @@
+//! Reassignment: moves buckets and access keys to another owner
+//! (`POST /_admin/tenants/<t>/assign`).
+//!
+//! `buckets.owner` and `access_keys.principal` are catalogue columns,
+//! and every generation record embeds the owner its bucket had when it
+//! was written (`recovery::BucketRecord`). A catalogue rebuilt from the
+//! records, or restored to an earlier point, would give a moved bucket
+//! back to its old owner. So each reassignment stores an owner change
+//! record in `SAFETY` **before** its catalogue transaction, as a key
+//! revocation does (`m/rk/`), and a replay applies the owner change
+//! records after the generations and tombstones:
+//!
+//! | Blob key | Record | Written |
+//! |---|---|---|
+//! | `m/oc/<seq>_<request>_<nonce>` | [`OwnerChange`]: owner, bucket ids, key ids, `drop_other_grants`, time | before the catalogue transaction |
+//!
+//! **Order.** `seq` (16 decimal digits in the name, so names sort in
+//! its order) is at least the time of the request and above the
+//! sequence number of the last owner change the catalogue committed
+//! (kept in `meta`). The transaction commits only while that number is
+//! below its own, and then sets it and logs the commit
+//! (`meta` row `owner_change:<name>`): owner changes commit in the
+//! order of their records. A replay applies the records in name order,
+//! so the latest owner change of an object is the one that stands, as
+//! it stood in the catalogue. It skips every record at or below the
+//! catalogue's own sequence number (the catalogue holds those already,
+//! or they can never commit), so a catalogue that holds a move keeps the
+//! grants made after it; one rebuilt from the records alone (sequence
+//! number 0) gets them all. A replay batch is guarded by the sequence
+//! number too, and logs the commit like a transaction.
+//!
+//! **Withdrawal.** No replay applies a move the catalogue refused.
+//! Before a record is put, the catalogue gets a mark of it
+//! (`meta` row `owner_change_void:<name>`, holding the time); the batch
+//! that commits the record (a transaction or a replay) removes it. A
+//! record whose transaction was refused is withdrawn: in one batch the
+//! sequence number is raised to its own, so that neither a transaction
+//! nor a replay can commit it afterwards, and its mark is kept unless
+//! its commit is logged; then the record is stored again marked
+//! `withdrawn`, which a replay skips, and the mark goes. Every call
+//! first withdraws every record the catalogue holds a mark of (except
+//! the one it commits itself) and every record at or above the last
+//! commit that it does not commit: those of calls that failed before
+//! the catalogue answered, wherever their sequence number falls among
+//! the commits, and withdrawals that were cut short. So a call that
+//! answers `404`, `409` or `200` leaves no record a replay applies. A
+//! mark whose record is not there is kept while the put may still land
+//! ([`ORPHAN_MARK_MS`]); then the sequence number is raised past it and
+//! it goes. A record whose outcome is unknown stays only until the next
+//! call: a replay before that applies it in its place in the order.
+//! While a replay is under way the catalogue refuses a withdrawal like
+//! any other write (its raise of the sequence number could pass records
+//! the replay has still to apply): the call answers `503` and the record
+//! stays for the replay. Repeat a call that failed until it answers.
+//!
+//! **Rollback.** On a catalogue restored to an earlier point, a
+//! committed record would look like a failed call's. So the route acts
+//! only on a catalogue that is level with its rollback stamp
+//! (`Bridge::stamp_checked`), every batch of the call is held to the
+//! counter it checked, and every call raises the stamp before it
+//! answers `200`, as a PUT does (also one that finds its result already
+//! committed, by another call or by an earlier one whose raise failed): a
+//! restore to any point before the commit is then found.
+//!
+//! **Retry.** The same request again changes nothing and stores no
+//! record when the catalogue already holds its result. A request whose
+//! earlier call left its record pending (it failed before the catalogue
+//! answered) commits that record instead of storing another one, as long
+//! as it is the newest record; otherwise a new record goes above every
+//! pending one, which are withdrawn. A refused transaction whose record
+//! turns out committed (by a repeated call of the same request, or by a
+//! replay that began after the record was stored) answers `200`.
+//!
+//! **Grants.** A grant never crosses owners after the call: grants on
+//! a moved bucket held by keys of its old owner that stay behind are
+//! removed, and a key that is moved and holds a grant on a bucket of
+//! another owner that stays behind refuses the call (`409`), unless
+//! `drop_other_grants` removes those grants. Key minting and the grant
+//! route write a grant only while the bucket's owner is the key's
+//! principal, in the same statement (`Catalog::put_grant_if_present`),
+//! so no grant written around a reassignment crosses owners either.
+//!
+//! Two rules are held by types, as for generation records
+//! ([`crate::recovery::Recorded`]): the catalogue applies an owner
+//! change only against an [`OwnerChangeRecorded`], and only this module
+//! makes one, after the record is stored or read back.
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
@@ -100,6 +187,7 @@ impl OwnerChange {
 fn request_digest(owner: &str, buckets: &[String], keys: &[String], drop: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(REQUEST_DOMAIN);
+    // Each part is length-prefixed, so no two requests share an input.
     let mut part = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
@@ -467,6 +555,9 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
                 };
                 let name = record_name(seq, &request, &hex(&raw));
                 let change = OwnerChangeRecorded { name, record };
+                // The mark goes first: a record whose call fails from
+                // here on is found by the next call through it, however
+                // its sequence number falls among the commits.
                 catalog.owner_change_register(&change, now).await?;
                 store(safety, kek, &change.name, &change.record).await?;
                 change
@@ -531,6 +622,9 @@ async fn live_records<C: Catalog, B: BlobStore, K: Kek>(
 
 const VOID_PAGE: u32 = 100;
 
+/// How long a mark whose record is not stored is kept: its put may
+/// still land while the call that made it runs. Far longer than any
+/// call (a Worker request ends long before).
 pub const ORPHAN_MARK_MS: i64 = 60 * 60 * 1000;
 
 async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
@@ -562,6 +656,7 @@ async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
                 Ok(None) if now.0.saturating_sub(made.0) > ORPHAN_MARK_MS => {
                     catalog.owner_change_forget(name, stamp).await?;
                 }
+                // Its put may still land: the next call looks again.
                 Ok(None) => {}
                 Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
                 Err(_) => {}

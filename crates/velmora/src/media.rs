@@ -79,6 +79,9 @@ const CONVERGENT_NONCE_LABEL: &[u8] = b"velmora.media.v1/convergent-nonce";
 const VAULT_K_LABEL: &[u8] = b"velmora.media.v1/vault-K";
 const PUBLIC_K_LABEL: &[u8] = b"velmora.media.v1/public-K";
 
+/// One generic error for every header-verification failure (wrong key,
+/// mode, ctx, version, nonce or commitment): which one failed is never
+/// revealed, and no key- or nonce-derived bytes are ever echoed.
 fn header_rejected() -> Error {
     Error::Decrypt("media header verification failed".into())
 }
@@ -223,6 +226,8 @@ impl std::fmt::Debug for FileKey {
     }
 }
 
+/// The 48-byte header `N ‖ commitment`. Both halves are public and are
+/// stored in the trusted record; article 0 also carries them on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub nonce: [u8; NONCE_SIZE],
@@ -253,6 +258,8 @@ impl Header {
     }
 }
 
+/// `label ‖ 0x00 ‖ mode ‖ ctx`: fixed label, separator, fixed-width mode,
+/// then `ctx` last, so the encoding parses one way only.
 fn mode_info(label: &[u8], mode: KeyMode, ctx: &Context) -> Vec<u8> {
     let mut info = Vec::with_capacity(label.len() + 2 + ctx.0.len());
     info.extend_from_slice(label);
@@ -329,6 +336,8 @@ fn chunk_nonce(index: u64, last: bool) -> Nonce {
 }
 
 impl Stream {
+    /// Seals one chunk: returns `ct ‖ tag`. The buffer holds plaintext
+    /// until encryption runs, so it is wiped if sealing fails.
     fn seal(&self, index: u64, last: bool, plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_SIZE as usize));
         out.extend_from_slice(plaintext);
@@ -337,9 +346,13 @@ impl Stream {
             .encrypt_inout_detached(&chunk_nonce(index, last), b"", out.as_mut_slice().into())
             .map_err(|_| media_error("chunk seal failed"))?;
         out.extend_from_slice(tag.as_slice());
+        // Ciphertext from here on: hand it out without the wipe.
         Ok(std::mem::take(&mut *out))
     }
 
+    /// Opens `ct ‖ tag` in place; on success the first `len - 16` bytes are
+    /// the verified plaintext. On failure nothing is released: the buffer
+    /// is zeroed so no unverified bytes can leak to a caller.
     fn open<'b>(&self, index: u64, last: bool, sealed: &'b mut [u8]) -> Result<&'b [u8]> {
         #[cfg(test)]
         AEAD_OPENS.with(|n| n.set(n.get() + 1));
@@ -429,6 +442,7 @@ impl ContentIdentity {
 
 impl std::fmt::Debug for ContentIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `D` of private content is a confirmation oracle: never rendered.
         f.debug_struct("ContentIdentity")
             .field("plaintext_len", &self.plaintext_len)
             .finish_non_exhaustive()
@@ -804,6 +818,7 @@ pub struct VerifiedHeader {
 
 impl std::fmt::Debug for VerifiedHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The payload key stays out of every rendering.
         f.debug_struct("VerifiedHeader")
             .field("header", &self.header)
             .field("mode", &self.mode)

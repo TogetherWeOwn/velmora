@@ -1,3 +1,9 @@
+//! Per-isolate traffic accumulation and the durable per-tenant rollup.
+//!
+//! Tenant ledgers use separate object names in the existing SQLite
+//! namespace. A short waitUntil batch carries only UTC day and counts.
+//! The same batch id is retried after an ambiguous result.
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -441,6 +447,8 @@ pub fn serve_coverage(state: &State, req: &Request) -> Result<Response> {
     if req.method() != Method::Get {
         return Response::error("usage method", 405);
     }
+    // This keyspace is reserved and cannot be named by a tenant id.
+    // Persist the cutoff once, independent of the date of later deploys.
     let storage = state.storage().sql();
     storage.exec(COVERAGE_SCHEMA, None)?;
     storage.exec(SAVE_COVERAGE, vec![(utc_day(WorkerClock.now()) + 1).into()])?;
@@ -532,6 +540,8 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                 return Response::error("usage bounds", 400);
             };
             storage.exec(SCHEMA, None)?;
+            // Persist each newly published cutoff before answering. A POST
+            // that started earlier may still be awaiting its request body.
             storage.exec(SAVE_CLOSE, vec![closed_before(WorkerClock.now()).into()])?;
             let closed: Closed = storage.exec(READ_CLOSE, None)?.one()?;
             let rows = storage
@@ -582,6 +592,8 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
             let closed: Closed = storage.exec(READ_CLOSE, None)?.one()?;
             let closed_before = closed_before(now).max(closed.closed_before);
             for row in batch.days {
+                // Retain late usage separately for reconciliation without
+                // changing the amount previously reported as final.
                 let late = row.day < closed_before;
                 storage.exec(
                     INSERT_BATCH,
@@ -594,6 +606,8 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                     ],
                 )?;
             }
+            // Deduplication rows older than the accepted retry window can
+            // go. The daily rollup remains and the prune is always bounded.
             storage.exec(
                 "DELETE FROM traffic_batch WHERE (day, id) IN
                  (SELECT day, id FROM traffic_batch WHERE day < ?1 ORDER BY day, id LIMIT 256)",

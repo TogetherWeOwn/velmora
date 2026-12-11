@@ -286,6 +286,8 @@ def production():
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
         wait_for_smoke(lambda: production_smoke(analytics_token))
     except Exception as error:
+        # Any failure to verify the promoted build requires rollback if it is
+        # still active. Never roll back a version deployed by another writer.
         try:
             current = active_version(script)
         except Exception:

@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Snapshots the D1 catalogue into an R2 bucket that is separate from the
+# data buckets: ops/catalog-export.sh [wrangler configuration args, e.g. --env dev]
+#
+# Compressed SQL parts and their manifest are stored under d1/<database>/.
+# The restore point is taken before the export starts, so every commit the
+# snapshot misses has a recovery record that is newer than it; a restore
+# passes that number to ops/catalog-replay.sh.
+#
 # D1 does not answer queries while an export runs: requests fail and
 # clients retry. Run it from cron at a quiet hour.
 #
@@ -150,6 +158,7 @@ put() {
 
 zstd -q -T0 -10 "$file" -o "$file.zst"
 zstd -q -t "$file.zst"
+# Part names have three digits: at most 1000 parts.
 if (( ($(wc -c <"$file.zst") + part_bytes - 1) / part_bytes > 1000 )); then
   echo "catalog-export: VELMORA_EXPORT_PART_BYTES $part_bytes makes more than 1000 parts for this export" >&2
   exit 1

@@ -133,6 +133,7 @@ pub fn write_tx() -> WriteTx {
 }
 
 fn pg_error(context: &str, error: tokio_postgres::Error) -> BridgeError {
+    // Never print a connection URL, server message, or bound parameter.
     use std::error::Error as _;
     if let Some(code) = error.code() {
         return BridgeError::Sql(format!("pg testkit: {context} ({})", code.code()));
@@ -160,6 +161,7 @@ fn prepare_config(config: &Config) -> Result<Config> {
             ));
         }
     } else {
+        // Prefer can silently negotiate cleartext. Always require verified TLS.
         config.ssl_mode(SslMode::Require);
     }
     Ok(config)
@@ -299,6 +301,9 @@ impl PgConnect for NativePgConnect {
     }
 }
 
+/// Owns a unique schema and its advisory lock key. The startup search path
+/// has no fallback to `public`, and teardown cannot target any other schema.
+/// The configured role needs CREATE on the disposable test database.
 #[doc(hidden)]
 pub struct TestPostgres {
     base: Config,

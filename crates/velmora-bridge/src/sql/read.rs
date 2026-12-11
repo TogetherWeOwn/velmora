@@ -1,3 +1,18 @@
+//! What a read needs from the catalogue, as one statement.
+//!
+//! A GET read the authority of its key ([`super::auth`]), then the live
+//! generation of its object, then the extents of its range: three round
+//! trips to the database. [`read_lookup`] asks all three as one
+//! statement: the row of the authority, joined with the live generation
+//! and, one row each, the extents of the window the request names. The
+//! generation and its extents are joined only for an active key with a
+//! grant on the bucket. A fan-out sub-request reads its pinned generation
+//! and extents the same way ([`pinned_read`]).
+//!
+//! The parts are the statements of the single reads (`AUTHORITY`,
+//! `LIVE_GENERATION`, `GENERATION_BY_ID`, `EXTENTS_IN`), and each part of
+//! a row is decoded as those decode it.
+
 use super::auth::{authority_cols, authority_from, authority_row, AUTHORITY_WIDTH};
 use super::objects::{
     bisect, generation_cols, generation_row, placed_extent, placed_extent_cols, text, Cols,
@@ -19,6 +34,12 @@ fn bad(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("read lookup: {what}"))
 }
 
+/// The live generation of `?3` in the bucket named `?2`, for an active
+/// key `?1` with a grant on it and the same owner (the isolation rule,
+/// `service::common::owned_by`), with the window `[ws, we)` the extents
+/// are read for: `?4` its start (the length of a tail when `?6` is 1),
+/// `?5` its end, both cut at the size of the object. `$versioned` is
+/// the generation's `versioned` column where the catalogue has one.
 macro_rules! live {
     ($greatest:literal, $least:literal, $versioned:literal) => {
         concat!(
@@ -128,6 +149,10 @@ macro_rules! pinned_sql {
     };
 }
 
+/// The versioning status of the bucket named `?2`, read only under the
+/// conditions `live!` joins the object under: an active key `?1` with a
+/// grant on a bucket of its own principal. Nothing of a bucket the key
+/// may not read is read.
 macro_rules! versioning_status {
     () => {
         "(SELECT v.status FROM access_keys vk \
@@ -233,6 +258,8 @@ pub(super) async fn read_lookup<S: Sql>(
     let mut first = rows[0].clone();
     let rest = first.split_off(AUTHORITY_WIDTH);
     let authority = authority_row(first)?;
+    // As the statement joins the object: an active key with a grant on a
+    // bucket of its own principal.
     let granted = match (&authority.key, &authority.bucket) {
         (Some(key), Some(bucket)) => {
             key.status == KeyStatus::Active
@@ -245,6 +272,8 @@ pub(super) async fn read_lookup<S: Sql>(
     let (versioned, status) = (&rest[GENERATION_WIDTH], rest[GENERATION_WIDTH + 1].clone());
     let extent_at = GENERATION_WIDTH + VERSIONING_WIDTH;
     if !granted {
+        // Nothing of the object is joined otherwise; anything
+        // else is a statement that does not do what it says.
         if rows.len() != 1 || present(&generation, 0) || present(&rest, extent_at) {
             return Err(bad("rows"));
         }
@@ -253,6 +282,8 @@ pub(super) async fn read_lookup<S: Sql>(
             live: None,
         });
     }
+    // What is wrong with the object is answered after the request was
+    // judged, never in place of it.
     let live = (|| {
         let status = match status {
             SqlValue::Null => None,
@@ -273,6 +304,9 @@ pub(super) async fn read_lookup<S: Sql>(
         for row in &mut rows {
             row.drain(..AUTHORITY_WIDTH + extent_at);
         }
+        // The extents are a guess at what the body needs: one that does
+        // not decode is read again by the plan, after the conditions and
+        // the range were judged, so it never answers in their place.
         Ok(LiveRead {
             generation: Some(generation),
             versioned,

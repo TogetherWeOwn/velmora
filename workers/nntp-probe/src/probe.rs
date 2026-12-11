@@ -67,6 +67,9 @@ fn authorized(req: &Request, env: &Env) -> bool {
     bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
 }
 
+/// A secret with surrounding whitespace (e.g. a trailing newline from a
+/// piped `secret put`) removed. A value with an inner CR or LF is rejected:
+/// spliced into an NNTP command it would split the line.
 fn secret(env: &Env, name: &str) -> std::result::Result<String, Value> {
     let value = env
         .secret(name)
@@ -107,6 +110,9 @@ fn nntp_config(req: &Request, env: &Env) -> std::result::Result<NntpConfig, Valu
                 .map_err(|_| json!({"class": "config", "invalid": format!("{prefix}PORT")}))?;
             (host, port)
         }
+        // Alternate endpoints come only from the operator-set
+        // `<prefix>ALT` list, so the account's credentials are never sent
+        // to a host named in the request.
         Some(k) => {
             let k: usize = k
                 .parse()
@@ -130,6 +136,10 @@ fn nntp_config(req: &Request, env: &Env) -> std::result::Result<NntpConfig, Valu
 
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// Every configured host, user and password across all accounts, with the
+/// label that replaces it in provider free text. Bundle accounts can name
+/// each other's hosts, so redaction covers all of them, not just the
+/// selected one.
 fn all_configured_values(env: &Env) -> Vec<(String, String)> {
     let mut prefixes = vec![("NNTP_".to_string(), "legacy".to_string())];
     prefixes.extend((1..=MAX_ACCOUNTS).map(|n| (format!("NNTP_P{n}_"), format!("p{n}"))));
@@ -156,6 +166,7 @@ fn all_configured_values(env: &Env) -> Vec<(String, String)> {
             }
         }
     }
+    // Longest first, so a host that contains another value is replaced whole.
     out.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
     out
 }
@@ -172,6 +183,8 @@ fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
+/// Removes every configured connection value from a diagnostic string, so
+/// a runtime error that quotes the host or account never leaves the Worker.
 fn redact(msg: &str, cfg: &NntpConfig) -> String {
     let mut values: Vec<(String, String)> = [
         (Some(cfg.host.as_str()), "<host>"),
@@ -185,6 +198,7 @@ fn redact(msg: &str, cfg: &NntpConfig) -> String {
     discovery::redact_ips(&discovery::redact_values(msg, &values))
 }
 
+/// Error class and numeric code only; provider reply text is never echoed.
 fn classify(err: &velmora::Error, cfg: &NntpConfig) -> Value {
     use velmora::Error as E;
     match err {
@@ -198,6 +212,7 @@ fn classify(err: &velmora::Error, cfg: &NntpConfig) -> Value {
         E::NoPermission(_) => json!({"class": "no_permission", "code": 502}),
         E::ArticleNotFound(_) => json!({"class": "article_not_found", "code": 430}),
         E::PostProhibited(_) => json!({"class": "post_prohibited", "code": 440}),
+        // The engine embeds the raw server line in this message; never echo it.
         E::Malformed(m) if m.starts_with("NNTP reply is not") => {
             json!({"class": "malformed", "detail": "unparseable reply line"})
         }
@@ -638,6 +653,7 @@ async fn with_timeout_for<T>(
     }
 }
 
+/// I/O failure as a class only; the runtime's message can quote the host.
 fn io_error(step: &str, e: &std::io::Error) -> Value {
     json!({"step": step, "class": "io", "kind": format!("{:?}", e.kind())})
 }
@@ -794,6 +810,10 @@ fn bad_request(msg: &str) -> Result<Response> {
     json_response(&json!({"ok": false, "error": msg}), 400)
 }
 
+/// Address records of `host` as Cloudflare's public resolver answers them
+/// from this data centre (DNS over HTTPS, JSON form). The provider's own
+/// address is public; it shows which server farm a geolocated name picks.
+/// `host` always comes from an operator-set secret, never from the request.
 async fn resolve(host: &str) -> Value {
     let mut out = serde_json::Map::new();
     for kind in ["A", "AAAA"] {
@@ -1309,6 +1329,8 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
     )
 }
 
+/// Header values echoed verbatim; every other header is reported by name
+/// only, so client addresses and the bearer token never come back.
 fn echo_value(name: &str) -> bool {
     name.starts_with("x-amz-")
         || name.starts_with("content-")

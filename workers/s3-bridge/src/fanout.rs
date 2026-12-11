@@ -1,3 +1,17 @@
+//! A large GET served in sub-ranges (`velmora_bridge::fanout`), over the
+//! Worker's service binding to itself (`SELF`).
+//!
+//! The front invocation holds the client's response: a
+//! `FixedLengthStream` of the whole body's length. Each sub-range is a
+//! request through `SELF`, handled by another invocation of this Worker
+//! with its own CPU limit, and its body is moved into the client's stream
+//! as runtime-owned chunks, with backpressure and without copying into Wasm. The
+//! declared length makes a download that stops early fail at the client:
+//! a stream that is aborted, or closed short, is not a complete response.
+//!
+//! A sub-request carries the token and nothing else. A request through
+//! the binding has no edge headers; `fanout::admit` refuses one that has.
+
 use std::time::Duration;
 
 use velmora_bridge::fanout::{
@@ -279,6 +293,9 @@ pub async fn respond(
         for (name, value) in &headers {
             out.append(name, value)?;
         }
+        // `manual`, as for every other body (`crate::http`): the bytes
+        // are final, and an object's stored `content-encoding` must not
+        // make the runtime encode them again.
         Ok(Response::from_body(ResponseBody::Stream(readable))?
             .with_status(status)
             .with_headers(out)

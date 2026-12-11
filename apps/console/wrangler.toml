@@ -2,6 +2,7 @@ name = "velmora-console"
 main = "src/worker.js"
 compatibility_date = "2026-11-01"
 
+# The existing custom domain and Access application are managed separately.
 workers_dev = false
 preview_urls = false
 logpush = false

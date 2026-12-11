@@ -1,3 +1,138 @@
+//! The recovery copy: every recovery record of the safety bucket, copied
+//! to a store outside this account ([`crate::remote`]).
+//!
+//! A **pass** starts every [`PASS_INTERVAL_MS`] and does two things, in
+//! this order:
+//!
+//! 1. **The fresh sweep.** The tombstones, then the generation records,
+//!    minted in the last [`FRESH_MS`], of the flat layout and then of
+//!    the tenant layout ([`Layout`]). Their keys start with the time,
+//!    so each is a short range of the listing however many records the
+//!    bucket holds. A new write or delete is over there one pass later.
+//!    The sweep has the first [`SWEEP_MS`] of a pass; what it did not
+//!    reach by then is left to the next pass, and reported.
+//! 2. **The walk.** Everything else under `m/`, in key order, from
+//!    where the last pass stopped ([`WALK_KEY`]). A pass ends when the
+//!    next one starts; the walk goes on from the saved place, so every
+//!    key is reached whatever their number. At the end of the keys the
+//!    walk rests: the next one starts [`WALK_INTERVAL_MS`] after the
+//!    pass that ended this one, or [`WALK_SOON_MS`] after it when a job
+//!    left something undone meanwhile ([`WANT_KEY`]). A pass in which
+//!    the walk rests lists the fresh records only, so what the copy
+//!    costs follows what is written, not what is stored.
+//!
+//! Both compare the two listings by key, size and MD5. A record that is
+//! missing or different over there is copied; nothing else is sent.
+//!
+//! The walk is what makes the copy whole: it reaches every record with
+//! no help from anything saved, and it mends a copy that was damaged
+//! over there. The sweep, and the hints below, only bring a new record
+//! over sooner.
+//!
+//! - **An article plan is sent when its extent is posted.** A post job
+//!   that is done sends a hint ([`Copier::hint`]): a job of its own
+//!   that makes that one plan equal over there. A plan written long
+//!   after its generation record is so not left to the walk. A hint is
+//!   only a hint: one that is lost, or that finds the store down for
+//!   longer than [`HINT_RETRY_MS`], leaves the plan to the walk and
+//!   asks for it to come soon. While the store is known to be down
+//!   ([`DOWN_KEY`]) a hint asks nothing of it: in an outage over there
+//!   the hints that are running when it starts each wait for their
+//!   tries once, and then once in [`HINT_PAUSE_MS`], so the queue they
+//!   share with other jobs is held for a small part of the time.
+//! - **A fresh generation record is sent after its article plans.** The
+//!   key of an article plan is random, so a new one cannot be found in
+//!   a listing without reading all of it. The sweep reads which extents
+//!   a generation names and copies their plans first. A record with a
+//!   plan that is not written yet (the extent is not posted) is held
+//!   back (`pending`) and looked at again by the next pass, which goes
+//!   on after the plans that are over there ([`SWEEP_KEY`]). The last
+//!   pass in which the record is fresh sends it as it is; its other
+//!   plans are copied by the walk when it comes to them.
+//! - **A held record waits for its plan over there, not here.** When
+//!   the plan that holds a record back is not written in the safety
+//!   bucket under either name, [`SWEEP_KEY`] keeps its key. A later
+//!   pass asks the store over there whether that plan has come (its
+//!   hint sends it when its extent is posted). While it has not, the
+//!   record is held back again without reading it or any plan in the
+//!   safety bucket. Once it has come, or when the store does not
+//!   answer, the record is read and its plans are looked at as above.
+//!   A plan that is written but whose hint was lost is so left to the
+//!   walk, which a hint that is given up asks for. The opt-in sweep
+//!   asks for the walk too, when it gives up a hold ([`WANT_KEY`]).
+//! - **A segmented generation record is sent after its segments.** Its
+//!   head stands where a record of one document stands, and names the
+//!   segments that hold its extents ([`GenerationHead`]). The job that
+//!   sends the head first reads every segment, one at a time, and makes
+//!   each equal over there. The head is sent only when every segment
+//!   is stored, opens under its own name and is the one the head names;
+//!   otherwise the record is counted (`source_unreadable`) and its head
+//!   is not sent. This holds in the sweep and in the walk, and in the
+//!   sweep the head also waits for its article plans, as a record of
+//!   one document does. A segment is also a key under `m/` like any
+//!   other, and is sent as one when a pass comes to it, whether or not
+//!   its head or the plans it names are over there: a reader comes to
+//!   a segment only through its head, so a segment without one says
+//!   nothing. The order that is kept is the head's: after its plans in
+//!   the sweep, and after its segments always.
+//! - **Nothing is ever deleted over there.** "Absent in the safety
+//!   bucket" cannot be told from "the safety bucket was lost", which is
+//!   the event the copy exists for. A copy without a source is counted
+//!   (`extra`) and left alone.
+//! - **A record is copied only if it opens** under the KEK and its own
+//!   name. One that does not is counted (`source_unreadable`) and never
+//!   replaces a copy.
+//! - **A generation record is copied once its id is two minutes old.**
+//!   The record of a refused publication is removed in the request that
+//!   wrote it ([`crate::recovery::discard_generation`]); the wait keeps
+//!   it from being copied first, unless that request took longer than
+//!   the wait. The copy then stays, like a record that could not be
+//!   removed here: it replays as an object nobody was told exists, below
+//!   whatever was published on the key after it.
+//! - **Both layouts are copied, under the names they have.** The walk
+//!   goes through every key under `m/`, so it reaches the records of
+//!   any layout and any tenant, also of one this version does not
+//!   know. The sweep knows the flat layout and the one of the default
+//!   tenant. The article plan of an extent is looked for under the
+//!   name of either layout: a plan can be in the other one than the
+//!   generation record that names it, or than its hint says.
+//! - **Tenant keys (`m/tk/`) never leave**, and neither do their names.
+//! - **What something else wrote over there is counted (`foreign`) and
+//!   passed.** It is never a copy, and it does not stop the pass. (One
+//!   exception: a key with a control character is refused by the
+//!   parser of the listing, so the step fails and says so.)
+//! - **No catalogue.** The pass reads the two stores and the clock, so
+//!   it runs while the catalogue is closed (rolled back, or a replay
+//!   unfinished). The saved place of the walk is a hint: any value,
+//!   or none, only changes where the walk starts, never what it
+//!   reaches. What is saved of the sweep is a hint too: it can only
+//!   change which record is sent before which. A lost or repeated job
+//!   only makes a later pass do the work. It does not run in
+//!   `MAINTENANCE=restore`, when the safety bucket may be half filled.
+//! - **The times saved of the walk are hints as well.** Whatever
+//!   [`WALKED_KEY`] holds, the walk starts [`WALK_INTERVAL_MS`] after
+//!   it at the latest: a value that is no time, or a time that has not
+//!   come yet, starts it at once. [`BEGAN_KEY`], [`WANT_KEY`] and
+//!   [`SWEPT_KEY`] can only bring a walk forward, and [`DOWN_KEY`] can
+//!   only hold the hints back for [`HINT_PAUSE_MS`]; none of them can
+//!   put a walk off. They count only for the store they were saved
+//!   about ([`STORE_KEY`]): a copy that is pointed at another bucket
+//!   or prefix is walked at once. The saved place counts only while a
+//!   walk is under
+//!   way, that is when one began after the last one ended; otherwise
+//!   the walk starts from the first key.
+//! - **A time or a place that cannot be saved is reported in every
+//!   pass** ([`StepError::Mark`]), and makes the walk come more often,
+//!   not less: without the end, every pass walks from the first key;
+//!   without the start or the place, every pass begins again. In the
+//!   last case a walk that takes more than one pass does not reach its
+//!   end until the safety bucket takes the write again (the sweep and
+//!   the hints go on meanwhile).
+//! - **A record of the walk that could not be copied waits for the walk
+//!   to come round**, which it then does [`WALK_SOON_MS`] after the
+//!   last one at the latest. One of the fresh sweep is tried again by
+//!   the next pass.
+
 mod held;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,22 +159,52 @@ use crate::types::{
 
 pub const PASS_INTERVAL_MS: i64 = 15 * 60 * 1000;
 pub const START_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// A generation record younger than this (by its id) is not copied yet.
 pub const MIN_AGE_MS: i64 = 2 * 60 * 1000;
 pub const FRESH_MS: i64 = 60 * 60 * 1000;
 pub const SWEEP_MS: i64 = 10 * 60 * 1000;
+/// The walk rests this long after the pass that ended the last one.
+/// This bounds how long a record can be missing or damaged over there
+/// when neither the sweep nor a hint brought it over and no job knew.
 pub const WALK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const WALK_SOON_MS: i64 = 3 * 60 * 60 * 1000;
+/// Where the walk stopped: a key of the safety bucket, outside the
+/// records. Its body is the key the walk goes on after; empty, or no
+/// such key, means the walk is not under way.
 pub const WALK_KEY: &str = "rc/walk";
+/// When the walk last came to its end: the time of the pass that
+/// ended it, in decimal milliseconds.
 pub const WALKED_KEY: &str = "rc/walk-ended";
+/// When the walk last started from the first key: the time of that
+/// pass, in decimal milliseconds.
 pub const BEGAN_KEY: &str = "rc/walk-began";
+/// When a job last left something undone that only the walk mends: a
+/// record that failed or was refused, a sweep that was cut short, a
+/// hint that was given up. Decimal milliseconds.
 pub const WANT_KEY: &str = "rc/walk-wanted";
+/// When a hint last found the store down. Decimal milliseconds.
 pub const DOWN_KEY: &str = "rc/down";
+/// The pass whose fresh sweep last came to its end, in decimal
+/// milliseconds. A pass that does not find the pass before it here
+/// asks for the walk: records may have grown too old for the sweep in
+/// the gap (the copy was off, a pass was not started, its jobs were
+/// lost).
 pub const SWEPT_KEY: &str = "rc/swept";
 pub const HINT_RETRY_MS: i64 = 10 * 60 * 1000;
 pub const HINT_RETRY_SECS: u32 = 120;
 pub const HINT_PAUSE_MS: i64 = 5 * 60 * 1000;
+/// Where [`S3Remote::place`] of the store that the times of the walk
+/// are about is saved. When it does not name the store of this pass
+/// (the copy was pointed at another bucket or prefix), those times
+/// count for nothing and the walk begins at once.
 pub const STORE_KEY: &str = "rc/store";
 const TIME_BYTES: usize = 20;
+/// How far the fresh generation records came that are not sent yet: a
+/// JSON object, key of the record to the number of its article plans,
+/// from the first, that are over there. The opt-in sweep also stores
+/// `h:`-prefixed generation keys with their mint time in Unix seconds.
+/// A record held back for a plan that is not written is kept instead as
+/// `w:<record key>\n<plan key>`, with the same number.
 pub const SWEEP_KEY: &str = "rc/sweep";
 pub const SWEEP_RECORDS: usize = 1000;
 const SWEEP_BYTES: usize = 1024 * 1024;
@@ -56,7 +221,10 @@ pub const SWEEP_RETRY_MS: i64 = 5 * 60 * 1000;
 pub const LIST_PAGES: u32 = 10;
 pub const OUTAGE_MIN: usize = 3;
 
+/// The key after the last tombstone (of the flat layout, as the next
+/// one: [`Layout::of_flat`] makes them the keys of another).
 const TOMBSTONES_END: &str = "m/del0";
+/// The key after the last generation record.
 const GENERATIONS_END: &str = "m/g`";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -94,6 +262,8 @@ pub struct CopyStep {
     pub unsaved: bool,
 }
 
+/// Why a job did not do its step: a class, and a status at most. Never
+/// text from a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepError {
     Source,
@@ -210,6 +380,13 @@ impl Phase {
     }
 }
 
+/// Where a pass stands: the cursor of a job, as a JSON object. An
+/// empty cursor, or one that does not parse, is the start of a pass.
+///
+/// The members: `p` the phase and `k` the key, both required; `g`, `n`,
+/// `d` (destination) and `t`, each left out when empty or zero. A member of another name
+/// is passed over; one of another type is no cursor, and neither is
+/// an object that is not plain JSON of small depth.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
     phase: Phase,
@@ -236,6 +413,8 @@ impl Place {
         }
     }
 
+    /// Read through the JSON value, and written by hand, rather than
+    /// by derived code: the Worker has a size budget.
     fn parse(cursor: &str) -> Option<Place> {
         let value: serde_json::Value = serde_json::from_str(cursor).ok()?;
         let object = value.as_object()?;
@@ -313,6 +492,25 @@ fn fresh(prefix: &str, pass: UnixMs) -> String {
     start_after(prefix, UnixMs(pass.0 - FRESH_MS))
 }
 
+/// The parts of the key space, in key order, with `T` for the directory
+/// of the tenant layout (`m/x/<tenant id>/`):
+///
+/// | Keys | Phase |
+/// |---|---|
+/// | up to the fresh tombstones (`m/art/`, older `m/del/`) | walk: `Low` |
+/// | fresh `m/del/g_` | sweep: `Tombstones` |
+/// | older `m/g_` | walk: `High` |
+/// | fresh `m/g_`, and on up to `m/x/` (`m/rk/`, `m/seg/` and every other family) | sweep: `Generations` |
+/// | `m/x/` up to the fresh tombstones of `T` (`T art/`, older `T del/`) | walk: `TenantLow` |
+/// | fresh `T del/g_` | sweep: `TenantTombstones` |
+/// | older `T g_` | walk: `TenantHigh` |
+/// | fresh `T g_` | sweep: `TenantGenerations` |
+/// | everything after `T g_` | walk: `Tail` |
+///
+/// Every key under `m/` is in one part of the walk or of the sweep, in
+/// every pass, wherever the fresh records begin. The segments of the
+/// flat layout (`m/seg/`) are in the sweep, so every pass lists them
+/// all; those of the tenant layout are in the `Tail` of the walk.
 fn span(phase: Phase, pass: UnixMs) -> Span {
     let layout = phase.layout();
     let until = match phase {
@@ -470,6 +668,9 @@ impl Known {
     }
 }
 
+/// What [`SWEEP_KEY`] keeps of the plan a record waits for starts with
+/// this; its value is what [`Known::keep`] would keep of the record. No
+/// record key holds a line break: a listing refuses one.
 const WAIT_PREFIX: &str = "w:";
 
 fn wait_prefix(key: &str) -> String {
@@ -480,6 +681,10 @@ fn waiting_record(entry: &str) -> Option<&str> {
     Some(entry.strip_prefix(WAIT_PREFIX)?.split_once('\n')?.0)
 }
 
+/// Whether `key` can be the name of an article plan of one of the two
+/// layouts a plan is looked for under: only such a name is ever asked
+/// for over there. What is saved of the sweep may have been written by
+/// something else.
 fn plan_name(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
         && record_name(key)
@@ -508,6 +713,8 @@ struct Range {
     cut: Option<String>,
 }
 
+/// Where a source page ends for the store. Tenant keys are passed as a
+/// whole, by a key that sorts after all of them and names none.
 fn page_end(last: &str) -> String {
     if last.starts_with(TENANT_KEY_PREFIX) {
         format!("{}0", TENANT_KEY_PREFIX.trim_end_matches('/'))
@@ -621,6 +828,12 @@ pub fn pass_due(now: UnixMs) -> bool {
     now.0.rem_euclid(PASS_INTERVAL_MS) < START_WINDOW_MS
 }
 
+/// The hint for the article plan of the extent of `job`, when `job` is
+/// a post job that is done: the plan is written by then, and nothing
+/// but the walk would find it, its key being random.
+///
+/// The hint carries pass 0, a pass that ended long ago: a Worker of a
+/// version that knows no hints acknowledges it and starts no pass.
 pub fn plan_hint(job: &Job, outcome: &JobOutcome, now: UnixMs) -> Option<Job> {
     let extent = posted(job, outcome)?;
     let mut place = Place::at(Phase::Plan, article_key(extent));
@@ -643,6 +856,10 @@ pub fn posted<'j>(job: &'j Job, outcome: &JobOutcome) -> Option<&'j ExtentId> {
     }
 }
 
+/// Sends the hint of [`plan_hint`]. True when one was sent. One that
+/// cannot be sent asks for the walk instead (best effort). It needs
+/// nothing of the recovery store; the caller does not send it in
+/// `MAINTENANCE=restore`, or with the copy off.
 pub async fn send_hint<B: BlobStore, J: JobSink>(
     safety: &B,
     jobs: &J,
@@ -822,13 +1039,23 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if step.unsaved {
             why = why.or(Some(StepError::Mark));
         }
+        // The times of the walk, each before the place it belongs to.
+        // A start that is not saved saves no place: the next pass
+        // begins again. An end that is not saved still puts the place
+        // back at the first key, so that the next pass, which finds a
+        // walk under way, goes through every key again: with the place
+        // left near the end, every pass would walk that end only.
+        // Best effort: without it the next pass asks for the walk.
         if step.swept {
             report.swept = self.save_time(SWEPT_KEY, pass).await.is_ok();
         }
         let mut saved = true;
         if step.began {
+            // The place of an earlier walk goes first: a start with
+            // such a place under it would go on from there.
             saved &= self.save_walk("").await.is_ok();
             saved = saved && self.save_time(BEGAN_KEY, pass).await.is_ok();
+            // Last: until it is there, the next pass begins again.
             let store = self.remote.place().into_bytes();
             saved = saved && put_mark(self.safety, STORE_KEY, store).await.is_ok();
         }
@@ -1042,6 +1269,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         })
     }
 
+    /// What is saved at `key`, and whether it is longer than `max`
+    /// bytes. Its size is looked at before its bytes are taken:
+    /// something else may have written it. One request where the store
+    /// gives the size with the answer; a HEAD first where it cannot.
     async fn read_bounded(&self, key: &str, max: usize) -> Result<Bounded> {
         let asked = std::cell::Cell::new(false);
         let fits = |size: u64| {
@@ -1159,9 +1390,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 return;
             }
         };
+        // Switching the opt-in off hands its holds to the legacy walk.
+        // Keep the marker intact if we cannot persist that request.
         if !parallel && held::has_hold(&saved) && !self.ask_for_held_walk(known).await {
             known.unread = true;
         }
+        // Held entries are obligations, not proof that a plan is present.
         let matches = known
             .destination_tag()
             .is_none_or(|tag| saved.remove(&tag) == Some(0));
@@ -1305,6 +1539,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
     }
 
+    /// Does the records of `chunk` and counts those that are finished.
+    ///
+    /// Read the records, check article plans in the fresh sweep, then
+    /// send the eligible generations. The opt-in sweep fills the shared
+    /// slots across generations and publishes only after every plan is
+    /// confirmed. If a bound cuts a scan short, the cursor keeps the
+    /// contiguous prefix of the first unfinished record and does not
+    /// pass it, even when checks for later records finished.
     async fn copy_chunk(
         &self,
         chunk: &[Item<'_>],
@@ -1315,6 +1557,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known: &mut Known,
     ) -> Chunk {
         let plans = span.plans;
+        // A held record is only read again once the plan it waits for is
+        // over there. Not in the last fresh pass of the legacy sweep,
+        // which sends the record as it is.
         let parallel = plans && self.remote.parallel_fresh();
         let gated = |key: &str| plans && (parallel || key > span.last.as_str());
         let to_read =
@@ -1484,6 +1729,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 None => known.keep(key, n, of),
             }
             let more = if n == of || (!parallel && stopped && !outage && *key <= span.last) {
+                // The legacy sweep bypasses the gate on the last fresh
+                // pass. The parallel sweep never borrows that exemption.
                 match named {
                     Named::Plans(_) => {
                         ready.push(i);
@@ -1711,6 +1958,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 let scan = scans
                     .get_mut(&i)
                     .expect("the batch only takes plans from scans");
+                // Only a contiguous successful prefix can be used to
+                // resume this generation; later successes cannot fill a hole.
                 if !scan.stopped && looked[at] == Plan::Absent {
                     scan.absent = Some(keys[at].clone());
                 }

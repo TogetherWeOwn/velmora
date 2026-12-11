@@ -1,5 +1,16 @@
+// Cloudflare Access JWT verification (RS256 against the team's certs).
+//
+// Every request must carry `Cf-Access-Jwt-Assertion`. The token is
+// accepted only if its signature verifies under a key of the team's
+// certs endpoint, `iss` is the team domain, `aud` holds the application's
+// AUD tag, it is inside its validity window and its email is allowed.
+// Anything else, including a configuration gap or a certs fetch failure,
+// is a refusal.
+
 const LEEWAY_S = 30;
 const CERTS_TTL_MS = 10 * 60 * 1000;
+// An unknown `kid` forces a certs refresh at most this often, so forged
+// tokens cannot make every request fetch the certs.
 const REFRESH_MIN_INTERVAL_MS = 60 * 1000;
 const INFLIGHT_MAX_MS = 6000;
 const TEAM_DOMAIN_RE = /^[a-z0-9][a-z0-9-]{0,62}\.cloudflareaccess\.com$/;
@@ -96,6 +107,7 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
         );
         next.set(jwk.kid, key);
       } catch {
+        // A key that does not import is skipped, never trusted.
       }
     }
     if (next.size === 0) deny("certs-empty");

@@ -52,6 +52,12 @@ export function amzDate(ms) {
   return new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
 }
 
+/**
+ * Signs a request. `path` is already encoded (see `encodeKey`); `query`
+ * is a list of `[name, value]` pairs; `headers` is a plain object. Every
+ * header given is signed, so callers pass only what they send. Returns
+ * the headers to send, including `authorization`.
+ */
 export async function sign({
   method,
   host,

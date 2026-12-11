@@ -9,6 +9,7 @@ use crate::{decimal, upload::digest_value, ErrorCode, Policy, Result};
 #[derive(Clone, Debug)]
 pub struct DeleteRequest {
     pub keys: Vec<String>,
+    /// The `VersionId` of each entry, parallel to `keys`.
     pub version_ids: Vec<Option<String>>,
     pub quiet: bool,
 }
@@ -42,6 +43,13 @@ pub(super) fn xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
+/// Bounded control XML, not a general XML object mapper. No DTD, external
+/// entities, CDATA, PI, comments, unknown namespaces or mixed-content fields.
+/// Preserve key whitespace; decode only XML predefined/numeric references.
+///
+/// `max_nodes` caps the elements the document may open: a document of
+/// tiny elements would otherwise build a tree many times its own size
+/// before any count of its entries is taken.
 pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Node> {
     read_tree(bytes, max_bytes, max_nodes, false)
 }
@@ -333,6 +341,8 @@ pub fn delete_result_versions(
     Ok(crate::xml_response(out))
 }
 
+/// Version IDs, unknown integrity algorithms and duplicate/missing part fields
+/// are rejected. The adapter compares every returned field to stored evidence.
 pub fn parse_complete(
     bytes: &[u8],
     policy: &Policy,

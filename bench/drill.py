@@ -1,4 +1,37 @@
 #!/usr/bin/env python3
+"""drill.py: layer 2 of the benchmark, the client side. Times S3 calls
+against a deployed Worker (or any S3 endpoint) and prints one JSON object
+per measurement.
+
+    drill.py <command> --base URL --bucket NAME [options]
+
+Commands:
+  mpu    --key K --size BYTES [--part BYTES] [--concurrency N]
+         one multipart upload of random bytes; MiB/s from the first byte
+         sent to the Complete answer. The bytes are written to a temporary
+         file first (not timed), so at most N parts are in memory
+  many   --prefix P --count N --size BYTES [--concurrency N]
+         N PutObject calls of random bytes, N at a time; MiB/s over all
+  get    --key K [--range START-END] [--sha256 HEX]
+         TTFB (request sent to response headers), total, MiB/s over the
+         total (request sent to last byte, as in every earlier run), SHA-256
+         of the body (compared when --sha256 is given). A body shorter than
+         its Content-Length is a broken connection and is tried again; the
+         timings are then the last attempt's, so a line with retries > 0
+         is not comparable (a cold read may have filled the cache)
+  list   --prefix P [--max-keys N]
+         latency of each page of ListObjectsV2 until the prefix ends
+  evict  --key K          POST /_admin/evict/<bucket>/<key>?include_safety=1;
+                          exit 3 when a safety copy was kept (safety_kept > 0):
+                          a read after it would not come from Usenet only
+  status --key K          GET /_admin/objects/<bucket>/<key>
+
+Credentials: the [default] profile of AWS_SHARED_CREDENTIALS_FILE; the admin
+bearer as a header line in the file named by VELMORA_ADMIN_HEADER_FILE
+("Authorization: Bearer ..."). Neither is ever printed. Concurrency
+defaults to 4, rclone's default (--transfers, --s3-upload-concurrency).
+Standard library only.
+"""
 import argparse
 import configparser
 import datetime

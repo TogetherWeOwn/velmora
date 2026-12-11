@@ -1,3 +1,9 @@
+//! `worker::Request` -> `S3Request`, `S3Response` -> `worker::Response`.
+//!
+//! The raw target comes from `req.inner().url()` only, cut by
+//! `ingress::origin_form`. `Request::url()` parses through `url::Url`, which
+//! resolves dot segments and rewrites backslashes, so it would verify a
+//! different key than the client signed; clippy bans it in this crate.
 //! Header values pass through untouched, with one exception: an
 //! `Accept-Encoding` the edge rewrote is replaced by the client's own value
 //! from `request.cf.clientAcceptEncoding` (`ingress::restore_accept_encoding`),
@@ -12,6 +18,7 @@ use worker::{EncodeBody, FixedLengthStream, Headers, Request, Response, Response
 
 pub struct Incoming {
     pub req: S3Request,
+    /// From the runtime's own URL scheme, never a forwarded header.
     pub https: bool,
 }
 
@@ -68,6 +75,9 @@ const BODY_PROBE: u32 = 4096;
 
 fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, Option<u64>) {
     let wire_len = || ingress::declared_length(headers).unwrap_or(None);
+    // The two object PUT handlers dispatch to CopyObject or UploadPartCopy
+    // on presence of this header. Those operations only probe for a body
+    // and take no body charge; upload framing must not select their reader.
     if matches!(method, Method::Put)
         && headers
             .iter()
@@ -76,9 +86,12 @@ fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, 
         return (wire_len(), None);
     }
     match ingress::upload_lengths(headers, u64::MAX) {
+        // The admission budget uses the decoded length for aws-chunked,
+        // including when the wire length was omitted.
         Ok(ingress::UploadLengths { encoded, decoded }) => {
             (encoded, Some(decoded.min(encoded.unwrap_or(decoded))))
         }
+        // Invalid headers are still rejected by existing consumer checks.
         Err(_) => {
             let wire = wire_len();
             (wire, wire)
@@ -90,6 +103,7 @@ fn body_read_cap(declared_len: Option<u64>) -> u32 {
     match declared_len {
         // Even an empty body needs a non-empty view to read its end.
         Some(n) => n.clamp(1, u64::from(BODY_READ)) as u32,
+        // An undeclared body can be an uncharged CopyObject body probe.
         None => BODY_PROBE,
     }
 }
@@ -167,7 +181,10 @@ fn fill_gave(filled: u32, done: bool) -> FillGave {
 struct ByobReads {
     reader: ByobReader,
     cap: u32,
+    /// A probe must not wait for more bytes once it knows the body exists.
     single_read: bool,
+    /// The runtime buffer, allocated on the first poll. A fill transfers
+    /// it and hands it back.
     buffer: Option<worker::js_sys::ArrayBuffer>,
     settled: bool,
     failed: bool,
@@ -210,10 +227,14 @@ impl PieceReads for ByobReads {
         if self.settled {
             return Ok(None);
         }
+        // The upload holds its stream charge before polling. Opening the
+        // reader earlier must not allocate a buffer outside that charge.
         let buffer = self
             .buffer
             .take()
             .unwrap_or_else(|| worker::js_sys::ArrayBuffer::new(self.cap));
+        // Do not retry a rejected or interrupted fill. Drop still cancels
+        // it; an already errored reader rejects cancel and JS handles that.
         self.failed = true;
         let view = worker::js_sys::Uint8Array::new(&buffer);
         let minimum = if self.single_read { 1 } else { view.length() };
@@ -342,6 +363,7 @@ fn try_response(
         .with_encode_body(EncodeBody::Manual))
 }
 
+/// A class-only `500` (fail closed). Never names a variable or value.
 pub fn internal_error() -> Response {
     try_response(IngressError::Internal.response(), None)
         .or_else(|_| Response::error("Internal Error", 500))

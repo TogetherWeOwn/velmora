@@ -3,6 +3,8 @@ use crate::{decimal, iso_date_ms, xml, xml_response, ErrorCode, Response, Result
 
 const MAX_KEYS: u32 = 1000;
 
+/// One version row as the catalogue returns it: an object version or a
+/// delete marker. `version_id` is `"null"` for the null version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionRow {
     pub key: String,

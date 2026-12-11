@@ -109,6 +109,12 @@ pub(super) async fn list<S: Sql>(
     Ok(Some(page))
 }
 
+// The walk only starts from the authorized bucket. Null in the final left
+// join distinguishes an owned empty range from a foreign or absent bucket.
+// For a folded group, seek to the successor of the group rather than reading
+// its descendants. Usually this is the original head plus the delimiter's
+// successor. If the delimiter is all U+10FFFF, trim those same trailing
+// characters from the head and increment its last remaining code point.
 macro_rules! object_page {
     ($position:literal, $chars:literal, $codepoint:literal, $character:literal, $walk_start:literal, $walk_end:literal, $metadata:literal) => {
         object_page!(@sql

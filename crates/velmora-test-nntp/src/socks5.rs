@@ -96,6 +96,7 @@ impl TestSocks5Proxy {
 async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
     let mode = *shared.mode.lock().unwrap();
 
+    // Greeting: VER, NMETHODS, METHODS.
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
     let mut methods = vec![0u8; usize::from(head[1])];
@@ -115,6 +116,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
     }
     client.write_all(&[5, 2]).await?;
 
+    // Login: VER, ULEN, UNAME, PLEN, PASSWD.
     client.read_exact(&mut head).await?;
     let mut user = vec![0u8; usize::from(head[1])];
     client.read_exact(&mut user).await?;
@@ -128,6 +130,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
     }
     client.write_all(&[1, 0]).await?;
 
+    // Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT. Host names only.
     let mut request = [0u8; 5];
     client.read_exact(&mut request).await?;
     if request[..4] != [5, 1, 0, 3] {

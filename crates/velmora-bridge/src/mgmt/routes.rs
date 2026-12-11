@@ -351,6 +351,8 @@ fn tenant_answer(
     meter: Option<&dyn usage::Meter>,
     smoke: bool,
 ) -> Result<wire::Tenant, Code> {
+    // Current management routes only serve active tenants. Adoption can
+    // return an existing row, so don't turn a non-active row into active.
     match (t.state, t.suspension_mode) {
         (crate::TenantState::Active, _) => {}
         (crate::TenantState::Suspended, Some(crate::TenantSuspensionMode::ReadOnly)) => {

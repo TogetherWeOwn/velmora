@@ -1,3 +1,17 @@
+//! Worker entry: `fetch` -> headers-only precheck -> `Bridge::handle` (S3
+//! and `/_admin`), or the management plane for a request that came in by
+//! `MgmtEntry` (`mgmt.rs`), `queue` -> `Bridge::run_job`, `scheduled` ->
+//! the start of a pass of the recovery copy when one is due, then
+//! `Bridge::dispatch` (the bounded dispatcher), then, once every 15
+//! minutes, `Bridge::probe_providers` (a provider whose strikes no session
+//! clears). A recovery-copy job is run here, with the recovery store, not
+//! by `Bridge::run_job`.
+//!
+//! The `Bridge` is built once per isolate from validated configuration.
+//! A refused configuration is a `500` with a class-only log line (fail
+//! closed). Logs carry method, bucket, key hash, status and request ID;
+//! never credentials, presigned queries, bodies or provider text.
+
 mod catalog_sql;
 mod d1;
 mod e2;
@@ -37,6 +51,7 @@ use worker::{
     QueueRetryOptionsBuilder, Request, Response, Result, ScheduleContext, ScheduledEvent,
 };
 
+/// Error class for logs: the variant only, never its text.
 fn error_class(e: &BridgeError) -> &'static str {
     match e {
         BridgeError::GuardFailed => "guard",
@@ -132,7 +147,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     let bytes_in = length(req.headers());
     let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
+    // A sub-request of a large GET is this Worker calling itself: the
+    // GET it belongs to is the request that is counted. Set below, and
+    // only for a request whose token verifies: the header alone, which
+    // any client can send, changes nothing.
     let internal = std::cell::Cell::new(false);
+    // Every answer for an admin route carries `no-store`, the early
+    // refusals below too.
     let url = req.inner().url();
     let admin = ingress::is_admin_url(&url);
     let initial = || {
@@ -390,6 +411,7 @@ async fn handle_queue(
         Ok(bridge) => bridge,
         Err(class) => {
             console_error!("config refused: {class}");
+            // Every message is retried by the platform.
             return Err(worker::Error::RustError("config refused".into()));
         }
     };
@@ -407,6 +429,7 @@ async fn handle_queue(
     log_budget(&bridge);
     for msg in batch.messages()? {
         let Ok(job) = serde_json::from_value::<Job>(msg.body().clone()) else {
+            // A job only names an outbox row; the dispatcher re-drives it.
             console_error!("malformed job message dropped");
             msg.ack();
             continue;
@@ -443,6 +466,8 @@ async fn run_queue_job(
 ) -> JobOutcome {
     let grouped_post = wakes.is_some();
     let outcome = match &job {
+        // Never through the catalogue. The next recovery copy pass
+        // replaces a job dropped because it uses another version.
         Job::RecoveryCopy { v, pass, cursor } => {
             if *v == JOB_VERSION {
                 recovery_copy(env, ctx, bridge, *pass, cursor).await
@@ -683,6 +708,9 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             }
         });
     }
+    // Before the dispatcher and apart from it: the copy reads no
+    // catalogue, so a dispatcher that fails or does not return cannot
+    // keep a pass from starting.
     let copy_allowed = bridge.cfg.maintenance != velmora_bridge::config::Maintenance::Restore;
     match env::recovery_store(&env) {
         Ok(None) => {}

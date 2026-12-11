@@ -1,3 +1,22 @@
+//! The isolate's table of running queue jobs, and what it logs about
+//! the byte budget.
+//!
+//! An invocation that the runtime cancels is not dropped: the job it ran
+//! keeps its bytes of the budget and its extent in memory. Every job
+//! therefore runs in the isolate's [`JobTable`], and each invocation
+//! first drops the jobs there that are older than any invocation can be
+//! ([`reap`]). A live invocation marks its job every few seconds, on a
+//! timer of its own; the timers of a cancelled one never fire, so a job
+//! that has not been marked for a minute is dropped as well. A budget
+//! that stays full is said in the log, at most once a minute per isolate
+//! ([`Watch`]): sizes, counts and times only. What waiting for room cost
+//! the requests and the jobs is said the same way ([`PressureWatch`]).
+//!
+//! Dev only: `DEV_ABANDON_JOB_N=<n>` abandons every n-th post job of an
+//! isolate two seconds after it began, as a cancelled invocation does:
+//! the job is neither polled again nor dropped, and the invocation ends
+//! with its message put back.
+
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::time::Duration;
@@ -66,9 +85,21 @@ fn abandon_this_one() -> bool {
     })
 }
 
+/// Runs `job` in the isolate's table and marks it every `JOB_BEAT_MS`
+/// on this invocation's own timer. A cancelled invocation is never
+/// polled again, so its mark goes stale and another invocation drops
+/// the job after `JOB_QUIET_MS`.
+///
 /// A job that has not ended after `JOB_WAIT_MS` is dropped here and the
 /// message is tried again: with the beat pending, the runtime no longer
 /// ends an invocation whose job waits on something that cannot come.
+///
+/// `None`: the job was dropped while this invocation still ran. That
+/// takes an invocation whose timer did not fire for `JOB_QUIET_MS`, or a
+/// job older than the platform lets an invocation be. This invocation
+/// is not woken by the drop: it sees `None` at its next beat. The
+/// caller retries the message; the row stays leased until the lease
+/// runs out.
 pub async fn run(
     now: UnixMs,
     post: bool,
@@ -81,6 +112,8 @@ pub async fn run(
         return match running.marked(now, clock, beat).await {
             Ran::Done(outcome) => Some(outcome),
             Ran::Dropped { unmarked_ms } => {
+                // How late this invocation's timer was: what
+                // `JOB_QUIET_MS` has to exceed.
                 worker::console_error!(
                     "job table: a running job was dropped: unmarked_ms={unmarked_ms}"
                 );

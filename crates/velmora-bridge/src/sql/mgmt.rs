@@ -55,6 +55,8 @@ impl<S: Sql> SqlCatalog<S> {
         rows.into_iter().next().map(bucket).transpose()
     }
 
+    /// The empty string is below every valid bucket name. The query always
+    /// restricts the index range to one owner and takes at most one lookahead.
     pub(crate) async fn mgmt_bucket_page(
         &self,
         owner: &str,

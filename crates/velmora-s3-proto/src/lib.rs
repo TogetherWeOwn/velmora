@@ -1,6 +1,14 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/mod.rs. License: MIT.
 
+//! Restricted archive S3 wire primitives, not an HTTP service or an IAM implementation.
+//!
+//! Adapters must preserve the raw origin-form request target and header order,
+//! establish TLS themselves, authenticate before catalogue lookup, and recheck
+//! authorization at mutation/publication/serving boundaries. Only fully validated
+//! decoded upload bytes may enter the retained-cache commit. These types neither
+//! prove encryption nor grant a durable commit.
+
 mod auth;
 mod checksum;
 pub mod chunked;
@@ -31,9 +39,13 @@ pub type Result<T> = std::result::Result<T, ErrorCode>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorCode {
     AccessDenied,
+    /// The access key id names no usable key: unknown, disabled or
+    /// revoked. Says nothing of buckets or objects.
     InvalidAccessKeyId,
     SignatureDoesNotMatch,
     RequestTimeTooSkewed,
+    /// The `Authorization` header names a region this endpoint does not
+    /// answer for. Says only what the endpoint is configured with.
     AuthorizationHeaderMalformed,
     AuthorizationQueryParametersError,
     InvalidStorageClass,
@@ -153,6 +165,7 @@ pub(crate) fn iso_date_ms(unix_ms: i64) -> Result<String> {
     civil::iso_ms(unix_ms).ok_or(ErrorCode::InternalError)
 }
 
+/// No Default: production numbers must be explicitly selected and validated.
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub(crate) limits: Limits,
@@ -203,6 +216,13 @@ impl Policy {
         })
     }
 
+    /// Also accepts a credential scope that names one of `aliases` in
+    /// place of the configured region. The signature is then checked
+    /// with the region the client named: the client derived its signing
+    /// key from that name, and the name is all a region is here (one
+    /// endpoint, no per-region data). The signed `host` still binds the
+    /// request to this endpoint, so a request signed for another service
+    /// that shares the alias cannot be replayed here.
     pub fn with_region_aliases(mut self, aliases: &[&str]) -> Result<Self> {
         if aliases
             .iter()

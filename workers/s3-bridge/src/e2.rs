@@ -1,3 +1,14 @@
+//! Outbound HTTPS for the recovery copy (`velmora_bridge::remote`) on
+//! the runtime's `fetch`, as the `HttpSend` port asks:
+//!
+//! - every request is bounded by a timeout, the answer's body included;
+//! - no redirect is followed: the request is signed for one host, so a
+//!   3xx is returned as the answer and the bridge refuses it;
+//! - at most `HttpRequest::max_answer` bytes of the body are read, and a
+//!   longer body is no answer.
+//!
+//! Nothing of a request or an answer is logged.
+
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -24,6 +35,8 @@ pub struct FetchHttp {
 }
 
 fn status_only(request: &HttpRequest, status: u16) -> bool {
+    // The audit only needs the status of non-200 replies. A long or
+    // stalled error body must not turn a known 4xx into an unavailable GET.
     request.method == "GET" && request.max_answer == MAX_AUDIT_BYTES && status != 200
 }
 

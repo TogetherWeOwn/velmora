@@ -242,7 +242,10 @@ async fn list<S: Sql>(catalog: &SqlCatalog<S>, t: &str, query: &str) -> Result<A
     json(200, &wire::Page { items, next })
 }
 
-/// The pattern occurs once: inside a JSON string a
+/// The answer of a create with its secret: the stored answer's bytes
+/// with the secret in place of its one `"secret_access_key":null`. Built
+/// by hand, so the secret is copied once, into the answer, and never
+/// through a JSON tree. The pattern occurs once: inside a JSON string a
 /// `"` is escaped, so no name can hold it.
 fn with_secret(stored: &str, secret: &[u8]) -> Result<Vec<u8>, Code> {
     const FIELD: &str = "\"secret_access_key\":null";

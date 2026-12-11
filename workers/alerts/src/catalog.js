@@ -12,6 +12,10 @@ export const SQL = Object.freeze({
   attempts: "SELECT attempts, last_error FROM outbox WHERE stage = $1 ORDER BY next_at, seq LIMIT 20",
 });
 
+// Complete exports: d1/<database>/<restore point ms>.sql (one object, as
+// workers/s3-bridge/ops/catalog-export.sh writes it) or
+// d1/<database>/<restore point ms>.manifest.json (a split export, whose
+// manifest is written last; its parts alone are an incomplete export).
 export const EXPORT_PREFIX = "d1/velmora-catalog/";
 
 async function head(query, stage, now) {

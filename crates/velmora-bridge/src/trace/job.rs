@@ -24,6 +24,8 @@ pub(crate) enum JobResult {
     Failed,
 }
 
+/// Only fixed dimensions, times and counts. The queue adapter supplies the
+/// sample weight and sanitized lane separately.
 #[derive(Default)]
 pub struct JobTrace {
     pub(crate) kind: Option<JobKind>,

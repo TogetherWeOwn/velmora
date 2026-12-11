@@ -1,3 +1,15 @@
+//! ListMultipartUploads and ListParts.
+//!
+//! Both only read, so a read-only key may call them, like ListObjects.
+//! ListParts addresses the upload like every other upload call: through
+//! an [`UploadTarget`] built from the authorized bucket, the decoded key
+//! and the upload id. An id presented under another bucket or key is an
+//! unknown upload (`NoSuchUpload`), and so is one that was completed or
+//! aborted.
+//!
+//! Uploads are listed in `(key, upload id)` order; the protocol crate
+//! folds common prefixes and renders the page.
+
 use std::rc::Rc;
 
 use velmora_s3_proto::multipart_listing::{ListParts, ListUploads, PartEntry, UploadEntry};

@@ -1,3 +1,23 @@
+//! A running SHA-256 and MD5 of one byte stream that can leave a request
+//! and go on in the next.
+//!
+//! A drill of a byte range (`POST /_admin/drill`, `range=`) hashes that
+//! range only. To get the digests of a whole object out of several such
+//! requests, each answer carries the state of both hashes after its last
+//! byte as a token, and the request for the bytes that follow hands it
+//! back: its `running` digests are then those of everything from the
+//! first request on.
+//!
+//! The token is not a secret of the bridge and is not authenticated. A
+//! token that was changed, or that is handed to a request for other
+//! bytes than those that follow, gives digests that match nothing; it
+//! cannot make a wrong read look right, because the digests are compared
+//! with ones the caller has from elsewhere.
+//!
+//! A token carries the bytes the hashes have not yet compressed: up to
+//! 63 of the last plaintext bytes it covers. It goes only to a caller
+//! that may read the object.
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use md_5::Md5;

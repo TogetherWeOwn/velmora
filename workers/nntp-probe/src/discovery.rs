@@ -1,3 +1,7 @@
+//! Pure helpers for the provider-discovery routes: message-id validation,
+//! header selection and redaction. No I/O, so they are unit-tested natively.
+
+/// Headers the `HEAD` route may return. Everything else is dropped.
 pub const SELECTED_HEADERS: [&str; 4] = ["Path", "Xref", "Injection-Info", "NNTP-Posting-Host"];
 
 pub const MAX_VALUE_CHARS: usize = 512;
@@ -161,6 +165,10 @@ pub fn redact_ips(s: &str) -> String {
     out
 }
 
+/// Replaces each non-empty secret value (ASCII case-insensitively) with its
+/// label in one left-to-right pass over the original string, so a short
+/// value can never match inside a label inserted for another. `values`
+/// should be sorted longest first; at each position the first match wins.
 pub fn redact_values(s: &str, values: &[(String, String)]) -> String {
     let lower = s.to_ascii_lowercase();
     let needles: Vec<(String, &str)> = values
@@ -204,6 +212,10 @@ fn split_params(value: &str) -> Vec<&str> {
     parts
 }
 
+/// `Injection-Info: <server> [comment]; key="value"; ...` keeps only the
+/// injecting server name (first token) and well-formed parameter names;
+/// every parameter value is redacted (they carry posting hosts, account
+/// ids and logging data).
 pub fn redact_injection_info(value: &str) -> String {
     let parts = split_params(value);
     let mut out = parts[0].split_whitespace().next().unwrap_or("").to_string();
@@ -227,6 +239,7 @@ pub fn redact_injection_info(value: &str) -> String {
 
 pub fn redact_header(name: &str, value: &str, values: &[(String, String)]) -> String {
     let v = match name {
+        // The posting host is the client address or its reverse name.
         "NNTP-Posting-Host" => REDACTED.to_string(),
         "Injection-Info" => redact_injection_info(value),
         _ => value.to_string(),

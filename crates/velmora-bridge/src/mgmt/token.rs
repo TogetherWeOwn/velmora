@@ -173,6 +173,10 @@ impl TokenHashes {
         self.hashes.is_empty()
     }
 
+    /// The class of the presented token, or `None`. Every configured
+    /// digest is compared, in constant time, and the result is selected
+    /// without a branch on any comparison: the time does not depend on
+    /// which digest matched, or whether one did.
     pub fn identify(&self, presented: &Presented) -> Option<TokenClass> {
         let mut found = NO_CLASS;
         for (class, digest) in &self.hashes {

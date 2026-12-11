@@ -135,6 +135,8 @@ struct Process {
 }
 impl Process {
     fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        // Reserve bounded deferred-cleanup capacity and start the worker before
+        // spawning. Denied signals cannot create unbounded threads or zombies.
         let slot = CleanupSlot::reserve()?;
         let reaper = reaper()?;
         let child = cmd.spawn()?;
@@ -209,6 +211,9 @@ impl Process {
                 let pid = self.child().id() as libc::pid_t;
                 let group = self.signal(-pid);
                 if group.is_err() {
+                    // Reaping the leader cannot prove its descendants exited.
+                    // Permanently charge this counter, retaining no stale IDs
+                    // or handles once reaped and never signalling them later.
                     self.owned.as_mut().expect("owned child").slot.reusable = false;
                 }
                 let leader = self.signal(pid);
@@ -232,6 +237,8 @@ impl Process {
             }
             other => {
                 let owned = self.owned.take().expect("owned child");
+                // The worker owns the child until reap, never signals, and
+                // retains the slot so repeated failures eventually fail closed.
                 self.reaper
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -365,6 +372,8 @@ pub(super) fn run(
         inputs.push(canonical);
     }
 
+    // The limiter is an image contract, not a PATH lookup or an optional best
+    // effort. Never fall back to an unbounded process when it is unavailable.
     let mut cmd = Command::new("/usr/bin/prlimit");
     cmd.arg(format!("--cpu={0}:{0}", limits.cpu_seconds))
         .arg(format!("--fsize={0}:{0}", limits.max_workspace_bytes))
@@ -433,6 +442,8 @@ fn retained_tail(combined: &str, limit: usize) -> String {
     let mut lines = combined.lines().rev().take(20).collect::<Vec<_>>();
     lines.reverse();
     let tail = lines.join("\n");
+    // Lossy decoding can triple the raw size. Keep the newest complete UTF-8
+    // characters, independently of the combined raw stdout/stderr acceptance cap.
     let mut start = tail.len().saturating_sub(limit);
     while !tail.is_char_boundary(start) {
         start += 1;

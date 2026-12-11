@@ -1,3 +1,56 @@
+//! Catalogue restore: replays the recovery records in `SAFETY` into the
+//! catalogue (DESIGN §A.8). It runs only while `MAINTENANCE=restore`,
+//! when no request and no job changes the catalogue.
+//!
+//! With the tenancy catalogue a replay begins with the tenant state:
+//! every token disable (`m/td/`), then every tenant (`m/tc/`), a page of
+//! names per call, inserting what the catalogue lacks
+//! ([`crate::tenancy`]). Then the objects:
+//!
+//! The catalogue after a replay is the fold of the records in id order:
+//! the live generation of a key is its newest manifest, unless a newer
+//! tombstone exists. Manifests go first, oldest first, then tombstones.
+//! The records of both layouts ([`Layout`]) are read, as one list in id
+//! order: where a record is stored says nothing about its place in it.
+//! Every step is idempotent, so a replay can be repeated, resumed from
+//! its cursor, or run over a catalogue that already holds some or all of
+//! the records.
+//!
+//! One call does a bounded amount of work and returns a cursor, because a
+//! Worker invocation has a subrequest limit. A generation with many
+//! extents spans several calls; it is published by the call that
+//! finishes its last extent.
+//!
+//! The time of a replay is the time of its reads of the store, so a
+//! call asks the store ahead of its step and for several things at
+//! once: the records it listed and what the store has of their
+//! extents. Only the reads are moved. The step itself is unchanged: it
+//! takes one record after the other in id order, writes the catalogue
+//! in that order, and decides on an answer the store gave in the same
+//! call. A read that failed ahead is made again by the step.
+//!
+//! A segmented record ([`GenerationHead`]) is replayed the same way,
+//! with its extents read from its segments: a call reads the head and
+//! the segment its cursor is in. Before the first extent of such a
+//! record is restored, and again in the call that publishes it, every
+//! segment is read, one at a time, and held to the head. A record with
+//! a segment that is missing, does not open or is not the one its head
+//! names is unreadable as a whole: its names are reported, and nothing
+//! of it is published.
+//!
+//! What a replay cannot bring back: access keys and grants (re-issue them
+//! through the admin API), uploads that were in progress, and an extent
+//! with neither a pinned copy nor an article plan record. A generation
+//! with such an extent is published all the same, so that a read of it
+//! fails loudly instead of answering "no such key"; the last call of a
+//! replay reports the live ones as `damaged`. The one exception: such a
+//! generation is not published on a key that has an older generation,
+//! live or deleted. It is the record of a write that was never
+//! acknowledged far more often than the loss of an acknowledged one, so
+//! the key stays as the older records leave it and the record is
+//! reported as `damaged_unpublished`. Those entries carry the name of
+//! the bucket and the object key beside the id; no other list does.
+
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Mutex;
@@ -45,6 +98,7 @@ pub struct ReplayLimits {
 /// the rest, so more than that is not faster there.
 pub const STORE_READS: usize = 6;
 
+/// Where the pinned copies are stored: [`ExtentId::safety_key`].
 const PINNED_PREFIX: &str = "x/";
 const HELD_PAGE: u32 = 1000;
 const HELD_PAGES: u32 = 4;
@@ -65,6 +119,7 @@ impl Default for ReplayLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayProbe {
     Absent,
+    /// The generation row exists: it was published in full.
     Present,
     Superseded,
 }
@@ -72,6 +127,8 @@ pub enum ReplayProbe {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayPublish {
     Published,
+    /// Already present, a newer generation of the key is live, or the
+    /// extents do not tile it. Nothing was written.
     Refused,
     Damaged,
 }
@@ -80,6 +137,9 @@ pub enum ReplayPublish {
 pub struct ReplayExtent {
     pub row: ExtentRow,
     pub plan: Option<Vec<ArticleRow>>,
+    /// `plan` in its packed form ([`crate::plan`]), when the catalogue
+    /// is to hold it that way: it is then stored on the extent's row,
+    /// and no article row is written.
     pub packed: Option<Vec<u8>>,
     pub parity: Option<Vec<u8>>,
     pub safety_present: bool,
@@ -104,10 +164,14 @@ pub struct ReplayCursor {
     pub extent: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// The replay this cursor belongs to, as the restore route recorded
+    /// it when the replay started. Only that replay is ended by it.
     #[serde(default)]
     pub run_ms: i64,
 }
 
+/// A place in a replay, in the order the replay goes through the
+/// records: the phase, then the blob key, then the extent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReplayMark {
     /// -2 = disables, -1 = tenants, 0 = manifests, 1 = tombstones,
@@ -123,6 +187,8 @@ pub struct ReplayMark {
 pub struct RestoreProgress {
     pub since: UnixMs,
     pub reached: Option<ReplayMark>,
+    /// The replay has ended: the catalogue no longer refuses writes or
+    /// orphan claims for it.
     pub ended: bool,
 }
 
@@ -149,6 +215,9 @@ impl ReplayCursor {
         self.since_ms == progress.since.0 && self.mark() <= reached
     }
 
+    /// A replay of every record minted at or after `since`. With the
+    /// tenancy catalogue it begins with the tenant state: every disable
+    /// and every tenant record, whatever its age.
     pub fn start(since: UnixMs) -> Self {
         #[cfg(feature = "tenancy-catalogue")]
         {
@@ -198,6 +267,8 @@ pub struct RecordRef {
     pub key: String,
 }
 
+/// What one call did. Lists hold generation ids or blob keys, never
+/// object keys; `damaged_unpublished` is the exception.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ReplayReport {
     pub manifests: u32,
@@ -211,14 +282,29 @@ pub struct ReplayReport {
     pub deleted: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub owner_changes: u32,
+    /// Refused, and nothing is missing: a newer live generation of the
+    /// key holds the same extents in the same order. A Complete that
+    /// was sent again after an unanswered one leaves two records of one
+    /// object. Replayed together they are published one over the other,
+    /// and the object stands under the id of the later one.
     pub duplicate: u32,
     pub unpublishable: Vec<String>,
     pub damaged_unpublished: Vec<RecordRef>,
     pub other_bucket_total: u32,
     pub other_bucket: Vec<String>,
     pub held_checked: u32,
+    /// Of those, the ones whose pinned copy is gone: the catalogue is
+    /// older than their release, and this replay did not reach their
+    /// records. A replay from 0 repairs them. `held_missing` holds the
+    /// first extent ids of each call.
     pub held_missing_total: u32,
     pub held_missing: Vec<String>,
+    /// Of those whose copy is gone, the parts that left their upload and
+    /// that nothing can need again ([`Catalog::dropped_parts`]), most
+    /// often because `GC_ORPHANS` took their copies after the restore
+    /// point. However the copy went, no object, copy, open upload or
+    /// unresolved write can read it. Not counted in
+    /// `held_missing_total`. Left out of the report while 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub held_dropped_total: u32,
     pub damaged_total: u64,
@@ -237,6 +323,9 @@ pub struct ReplayReport {
 impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
     Bridge<C, B, N, J, K, T>
 {
+    /// One bounded step of a replay. A blob store or catalogue failure
+    /// is an error and changes nothing that the same cursor would not
+    /// redo.
     pub async fn replay_step(&self, cursor: ReplayCursor) -> Result<ReplayReport> {
         let limits = if self.cfg.replay_read_ahead {
             ReplayLimits {
@@ -550,6 +639,8 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 ids.iter().skip(skip).map(move |id| (id, &listed.layout))
             })
             .take(extents);
+        // Each answer is kept by `keep` and dropped inside its read, so
+        // the ordered queue holds nothing outside the byte budget.
         stream::iter(
             wanted.map(|(id, layout)| self.probe_replay_extent(keep, id, layout).map(drop)),
         )
@@ -666,10 +757,19 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 return Ok(Replayed::Done);
             }
         }
+        // The presence answer above does not fence the removal of a
+        // refused record after it; main has the same window after its
+        // record GET.
         let now = self.clock.now();
         let total = generation.extent_count as usize;
         let mut at = cursor.extent as usize;
         if let StoredGeneration::Segmented(head) = record {
+            // Before the first row of the record is written: a record
+            // that cannot be read when the replay comes to it leaves
+            // nothing behind. (One that loses a segment after that
+            // leaves extent rows of no generation. Nothing reads them
+            // and no sweep removes them; a replay of the record, once
+            // it reads again, writes the same rows.)
             if at == 0 {
                 if *budget == 0 || !fits(reads, head.segments.len()) {
                     return Ok(Replayed::More);
@@ -709,6 +809,9 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 }
             };
             let end = total.min(at + *budget).min(first + run.len());
+            // Take results in record order and stage the chunk only
+            // after every answer. With read-ahead off, validate and
+            // read each extent before starting the next one.
             let reads_at_once = if self.cfg.replay_read_ahead {
                 STORE_READS
             } else {
@@ -725,11 +828,20 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             .buffered(reads_at_once));
             let mut chunk = Vec::with_capacity(end - at);
             while let Some((mut row, (safety_present, read))) = probes.try_next().await? {
+                // A plan in an existing catalogue row is kept; this one
+                // fills the gap when the row or its plan is missing.
                 let state = if safety_present {
                     ArticleState::Planned
                 } else {
                     ArticleState::Posted
                 };
+                // A plan record that does not open must not stop the
+                // replay: it is reported and the extent is restored
+                // without a plan. A store that cannot be reached still
+                // fails the call, so that the caller retries.
+                // The plan may be in the other layout than the record:
+                // an extent is posted after its object is published,
+                // and a copy names the extents of an older object.
                 let mut unopened = read.unreadable;
                 let record = read.record;
                 let mut packed = None;
@@ -809,6 +921,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 {
                     ReplayPublish::Published => report.published += 1,
                     ReplayPublish::Damaged => {
+                        // Its id stays the floor of the key, as after a
+                        // write that failed: whatever is acknowledged
+                        // on the key from now on sorts after the record,
+                        // also if its data is found again.
                         self.catalog
                             .raise_floor(
                                 &generation.bucket_id,
@@ -823,6 +939,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                             key: generation.key.clone(),
                         });
                     }
+                    // The extents of an object can be shared, so a second
+                    // record of one object is published like any other
+                    // manifest, over the first. What is refused and has a
+                    // live twin was published before: by an earlier run,
+                    // or because a newer record of the object is live.
                     ReplayPublish::Refused => {
                         match self.catalog.replay_twin(&generation, &placements).await? {
                             Some(_) => report.duplicate += 1,
@@ -841,6 +962,8 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         limits: ReplayLimits,
         report: &mut ReplayReport,
     ) -> Result<Option<ReplayCursor>> {
+        // The owner changes follow the tombstones in the same phase:
+        // their names sort after every tombstone name.
         if cursor.after.as_str() >= OWNER_CHANGE_PREFIX {
             return self
                 .replay_owner_changes(cursor, limits.records, report)
@@ -917,6 +1040,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     }
                     Ok(None) => {}
                     Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
+                    // The call ends here, with it reported: no record
+                    // after it is applied in this call. A call that fails
+                    // after a later record raised the sequence number
+                    // would otherwise be sent again with that number
+                    // above this record, which would then be skipped
+                    // unread, and not reported.
                     Err(_) => {
                         report.unreadable.push(name.clone());
                         return Ok(Some(finished(cursor, name)));
@@ -936,6 +1065,16 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         }))
     }
 
+    /// The next records of one kind after `after`, at most `limit`, from
+    /// every layout, in the order of their ids. `prefix` and `after` are
+    /// keys of the flat layout ([`GENERATION_PREFIX`] or
+    /// [`TOMBSTONE_PREFIX`], and the place of the cursor).
+    ///
+    /// Each layout is listed from the same place, `limit` keys at most.
+    /// The first `limit` of them all together are then the next ones:
+    /// none of them sorts after the last key of a listing that was cut,
+    /// so no record that was not listed lies before one that is
+    /// answered. Fewer than `limit` = the records have ended.
     async fn listed(
         &self,
         prefix: &str,
@@ -982,6 +1121,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         Ok(next)
     }
 
+    /// A replay from a restore point does not read the records of older
+    /// extents. If the catalogue is older than the release of one of
+    /// them, its row still says `held` while the pinned copy is gone,
+    /// and the pipeline would wait for a copy that never comes. This
+    /// finds them; it changes nothing.
     async fn replay_held(
         &self,
         mut cursor: ReplayCursor,
@@ -990,6 +1134,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
     ) -> Result<Option<ReplayCursor>> {
         let limit = u32::try_from(limits.extents).unwrap_or(u32::MAX);
         let ids = self.catalog.held_extents(&cursor.after, limit).await?;
+        // The pinned copies are listed over the span of the ids, in the
+        // order of both: one call of the store for a thousand of them.
+        // A copy the listing names is there. One it does not name is
+        // asked for by its own key: only that answer says it is
+        // missing, as before. So a listing that ends early, because
+        // copies of extents the catalogue does not hold lie in between,
+        // costs time and changes nothing.
         let mut listed: HashSet<String> = HashSet::new();
         if let Some(last) = ids
             .last()
@@ -1058,6 +1209,14 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
     }
 }
 
+/// The most segments one call of a replay reads: twice the most a head
+/// names. Each is one read of the blob store, and a call has a bounded
+/// number of those.
+///
+/// This bounds a call, not a restore. Over the calls of a restore a
+/// segment of an unpublished record is read three times (before the
+/// first row, for its extents, and to publish), and once more for each
+/// call that stops inside it, which the next call reads again.
 pub const SEGMENT_READS: usize = 2 * MAX_SEGMENTS;
 
 fn fits(reads: &mut usize, all: usize) -> bool {
@@ -1076,8 +1235,22 @@ struct Call {
     buckets: HashMap<String, BucketId>,
 }
 
+/// Aggregate budget for retained and in-flight speculative bodies.
+/// Reserve against response metadata before reading bytes. A response
+/// that will not fit is left for the ordered replay step.
 const AHEAD_BYTES: usize = 8 * 1024 * 1024;
 
+/// The blob store of one replay call, with the answers the call asked
+/// for ahead of their use. What is read through [`Ahead::keeping`] is
+/// kept: the answer to a `get` of a whole blob or to a `head`. What
+/// the step reads through the store itself is answered from what is
+/// kept, once, when the answer is there, and by the store otherwise.
+/// So an answer the step works with is one the store gave earlier in
+/// the same call. A call that failed is not kept: the step asks again
+/// and fails as it would have. A replay only reads this store, and
+/// nothing else writes to it while a restore runs; a write through
+/// this one drops what is kept, and what was asked before it is not
+/// kept after it.
 struct Ahead<'a, B> {
     store: &'a B,
     kept: Mutex<Kept>,
@@ -1110,6 +1283,8 @@ impl Kept {
     }
 }
 
+/// Release a reservation on error, completion, or cancellation of the
+/// speculative future. No lock is held across the adapter's await.
 struct Reservation<'a> {
     kept: &'a Mutex<Kept>,
     bytes: usize,
@@ -1117,6 +1292,8 @@ struct Reservation<'a> {
 
 impl Reservation<'_> {
     fn claim(&mut self, size: u64) -> bool {
+        // Reserve the body, its cached copy, and a byte for the R2 EOF
+        // check. The caller uses the returned body before yielding again.
         let Some(bytes) = usize::try_from(size)
             .ok()
             .and_then(|n| n.checked_mul(2))
@@ -1248,6 +1425,7 @@ impl<B: BlobStore> BlobStore for Keeping<'_, '_, B> {
             .await?
         {
             ReadAheadBlob::Missing => None,
+            // Only a genuine miss belongs in the cache.
             ReadAheadBlob::Skipped => return Ok(None),
             ReadAheadBlob::Body(bytes) => Some(bytes),
         };

@@ -137,6 +137,8 @@ pub fn copy_part_response(
 }
 
 impl CommitResult {
+    /// Render the committed destination, never a caller-selected replacement key.
+    /// The policy host is trusted ingress configuration, not a request Host header.
     pub fn complete_response(&self, target: &Target, policy: &Policy) -> Result<Response> {
         let key = target.key.as_deref().ok_or(ErrorCode::InvalidArgument)?;
         if target.bucket != self.bucket || key != self.key {

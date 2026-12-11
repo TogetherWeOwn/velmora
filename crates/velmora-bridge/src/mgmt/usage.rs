@@ -13,6 +13,7 @@ use velmora_s3_proto::{civil_from_days, days_from_civil};
 use crate::{Tenant, UnixMs};
 
 pub const DAY_MS: i64 = 86_400_000;
+/// An isolate can still be flushing traffic observed just before midnight.
 pub const SETTLE_MS: i64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

@@ -34,6 +34,11 @@ const MAX_SAFE_INT: i64 = MAX_SQL_INT;
 
 const OVERLOADED: &str = "d1: overloaded";
 
+/// How long a read after a refused batch waits before each further try,
+/// in milliseconds: it is asked again 5, 10 and 20 seconds after the
+/// first answer. The budget D1 holds a database to covers ten seconds,
+/// and a read 15 seconds after a refused batch of 65,536 extents was
+/// answered.
 const OVERLOADED_PAUSES_MS: [u32; 3] = [5_000, 5_000, 10_000];
 
 /// Talks to the raw binding so that only `meta.changes` is read from a
@@ -105,6 +110,10 @@ impl Sql for D1Sql {
     }
 }
 
+/// What `ask` answers, asked again after each pause of
+/// [`OVERLOADED_PAUSES_MS`] for as long as the answer is [`OVERLOADED`].
+/// Any other answer, and the overloaded one after the last pause, is
+/// returned as it is. For reads only: a statement is run once per try.
 async fn patiently<T, A, P>(
     mut ask: impl FnMut() -> A,
     mut pause: impl FnMut(u32) -> P,
@@ -133,6 +142,9 @@ async fn settle(call: std::result::Result<Promise, JsValue>) -> Result<JsValue> 
 
 fn changes(result: &JsValue) -> Result<u64> {
     let field = |obj: &JsValue, name: &str| Reflect::get(obj, &JsValue::from_str(name));
+    // A missing or malformed count is an error, never "0 rows changed":
+    // fenced catalogue calls read 0 as "lease lost", which would turn a
+    // committed write into a silent no-op.
     if field(result, "success")
         .map_err(|_| decode_err())?
         .as_bool()
@@ -232,6 +244,7 @@ fn error_text(e: &JsValue) -> String {
     let message = |v: &JsValue| match v.dyn_ref::<js_sys::Error>() {
         Some(err) => String::from(err.message()),
         None => v.as_string().unwrap_or_else(|| {
+            // A plain `{message}` rejection must still reach the guard rule.
             Reflect::get(v, &JsValue::from_str("message"))
                 .ok()
                 .and_then(|m| m.as_string())

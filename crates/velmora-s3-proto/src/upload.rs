@@ -100,6 +100,16 @@ impl Digests {
 /// Incremental verification over decoded C only. No durable mutation or allocation
 /// happens here. An adapter may stage bytes, but must not publish/commit them
 /// until finish succeeds; drop/error must discard the staging object.
+///
+/// Framing is either identity (`Content-Length` bytes, fed through
+/// [`UploadValidator::push_decoded`] or [`UploadValidator::push_body`]) or
+/// `aws-chunked`, selected by the signed `x-amz-content-sha256` `STREAMING-*`
+/// value together with `Content-Encoding: aws-chunked` (fed through
+/// [`UploadValidator::push_body`] only). The length limit and every digest
+/// apply to the decoded bytes; for aws-chunked the length is
+/// `x-amz-decoded-content-length`. HTTP `Transfer-Encoding: chunked` is
+/// accepted only under aws-chunked (the runtime has removed it); HTTP
+/// trailers are not.
 pub struct UploadValidator {
     digests: Digests,
     payload: Option<Vec<u8>>,
@@ -111,6 +121,7 @@ pub struct UploadValidator {
 
 type UploadChecksum = (ChecksumAlgorithm, String);
 
+/// A validation receipt, not proof of encryption, durability or archival success.
 #[derive(Clone, Debug)]
 pub struct DecodedUpload {
     length: u64,
@@ -126,6 +137,10 @@ struct ValidatedUpload {
     checksum: Option<UploadChecksum>,
 }
 
+/// A sliced part records SHA-256 per extent and uses only the whole
+/// part's MD5 for its ETag. Compute a whole-body SHA-256 when SigV4
+/// requires one. Chunk signatures and explicit checksums are still
+/// verified, including a SHA-256 checksum in a header or trailer.
 pub struct PartUploadValidator(UploadValidator);
 
 impl PartUploadValidator {
@@ -320,6 +335,9 @@ impl UploadValidator {
         result
     }
 
+    /// Feeds the next piece of the body as received, in either framing.
+    /// Decoded bytes go to `sink` as they are validated; nothing encoded
+    /// is retained beyond one bounded chunk-header or trailer line.
     pub fn push_body(&mut self, bytes: &[u8], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
         if self.failed {
             return Err(ErrorCode::InvalidRequest);

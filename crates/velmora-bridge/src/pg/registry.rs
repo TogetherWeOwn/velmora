@@ -1,3 +1,6 @@
+//! Opt-in native test coverage recorder. Records SQL identity and wire
+//! parameter types, never bound values. Each process has its own append log.
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;

@@ -139,6 +139,10 @@ pub(super) fn prelude_statements(lock_key: Option<i64>) -> usize {
     PRELUDE.len() + usize::from(lock_key.is_some())
 }
 
+/// The prelude of the single-Sync transport, one statement each. The app
+/// role defaults to read-only, so a write without BEGIN READ WRITE fails.
+/// `log_parameter_max_length_on_error = 0` keeps bind values out of the
+/// server's error log whatever the role or session says.
 const PRELUDE: [&str; 5] = [
     "BEGIN READ WRITE, ISOLATION LEVEL READ COMMITTED",
     "SET LOCAL lock_timeout = '2s'",
@@ -150,6 +154,8 @@ const PRELUDE: [&str; 5] = [
 const LOCK: &str = "SELECT pg_advisory_xact_lock($1::bigint)";
 
 pub(super) fn prelude(lock_key: Option<i64>) -> String {
+    // The app role defaults to read-only. If a proxy drops this prelude,
+    // later extended requests must not autocommit writes on that role.
     let mut start = PRELUDE.join("; ");
     if let Some(key) = lock_key {
         use std::fmt::Write;
@@ -196,9 +202,13 @@ pub(super) fn take_error_position() -> Option<ErrorPosition> {
 
 pub(super) const COMMIT: &str = "COMMIT";
 
-/// The driver encodes the whole request
+/// The largest single-Sync request. The driver encodes the whole request
 /// into one buffer before it sends it, and the Worker's socket writes it in
-/// one piece: both must stay well inside the isolate's 128 MB.
+/// one piece: both must stay well inside the isolate's 128 MB. The largest
+/// catalogue batch is a multipart Complete with a 2 MB placement value
+/// (about 2 MB); 16 MiB leaves room for several values at the 2 MB limit.
+/// A larger transaction uses the one-Sync-per-statement transport, which
+/// has the same statements and binds.
 pub const MAX_SINGLE_SYNC_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn single_sync_bytes(lock_key: Option<i64>, prepared: &[Prepared], end: &str) -> usize {
@@ -272,6 +282,14 @@ pub(super) async fn transaction(
     }
 }
 
+/// Error class of a single-Sync transaction by position: `done` is the
+/// index of the statement the error belongs to (the number of statements
+/// that completed before it), `server` the SQLSTATE and constraint of a
+/// server ErrorResponse, if it was one, and `status` the transaction status
+/// of the final ReadyForQuery. Only a server statement's own SQLSTATE after
+/// BEGIN and before COMMIT, followed by ReadyForQuery E, is a known
+/// rollback. Anything that may hide a committed write is `statement
+/// failed`.
 pub(super) fn message_error(
     server: Option<(&str, Option<&str>)>,
     done: usize,

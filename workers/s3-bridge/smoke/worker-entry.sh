@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# Worker entry smoke: ingress checks, then a signed PUT -> GET round trip.
+#
+#   smoke/worker-entry.sh <base-url> [dev-vars-file]
+#
+# Run against the lockfile-pinned Wrangler (`npm ci --ignore-scripts` in workers/s3-bridge,
+# then `node_modules/.bin/wrangler dev --env dev --local --port <p>`) with a
+# throwaway `.dev.vars`. The round trip needs the base URL's host:port to
+# equal S3_HOST (the host clients sign), the S3 handlers and the admin
+# routes; until those exist it prints SKIP, and the last line says so.
+# Set REQUIRE_ROUND_TRIP=1 to make a skip fail the run.
+#
+# Secrets never reach argv, `set -x` output or the log: the admin bearer
+# and the S3 key live in 0600 temp files read by curl (`-H @file`, `-K`).
 set -euo pipefail
 set +x
 

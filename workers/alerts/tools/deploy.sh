@@ -55,6 +55,8 @@ if jq -e --arg suffix " alerts=$revision" --arg pool "$VELMORA_HYPERDRIVE_READ_I
   exit 0
 fi
 
+# Carry the current STATE database and sender forward without requiring
+# separate production variables or printing their values.
 VELMORA_ALERTS_FROM=$(jq -er '.resources.bindings[] | select(.type == "plain_text" and .name == "ALERT_FROM") | .text' "$scratch/previous.json")
 VELMORA_ALERTS_STATE_ID=$(jq -er '.resources.bindings[] | select(.type == "d1" and .name == "STATE") | .id' "$scratch/previous.json")
 export VELMORA_ALERTS_FROM VELMORA_ALERTS_STATE_ID

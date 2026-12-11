@@ -17,6 +17,9 @@ def longest_statement(path, limit, require_schema=False):
     whitespace = b" \t\r\n\v\f"
     longest = (0, 1)
     has_schema = not require_schema
+    # D1 starts each statement on its own line, but a quoted SQL value or
+    # schema definition can span lines. Preserve the raw UTF-8 byte count,
+    # and use SQLite's tokenizer to find the end without executing SQL.
     with open(path, "rb") as dump:
         read_limit = limit + 1
         for line_number, line in enumerate(iter(lambda: dump.readline(read_limit), b""), 1):
@@ -29,6 +32,8 @@ def longest_statement(path, limit, require_schema=False):
             complete = (whole_line and (b";" in line or b"*/" in line)
                         and sqlite3.complete_statement(buffer.decode("utf-8")))
             size = len(buffer)
+            # Stop at the first over-limit statement. Reads and buffers
+            # stay bounded even if no statement terminator ever arrives.
             if size > limit:
                 return (size, start_line) if complete else (size, start_line, "+")
             if complete:
@@ -86,6 +91,9 @@ def table_name(raw):
 
 
 def ddl_only(action, name, second, database, origin):
+    # Permit ordinary table schema construction in a disposable SQLite DB.
+    # In particular, deny SELECT/CREATE TABLE AS, ATTACH and functions
+    # other than the built-ins used by the catalogue's CHECK constraints.
     if action == sqlite3.SQLITE_FUNCTION and origin is None and second in ("glob", "length"):
         return sqlite3.SQLITE_OK
     if database == "main" and origin is None and (

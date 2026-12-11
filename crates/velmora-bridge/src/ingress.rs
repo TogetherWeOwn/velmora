@@ -1,5 +1,22 @@
-//! [`origin_form`] takes the target from the runtime's own URL string,
-//! byte for byte (no URL parser: it would resolve `..` and rewrite `\`).
+//! Request ingress: the raw target, the edge precheck, the declared body
+//! length, the counted body read and the per-isolate [`ByteBudget`].
+//!
+//! Order for every request that carries a body (nothing unauthenticated or
+//! oversized is ever buffered):
+//!
+//! 1. [`origin_form`] takes the target from the runtime's own URL string,
+//!    byte for byte (no URL parser: it would resolve `..` and rewrite `\`).
+//! 2. [`precheck`] (headers only): transport, admin bearer or S3 credential
+//!    presence, `Content-Length` shape and the declared-length cap.
+//! 3. The handler authenticates (SigV4) from headers only.
+//! 4. [`ByteBudget::charge`] reserves what the request will hold, waiting
+//!    a bounded time without reading the body, then `503 SlowDown`: `2 ×
+//!    declared_len` for a body that is held whole
+//!    ([`ByteBudget::charge_body`]), a fixed window for one that is sealed
+//!    and stored while it arrives ([`ByteBudget::charge_stream`]).
+//! 5. [`read_capped`] reads at most `declared_len + 1` bytes; uploads use
+//!    [`read_upload`], which decodes as it reads, or [`seal_upload`],
+//!    which decodes, seals and hands on each chunk as it reads.
 //!
 //! For an `aws-chunked` upload the declared length is the **decoded** one,
 //! `x-amz-decoded-content-length`: the cap, the charge and the buffer are
@@ -36,12 +53,37 @@ pub const CHARGE_POLL_MS: u32 = 100;
 
 pub const TURN_WAIT_MS: u32 = 5_000;
 
+/// What a body that is sealed and stored while it arrives
+/// ([`seal_upload`]) is charged at most, whatever its length: eight
+/// sealed chunks (512 KiB). Counted in sealed chunks of 64 KiB, such a
+/// request holds at any moment: under two of plaintext waiting to be
+/// sealed, the piece just sealed, its copy for the store, and the pieces
+/// the store's writer has queued and not yet sent (one waiting and one
+/// under way). That is six; a request holds up to 1.5 bytes per byte it
+/// charges (see [`ByteBudget`]), so eight chunks charged cover twelve
+/// held.
+///
+/// The body item being decoded is the runtime's. The six chunks of
+/// slack cover it and its copy up to [`STREAM_ITEM_ALLOWANCE`] each; a
+/// longer item is charged on top for as long as it is held
+/// ([`stream_item_charge`]). For uploads the Worker's JS buffer is bounded
+/// by the declared body length (64 KiB maximum, one byte for zero length),
+/// and by the decoded length for aws-chunked, even without a wire length.
+/// A copy body-presence probe always uses a 4 KiB buffer, as does a body
+/// without a declared length of either kind. Each item is within the allowance.
 pub const STREAM_CHARGE_BYTES: u64 = 8 * CIPHER_CHUNK_SIZE;
 
+/// The largest body item the fixed charge of a streamed upload
+/// ([`STREAM_CHARGE_BYTES`]) covers, held twice: 128 KiB.
 pub const STREAM_ITEM_ALLOWANCE: u64 = 2 * PLAIN_CHUNK_SIZE;
+// Six sealed chunks and two such items fit in what eight charged chunks
+// may hold (1.5 bytes per byte charged).
 const _: () =
     assert!(6 * CIPHER_CHUNK_SIZE + 2 * STREAM_ITEM_ALLOWANCE <= STREAM_CHARGE_BYTES / 2 * 3);
 
+/// A sliced UploadPart batches four media chunks per R2 stream item. Its
+/// window covers the current item, its copy and up to two queued items,
+/// plus input and working storage for one media chunk.
 pub const PART_STREAM_CHARGE_BYTES: u64 = 2 * STREAM_CHARGE_BYTES;
 pub(crate) const PART_R2_STREAM_CHUNKS: u64 = 4;
 const _: () = assert!(
@@ -56,6 +98,9 @@ pub fn part_stream_charge(declared_len: u64) -> u64 {
 }
 
 const MAX_LENGTH_DIGITS: usize = 20;
+/// Largest accepted DeleteObjects body: 1000 keys of 1024 bytes, each
+/// byte possibly a character reference, stay below it in practice; a
+/// larger document is refused before it is read.
 pub const MAX_DELETE_BODY_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +244,24 @@ pub fn origin_form(url: &str) -> Result<&str, IngressError> {
 /// as `request.cf.clientAcceptEncoding`. That value is runtime metadata: a
 /// client cannot set it except through its own `Accept-Encoding` header.
 ///
+/// `client` is that value, or `None` when the runtime has none. When it is a
+/// non-empty string, every `Accept-Encoding` field is replaced by exactly that
+/// one value. Otherwise the headers stay as received. That covers no client
+/// header, a coding the edge does not report, and a runtime that does not
+/// rewrite.
+///
+/// Why this keeps SigV4 sound:
+/// - Only this one header changes. The target, every other header and the
+///   payload hash are verified exactly as received.
+/// - There is exactly one value to verify against, so no candidate search
+///   gives an attacker extra tries.
+/// - Nothing is relaxed in the verifier. A request without a valid signature
+///   is refused as before, and a signed value that differs from the restored
+///   one fails with `SignatureDoesNotMatch`.
+/// - The comma rule still applies: a multi-coding value is refused as
+///   possibly merged.
+/// - velmora never acts on `Accept-Encoding`.
+///
 /// Rules for anyone touching this later:
 /// - The restored value is an authentication input only. It must never drive
 ///   response compression, caching, a cache key or `Vary`: it is the client's
@@ -335,6 +398,8 @@ pub fn on_customer_host(req: &S3Request, cfg: &BridgeConfig) -> bool {
     })
 }
 
+/// Constant-time check of `Authorization: Bearer <token>` against the
+/// configured admin token. `Ok(())` only on an exact match.
 pub fn check_admin_bearer(req: &S3Request, token: &str) -> Result<(), IngressError> {
     let presented = header(req, "authorization").and_then(|v| {
         let (scheme, rest) = v.split_once(' ')?;
@@ -358,6 +423,17 @@ pub const ADMIN_READ_ROUTES: [&str; 4] = [
     "/_admin/cost",
 ];
 
+/// The whole check of an admin request, in this order:
+///
+/// 1. On a customer host ([`on_customer_host`]), and with `ADMIN_HOST`
+///    set on any host but that one ([`host_name`]), the route is answered
+///    as if it did not exist, token or not.
+/// 2. `ADMIN_TOKEN` opens every route.
+/// 3. `ADMIN_READ_TOKEN`, when one is configured, opens a `GET` of
+///    [`ADMIN_READ_ROUTES`] and nothing else.
+///
+/// Both tokens are compared in constant time, and both are compared
+/// whichever matches.
 pub fn check_admin(req: &S3Request, cfg: &BridgeConfig) -> Result<(), IngressError> {
     if on_customer_host(req, cfg) {
         return Err(IngressError::AdminHidden);
@@ -397,10 +473,14 @@ pub fn check_admin(req: &S3Request, cfg: &BridgeConfig) -> Result<(), IngressErr
     Err(IngressError::AdminForbidden)
 }
 
+/// `true` when the request carries some SigV4 credential: an
+/// `Authorization` header or a presigned `X-Amz-Signature`/`X-Amz-Credential`
+/// query parameter. Presence only; the handler verifies it.
 pub fn has_s3_credential(req: &S3Request) -> bool {
     if header(req, "authorization").is_some_and(|v| !v.trim().is_empty()) {
         return true;
     }
+    // Names decoded as the router and the SigV4 target parser decode them.
     let query = req.raw_target.split_once('?').map_or("", |(_, q)| q);
     crate::service::query_names(query).is_some_and(|names| {
         names
@@ -428,6 +508,8 @@ pub fn url_authority(url: &str) -> Option<&str> {
     (!authority.is_empty()).then_some(authority)
 }
 
+/// [`is_admin_target`] of a full request URL. A URL whose target cannot
+/// be read counts as an admin one, so its refusal is not cached either.
 pub fn is_admin_url(url: &str) -> bool {
     origin_form(url).map_or(true, is_admin_target)
 }
@@ -513,6 +595,8 @@ where
     R: FnOnce(S3Request, IngressError) -> Refused,
     Refused: core::future::Future<Output = S3Response>,
 {
+    // A sub-range request between invocations carries no S3 credential:
+    // its token is its whole authority, and the handler checks it.
     if crate::fanout::is_internal_target(&req.raw_target) {
         return handle(req).await;
     }
@@ -777,6 +861,19 @@ impl BudgetState {
     }
 }
 
+/// Per-isolate in-flight byte budget (`INFLIGHT_BUDGET_BYTES`). One per
+/// isolate in the Worker (the bridge is built once per isolate), an `Rc` in
+/// native tests. A [`Charge`] releases its bytes when dropped.
+///
+/// Two kinds of charge share it. A request charges against `capacity`. A
+/// background job charges against `job_capacity` (`JOB_BUDGET_BYTES`),
+/// which may be larger: a request holds more memory than it charges (an
+/// upload's ciphertext is copied once more on its way to the blob store),
+/// a job holds about what it charges. A charge fits while the two shares
+/// sum to at most one: `requests / capacity + jobs / job_capacity <= 1`.
+/// So with requests weighed at `job_capacity / capacity` bytes of memory
+/// per byte charged, requests and jobs together never stand for more than
+/// `job_capacity` bytes, in any mix.
 pub struct ByteBudget {
     state: Rc<BudgetState>,
     sleeper: Option<Sleeper>,
@@ -817,6 +914,9 @@ impl ByteBudget {
         }
     }
 
+    /// Sets the limit of [`ByteBudget::charge_job`]. A value under the
+    /// capacity is raised to it: a job is never held to less than a
+    /// request. Call it while building the budget, before any charge.
     pub fn with_job_capacity(self, job_capacity: u64) -> Self {
         let s = &self.state;
         ByteBudget {
@@ -956,6 +1056,10 @@ impl ByteBudget {
         self.charge_as(bytes, false, true).await
     }
 
+    /// Charges `bytes` for a request, waiting up to [`CHARGE_WAIT_MS`] for
+    /// room (only with a sleeper), then `SlowDown`. A charge larger than
+    /// the whole capacity can never fit and fails at once. The caller has
+    /// not read the body.
     pub async fn charge(&self, bytes: u64) -> Result<Charge, IngressError> {
         self.charge_as(bytes, false, false).await
     }
@@ -1044,10 +1148,16 @@ impl ByteBudget {
         }
     }
 
+    /// The charge for a request body of `declared_len` bytes: plaintext and
+    /// ciphertext live together while sealing.
     pub async fn charge_body(&self, declared_len: u64) -> Result<Charge, IngressError> {
         self.charge(declared_len.saturating_mul(2)).await
     }
 
+    /// The charge for a request body of `declared_len` bytes that is
+    /// sealed and stored while it arrives ([`seal_upload`]): never more
+    /// than the same body held whole, and at most
+    /// [`STREAM_CHARGE_BYTES`], because only a window of it is in memory.
     pub async fn charge_stream(&self, declared_len: u64) -> Result<Charge, IngressError> {
         self.charge(stream_charge(declared_len)).await
     }
@@ -1084,6 +1194,10 @@ impl Charge {
         }
     }
 
+    /// Makes this charge stand for `bytes` of a request, **whether or
+    /// not the budget has room**: for bytes that are in memory already,
+    /// where waiting for room would free nothing. Room taken this way is
+    /// not there for the next charge, which waits as for any other.
     pub fn hold(&mut self, bytes: u64) {
         let s = &self.state;
         self.count(self.requests, false);
@@ -1267,8 +1381,12 @@ mod charge_tests {
     }
 }
 
+/// For a request that takes no body: whether none was sent.
+///
 /// A body can arrive without a `Content-Length` (chunked transfer), so
-/// the header alone does not answer this.
+/// the header alone does not answer this. The stream is read until its
+/// first byte or its end and nothing is kept. A stream that fails counts
+/// as a body.
 pub async fn body_is_empty(body: Body) -> bool {
     let Body::Stream { mut stream, .. } = body else {
         return true;
@@ -1327,6 +1445,12 @@ impl From<ErrorCode> for UploadReadError {
     }
 }
 
+/// Reads an upload body through `validator`, only after the budget charge,
+/// and returns the decoded bytes. Only the decoded body is kept (at most
+/// `lengths.decoded` bytes, the validator refuses more); encoded bytes are
+/// dropped as they are decoded. With `Content-Length` the stream must carry
+/// exactly that many bytes: short is `IncompleteBody`, long is
+/// `EntityTooLarge`. The caller still calls `validator.finish()`.
 pub async fn read_upload(
     body: Body,
     lengths: UploadLengths,
@@ -1368,6 +1492,10 @@ pub fn stream_item_charge(item_len: u64) -> u64 {
 
 #[derive(Debug)]
 pub struct SealedUpload {
+    /// The validator's account of the decoded body: its length, MD5,
+    /// SHA-256 and checksum. These are the digests of the plaintext that
+    /// was sealed: every decoded byte goes from the validator, which
+    /// hashes it, straight to the sealer and nowhere else.
     pub decoded: DecodedUpload,
     pub sealed: SealedStream,
 }
@@ -1387,6 +1515,13 @@ impl fmt::Debug for UploadSeal {
 }
 
 impl UploadSeal {
+    /// How the stream ended, asked once its reader has returned.
+    ///
+    /// - `Ok`: the body was accepted and every piece was given out.
+    /// - `Err(Some(_))`: the body was refused, with the answer for the
+    ///   client. The stream gave an error in place of its last piece.
+    /// - `Err(None)`: the reader stopped before the end (a store that
+    ///   failed). The body is neither accepted nor refused.
     pub fn outcome(self) -> Result<SealedUpload, Option<UploadReadError>> {
         match self.0.replace(SealState::Open) {
             SealState::Sealed(upload) => Ok(*upload),
@@ -1435,6 +1570,8 @@ impl SealPump {
         }
     }
 
+    /// The next piece of the sealed stream. The final piece is given
+    /// only by [`SealPump::end`], after the validator accepted the body.
     async fn piece(&mut self) -> Result<Vec<u8>, UploadReadError> {
         let chunk = PLAIN_CHUNK_SIZE as usize;
         loop {
@@ -1442,6 +1579,8 @@ impl SealPump {
             else {
                 return Err(IngressError::Internal.into());
             };
+            // A whole chunk leaves at once while plaintext is due after
+            // it. The final chunk waits for the end of the body.
             if self.plain.len() >= chunk && sealer.remaining() > PLAIN_CHUNK_SIZE {
                 let piece = sealer
                     .seal_next(&self.plain[..chunk])
@@ -1450,6 +1589,8 @@ impl SealPump {
                 return Ok(piece);
             }
             if self.taken < self.incoming.len() {
+                // At most one chunk is decoded per step, so `plain` stays
+                // under two chunks whatever size the body arrives in.
                 let end = self.incoming.len().min(self.taken.saturating_add(chunk));
                 let plain = &mut self.plain;
                 validator.push_body(&self.incoming[self.taken..end], &mut |decoded| {
@@ -1471,6 +1612,8 @@ impl SealPump {
                     if self.lengths.encoded.is_some_and(|n| self.received > n) {
                         return Err(IngressError::EntityTooLarge.into());
                     }
+                    // The item is in memory whatever the budget says,
+                    // so a long one is charged without waiting.
                     self.item.hold(stream_item_charge(bytes.len() as u64));
                     self.incoming = bytes;
                     self.taken = 0;
@@ -1508,6 +1651,29 @@ impl SealPump {
     }
 }
 
+/// Seals an upload body while it arrives: the returned stream gives the
+/// sealed extent piece by piece (what [`crate::crypto::seal_extent`]
+/// would build from the decoded body), for a store that writes it as it
+/// comes ([`crate::ports::BlobStore::put_stream`]). Only a window of the
+/// body is in memory: the body chunk being decoded, under two chunks of
+/// plaintext and one sealed piece. Call it only after the budget charge
+/// ([`ByteBudget::charge_stream`]), and give it that `charge`: a body
+/// item longer than the charge allows for is charged beside it while it
+/// is held ([`stream_item_charge`]).
+///
+/// The stream is read only as fast as its reader asks, and it asks the
+/// body for more only then.
+///
+/// **A refused body never becomes a whole stream.** The final chunk of
+/// the stream is sealed and given out only after the body has ended, its
+/// length matched (`Content-Length`, when present, and the decoded
+/// length) and `validator.finish()` accepted it (signature chain,
+/// `Content-MD5`, checksums). Until then at least the final chunk is
+/// missing, so the stream is shorter than `sealer.cipher_size()` and a
+/// store that keeps the `put_stream` contract holds no object. On a
+/// refusal (bad framing or chunk signature, wrong digest, short or long
+/// body, a body that fails) the stream gives an error and ends, and the
+/// [`UploadSeal`] names the answer.
 pub fn seal_upload(
     body: Body,
     lengths: UploadLengths,
@@ -1515,6 +1681,8 @@ pub fn seal_upload(
     sealer: ExtentSealer,
     charge: &Charge,
 ) -> Result<(ByteStream, UploadSeal), IngressError> {
+    // A sealer that already gave out a piece would make a stream that
+    // lacks it.
     if validator.decoded_length() != lengths.decoded
         || sealer.remaining() != lengths.decoded
         || !sealer.is_new()

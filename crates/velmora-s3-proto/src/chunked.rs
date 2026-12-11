@@ -14,6 +14,13 @@
 //!   trailing checksum signed by `x-amz-trailer-signature`.
 //! - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: no chunk signatures; the
 //!   trailing checksum is the integrity check (TLS protects it in transit).
+//!
+//! [`ChunkedDecoder`] is incremental: it takes the encoded body in pieces
+//! of any size and hands decoded bytes to a sink as they arrive, keeping
+//! only one bounded header or trailer line. A chunk's bytes reach the sink
+//! before that chunk's signature is checked, so callers must not publish
+//! anything until [`ChunkedDecoder::finish`] (via
+//! [`crate::UploadValidator::finish`]) succeeds.
 
 use std::fmt;
 

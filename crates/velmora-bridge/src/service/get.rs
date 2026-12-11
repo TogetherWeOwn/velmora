@@ -1,3 +1,12 @@
+//! GetObject and HeadObject.
+//!
+//! HEAD answers from the catalogue alone. GET serves each extent from the
+//! R2 cache or safety copy. On a miss, it verifies the Usenet ciphertext,
+//! then serves it directly or fills R2 and reads back the requested span.
+//! Only plaintext whose sealed chunks authenticated is returned.
+//! A read stamps the extent's
+//! `last_read_at`, at most once an hour: the hot-tier eviction order.
+
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -82,6 +91,7 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
     });
     if let Some(bytes) = flush {
         let bridge = Rc::clone(bridge);
+        // A transport error may have committed. Never retry an add.
         spawner(
             async move {
                 let _ = bridge.catalog.hot_counters_add(bytes).await;
@@ -157,6 +167,13 @@ fn small_creation_seed(extent: &ExtentRow, at: UnixMs) -> bool {
     extent.plain_size < SMALL_EXTENT_BYTES && at == extent.created_at
 }
 
+/// Whether a verified cold read of `extent` is written to R2. Under
+/// [`ColdFill::Reread`] a released extent is cached only if it was read
+/// within [`COLD_FILL_REREAD_MS`]. For small extents the creation time
+/// seeded at release only sets eviction order and does not count as a
+/// read. An extent that is not released, or is no longer releasable (the
+/// fill is its safety copy), always fills, as does one whose stamp cannot
+/// be read.
 async fn admit_fill<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
 where
     C: Catalog,
@@ -319,6 +336,12 @@ pub(super) async fn head_object<
     }
 }
 
+/// The pieces of `extents` that cover plaintext `[start, start + len)` of
+/// the object, in order. `extents` is a run of the object's extents: all
+/// of them, or those of the range alone ([`Catalog::extents_in`]). `None`
+/// unless they tile the range exactly, the first beginning at or before
+/// `start` and each next one where the last ended: a gap would otherwise
+/// be served as a short or shifted body.
 fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> Option<Vec<Piece>> {
     let end = start.checked_add(len)?;
     let mut out = Vec::new();
@@ -422,6 +445,9 @@ async fn read<
     observed: &mut GetObservation,
     hit_flush: Option<Spawner>,
 ) -> core::result::Result<S3Response, S3Response> {
+    // Every catalogue read of the request on one connection; blob I/O
+    // after it. Restore authentication checks a revocation marker in R2,
+    // so under maintenance the reads are not scoped.
     let planned = if bridge.cfg.maintenance == Maintenance::Off {
         bridge
             .catalog
@@ -488,6 +514,7 @@ async fn plan<
             (generation, version, Vec::new())
         }
     };
+    // A live pointer is served only for the object it was asked for.
     if generation.bucket_id != bucket.id || generation.key != key {
         return Err(internal());
     }
@@ -552,6 +579,8 @@ async fn plan<
                 .seal(&bridge.kek)
             })
         };
+        // A range with more sub-ranges than one invocation may ask
+        // for is refused, never served in part.
         let frozen = bridge.catalog.is_frozen();
         let fanout = Fanout::new(range.start, range.length(), chunk, mint).ok_or_else(|| {
             if frozen {
@@ -713,6 +742,10 @@ async fn plan_pieces(
         .ok_or_else(internal)
 }
 
+/// Serves one sub-range of a large GET (see [`crate::fanout`]): the
+/// plaintext the request's token grants, from the generation it names,
+/// as a `200` of exactly that length. A request without a valid token is
+/// `403`, whatever is wrong with it.
 pub(super) async fn fanout_piece<
     C: Catalog + 'static,
     B: BlobStore + 'static,
@@ -797,6 +830,8 @@ async fn granted<
     })
 }
 
+/// Check full ciphertext lengths using metadata only. The read still
+/// authenticates every piece; HEAD does not pin a cache copy in place.
 async fn preflight<B: BlobStore>(
     bridge: &Bridge<impl Catalog, B, impl NntpConnector, impl JobSink, impl Kek, impl Clock>,
     todo: &[Piece],
@@ -858,6 +893,11 @@ async fn body<
     if (no_cold_fill || bridge.catalog.is_frozen()) && todo.len() > 1 {
         preflight(bridge, &todo, observed).await?;
     }
+    // One item per extent, also for a single extent: the plaintext that
+    // is waiting to be pulled stays charged to the byte budget, and the
+    // charge is released when the item is handed over or the body is
+    // dropped. A later failure ends the stream with an error; the client
+    // sees a body shorter than Content-Length.
     let measure = !no_cold_fill && bridge.cfg.hot_ctl.mode != crate::config::HotCtlMode::Fixed;
     let hits = hit_flush
         .filter(|_| measure)
@@ -872,6 +912,8 @@ async fn body<
             Box::pin(relay(bridge, bucket, todo, out, measure, no_cold_fill)),
         )
     });
+    // The first piece is produced before the status line goes out, so an
+    // object that cannot be read is an error response, not a cut-off 200.
     let first = match items.next().await {
         Some((Ok(held), hit_bytes)) => (Ok(held), hit_bytes),
         Some((Err(fail), _)) => {
@@ -893,6 +935,8 @@ async fn body<
     Ok(RespBody::Stream(
         stream::once(async move { first })
             .chain(items)
+            // Count R2 pieces only when pulled, not when read ahead or
+            // taken back from a stalled stream. The charge ends here too.
             .map(move |(item, hit_bytes)| {
                 if hit_bytes != 0 {
                     if let Some((bridge, spawner)) = &hits {
@@ -985,6 +1029,17 @@ impl<T> Out<T> {
     }
 }
 
+/// A stream of what one future hands to its [`Out`]. The future never
+/// runs past an item that was not taken, so at most one item waits, and
+/// it ends the stream by returning.
+///
+/// Without a spawner the future runs only while the stream is polled.
+/// With one it runs as a task of the host, so the next item is produced
+/// while the reader is busy with the one it took (a client takes about as
+/// long to receive an extent as Usenet takes to deliver the next).
+///
+/// Dropping the stream drops the future and the waiting item right then,
+/// spawned or not: nothing they hold outlives the body.
 struct Driven<T> {
     shared: Rc<Shared<T>>,
     spawned: bool,
@@ -1101,6 +1156,8 @@ async fn relay<C, B, N, J, K, T>(
         let mut read_from_usenet = false;
         loop {
             if out.ahead() && !eager && !out.is_wanted() {
+                // Nothing is held while the reader is busy: neither a
+                // piece nor a provider slot.
                 cold.hang_up().await;
                 out.wanted().await;
             }
@@ -1167,6 +1224,8 @@ async fn relay<C, B, N, J, K, T>(
                 0
             };
             let item = (item, hit_bytes);
+            // Release the provider slots before the last item or an error.
+            // The client may stop reading the body after either.
             if failed {
                 drop(following.take());
             }
@@ -1175,6 +1234,11 @@ async fn relay<C, B, N, J, K, T>(
             }
             let spent = Rc::clone(&cold.spent);
             match timer {
+                // A piece that is not taken in time is taken back, with
+                // its charge: a reader that stalls must not keep an
+                // extent of the byte budget from every other request.
+                // The connections are ended earlier if their slots run
+                // out first.
                 Some(sleep) if eager && !failed => {
                     let sent = out.send_within(item, sleep(PIECE_WAIT_MS));
                     let sent = Spent::time(&bridge.clock, &spent.send, sent);
@@ -1304,8 +1368,17 @@ where
     }
 }
 
+/// How long a piece that was produced ahead waits for the reader of the
+/// body before it is taken back. Well under the time a request waits for
+/// room in the byte budget, so a reader that stalls costs another
+/// request this wait and not its answer.
 pub const PIECE_WAIT_MS: u32 = 5_000;
 
+/// Plaintext `[start, start + len)` of an object, in memory, for a copy
+/// that seals it again. Every byte comes through [`read_piece`], so it was
+/// authenticated exactly as a GET would have it. Comes with the charge
+/// for the result. Nothing else may be held for it while it runs: one
+/// full-size extent needs most of an isolate's budget to be read.
 pub(super) async fn read_range<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -1324,10 +1397,18 @@ where
 {
     let extents = extents.into_iter().map(|extent| (extent, None)).collect();
     let todo = pieces(extents, start, len).ok_or_else(internal)?;
+    // A cold extent comes back whole and needs twice its size while it
+    // does, and more if articles of it are lost and rebuilt from its
+    // parity. Beside the pieces already held that can be more than the
+    // budget has, however long the read waits. Such an extent is read
+    // once on its own first: that leaves it in the cache, and the read
+    // below then needs room for its piece only.
     let mut held = 0u64;
     let mut prewarmed_at = vec![None; todo.len()];
     for (piece, first_eligible_at) in todo.iter().zip(&mut prewarmed_at) {
         let (size, sockets) = (piece.extent.cipher_size, bridge.cfg.cold_sockets);
+        // Whether the extent has parity, and lost anything, is not
+        // known before it is read: the most a rebuild of it may hold.
         let rebuilt = cold_step_bytes(size, sockets).saturating_add(cold_rebuild_most(size));
         let cold = cold_read_bytes(size, sockets).max(rebuilt);
         if held > 0 && held.saturating_add(cold) > bridge.budget.capacity() {
@@ -1363,6 +1444,7 @@ where
     if parts.len() == 1 {
         return parts.pop().ok_or_else(internal);
     }
+    // Several pieces: they and the joined copy are live together.
     let held = bridge.budget.charge(len).await.map_err(|_| {
         observed.mark_stage(Stage::Budget);
         ReadFail::Busy(Stage::Budget).response()
@@ -1374,6 +1456,8 @@ where
     Ok((out, held))
 }
 
+/// Decrypts one piece from ciphertext `src` that starts at stream offset
+/// `base`. `None` if any chunk fails to authenticate.
 fn open<K: Kek>(kek: &K, bucket: &Bucket, piece: &Piece, base: u64, src: &[u8]) -> Option<Vec<u8>> {
     let bdk = unwrap_bdk(kek, bucket.kek_version, &bucket.id, &bucket.bdk_wrapped).ok()?;
     let mut plain = vec![0u8; usize::try_from(piece.len).ok()?];
@@ -1406,6 +1490,10 @@ async fn read_span<B: BlobStore>(
     Ok(bytes)
 }
 
+/// The plaintext of `piece` from the first of `stores` (`true`: the
+/// cache, `false`: the safety copy) whose copy of `span` authenticates,
+/// and whether that was the cache. Missing, short and unauthenticated
+/// copies are skipped.
 async fn from_r2<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -1445,16 +1533,27 @@ where
     Err(failure)
 }
 
+/// Swaps the working charge of a finished piece for one that covers
+/// just its plaintext. Nothing can run between the release and the new
+/// charge, and the plaintext is never larger than what was released.
 fn retain(budget: &ByteBudget, work: Charge, plain: Vec<u8>) -> Option<(Vec<u8>, Charge)> {
     drop(work);
     let held = budget.try_charge(plain.len() as u64)?;
     Some((plain, held))
 }
 
+/// How often the read of one extent is begun again after every provider
+/// broke off in the middle of it. A download in sub-ranges that fails
+/// after its first byte is lost whole, so one bad moment of a provider
+/// or a proxy should not be the end of it.
 pub const INTERRUPTED_RETRIES: u32 = 2;
 
 static WAITERS: AtomicU64 = AtomicU64::new(0);
 
+/// Produces one piece of plaintext together with the byte-budget charge
+/// that covers it; the caller keeps the charge for as long as it keeps
+/// the bytes. A cold extent is filled and read back from R2 before this
+/// returns.
 async fn read_piece<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -1481,6 +1580,14 @@ where
     item
 }
 
+/// The R2 stores to read an extent from (`true`: the cache, `false`: the
+/// safety copy), in order: before the cold path, and after it failed.
+///
+/// With the catalogue's counts known, a pinned extent (`held`,
+/// `releasing`) reads its safety copy first, and a released one only the
+/// counted copies before the cold path: an extent with neither goes to
+/// Usenet without two R2 misses. Without the counts both stores are
+/// read, the safety copy first only for a held extent.
 fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
     let pinned = matches!(state, SafetyState::Held | SafetyState::Releasing);
     match copies {
@@ -1515,6 +1622,9 @@ where
     measure: bool,
     no_cold_fill: bool,
     fill_always: bool,
+    /// How far the fills of this body wrote, by extent. Kept by the fill
+    /// as it goes, so a fill that was dropped still tells: a write sent
+    /// and never confirmed is never read back.
     writes: Rc<RefCell<HashMap<String, StoredFill>>>,
 }
 
@@ -1593,6 +1703,9 @@ where
         Some(self.bridge.budget.sleeper()?(ms))
     }
 
+    /// Waits for work outside Usenet. Close the open connections before
+    /// they outlive their permits, including when both futures finish
+    /// on the same poll.
     async fn wait<F: Future>(&mut self, f: F) -> F::Output {
         let mut f = core::pin::pin!(f);
         if let Some(limit) = self.limit() {
@@ -1609,6 +1722,8 @@ where
         f.await
     }
 
+    /// Waits for the entire next charge in turn so a body running ahead
+    /// of its reader cannot repeatedly take room from an older waiter.
     async fn charge(&mut self, need: u64) -> core::result::Result<Charge, ReadFail> {
         let bridge = self.bridge;
         let budget = Rc::clone(&self.room);
@@ -1657,6 +1772,8 @@ where
         Ok(held)
     }
 
+    /// Two complete working sets may run together only if the same
+    /// request budget would admit the second beside the first.
     fn can_prefetch(&self, piece: &Piece) -> bool {
         let needed = cold_step_bytes(piece.extent.cipher_size, self.bridge.cfg.cold_sockets);
         self.room.try_charge_in_turn(needed).is_some()
@@ -1728,6 +1845,11 @@ where
         }
     }
 
+    /// The stores to read `piece` from before the cold path, and those
+    /// skipped ([`stores`]). A store holding a write of this body that
+    /// was sent and not confirmed is in neither: it is never read back.
+    /// Nor is one whose read back after a confirmed write has not
+    /// succeeded: as before, that read is not tried again by the body.
     fn plan(&self, piece: &Piece) -> (Vec<bool>, Vec<bool>) {
         let bridge = self.bridge;
         let extent = &piece.extent;
@@ -1794,6 +1916,12 @@ where
         }
     }
 
+    /// Serves `piece` from a verified cold read without writing it to R2:
+    /// the reader checked `cipher` against the extent's SHA-256, and
+    /// `open` authenticates every chunk served, as on a readback. The
+    /// working charge `work` covers the ciphertext until it is swapped for
+    /// the plaintext. Then the miss is recorded, as before a fill, and the
+    /// read is stamped so that the next one within the window fills.
     async fn serve_unfilled<'p>(
         &mut self,
         bucket: &'p Bucket,
@@ -1816,6 +1944,8 @@ where
             ReadFail::ColdUnavailable(Stage::Decrypt, Fault::named("ColdDecrypt")),
         )?;
         drop(cipher);
+        // Keep the part of the working charge that covers the plaintext:
+        // no new admission, which live input may have overcommitted.
         let keep = plain.len() as u64;
         let held = if work.bytes() >= keep {
             let mut work = work;
@@ -1870,6 +2000,9 @@ where
             .sum();
         let narrow_pool = read_slots > 0 && read_slots < bridge.cfg.cold_sockets;
         let waiter = WAITERS.fetch_add(1, Ordering::Relaxed);
+        // If one read can take the entire configured pool, queue
+        // alongside local peers before reserving memory or trying
+        // the global provider permits.
         if narrow_pool
             && self
                 .read_turn
@@ -2009,9 +2142,16 @@ where
             rebuild = rebuild.max(shortfall);
             wait_stage = match read {
                 Ok(ColdFetch::Filled(cipher)) => {
+                    // Decided while the working charge still covers the
+                    // ciphertext, and outside the fill's deadline.
+                    // Through `wait`: the open connections never outlive
+                    // their permits while the catalogue answers.
                     if !(self.fill_always || self.wait(admit_fill(bridge, extent)).await) {
                         return self.serve_unfilled(bucket, piece, span, cipher, work).await;
                     }
+                    // Another operation can overcommit with live input.
+                    // Revalidate admission for the store's copy before
+                    // starting an R2 write.
                     drop(work);
                     let charge = room
                         .try_charge((cipher.len() as u64).saturating_mul(2))

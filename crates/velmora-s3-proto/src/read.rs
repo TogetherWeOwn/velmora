@@ -19,6 +19,9 @@ impl StoredChecksum {
         Self::full_with_parts(algorithm, value, Vec::new())
     }
 
+    /// FULL_OBJECT may retain ordered multipart evidence without becoming a
+    /// composite checksum. Full-C verification belongs to the commit boundary;
+    /// part digests alone cannot reconstruct the SHA256 of the complete body.
     pub fn full_with_parts(
         algorithm: ChecksumAlgorithm,
         value: String,
@@ -92,6 +95,8 @@ impl StoredChecksum {
     }
 }
 
+/// Persist verbatim with G. Reads must not regenerate ETags or last-modified.
+/// This is a reference value type, not a durable catalogue implementation.
 #[derive(Clone, Debug)]
 pub struct ObjectMetadata {
     generation: String,
@@ -339,6 +344,7 @@ impl ByteRange {
 pub struct ReadPlan {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// None for HEAD and 304. Adapter reads exactly this slice from pinned G.
     pub body: Option<ByteRange>,
 }
 

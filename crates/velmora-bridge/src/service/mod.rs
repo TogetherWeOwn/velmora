@@ -1,3 +1,10 @@
+//! Request router: path-style S3 and `/_admin` (DESIGN §A.3–§A.6, §A.10).
+//!
+//! [`classify`] maps method, path shape and sub-resource query names to a
+//! [`Route`]. It never decodes the bucket or key: the handlers parse and
+//! authenticate the raw target themselves. Every operation that is not
+//! served is `NotImplemented`.
+
 pub(crate) mod admin;
 mod bucket;
 mod common;
@@ -89,6 +96,9 @@ impl Route<'_> {
     }
 }
 
+/// Query parameter names that select an S3 sub-resource. A request
+/// carrying one the slice does not serve is `NotImplemented`, never
+/// silently treated as the plain operation.
 const SUBRESOURCES: &[&str] = &[
     "accelerate",
     "acl",
@@ -127,6 +137,8 @@ const SUBRESOURCES: &[&str] = &[
     "website",
 ];
 
+/// Percent-decodes a query parameter name the way the SigV4 target parser
+/// does (`%XX` in either case, `+` literal). `None` on a malformed escape.
 fn decode_name(name: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(name.len());
     let mut bytes = name.bytes();
@@ -192,6 +204,8 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     let Some(path) = path.strip_prefix('/') else {
         return Route::NotImplemented;
     };
+    // Names are compared decoded and exactly (case-sensitive), as the
+    // handlers' target parser will see them: `?%75ploads` is `uploads`.
     let Some(names) = query_names(query) else {
         return Route::NotImplemented;
     };
@@ -242,6 +256,8 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     }
 }
 
+/// Seed diagnostics before ingress or Worker configuration can fail.
+/// The target only selects the route; it is never stored in the observation.
 pub fn initial_observation(method: &str, target: &str) -> crate::metrics::RequestObservation {
     let mut observed = crate::metrics::RequestObservation::default();
     if method == "POST"
@@ -301,6 +317,9 @@ where
         let target = req.raw_target.clone();
         let cors_enabled = self.catalog.bucket_cors_enabled();
         let vary_read = cors_enabled && matches!(req.method, Method::Get | Method::Head);
+        // A sub-range of a large GET, asked for by another invocation of
+        // this Worker. It is told apart by its target alone and admitted
+        // by its token alone, before any S3 routing.
         if crate::fanout::is_internal_target(&target) {
             let mut response = get::fanout_piece(&self, req, observed, hit_flush).await;
             if vary_read {

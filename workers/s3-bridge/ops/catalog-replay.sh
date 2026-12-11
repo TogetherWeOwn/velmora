@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Replays the recovery records into the catalogue:
+#   ops/catalog-replay.sh <base-url> <restore point ms> [margin ms]
+#
+# The Worker must run with MAINTENANCE=restore (the route answers 409
+# otherwise). The restore point is the number ops/catalog-export.sh
+# printed for the snapshot that was loaded, or 0 to replay every record
+# (an empty catalogue). Records up to the margin older than the restore
+# point are replayed too (default: one hour).
+#
 # The script calls POST /_admin/restore until the Worker reports the end,
 # and prints the summed counts. It can be stopped and started again at any
 # time: every step is idempotent. For the same reason a call that gets no
@@ -8,6 +17,18 @@
 # call for that long after the connection is lost, and the next call
 # starts when it has stopped.
 #
+# The calls go one after the other: each starts where the one before
+# ended, and the catalogue takes a step only from the place it has
+# reached. One line of progress per call goes to stderr. With the
+# tenancy catalogue the first steps are the tenant state (token
+# disables, then tenants), a page per call, each answered 200 with the
+# place to go on from like every other step.
+#
+# Environment:
+#   VELMORA_ADMIN_TOKEN_FILE  admin bearer file, mode 0600
+#   VELMORA_REPLAY_RETRIES    times one call is sent again (default 5)
+#
+# The bearer reaches curl through a 0600 header file, never through argv.
 # Exit status: 0 = complete and no damage; 1 = replay did not finish;
 # 2 = complete with damage (see the lists); 3 = complete after a retry,
 # so damage diagnostics may be incomplete (even if the lists are empty).
@@ -129,6 +150,8 @@ if [ "$(jq -r '(.unpublishable | length) + (.damaged_unpublished | length) + (.u
   echo "catalog-replay: finished with damage, see the lists above" >&2
   outcome=2
 fi
+# If a response was lost, the retry can see a later state and omit damage
+# that the original attempt reported. Never report a clean replay then.
 if [ "$resent" != 0 ]; then
   echo "catalog-replay: $resent calls were sent again; damage diagnostics may be incomplete" >&2
   exit 3

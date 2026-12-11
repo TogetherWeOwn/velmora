@@ -220,6 +220,10 @@ fn check_rows<I: IntoIterator<Item = u16>>(rows: I) -> Result<(), RsError> {
     Ok(())
 }
 
+/// Reads `bytes` into `words` as little-endian `u16`s, zero-padding the
+/// rest. `bytes` must fit: `bytes.len() <= 2 * words.len()` (checked by
+/// every caller before the call; a longer input panics here instead of
+/// being cut silently).
 fn load_words(words: &mut [u16], bytes: &[u8]) {
     assert!(bytes.len() <= words.len() * 2);
     let whole = bytes.len() / 2;
@@ -414,6 +418,8 @@ pub fn reconstruct(
     }
     let inverse = invert(matrix, t).ok_or(RsError::SingularMatrix)?;
 
+    // X = A^-1 * S. All shards are rebuilt and checked before any is
+    // returned.
     let mut rebuilt: Vec<Vec<u8>> = Vec::with_capacity(t);
     for (b, &(index, shard_bytes)) in lost.iter().enumerate() {
         let mut x = vec![0u16; words];

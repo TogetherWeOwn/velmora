@@ -1,3 +1,26 @@
+//! Article assembly for the re-post pipeline: header builder, per-article
+//! obfuscation, newsgroup allow-list selection, and cipher-block payload
+//! sizing.
+//!
+//! Every posted article carries fully opaque wire metadata (design §5): a
+//! random 32-character [`Subject`](ObfuscatedArticle::subject), a random
+//! yEnc name with no extension, a random [`From`](ObfuscatedArticle::from),
+//! a [`Date`](ObfuscatedArticle::date) jittered within ±6 h, one newsgroup
+//! drawn CSPRNG-uniform from the operator allow-list, and a random
+//! `{rand32}@{rand8}.{rand3}` message-ID inside the
+//! [`segment_identity`](crate::segment_identity) contract. All of it is new
+//! per article and comes from a [`FillRandom`](crate::rng::FillRandom)
+//! source — production uses [`SystemRng`](crate::rng::SystemRng).
+//!
+//! The newsgroup allow-list is operator configuration (pool/app config rows),
+//! never hardcoded names: [`select_newsgroup`] takes the list as input and
+//! fails closed on an empty (or malformed) list. Examples and tests use
+//! placeholder names only.
+//!
+//! No account hostnames, usernames, NZB bytes, file names, or segment lists
+//! appear here: the caller records the chosen group and minted message-IDs
+//! in the DB posted-file record only.
+
 use crate::error::{Error, Result};
 use crate::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use crate::rng::{fill_alphabet, uniform_below, FillRandom};

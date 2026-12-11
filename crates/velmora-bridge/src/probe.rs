@@ -1,3 +1,41 @@
+//! Probes of providers whose strikes nothing else would clear.
+//!
+//! Only a good session clears a provider's strikes (`provider_health`).
+//! A provider that no caller picks keeps the strikes of an outage that
+//! ended long ago, and reads as unhealthy for good: the last read tier
+//! while the tiers above it serve every read, or a provider whose
+//! strikes keep it behind the others. A strike below the cooldown
+//! threshold never expires, and neither does the count of cooldowns in
+//! a row once the last one is over.
+//!
+//! The cron run asks such a provider itself, once in a while: one
+//! session, its login and, on a reader, one `STAT` of an id that does
+//! not exist (a `430` is an answer in order). The session's outcome is
+//! reported as any session's is ([`crate::fetch::report_health`]): a
+//! good one clears the strikes, a failed one is one more strike on the
+//! usual ladder of cooldowns.
+//!
+//! Which providers: enabled, a strike or a cooldown on record, not
+//! cooling now, and quiet for [`PROBE_QUIET_MS`]: no strike and no
+//! cooldown end in that time, so a provider whose cooldowns grew is
+//! asked by real work first once its cooldown is over. After a refused
+//! login the quiet time is [`LOGIN_REFUSED_QUIET_MS`], counted from the
+//! strike: every probe of a refused account is one more refused login on
+//! its record. That time is never shorter than the cooldown the strike
+//! started, and real work does not try a refused account before its
+//! cooldown ends either, so a probe may follow at once a cooldown that
+//! reached its cap of six hours. A probe
+//! takes a read slot as any read does (no slot, no probe), so the
+//! provider's connection and address limits hold.
+//!
+//! Load: the cron run looks once every [`PROBE_EVERY_MS`]
+//! ([`probe_tick`]), with one read of `provider_health` (one row per
+//! provider that ever failed) and one of the replay state. While every provider is healthy nothing
+//! is written. A probe writes its slot (taken and given back) and at
+//! most one health row; a provider that keeps failing is probed at most
+//! once per tick, and less often once its cooldowns grow past the
+//! interval.
+
 use futures_util::future::join_all;
 
 use crate::config::Maintenance;

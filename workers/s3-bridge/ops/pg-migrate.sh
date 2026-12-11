@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -eu
+# The connection file is parsed, not sourced. Only libpq's child environment
+# receives the credentials; neither shell expansion nor psql argv sees them.
 exec python3 -I - "$0" "$@" <<'PY'
 import argparse
 from collections import defaultdict
@@ -44,6 +46,10 @@ ERRORS = {
     '25P04': 'SQLSTATE 25P04: online migration exceeded the 3 s transaction budget',
     '57014': 'SQLSTATE 57014: an online migration statement exceeded the 3 s statement budget or was canceled',
 }
+# Declared engine difference (0003): these D1 per-row usage triggers are
+# PostgreSQL statement triggers. Each entry is the column list (KEEP_COLUMNS:
+# the D1 trigger's own) and the OLD and NEW transition table names. Every
+# other trigger must stay per-row and have no transition tables.
 KEEP_COLUMNS = object()
 STATEMENT_TRIGGERS = {
     'usage_extents_insert': ((), None, 'new_rows'),
@@ -281,6 +287,8 @@ def sql_tokens_with_spans(sql, *, ascii_only=True):
 
 
 def sql_tokens(sql):
+    # Read-only schema comparison also consumes historical SQLite metadata.
+    # It can contain non-ASCII comments and is never sent to psql.
     for token, _, _ in sql_tokens_with_spans(sql, ascii_only=False):
         yield token
 
@@ -412,6 +420,8 @@ def index_guard_position(tokens):
 
 
 def require_new_index(source, pos):
+    # For observed absence, never let a relation that appears after prepare
+    # turn CREATE INDEX into a silent no-op. Remove only IF NOT EXISTS.
     spans = list(sql_tokens_with_spans(source))
     return source[:spans[pos][1]] + source[spans[pos + 2][2]:]
 
@@ -419,6 +429,8 @@ def require_new_index(source, pos):
 def predicate(text):
     if not text:
         return None
+    # Hide quoted tokens before rewriting SQL syntax. A literal string that
+    # contains "::text" or "BETWEEN" is data, not a cast or comparison.
     quoted = []
     def hide(token):
         if token.startswith(("'", '"', "E'", "e'")):
@@ -659,6 +671,8 @@ def main():
     migrations, declarations = {}, {}
     post_cutover = {kind: set() for kind in ('tables', 'columns', 'indexes')}
     for version, (name, body) in files.items():
+        # Limit all numbered PostgreSQL files before parsing or reading any
+        # connection file. SQLite-only inputs never reach psql.
         # Only TAB, LF, and printable ASCII other than backslash. In
         # particular, CR can end a PostgreSQL line comment before LF.
         bad = re.search(rb'[\x00-\x08\x0b-\x1f\x7f-\xff\\]', body)
@@ -731,6 +745,7 @@ SET {scope}client_min_messages = error;
         messages = (sql,) if one_message else sql if concurrent else ()
         if concurrent:
             check_concurrent_arguments(messages, report)
+        # Linux rejects one argv string of 128 KiB or more (MAX_ARG_STRLEN, with its NUL).
         for message in messages:
             size = len(message.encode())
             if size >= PSQL_ARGUMENT_LIMIT:
@@ -756,11 +771,12 @@ SET {scope}client_min_messages = error;
             result = subprocess.run(command, **kwargs)
             if result.returncode == 0:
                 return result.stdout.strip()
+            # Do not forward libpq messages, SQL, or row contents from a live database.
             # The severity word comes from the server's locale even in SQLSTATE mode.
             states = re.findall(r':[^\S\n]+([0-9A-Z]{5})[^\S\n]*$', result.stderr, re.M)
             state = states[-1] if states else None
             if concurrent and state == 'VL020':
-                return 'already applied'
+                return 'already applied'  # Caller independently confirms the ledger row.
             if state in BUSY and busy:
                 raise Busy(state, result.stdout)
             if state in BUSY and retry and attempt < 5:
@@ -801,6 +817,8 @@ SET {scope}client_min_messages = error;
 
     def pending_index_snapshot(indexes):
         candidates = ', '.join(f'({i}, {pg_literal(index)}::pg_catalog.name)' for i, index in enumerate(indexes))
+        # Null = no relation by this name. An array with a null definition is
+        # still a relation (e.g. a table) and must not be treated as absence.
         return f'''(SELECT pg_catalog.jsonb_agg((SELECT pg_catalog.jsonb_build_array(c.oid,
                     CASE WHEN i.indisvalid AND i.indisready THEN pg_catalog.pg_get_indexdef(c.oid) END)
                   FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
@@ -821,6 +839,8 @@ SET {scope}client_min_messages = error;
                 report=report)
             observed = json.loads(raw_snapshot)
             if not isinstance(observed, list) or len(observed) != len(expected):
+                # The already-applied read-only fast path also lands here.
+                # The locked apply decision must confirm applied, not run DDL.
                 return 'true', [], (), ()
             commands = list(source_statements)
             reused, built = [], {}
@@ -839,6 +859,9 @@ SET {scope}client_min_messages = error;
                     return 'true', [], (), ()
         except ValueError:
             return 'true', [], (), ()
+        # Revalidate the same OIDs, raw deparse text, and absences after
+        # acquiring the migrator lock. Hex keeps catalog text out of the SQL
+        # grammar and the wrapper's dollar quote.
         raw = raw_snapshot.encode('utf-8').hex()
         expected_snapshot = f"pg_catalog.convert_from(pg_catalog.decode('{raw}', 'hex'), 'UTF8')"
         changed = f'{snapshot}::pg_catalog.text COLLATE pg_catalog."C" IS DISTINCT FROM {expected_snapshot}'
@@ -955,6 +978,8 @@ $$;
         record = (f"INSERT INTO {ledger} VALUES ('{version}', '{digest(body)}', "
                   "(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint);")
         if no_tx:
+            # Each statement gets a SQL-only -c in one psql session. W1 is
+            # released during CIC; the session migrator lock stays held.
             applied = f"EXISTS (SELECT FROM {ledger} WHERE version = '{version}')"
             for attempt in range(6):
                 if attempt:
@@ -972,6 +997,26 @@ $$;
                 prepare += index_fence(index_condition, 'VL021') + 'COMMIT;\n'
                 finish = (concurrent_tx + reuse_guard(reused, 'VL021', built=built) + check(bad_index, 'VL015')
                           + path_check + record + "\nCOMMIT;\nSELECT 'applied';\n")
+                # CREATE INDEX CONCURRENTLY waits out older transactions
+                # through lock waits: under the session's 3 s lock_timeout the
+                # build would fail and leave an INVALID index (VL015 on every
+                # retry). It takes only SHARE UPDATE EXCLUSIVE, which by itself
+                # blocks no reads or writes, so it waits up to 90 s per lock
+                # wait, and a timeout of the build itself is not retried. The
+                # bound is per index build: 90 s for the table lock and up to
+                # 90 s per wait phase for each long-lived non-app session, plus
+                # build time, and about 26 s of prepare retries per file. With
+                # only app sessions (transaction_timeout 30 s, PostgreSQL 17+) a
+                # build waits about 3 x 30 s. A caller's deadline covers every
+                # build applied in one invocation (the merge gate applies all
+                # pending versions of one PR in one 600 s run): land a migration
+                # with many concurrent builds in separate PRs, not just separate
+                # files. Several non-app sessions (an operator, kofra_ro)
+                # holding transactions for minutes can still push one build past
+                # it: end them before a migration merge. The ledger transaction sets its own timeouts (SET
+                # LOCAL), and the session is back at 3 s before it.
+                # The markers tell a lock timeout of the build itself (between
+                # them) from one of the 3 s prepare or finish waits.
                 messages = [prepare, "SET lock_timeout = '90s'", "SELECT 'velmora-building'"]
                 after = {n: (k, table, index) for k, (n, table, index) in enumerate(built)}
                 for n, statement in enumerate(source_statements):
@@ -1031,6 +1076,7 @@ $$;
             if version == '0001':
                 batch += guarded(f'INSERT INTO {usage_global}(id) VALUES (1), (2);')
             batch += reuse_guard(reused, 'VL022', online=True) + path_check + guarded(record)
+            # The lint cannot see a computed setting name, so commit only with the ledger row present.
             batch += check(f"NOT EXISTS (SELECT FROM {ledger} WHERE version = '{version}')", 'VL018')
             batch += (f"SELECT CASE WHEN {APPLY} THEN 'applied' ELSE 'already applied' END;\nCOMMIT;\n")
             output = run(batch, retry=True, report=name, one_message=True).splitlines()
@@ -1038,6 +1084,8 @@ $$;
                 die(f'{name}: no migration status returned')
             print(f'{name}: {output[-1]}', flush=True)
             continue
+        # Transactional offline/import stages keep the existing stdin runner.
+        # Only the runner's own text can contain psql metacommands.
         batch = migrator_session + begin
         batch += f'SELECT {ledger_exists} AS ledger_exists \\gset\n\\if :ledger_exists\n\\else\n'
         batch += ledger_sql + '\n\\endif\n' if version == '0001' else check('true', 'VL017') + '\\endif\n'

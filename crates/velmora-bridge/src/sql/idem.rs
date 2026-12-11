@@ -1,3 +1,12 @@
+//! Idempotency rows of capped opening calls ([`crate::idem`]).
+//!
+//! Every statement is a point lookup or write on the primary key, or a
+//! bounded range on `mgmt_idempotency_expires`.
+//!
+//! **One clock.** Every time this module writes or compares is the
+//! database's, read in the statement that uses it: the stamp of an apply,
+//! the expiry a lookup, a lost batch's re-read and a replacement test
+//! against, and the sweep's cutoff. The caller's clock decides nothing.
 //! On PostgreSQL it is `clock_timestamp()`, read when the statement runs,
 //! which is after the batch's W1 lock wait (taken before any statement).
 //! A comparison reads it in a scalar subquery: evaluated once, before the
@@ -57,6 +66,10 @@ const RESERVE_PG: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint
 const GUARD_MINE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
                           (SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = ?1 AND rid = ?2)";
 
+/// Refuses the batch while a replay of the recovery records is under way
+/// (the condition of `guard_no_replay`), through its own constraint: the
+/// batch then fails as `CatalogueClosed`, which carries the reason past
+/// the rollback, so no later read can see the replay already ended.
 pub(super) const GUARD_OPEN: &str = "INSERT INTO tx_closed(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
            OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
@@ -138,6 +151,10 @@ pub(super) async fn create_once<S: Sql>(
     ));
     stmts.push((GUARD_MINE, vec![text(&scope), text(&rid)]));
     stmts.extend(effect.0);
+    // A lost batch that finds no row was refused by its effect, unless the
+    // row that beat it expired (or was swept) in between. Running the same
+    // batch once more tells the two apart: it applies over the expired row,
+    // or its effect refuses it again. At most one more run, never a loop.
     if let Some(outcome) = run_once(c, once, stmts.clone()).await? {
         return Ok(outcome);
     }
@@ -165,6 +182,9 @@ async fn run_once<S: Sql>(
     }
 }
 
+/// The statements of [`crate::Catalog::create_bucket`], guarded so that a
+/// taken name refuses the batch instead of changing nothing: the insert
+/// must have inserted this very row.
 pub(super) fn bucket_effect<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Effect {
     let inserted = match c.sql.dialect() {
         crate::ports::Dialect::Sqlite => (GUARD_INSERTED, Vec::new()),

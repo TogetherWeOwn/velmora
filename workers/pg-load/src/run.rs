@@ -25,6 +25,7 @@ const MAX_SAMPLE_GAP_MS: u64 = 2 * SAMPLE_MS;
 const READ_SLOTS: usize = 3;
 const READ_TIMEOUT_MS: f64 = 20_000.0;
 const ARM_KEY: &str = "pg_load_fixture_v1";
+// Distinct from the measured production-style writer lock.
 const DRILL_EXCLUSIVE_LOCK: i64 = 7_413_000_318;
 
 #[allow(async_fn_in_trait)]
@@ -654,6 +655,8 @@ pub(crate) async fn reader_sees_claim(client: &Client, run_id: &str) -> Result<b
         .get(0))
 }
 
+/// Admits at most five writer calls, separate from the read probe and sampler.
+/// The two connectors must point at the same explicitly armed drill copy.
 pub async fn run<C: DrillConnect + Clone, R: Runtime>(
     writer: C,
     reader: C,

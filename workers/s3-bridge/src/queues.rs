@@ -1,3 +1,21 @@
+//! `impl JobSink` over Queues. A `Job` is sent as a JSON message. Post jobs
+//! go to a post queue (`POST_Q`, and `POST_Q2`, `POST_Q3`, ... where they
+//! are bound); verify, release, gc and recovery-copy jobs go to a verify
+//! queue (`VERIFY_Q`, `VERIFY_Q2`, ...). An extent's job always goes to
+//! the same queue of its kind ([`shard`]).
+//!
+//! Dev only: `DEV_DROP_NOTIFY_N` makes the first `n` `send` calls of the
+//! isolate fail without sending (a queue that refuses the notification),
+//! so the local acceptance run can prove that the handler leaves the
+//! outbox row unmarked and the next run of the cron dispatcher sends its
+//! job. (A notification lost after the queue took it is made up for only
+//! when its mark has aged, an hour or more: the native tests cover that
+//! with their own clock.) `send_many` is never dropped; the dispatcher
+//! must keep re-enqueueing extents through it so the re-drive itself is
+//! never lost.
+//! A restarted isolate re-arms the counter. Outside `ENVIRONMENT=dev` the
+//! variable is ignored.
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use std::time::Duration;
@@ -155,6 +173,13 @@ impl Shards {
     }
 }
 
+/// The queue of an extent among `queues` of one kind: the same one every
+/// time, and the extents spread evenly (FNV-1a over the id, then mixed).
+///
+/// Each queue has its own consumer, whose invocations share an isolate:
+/// one byte budget and one thread. More queues are more isolates at
+/// work. Which queue a job is in changes nothing else: a job only names
+/// an outbox row, and the lease on that row decides who works on it.
 fn shard(extent: &str, queues: usize) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in extent.bytes() {
@@ -232,6 +257,7 @@ const METRICS_TIMEOUT_MS: u64 = 5_000;
 fn oldest_of(count: Option<f64>, oldest_ms: Option<f64>) -> Oldest {
     match (count, oldest_ms) {
         (Some(0.0), _) => Oldest::Empty,
+        // Under 2^53: an exact integer.
         (Some(n), Some(ms))
             if n.is_finite() && n > 0.0 && (1.0..9_007_199_254_740_992.0).contains(&ms) =>
         {
@@ -318,6 +344,10 @@ impl JobSink for QueueSink {
             .map_err(send_err)
     }
 
+    /// One batch per queue, every queue tried. An `Err` may come with
+    /// sent batches; the
+    /// dispatcher re-drives from the outbox and a duplicate job only finds
+    /// its lease taken.
     async fn send_many(&self, jobs: &[Job]) -> Result<()> {
         if jobs.len() > MAX_BATCH {
             return Err(BridgeError::Queue(format!("batch above {MAX_BATCH} jobs")));

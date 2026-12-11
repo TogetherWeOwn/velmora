@@ -1,3 +1,13 @@
+//! Outbox leases with fencing tokens, article plans, verification and release (catalogue lane B).
+//!
+//! `claim` bumps `outbox.lease_token` and hands it out in a [`Lease`].
+//! Every later write names the row by extent, generation, stage **and**
+//! token, so it changes nothing once the row was cancelled, advanced or
+//! claimed by someone else. Giving a lease up (`advance`, `fail`, `defer`,
+//! `finish_release`) bumps the token as well: a released lease is dead.
+//! Writes that touch more than one table are batches with that predicate
+//! as their `tx_guard`.
+
 use core::fmt::Write as _;
 
 use super::uploads::{int, ms, text, Cols, Stmt};
@@ -12,6 +22,14 @@ use crate::types::{
 };
 
 const LEASE_MS: i64 = LEASE_SECS as i64 * 1000;
+
+// `outbox.updated_at` is the time of the row's last lease transition
+// (claim, advance, fail, defer, done, cancel). `renew` and `set_cursor`
+// leave it alone, so under a held lease it is the claim time. The release
+// guard does not tell this job's verifications from older ones by it: two
+// claims can fall in one millisecond. Each row carries the token of the
+// lease it was recorded under (`verifications.lease_token`), and the
+// guard counts those of the token that releases.
 
 macro_rules! held {
     () => {
@@ -43,6 +61,9 @@ macro_rules! latest {
     };
 }
 
+/// The articles a row found: read back and matching for a `body` row,
+/// present for a `stat` row. A `stat` row keeps `articles_ok` at 0, so a
+/// reader from before `kind` never takes it for a read-back.
 macro_rules! tally {
     () => {
         "(CASE v.kind WHEN 'stat' THEN v.articles_present ELSE v.articles_ok END)"
@@ -55,6 +76,16 @@ macro_rules! total {
     };
 }
 
+/// Whether that row is a complete pass of its kind for the current plan:
+/// of every article of it, the parity articles included ([`total`]). A
+/// pass that left them out is not one.
+///
+/// A pass is bound to the plan revision and to this number, not to the
+/// addendum itself. That holds because the addendum of a plan never
+/// changes once it is stored. Code that writes another addendum on an
+/// extent that has one must delete the extent's `verifications` in the
+/// same batch (or bind the passes to the revision of the addendum):
+/// otherwise a pass over other parity articles would count for these.
 macro_rules! counts {
     () => {
         concat!(
@@ -67,6 +98,18 @@ macro_rules! counts {
     };
 }
 
+/// Whether the last check of the bytes on the backbone of row `v`
+/// failed, for the current plan of extent `e`: a full read (`body` row)
+/// that is not a complete pass, or a size check that found an article of
+/// the wrong size (`mode = 'size'`, `corrupt`), with no full read after
+/// it. A `STAT` answer, or a later size that fits, says nothing about
+/// bytes that were found missing or wrong, so such a backbone holds no
+/// copy until it is read in full again.
+///
+/// A full read of fewer articles than the plan has ([`total`]) is not a
+/// complete pass either, whatever it found: a version from before
+/// parity reads the data articles alone, and such a read says nothing
+/// of a parity article that an earlier read found missing or wrong.
 macro_rules! body_failed {
     () => {
         concat!(
@@ -87,6 +130,15 @@ macro_rules! body_failed {
     };
 }
 
+/// A row that is evidence for the release of extent `?1` at `?6`: the one
+/// that speaks for a backbone in the list `?7`, a complete pass, recorded
+/// under the claim of lease token `?4` (the guard checks that the lease
+/// holds the outbox row), on a backbone whose last full read did not fail
+/// ([`body_failed`]). The token, not the time, names the claim: a claim
+/// made in the millisecond an earlier one recorded a pass and gave the
+/// row up would count that pass by its time. The claim time only bounds
+/// the range of the key that is read: the job that holds the claim stamps
+/// its rows after it.
 macro_rules! fresh_pass {
     ($backbones:literal) => {
         concat!(
@@ -104,6 +156,11 @@ macro_rules! fresh_pass {
     };
 }
 
+/// The full check on record for a backbone: row `b` is a complete `body`
+/// pass of the current plan of its extent `e`, and no later check of that
+/// backbone for that plan was another `body` or failed. So there is at
+/// most one per backbone, a later `stat` pass leaves it standing, and a
+/// plan that changed has none until it is read in full again.
 macro_rules! body_on_record {
     () => {
         concat!(
@@ -214,6 +271,15 @@ pub(super) async fn renew_all<S: Sql>(
     ))
 }
 
+/// Moves the row to `to` and gives the lease up. Attempts and cursor
+/// restart: they are per stage.
+///
+/// The caller sends the job of a stage that has work (`post`, `verify`,
+/// `release`) itself, so the same write marks the row as sent for its
+/// new due time (`sent_at = next_at`, see [`due`]); the caller takes the
+/// mark back if that send fails ([`unmark_sent`]). The mark is the due
+/// time and not the time of the send, because a mark older than the due
+/// time is outdated. A row that moves to an end stage keeps no mark.
 pub(super) async fn advance<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -276,6 +342,8 @@ pub(super) async fn job_extent<S: Sql>(
     extent: &ExtentId,
     generation: &GenerationId,
 ) -> Result<Option<JobExtent>> {
+    // The extent is in service while any live generation references it,
+    // not only the one it was written for (which the outbox row names).
     let sql = JOB_EXTENT;
     let rows = c
         .sql
@@ -325,6 +393,11 @@ pub(super) async fn job_extent<S: Sql>(
     }))
 }
 
+/// The plan of `extent`: its packed plan when it has one
+/// (`extents.plan`), else its rows in `articles`. One statement reads
+/// both, the packed plan first, and the parity addendum with it
+/// (`extents.parity`). The addendum is handed out as it is stored: one
+/// that cannot be read does not fail the read of the plan.
 pub(super) async fn stored_plan<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -377,6 +450,10 @@ pub(super) async fn stored_plan<S: Sql>(
     })
 }
 
+/// Stores the plan unless the extent already has one, then returns what
+/// is stored. The whole plan is one batch keyed on `extents.article_count`
+/// being unset, so a plan is never partial and the first one wins; the
+/// caller posts only the returned rows. `None` = fenced.
 pub(super) async fn plan_articles<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -409,6 +486,7 @@ pub(super) async fn plan_articles<S: Sql>(
             ],
         ));
     }
+    // Last: the inserts above key on the count still being unset.
     stmts.push((
         FINISH_UNPACKED_PLAN,
         vec![text(l.extent.as_str()), int(rows.len())?],
@@ -419,6 +497,19 @@ pub(super) async fn plan_articles<S: Sql>(
     Ok(Some(stored_plan(c, &l.extent).await?.rows))
 }
 
+/// [`plan_articles`] for a packed plan: the plan is one value on the
+/// extent's row, stored unless the extent already has a plan (packed or
+/// in rows). Returns what is stored; `None` = fenced.
+///
+/// `plan` must expand to a plan of the leased extent, whose ciphertext
+/// has `cipher_size` bytes: a value that does not is refused before
+/// anything is written.
+///
+/// `parity` is the plan's parity addendum, stored by the same statement
+/// as the plan: an extent never has one without the other being the plan
+/// it was made for, and a plan that lost to an earlier one leaves its
+/// addendum unwritten with it. It must expand beside `plan`, or nothing
+/// is written.
 pub(super) async fn plan_packed<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -437,6 +528,13 @@ pub(super) async fn plan_packed<S: Sql>(
     let stmts: Vec<Stmt> = vec![
         (held_guard!(), lease_params(l, [])?),
         (
+            // The addendum is written once, with the plan, on an extent
+            // that has neither (`article_count IS NULL`), so no pass on
+            // record can be of another addendum. A statement that
+            // rewrites the addendum of an extent must delete that
+            // extent's `verifications` in the same batch: a pass is
+            // bound to `plan_rev` and the article total only
+            // (`counts!`).
             STORE_PACKED_PLAN,
             vec![
                 text(l.extent.as_str()),
@@ -466,6 +564,16 @@ pub(super) async fn mark_posted<S: Sql>(
     fenced(c, sql, l, extra).await
 }
 
+/// Marks every listed article posted, or none: the batch is led by the
+/// lease guard, so a stale lease writes nothing.
+///
+/// A packed plan is posted as a whole: its extent is stamped when the
+/// call lists every article of the plan, the parity articles of its
+/// addendum included (`extents.parity_count` of them, `idx` from
+/// `article_count` on). A call that lists fewer writes
+/// nothing at all and is an error ([`ERR_PARTIAL_PLAN`]): a plan is
+/// never taken for posted when its stamp was not written, and a caller
+/// that holds its lease never hears that it lost it.
 pub(super) async fn mark_posted_many<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -508,6 +616,8 @@ pub(super) async fn mark_posted_many<S: Sql>(
             .pick(MARK_PACKED_POSTED, MARK_PACKED_POSTED_PG),
         vec![text(l.extent.as_str()), ms(now), text(&idx_list(&listed))],
     ));
+    // A packed plan that the call did not mark is not posted: nothing
+    // is written.
     stmts.push((GUARD_POSTED_PLAN, vec![text(l.extent.as_str())]));
     if fenced_batch(c, stmts).await? {
         return Ok(true);
@@ -533,6 +643,9 @@ fn idx_list(idxs: &[u32]) -> String {
     out
 }
 
+/// Stamps every listed article as posted again at `now`, or none: the
+/// batch is led by the lease guard. A stamp never moves back. A packed
+/// plan has one stamp for all its articles, on its extent.
 pub(super) async fn mark_reposted_many<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -565,6 +678,14 @@ async fn renew_check<S: Sql>(c: &SqlCatalog<S>, l: &Lease) -> Result<bool> {
     Ok(!c.sql.query(sql, &lease_params(l, [])?).await?.is_empty())
 }
 
+/// Appends one verification result under the lease, with its token; a
+/// full `body` pass of the current plan also moves
+/// `extents.last_verified_at` forward. A `stat` pass does not: nothing
+/// was read.
+///
+/// [`VerifyRecord::Kept`]: the lease holds, but a row of the backbone at
+/// the same millisecond stays, as the rule below has it. Its count of
+/// changed rows says so (0); no time is compared to find it out.
 pub(super) async fn record_verification<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -590,7 +711,19 @@ pub(super) async fn record_verification<S: Sql>(
     ];
     let stmts = vec![
         (held_guard!(), lease_params(l, [])?),
-        (WRITE_VERIFICATION, row),
+        (
+            // Two results for one backbone in the same millisecond: a
+            // failure is never replaced, so the pair cannot count as a
+            // pass, and the kind is that of the result that stays. A
+            // `stat` pass never replaces a `body` pass: the row is the
+            // full check on record, which a release needs, and the
+            // `body` pass says all the `stat` pass would. The tally of a
+            // `STAT` goes to `articles_present` (see `tally!`). A row
+            // that is replaced takes the claim of the result that
+            // replaces it; one that stays keeps its own.
+            WRITE_VERIFICATION,
+            row,
+        ),
         (
             STAMP_LAST_BODY_VERIFY,
             vec![
@@ -620,6 +753,11 @@ pub(super) fn kind_of(r: &mut Cols) -> Result<VerifyKind> {
         .ok_or_else(|| BridgeError::Sql("unknown verification kind".into()))
 }
 
+/// Latest row per backbone for the extent's current plan. `counts` is true
+/// only for a complete pass of the row's `kind` (`ok`, `articles_ok =
+/// articles_total` = every article of the plan, parity included): a
+/// newer failure hides an older pass, a newer `stat` pass hides an older
+/// `body` pass, and two providers on one backbone are one row.
 pub(super) async fn backbone_status<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -644,6 +782,14 @@ pub(super) async fn backbone_status<S: Sql>(
     Ok(out)
 }
 
+/// The last check of the bytes per backbone, for the current plan:
+/// - its latest `body` row, pass or failure. `counts` is true where that
+///   row is the full check on record ([`body_on_record`]);
+/// - its latest size check that found an article of the wrong size, if
+///   no full read came after it (kind `Size`, never `counts`).
+///
+/// A row here that is not a complete pass means the backbone holds no
+/// copy until it is read in full again ([`body_failed`]).
 pub(super) async fn body_checks<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -668,6 +814,44 @@ pub(super) async fn body_checks<S: Sql>(
     Ok(out)
 }
 
+/// Authorizes unpinning the safety copy (it becomes evictable). One batch whose guard requires:
+/// the release lease still holds, a live generation references the extent, the copy is
+/// `held` (or `releasing`, when re-driven), and the release rule holds:
+/// - at least `required` of the `counting` backbones have a complete pass
+///   recorded under this claim (between the claim time and `now`); a
+///   `stat` pass is enough here, except on a backbone whose last full
+///   read failed ([`body_failed`]), which holds no copy;
+/// - at least one of those backbones also has the full check on record
+///   ([`body_on_record`]): a complete `body` pass of the current plan,
+///   from verify or from this claim, that no later check has cancelled.
+///
+/// So `stat` passes release nothing for a plan that was never read in
+/// full, nor when the backbone that was read in full no longer answers
+/// for every article. A pass on a backbone outside `counting` is not
+/// looked at. The lease must also be unexpired: an expired lease may
+/// be taken over at any moment. Anything else is `Lost`.
+///
+/// `light` is `None` for the guard above, and `Some(need_full)` for the
+/// light check. With `Some(false)` (an extent outside the sample) the
+/// second point is left out: the first one, the lease and the rest of
+/// the guard are the same.
+///
+/// Under the light check the escalations count too (`verify_escalations`,
+/// those that had not ended when the extent was stored): a pass on a
+/// backbone under full reads counts only with the full check on record
+/// for that backbone, and with any backbone of `counting` under full
+/// reads the second point holds whatever `need_full` says. They are
+/// read in the guard, so one raised after the job read them is not
+/// missed.
+///
+/// `whole` is false for a release job: the copy becomes `releasing`,
+/// and [`finish_release`] is the last step. With `whole` the lease is
+/// that of the verify job that releases what it has just checked
+/// ([`crate::ports::Catalog::release_at_verify`]): the same guard over
+/// the claim of that lease, then the last step in the same batch. The
+/// copy goes from `held` to `released` and the row from `verify` to
+/// `done` together or not at all, so no copy is left `releasing` under
+/// a row in `verify`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn begin_release<S: Sql>(
     c: &SqlCatalog<S>,
@@ -693,6 +877,9 @@ pub(super) async fn begin_release<S: Sql>(
     }
     let labels =
         serde_json::to_string(counting).map_err(|_| BridgeError::Invalid("backbone labels"))?;
+    // The release-stage guard still accepts `releasing`; the job
+    // reopens an interrupted decision before it checks again. The
+    // verify-stage batch never takes a copy unless it is `held`.
     let guard = match whole {
         false => c
             .sql
@@ -708,6 +895,9 @@ pub(super) async fn begin_release<S: Sql>(
             START_SAFETY_RELEASE,
             vec![text(l.extent.as_str()), text(evidence_json)],
         ),
+        // The mark and the write of [`finish_release`] as one: the row
+        // ends as the two steps of a release job leave it, but for the
+        // fence, which moves once for the one change of state.
         true => (
             COMPLETE_SAFETY_RELEASE,
             vec![text(l.extent.as_str()), text(evidence_json), ms(now)],
@@ -730,6 +920,10 @@ pub(super) async fn begin_release<S: Sql>(
         mark,
     ];
     if whole {
+        // The row as the move to the release stage and then
+        // [`finish_release`] leave it: nothing of the verify rounds (the
+        // resume point, the last error) stays on a row that is done.
+        // Last: after this the lease no longer holds.
         let done = ADVANCE_RELEASE_AT_VERIFY;
         stmts.push((done, lease_params(l, [ms(now)])?));
     }
@@ -800,6 +994,16 @@ pub(super) async fn verify_escalations<S: Sql>(
     Ok(out)
 }
 
+/// `releasing` → `released`, row done. The safety copy stays in R2: from
+/// here on it is evictable, and counted as such. A never-read extent
+/// starts its eviction order at its upload time.
+///
+/// The guard does not look at the decision again: this is the last step
+/// of the job whose `begin_release` was applied, under the same lease.
+/// Whatever takes that decision's ground away (a replay that writes
+/// another addendum) ends the lease in its own batch, and a job that
+/// finds the extent `releasing` withdraws the decision first
+/// ([`reopen_release`]).
 pub(super) async fn finish_release<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -813,11 +1017,15 @@ pub(super) async fn finish_release<S: Sql>(
             FINISH_SAFETY_RELEASE,
             vec![text(l.extent.as_str()), ms(now)],
         ),
+        // Last: after this the lease no longer holds.
         (done, lease_params(l, [ms(now)])?),
     ];
     fenced_batch(c, stmts).await
 }
 
+/// See [`crate::ports::Catalog::reopen_release`]. `releasing` → `held`
+/// under the release lease, which is kept. Both states pin the safety
+/// copy, so nothing becomes evictable and no counter moves.
 pub(super) async fn reopen_release<S: Sql>(
     c: &SqlCatalog<S>,
     l: &Lease,
@@ -1011,6 +1219,16 @@ pub(super) async fn redrive_underverified<S: Sql>(
     Ok(moved.len() as u64)
 }
 
+/// Re-arms cancelled obligations of extents that a live generation
+/// references. Current code never leaves one: it cancels a posting only
+/// with the extent's last reference. A Worker from before extent
+/// references can, after a rollback: it knows an extent by the generation
+/// it was first written for alone, and the schema stops it only while
+/// that generation is live. The row restarts at the stage its safety copy
+/// is at: `post` while held, `release` when a release was begun and not
+/// finished, `done` otherwise. One call looks at the next `limit` outbox
+/// rows, in a rotation over all of them, so its cost does not grow with
+/// the table.
 pub(super) async fn revive_referenced<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
@@ -1053,6 +1271,15 @@ pub(super) async fn revive_referenced<S: Sql>(
 
 const PACK_CHUNK: usize = 25;
 
+/// See [`crate::ports::Catalog::pack_plans`].
+///
+/// The packed plan is made here from the rows as they were read, and the
+/// write that stores it checks that they still are what was read: an
+/// article plan never changes, so that is the extent having no packed
+/// plan yet, the same size and article count, and every article posted.
+/// The stamps are taken from the rows inside the write, so one that a
+/// repost sets meanwhile is not lost. A plan whose articles were posted
+/// at a time nobody knows (rows of a replay) is packed as posted at 0.
 pub(super) async fn pack_plans<S: Sql>(c: &SqlCatalog<S>, limit: u32) -> Result<PackReport> {
     let after = c
         .sql
@@ -1391,6 +1618,9 @@ const PACK_CURSOR: &str = "SELECT v FROM scan_cursors WHERE k = 'pack'";
 const PACK_WINDOW: &str = "SELECT extent_id FROM articles WHERE extent_id > ?1 AND idx = 0 \
              ORDER BY extent_id LIMIT ?2";
 
+// A plan is posted as a whole: its post time is the newest of its rows',
+// or `?5` (POSTED_AT_UNKNOWN: posted, at a time nobody knows) if any row
+// has none, so packing never makes an unknown age known.
 const STORE_PACKED_FROM_ROWS: &str = "UPDATE extents SET plan = ?2, \
                        posted_at = CASE WHEN EXISTS (SELECT 1 FROM articles \
                                               WHERE extent_id = ?1 AND posted_at IS NULL) \

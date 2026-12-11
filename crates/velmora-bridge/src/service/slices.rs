@@ -1,3 +1,12 @@
+//! A request body stored as slices: each slice is sealed as its own
+//! extent and put into `SAFETY` while the rest of the body is still on
+//! the wire. Only one slice of plaintext and one of ciphertext are held
+//! at a time, whatever the length of the body.
+//!
+//! Nothing here publishes: the caller recorded the extent ids before the
+//! first put and decides after `validator.finish()` what becomes of the
+//! slices.
+
 use futures_util::StreamExt;
 use velmora::rng::FillRandom;
 use velmora_s3_proto::{ErrorCode, UploadValidator};
@@ -9,6 +18,9 @@ use crate::metrics::Fault;
 use crate::ports::{BlobMeta, BlobStore};
 use crate::types::{Body, BucketId, ExtentId};
 
+/// Most encoded bytes handed to the validator at once. What it decodes
+/// from them is at most as long, so the buffer below never holds more
+/// than one slice and one piece.
 const PIECE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,12 +58,24 @@ pub(super) struct SliceSink<'a, B: BlobStore, R: FillRandom> {
     pub(super) rng: &'a mut R,
 }
 
+/// Puts of one slice before the write fails. A put is safe to send
+/// again: the key is the slice's own, and every attempt carries the same
+/// bytes.
 const PUT_ATTEMPTS: usize = 3;
 
 const REPLAY_CAP: usize = 128;
 
+/// Randomness that can be drawn a second time. `put` takes the
+/// ciphertext, so a put that is sent again needs the slice sealed
+/// again, and it must come out byte for byte the same: an earlier
+/// attempt whose answer was lost may still land, before or after the
+/// later one, and the extent row must describe whichever is stored.
 struct Replay<'a, R: FillRandom> {
     rng: &'a mut R,
+    /// What the first seal drew: a file key among it. It is allocated
+    /// once with room for `REPLAY_CAP` bytes and never grows: a buffer
+    /// that grows is copied to a new place, and the old place is freed
+    /// with the key still in it.
     drawn: Vec<u8>,
     at: usize,
 }
@@ -73,6 +97,8 @@ impl<R: FillRandom> FillRandom for Replay<'_, R> {
         let (old, new) = dest.split_at_mut(n);
         old.copy_from_slice(&have[..n]);
         if !new.is_empty() {
+            // Refused before a byte is drawn: the buffer stays where
+            // it is.
             if self.drawn.len() + new.len() > REPLAY_CAP {
                 return Err(velmora::Error::Bounds {
                     bound: "randomness of one seal",
@@ -138,6 +164,13 @@ impl<B: BlobStore, R: FillRandom> SliceSink<'_, B, R> {
     }
 }
 
+/// Reads the body through `validator` and stores it as `sink.ids.len()`
+/// slices. The lengths are checked as in [`crate::ingress::read_upload`]:
+/// with `Content-Length` the stream carries exactly that many bytes. The
+/// caller still calls `validator.finish()`, and must treat every stored
+/// slice as unpublished until it has.
+///
+/// `charge` covers one slice of plaintext and one of ciphertext.
 pub(super) async fn store_slices<B: BlobStore, R: FillRandom>(
     mut sink: SliceSink<'_, B, R>,
     body: Body,

@@ -1,7 +1,28 @@
+//! `impl NntpConnector` over `velmora::transports::WorkerTransport`.
+//!
+//! TLS policy (fail closed, checked before any socket opens):
+//! - A TLS provider passes the engine's pinned policy
+//!   (`velmora::pinned_transport`: TLS, port 119 or 563) and is opened with
+//!   `WorkerTransport::connect_pinned`.
 //! - A plaintext provider is accepted only on a loopback host: the local
 //!   fake server under `wrangler dev`. `BridgeConfig` already refuses
 //!   `tls: false` outside `ENVIRONMENT=dev`, and the deployed runtime cannot
 //!   reach loopback.
+//!
+//! A provider with several host names (`hosts`) is connected through
+//! `velmora_bridge::hosts::HostPicker`: the fastest endpoint by a TLS and
+//! greeting probe, kept per isolate, with fallback to the others. The TLS
+//! policy is checked for every endpoint before any socket opens.
+//!
+//! A provider with `proxies` is reached through them only ([`open_routed`]):
+//! each in order, TLS to the provider inside the proxied connection. When
+//! none can be used the connect fails as a proxy failure. No direct
+//! socket is ever opened for such a provider.
+//!
+//! Sessions read at most 1 MiB per article body. Policy refusals and
+//! socket-open failures are class-only (no host or credential). Later
+//! session errors are the engine's own: their `Debug` redacts auth reply
+//! text, but `Display` may carry a runtime I/O message or a server reply.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -32,6 +53,11 @@ type Socket = routed::Socket;
 #[cfg(not(target_arch = "wasm32"))]
 type Socket = native::NoSocket;
 
+/// The port's bound on one whole call. The per-operation timeout alone
+/// does not give it: a POST is several operations, each of which may
+/// take almost [`OP_TIMEOUT`]. A call that runs out of time is dropped,
+/// which poisons its session, and ends as a timed-out transport error:
+/// the caller reconnects and looks the article up before sending again.
 async fn within_call<T>(secs: u32, call: impl Future<Output = Result<T>>) -> Result<T> {
     within(after(secs), call).await
 }
@@ -174,6 +200,9 @@ impl WorkerConnector {
 }
 
 impl WorkerConnector {
+    /// `connect`, and which endpoint it got. A provider with several
+    /// endpoints logs the pick when this connect probed or fell back: the
+    /// endpoint's index, never its name.
     pub async fn connect_traced(
         &self,
         provider: &ProviderConfig,
@@ -204,6 +233,9 @@ fn log_pick(provider: &str, picked: &Picked) {
 #[cfg(not(target_arch = "wasm32"))]
 fn log_pick(_provider: &str, _picked: &Picked) {}
 
+/// One line for a proxy that was found unusable: the provider's id, the
+/// proxy's place in its `proxies` (from 0) and the outcome. Never the
+/// proxy's host or login.
 #[cfg(target_arch = "wasm32")]
 fn log_proxy(provider: &str, index: usize, outcome: &str) {
     worker::console_log!("nntp proxy provider={provider} index={index} outcome={outcome}");
@@ -383,6 +415,8 @@ trait Net {
 
     fn now_ms(&self) -> i64;
 
+    /// The proxy at `index` of the configured list was found unusable,
+    /// and why. For the log, which names no proxy host and no login.
     fn note(&self, index: usize, outcome: &'static str);
 }
 

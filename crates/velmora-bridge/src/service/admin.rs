@@ -1,3 +1,61 @@
+//! `/_admin/*` routes and S3 CreateBucket.
+//!
+//! Every route checks the admin bearer token first, in constant time, so
+//! an unauthenticated caller learns nothing about which routes exist.
+//! Every answer, an error too, carries `cache-control: no-store`.
+//!
+//! | Route | Answer |
+//! |---|---|
+//! | `POST /_admin/buckets` `{name, disposable}` | `200` (a non-disposable bucket only with `"disposable": false`; `403` for one if `REAL_DATA_READY` is unset); `409` name taken |
+//! | `POST /_admin/keys` `{buckets, perm[, kind]}` | `200` with the secret, once. `kind` is `s3` (default) or `app_password`: a key pair for the WebDAV entry point only (`crate::entry`); `409` `CrossOwnerGrantRefused` for a bucket of another owner |
+//! | `GET /_admin/keys[?after=<id>]` | `200`: ids, kind, status, created time and grants, never a secret; `next` while more follow |
+//! | `POST /_admin/keys/<access_key_id>/grants` `{bucket, perm}` | `200` `{access_key_id, bucket, perm}`, widening (`ro` to `rw`) or repeating an earlier grant on that bucket; `409` `GrantNarrowingRefused` for `rw` to `ro`; `409` `CrossOwnerGrantRefused` when the bucket's owner is not the key's principal; `404` unknown key or bucket; `400` bad `perm` |
+//! | `DELETE /_admin/keys/<access_key_id>` | `204` revoked; `404` unknown (so a second call is `404`) |
+//! | `DELETE /_admin/keys/<access_key_id>/grants` | `405`: grants are not removed one by one |
+//! | `POST /_admin/ops-tenant` (with the tenancy catalogue) | `201` to create the fixed monitoring tenant, `200` to return the same active tenant; `400` for a query or body, `405` for a different method, `409` for an inactive tenant, `503` during maintenance or an unfinished restore or if the catalogue is behind its rollback stamp |
+//! | `POST /_admin/tenants/<t>/assign` `{buckets, keys, drop_other_grants}` (with the tenancy catalogue) | `200` `{tenant, buckets, keys, drop_other_grants}`: the buckets and keys belong to `<t>` (a tenant id, or `admin`), and no grant crosses owners; the same answer, with no further change, when they already did. `404` `NoSuchTenant`, `NoSuchBucket`, `NoSuchAccessKey`; `409` `TenantNotActive`; `409` `CrossOwnerGrantRefused` (with the `grants`) when a key that moves holds a grant on a bucket of another owner that stays, unless `drop_other_grants` removes it; `400` bad body or bucket name; `503` `SlowDown` (send it again); `503` `ServiceUnavailable` while the catalogue is behind its rollback stamp |
+//! | `GET /_admin/objects/<bucket>/<key>` | `200` per-extent state |
+//! | `POST /_admin/evict/<bucket>/<key>[?include_safety=1]` | `200` (a copy the last-copy rule keeps is counted in `cache_kept`); `403` for `include_safety` on a non-disposable bucket; `503` `EvictionPaused` while `EVICTION=paused` |
+//! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
+//! | `GET /_admin/status` | `200` |
+//! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
+//! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
+//!
+//! Secrets: the access key secret exists in the `POST /_admin/keys`
+//! response body and nowhere else. No error body carries request data,
+//! key material or backend error text.
+//!
+//! Revocation: `DELETE /_admin/keys/<id>` first stores the recovery
+//! record `m/rk/<id>` in `SAFETY`, then deletes the key row (and with it
+//! the wrapped secret) and its grants in one batch. Every request looks
+//! the key up in the catalogue, so the next one, presigned or not, finds
+//! no key. A catalogue export made before the revocation still holds the
+//! row: the first step of a restore (`since_ms`) deletes every key that
+//! has a revocation record before it replays anything; until then, under
+//! `MAINTENANCE=restore`, authentication checks the record itself
+//! (`service::common`). Revocation is
+//! accepted under maintenance and during a replay, which never touch
+//! keys.
+//!
+//! Grants: `POST /_admin/keys/<id>/grants` lets a client that holds one
+//! key and creates buckets grant that key on a new bucket. The write is
+//! one statement that stores the grant only while the key row and the
+//! bucket row both exist, so a revocation or a bucket deletion that
+//! commits around it never leaves an orphaned grant. A grant is never
+//! narrowed (`rw` to `ro` answers `409`): the only reduction of a key's
+//! access is revocation, which has a recovery record and so survives a
+//! restore, where a narrowed grant would silently be wide again. A grant
+//! never crosses owners (`409`): the same statement stores it only while
+//! the bucket's owner is the key's principal; the S3 path refuses a grant
+//! across owners anyway (`service::common::owned_by`). Grants,
+//! like keys, are catalogue rows only, never recovery records: a
+//! catalogue restored from an export older than a grant does not have
+//! it (as it does not have a key minted after the export), a widening
+//! (`ro` to `rw`) made after the export is lost the same way, and a
+//! replay brings neither back.
+
 use std::rc::Rc;
 
 use futures_util::future::{select, Either};
@@ -84,6 +142,8 @@ fn busy() -> S3Response {
     fail(503, "SlowDown", "Busy; retry shortly.")
 }
 
+/// A backend failure, as its class only: the text of a database or
+/// provider error can carry data.
 fn internal(e: &BridgeError) -> S3Response {
     let class = match e {
         BridgeError::Sql(_) | BridgeError::GuardFailed => "catalog",
@@ -125,6 +185,7 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Reads a small JSON body, charged to the byte budget before the read.
 async fn read_json<C, B, N, J, K, T, D>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
@@ -338,6 +399,7 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
         "/keys" if get => list_keys(bridge, &req.raw_target).await,
         "/pack-plans" if post => {
             mutable(bridge).await?;
+            // Not before every Worker reads a packed plan.
             if !bridge.cfg.packed_plans {
                 return Err(fail(
                     409,
@@ -363,6 +425,8 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
                 ));
             }
             let body: RestoreBody = read_json(bridge, req).await?;
+            // Check the bound catalogue before replay can revoke any keys
+            // or move its cursor, including when resuming a prior replay.
             if bridge
                 .catalog
                 .restore_import_incomplete()
@@ -599,6 +663,9 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     };
     let (cursor, ended) = match (body.cursor, body.since_ms) {
         (Some(cursor), None) if body.margin_ms.is_none() => {
+            // The catalogue knows how far the replay has come. A cursor
+            // that is ahead of it (made up, or of another restore
+            // point) would end the replay with records left out.
             let progress = bridge
                 .catalog
                 .restore_progress(crate::types::UnixMs(cursor.run_ms))
@@ -620,7 +687,11 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                 return Err(bad());
             }
             let from = crate::types::UnixMs(since.saturating_sub(margin).max(0));
+            // Before anything else: the catalogue may come from an
+            // export that still holds keys revoked since.
             forget_revoked_keys(bridge).await.or_internal()?;
+            // From here until the last step, the catalogue refuses
+            // writes, whatever MAINTENANCE says.
             let run = bridge
                 .catalog
                 .restore_begin(from, bridge.clock.now())
@@ -655,6 +726,20 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         )
     };
     if ended {
+        // A cursor of a replay that has ended publishes nothing and
+        // writes nothing: the catalogue no longer refuses writes or
+        // orphan claims for it (`guard_no_replay`), and a manifest or
+        // tombstone step would publish beside them. Its `restore_state`
+        // row stays as the end left it. The held-extent check only
+        // reads, so the last call sent again still reports what is
+        // missing; its `next` is not recorded, and a page past what the
+        // replay reached is refused by `follows` when it is sent. A
+        // replay that another call ends after the read above is still
+        // covered: claims wait out `ORPHAN_GRACE_MS` after any replay
+        // ends, in the batch that claims.
+        //
+        // First, as at the end of a replay: if the catalogue was rolled
+        // back since, that replay does not cover it.
         bridge
             .stamp_level(run)
             .await
@@ -676,6 +761,8 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         Ok(report) => report,
         Err(BridgeError::Invalid(why)) if matches!(crate::replay::ERR_NO_TENANT_STATE, BridgeError::Invalid(w) if w == why) =>
         {
+            // Nothing is recorded: the replay goes on on a build that
+            // replays the tenant state.
             return Err(fail(
                 409,
                 "OperationAborted",
@@ -685,6 +772,8 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         Err(e) => return Err(internal(&e)),
     };
     if !report.tenant_conflicts.is_empty() {
+        // No progress is recorded: the replay stays unfinished, and the
+        // catalogue closed, until the catalogue is put right.
         return Err(json_response(
             409,
             &json!({
@@ -695,17 +784,27 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         ));
     }
     match &report.next {
+        // Recorded before the caller gets it: the next call may start
+        // from here and no further.
         Some(next) => bridge
             .catalog
             .restore_advance(run, &next.mark())
             .await
             .or_internal()?,
+        // Only the replay that is recorded as under way is ended: the
+        // last step of an older cursor must not open the catalogue for
+        // writes while a replay that was started after it still runs.
         None => {
+            // Not if the catalogue is behind a stamp that was raised
+            // after this replay started: it was rolled back since, and
+            // this replay does not hold what was written before that.
             let (stamp, seen) = bridge
                 .stamp_level(run)
                 .await
                 .or_internal()?
                 .ok_or_else(rolled_back)?;
+            // The catalogue holds every record again: its stamp counter
+            // is brought level with the newest stamp object.
             if !bridge
                 .catalog
                 .restore_finish(
@@ -720,6 +819,9 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             {
                 return Err(earlier());
             }
+            // The run ended between the read of its progress and here
+            // (another call ended it): if the catalogue was rolled back
+            // since, that replay does not cover it.
             if bridge.stamp_row().await.or_internal()?.rolled_back {
                 return Err(rolled_back());
             }
@@ -782,6 +884,9 @@ async fn create_bucket<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     }
 }
 
+/// S3 `PUT /<bucket>`: admin only, so it needs the admin bearer token. It
+/// creates a non-disposable bucket (refused only if `REAL_DATA_READY` is
+/// unset). Errors are S3 XML.
 pub(super) async fn create_bucket_s3<
     C: Catalog,
     B: BlobStore,
@@ -817,6 +922,21 @@ pub(super) async fn create_bucket_s3<
     }
 }
 
+/// S3 `DELETE /<bucket>`: admin only, like [`create_bucket_s3`], so it
+/// needs the admin bearer token. The bucket and its grants go only while
+/// nothing of the bucket is on record ([`Catalog::delete_bucket`]); any
+/// other bucket is `409 BucketNotEmpty`. Errors are S3 XML.
+///
+/// Unlike the other admin mutations it is accepted under
+/// `MAINTENANCE=restore`, once no replay is unfinished: an operator who
+/// has to remove a stale bucket between two replays does it while no
+/// client can write into that bucket. It is refused while a replay is
+/// under way, or due because the restore was armed or the rollback stamp
+/// found the catalogue set back, here and again in the catalogue batch:
+/// the records not yet read may name the bucket. A restored catalogue
+/// that is neither armed nor found out yet is not known to be one: there
+/// a bucket that looks empty goes with its grants, and the replay makes
+/// it again from its records, without the grants.
 pub(super) async fn delete_bucket_s3<
     C: Catalog,
     B: BlobStore,
@@ -869,6 +989,9 @@ pub(super) async fn delete_bucket_s3<
 struct CreateKeyBody {
     buckets: Vec<String>,
     perm: String,
+    /// `s3` (the default when the field is absent) or `app_password` (see
+    /// `crate::entry`). Kept as raw JSON so that an explicit `null` or a
+    /// non-string is a `400`, not an S3 key.
     #[serde(default, deserialize_with = "present")]
     kind: Option<serde_json::Value>,
 }
@@ -883,11 +1006,21 @@ fn present<'de, D: serde::Deserializer<'de>>(
 
 pub(crate) const SECRET_LEN: usize = 40;
 
+/// A new key: its row (`active`, the secret wrapped under the active KEK
+/// version) and the secret itself. Not `Debug`: the secret must not enter
+/// a log line.
 pub(crate) struct MintedKey {
     pub(crate) row: AccessKeyRow,
+    /// The only plaintext copy of the secret besides the create answer;
+    /// wiped on drop.
     pub(crate) secret: Zeroizing<[u8; SECRET_LEN]>,
 }
 
+/// Mints a key for `principal`: a random id after `prefix` (the kind's,
+/// as [`KeyKind::prefix`]) and a random secret, wrapped under the KEK and
+/// bound to the id. Writes nothing. The one minting path of every key the
+/// plane hands out: `POST /_admin/keys` and the management plane's key
+/// create (`crate::mgmt`).
 pub(crate) fn mint_key<K: Kek>(
     kek: &K,
     prefix: &str,
@@ -901,6 +1034,8 @@ pub(crate) fn mint_key<K: Kek>(
     let mut access_key_id = String::from(prefix);
     access_key_id.extend(id_tail.iter().map(|b| char::from(*b)));
 
+    // The only plaintext copies of the secret: this buffer (wiped on
+    // drop) and the response body.
     let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
     fill_alphabet(&mut rng, &mut secret[..], SECRET_ALPHABET).map_err(rng_failed)?;
     let (kek_version, secret_wrapped) = wrap_secret(kek, &access_key_id, &secret[..], &mut rng)?;
@@ -934,6 +1069,8 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     if body.buckets.is_empty() || body.buckets.len() > MAX_GRANTS {
         return Err(fail(400, "InvalidArgument", "Name 1 to 32 buckets."));
     }
+    // Every bucket must exist, and be owned by the principal of the new
+    // key, before anything is written.
     let mut grants: Vec<BucketId> = Vec::with_capacity(body.buckets.len());
     for name in &body.buckets {
         let bucket = bridge
@@ -959,6 +1096,13 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     .or_internal()?;
     let access_key_id = row.access_key_id.clone();
     bridge.catalog.create_access_key(&row).await.or_internal()?;
+    // A grant that fails leaves a key row with some of its grants. That
+    // key cannot be used: its secret exists only in this buffer and is
+    // returned only after every grant is stored. The row stays until
+    // `DELETE /_admin/keys/<id>` removes it (`GET /_admin/keys` lists it).
+    // Each grant is written by the statement that checks the owner
+    // again: a reassignment that committed since the check above moved
+    // the bucket away, and its grant would cross owners.
     for bucket in &grants {
         match bridge
             .catalog
@@ -975,6 +1119,8 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         }
     }
 
+    // Written by hand so the secret is not copied through a JSON tree.
+    // Both values are ASCII letters and digits: nothing to escape.
     let mut out = Vec::with_capacity(64 + access_key_id.len() + SECRET_LEN);
     out.extend_from_slice(b"{\"access_key_id\":\"");
     out.extend_from_slice(access_key_id.as_bytes());
@@ -995,6 +1141,8 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     })
 }
 
+/// `GET /_admin/keys[?after=<id>]`: one page of keys in id order. No
+/// column of the secret is read.
 async fn list_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     raw_target: &str,
@@ -1107,6 +1255,12 @@ async fn put_grant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
     Ok(resp)
 }
 
+/// The first step of every key revocation: the recovery record
+/// `m/rk/<id>`, stored before any catalogue row changes. `Ok(false)` while
+/// the catalogue is frozen: the record is permanent and restore-mode auth
+/// already consults it, so it is not created when the adapter will refuse
+/// the delete that follows. Used by `DELETE /_admin/keys/<id>` and the
+/// management plane's key revoke (`crate::mgmt`).
 pub(crate) async fn record_revocation<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -1125,6 +1279,8 @@ async fn revoke_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     bridge: &Bridge<C, B, N, J, K, T>,
     akid: &str,
 ) -> Admin<S3Response> {
+    // An id that could not have been minted names no key; it reaches
+    // neither the catalogue nor a blob name.
     if !valid_key_id(akid) {
         return Err(no_access_key());
     }
@@ -1149,6 +1305,8 @@ async fn revoke_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     })
 }
 
+/// Bootstrap the internal monitoring tenant using the operator credential.
+/// The request cannot name a tenant or create any bucket or grant.
 #[cfg(feature = "tenancy-catalogue")]
 async fn ops_tenant<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
@@ -1205,6 +1363,9 @@ struct AssignBody {
     drop_other_grants: bool,
 }
 
+/// `POST /_admin/tenants/<t>/assign`: gives the buckets and keys to the
+/// tenant `<t>` (or back to `admin`): the owner change record first,
+/// then one catalogue transaction ([`crate::reassign`]).
 #[cfg(feature = "tenancy-catalogue")]
 async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
@@ -1214,6 +1375,8 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     use crate::reassign::{self, Assigned, Plan, ADMIN_OWNER, MAX_ASSIGN_BUCKETS, MAX_ASSIGN_KEYS};
 
     let no_tenant = || fail(404, "NoSuchTenant", "The tenant does not exist.");
+    // A value that could not be an owner names no tenant; it reaches
+    // neither the catalogue nor a record.
     if !reassign::valid_owner(tenant) {
         return Err(no_tenant());
     }
@@ -1231,6 +1394,8 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     if body.keys.iter().any(|k| !valid_key_id(k)) {
         return Err(no_access_key());
     }
+    // Every bucket was made under these rules (`create_bucket`); a name
+    // outside them (a NUL, say) reaches no query, on either catalogue.
     if body.buckets.iter().any(|b| !valid_bucket_name(b)) {
         return Err(fail(400, "InvalidArgument", "A bucket name is not valid."));
     }
@@ -1256,6 +1421,10 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     }
     let plan =
         Plan::new(tenant, buckets, body.keys, body.drop_other_grants).map_err(|e| internal(&e))?;
+    // A catalogue restored to an earlier point would take a committed
+    // move for a failed one and withdraw its record: nothing is done on
+    // one that is behind its rollback stamp, and every batch of the call
+    // is held to the counter checked here.
     let stamp =
         match bridge.stamp_checked().await.or_internal()? {
             Some(counter) => counter,
@@ -1291,6 +1460,10 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     .await
     .or_internal()?;
     match outcome {
+        // A restore to any point before the commit is then found by the
+        // stamp, whichever call made the commit: this one, a repeated
+        // call of the same request, or an earlier call whose raise
+        // failed. The move is committed either way: a retry finds it done.
         Assigned::Done { .. } => {
             if bridge.raise_stamp().await.is_err() {
                 return Err(busy());
@@ -1438,6 +1611,15 @@ async fn object_status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     })))
 }
 
+/// Deletes an object's cache copies, under eviction's last-copy rule: a
+/// cache fill goes only while the extent's safety copy is in place (the
+/// store checked its digest) or the extent is releasable under the
+/// backbones that count now; any other stays (`cache_kept`). With
+/// `include_safety`, and only in a disposable bucket, it also gives up the
+/// safety copy of a released extent that is releasable now, and the pinned
+/// copy of every extent that is past the post stage and that a backbone
+/// currently holds in full: the catalogue is told first, then the blob
+/// goes. Refused while eviction is paused (`EVICTION=paused`).
 async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &str,
@@ -1466,8 +1648,12 @@ async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
         .or_internal()?
         .ok_or_else(no_key)?;
 
+    // Only a read-back from a backbone that counts toward a release is
+    // evidence, as in the verify stage: a `STAT` pass is not one. Labels
+    // compare trimmed and in lower case.
     let label = |b: &str| b.trim().to_lowercase();
     let configured = crate::verify::release_labels(&bridge.cfg.providers);
+    // With too few backbones that count, no pinned copy is given up.
     let paused = bridge.cfg.release_paused().is_some();
     let on_usenet = |x: &crate::types::ExtentStatus| {
         !paused
@@ -1480,6 +1666,10 @@ async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
     let (mut evicted, mut safety_deleted, mut safety_kept, mut cache_kept) =
         (0u32, 0u32, 0u32, 0u32);
     for x in &status.extents {
+        // Read right before this extent's deletes, in one statement: its
+        // sequence (a cold read that fills the cache while this runs
+        // changes it, and its copy then stays counted) and the last-copy
+        // rule as eviction applies it, with any loss on record now.
         let Some((seq, releasable, cipher)) = bridge
             .catalog
             .evict_point(&x.extent_id, &rule)
@@ -1489,6 +1679,7 @@ async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             cache_kept += 1;
             continue;
         };
+        // A held copy a drill gives up (below) is on a backbone in full.
         let posted = !matches!(x.stage, None | Some(OutboxStage::Post));
         let held_on_usenet =
             include_safety && x.safety_state == SafetyState::Held && posted && on_usenet(x);
@@ -1516,6 +1707,8 @@ async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
         }
         let gone = match x.safety_state {
             SafetyState::Held => {
+                // The post stage reads the pinned copy; without a full
+                // copy on a backbone the pinned one is the only one.
                 held_on_usenet
                     && bridge
                         .catalog
@@ -1523,7 +1716,10 @@ async fn evict<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
                         .await
                         .or_internal()?
             }
+            // A release job is between its decision and its end.
             SafetyState::Releasing => false,
+            // No longer pinned: the copy goes as eviction would take it,
+            // only while the extent is releasable now.
             SafetyState::Released => releasable,
             SafetyState::Deleted => true,
         };
@@ -1611,6 +1807,16 @@ struct DrillRead {
     running: Running,
 }
 
+/// Reads one extent from Usenet only with the allowance of a cold read
+/// ([`crate::service::get`]): while no provider has a free slot it tries
+/// again until [`COLD_WAIT_MS`] after the first try, and a read that a
+/// provider broke off, or during which the catalogue failed, is begun
+/// again, at most [`INTERRUPTED_RETRIES`] times within that time, after
+/// a short wait each ([`cold_poll_ms`]). Nothing is held while it waits:
+/// the sessions are ended and `charge` is given back, and taken again
+/// inside the allowance. `Ok(None)` = no provider can supply the extent
+/// intact; `Err` = the answer for the drill (`503` once the allowance is
+/// used). `retries` counts the tries after the first.
 async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     reader: &mut ColdReader<'_, C, N, T>,
@@ -1623,6 +1829,9 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     let mut slept = 0u32;
     let mut interrupted = 0u32;
     let mut last: Option<BridgeError>;
+    // The largest rebuild shortfall ([`ColdReader::settle`]), kept
+    // across this extent's retries even if the last try ended for
+    // another reason. The next try waits for both the read and rebuild.
     let mut rebuild = 0u64;
     loop {
         if charge.is_none() {
@@ -1641,6 +1850,9 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
                 return Err(busy());
             }
             if rebuild > 0 {
+                // Waited for as one charge, so that the drill never
+                // waits for room while it holds some; held as two, the
+                // rebuild's with the reader. Nothing runs in between.
                 drop(taken);
                 taken = bridge.budget.try_charge(bytes).ok_or_else(busy)?;
                 if let Some(spare) = bridge.budget.try_charge(rebuild) {
@@ -1651,6 +1863,8 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
         }
         let read = match bridge.catalog.stored_plan(&extent.id).await {
             Ok(plan) if plan.rows.iter().any(|a| a.state != ArticleState::Posted) => {
+                // The room this try was given for a rebuild goes back
+                // now, not when the drill has closed its sessions.
                 reader.settle();
                 return Ok(None);
             }
@@ -1719,20 +1933,37 @@ async fn drill_extents<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         range: Running::default(),
         running: ask.running,
     };
+    // One charge for the whole drill, for its largest extent: ciphertext
+    // and plaintext of one extent are held together, and beside the
+    // ciphertext the wire text on the sockets. It is kept from extent to
+    // extent unless a request waits for the room (below).
     let bytes = extents
         .iter()
         .map(|e| cold_step_bytes(e.cipher_size, reader.sockets()).max(e.cipher_size + e.plain_size))
         .max()
         .unwrap_or(0);
     let mut charge = Some(bridge.budget.charge(bytes).await.map_err(|_| busy())?);
+    // Where the next extent must begin: they tile the range, or the
+    // digests would be those of other bytes.
     let mut expect = extents.first().and_then(|e| e.plain_offset);
     if !expect.is_some_and(|at| at <= ask.start) && ask.start < ask.end {
         done.matched = false;
         return Ok(done);
     }
+    // An object has an extent, an empty one too: of no extent nothing
+    // was read, and nothing is said to match.
     done.matched &= !extents.is_empty();
     let mut covered = 0u64;
     for (nth, extent) in extents.iter().enumerate() {
+        // Between extents the drill holds no buffer. A request of this
+        // isolate that waits for room the drill alone keeps it out of is
+        // let in here, or a drill of many extents would hold it off for
+        // minutes: the sessions are ended (they are not to sit open for
+        // as long as that request runs), and the charge is taken again
+        // after it, inside the allowance of the extent.
+        // The price is the drill's: it logs in again for the next
+        // extent (`sessions` in the answer counts those), which a drill
+        // on an isolate with nothing else to do never pays.
         if nth > 0 {
             drop(charge.take());
             charge = bridge.budget.try_charge_in_turn(bytes);
@@ -1783,6 +2014,23 @@ async fn drill_extents<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     Ok(done)
 }
 
+/// Proves an object, or a byte range of it, can be rebuilt from Usenet
+/// alone: every article of every extent the bytes are in is read,
+/// checked, decrypted and compared with the catalogued digests. Neither
+/// blob store is read or written, and no row of the object changes.
+///
+/// Query (all optional):
+/// - `range=<first>-<last>`: the plaintext bytes to read, both ends
+///   included (`<first>-` = to the end). An object too large for one
+///   request is read in pieces.
+/// - `sockets=<n>`: connections to read over, `1` to `COLD_SOCKETS`
+///   (the default). They come from the providers' `drill_conns`; see
+///   [`Bridge::drill_reader`].
+/// - `state=<token>`: the `state` of the answer for the bytes before
+///   this range, all of them from the first of the object (`400` for
+///   the state of any other count). The `running` digests then cover
+///   those bytes too, so the last answer of a run of ranges carries the
+///   MD5 and the SHA-256 of the object ([`crate::hashstate`]).
 async fn drill<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &str,
@@ -1917,6 +2165,7 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     };
     let now = bridge.clock.now();
     let load = bridge.catalog.provider_status(now).await.or_internal()?;
+    // Identity is `id` and `backbone` only: never a host or a login.
     let providers: Vec<Value> = bridge
         .cfg
         .providers
@@ -1937,6 +2186,9 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
                 "failures": l.map_or(0, |l| l.failures),
                 "cooling": l.is_some_and(|l| l.cooldown_until > now),
                 "cooldown_until": l.map_or(0, |l| l.cooldown_until.0),
+                // `false` from the first strike until a good session;
+                // `reason` says why the last strike was one (a code,
+                // never the provider's words).
                 "healthy": l.is_none_or(ProviderLoad::healthy),
                 "reason": l.and_then(|l| l.fault),
             })

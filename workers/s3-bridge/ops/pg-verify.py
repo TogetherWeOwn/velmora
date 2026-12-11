@@ -61,6 +61,7 @@ def restore_chunks(receipt):
 def pk_range(chunk):
     if chunk is None:
         return "empty"
+    # Range endpoints may contain customer keys. Emit fingerprints, not values.
     ends = []
     for key in chunk[1:3]:
         digest = sha256()
@@ -143,6 +144,8 @@ def main():
         check_boundaries(db, boundaries, receipt)
         check_source_arm(db, receipt)
         if args.activate:
+            # Keep every W1 writer out from the first PG read through the
+            # activation commit. A count-only recheck cannot detect an UPDATE.
             lock_w1(pg, key)
         else:
             pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

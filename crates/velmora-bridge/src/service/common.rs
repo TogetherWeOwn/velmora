@@ -44,6 +44,9 @@ const PRESIGN_SECS: u32 = 604_800;
 /// only a name here: one endpoint, no per-region data.
 pub(super) const REGION_ALIASES: [&str; 2] = ["us-east-1", "auto"];
 
+/// Headers that make a mutation conditional. A request that carries one
+/// is either held to it by the batch that commits ([`conditional_gate`])
+/// or refused ([`mutation_gate`]): none is ever ignored.
 const CONDITIONAL_HEADERS: [&str; 4] = [
     "if-match",
     "if-none-match",
@@ -106,6 +109,8 @@ pub(super) fn s3_error(code: ErrorCode) -> S3Response {
     S3Response::error(code.status(), &format!("{code:?}"), message)
 }
 
+/// `500 InternalError`. Carries no detail: the cause may name storage
+/// keys or provider replies.
 pub(super) fn internal() -> S3Response {
     s3_error(ErrorCode::InternalError)
 }
@@ -164,6 +169,11 @@ pub(crate) fn policy(cfg: &BridgeConfig, host: &str) -> Result<Policy, S3Respons
     policy_with(cfg, host, CONTROL_XML_BYTES, cfg.max_put_bytes)
 }
 
+/// The configured host a request is checked against: the one its `Host`
+/// names, or `S3_HOST` when it names none. In that case
+/// [`host_refused`] answers before the signature is judged, so the
+/// fallback is never what a request is accepted for. The value is the
+/// configured name, never the request's text.
 pub(super) fn signed_host<'a>(cfg: &'a BridgeConfig, req: &S3Request) -> &'a str {
     req.headers
         .iter()
@@ -196,6 +206,9 @@ pub(super) fn policy_with(
     .map_err(|_| internal())
 }
 
+/// The answer to a header the service will not act on. It names the
+/// header (in the message and, as S3 does for `NotImplemented`, in
+/// `<Header>`), never its value.
 pub(super) fn header_refused(refusal: &HeaderRefusal) -> S3Response {
     let header = refusal.header.as_str();
     let message = match refusal.code {
@@ -280,6 +293,10 @@ fn claimed_region(headers: &Headers, target: &Target) -> Option<String> {
     .then(|| region.to_owned())
 }
 
+/// The answer to a request the verifier refused. A scope for a region
+/// this endpoint does not answer for is told which region to use, in
+/// the words S3 uses; the configured region is no secret (HeadBucket
+/// and GetBucketLocation report it).
 pub(super) fn auth_refused(
     code: ErrorCode,
     policy: &Policy,
@@ -313,6 +330,9 @@ pub(super) struct Authed {
     pub headers: Headers,
     pub verified: VerifiedRequest,
     pub bucket: Option<Bucket>,
+    /// Whether a replay of the recovery records is under way, as read
+    /// with the authority of a write ([`authenticate_write_observed`]).
+    /// `None`: not read ([`restore_gate_authed`] then asks).
     pub replaying: Option<bool>,
 }
 
@@ -325,12 +345,19 @@ impl Authed {
     }
 }
 
+/// The one credential this request names, with what it may do to the
+/// addressed bucket. An unknown, disabled or revoked key has no secret
+/// (`InvalidAccessKeyId`, whatever the bucket); a missing bucket or grant
+/// has no permission.
 struct OneKey {
     akid: String,
     principal: String,
     secret: Option<Zeroizing<Vec<u8>>>,
     perm: Option<Perm>,
     foreign: bool,
+    /// Set when `authorize` refused a bucket this key has no grant on.
+    /// The verifier asks `authorize` only once the signature has
+    /// verified, so this is only ever set for an authenticated caller.
     no_bucket: Cell<bool>,
 }
 
@@ -351,13 +378,18 @@ impl Authority for OneKey {
             return false;
         }
         if target.bucket.is_empty() {
+            // The service root: any valid key may list its own buckets.
             return method == "GET";
         }
         match self.perm {
+            // No grant comes first: to a key without one, a bucket of
+            // another owner does not exist, as any other bucket it holds
+            // no grant on.
             None => {
                 self.no_bucket.set(true);
                 false
             }
+            // A grant across owners gives nothing: `AccessDenied`.
             Some(_) if self.foreign => false,
             Some(Perm::Rw) => true,
             Some(Perm::Ro) => matches!(method, "GET" | "HEAD"),
@@ -368,6 +400,9 @@ impl Authority for OneKey {
 const VERIFIED_KEY_MS: i64 = 15 * 60 * 1000;
 const VERIFIED_KEYS: usize = 1024;
 
+/// A key whose signature this isolate verified: its wrapped secret, as
+/// the catalogue held it then, and its principal. The secret stays
+/// wrapped; it is unwrapped per request, like the catalogue's.
 struct VerifiedKey {
     principal: String,
     secret_wrapped: Vec<u8>,
@@ -376,6 +411,10 @@ struct VerifiedKey {
 }
 
 thread_local! {
+    /// Keys that verified here recently ([`remember_verified`]). A read
+    /// whose signature holds under one is the only request whose object
+    /// is looked up before the catalogue's key row is: the object part of
+    /// a lookup never runs for a request whose signature was not checked.
     static VERIFIED: std::cell::RefCell<std::collections::HashMap<String, VerifiedKey>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
@@ -398,6 +437,8 @@ fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
     });
 }
 
+/// The signature check alone, under one secret: authorization is judged
+/// later, from the catalogue's rows.
 struct SignedBy<'a> {
     akid: &'a str,
     principal: &'a str,
@@ -412,11 +453,19 @@ impl Authority for SignedBy<'_> {
         })
     }
 
+    /// The grant, the owner and the key's state are the statement's to
+    /// judge; the rule of an internal key, which it does not know, is
+    /// judged here as [`OneKey`] judges it.
     fn authorize(&self, _principal: &str, method: &str, target: &Target) -> bool {
         !crate::entry::is_internal_key(self.akid) || internal_key_request(method, target)
     }
 }
 
+/// Whether `req` is signed by `akid` under the secret this isolate last
+/// verified for it. (That a key is remembered shows only in the
+/// microseconds of an unwrap and a signature check, as on `main` a key
+/// that exists does.) False for a key it does not remember, or remembers
+/// past [`VERIFIED_KEY_MS`].
 fn signed_by_verified<K: Kek>(
     kek: &K,
     akid: &str,
@@ -448,6 +497,7 @@ fn signed_by_verified<K: Kek>(
     })
 }
 
+/// Internal keys can only authorize a presigned GET of one object.
 fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
         b"X-Amz-Algorithm",
@@ -458,6 +508,7 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
         b"X-Amz-Signature",
     ];
     let query = target.query();
+    // The verifier has already rejected duplicate names.
     method == "GET"
         && target.key.as_ref().is_some_and(|k| !k.is_empty())
         && query.len() == PARAMS.len()
@@ -471,10 +522,18 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
             .is_some_and(|ttl| (1..=crate::entry::INTERNAL_PRESIGN_MAX_S).contains(&ttl))
 }
 
+/// The isolation rule of the S3 path: a key acts only on buckets whose
+/// `owner` is the key's `principal`, whatever grants it holds. Both
+/// values come from rows every request reads anyway (the key row and the
+/// bucket row), so the rule costs no catalogue query. Legacy rows hold
+/// the same value in both (`admin`) and pass as before.
 pub(super) fn owned_by(bucket: &Bucket, principal: &str) -> bool {
     bucket.owner == principal
 }
 
+/// The access key id the request claims, from the `Authorization` header
+/// or a presigned query. Only used to look the key up; the verifier
+/// parses the credential strictly.
 fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
     let credential = match headers.get("authorization") {
         Some(value) => value
@@ -490,6 +549,26 @@ fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
     (!akid.is_empty()).then(|| akid.to_owned())
 }
 
+/// Authenticates and authorizes from the request line and headers only.
+/// The body is never touched. A key with no usable row is
+/// `InvalidAccessKeyId` for every bucket.
+///
+/// A bucket that does not exist and one the key holds no grant on are
+/// indistinguishable, to everyone: a caller that did not authenticate
+/// gets the authentication error and learns nothing of the bucket, and
+/// one that did gets `NoSuchBucket` for both (S3 checks in that order
+/// too: signature, then bucket, then permission). To a key, a bucket it
+/// has no grant on does not exist, so no key can probe for the names of
+/// buckets that are not its own. A key that holds a grant too weak for
+/// the operation (read-only, on a write) is `AccessDenied`, and so is a
+/// key whose grant names a bucket of another owner ([`owned_by`]): only
+/// a stale or forged grant row gets there, and it gives no access.
+///
+/// This form is for a request whose failure is not observed; see
+/// [`authenticate_observed`].
+/// Authenticates `req`. A refusal marks the auth stage on `observed`,
+/// with the port error behind it when there was one (a catalogue read,
+/// a revocation head, a key unwrap).
 pub(super) async fn authenticate_observed<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
@@ -506,6 +585,10 @@ where
     authenticate_read_observed(bridge, req, None, observed).await
 }
 
+/// [`authenticate_observed`] of a request that writes: the replay flag
+/// ([`Catalog::restore_pending`]) is read in the same catalogue statement
+/// as the authority and kept in [`Authed::replaying`], for
+/// [`restore_gate_authed`].
 pub(super) async fn authenticate_write_observed<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
@@ -606,6 +689,10 @@ where
         .map(|(n, v)| (n.as_str(), v.as_str()))
         .collect();
     let headers = Headers::new(&fields, &policy).map_err(s3_error);
+    // Refusals that name their cause. Neither reads anything but the
+    // request itself and the configuration. The host comes before the
+    // path is judged: on a virtual-hosted request the first segment is a
+    // key, and "not a bucket name" would name the wrong mistake.
     if let Ok(headers) = &headers {
         if let Some(resp) = host_refused(headers, &bridge.cfg) {
             return Err(resp);
@@ -620,6 +707,8 @@ where
         header_refused(&refusal)
     })?;
 
+    // The entry point admits one kind of key (`crate::entry`): a key of
+    // the other kind is looked up as if it did not exist.
     let entry = Entry::of(&req.headers);
     let claimed = claimed_key(&headers, &target);
     // A presigned URI can carry a decoded NUL, which a catalogue text
@@ -646,6 +735,14 @@ where
     let mut verified_row = None;
     let mut replaying = None;
     if !authority.akid.is_empty() {
+        // Under maintenance the catalogue may be a restored copy that
+        // still holds a key revoked after it was taken, until the first
+        // replay step deletes it; reads are served meanwhile. Its
+        // revocation record is the authority then (one head per request,
+        // in this mode only). In this mode the key is read once and alone,
+        // its record checked, and only that row authenticates: the bucket
+        // and grant follow it in turn. Multipart refuses every request
+        // earlier.
         let found = if bridge.cfg.maintenance == Maintenance::Restore {
             let key = bridge
                 .catalog
@@ -680,6 +777,14 @@ where
             };
             crate::ports::Authority { key, bucket, perm }
         } else {
+            // The key, the bucket and the grant in one catalogue read. Each
+            // part is used exactly as the lookup in turn would have
+            // answered it. A read signed under a secret this isolate
+            // verified asks for its object in the same statement; any
+            // other request reads its object only once it is judged, so
+            // nothing of an object is read for a signature not checked.
+            // What is wrong with the object is answered only once the
+            // request is judged.
             let key = target.key.as_deref().filter(|key| !key.is_empty());
             let signed = key.is_some()
                 && read.is_some()
@@ -713,6 +818,8 @@ where
                     read.found = found.live;
                     found.authority
                 }
+                // A write reads the replay flag with its authority. It is
+                // judged only once the request is ([`restore_gate_authed`]).
                 _ if write => {
                     let (found, flag) = bridge
                         .catalog
@@ -753,6 +860,8 @@ where
         }
     }
 
+    // Transport was checked at ingress; plain HTTP never reaches a handler
+    // outside the dev override.
     let verified = verify(
         req.method.as_str(),
         &target,
@@ -764,11 +873,14 @@ where
     )
     .map_err(|code| {
         if code == ErrorCode::AccessDenied && authority.no_bucket.get() {
+            // The signature verified; the key has no grant on a bucket
+            // of this name, whether or not one exists.
             s3_error(ErrorCode::NoSuchBucket)
         } else {
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    // Only the row the signature verified under is remembered.
     if let Some(row) = &verified_row {
         remember_verified(row, bridge.clock.now());
     }
@@ -785,6 +897,12 @@ where
     })
 }
 
+/// The plaintext a `Range` header is expected to select, for the lookup
+/// that reads the extents together with the object. Only a guess: the
+/// header is judged by `plan_read` against the object, and extents that
+/// turn out not to cover the range served are read again. Without a
+/// header, or with one that is not a single plain range, the whole
+/// object.
 pub(super) fn window_hint(range: Option<&str>) -> ReadWindow {
     let all = ReadWindow::Span {
         start: 0,
@@ -811,6 +929,11 @@ pub(super) fn window_hint(range: Option<&str>) -> ReadWindow {
     }
 }
 
+/// The condition a write request names, if any. Understood are
+/// `If-None-Match: *` and `If-Match` with `*` or one strong ETag, quoted
+/// or bare. Everything else is `501 NotImplemented`: a date condition,
+/// both headers at once, `If-None-Match` with an ETag, a list of ETags, a
+/// weak one. A header that is not understood is refused, never ignored.
 pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3Response> {
     let refused = || S3Response::not_implemented();
     if headers.get("if-modified-since").is_some() || headers.get("if-unmodified-since").is_some() {
@@ -848,6 +971,9 @@ pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
     })
 }
 
+/// Judges `condition` against the live object of the key as the
+/// catalogue has it now. A write is refused on this answer; it is never
+/// accepted on it, only by the guard of its batch.
 pub(super) async fn check_precondition<
     C: Catalog,
     B: BlobStore,
@@ -909,6 +1035,21 @@ pub(super) async fn check_precondition_observed<
         .inspect_err(observed.on_error(Stage::Lookup))
 }
 
+/// The step of a conditional write between choosing the id `id` and
+/// storing the recovery record under it: raises the floor of the key to
+/// `id`, then judges the condition. Nothing for an unconditional write.
+///
+/// From the raise on, whatever is published or deleted on the key takes
+/// an id above `id`. So:
+/// - a condition that fails here is answered before any record exists:
+///   a refused conditional write leaves nothing for a replay to publish;
+/// - a record is stored only for a condition that held at this point. If
+///   its batch is refused all the same, the key changed after the raise:
+///   the record of that change sorts above this one, and a replay puts it
+///   on top, should this record outlive its removal.
+///
+/// The batch judges the condition again, in its own guard
+/// (`Catalog::commit_generation`): that one decides what is published.
 pub(super) async fn hold_precondition<
     C: Catalog,
     B: BlobStore,
@@ -927,6 +1068,8 @@ pub(super) async fn hold_precondition<
     let Some(condition) = condition else {
         return Ok(());
     };
+    // Not marked as a generation record: none is stored yet, and
+    // `write_generation` raises the floor again when one is.
     bridge
         .catalog
         .raise_floor(bucket, key, id, false)
@@ -946,6 +1089,16 @@ pub(super) fn conditional_gate(
     Ok(condition)
 }
 
+/// The gates every mutation passes after authentication and before its
+/// body is read or anything is stored:
+/// - a conditional header is `501 NotImplemented`, never ignored (the
+///   requests that honour one pass [`conditional_gate`] instead);
+/// - a catalogue restore in progress is `503`;
+/// - PutObject, CopyObject (the same request shape) and DeleteObject on a
+///   non-disposable bucket are refused while `REAL_DATA_READY` is false
+///   (it is true now that a lost catalogue can be rebuilt). The multipart
+///   routes do not pass this gate, so the constant alone does not make an
+///   existing real bucket read-only.
 pub(super) fn mutation_gate(
     cfg: &BridgeConfig,
     headers: &Headers,
@@ -975,6 +1128,8 @@ pub(super) fn serialize_metadata(meta: &UploadMetadata, user: bool) -> serde_jso
 
     impl Serialize for MetadataHeaders<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // The input is already sorted by name. Filter it without building
+            // a second map or changing the JSON key order.
             serializer.collect_map(
                 self.meta
                     .headers
@@ -987,6 +1142,9 @@ pub(super) fn serialize_metadata(meta: &UploadMetadata, user: bool) -> serde_jso
     serde_json::to_string(&MetadataHeaders { meta, user })
 }
 
+/// `(content_json, user_meta_json)` for a generation or upload row: two
+/// JSON objects of lowercase header name to value. The first holds the
+/// standard content headers, the second the `x-amz-meta-*` headers.
 pub(super) fn metadata_json(meta: &UploadMetadata) -> (String, String) {
     let json = |user| serialize_metadata(meta, user).unwrap_or_else(|_| "{}".into());
     (json(false), json(true))
@@ -1021,6 +1179,14 @@ pub(super) fn parse_stored_checksum(json: &str) -> Option<StoredChecksum> {
     }
 }
 
+/// Removes the recovery record of a generation whose publication the
+/// catalogue refused. The record of a published generation is never
+/// removed: if a row exists under the id after all (the refusal says it
+/// cannot), the record stays.
+///
+/// The delete is tried [`DISCARD_ATTEMPTS`] times. A record that is
+/// still there after that replays as an object nobody was told exists:
+/// never a lost one.
 pub(crate) async fn discard_refused<
     C: Catalog,
     B: BlobStore,
@@ -1038,6 +1204,8 @@ pub(crate) async fn discard_refused<
         .map(|_| ())
 }
 
+/// [`discard_refused`], and whether the record is gone: `false` when a
+/// row exists under the id and the record was kept for it.
 pub(super) async fn discard_unless_present<
     C: Catalog,
     B: BlobStore,
@@ -1066,6 +1234,12 @@ pub(super) async fn discard_unless_present<
     last
 }
 
+/// [`discard_refused`] for a write that goes on to another attempt or
+/// to an answer. A record that cannot be removed ends the request with
+/// `500`. For a conditional write so does a record that was kept
+/// because a row exists under its id: the write may then be published
+/// (a replay read its record), and the request must neither say that it
+/// was refused nor publish it a second time.
 pub(super) async fn discard_before_retry<
     C: Catalog,
     B: BlobStore,
@@ -1103,6 +1277,11 @@ pub(super) fn discard_failure(error: &crate::types::BridgeError) -> Stage {
 
 const DISCARD_ATTEMPTS: usize = 3;
 
+/// Refuses a mutation while a replay of the recovery records is under
+/// way: the catalogue then holds only a part of them, and a write could
+/// be published under an id that a record still to come overrides.
+/// `MAINTENANCE=restore` refuses the same requests earlier; this one
+/// still holds when maintenance is switched off before the replay ended.
 pub(super) async fn restore_gate<
     C: Catalog,
     B: BlobStore,
@@ -1168,6 +1347,16 @@ pub(super) async fn restore_gate_authed<
 
 const JOB_BATCH: usize = 100;
 
+/// Sends the post job of each of `extents`: the rows a publication of
+/// `generation` has just inserted, marked as sent at its `now`.
+///
+/// The outbox rows are the durable obligation; the queue messages are
+/// only a wake-up. If a send fails, the marks are taken back (all of
+/// them: which jobs of a failed batch were taken is not known, and a
+/// second job for a row costs one empty claim), so the next dispatcher
+/// run sends the jobs. A message lost after it was taken, or a mark
+/// that could not be taken back, is made up for by the dispatcher when
+/// the mark has aged.
 pub(super) async fn send_post_jobs<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     generation: &GenerationId,
@@ -1219,7 +1408,30 @@ pub(super) async fn send_post_jobs<C, B, N, J, K, T>(
     }
 }
 
+/// Stores one upload body as one extent in the safety store **while the
+/// body arrives**: each chunk is decoded, sealed and handed to the store
+/// as it comes, so sealing runs beside the store's write instead of
+/// before it, and only a window of the body is in memory (charge
+/// [`crate::ingress::ByteBudget::charge_stream`] first).
+///
+/// What holds, as for a body that is read whole and then stored:
+///
+/// - **No blob for a refused body.** The stream's final chunk leaves
+///   only after the validator accepted the whole body
+///   ([`seal_upload`]), and the store keeps nothing of a stream that did
+///   not end whole ([`BlobStore::put_stream`]). The refusal is answered
+///   as it would be before any byte was stored.
+/// - **The stored copy is checked before anything names it.** The store
+///   cannot be told the digest up front, so its own size and MD5 of what
+///   it holds are compared with what was sealed. If they differ the
+///   answer is `500` and the blob stays an unreferenced orphan, as after
+///   a failed catalogue write: a handler never deletes from the safety
+///   store.
+/// - **One attempt.** A store that fails ends the request with `500`
+///   and the client sends the body again.
+///
 /// The extent `blob` names must be newly minted (see [`ExtentSealer`]).
+/// `charge` is the one taken for this body.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn store_streamed<B: BlobStore>(
     safety: &B,

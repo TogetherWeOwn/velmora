@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# The blocking size check: Cloudflare's 64 MiB uncompressed Worker size
+# limit, measured on what `wrangler deploy` would upload for the bundle
+# already in build/ (bundle.sh). Writes the measurement to $1 (JSON) for
+# the non-blocking report. See tools/bundle_size.py. Needs wrangler from
+# `npm ci`; a dry run reads no credential and calls no API.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 out_json=$1

@@ -7,6 +7,8 @@ use velmora_bridge::{
 };
 use velmora_kit::{Entry, Error, Object};
 
+/// Select from an already authenticated full index. The caller supplies
+/// independent historical samples; this does not assert current release.
 pub fn choose<'a>(
     entries: &'a [Entry],
     candidates: &[String],
@@ -229,6 +231,8 @@ pub struct Evidence {
 #[derive(serde::Deserialize)]
 pub struct EvidenceFile {
     objects: Vec<Evidence>,
+    /// Upper bound on original recording time, from the same e2 listing
+    /// whose byte-exact sealed records were authenticated into the index.
     article_recorded_at: BTreeMap<String, i64>,
 }
 
@@ -358,6 +362,8 @@ pub fn temporal_candidates(
                     .plans
                     .entry((p.extent_id, p.plan_rev))
                     .and_modify(|at| {
+                        // Multiple layouts can contain the same plan. Use the
+                        // latest observed copy time; an unknown never votes yes.
                         *at = (*at).zip(observed).map(|(a, b)| a.max(b));
                     })
                     .or_insert(observed);
@@ -372,6 +378,8 @@ pub fn temporal_candidates(
         .collect())
 }
 
+/// A sample is a projection of an authenticated full index, never a new
+/// interpretation of the raw packs (which may have other plan revisions).
 pub struct Projection {
     buckets: BTreeSet<String>,
     generations: BTreeSet<String>,

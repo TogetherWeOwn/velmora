@@ -1,3 +1,24 @@
+//! The management plane's keys of a tenant (`/v1/tenants/{t}/keys`).
+//! No S3 request uses these statements.
+//!
+//! A key is its `access_keys` row (the tenant is its `principal`), its
+//! grants and, in `mgmt_keys`, its name, revision (`seq`) and creation
+//! time. A key with no `mgmt_keys` row (one minted by `/_admin` and moved
+//! to a tenant) has no name and revision 1. A revoke deletes the key row
+//! and its grants and sets `revoked_at_ms` on the `mgmt_keys` row, written
+//! under the revoking tenant, so a read of the revoked key and a repeated
+//! revoke answer for that tenant and "not found" for any other. On a live
+//! key `mgmt_keys.tenant` decides nothing: its owner is its `principal`.
+//!
+//! A tenant's internal key (id prefix
+//! [`INTERNAL_KEY_PREFIX`](crate::entry::INTERNAL_KEY_PREFIX)) is never
+//! listed or counted here.
+//!
+//! Every statement reads or writes rows of one key by primary key, of one
+//! tenant by `access_keys_principal`, or of the buckets a request names
+//! by primary key; none scans a table. No statement selects the wrapped
+//! secret.
+
 use crate::entry::{APP_PASSWORD_PREFIX, INTERNAL_KEY_PREFIX};
 use crate::idem::{Effect, Once, OnceOutcome};
 use crate::ports::{Dialect, Guard, Row, Sql, SqlValue};
@@ -8,6 +29,7 @@ use super::idem::{GUARD_INSERTED, GUARD_OPEN};
 use super::objects::{ms, text, Cols};
 use super::SqlCatalog;
 
+/// A key as the plane answers it: never its secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MgmtKey {
     pub(crate) id: String,
@@ -39,6 +61,9 @@ pub(crate) struct KeyChange<'a> {
     pub(crate) if_seq: u64,
     pub(crate) name: Option<&'a str>,
     pub(crate) grants: Option<&'a [(String, Perm)]>,
+    /// The key's grants as the handler read them, which it classified the
+    /// change against: the batch refuses unless they are still exactly
+    /// these (an `/_admin` grant write does not move the revision).
     pub(crate) read_grants: &'a [(String, Perm)],
 }
 
@@ -125,11 +150,15 @@ impl<S: Sql> SqlCatalog<S> {
             .collect()
     }
 
+    /// The key `akid` of `tenant`, or `None` when it is no live key of the
+    /// tenant (missing, revoked, or another tenant's).
     pub(crate) async fn mgmt_key(&self, tenant: &str, akid: &str) -> Result<Option<MgmtKey>> {
         let rows = self.sql.query(KEY, &[text(akid), text(tenant)]).await?;
         Ok(key_rows(rows)?.into_iter().next())
     }
 
+    /// One page of `tenant`'s keys in (`created_at`, id) order, after
+    /// `after` (exclusive), at most `limit`; never its internal key.
     pub(crate) async fn mgmt_key_page(
         &self,
         tenant: &str,
@@ -188,6 +217,13 @@ impl<S: Sql> SqlCatalog<S> {
         }))
     }
 
+    /// Creates the key `row` with its name and grants under `once`
+    /// (`Catalog::create_once`): one batch with the idempotency row, the
+    /// key row, its `mgmt_keys` row, each grant through the owner-checked
+    /// grant write (so a bucket that is not the tenant's gets no grant),
+    /// a guard that the key has exactly as many grants as asked, and a
+    /// guard that the tenant has at most `cap` keys with this one.
+    /// `Refused` when a grant or the cap guard failed: nothing is written.
     pub(crate) async fn mgmt_key_create_once(
         &self,
         once: &Once,
@@ -227,6 +263,16 @@ impl<S: Sql> SqlCatalog<S> {
         crate::ports::Catalog::create_once(self, once, Effect(stmts)).await
     }
 
+    /// Changes the name and grants of `change.key`, in one batch: a guard
+    /// that the key is the tenant's, the revision written as `if_seq + 1`
+    /// only while it is `if_seq`, with a guard that this batch wrote it,
+    /// then, with a grant list, the key's grants replaced by the list
+    /// through the owner-checked grant write and a guard on their number.
+    ///
+    /// With `once` (a widening, a capped opening call) the batch runs
+    /// under `Catalog::create_once`; without (a rename or a narrowing, a
+    /// closing call) on its own. `Refused` when a guard failed: nothing is
+    /// written.
     pub(crate) async fn mgmt_key_update(
         &self,
         change: &KeyChange<'_>,
@@ -284,6 +330,9 @@ impl<S: Sql> SqlCatalog<S> {
         match once {
             Some(once) => crate::ports::Catalog::create_once(self, once, Effect(stmts)).await,
             None => {
+                // A closing change refuses while a replay of the recovery
+                // records is under way, as `create_once` does for an
+                // opening one.
                 stmts.insert(0, (GUARD_OPEN, Vec::new()));
                 match self.sql.batch(stmts).await {
                     Ok(_) => Ok(OnceOutcome::Applied),
@@ -303,6 +352,7 @@ impl<S: Sql> SqlCatalog<S> {
     ) -> Result<Guard<()>> {
         let mut stmts = vec![
             (GUARD_KEY_OWNED, vec![text(akid), text(tenant)]),
+            // Before the key row goes: it copies the creation time.
             (REVOKE_META, vec![text(akid), text(tenant), ms(now)]),
         ];
         stmts.extend(delete_key_stmts(self.sql.dialect(), akid)?);
@@ -317,10 +367,16 @@ impl<S: Sql> SqlCatalog<S> {
 const COUNT_KEYS: &str = "SELECT count(*) FROM access_keys WHERE principal = ?1 \
     AND substr(access_key_id, 1, 4) <> ?2";
 
+/// Refuses the batch when the tenant has more than `?2` keys, the new one
+/// counted, its internal key (`?3`) not. On PostgreSQL every write batch
+/// holds the W1 lock, and the statement reads the committed keys of every
+/// batch before it, so two creates cannot both pass on the same count.
 const GUARD_KEY_CAP: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
     (SELECT count(*) FROM access_keys WHERE principal = ?1 \
      AND substr(access_key_id, 1, 4) <> ?3) > ?2";
 
+/// Refuses the batch unless the key has exactly `?2` grants: each grant
+/// write stores nothing for a bucket that is not the tenant's.
 const GUARD_GRANT_COUNT: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
     (SELECT count(*) FROM grants WHERE access_key_id = ?1) <> ?2";
 
@@ -331,6 +387,8 @@ const OWNED_BUCKETS_PG: &str = "SELECT id, name FROM buckets \
     WHERE id = ANY (ARRAY(SELECT jsonb_array_elements_text(?2::jsonb))) AND owner = ?1 \
     ORDER BY id";
 
+/// The key, its name and revision, and its grants with the names of the
+/// buckets of the key's own tenant. Never `secret_wrapped`.
 const KEY: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
     g.bucket_id, b.name, g.perm \
     FROM access_keys k \
@@ -340,6 +398,10 @@ const KEY: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq
     WHERE k.access_key_id = ?1 AND k.principal = ?2 \
     ORDER BY g.bucket_id";
 
+/// A page of a tenant's keys: the page is cut in the subquery (one range
+/// of `access_keys_principal`, sorted), then each key's rows are joined by
+/// primary key. `?4`: 0 every kind, 1 S3 keys only, 2 app passwords only,
+/// by the id prefix `?5`. Never a key with the internal prefix `?7`.
 const PAGE: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
     g.bucket_id, b.name, g.perm \
     FROM (SELECT access_key_id, principal, status, created_at FROM access_keys \

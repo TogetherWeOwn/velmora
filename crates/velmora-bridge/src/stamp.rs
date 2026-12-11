@@ -45,6 +45,8 @@ fn stamp_dir(catalogue: &str) -> String {
     format!("{STAMP_PREFIX}{catalogue}/")
 }
 
+/// The key of the stamp object for `counter`. Fixed width, so that key
+/// order is counter order.
 pub fn stamp_key(catalogue: &str, counter: u64) -> String {
     format!("{STAMP_PREFIX}{catalogue}/{counter:020}")
 }
@@ -78,6 +80,14 @@ where
         Ok(!self.safety.list(&dir, &after, 1).await?.is_empty())
     }
 
+    /// Whether the catalogue was restored to an earlier point and no
+    /// replay of the recovery records has ended since. One catalogue
+    /// read and one list call of the safety bucket. A rollback that is
+    /// found is recorded in the catalogue: from then on every write gate
+    /// and every job refuses on the catalogue alone.
+    ///
+    /// `Err` = the check could not be made. A caller that would delete
+    /// something treats that like `true`.
     pub async fn catalogue_rolled_back(&self) -> Result<bool> {
         Ok(self.stamp_checked().await?.is_none())
     }
@@ -132,6 +142,9 @@ where
                 }
                 continue;
             }
+            // An answer that was lost may have moved the counter. The
+            // next round starts from what the catalogue holds then; a
+            // value without an object is harmless.
             match self
                 .catalog
                 .stamp_advance(row.counter, &self.cfg.catalogue_id)
@@ -156,6 +169,8 @@ where
 
     pub(crate) async fn stamp_store(&self, counter: u64) -> Result<()> {
         let key = stamp_key(&self.cfg.catalogue_id, counter);
+        // The body is the time of the raise: read by the last step of
+        // a replay, and by the operator who looks for the restore point.
         let body = self.clock.now().0.to_string().into_bytes();
         let sha: [u8; 32] = Sha256::digest(&body).into();
         let bucket = BucketId::new("-");
@@ -174,6 +189,25 @@ where
         last
     }
 
+    /// Raises the stamp: checks, moves the counter by compare-and-set,
+    /// then puts the object of the new value.
+    ///
+    /// A raise is safe at any point of a request, before or after a
+    /// commit and whatever the outcome of that commit: it depends on
+    /// nothing but the counter, and the bucket is never ahead of the
+    /// catalogue. Where it is placed decides only which rollbacks are
+    /// found: one to any point before the raise. So a raise after a
+    /// confirmed commit and before the `200` covers that commit, and a
+    /// raise before a commit covers what was written up to there, not
+    /// the commit.
+    ///
+    /// `Err` undoes nothing. [`ERR_ROLLED_BACK`] = the catalogue is
+    /// behind its stamp (now recorded; writes are refused from here on).
+    /// Any other error = the stamp was not raised after several tries:
+    /// what the raise was to cover is covered by the next raise (at the
+    /// latest the next cron tick). A caller that needs the cover before
+    /// it goes on fails its request; a caller whose write is committed
+    /// still answers `200`.
     pub async fn raise_stamp(&self) -> Result<()> {
         match self.stamp_advance(true).await? {
             Advance::Raised(counter) => self.stamp_store(counter).await,

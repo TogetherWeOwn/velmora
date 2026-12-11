@@ -1,3 +1,29 @@
+//! Opt-in S3 bucket versioning (PostgreSQL stage 0015, with its SQLite
+//! twin). Never used on the frozen D1 schema: every caller checks
+//! [`Sql::supports_bucket_versioning`] first.
+//!
+//! A version is a generation. In a bucket with versioning `Enabled`, a
+//! write leaves the generation it replaces `live`: it stays readable by
+//! its id, and everything that keeps a live generation's extents in
+//! service (GC, posting, verification, scrub, the triggers) keeps its
+//! extents too. The `objects` pointer names the current version. A delete
+//! marker is a `deleted` generation row with `delete_marker = 1`, without
+//! extents. `versioned` is 1 for a version of its own id; otherwise the
+//! generation is a "null" version: 2 when it was published while the
+//! bucket had versioning configured (`Suspended`), 0 when not. More than
+//! one live null version on a key (left by a Worker from before this
+//! code) is tolerated: `null` names the newest, and a write or delete of
+//! the null version retires all of them.
+//!
+//! Every statement decides from the bucket's `bucket_versioning` row
+//! inside the batch that writes, never from a read before it. Write
+//! batches are serialized (W1 on PostgreSQL), so a batch sees one status
+//! from its first statement to its last, and a concurrent toggle applies
+//! wholly before or wholly after it.
+//!
+//! Retiring a single version uses state `superseded`, never `deleted`:
+//! the `deleted` transition raises the key's floor (`key_floors_on_delete`).
+//!
 //! Every read of a key's entries is bounded by an index (stage 0016):
 //! `generations_versions` holds the listed entries (live generations and
 //! delete markers) by `(bucket_id, key, id DESC)`, and
@@ -66,6 +92,14 @@ macro_rules! named {
     };
 }
 
+/// The extents that leave service with the generations of `$set` (a
+/// query of `id`s): those no other live generation and no open upload
+/// references. A set holds at most one generation, but for the older
+/// null versions a Worker from before versioning can leave ([`older_nulls!`]):
+/// those are retired first, each on its own, so that an extent two null
+/// versions share leaves service with the second (the schema refuses
+/// collection of an extent that another live generation still holds,
+/// `gc_keep_shared_extents`).
 macro_rules! retiring_from {
     ($($set:tt)+) => {
         concat!(
@@ -330,6 +364,9 @@ fn unsupported_unless<S: Sql>(c: &SqlCatalog<S>) -> Result<()> {
     }
 }
 
+/// The statements a publication of `id` on `(bucket, key)` runs where it
+/// otherwise retires the live generation (see [`replaced!`]). Before the
+/// pointer is moved and after `id` has its references.
 pub(super) fn replaced_in(
     bucket: &BucketId,
     key: &str,
@@ -534,6 +571,13 @@ pub(super) async fn generation_stamp<S: Sql>(
     }
 }
 
+/// A tombstone record replayed into a catalogue where the bucket has
+/// versioning configured (a restored branch): the delete marker it was
+/// written for, under its id, as the key's current entry. Nothing when
+/// the catalogue has a generation of that id already, or when the key
+/// lists a newer entry: an older marker must never become current, and
+/// under `Suspended` a null marker below a newer null entry would list
+/// `null` twice. `true` when a marker was put.
 pub(super) async fn replay_marker<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -577,6 +621,13 @@ pub(super) async fn replay_marker<S: Sql>(
     }
 }
 
+/// DELETE without `versionId` in a bucket with versioning configured:
+/// the delete marker `marker` becomes the key's newest entry and the
+/// pointer goes. While `Enabled` the current version stays live; while
+/// `Suspended` the key's null version (or null marker) is replaced.
+/// `Lost`: a replay is under way, the bucket has no versioning
+/// configured, or the key has an id at or above `marker` (take a newer
+/// one).
 pub(super) async fn put_marker<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -591,6 +642,8 @@ pub(super) async fn put_marker<S: Sql>(
         guard_no_replay(),
         (GUARD_CONFIGURED, vec![b()]),
         guard_newest(bucket, key, marker, true),
+        // A later id on the key must sort after the marker: the floor
+        // says so. It is not a tombstone (`unpublished` stays 0).
         (
             c.sql.dialect().pick(RAISE_TOMBSTONE, RAISE_TOMBSTONE_PG),
             vec![b(), text(key), text(marker.as_str())],

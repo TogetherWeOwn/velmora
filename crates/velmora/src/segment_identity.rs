@@ -1,3 +1,31 @@
+//! Segment identity: the one shared message-id rule for ingest, probe,
+//! body, play, and the NNTP wire adapters.
+//!
+//! Every stage that touches a segment id — NZB intake
+//! (`workers/ingest`), the probe/body JSON envelopes (both sides), the
+//! play path, and the `STAT`/`ARTICLE`/`BODY <id>` wire adapters —
+//! enforces exactly this rule, documented here and nowhere else:
+//!
+//! - 1..=[`MAX_SEGMENT_ID_BYTES`] bytes (the 250-byte wire ceiling — see
+//!   below), printable ASCII (`0x21..=0x7E`) only, no `<`/`>`;
+//! - exactly one `@` with non-empty local and domain sides
+//!   (RFC 5536 `msg-id`, bracketless form — the wire layer adds `<…>`);
+//! - **no normalization**: the id is validated byte-for-byte as given.
+//!   Outer whitespace, `<…>` brackets, or any other refused spelling is
+//!   refused, never trimmed or unbracketed into an accepted identity, so
+//!   every spelling is treated identically at every stage.
+//!
+//! The ceiling is the wire adapter's: a longer id can never be fetched,
+//! so intake and the envelopes refuse it before any pool lease or dial
+//! instead of failing late with wasted provider connections. Each stage
+//! still re-validates on receipt (defense in depth) — the rule is shared,
+//! the checks are not skipped.
+
+/// Longest segment id any stage accepts, in bytes.
+///
+/// This is the NNTP wire ceiling: the `BODY <id>` adapter refuses longer
+/// ids without writing a byte, so every earlier stage refuses them too
+/// (before leases and dials) instead of failing late at the provider.
 pub const MAX_SEGMENT_ID_BYTES: usize = 250;
 
 /// Whether `id` is a usable segment identity under the shared rule.

@@ -20,6 +20,11 @@ while (($#)); do
   esac
 done
 log() { printf '[bench %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+# The scratch directory holds the wrangler this script runs: it must be
+# ours and closed to other users, or another local user could put code
+# there that runs as us. A new one is made 700; an existing one of ours is
+# closed to others (chmod go-w), and the wrangler install inside it is
+# checked on its own below (owner, not writable by others).
 while [[ $WORK == */ && $WORK != / ]]; do WORK=${WORK%/}; done
 if [[ ! -e $WORK ]]; then mkdir -p -- "$(dirname -- "$WORK")"; mkdir -m 700 -- "$WORK" 2>/dev/null || true; fi
 writable_by_others() { [[ -n $(find "$1" -maxdepth 0 -perm /022 2>/dev/null) ]]; }
@@ -29,6 +34,9 @@ fi
 if writable_by_others "$WORK"; then
   log "closing $WORK to other users (chmod go-w)"; chmod go-w -- "$WORK"
 fi
+# What another user may have left there while it was open: anything near
+# the top not owned by us is refused (the run opens paths there).
+# (Another run may remove its scratch meanwhile: a vanished entry is no error.)
 foreign=$(find "$WORK" -mindepth 1 -maxdepth 2 ! -user "$(id -u)" -print -quit 2>/dev/null || true)
 if [[ -n $foreign ]]; then
   log "FAILED: $foreign in $WORK is not owned by $(id -un)"; exit 1
@@ -76,6 +84,10 @@ if [[ $BACKEND == pg && -z ${VELMORA_TEST_PG_URL:-} ]]; then
   [[ -n $VELMORA_TEST_PG_URL ]] || { log "FAILED: no VELMORA_TEST_PG_URL line in BENCH_PG_ENV"; exit 1; }
 fi
 [[ $BACKEND == pg ]] && export VELMORA_TEST_PG_URL || unset VELMORA_TEST_PG_URL
+# A BENCH_VARS run without --name or --out gets its own name, so it never
+# overwrites the plain run of the same commit it is compared against.
+# The readable part is the keys only (a value never reaches a name or the
+# log); a hash of the whole value keeps two different values apart.
 BV=${BENCH_VARS:-}
 BV_KEYS=$(printf '%s' "$BV" | grep -oE '(^|,)[A-Z][A-Z0-9_]*=' | tr -d ',=' | paste -sd+ - || true)
 AUTO_NAME=0

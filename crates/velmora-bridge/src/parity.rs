@@ -13,6 +13,11 @@ pub const FIRST_REV: u16 = 1;
 
 pub(crate) const ERR_PARITY: BridgeError = BridgeError::Invalid("parity addendum");
 
+/// How many parity articles a new extent of `k` data articles gets: one
+/// per six data articles, rounded up, and at least one.
+///
+/// Only the writer of a new addendum asks. What an extent has is in its
+/// addendum.
 pub fn parity_count(k: usize) -> usize {
     k.div_ceil(6).max(1)
 }
@@ -124,6 +129,15 @@ fn check_rows(rows: &[(u16, [u8; 32])]) -> Result<()> {
     Ok(())
 }
 
+/// A new addendum for the `cipher_size`-byte extent `extent`, beside its
+/// packed plan `plan`: the parity articles `rows` (row number and
+/// SHA-256 of the parity shard each), their identifiers derived from a
+/// fresh seed.
+///
+/// The addendum is expanded again before it is returned, so what is
+/// handed out is what a reader will get. Fails for a plan that is not
+/// packed and for a newsgroup list the form does not hold; such an
+/// extent gets no parity.
 pub fn build<R: FillRandom>(
     rng: &mut R,
     now_secs: i64,
@@ -337,6 +351,9 @@ mod tests {
         }
     }
 
+    /// The addendum of a fixed seed, byte for byte, and what it expands
+    /// to. A change of the form or of the derivation shows here: a
+    /// stored addendum would not expand to the articles that were posted.
     #[test]
     fn the_addendum_of_a_seed_is_pinned() {
         let extent = extent();

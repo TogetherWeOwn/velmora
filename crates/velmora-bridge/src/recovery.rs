@@ -1,3 +1,73 @@
+//! Catalogue recovery records (DESIGN §A.8).
+//!
+//! The catalogue database can be lost or rolled back. Every acknowledged
+//! PutObject, CopyObject, CompleteMultipartUpload and DeleteObject is
+//! therefore also written to `SAFETY`, sealed, **before** its catalogue
+//! batch runs:
+//!
+//! | Blob key | Record | Written |
+//! |---|---|---|
+//! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
+//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch |
+//! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST |
+//! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
+//!
+//! Those are the names of the **flat layout**, which every record
+//! written before the tenant layout has and keeps: a record is never
+//! renamed. The **tenant layout** ([`Layout`]) puts the same names
+//! in a directory of their tenant, `m/x/<tenant id>/`, in place of
+//! `m/`: `m/x/<tenant id>/g_…`, `m/x/<tenant id>/del/g_…`,
+//! `m/x/<tenant id>/art/<extent_id>`, `m/x/<tenant id>/seg/…`. Which of
+//! the two a new record gets is a setting (`RECORD_LAYOUT`); every
+//! reader reads both, whatever the setting, and for ever.
+//!
+//! A generation record has one of two formats. **Format 1**
+//! ([`GenerationManifest`]) is one document with every extent, and it
+//! is used for writes that fit in a single record. **Format 2** is for an object of more
+//! extents than one document should hold: the extents are cut into
+//! [`Segment`]s in `seq` order, each sealed under its own name, and a
+//! [`GenerationHead`] stands where the format-1 record stands. The head
+//! has the object without its extents and, for every segment, where it
+//! begins, how much it holds and the SHA-256 of its sealed bytes. The
+//! segments are stored before the head. A reader takes every count from
+//! the head and believes a segment only if it is the one the head
+//! names ([`GenerationHead::open_segment`]); a record with a segment
+//! that is missing, does not open or does not match is unreadable as a
+//! whole. Only the tenant layout can write format 2.
+//!
+//! Generation and tombstone ids start with their mint time, so the blob
+//! keys of one layout list in time order and a replay can start at a restore point.
+//! On one key the ids are also in commit order. Before a record is
+//! stored, the catalogue raises the key's floor to the record's id
+//! ([`Catalog::raise_floor`], inside [`write_generation`] and
+//! [`write_tombstone`]), and a publication is refused unless its id
+//! sorts after the live generation and is not below the floor
+//! ([`id_after`]). Every id therefore sorts after every record stored
+//! on the key before it: also after the tombstone of a delete that found
+//! nothing left to delete, and after the record of a write whose batch
+//! failed or whose record could not be removed. Replaying the records in
+//! id order then rebuilds what the catalogue served, whatever the clocks
+//! said and whatever became of the other writes.
+//! Records are key-bearing copies: they hold wrapped keys, never plain
+//! ones, and they open only under the KEK version that sealed them.
+//!
+//! Two rules are held by types, not by care at the call sites:
+//!
+//! - **Record before commit.** The catalogue publishes a generation
+//!   only against a [`Recorded`], and only [`write_generation`] makes
+//!   one, after the record is stored.
+//! - **No delete removes a record.** [`BlobStore::delete`] refuses every
+//!   key under `m/`, in the store adapter itself. The one way to remove
+//!   a record is [`discard_generation`], and it takes an
+//!   [`Unpublished`]: what the catalogue makes of the [`Recorded`] when
+//!   it refused the publication (a definite failure: nothing was
+//!   published under that id). A `Recorded` alone does not delete, so a
+//!   record cannot be discarded before the catalogue was asked. When the
+//!   outcome is unknown the proof is gone with the call, so the record
+//!   stays, and so does one whose removal failed. A replay publishes
+//!   such a record, in its place in the order: under every write and
+//!   delete acknowledged after it.
+
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +84,15 @@ use crate::types::{
 pub const RECORD_PREFIX: &str = "m/";
 pub const GENERATION_PREFIX: &str = "m/g_";
 pub const TOMBSTONE_PREFIX: &str = "m/del/g_";
+/// The records of the tenant layout: `m/x/` + a tenant id + `/`, then
+/// what the flat layout has after its `m/`. It lies under
+/// [`RECORD_PREFIX`], so no delete removes such a key, in a Worker of
+/// any version, and the walk of the recovery copy reaches it. It sorts
+/// after every other family under `m/` (`m/art/`, `m/del/`, `m/g_`,
+/// `m/rk/`, `m/seg/`, `m/tc/`, `m/td/`, `m/tk/`, and `m/k/`, `m/t/`,
+/// `m/tref/`, `m/u/`, which are left free for records about a tenant
+/// itself), so the sweep of the recovery copy that ends here passes
+/// over all of them, and holds nothing but these records.
 pub const TENANT_DIR: &str = "m/x/";
 pub const DEFAULT_TENANT: &str = "t_0000000000000000";
 const MAX_TENANT_ID_LEN: usize = 64;
@@ -25,6 +104,16 @@ const SEGMENT_NAME: &str = "seg/";
 
 const RECORD_VERSION: u32 = 1;
 pub const SEGMENTED_VERSION: u32 = 2;
+/// Most segments one head names: a head with more is malformed, and a
+/// writer never makes one. Every reader has to get through all the
+/// segments of a head in one go (the recovery copy before it sends the
+/// head, a replay before it publishes), so this is what one job of each
+/// can read, and the one bound for them all. At 4,096 extents to a
+/// segment it is 786,432 extents. It bounds the reads, not the memory:
+/// a reader holds the extent records of one segment at a time (the
+/// call of a replay that publishes also holds a placement for every
+/// extent of the record), and nothing here bounds the extents of one
+/// segment (the writer does).
 pub const MAX_SEGMENTS: usize = 192;
 pub(crate) const SEGMENT_EXTENTS: usize = 4_096;
 
@@ -108,6 +197,8 @@ impl Layout {
         format!("{}{ARTICLE_NAME}{}", self.root, extent.as_str())
     }
 
+    /// Segment `index` of the set `set`: `seg/<set id>/<index>`, the
+    /// index in five digits, so the segments of a set list in order.
     pub fn segment_key(&self, set: &str, index: u32) -> String {
         format!("{}{SEGMENT_NAME}{set}/{index:05}", self.root)
     }
@@ -230,14 +321,32 @@ pub fn segment_plan_keys(extents: &[ExtentRecord], layout: &Layout) -> Option<Ve
     extents.iter().map(|e| plan_key(&e.id, layout)).collect()
 }
 
+/// Reserved for tenant keys. It lies under [`RECORD_PREFIX`], so no
+/// delete removes such a key, and none of the record kinds above match
+/// it, so a replay does not read one as a record.
 pub const TENANT_KEY_PREFIX: &str = "m/tk/";
 
+/// Revoked access keys: `m/rk/` + an access key id. It lies under
+/// [`RECORD_PREFIX`], so no delete removes one and the recovery copy
+/// carries it, and none of the record kinds a replay reads match it.
 pub const REVOKED_KEY_PREFIX: &str = "m/rk/";
 
+/// Created tenants: `m/tc/` + a tenant id ([`crate::tenancy`]). It lies
+/// under [`RECORD_PREFIX`], so no delete removes one and the recovery
+/// copy carries it, and none of the record kinds a replay of objects
+/// reads match it.
 pub const TENANT_CREATED_PREFIX: &str = "m/tc/";
 
+/// Disabled management tokens: `m/td/` + the lowercase hex SHA-256 of
+/// the token, never the token ([`crate::tenancy`]). Under
+/// [`RECORD_PREFIX`] for the same reasons.
 pub const TOKEN_DISABLED_PREFIX: &str = "m/td/";
 
+/// Owner changes: `m/oc/` + a sequence number, the request's digest and
+/// a nonce ([`crate::reassign`]). It lies under [`RECORD_PREFIX`], so no
+/// delete removes one and the recovery copy carries it, and none of the
+/// record kinds a replay of objects reads match it. It sorts after the
+/// tombstones (`m/del/`) and before the tenant layout ([`TENANT_DIR`]).
 pub const OWNER_CHANGE_PREFIX: &str = "m/oc/";
 
 pub const MAX_KEY_ID_LEN: usize = 128;
@@ -476,6 +585,9 @@ pub struct Tombstone {
     pub deleted_at: i64,
 }
 
+/// `m/rk/<access_key_id>`: the key was revoked. A catalogue export made
+/// before that still holds its row; a restore deletes every key named
+/// by such a record before it replays anything.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRevocation {
     pub v: u32,
@@ -494,6 +606,11 @@ pub struct ArticleRecord {
     pub cipher_len: u64,
     #[serde(with = "b64")]
     pub payload_sha256: Vec<u8>,
+    /// The article's own yEnc name (a standalone single-part article).
+    /// Absent in a record of a row planned before standalone articles,
+    /// and left out when the row has none, so such a record is the same
+    /// bytes as before and a replayed row reposts in the form it was
+    /// posted in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yenc_name: Option<String>,
 }
@@ -504,8 +621,17 @@ pub struct ArticleManifest {
     pub extent_id: String,
     pub plan_rev: u32,
     pub articles: Vec<ArticleRecord>,
+    /// The same plan in its seeded packed form ([`crate::plan`]), when
+    /// the catalogue holds it that way: a replay gives the catalogue the
+    /// small form back, after it has checked it against `articles`. A
+    /// reader from before this field skips it.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
     pub packed: Option<Vec<u8>>,
+    /// The parity addendum of the plan ([`crate::parity`]), when it has
+    /// one: where the extent's parity articles are. `articles` holds the
+    /// data articles only. A replay gives the catalogue the addendum
+    /// back with the packed plan it is beside, after it has checked it
+    /// against that plan. A reader from before this field skips it.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
     pub parity: Option<Vec<u8>>,
 }
@@ -811,6 +937,9 @@ impl ArticleManifest {
                     cipher_offset: a.cipher_offset,
                     cipher_len: a.cipher_len,
                     payload_sha256: digest(&a.payload_sha256)?,
+                    // The catalogue would refuse any other name, and a
+                    // replay's insert skips a refused row without a word:
+                    // such a record is unreadable instead.
                     yenc_name: match &a.yenc_name {
                         Some(name) if !valid_yenc_name(name) => return Err(ERR_RECORD),
                         name => name.clone(),
@@ -878,6 +1007,8 @@ async fn store_new_record<B: BlobStore, K: Kek, R: Serialize>(
     Ok(safety.put_new(name, sealed, &meta).await?.then_some(sha))
 }
 
+/// `None` = no record at `name`. A record that does not open or parse is
+/// an error, never an empty result.
 pub(crate) async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
     safety: &B,
     kek: &K,
@@ -925,6 +1056,9 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     })
 }
 
+/// Builds a format-2 record from ordered windows of extent rows. Only the
+/// current segment and the head entries are kept. A failed writer leaves
+/// its segments unreachable since a fresh attempt uses a new set name.
 pub(crate) struct SegmentWriter<'a, B, K> {
     safety: &'a B,
     kek: &'a K,
@@ -1022,6 +1156,8 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
         Ok(())
     }
 
+    /// Publishes the recovery head only after every segment exists. The
+    /// caller still needs to commit the generation with the upload fence.
     pub(crate) async fn finish<C: Catalog>(
         mut self,
         catalog: &C,
@@ -1063,6 +1199,9 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
     }
 }
 
+/// Writes the tombstone (`m/del/<id>` in the flat layout), after it
+/// raised the floor of the key to the id. The caller deletes only after
+/// this returned `Ok`.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_tombstone<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
@@ -1102,6 +1241,17 @@ pub struct NewTombstone<'a> {
 
 const RECORD_WRITES: usize = 6;
 
+/// [`write_tombstone`] for several keys of one bucket, each key once,
+/// with the catalogue calls of all of them in one batch each: the
+/// floors are raised, then every record is stored, then the floors of
+/// the stored ones are settled. The answer has, for each tombstone in
+/// its order, what `write_tombstone` would have answered; the caller
+/// deletes a key only where it is `Ok`.
+///
+/// `Err` = a catalogue batch failed. Then no key may be deleted on its
+/// tombstone: either no record was stored at all, or the records stand
+/// with their floors raised and not settled, as after a
+/// `write_tombstone` that failed at the same step.
 pub async fn write_tombstones<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -1149,6 +1299,10 @@ pub async fn write_tombstones<C: Catalog, B: BlobStore, K: Kek>(
     Ok(stored)
 }
 
+/// Writes `m/rk/<access_key_id>`. The caller deletes the key's rows only
+/// after this returned `Ok`, so no key is gone from the catalogue
+/// without the record that keeps it gone across a restore. Writing it
+/// again (a revocation that is retried) stores the same facts.
 pub async fn write_key_revocation<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1174,6 +1328,9 @@ pub async fn write_key_revocation<B: BlobStore, K: Kek>(
     .await
 }
 
+/// Whether a revocation record of `akid` is stored. By its name alone,
+/// as a restore reads them: forging one needs write access to `SAFETY`
+/// and could only refuse a key.
 pub async fn revocation_recorded<B: BlobStore>(safety: &B, akid: &str) -> Result<bool> {
     if !valid_key_id(akid) {
         return Ok(false);
@@ -1189,6 +1346,11 @@ pub async fn read_key_revocation<B: BlobStore, K: Kek>(
     read(safety, kek, &revocation_key(akid)).await
 }
 
+/// Writes the article plan record (`m/art/<extent_id>` in the flat
+/// layout) from the plan the catalogue holds. An
+/// extent's plan never changes, so a second write stores the same plan
+/// again; it also replaces a record that no longer opens. The caller
+/// posts only after this returned `Ok`.
 pub async fn write_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,

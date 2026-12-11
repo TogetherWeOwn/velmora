@@ -1,3 +1,14 @@
+//! Bucket-level calls clients make with an access key: HeadBucket,
+//! GetBucketLocation, and a SigV4-signed CreateBucket or DeleteBucket.
+//!
+//! All four authenticate exactly like an object request. To a caller
+//! whose signature verified, a bucket that does not exist and one the key
+//! holds no grant on are indistinguishable (`NoSuchBucket`), so none of
+//! them tells a caller which names exist; a caller that did not
+//! authenticate learns nothing about buckets at all.
+//! None of them changes state: buckets are created and deleted with the
+//! admin bearer token.
+
 use std::rc::Rc;
 
 use velmora_s3_proto::ErrorCode;
@@ -94,6 +105,12 @@ pub(super) async fn create_bucket_signed<
     }
 }
 
+/// `DELETE /<bucket>` signed with an access key. Deleting a bucket is an
+/// admin action (the admin bearer token), so this never changes state.
+/// A key that may write the bucket learns `BucketNotEmpty` while the
+/// bucket could not be deleted anyway, as S3 clients expect of a bucket
+/// that still holds objects; an empty one is `AccessDenied`, and a bucket
+/// the key holds no grant on is `NoSuchBucket` like everywhere else.
 pub(super) async fn delete_bucket_signed<
     C: Catalog,
     B: BlobStore,

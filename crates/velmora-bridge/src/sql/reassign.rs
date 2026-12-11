@@ -44,6 +44,11 @@ pub(super) async fn owner_change_seq<S: Sql>(c: &SqlCatalog<S>) -> Result<i64> {
     }
 }
 
+/// The writes of one owner change, in their order: the keys' principal
+/// first, so that a moved key's grants on a moved bucket are not taken
+/// for grants of the old owner; then, per bucket, the grants of the old
+/// owner's keys that stay behind, and the owner; then the keys' grants
+/// on buckets of other owners (removed, or a guard that refuses them).
 fn writes(change: &OwnerChangeRecorded, drop_cross: bool) -> Vec<Stmt> {
     let owner = change.owner();
     let mut stmts = Vec::new();
@@ -118,6 +123,13 @@ fn mark(change: &OwnerChangeRecorded, now: UnixMs) -> Vec<SqlValue> {
     ]
 }
 
+/// See [`crate::ports::Catalog::owner_change_settle`]. One batch: the
+/// raise and the mark commit together, so a replay or a transaction of
+/// the change either committed before it (and its log is read after) or
+/// is refused after it. While a replay is under way, or on a catalogue
+/// below `stamp`, it writes nothing and answers `None`: a raise then
+/// could put the sequence number past records the replay has still to
+/// apply.
 pub(super) async fn owner_change_settle<S: Sql>(
     c: &SqlCatalog<S>,
     change: &OwnerChangeRecorded,
@@ -218,6 +230,9 @@ pub(super) async fn owner_change_forget<S: Sql>(
     }
 }
 
+/// See [`crate::ports::Catalog::replay_owner_change`]. One batch,
+/// guarded by the sequence number only: a replay runs while the
+/// catalogue refuses other writes.
 pub(super) async fn replay_owner_change<S: Sql>(
     c: &SqlCatalog<S>,
     change: &OwnerChangeRecorded,
@@ -255,6 +270,9 @@ const SET_PRINCIPAL: &str =
 
 const SET_OWNER: &str = "UPDATE buckets SET owner = ?2 WHERE id = ?1 AND owner <> ?2";
 
+/// The grants on the bucket of the keys of its present owner, unless
+/// that owner is the new one. The keys that move were given the new
+/// principal before, so theirs stay.
 const DROP_OLD_OWNER_GRANTS: &str = "DELETE FROM grants WHERE bucket_id = ?1 \
              AND access_key_id IN (SELECT access_key_id FROM access_keys \
                WHERE principal = (SELECT owner FROM buckets WHERE id = ?1) \

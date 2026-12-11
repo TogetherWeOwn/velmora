@@ -39,6 +39,8 @@ pub(super) fn shape() -> BridgeError {
     BridgeError::Sql("pg: unexpected result shape".into())
 }
 
+/// Ignore server message, detail, hint, SQL and bound values. They can
+/// contain credentials or catalogue data.
 pub(super) fn from_driver(error: tokio_postgres::Error) -> BridgeError {
     error.as_db_error().map_or_else(statement_failed, |db| {
         classify(db.code().code(), db.constraint())
@@ -56,6 +58,8 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
     }
 }
 
+/// A guard is only a refusal if observed in the ordered write transaction,
+/// not at startup, while finishing, or on a lock-free query.
 pub(super) fn without_guard(error: BridgeError) -> BridgeError {
     match error {
         BridgeError::GuardFailed | BridgeError::CatalogueClosed => statement_failed(),

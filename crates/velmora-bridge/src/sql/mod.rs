@@ -1,3 +1,32 @@
+//! `SqlCatalog<S: Sql>`: the one `Catalog` implementation (DESIGN §A.11).
+//!
+//! A trait impl cannot be split across files, so this module holds the
+//! whole `impl Catalog` and forwards each method to a free function in the
+//! submodule that owns it. Each submodule belongs to one lane:
+//!
+//! | module | methods |
+//! |---|---|
+//! | `auth` | buckets, access keys, grants |
+//! | `objects` | live object, commit, copy, delete, list, admin status, safety CAS |
+//! | `uploads` | multipart (guarded batches, receipt) |
+//! | `outbox` | leases, article plan, verification, release, dispatcher reads |
+//! | `gc` | due rows, begin, done |
+//! | `permits` | provider connection slots, pool-shared limits |
+//! | `health` | provider load, failures and cooldown |
+//! | `intents` | slices of a multi-extent write: record, publish guard, fence, sweep |
+//! | `recovery` | tombstone-ordered delete, upload extent rows |
+//! | `replay` | recovery replay: extents, article plans, publication |
+//!
+//! An extent is in service while a live generation references it through
+//! `generation_extents`, or a part of an open upload names it. A copy adds
+//! such a reference, so every statement that retires a generation, queues
+//! or runs garbage collection, or decides a release asks that question
+//! (`live_ref!`, `part_ref!`) instead of looking at the one generation the
+//! extent was first written for.
+
+/// True while a live generation references the extent `$x` (an SQL
+/// expression). With `except`, references from that generation do not
+/// count: it is the one being retired.
 macro_rules! live_ref {
     ($x:literal) => {
         concat!(
@@ -122,6 +151,11 @@ use crate::types::{R2Copies, Resend, UploadState};
 
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
+/// Says that a publication batch failed its guard and wrote nothing.
+/// The field is private to this module: only the catalogue code in it
+/// can make one, and [`Recorded::refused`] asks for it, so no other code
+/// in the crate can turn the proof of a record into the one that
+/// deletes it.
 pub(crate) struct GuardRefused(());
 
 #[doc(hidden)]
@@ -149,6 +183,11 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
+    /// Serve PutBucketVersioning (`BUCKET_VERSIONING=on`). Everything else
+    /// about versioning follows the catalogue's `bucket_versioning` rows
+    /// whether or not this is on: a Worker with it off still keeps the
+    /// versions of a bucket configured by another, so the first row can
+    /// only appear once a release that understands versioning serves.
     pub fn enable_bucket_versioning(&mut self) -> Result<()> {
         if !self.sql.supports_bucket_versioning() {
             return Err(BridgeError::Sql(
@@ -185,6 +224,11 @@ impl<S: Sql> SqlCatalog<S> {
         self.gate.as_deref().filter(|g| g.active())
     }
 
+    /// The gate a permit of `class` is the business of. A drill's slots
+    /// (`drill_conns`) are never a gate's: they are rows under a name of
+    /// their own that no gate seizes, and a gate asked for one would
+    /// hand out a slot of the provider's `max_conns`, which a drill
+    /// must not take from reads and jobs.
     fn gate_of(&self, class: PermitClass) -> Option<&dyn PermitGate> {
         self.active_gate().filter(|_| class != PermitClass::Drill)
     }
@@ -626,6 +670,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         id: &GenerationId,
         generation: bool,
     ) -> Result<()> {
+        // A record writer asks. Without the bucket there is no floor to
+        // hold the record's id, and no record may be stored.
         match objects::raise_floor(self, bucket, key, id, generation).await? {
             0 => Err(BridgeError::Invalid("the bucket of the key does not exist")),
             _ => Ok(()),
@@ -683,6 +729,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         objects::key_heads(self, bucket, keys).await
     }
     async fn raise_floors(&self, bucket: &BucketId, ids: &[(&str, &GenerationId)]) -> Result<()> {
+        // As `raise_floor`: without the bucket no record may be stored.
         match objects::raise_floors(self, bucket, ids).await? {
             true => Ok(()),
             false => Err(BridgeError::Invalid("the bucket of the key does not exist")),
@@ -707,6 +754,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         objects::raise_floor(self, bucket, key, id, false).await?;
         objects::settle_floor(self, bucket, key, id).await?;
+        // On a bucket with versioning configured (a restored branch) the
+        // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
             return versioning::replay_marker(self, bucket, key, id, now).await;
         }

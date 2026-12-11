@@ -7,9 +7,25 @@
 //! hundreds of calls into the runtime for each MiB, and they cost about
 //! as much processor time as hashing the bytes.
 //!
-//! Dropping the stream asks the runtime to close the socket. The
-//! runtime closes a socket whose streams are held by a reader and a
-//! writer; the end-to-end run counts connections at the server.
+//! [`WorkerStream`] takes one reader and one writer when the connection
+//! opens and keeps them for its life. Where the runtime's stream takes
+//! reads into a caller's buffer (a "bring your own buffer" reader) it
+//! asks for up to [`READ_BUFFER_BYTES`] in one read, into one buffer that
+//! is used again for the next; otherwise it reads chunks as the runtime
+//! hands them over. Either way the bytes are the same bytes in the same
+//! order ([`super::chunk_reader`], tested natively), and a chunk is
+//! copied once, into the caller's buffer.
+//!
+//! What does not change:
+//! - A read or write in flight belongs to the stream, not to the future
+//!   that started it. A caller that gives up (a timeout) loses nothing
+//!   the runtime handed over; the next read picks the same read up.
+//! - A write is done when the runtime's write promise settles, and a
+//!   shutdown first waits for the write in flight, then closes the
+//!   writable side.
+//! - Dropping the stream asks the runtime to close the socket. The
+//!   runtime closes a socket whose streams are held by a reader and a
+//!   writer; the end-to-end run counts connections at the server.
 
 #![cfg(all(feature = "worker-transport", target_arch = "wasm32"))]
 
@@ -144,6 +160,7 @@ impl ChunkPort for SocketChunks {
         if at == 0 && dst.len() == chunk.length() as usize {
             chunk.copy_to(dst);
         } else {
+            // Offsets fit: a chunk is no longer than `u32::MAX`.
             chunk
                 .subarray(at as u32, (at + dst.len()) as u32)
                 .copy_to(dst);
@@ -270,6 +287,8 @@ impl AsyncWrite for WorkerStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write.is_none() {
+            // The bytes are copied out before the call returns: the
+            // caller's buffer is free while the write is in flight.
             let write = self
                 .writer
                 .write(&Uint8Array::from(buf))

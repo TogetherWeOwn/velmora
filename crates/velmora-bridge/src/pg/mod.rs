@@ -44,6 +44,7 @@ pub fn single_sync_request_bytes(
     Ok(batch::single_sync_bytes(lock_key, &prepared, batch::COMMIT))
 }
 
+/// Redact connection failures before they leave a runtime connector.
 pub fn classify_connect_error(error: tokio_postgres::Error) -> crate::BridgeError {
     error::before_catalogue(error)
 }
@@ -92,6 +93,9 @@ pub trait PgConnect {
 pub enum WriteTx {
     #[default]
     SingleSync,
+    /// Typed parameters, one Sync per statement, every request enqueued
+    /// before the first reply. A proxy that forwards one request at a time
+    /// holds W1 across each request's wait.
     Pipeline,
 }
 

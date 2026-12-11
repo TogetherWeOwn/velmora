@@ -35,6 +35,8 @@ pub use postgres::{
     write_tx as pg_write_tx, TestPostgres,
 };
 
+/// Selects the catalogue fixture explicitly requested by the test environment.
+/// A configured PostgreSQL connection that fails never falls back to SQLite.
 pub enum TestSql {
     Sqlite(Box<RusqliteSql>),
     #[cfg(feature = "testkit-pg")]
@@ -951,6 +953,7 @@ impl JobSink for FakeJobs {
     }
 }
 
+/// Fixed test KEKs. Never use outside tests.
 pub struct TestKek {
     active: u32,
     keys: BTreeMap<u32, KekBytes>,

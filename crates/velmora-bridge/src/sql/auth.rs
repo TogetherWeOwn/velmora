@@ -1,3 +1,8 @@
+//! Buckets, access keys and grants (catalogue lane A).
+//!
+//! Lookups fail closed: a disabled access key is indistinguishable from
+//! one that does not exist. It has no row, no grant and no buckets.
+
 use super::objects::{ms, text, Cols};
 use super::replay::{guard_no_replay, replay_active};
 use super::uploads::guarded;
@@ -105,6 +110,9 @@ pub(super) async fn bucket_in_use<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) 
     }
 }
 
+/// See [`crate::ports::Catalog::delete_bucket`]. The guards and deletes
+/// are one batch: a write commits before it (and this batch either cleans
+/// up CORS or refuses a nonempty bucket) or after it (and finds no bucket).
 pub(super) async fn delete_bucket<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Result<Guard<()>> {
     delete_bucket_guarded(c, &b.id, guard_bucket_id(b)).await
 }
@@ -172,6 +180,9 @@ pub(super) fn create_key_stmt(k: &AccessKeyRow) -> (&'static str, Vec<SqlValue>)
     )
 }
 
+/// The owner-checked grant write of [`put_grant_if_present`]: it stores
+/// the grant only while the key and the bucket exist and the bucket's
+/// owner is the key's principal, in the statement that writes it.
 pub(super) fn present_grant_stmt(
     akid: &str,
     bucket: &str,
@@ -203,11 +214,15 @@ pub(super) fn guard_bucket_id(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
     (GUARD_BUCKET_ID, vec![text(b.id.as_str()), text(&b.name)])
 }
 
+/// Buckets the key holds a grant on and whose owner is the key's
+/// principal, by name. Empty for a disabled key. A grant across owners
+/// gives no access (`service::common::owned_by`), so it lists nothing.
 pub(super) async fn buckets_for<S: Sql>(c: &SqlCatalog<S>, akid: &str) -> Result<Vec<Bucket>> {
     let rows = c.sql.query(BUCKETS_FOR, &[text(akid)]).await?;
     rows.into_iter().map(bucket_row).collect()
 }
 
+/// The key's row, only while it is active.
 pub(super) async fn access_key<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -241,6 +256,7 @@ impl<S: Sql> SqlCatalog<S> {
         rows.into_iter().next().map(access_key_row).transpose()
     }
 
+    /// The PG writer lock serializes this batch with every other mint.
     pub(crate) async fn create_internal_key(&self, row: &AccessKeyRow) -> Result<Guard<()>> {
         guarded(
             self,
@@ -304,6 +320,9 @@ pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     let bucket = row.split_off(KEY_WIDTH);
     let key = joined(row, 0).map(access_key_row).transpose()?;
     let bucket = joined(bucket, 1).map(bucket_row).transpose()?;
+    // The statement reads a bucket only with the key and a permission only
+    // with both; anything else is a statement that does not do what it
+    // says, so nothing of it is used.
     if (bucket.is_some() && key.is_none()) || (perm.is_some() && bucket.is_none()) {
         return Err(BridgeError::Sql("authority: rows".into()));
     }
@@ -314,6 +333,8 @@ fn joined(cols: Row, at: usize) -> Option<Row> {
     (!matches!(cols.get(at), None | Some(SqlValue::Null))).then_some(cols)
 }
 
+/// The key's permission on exactly this bucket. `None` without a grant,
+/// and for a disabled key.
 pub(super) async fn grant<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -337,6 +358,8 @@ pub(super) async fn access_key_exists<S: Sql>(c: &SqlCatalog<S>, akid: &str) -> 
     }
 }
 
+/// See [`crate::ports::Catalog::list_access_keys`]. One query: the page
+/// of keys, each joined to its grants. `secret_wrapped` is not selected.
 pub(super) async fn list_access_keys<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
@@ -371,6 +394,12 @@ pub(super) async fn list_access_keys<S: Sql>(
     Ok(keys)
 }
 
+/// See [`crate::ports::Catalog::delete_access_keys`]. The ids travel as
+/// one JSON array, so a page of any size is four statements: the revoked
+/// mark of the keys the management plane has a row for, then a revoked
+/// row for each tenant key it has none for (both read each key's owner
+/// from its row), then the grants, then the rows. On a backend without
+/// the key table (legacy D1) only the last two.
 pub(super) async fn delete_access_keys<S: Sql>(
     c: &SqlCatalog<S>,
     akids: &[String],
@@ -529,6 +558,11 @@ const GUARD_NO_ACTIVE_INTERNAL_KEY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WH
     (SELECT 1 FROM access_keys WHERE principal = ?1 AND substr(access_key_id, 1, 4) = ?2 \
        AND status = 'active')";
 
+/// [`ACTIVE_KEY`], then [`BUCKET_BY_NAME`] only with that key and a
+/// nonempty name, then [`ACTIVE_GRANT`] only with both, joined. Each
+/// later lookup key is NULL unless the earlier row was found, so no index
+/// is searched for a row that the lookups in turn would not have read.
+/// The columns of [`AUTHORITY`]: the key, the bucket and the permission.
 macro_rules! authority_cols {
     () => {
         "k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
@@ -575,6 +609,9 @@ const LIST_KEYS: &str = "SELECT k.access_key_id, k.status, k.created_at, b.name,
              LEFT JOIN buckets b ON b.id = g.bucket_id \
              ORDER BY k.access_key_id, b.name";
 
+/// Marks the management plane's row of each key revoked at `?2`, under
+/// the key's owner as its row still says, unless it is marked already.
+/// Runs before the rows go. A key the plane never saw has no row here.
 pub(super) const MARK_REVOKED: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?2, \
     tenant = COALESCE((SELECT k.principal FROM access_keys k \
                        WHERE k.access_key_id = mgmt_keys.access_key_id), tenant) \
@@ -586,6 +623,10 @@ pub(super) const MARK_REVOKED_PG: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?
     WHERE access_key_id = ANY (ARRAY(SELECT jsonb_array_elements_text(?1::jsonb))) \
     AND revoked_at_ms IS NULL";
 
+/// A revoked row for each tenant key the management plane has no row for
+/// (a key moved in by an assignment, or made outside the plane): so the
+/// plane answers it as revoked too. An `admin` key, whose principal is no
+/// tenant, gets none. Runs after [`MARK_REVOKED`] and before the rows go.
 pub(super) const INSERT_REVOKED: &str = "INSERT INTO mgmt_keys(access_key_id, tenant, name, \
     seq, created_at_ms, revoked_at_ms) \
     SELECT k.access_key_id, k.principal, NULL, 1, k.created_at, ?2 FROM access_keys k \

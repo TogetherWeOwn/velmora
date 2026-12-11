@@ -20,6 +20,8 @@ use velmora_bridge::plan::plan_seeded;
 use velmora_bridge::post::bench_render_article;
 use velmora_bridge::{ArticleRow, BucketId, ExtentId, ExtentRow, ExtentState, SafetyState, UnixMs};
 
+/// A fixed xorshift stream. The benchmark needs the same bytes on every
+/// run, not secrecy: nothing sealed here leaves the process.
 pub struct FixedRng(u64);
 
 impl FillRandom for FixedRng {

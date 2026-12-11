@@ -49,6 +49,8 @@ pub const MAX_PAR2_FILES: usize = 4_096;
 
 pub const MAX_PAR2_RECOVERY_SLICES: usize = 65_536;
 
+/// Streaming zero-run hasher chunk: zero padding is hashed in pieces of this
+/// size so verification never holds a slice-sized zero allocation.
 const ZERO_CHUNK_SIZE: usize = 8192;
 
 fn packet_type(suffix: &[u8]) -> [u8; 16] {
@@ -735,6 +737,8 @@ fn gf2_matrix_square(square: &mut [u32; GF2_DIMENSION], mat: &[u32; GF2_DIMENSIO
     }
 }
 
+/// Feeds `n` zero bytes into the hasher in fixed chunks, so padding work
+/// never allocates proportionally to an untrusted block size.
 fn update_zero_run(hash: &mut crc32fast::Hasher, mut n: u64) {
     let zeros = [0u8; ZERO_CHUNK_SIZE];
     while n > 0 {

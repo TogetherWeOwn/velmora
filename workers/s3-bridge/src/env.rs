@@ -1,3 +1,14 @@
+//! Bindings and secrets -> validated `Bridge`, built once per isolate.
+//!
+//! Values are read inside the process and never logged; a refusal names a
+//! variable, binding or rule only. A refused configuration is not cached,
+//! so every request fails closed with a class-only `500` until it is fixed.
+//!
+//! Dev only: `DEV_MEMORY_LOG=on` adds a line after every request with the
+//! size of the isolate's wasm memory and its byte budget (see
+//! [`memory_line`]). It is how the memory bound of concurrent uploads is
+//! measured on a test deployment.
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;

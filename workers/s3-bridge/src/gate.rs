@@ -12,6 +12,9 @@
 //!
 //! A Rust object class cannot export RPC methods, so there is no stub
 //! to hold instead of the socket.
+//!
+//! Nothing here logs a provider's host or credentials: they never reach
+//! the object. A log line carries the gate's state as numbers only.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -137,6 +140,10 @@ impl PermitGate {
         Ok(gate)
     }
 
+    /// Closes the sessions whose holder has gone without a word: its
+    /// slots have run out and it has not asked since. The socket of
+    /// such a session may be all that keeps the holder's invocation
+    /// from ending.
     fn reap(&self, gate: &Gate<CatalogSql, DoStore>) {
         let now = WorkerClock.now();
         for ws in self.state.get_websockets() {
@@ -225,6 +232,8 @@ impl DurableObject for PermitGate {
                 return refused(e);
             }
         };
+        // The session is kept with its socket before the reply leaves:
+        // a slot the caller hears of is one the object finds again.
         let accepted = (|| {
             let raw = serde_json::to_string(&reply).ok()?;
             let pair = WebSocketPair::new().ok()?;
@@ -451,6 +460,8 @@ impl GateSession for DoSession {
 
 impl Drop for DoSession {
     fn drop(&mut self) {
+        // The socket may outlive this end of it (a session forgotten
+        // after its invocation ended): it must not call what is gone.
         let socket: &web_sys::WebSocket = self.ws.as_ref();
         let (message, end) = (
             self.on_message.as_ref().unchecked_ref(),

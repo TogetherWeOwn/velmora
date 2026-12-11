@@ -101,6 +101,7 @@ def identity(row):
 
 def plan_store(store, control, args, scratch, scope):
     records = store.inventory()
+    # A mistaken store/prefix must not produce an apparently clean plan.
     found = any(r["name"] == control and r["current"] and not r["marker"] for r in records)
     if not found:
         raise ShredError("current recovery listing lacks its positive control")

@@ -285,6 +285,7 @@ class Replay:
         seed = getattr(self.a, "seed", None)
         if seed is None:
             seed = random.SystemRandom().getrandbits(48)
+        # The prefix is the run's own, whatever the seed: two runs never share keys.
         meta = {
             "endpoint": self.a.endpoint,
             "bucket": self.a.bucket,

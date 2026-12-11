@@ -227,6 +227,8 @@ class Run:
 
         response = attempt()
         if response is None and required:
+            # An acknowledged write must be readable even if the first check
+            # encountered transient backpressure.
             for delay in (1, 3):
                 if self.stop.wait(delay):
                     break

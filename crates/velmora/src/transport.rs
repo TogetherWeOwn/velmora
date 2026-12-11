@@ -53,6 +53,9 @@ pub struct BufferedTransport<T: Transport> {
     usable: bool,
 }
 
+/// Bytes asked of the transport per read. A whole article body arrives in
+/// a few reads instead of one per 4 KiB, which matters where every read is
+/// a call out of the runtime (a Workers socket).
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 struct DotBlockCancelGuard<'a, T: Transport> {

@@ -172,6 +172,9 @@ impl CorsConfiguration {
         Ok(doc)
     }
 
+    /// First rule matching the origin, method, and all requested header names.
+    /// Actual requests pass no requested headers; their authentication and
+    /// ordinary request headers are independent of CORS.
     pub fn first_match<'a>(
         &'a self,
         origin: &'a str,

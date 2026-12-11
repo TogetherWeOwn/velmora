@@ -1,3 +1,11 @@
+//! ListObjectsV2, ListObjects (V1) and ListBuckets.
+//!
+//! The catalogue returns rows in key order, one per group when the
+//! listing has a delimiter; the protocol crate folds common prefixes and
+//! renders the page. Continuation tokens are tagged
+//! with a key derived from the active KEK, so a token is only good for
+//! the listing that issued it.
+
 use std::rc::Rc;
 
 use velmora_s3_proto::listing::{list_buckets_response, BucketEntry, ListObjectsV2, ObjectEntry};

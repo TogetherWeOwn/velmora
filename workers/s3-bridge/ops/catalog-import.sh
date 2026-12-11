@@ -59,6 +59,8 @@ get_capped() {
   else
     download=("$wrangler" r2 object get "$BUCKET/$key" --pipe --remote "$@")
   fi
+  # Cap staging at the byte limit plus the caller's overflow sentinel.
+  # Keep object data out of the diagnostic log.
   { "${download[@]}" </dev/null 2>&1 >&3 | catalog_redact_log >>"$log"; } 3>&1 |
     head -c "$limit" >"$out" || status=$?
   if (( status != 0 )) && [[ $(wc -c <"$out") != "$limit" ]]; then
@@ -340,9 +342,13 @@ plan=$(jq -acer '{format: 1, tables}' "$WORK/split.json")
 printf '%s\n' "$plan" >"$verification_plan"
 python3 -I "$HERE/sql_longest_statement.py" validate-plan "$verification_plan" "${verify_flags[@]}" ||
   die 'invalid dump verification plan'
+# Escape SQL text literals. This plan was derived solely from the checksum-
+# verified dump, and is captured before the first schema or data batch runs.
 snapshot_sql=${snapshot_ref//\'/\'\'}
 plan_sql=${plan//\'/\'\'}
 (( ${#plan_sql} + ${#snapshot_sql} <= 60000 )) || die 'the dump verification plan is too large for a D1 marker'
+# Claim the empty database atomically. A second host may have completed
+# its load during staging, even if the earlier probe found no tables.
 cat >"$WORK/claim.sql" <<SQL
 SELECT CASE WHEN EXISTS($user_table_select) THEN json('catalogue target is no longer empty') END;
 CREATE TABLE _velmora_import_incomplete (restore_point INTEGER NOT NULL, snapshot TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('loading','verify','mismatch')), verification TEXT NOT NULL);

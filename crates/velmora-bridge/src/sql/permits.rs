@@ -1,6 +1,64 @@
+//! Provider connection permits: fenced D1 slots (catalogue lane B).
+//!
+//! One row per allowed connection. Acquiring a slot bumps its `token`;
+//! renew and release name the slot **and** the token, so a holder whose
+//! permit expired and was taken over can neither extend nor free it.
+//!
+//! # Source addresses (`max_ips`)
+//!
 //! Providers also limit the addresses an account is connected from at
 //! once. All connections of one Worker invocation leave from one address,
-//! so `holder` names the invocation (one job run, one cold read).
+//! so `holder` names the invocation (one job run, one cold read), and a
+//! provider with `max_ips` hands slots to at most that many holders at a
+//! time, each of which may take several.
+//!
+//! There is no holder row. A holder exists on a provider exactly while
+//! one of its slots is live there (`lease_until >= now`), so:
+//! - it cannot leak: when the last slot is released or expires, the
+//!   address is free, with nothing else to clean up;
+//! - it cannot come back: a renewal extends a live slot only, so a holder
+//!   whose slots all expired has to acquire again, under the limit;
+//! - the count and the take are one statement, like the pool count.
+//!
+//! Each slot records whether a background job or a read took it. Reads
+//! may use every address. Background jobs use one fewer when the
+//! provider allows two or more, counted over background holders only: a
+//! read in flight does not take an address away from the jobs, and the
+//! jobs never take the last one from the reads.
+//!
+//! Before a slot is taken on such a provider, every slot of it that has
+//! expired is freed. A renewal carries the time its caller read before
+//! the round trip, so one that arrives late could otherwise extend a
+//! slot that had expired by the time another holder was let in, and put
+//! a holder too many on the provider. A freed slot cannot be renewed.
+//!
+//! # Lifetimes
+//!
+//! A slot lives as long as its class says ([`PermitClass::permit_secs`]),
+//! from the acquire and from every renewal: a background job's
+//! [`PERMIT_SECS`](crate::ports::PERMIT_SECS), a read's much shorter
+//! [`READ_PERMIT_SECS`](crate::ports::READ_PERMIT_SECS). The renewal
+//! takes the class from the row.
+//!
+//! A holder that goes away without releasing keeps its slots and its
+//! address until they expire. A crashed job is one case. A cold read
+//! whose client hung up is the other: the first piece of a response is
+//! read while the request is kept alive, so it finishes and releases,
+//! but the later pieces are read as the body is pulled, and their
+//! future is dropped where it waits and cannot release. That is why a
+//! read's slot is short-lived: on a provider with one address a dropped
+//! read keeps every other caller out for that long and no longer.
+
+//!
+//! # Drill slots
+//!
+//! A provider with `drill_conns` has that many slots more, for drills
+//! only ([`PermitClass::Drill`]). They are rows of the same table under
+//! another name ([`ProviderConfig::drill_key`]), so every count above
+//! (a provider's slots, its holders, its pool) is a count without them:
+//! a drill that holds all of them takes nothing from a read or a job,
+//! and no read or job is ever handed one. They are fenced, renewed and
+//! freed like any slot, with the lifetime of a read.
 
 use super::uploads::{ms, text, Cols};
 use super::SqlCatalog;
@@ -67,6 +125,17 @@ pub(super) async fn sweep_gates<S: Sql>(
     gate.sweep(&seized_by).await
 }
 
+// One statement, so the pool count and the take cannot interleave with
+// another acquire. `?6` is the pool (NULL = none) and `?7` its limit: the
+// slot is taken only while fewer than `?7` slots tagged with the pool are
+// held. The tag is written on every acquire, so a held slot always counts
+// against the pool it was taken under.
+//
+// `?8` is the address limit (NULL = none). A holder that has a live slot
+// on the provider already takes more without a count: it adds no address.
+// Any other holder needs fewer than `?8` holders with a live slot there,
+// and a background job (`?9` = 1) also fewer than `?10` background
+// holders. `?9` is written on the slot.
 macro_rules! take_slot {
     ($order:literal, $pool:literal, $ip_limit:literal) => {
         concat!(
@@ -153,6 +222,13 @@ pub(super) async fn acquire_permit<S: Sql>(
     Ok(None)
 }
 
+/// Takes a free or expired drill slot of `p`, one of its `drill_conns`
+/// (see the module docs). `None` = they are all held, or it has none.
+///
+/// No pool and no address count: the slots are outside the pool, and a
+/// provider with an address limit has them only behind its proxies
+/// (the configuration refuses it otherwise), where an invocation more
+/// is not an address more.
 async fn acquire_drill<S: Sql>(
     c: &SqlCatalog<S>,
     p: &ProviderConfig,
@@ -211,6 +287,8 @@ fn permit_params(p: &Permit) -> Result<Vec<SqlValue>> {
     ])
 }
 
+/// Extends a permit that is still held and not yet expired. `false`: the
+/// caller no longer owns a slot and must drop its connection.
 pub(super) async fn renew_permit<S: Sql>(
     c: &SqlCatalog<S>,
     p: &Permit,
@@ -261,6 +339,8 @@ const RELEASE_PERMIT: &str = "UPDATE provider_permits SET lease_until = 0, holde
 const TAKE_ASC: &str = take_slot!("ASC", "?6", "?8");
 const TAKE_DESC: &str = take_slot!("DESC", "?6", "?8");
 
+// An absent pool or IP limit binds UNKNOWN, so its IS NULL test has to
+// provide a type even though the other occurrences have a typed context.
 const TAKE_ASC_PG: &str = take_slot!("ASC", "?6::text", "?8::bigint");
 const TAKE_DESC_PG: &str = take_slot!("DESC", "?6::text", "?8::bigint");
 

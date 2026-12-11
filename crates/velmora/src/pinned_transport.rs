@@ -1,3 +1,28 @@
+//! Pinned, cancellable NNTP transport proof for NZB fetch.
+//!
+//! Fail-closed policy consumed by the NZB intake wiring (separate intake
+//! card, untouched here) and the stream pool dial sites: TLS-on unless the
+//! plaintext acknowledgment is set, NNTP port allowlist, cooperative
+//! cancellation, names-only diagnostics.
+//!
+//! - **Allowlist:** [`ALLOWED_NNTP_PORTS`] (`119`, `563` — the NNTP
+//!   conventions; the policy additionally requires TLS-on unless the
+//!   plaintext acknowledgment is set, so `119` is only valid as a TLS
+//!   port here for unacknowledged configs, never as unacknowledged
+//!   plaintext).
+//! - **TLS-first order:** [`validate_nntp_endpoint`] checks `tls` BEFORE the
+//!   port allowlist. A TLS-off config without the plaintext acknowledgment
+//!   ([`NntpConfig::allow_insecure_plaintext`]) is
+//!   [`TransportRejection::TlsRequired`] whatever the port — port policy
+//!   never launders a plaintext config into a port error. An
+//!   acknowledged-plaintext config (the vault's explicit opt-in, mirrored
+//!   onto the dial config by the pool's vault-read slice) skips only the
+//!   TLS check; the port allowlist still applies.
+//! - **Cancel bound:** [`CANCEL_BOUND_MS`] (`1_000` ms). [`with_cancel`]
+//!   resolves the fetch unless the cancel future resolves first; a cancelled
+//!   session has unknown wire state, so the caller must discard the client
+//!   and reconnect, never reuse it. The fetch future is dropped at cancel
+//!   (no partial-output contract).
 //! - **Stable codes:** [`TransportRejection::code`] returns
 //!   `transport_tls_required`, `transport_port_not_allowed`
 //!   (port payload never changes the code), `transport_cancelled`. The
@@ -13,6 +38,12 @@
 //!   must use the pinned entry point for its target (native or Workers).
 //!   This is an NNTP dial policy for NZB fetch, not the HTTPS pinned-443
 //!   contract.
+//! - **Diagnostics are names-only:** `Display`/`Debug` render host, port and
+//!   code material only — never the configured username or password.
+//!
+//! The shared path is `std`-only (no `tokio`, no sockets, no new crates) so
+//! `cargo check -p velmora --target wasm32-unknown-unknown` keeps
+//! passing; cancellation is implemented with [`std::future::poll_fn`].
 
 use std::fmt;
 use std::future::Future;
@@ -68,9 +99,13 @@ impl fmt::Display for TransportRejection {
 
 impl std::error::Error for TransportRejection {}
 
+/// Validated NNTP endpoint: addressing only (host preserved verbatim for TLS
+/// SNI + dial; port always one of [`ALLOWED_NNTP_PORTS`]). Carries no
+/// secrets: `Debug` renders the host/port only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedEndpoint {
     pub host: String,
+    /// Validated port: always one of [`ALLOWED_NNTP_PORTS`].
     pub port: u16,
 }
 

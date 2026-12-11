@@ -1,3 +1,38 @@
+//! Queue jobs (`run_job`: post, verify, release, gc) and the cron
+//! dispatcher.
+//!
+//! The `outbox` row is the obligation; a queue message is only a hint that
+//! a row may be due. So:
+//! - `run_job` claims the row before it does anything. A duplicate, early,
+//!   stale or unknown message claims nothing and is acked.
+//! - `dispatch` sends a message for every due row that no job holds,
+//!   which covers lost messages, expired retries and restarts. It marks
+//!   each row it sent and leaves a marked row alone for [`RESEND_SECS`],
+//!   and for longer while its queues still hold messages from before
+//!   the mark ([`resend_secs`]), so a row waiting in a queue is not
+//!   sent again. It
+//!   reads the catalogue, writes that mark and sends to the queue; it
+//!   never claims a lease, opens a socket, touches a blob store (but for
+//!   the rollback stamp) or runs crypto.
+//! - A job that is due further out than a queue delay reaches (a release
+//!   after the minimum age) travels as a `Wake` message, which is sent
+//!   on until its time has come. So a release does not wait for the
+//!   dispatcher, whose run is bounded.
+//! - The GC job deletes a blob only when the catalogue hands it the key
+//!   (`gc_begin`), and only in the mode `GC_MODE` allows. With
+//!   `GC_ORPHANS` it also deletes the safety copies of upload parts
+//!   that left their upload and never became part of an object, in
+//!   every bucket and only after the catalogue recorded the delete
+//!   against its proof (`gc_orphan_claim`).
+//! - The eviction job keeps R2 a bounded hot tier. It deletes R2 copies
+//!   of extents that Usenet is proven to hold, never a catalogue row and
+//!   never a pinned copy, so it is not data deletion and `GC_MODE` does
+//!   not apply to it. The only keys it can name are an extent's
+//!   `x/<extent>` and `c/<extent>`. The one write it makes is the safety
+//!   copy of a released extent it keeps for want of a release, from the
+//!   extent's verified cache fill, so that the cache's lifecycle rule
+//!   cannot take the extent's last R2 copy.
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -73,6 +108,7 @@ const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_older",
     "hot_ctl_rate_first",
 ];
+// Append new labels; indexes are persisted in meta.
 const HOT_REASONS: [Reason; 12] = [
     Reason::Fixed,
     Reason::HoldErr,
@@ -223,6 +259,16 @@ pub const DISPATCH_BATCHES: u32 = 20;
 /// jobs to ask what it holds (16), beside the two dozen of the rest of
 /// the run. The platform allows 1,000.
 pub const DISPATCH_LIMIT: u32 = DISPATCH_BATCH * DISPATCH_BATCHES;
+/// How long the dispatcher leaves a row alone after it sent a job for
+/// it, unless a job claimed the row meanwhile or its due time moved.
+///
+/// Until a job claims the row, the job the dispatcher sent is taken to
+/// be waiting in its queue; sending another on every run would only add
+/// duplicates, each one a queue delivery and a claim that finds nothing.
+/// A message that was really lost (dropped after its retries, say) costs
+/// its row this long, or longer while its queues are behind
+/// ([`resend_secs`]). Nothing but time is at stake: the outbox row
+/// stays, and a release that is late only keeps its safety copy longer.
 pub const RESEND_SECS: u32 = 3600;
 pub const RESEND_MAX_SECS: u32 = 86_400;
 pub const RESEND_SLACK_SECS: u32 = 600;
@@ -285,6 +331,20 @@ pub fn low_watermark(cap: u64) -> u64 {
     cap - cap / 10
 }
 
+/// How long after its claim a job that finds no provider slot still
+/// waits for one, where it used to give its row back at once and be
+/// delivered again 15 to 60 s later (a claim, a put-off and a queue
+/// delivery each time).
+///
+/// One permit lifetime: a slot whose holder is gone without releasing
+/// it frees when its permit expires, so by then every slot has been
+/// released, renewed by a job that is still at work, or freed. A job
+/// that has seen none come free in that time gives its row back as
+/// before. Counted from the claim, so it bounds the waits of one job
+/// together, whatever the number of backbones it asks: with the
+/// longest invocation that succeeded in a day of production (393 s) the
+/// job still ends well before its invocation gives it up
+/// ([`JOB_WAIT_MS`](crate::jobtable::JOB_WAIT_MS)).
 pub const SLOT_WAIT_MS: i64 = PERMIT_SECS as i64 * 1000;
 const _: () = assert!(SLOT_WAIT_MS + 393_000 < crate::jobtable::JOB_WAIT_MS);
 pub const SLOT_POLL_MS: u32 = 2_000;
@@ -368,6 +428,9 @@ where
                 Err(_) => JobOutcome::Retry { delay_secs },
             };
         }
+        // The same while a replay of the recovery records is not
+        // finished: the catalogue holds only a part of them, and a job
+        // could release or delete what a record still to come needs.
         match self.catalog.restore_pending().await {
             Ok(false) => {}
             Ok(true) => return JobOutcome::Ack,
@@ -402,6 +465,8 @@ where
             Job::Sweep { v, write } if *v == JOB_VERSION => self.sweep_write(write).await,
             Job::Scrub { v } if *v == JOB_VERSION => self.run_scrub().await,
             Job::RecoveryCopy { .. } => JobOutcome::Ack,
+            // A message from another version: its outbox row is re-sent in
+            // the current format.
             _ => JobOutcome::Ack,
         }
     }
@@ -581,6 +646,11 @@ where
             .catalog
             .gc_orphans(now, cutoff, ORPHAN_SCAN, ORPHAN_BATCH)
             .await?;
+        // The scan read the rows a moment ago; the claim proves each
+        // again in the batch that records its delete, and only then
+        // does a blob go. Claims that an error cut short still granted
+        // what they granted: those blobs go now, and the job fails
+        // after.
         let (granted, claimed) = self.catalog.gc_orphan_claim(&rows, now, cutoff).await;
         let mut failed = claimed.err();
         for (row, _) in rows.iter().zip(granted).filter(|(_, granted)| *granted) {
@@ -652,12 +722,20 @@ where
                 &rule,
             )
             .await?;
+        // Kept for want of a release under the backbones that count now.
         // A cache fill that is the extent's only R2 copy is written to the
         // safety store now, from its verified bytes: the cache bucket's
         // lifecycle rule expires fills by age, whatever eviction decides,
-        // and the safety store has no such rule.
+        // and the safety store has no such rule. The cursor moves past a
+        // kept fill only once it is written: past the step's share, or
+        // with no memory to spare now, the next step reads it again.
         let mut promoted = 0;
         let mut again = None;
+        // Write-ahead: while kept fills may still be written, a marker at
+        // the first of them is on record, so a step that fails part way
+        // (a store or catalogue error) leaves them to a later step, even
+        // with the tier under its cap. The step's own cursor write at its
+        // end replaces it.
         if let Some(first) = window.unproven.iter().find(|kept| {
             kept.promote
                 && kept.row.cache_bytes > 0
@@ -690,6 +768,9 @@ where
                 if !kept.promote {
                     continue;
                 }
+                // A counted safety copy is taken at its word, but by a
+                // sweep, which looks: a count can outlive its copy (a
+                // finish that lost its compare-and-set after the deletes).
                 if kept.row.safety_bytes > 0
                     && (sweep.is_none()
                         || self
@@ -814,6 +895,11 @@ where
             .then(|| crate::verify::release_labels(&self.cfg.providers))
     }
 
+    /// A fingerprint of the release rule's inputs: which backbones count,
+    /// `REQUIRED_BACKBONES`, `VERIFY_MODE`, and `SCRUB` (which decides
+    /// whether a loss on record keeps a row from promotion). A change of any of them
+    /// can make a released extent unreleasable, so the eviction order is
+    /// swept once under the new one.
     pub fn rule_fingerprint(&self) -> String {
         let mut labels = crate::verify::release_labels(&self.cfg.providers);
         labels.sort();
@@ -842,6 +928,10 @@ where
         (rule, counting)
     }
 
+    /// Whether the safety store holds the extent's copy: a blob whose size
+    /// and digest, as the store checked them when it was stored, are the
+    /// ones the catalogue records. A blob that is only there (a streamed
+    /// put, whose digest the store never checked, or other bytes) is not.
     pub(crate) async fn safety_in_place(&self, extent: &ExtentId) -> Result<bool> {
         match self.catalog.extent_cipher(extent).await? {
             Some(cipher) => self.safety_holds(extent, &cipher).await,
@@ -861,6 +951,14 @@ where
             .is_some_and(|blob| blob.is(cipher.size, &cipher.sha256)))
     }
 
+    /// Writes the verified cache fill of a released extent that eviction
+    /// keeps for want of a release to the safety store, and counts it.
+    /// Bytes that are not the extent's are never written, and nothing is
+    /// written for an extent that is not released (pinned or deleted).
+    /// The write takes its share of the jobs' memory first, and leaves a
+    /// write-ahead intent, as the scrub's do: an invocation that ends
+    /// between the write and the collection guard leaves the copy to the
+    /// next reconciliation, by eviction or the scrub.
     async fn promote_cache_fill(&self, kept: &EvictCandidate) -> Result<Promoted> {
         let Some(cipher) = self.catalog.extent_cipher(&kept.extent).await? else {
             return Ok(Promoted::Nothing);
@@ -934,6 +1032,14 @@ where
             return Ok(Evicted::Contended);
         }
         if row.pinned {
+            // The cache fill of a pinned extent may be its only R2 copy
+            // until its safety copy is in place (a repair that could not
+            // write it yet, or other bytes under the key): checked after
+            // the claim, by what the store checked at the put, and then
+            // the claim again. The scrub moves the sequence before it
+            // deletes a safety object, and never deletes one whose digest
+            // the store checked, so the copy found here is still there
+            // when the fill goes.
             if !self.safety_in_place(&row.extent).await? {
                 return Ok(Evicted::Kept);
             }
@@ -1278,6 +1384,11 @@ where
 
         report.buried = self.catalog.bury_exhausted(MAX_ATTEMPTS, now).await?;
 
+        // A cancelled posting of an extent that a live generation
+        // references is armed again: an older Worker can leave one after
+        // a rollback. The rows moved here are due at once and sent below.
+        // Like the re-drive that follows, an extra that must not stop
+        // the send.
         match self.catalog.revive_referenced(REDRIVE_LIMIT, now).await {
             Ok(n) => report.redriven = n,
             Err(_) => report.redrive_failed = true,
@@ -1353,6 +1464,9 @@ where
 
         self.sweep_check(now, &mut report).await;
 
+        // Plans from before packed plans are packed a few at a time,
+        // once the switch says that every Worker reads a packed plan.
+        // An extra, like the checks above.
         if self.cfg.packed_plans {
             match self.catalog.pack_plans(PACK_LIMIT).await {
                 Ok(packed) => report.plans_packed = packed.packed,

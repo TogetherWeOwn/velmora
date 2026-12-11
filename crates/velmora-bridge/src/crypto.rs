@@ -1,3 +1,7 @@
+//! Key wrapping and extent sealing.
+//!
+//! # Key hierarchy
+//!
 //! ```text
 //! KEK_v (deployment secret, 32 random bytes, version v)
 //!   ├─ wraps BDK (per bucket, 32 random bytes)   AAD "velmora/bdk/v1|<bucket_id>|<v>"
@@ -6,6 +10,84 @@
 //!   ├─ wraps app password secrets (APVL… ids)    AAD "velmora/app-password/v1|<access_key_id>|<v>"
 //!   └─ HKDF-SHA256(info "velmora/list-token/v1") → HMAC key for list tokens
 //! ```
+//!
+//! Every wrap is `0x01 ‖ nonce[24] ‖ XChaCha20-Poly1305(plaintext) ‖ tag[16]`
+//! with a fresh random nonce, so a wrapped 32-byte key is 73 bytes
+//! ([`WrappedKey`]). The AAD names the purpose and the row the wrap belongs
+//! to; a wrap copied to another purpose, bucket, extent, access key or KEK
+//! version does not open. Ids are refused if they are empty or contain the
+//! `|` separator, so two different bindings never encode to the same AAD.
+//!
+//! # An object is N independent `velmora.media.v1` streams
+//!
+//! One request body (a whole PUT, or one multipart part) is an *extent*.
+//! [`seal_extent`] seals each extent as its own complete `media.v1` stream
+//! under its own freshly generated [`FileKey`]; an object is the ordered
+//! list of its extents in the catalogue. The object as a whole is **not**
+//! one `media.v1` stream and never claims to be. Why this composition is
+//! sound:
+//!
+//! 1. **No key or nonce reuse.** Each extent draws a fresh 32-byte file key
+//!    and a fresh 16-byte stream nonce; the payload key is
+//!    `HKDF(file key, nonce)`. Chunk nonces are a counter plus a final-chunk
+//!    flag under that one-use payload key. [`seal_extent`] builds the
+//!    sealer, consumes it and drops it in one call. [`ExtentSealer`]
+//!    seals the same stream chunk by chunk while a body arrives: it
+//!    draws its key and nonce once, only moves forward, and is consumed
+//!    when the stream ends. So a sealer is never resumed, shared or
+//!    rewound, and re-sealing the same plaintext (a client retry) yields
+//!    an unrelated key and ciphertext. Wraps use
+//!    random 192-bit nonces, far below any collision bound for the number
+//!    of keys a deployment can hold.
+//! 2. **Truncation and reordering inside an extent** are caught by the
+//!    stream itself: every chunk's nonce carries its index, and only the
+//!    final chunk carries the final flag. The reader derives the chunk
+//!    count from the catalogued plaintext size, so a dropped, duplicated,
+//!    swapped or cut-short chunk fails authentication, and so does a
+//!    changed plaintext size once the final chunk is read.
+//! 3. **Substitution across extents** is caught by the key binding. The
+//!    file key is wrapped under the bucket key with the bucket id and the
+//!    extent id as AAD, and the 48-byte header commits to the file key. An
+//!    extent's ciphertext therefore opens only with the header and wrapped
+//!    key recorded under that same extent id in that same bucket; bytes or
+//!    key material moved to another extent id or bucket are rejected
+//!    ([`open_range`] also refuses a row whose bucket differs from the
+//!    authorized one).
+//! 4. **Order and completeness across extents** come from the catalogue:
+//!    the extent list, each extent's sequence number, plaintext offset and
+//!    plaintext size. Nothing in the ciphertext says which object an extent
+//!    belongs to or where.
+//!
+//! ## What this does *not* protect (flagged for review)
+//!
+//! - **The catalogue is trusted for object assembly.** Point 4 is integrity
+//!   by database, not by cryptography. Someone who can write catalogue rows
+//!   can, without any key, reorder an object's extents, drop trailing
+//!   extents, attach an extent to a different object *of the same bucket*,
+//!   or roll an object back to an older generation, and every chunk will
+//!   still authenticate. The wrap AAD does not cover generation, sequence
+//!   number, offset or size. The plaintext digests recorded per object
+//!   detect this only if a reader recomputes them. Binding
+//!   `(generation, seq, plain_offset, plain_size)` needs an authenticated
+//!   per-generation manifest; it cannot go into the file-key AAD because a
+//!   multipart part is sealed before its generation exists.
+//! - **Extent ids must never be reused.** The AAD binds an id, not a
+//!   version of it. If one extent id were ever given to two seals in the
+//!   same bucket, either full record (header, wrapped key, ciphertext)
+//!   would be accepted for it.
+//! - **A ranged read authenticates only the chunks it touches.** A wrong
+//!   catalogued plaintext size is detected when the final chunk is read,
+//!   not before.
+//! - **Plaintext digests are stored in the clear.** The MD5 and SHA-256 of
+//!   each extent's plaintext sit in the catalogue next to the ciphertext
+//!   metadata; anyone who can read the catalogue can confirm a guess of the
+//!   content without any key.
+//! - **The KEK is used both as an XChaCha20-Poly1305 key and as HKDF input
+//!   keying material.** The two uses are domain-separated by construction
+//!   and no interaction is known, but a stricter design would derive every
+//!   working key from the KEK through HKDF.
+//! - **Secret lengths are visible.** A wrapped access-key secret is 41
+//!   bytes longer than the secret.
 
 use core::fmt;
 use std::io;
@@ -161,6 +243,7 @@ fn wrap_bytes<R: FillRandom>(
     let mut nonce = [0u8; WRAP_NONCE_LEN];
     rng.fill_bytes(&mut nonce).map_err(|_| ERR_RNG)?;
 
+    // Holds plaintext until encryption has run, so it is wiped on failure.
     let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + WRAP_OVERHEAD));
     out.push(WRAP_VERSION);
     out.extend_from_slice(&nonce);
@@ -170,6 +253,7 @@ fn wrap_bytes<R: FillRandom>(
         .encrypt_inout_detached(&XNonce::from(nonce), aad.as_bytes(), body.into())
         .map_err(|_| ERR_WRAP)?;
     out.extend_from_slice(tag.as_slice());
+    // Ciphertext from here on: hand it out without the wipe.
     Ok(core::mem::take(&mut *out))
 }
 
@@ -419,6 +503,8 @@ pub struct SealedStream {
     pub media_header: [u8; HEADER_SIZE as usize],
     pub cipher_size: u64,
     pub cipher_sha256: [u8; 32],
+    /// MD5 of the whole stream: what a blob store reports for an object
+    /// written by one put, so the stored copy can be checked against it.
     pub cipher_md5: [u8; 16],
     pub wrapped_file_key: WrappedKey,
 }

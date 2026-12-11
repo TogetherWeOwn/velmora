@@ -1,3 +1,11 @@
+// velmora console: a small file manager in front of velmora's S3 API.
+//
+// Every request passes the Cloudflare Access JWT check first; without a
+// valid token the answer is 403, whatever the path. The browser talks to
+// `/api/*` on this origin only. This Worker signs the S3 requests and
+// calls the admin API itself, through the service binding `S3`; the S3
+// secret and the admin token never leave it.
+
 import { AccessDenied, createAccessVerifier, parseEmails } from "./access.js";
 import { UpstreamError, createClient } from "./s3.js";
 import { observeConsole } from "./telemetry.js";
@@ -110,10 +118,17 @@ async function readJson(request) {
   }
 }
 
+/**
+ * Mutations must come from this origin: `Origin` must be present and
+ * equal, and `Sec-Fetch-Site`, when sent, must be `same-origin`. Reads
+ * refuse only an explicit cross-site fetch.
+ */
 export function sameOrigin(request) {
   const url = new URL(request.url);
   const site = request.headers.get("sec-fetch-site");
   if (request.method === "GET" || request.method === "HEAD") {
+    // The page itself may be reached from elsewhere (the Access login
+    // redirect is cross-site); it holds no data. API reads may not.
     if (!url.pathname.startsWith("/api")) return true;
     return site === null || site === "same-origin" || site === "none";
   }
@@ -162,6 +177,7 @@ async function download(s3, url, request) {
   h.set("content-type", "application/octet-stream");
   h.set("content-disposition", contentDisposition(key));
   h.set("cache-control", "private, no-store");
+  // Object bytes are never a document of this origin.
   secure(h, "default-src 'none'; sandbox");
   return new Response(upstream.body, { status: upstream.status, headers: h });
 }
@@ -186,11 +202,15 @@ async function api(request, env, s3, claims, url, observation) {
     observation?.route("create-bucket");
     const body = await readJson(request);
     const name = bucketName(body.name);
+    // `adopt`: grant the console key on a bucket that already exists (made
+    // elsewhere, or a create whose grant failed). Off unless the deploy
+    // allows it: grants are never narrowed, so this cannot be undone.
     if (body.adopt === true) {
       if (!adoptAllowed(env, name)) return error(403, "AdoptDisabled", "This console may not take over existing buckets.");
     } else {
       await s3.createBucket(name);
     }
+    // The console's key is scoped to named buckets: it grants itself the bucket.
     await s3.grant(env.S3_ACCESS_KEY_ID, name, "rw");
     return json(200, { name });
   }
@@ -244,6 +264,7 @@ async function api(request, env, s3, claims, url, observation) {
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"), { allowSlashEnd: false });
     const len = declaredLength(request, PART_BYTES);
+    // Nothing is replaced unless the caller says so: velmora keeps no versions.
     const extra = q("overwrite") === "1" ? {} : { "if-none-match": "*" };
     try {
       const out = await s3.put(bucket, key, request.body ?? new Uint8Array(0), len, contentType(q("type")), extra);
@@ -260,6 +281,7 @@ async function api(request, env, s3, claims, url, observation) {
     const bucket = bucketName(body.bucket);
     let prefix = objectKey(body.prefix);
     if (!prefix.endsWith("/")) prefix += "/";
+    // An empty marker object; If-None-Match keeps an existing one as it is.
     try {
       await s3.put(bucket, prefix, new Uint8Array(0), 0, "application/x-directory", { "if-none-match": "*" });
     } catch (e) {
@@ -332,7 +354,10 @@ async function api(request, env, s3, claims, url, observation) {
     const from = objectKey(body.from);
     const to = objectKey(body.to);
     if (from === to) throw new BadRequest("same");
+    // An object moved onto `dir/` would become that folder's marker.
     if (to.endsWith("/") && !from.endsWith("/")) throw new BadRequest("destination-is-folder");
+    // The move is of this version of the source: the copy takes only it,
+    // and the delete removes only it, so a concurrent replacement is kept.
     const { etag } = await s3.head(bucket, from);
     if (!etag) return error(502, "UpstreamError", "The source has no ETag; nothing was moved.");
     try {
@@ -487,6 +512,7 @@ export async function handle(request, env, deps = {}, observation) {
         const status = e.status >= 400 && e.status < 500 ? e.status : 502;
         return error(status, e.code, e.message);
       }
+      // An upstream exception can carry request data in any of its fields.
       console.log(JSON.stringify({ event: "api-error" }));
       return error(500, "InternalError", "The request failed.");
     }

@@ -1,5 +1,8 @@
 [package]
 name = "velmora-mgmt-types"
+# The wire contract of the management plane. A change that breaks a
+# caller bumps the major version (while below 1.0, the minor one, as
+# Cargo reads it); a caller pins a velmora commit.
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"

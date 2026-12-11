@@ -290,6 +290,7 @@ def rate_verdict(rates, target, complete=True):
         return "NO DATA"
     if max(known) > target:
         return "FAIL"
+    # Without Workers Analytics, wrapper 500s are unseen: no PASS.
     return "PASS" if complete else "INCONCLUSIVE"
 
 
@@ -415,13 +416,14 @@ def main(argv=None):
         sys.exit("--day must be a closed UTC day, at least COLD_MARGIN ago")
     first = last - timedelta(days=a.days - 1)
     tok, acct = os.environ.get("CF_API_TOKEN", "").strip(), os.environ.get("CF_ACCOUNT_ID", "").strip()
+    # Checked here so that no credential can reach a traceback below.
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", tok) or not re.fullmatch(r"[0-9a-f]{32}", acct):
         sys.exit("set CF_API_TOKEN and CF_ACCOUNT_ID (32 hex digits)")
     try:
         rep = collect(tok, acct, first, last)
     except urllib.error.HTTPError as e:
         sys.exit(f"cx_readback: HTTP {e.code} from the analytics API")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - no message: it could quote a request
         sys.exit(f"cx_readback: {type(e).__name__}")
     if a.tenant_labels:
         try:
@@ -431,7 +433,7 @@ def main(argv=None):
                 labels, os.environ.get("VELMORA_CX_ADMIN_ORIGIN", ""),
                 os.environ.get("VELMORA_CX_ADMIN_TOKEN", ""), first, last,
             )
-        except Exception as e:
+        except Exception as e:  # The exception text may quote a request.
             sys.exit(f"cx_readback: tenant ledger read failed ({type(e).__name__})")
     if a.json:
         with open(a.json, "w") as fh:

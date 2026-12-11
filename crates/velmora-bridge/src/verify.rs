@@ -1,7 +1,145 @@
+//! Verify and release stages.
+//!
+//! Verify checks an extent's articles on every backbone that counts
+//! toward a release. Release unpins the safety copy, and only on evidence
+//! of presence asked for in the same job. The copy stays in R2 and keeps
+//! serving reads; from then on the hot-tier eviction may drop it.
+//!
+//! The release rule ([`releasable`]), the same for the verify decision,
+//! the release job and the catalogue's guard:
+//! - Only a backbone that counts is evidence ([`release_backbones`]): it
+//!   has an enabled `read` provider, and none of its providers says
+//!   `release: false`. The others are neither read nor counted here.
+//! - On at least one of them every article was read back with `BODY` and
+//!   its payload hash matched (the full check).
+//! - `REQUIRED_BACKBONES` distinct ones in all hold every article, the
+//!   others by `BODY` or by `STAT`.
 //! - A `STAT` pass is never the full check: a provider can answer `STAT`
-//!   for an article whose `BODY` it no longer serves.
+//!   for an article whose `BODY` it no longer serves. So `STAT` passes
+//!   alone, on however many backbones, release nothing.
+//!
+//! Where the two kinds of check happen (an operator decision, taken to
+//! halve the read volume asked of the providers):
+//! - The full `BODY` read happens once, at verify. Verify checks the
+//!   backbones in configuration order: `BODY` until one has passed it,
+//!   `STAT` on the ones after.
+//! - Release reads no `BODY`. Once the minimum age is over it asks every
+//!   backbone that counts for every article with `STAT`, and only what
+//!   that job finds counts as presence. The full check it takes from the
+//!   record: a complete `BODY` pass of the extent's current `plan_rev`
+//!   that no later check has cancelled, on a backbone whose `STAT` pass
+//!   it has just seen. A backbone counts as the full check only so.
+//! - With `RELEASE_AT_VERIFY` on, a verify job whose round passed when
+//!   the minimum age is already over (always, when it is 0) does not hand
+//!   the extent to a release job that would ask the same backbones the
+//!   same question a moment later: it releases the extent itself
+//!   ([`Bridge::verify_stage`]). Its presence is what it has just
+//!   recorded under its own claim. A backbone it did not ask itself in
+//!   this job (it resumed an earlier round), or began to ask before the
+//!   minimum age was over, it asks with `STAT` first (without a
+//!   provider slot for that, the row goes to the release stage). So the rule, the
+//!   guard of the catalogue and the evidence are those of a release
+//!   job, and the presence a release rests on is still asked in the job
+//!   that releases: once instead of twice. Its release is one write to
+//!   the catalogue ([`crate::ports::Catalog::release_at_verify`]), so
+//!   the copy is never `releasing` under a verify job. A round that
+//!   ends before the minimum age is over goes to the release job, as
+//!   does everything a release job answers without a check (a deleted
+//!   generation, a release that is paused).
+//! - A backbone whose last `BODY` read of the current plan failed
+//!   (missing or corrupt) holds no copy at release, whatever it answers
+//!   to `STAT`, until verify has read it in full again and it passed.
+//!   Verify therefore reads such a backbone with `BODY`, not `STAT`,
+//!   also when an earlier backbone has passed the full check.
+//! - A plan that changed (a new `plan_rev`) has no full check on record:
+//!   it goes back to verify and is read in full before any release.
+//! - A release that finds an article missing where it is needed records
+//!   nothing and goes back to verify after `VERIFY_DELAY_SECS`: verify
+//!   owns the waits, the repost and the record.
+//! - What this gives up: a body that a backbone stopped serving between
+//!   verify and release, while it still answers `STAT`, is not seen by
+//!   the release. Only a later read of the bodies would find it.
+//!
+//! Rules of a check:
+//! - Only a complete pass over all articles is recorded. A transport
+//!   failure records nothing and the job retries.
 //! - A `430` is not loss by itself: an article is posted to one provider
-//!   and reaches the other backbones by propagation.
+//!   and reaches the other backbones by propagation. Missing articles are
+//!   read again after 2 min, 10 min, 1 h and 6 h before a `missing` result
+//!   is recorded.
+//! - An article a backbone still lacks when the propagation grace is over
+//!   (`PROPAGATION_GRACE_SECS` after posting) is posted straight to a
+//!   provider of that backbone, under its stored message-id, while the
+//!   safety copy exists; the backbone is then read again.
+//! - A corrupt article is recorded at once.
+//!
+//! # The light check (`VERIFY_MODE=light`)
+//!
+//! An operator decision, taken because the full read of every extent is
+//! what bounds the verify stage. Under `light`, verify reads no `BODY`
+//! for most extents:
+//! - Every backbone that counts is asked for every article, with the
+//!   size command of its provider where it has one
+//!   (`VERIFY_SIZE_COMMANDS`, [`crate::types::SizeCommand`]) and with
+//!   `STAT` where it has none. A size command says that the article is
+//!   there and what size the provider reports for it; that size has to
+//!   be one the posted article can have ([`crate::fetch::size_bounds`]).
+//!   A pass where every article had a size that fits is recorded as
+//!   `size`; one where a size was missing is recorded as the `stat` pass
+//!   it is; a size that does not fit is recorded as `corrupt`.
+//! - A sample of the extents is read in full on one backbone, as above
+//!   (`sampled`). Which extents, and on which backbone, follows from the
+//!   extent id and a key derived from the active KEK ([`in_sample`]), so
+//!   a retry and the release job come to the same answer for as long as
+//!   the active KEK is the same one, and a provider cannot tell which
+//!   articles will be read. A new active KEK draws the sample anew: an
+//!   extent that waits then may be read in full on another backbone, or
+//!   on none if a full read of it is on record. The rate is
+//!   `VERIFY_SAMPLE_PERCENT`.
+//! - A backbone whose last check of the bytes failed (a full read, or a
+//!   size that did not fit) is read in full, as under `body`, and holds
+//!   no copy until that read passes.
+//! - A full read under `light` that finds an article corrupt, or missing
+//!   where `STAT` says it is there and a second read still does not get
+//!   it, raises the sample to every extent for that backbone for
+//!   `VERIFY_ESCALATE_SECS` ([`Catalog::escalate_verify`]): the provider
+//!   answered for bytes it does not serve. A missing article is held
+//!   against `STAT` by the read that finds it, before the waits for a
+//!   missing article. An extent raises a backbone once for a plan: the
+//!   same failure found again by its retries does not move the end,
+//!   another extent's does. The cron report names such backbones.
+//!
+//! The release under `light`:
+//! - The lease, the minimum age, the `STAT` of every article on every
+//!   backbone in the release job, and `REQUIRED_BACKBONES` distinct
+//!   backbones that hold every article are as under `body`.
+//! - An extent in the sample needs the full check on record, as under
+//!   `body`. So does every extent while a backbone that counts is under
+//!   full reads, and that backbone holds a copy only with its own full
+//!   check on record.
+//! - An extent outside the sample is released without a full check
+//!   ([`Catalog::begin_release_light`]). What this gives up: for such an
+//!   extent no byte was read back from any provider. A provider that
+//!   answers for articles whose bytes it does not serve is found by the
+//!   sample, not for each extent.
+//!
+//! The two modes side by side (a rollout, a rollback): each job follows
+//! the mode of the Worker it runs in. A full check recorded under either
+//! mode counts under both. An extent verified under `light` and released
+//! under `body` has no full check on record, so it goes back to verify
+//! and is read in full.
+//!
+//! # Parity
+//!
+//! The parity articles of a plan with a parity addendum
+//! ([`crate::parity`]) are articles of the extent like the others: every
+//! check walks them after the data articles, the totals count them, and a
+//! backbone that lacks one does not hold the extent. That holds under
+//! both modes: the size or `STAT` pass of the light check asks every
+//! backbone for them, a full read of the sample reads them, and a release
+//! outside the sample still needs every one of them on `REQUIRED_BACKBONES`
+//! backbones. An addendum that cannot be read fails the job, and nothing
+//! is released.
 
 use core::cell::RefCell;
 
@@ -32,7 +170,10 @@ use crate::types::{
 
 pub const MISSING_BACKOFF_SECS: [u32; 4] = [120, 600, 3600, 21_600];
 pub const REVERIFY_SECS: u32 = 21_600;
+/// `Lease::cursor` = `backbone index * CURSOR_STEPS + missing retries used`.
 const CURSOR_STEPS: u32 = 8;
+/// In place of the retries used: the missing articles were posted to the
+/// backbone itself, and the next read is the one that is recorded.
 const REPOSTED: u32 = CURSOR_STEPS - 1;
 
 type Staged<V> = core::result::Result<V, Stop>;
@@ -46,6 +187,11 @@ struct Evidence<'a> {
     ok: u32,
     total: u32,
     plan_rev: u32,
+    /// For a `size` entry: the size command set for its provider
+    /// (`VERIFY_SIZE_COMMANDS`) when the release ran. The verification
+    /// row does not keep the command: after a change of that setting
+    /// between an extent's verify and its release, this names the new
+    /// one. Nothing decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     size_command: Option<SizeCommand>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,6 +222,11 @@ impl Posted {
 const SAMPLE_KEY_INFO: &[u8] = b"velmora/verify-sample/v1";
 const SAMPLE_SCALE: u64 = 1_000_000;
 
+/// The draw of an extent for the sample of the light check:
+/// HMAC-SHA256 of its id under a key derived from `kek` (HKDF-SHA256).
+/// It depends on nothing else, so every job comes to the same answer for
+/// an extent while the active KEK is the same. Without the key the
+/// sample cannot be told from the ids.
 fn sample_draw(kek: &KekBytes, extent: &ExtentId) -> [u8; 32] {
     let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, kek.expose())
@@ -129,6 +280,13 @@ pub(crate) fn label(backbone: &str) -> String {
     backbone.trim().to_lowercase()
 }
 
+/// The backbones that count toward a release, each with its enabled
+/// `read` providers, in configuration order. Two providers on one
+/// backbone are one copy, so they share an entry.
+///
+/// A backbone counts only if none of its providers says `release: false`,
+/// whether that provider reads, posts or is disabled: one statement that
+/// the backbone is not a durable copy is enough.
 pub(crate) fn release_backbones(
     providers: &[ProviderConfig],
 ) -> Vec<(String, Vec<&ProviderConfig>)> {
@@ -216,6 +374,15 @@ pub fn evidence_passes(raw: &str, plan_rev: u32) -> Option<Vec<(String, VerifyKi
     Some(out)
 }
 
+/// Whether a released extent is releasable now, from its stored release
+/// evidence: [`release_rule`] over the passes the release recorded for the
+/// extent's current plan, under the backbones that count now. The full
+/// check is asked for under `VERIFY_MODE=body`, and under the light check
+/// when the release relied on a full pass (a sampled or escalated
+/// extent): a full pass on a backbone that no longer counts is then no
+/// pass. Missing or malformed evidence is no release. Eviction applies
+/// this before it deletes an extent's last R2 copy, and the scrub before
+/// it calls an extent released.
 pub fn evidence_releasable(
     raw: Option<&str>,
     plan_rev: u32,
@@ -302,6 +469,13 @@ where
         Ok(plan)
     }
 
+    /// When the minimum age of the extent's safety copy is over: the
+    /// minimum age after the newest time any of its articles was posted,
+    /// a repost included. The safety copy has to outlast a soak of the
+    /// articles on Usenet, and an article may be posted long after its
+    /// extent was stored: a multipart upload completed days after its
+    /// parts, a posting backlog, a repost to a backbone that lacked it.
+    /// Never earlier than the minimum age after the extent was stored.
     fn min_age_over(&self, extent: &ExtentRow, plan: &[ArticleRow]) -> UnixMs {
         let posted = plan.iter().filter_map(ArticleRow::last_posted_at).max();
         posted
@@ -507,6 +681,13 @@ where
         }
     }
 
+    /// Moves the row to `to`, due at `at`, and sends the job of that
+    /// stage itself. The move marks the row as sent, so the dispatcher
+    /// does not send a second job for a row that is due before the
+    /// first was delivered; a send that fails takes the mark back, and
+    /// the next dispatcher run sends the job. If the mark cannot be
+    /// taken back, or the job is lost after its send was answered, the
+    /// dispatcher sends it again when the mark has aged.
     pub(crate) async fn advance_notify(
         &self,
         lease: &Lease,
@@ -571,7 +752,16 @@ where
         u32::try_from(secs).unwrap_or(u32::MAX)
     }
 
+    /// Queue notification for this extent, due at `at`. The outbox row
+    /// is the obligation: the dispatcher sends again for one that is
+    /// lost. Within the
+    /// longest queue delay it is the job itself, delayed until then.
+    /// Further out it is a `Wake` job with the longest delay, which is
+    /// sent on until `at` when it is delivered: a release, due a
+    /// minimum age after the post, is on its way from here on and does
+    /// not wait for the dispatcher to find it.
     async fn notify_at(&self, lease: &Lease, stage: OutboxStage, at: UnixMs) {
+        // Rounded up: a job that arrives early cannot claim the row.
         let delay_secs = self.delay_until(at);
         let (v, extent, generation) = (JOB_VERSION, lease.extent.clone(), lease.generation.clone());
         let job = match delay_secs > MAX_QUEUE_DELAY_SECS {
@@ -1011,6 +1201,13 @@ where
         let required = self.cfg.required_backbones;
         match extent.safety_state {
             SafetyState::Held => {}
+            // A job died between the release decision and its last step.
+            // That decision is not this job's, and the row does not say
+            // what it was taken on: a version from before parity decided
+            // on the data articles alone, and the passes it counted may
+            // be gone since. It is withdrawn, and the release is decided
+            // again from the start, on every article of the plan as it
+            // is now. The safety copy is pinned throughout.
             SafetyState::Releasing => {
                 if !self.catalog.reopen_release(lease, now).await? {
                     return Err(Stop::Fenced);
@@ -1269,6 +1466,9 @@ where
         self.advance_notify(lease, OutboxStage::Verify, due).await
     }
 
+    /// Completes the release this job has just decided
+    /// ([`Catalog::begin_release`] applied under `lease`): the safety
+    /// copy becomes evictable. Nothing is deleted here.
     async fn finish_release(&self, lease: &Lease, _extent: &ExtentRow) -> Staged<()> {
         let at = self.clock.now();
         let finished = self.catalog.finish_release(lease, at).await;

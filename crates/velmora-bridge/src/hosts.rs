@@ -1,3 +1,47 @@
+//! Endpoint selection for a provider with several host names.
+//!
+//! A provider may list more host names of one account (`hosts`, next to
+//! `host`): the regional servers of one service. Which one to use is set
+//! per provider by `host_select`:
+//!
+//! - **`fastest`** (the default): the nearest server, measured, since a
+//!   queue consumer has no `request.cf` to guess from. On first use in an
+//!   isolate the connector probes up to [`PROBE_HOSTS`] endpoints one
+//!   after the other: the time to TLS and a `200`/`201` greeting, then
+//!   `QUIT` (not timed). A probe is cut once it is slower than the best so
+//!   far, or after [`PROBE_TIMEOUT_MS`]. The fastest wins; a tie goes to
+//!   the earlier one. A host that greets with a refusal (`400`, `502`)
+//!   does not win. The winner is kept for [`HOST_PICK_TTL_MS`] per
+//!   provider per isolate: no probing on every connect.
+//! - **`ordered`**: no probe. `host` first, then `hosts`, in order. For a
+//!   provider whose nearest server is not its fastest for posting.
+//!
+//! In both modes:
+//!
+//! - **Fallback:** a connect that cannot reach its host (socket, TLS,
+//!   timeout, a dropped connection) or that the host refuses at its
+//!   greeting moves on to the next endpoint, in configuration order. The
+//!   one that gets through is used for [`SHORT_PICK_TTL_MS`], so that one
+//!   failure does not pin a slower host for long. A reply after the
+//!   greeting (a refused login, a full account) is the account's answer,
+//!   not the host's: it is returned as it is, with no second connection.
+//! - **A pick that goes bad is replaced:** when the endpoint tried first
+//!   cannot be reached, its pick is dropped, so the next connect probes
+//!   (or starts over in order). When it fails in any other way, its pick
+//!   is kept at most [`SHORT_PICK_TTL_MS`] more.
+//! - **No answer at all** keeps the configuration order for
+//!   [`SHORT_PICK_TTL_MS`]: a provider that is down is not probed on every
+//!   connect.
+//! - **Concurrent connects** of one isolate do not probe again while a
+//!   probe runs: they wait for its result, at most [`PROBE_WAIT_MS`]. A
+//!   probe whose connect is dropped withdraws itself, so nobody waits for
+//!   it.
+//!
+//! Probing runs inside the caller's `connect`, so under its permit, one
+//! socket at a time, from the address of the same invocation: it counts
+//! against `max_conns` and `max_ips` like the connect it is part of. A
+//! provider with one host name is never probed and connects as before.
+
 // No `Send` bound is intended, as in `ports`: workers-rs futures are `!Send`.
 #![allow(async_fn_in_trait)]
 

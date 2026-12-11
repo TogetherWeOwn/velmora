@@ -186,9 +186,12 @@ async fn restore(
                 )?;
             }
             Err(error) => {
+                // JSON escaping keeps hostile or unusual filenames from being interpreted as terminal controls.
                 emit(
                     serde_json::json!({"bucket": choice.bucket.name, "key": choice.object.key, "generation_id": choice.object.generation, "error": error.to_string()}),
                 )?;
+                // I/O failures may leave a torn journal line or indicate a full
+                // volume. Reopen and replay the state before further writes.
                 if error.is::<io::Error>() {
                     return Err(error);
                 }

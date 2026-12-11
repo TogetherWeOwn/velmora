@@ -254,6 +254,8 @@ mod tests {
 
     #[test]
     fn the_scope_is_fixed() {
+        // A change here orphans every stored row: it is a format change.
+        // Computed independently: SHA-256 of the length-prefixed fields.
         let key = [7u8; 32];
         assert_eq!(
             Scope::new("t_1a2b3c4d5e6f7a8b", None, &key).hex(),

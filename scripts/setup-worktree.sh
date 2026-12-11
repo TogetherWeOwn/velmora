@@ -33,6 +33,8 @@ cd "$worktree"
 git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
+# Worktrees link main-checkout env files; replace only symlinks so real files always survive.
+# The list starts with one file and grows with the project.
 # shellcheck disable=SC2043
 for file in workers/s3-bridge/.dev.vars; do
   source_file="$T3CODE_PROJECT_ROOT/$file"

@@ -4,6 +4,15 @@ pub const PROVIDER_AUTH_EXPIRED_CODE: &str = "provider_auth_expired";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Every failure this crate can report. Transport I/O surfaces as
+/// [`Error::Io`]; NNTP protocol failures carry their numeric reply code.
+///
+/// `Debug` is manual, not derived: the [`Error::AuthFailed`] and
+/// [`Error::NoPermission`] payloads are attacker-influenced server reply
+/// text from the auth exchange that may carry reflected
+/// credential material, so `{:?}` must redact it exactly like `Display`
+/// does (threat-model §3/§6; precedent: redacted `Debug` for credential
+/// configs in `workers/api/src/vault.rs`).
 pub enum Error {
     /// Underlying transport I/O failure (includes timeouts, which each
     /// transport implementation enforces and reports as [`io::ErrorKind::TimedOut`]).
