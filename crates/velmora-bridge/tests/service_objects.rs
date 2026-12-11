@@ -959,7 +959,8 @@ async fn a_request_that_is_not_a_plain_put_names_no_hops() {
     rig.put(&signer, BUCKET, "doc", b"one").await.expect(200);
     let ask = ("x-kofra-timing", "1");
     let copy_source = format!("/{BUCKET}/doc");
-    let cases: [(Method, &str, &str, Vec<(&str, &str)>, u16); 4] = [
+    type Case<'a> = (Method, &'a str, &'a str, Vec<(&'a str, &'a str)>, u16);
+    let cases: [Case; 4] = [
         (Method::Get, BUCKET, "doc", vec![ask], 200),
         (Method::Put, "no-such-bucket", "doc", vec![ask], 404),
         // The key exists, so `If-None-Match: *` is refused after the hops.
