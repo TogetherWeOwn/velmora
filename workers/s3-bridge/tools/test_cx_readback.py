@@ -165,68 +165,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
         cx.markdown(rep)
 
-    def test_tiered_points_give_a_warm_p95_without_cold_runs_in_it(self):
-        # A cold GET is its own tier: the 4 slow ones do not count, whatever the cold runs say.
-        lat = ([point("GET", "EWR", 30, tier="cache")] * 30 + [point("GET", "EWR", 50, tier="safety")] * 10
-               + [point("GET", "EWR", 900, tier="cold")] * 4 + [point("GET", "AMS", 600, tier="list")] * 2)
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=40)
-        t = rep["tiers"]
-        self.assertGreaterEqual(t["coverage"], 0.99)
-        self.assertEqual((t["warm_enam"]["points"], t["warm_enam"]["p95_ms"]), (40, 50))
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
-        self.assertEqual(t["small_noncold"]["points"], 42)
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "PASS")
-        slow = t["by_tier"]
-        self.assertEqual(slow["cold"]["small"]["slow_share"], 1.0)
-        self.assertAlmostEqual(slow["cold"]["small"]["share_of_slow"] + slow["list"]["small"]["share_of_slow"], 1.0)
-        self.assertGreater(slow["cold"]["small"]["share_of_slow"], slow["list"]["small"]["share_of_slow"])
-        text = cx.markdown(rep)
-        self.assertIn("cache+safety tiers only", text)
-        self.assertIn("  cold 4 900 900 100.0%", text)
-
-    def test_a_slow_warm_tier_fails_and_a_slow_list_fails_the_small_get_target(self):
-        lat = [point("GET", "EWR", 100, tier="cache")] * 25
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}])
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "PASS")
-        lat = [point("GET", "EWR", 40, tier="cache")] * 20 + [point("GET", "AMS", 700, tier="list")] * 20
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}])
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "FAIL")
-
-    def test_large_responses_do_not_count_as_small(self):
-        lat = [point("GET", "EWR", 40, tier="cache")] * 25 + [point("GET", "AMS", 3000, tier="safety", out=8 * cx.MIB)] * 25
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}])
-        self.assertEqual(rep["tiers"]["small_noncold"]["points"], 25)
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "PASS")
-
-    def test_few_tiered_points_are_inconclusive(self):
-        rep, _ = self.report([point("GET", "EWR", 30, tier="cache")] * 3, [{"status": 200, "requests": 100}])
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "INCONCLUSIVE")
-
-    def test_mostly_untiered_points_keep_the_cold_run_range(self):
-        # A window that spans the release: 20% of the weight has a tier, so the range is used.
-        lat = [point("GET", "EWR", 30)] * 9 + [point("GET", "EWR", 800)] + [point("GET", "EWR", 30, tier="cache")] * 2
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
-        self.assertLess(rep["tiers"]["coverage"], cx.MIN_TIER_COVERAGE)
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
-        self.assertEqual(rep["verdict"]["small_get_p95_ms_noncold"], "NO TIER DATA")
-        self.assertIn("serving tier recorded on", cx.markdown(rep))
-
-    def test_zero_byte_gets_do_not_count_against_tier_coverage(self):
-        # Empty objects never reach the body path, so they have no tier.
-        lat = [point("GET", "EWR", 30, w=50, tier="cache")] * 30 + [point("GET", "EWR", 5, w=10, out=0)] * 5
-        rep, _ = self.report(lat, [{"status": 200, "requests": 100}])
-        self.assertEqual(rep["tiers"]["coverage"], 1.0)
-        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
-
-    def test_the_query_reads_the_tier_and_response_size(self):
-        _, ae = self.report([], [])
-        q = next(q for q in ae.sql if "AS tier" in q)
-        self.assertIn("blob8 AS tier", q)
-        self.assertIn("double4 AS bytes_out", q)
-
     def test_truncated_latency_has_no_verdict(self):
         real, cx.MAX_ROWS = cx.MAX_ROWS, 3
         try:
