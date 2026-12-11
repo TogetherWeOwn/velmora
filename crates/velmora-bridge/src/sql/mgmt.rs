@@ -1,5 +1,3 @@
-//! Tenant-scoped management queries. No S3 request uses these statements.
-
 use crate::ports::{Guard, Row, Sql, SqlValue};
 use crate::types::{BucketId, ListPage, ListQuery, Result, UnixMs};
 
@@ -75,7 +73,6 @@ impl<S: Sql> SqlCatalog<S> {
         rows.into_iter().map(bucket).collect()
     }
 
-    /// Read the owner range and its counters from one database snapshot.
     pub(crate) async fn mgmt_usage_total(&self, owner: &str) -> Result<(u64, u64)> {
         let rows = self.sql.query(USAGE_TOTAL, &[text(owner)]).await?;
         let mut cols = Cols::new(
@@ -246,7 +243,6 @@ mod tests {
     #[tokio::test]
     async fn management_queries_use_point_and_owner_range_indexes() {
         let db = TestSql::with_schema().unwrap();
-        // A sizeable tenant: a point lookup must not scan its owner range.
         db.fixture_exec(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2048) \
              INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
@@ -452,7 +448,6 @@ mod tests {
             "EXPLAIN QUERY PLAN"
         };
         let args = [text("pristine")];
-        // The statements of a catalogue with versioning, as production's.
         let guard = plan(&db, explain, auth::GUARD_EMPTY_BUCKET_VERSIONS, &args).await;
         let in_use = plan(&db, explain, auth::BUCKET_IN_USE_VERSIONS, &args).await;
         let delete = plan(&db, explain, auth::DELETE_BUCKET, &args).await;

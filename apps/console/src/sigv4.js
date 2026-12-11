@@ -1,5 +1,3 @@
-// AWS Signature Version 4 for S3 (header-signed requests only).
-
 export const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 
@@ -38,12 +36,10 @@ export function uriEncode(s) {
   return encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
 }
 
-/** An object key as a path: every segment encoded, `/` kept. */
 export function encodeKey(key) {
   return key.split("/").map(uriEncode).join("/");
 }
 
-/** `[[name, value], ...]` → canonical query string (sorted, encoded). */
 export function canonicalQuery(params) {
   return params
     .map(([k, v]) => [uriEncode(k), uriEncode(v ?? "")])

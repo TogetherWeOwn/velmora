@@ -1,22 +1,3 @@
-//! Pin for the PAR2 packet-framing rejections
-//! (`crates/velmora/src/par2.rs:169-180`, via [`RecoverySet::parse`]):
-//! a stream shorter than the 64-byte header, a wrong magic, and a bad length
-//! must each fail closed with the exact framing message, while a minimal
-//! well-formed single-packet (lone Main) set parses to `Ok`.
-//!
-//! Sensitivity: every rejection asserts the exact `Error::Malformed` payload
-//! (including the `offset 0` suffix), so any rewording, reorder of the three
-//! guards, or silent skip shows up as a test failure rather than a silent
-//! behavior change. The bad-length test covers all three disjuncts
-//! (`< 64`, non-multiple of 4, past end of stream) because they share one
-//! error string.
-//!
-//! All packets are constructed byte-for-byte in this file (magic, lengths,
-//! checksums, set-ID derivation) with the `packet()` builder copied from
-//! `par2_precheck_overflow.rs`, never via the parser under test. The only
-//! imports from the crate are the parser entry point (`RecoverySet`) and the
-//! error type; hashes come from the format's own crates (`md5`).
-
 use velmora::error::Error;
 use velmora::par2::RecoverySet;
 
@@ -48,8 +29,6 @@ fn ptype(suffix: &[u8]) -> [u8; 16] {
     t
 }
 
-/// A lone Main packet declaring `block_size` for `file_id`, with a
-/// self-consistent set ID so only the framing guards can fire.
 fn main_only_bytes(block_size: u64, file_id: &[u8; 16]) -> Vec<u8> {
     let mut main_body = Vec::new();
     main_body.extend_from_slice(&block_size.to_le_bytes());
@@ -68,7 +47,6 @@ fn malformed_message(err: &Error) -> &str {
 
 #[test]
 fn seven_byte_input_yields_truncated_header() {
-    // A magic prefix that never reaches the 64-byte header.
     let err = RecoverySet::parse(b"PAR2\0PK").unwrap_err();
     assert_eq!(
         malformed_message(&err),
@@ -96,8 +74,6 @@ fn wrong_magic_yields_bad_magic() {
 #[test]
 fn bad_lengths_yield_invalid_length() {
     let good = main_only_bytes(256, &[0x42u8; 16]);
-    // (label, replacement length field): short (< 64), unaligned (% 4 != 0
-    // but otherwise in range), and overrunning the stream.
     let cases: &[(&str, u64)] = &[
         ("short", 60),
         ("unaligned", 66),

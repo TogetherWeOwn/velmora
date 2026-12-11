@@ -87,7 +87,6 @@ def report(stage, size, started, **details):
 
 
 def measure_generator(seed, size, part_size, concurrency):
-    """Measure fixture production through the same stream used by the SDK."""
     shifts = range(min(concurrency, math.ceil(size / part_size)))
 
     def consume(part):

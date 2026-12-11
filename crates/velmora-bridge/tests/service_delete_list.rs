@@ -1,6 +1,3 @@
-//! DeleteObjects, ListMultipartUploads, ListParts and DeleteBucket through
-//! `Bridge::handle`, over the SQL catalogue and in-memory blob stores.
-
 mod intent_support;
 mod service_support;
 
@@ -46,7 +43,6 @@ fn delete_xml(keys: &[&str], quiet: bool) -> String {
     xml
 }
 
-/// `POST /bucket?delete` of `xml` with its `Content-MD5`.
 async fn delete_objects(rig: &Rig, signer: &Signer, bucket: &str, xml: &str) -> Resp {
     let md5 = b64(&md5::compute(xml.as_bytes()).0);
     rig.call(
@@ -70,12 +66,10 @@ async fn get(rig: &Rig, signer: &Signer, key: &str) -> Resp {
         .await
 }
 
-/// The keys with a live object, straight from the catalogue.
 fn live_keys(rig: &Rig) -> Vec<String> {
     column(rig, "SELECT key FROM objects ORDER BY key")
 }
 
-/// Every tombstone record of the safety store, opened: `(key, deleted_at)`.
 async fn tombstones(rig: &Rig) -> Vec<(String, String, i64)> {
     let mut out = Vec::new();
     for name in rig.bridge.safety.keys() {
@@ -92,7 +86,6 @@ async fn tombstones(rig: &Rig) -> Vec<(String, String, i64)> {
     out
 }
 
-/// A read-only key on `bucket`.
 async fn reader(rig: &Rig, bucket: &Bucket) -> Signer {
     let signer = rig.key(RO_KEY, RO_SECRET, KeyStatus::Active).await;
     rig.grant(RO_KEY, bucket, Perm::Ro).await;
@@ -106,10 +99,6 @@ fn set_maintenance(rig: &mut Rig, mode: Maintenance) {
         .maintenance = mode;
 }
 
-// ---------------------------------------------------------------------------
-// DeleteObjects
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn delete_objects_deletes_every_named_key_and_no_other() {
     let rig = rig_selected();
@@ -120,7 +109,6 @@ async fn delete_objects_deletes_every_named_key_and_no_other() {
             .expect(200);
     }
 
-    // A key that never existed is deleted too, as with DeleteObject.
     let xml = delete_xml(&["a", "dir/b & <c>", "never"], false);
     let resp = delete_objects(&rig, &signer, BUCKET, &xml).await;
     resp.expect(200);
@@ -134,7 +122,6 @@ async fn delete_objects_deletes_every_named_key_and_no_other() {
     assert_eq!(live_keys(&rig), ["c", "keep"]);
     get(&rig, &signer, "a").await.expect_error(404, "NoSuchKey");
     assert_eq!(get(&rig, &signer, "keep").await.expect(200).body, b"keep");
-    // One tombstone per object that was live, none for the key that was not.
     assert_eq!(
         tombstones(&rig)
             .await
@@ -144,8 +131,6 @@ async fn delete_objects_deletes_every_named_key_and_no_other() {
         ["a", "dir/b & <c>"]
     );
 
-    // Quiet: nothing to report when every key was deleted. A key named
-    // twice is deleted once and answered twice.
     let resp = delete_objects(&rig, &signer, BUCKET, &delete_xml(&["c", "c"], true)).await;
     resp.expect(200);
     assert_eq!(
@@ -175,8 +160,6 @@ async fn delete_objects_needs_an_integrity_check_that_holds() {
         )
     };
 
-    // No Content-MD5 and no checksum: refused, although the signature
-    // covers the body. The body is not read.
     let (resp, polled) = rig.send_watched(post(&[], &xml)).await;
     resp.expect_error(400, "InvalidRequest");
     assert_eq!(
@@ -185,7 +168,6 @@ async fn delete_objects_needs_an_integrity_check_that_holds() {
     );
     assert!(!polled);
 
-    // A digest of another body.
     let wrong = b64(&md5::compute(b"another body").0);
     rig.send(post(&[("content-md5", &wrong)], &xml))
         .await
@@ -200,7 +182,6 @@ async fn delete_objects_needs_an_integrity_check_that_holds() {
     assert_eq!(live_keys(&rig), ["k"]);
     assert!(tombstones(&rig).await.is_empty());
 
-    // A checksum header instead of Content-MD5.
     let sum = crc32c_b64(xml.as_bytes());
     let resp = rig
         .send(post(&[("x-amz-checksum-crc32c", &sum)], &xml))
@@ -242,8 +223,6 @@ async fn delete_objects_needs_an_integrity_check_that_holds() {
     assert!(live_keys(&rig).is_empty());
 }
 
-/// The document has a limit of its own. A deployment whose extents and
-/// objects are capped below it still takes a full-size delete.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_objects_takes_a_document_larger_than_an_extent() {
     let mut cfg = config(Vec::new());
@@ -254,7 +233,6 @@ async fn delete_objects_takes_a_document_larger_than_an_extent() {
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "k0", b"payload").await.expect(200);
 
-    // 200 keys of 1000 bytes: about 200 KiB of XML.
     let mut keys: Vec<String> = (0..199).map(|i| format!("{i:0>1000}")).collect();
     keys.push("k0".to_string());
     let xml = delete_xml(&keys.iter().map(String::as_str).collect::<Vec<_>>(), false);
@@ -263,8 +241,6 @@ async fn delete_objects_takes_a_document_larger_than_an_extent() {
     assert_eq!(resp.expect(200).values("Key").len(), 200);
     assert!(live_keys(&rig).is_empty());
 
-    // The same document with a checksum header instead of `Content-MD5`
-    // is validated against the same limit.
     let crc = crc32c_b64(xml.as_bytes());
     let resp = rig
         .call(
@@ -291,7 +267,6 @@ async fn delete_objects_refuses_a_document_it_cannot_take() {
         delete_xml(&keys.iter().map(String::as_str).collect::<Vec<_>>(), true)
     };
     for (xml, code) in [
-        // One key more than a request may name.
         (many(1001), "MalformedXML"),
         ("<Delete></Delete>".to_string(), "MalformedXML"),
         ("not xml at all".to_string(), "MalformedXML"),
@@ -303,8 +278,6 @@ async fn delete_objects_refuses_a_document_it_cannot_take() {
             "<Other><Object><Key>k0</Key></Object></Other>".to_string(),
             "MalformedXML",
         ),
-        // Where the catalogue has no versioning (below), a version
-        // cannot be deleted: refused, not ignored.
         (
             "<Delete><Object><Key>k0</Key><VersionId>1</VersionId></Object></Delete>".to_string(),
             "InvalidRequest",
@@ -324,7 +297,6 @@ async fn delete_objects_refuses_a_document_it_cannot_take() {
     assert_eq!(live_keys(&rig), ["k0"]);
     assert!(tombstones(&rig).await.is_empty());
 
-    // Exactly the limit is taken.
     let resp = delete_objects(&rig, &signer, BUCKET, &many(1000)).await;
     assert_eq!(
         resp.expect(200).text(),
@@ -333,7 +305,6 @@ async fn delete_objects_refuses_a_document_it_cannot_take() {
     assert!(live_keys(&rig).is_empty());
     assert_eq!(tombstones(&rig).await.len(), 1);
 
-    // A body over the size limit is refused before it is read.
     let huge = vec![b' '; 2 * 1024 * 1024 + 1];
     let md5 = b64(&md5::compute(&huge).0);
     let req = signer.sign(
@@ -356,19 +327,15 @@ async fn delete_objects_answers_for_each_key_on_its_own() {
     rig.put(&signer, BUCKET, "a", b"payload").await.expect(200);
     rig.put(&signer, BUCKET, "b", b"payload").await.expect(200);
 
-    // A key no request can store is an error of that key only.
     let long = "k".repeat(1025);
     let resp = delete_objects(&rig, &signer, BUCKET, &delete_xml(&["a", &long], false)).await;
     resp.expect(200);
     assert_eq!(resp.values("Key"), ["a".to_string(), long.clone()]);
     assert_eq!(resp.values("Code"), ["InvalidArgument"]);
     assert_eq!(live_keys(&rig), ["b"]);
-    // Quiet still reports it.
     let resp = delete_objects(&rig, &signer, BUCKET, &delete_xml(&["a", &long], true)).await;
     assert_eq!(resp.expect(200).values("Key"), [long]);
 
-    // The tombstone of a key cannot be stored: the key is not deleted and
-    // the answer says so, with status 200 and an entry per key.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some("m/del/".into());
     let resp = delete_objects(&rig, &signer, BUCKET, &delete_xml(&["b", "never"], false)).await;
     resp.expect(200);
@@ -378,8 +345,6 @@ async fn delete_objects_answers_for_each_key_on_its_own() {
     assert_eq!(live_keys(&rig), ["b"]);
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
 
-    // The catalogue fails after the tombstone was stored: not deleted
-    // either, and a retry deletes.
     rig.bridge.catalog.sql.fail_writes.set(true);
     let resp = delete_objects(&rig, &signer, BUCKET, &delete_xml(&["b"], false)).await;
     assert_eq!(resp.expect(200).values("Code"), ["InternalError"]);
@@ -401,7 +366,6 @@ async fn delete_objects_is_held_to_the_grants_and_gates_of_a_delete() {
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
     let xml = delete_xml(&["k"], false);
 
-    // A read-only key, a key of another bucket, no bucket, no signature.
     delete_objects(&rig, &ro, BUCKET, &xml)
         .await
         .expect_error(403, "AccessDenied");
@@ -421,14 +385,11 @@ async fn delete_objects_is_held_to_the_grants_and_gates_of_a_delete() {
     );
     req.headers.retain(|(n, _)| n != "authorization");
     assert_eq!(rig.send(req).await.status, 403);
-    // The key of another bucket deletes there, not here.
     let resp = delete_objects(&rig, &stranger, OTHER, &xml).await;
     assert_eq!(resp.expect(200).values("Key"), ["k"]);
     assert_eq!(live_keys(&rig), ["k"]);
     assert!(tombstones(&rig).await.is_empty());
 
-    // While the catalogue is being restored nothing is deleted, and the
-    // body is not read.
     set_maintenance(&mut rig, Maintenance::Restore);
     let md5 = b64(&md5::compute(xml.as_bytes()).0);
     let req = signer.sign(
@@ -447,8 +408,6 @@ async fn delete_objects_is_held_to_the_grants_and_gates_of_a_delete() {
     assert!(tombstones(&rig).await.is_empty());
 }
 
-/// What a catalogue says about the keys of the bucket, without the ids
-/// (they carry random bits).
 fn catalogue_state(rig: &Rig) -> Vec<String> {
     let mut out = column(
         rig,
@@ -468,9 +427,6 @@ fn catalogue_state(rig: &Rig) -> Vec<String> {
 
 const DELETED: [&str; 5] = ["a", "b", "never", "gone", "c"];
 
-/// A rig with a snapshot of its empty catalogue, then the objects `a`,
-/// `b`, `c` (`c` overwritten once), `keep`, and `gone`, which was
-/// deleted before.
 async fn seeded() -> (Rig, Signer) {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
@@ -487,9 +443,6 @@ async fn seeded() -> (Rig, Signer) {
     (rig, signer)
 }
 
-/// One DeleteObjects request leaves the recovery records and the
-/// catalogue that a DeleteObject request per key leaves, so a replay of
-/// the records gives the same catalogue either way.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_objects_records_what_a_delete_per_key_records() {
     let (mut batch, batch_signer) = seeded().await;
@@ -508,15 +461,12 @@ async fn delete_objects_records_what_a_delete_per_key_records() {
             .expect(204);
     }
 
-    // The same tombstones: bucket, key and time, one per object that was
-    // live, on top of the one both had.
     let records = tombstones(&batch).await;
     assert_eq!(records, tombstones(&single).await);
     assert_eq!(
         records.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(),
         ["a", "b", "c", "gone"]
     );
-    // The same number of records of every kind, and nothing else stored.
     let kinds = |rig: &Rig| {
         let mut kinds: Vec<String> = rig
             .bridge
@@ -529,7 +479,6 @@ async fn delete_objects_records_what_a_delete_per_key_records() {
         kinds
     };
     assert_eq!(kinds(&batch), kinds(&single));
-    // The same catalogue.
     let state = catalogue_state(&batch);
     assert_eq!(state, catalogue_state(&single));
     assert_eq!(live_keys(&batch), ["keep"]);
@@ -538,8 +487,6 @@ async fn delete_objects_records_what_a_delete_per_key_records() {
         number(&single, "SELECT COUNT(*) FROM gc")
     );
 
-    // The catalogue is lost and replayed from the records: the same
-    // catalogue again, on both sides, with only `keep` alive.
     for (rig, signer) in [(&mut batch, &batch_signer), (&mut single, &single_signer)] {
         rollback(rig);
         assert!(live_keys(rig).is_empty());
@@ -560,10 +507,6 @@ async fn delete_objects_records_what_a_delete_per_key_records() {
         "{replayed:?}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// ListMultipartUploads and ListParts
-// ---------------------------------------------------------------------------
 
 async fn create(rig: &Rig, signer: &Signer, bucket: &str, key: &str) -> String {
     let created = rig
@@ -658,7 +601,6 @@ async fn list_multipart_uploads_lists_the_open_uploads_of_the_bucket() {
     let other = rig.bucket(OTHER, true).await;
     rig.grant(AKID, &other, Perm::Rw).await;
 
-    // Nothing open yet.
     let resp = list_uploads(&rig, &signer, BUCKET, &[]).await;
     resp.expect(200);
     assert_eq!(resp.header("content-type"), Some("application/xml"));
@@ -700,11 +642,9 @@ async fn list_multipart_uploads_lists_the_open_uploads_of_the_bucket() {
     );
     assert_eq!(resp.values("Initiated")[0], "2027-01-15T08:00:01.500Z");
     assert!(!resp.text().contains(&elsewhere));
-    // The other bucket lists its own.
     let resp = list_uploads(&rig, &signer, OTHER, &[]).await;
     assert_eq!(resp.expect(200).values("UploadId"), [elsewhere]);
 
-    // Prefix and delimiter.
     let resp = list_uploads(&rig, &signer, BUCKET, &[("prefix", "dir/")]).await;
     assert_eq!(resp.expect(200).values("UploadId").len(), 2);
     let resp = list_uploads(&rig, &signer, BUCKET, &[("delimiter", "/")]).await;
@@ -719,7 +659,6 @@ async fn list_multipart_uploads_lists_the_open_uploads_of_the_bucket() {
         "dir%2Ftwo%20%26%20%3Cthree%3E"
     );
 
-    // Pages of one: the markers of each page give the next.
     let mut seen = Vec::new();
     let mut marker: Option<(String, String)> = None;
     for _ in 0..10 {
@@ -748,7 +687,6 @@ async fn list_multipart_uploads_lists_the_open_uploads_of_the_bucket() {
     assert_eq!(seen.len(), 5);
     assert_eq!(seen[..2], both);
 
-    // An upload that was aborted or completed is no longer listed.
     abort(&rig, &signer, "z", &ids["z"]).await;
     let etag = part(&rig, &signer, "dir/one", &ids["dir/one"], 1, b"part").await;
     complete(&rig, &signer, "dir/one", &ids["dir/one"], &[etag]).await;
@@ -758,7 +696,6 @@ async fn list_multipart_uploads_lists_the_open_uploads_of_the_bucket() {
         ["a.txt", "a.txt", "dir/two &amp; &lt;three&gt;"]
     );
 
-    // A read-only key may list; a key without a grant may not.
     let ro = reader(&rig, &bucket).await;
     let resp = list_uploads(&rig, &ro, BUCKET, &[]).await;
     assert_eq!(resp.expect(200).values("UploadId").len(), 3);
@@ -781,7 +718,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
     let key = "dir/big file & <co>.bin";
     let id = create(&rig, &signer, BUCKET, key).await;
 
-    // No part yet.
     let resp = list_parts(&rig, &signer, BUCKET, key, &id, &[]).await;
     resp.expect(200);
     assert_eq!(resp.values("Bucket"), [BUCKET]);
@@ -798,7 +734,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
             part(&rig, &signer, key, &id, n, &pattern(n as u8, len)).await,
         );
     }
-    // A part sent again replaces the first.
     etags.insert(1, part(&rig, &signer, key, &id, 1, &pattern(9, 111)).await);
 
     let resp = list_parts(&rig, &signer, BUCKET, key, &id, &[]).await;
@@ -811,7 +746,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
     );
     assert_eq!(resp.values("LastModified")[0], "2027-01-15T08:00:02.000Z");
 
-    // Pages.
     let resp = list_parts(&rig, &signer, BUCKET, key, &id, &[("max-parts", "2")]).await;
     resp.expect(200);
     assert_eq!(resp.values("PartNumber"), ["1", "3"]);
@@ -833,13 +767,10 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
         .await
         .expect_error(400, "InvalidArgument");
 
-    // A read-only key may list the parts.
     let ro = reader(&rig, &bucket).await;
     let resp = list_parts(&rig, &ro, BUCKET, key, &id, &[]).await;
     assert_eq!(resp.expect(200).values("PartNumber").len(), 3);
 
-    // The id under another key, under another bucket, an id of another
-    // bucket here, an id that never was, and one that is no id.
     let foreign = create(&rig, &signer, OTHER, key).await;
     let unknown = "0123456789abcdef0123456789abcdef";
     let upper = unknown.to_uppercase();
@@ -862,7 +793,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
         );
         assert!(!resp.text().contains("<Part>"));
     }
-    // It is found where it belongs.
     list_parts(&rig, &signer, OTHER, key, &foreign, &[])
         .await
         .expect(200);
@@ -870,7 +800,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
         .await
         .expect_error(404, "NoSuchBucket");
 
-    // Aborted or completed: no such upload any more.
     abort(&rig, &signer, key, &id).await;
     list_parts(&rig, &signer, BUCKET, key, &id, &[])
         .await
@@ -883,11 +812,6 @@ async fn list_parts_lists_the_parts_of_one_open_upload() {
         .expect_error(404, "NoSuchUpload");
 }
 
-// ---------------------------------------------------------------------------
-// DeleteBucket
-// ---------------------------------------------------------------------------
-
-/// `DELETE /bucket` with an `Authorization` header as given.
 async fn delete_bucket_as(rig: &Rig, bucket: &str, authorization: Option<&str>) -> Resp {
     let mut req = Req {
         method: Method::Delete,
@@ -902,7 +826,6 @@ async fn delete_bucket_as(rig: &Rig, bucket: &str, authorization: Option<&str>) 
     rig.send(req).await
 }
 
-/// `DELETE /bucket` with the admin token.
 async fn delete_bucket(rig: &Rig, bucket: &str) -> Resp {
     let token = format!("Bearer {}", rig.bridge.cfg.admin_token.expose());
     delete_bucket_as(rig, bucket, Some(&token)).await
@@ -920,13 +843,11 @@ async fn delete_bucket_removes_a_bucket_that_never_held_anything() {
     rig.grant(AKID, &other, Perm::Rw).await;
     let ro = reader(&rig, &bucket).await;
     rig.put(&signer, OTHER, "k", b"payload").await.expect(200);
-    // Reading and listing leave no trace.
     rig.head(&signer, BUCKET, "k").await.expect(404);
     list_uploads(&rig, &ro, BUCKET, &[]).await.expect(200);
     let stored = rig.bridge.safety.keys();
     let rows_of_other = (rig.count("generations"), rig.count("extents"));
 
-    // Only the administrator deletes a bucket.
     for auth in [None, Some("Bearer wrong"), Some("Basic abc")] {
         let resp = delete_bucket_as(&rig, BUCKET, auth).await;
         resp.expect_error(403, "AccessDenied");
@@ -955,8 +876,6 @@ async fn delete_bucket_removes_a_bucket_that_never_held_anything() {
     let resp = delete_bucket(&rig, BUCKET).await;
     resp.expect(204);
     assert!(resp.body.is_empty());
-    // The bucket and its grants are gone; the other bucket, its grant,
-    // its rows and every stored blob are as they were.
     assert_eq!(bucket_names(&rig), [OTHER]);
     assert_eq!(
         column(&rig, "SELECT bucket_id FROM grants"),
@@ -982,7 +901,6 @@ async fn delete_bucket_removes_a_bucket_that_never_held_anything() {
     }
     assert_eq!(rig.head(&signer, OTHER, "k").await.status, 200);
 
-    // Gone for every request, and deleting it again says so.
     assert_eq!(rig.head(&signer, BUCKET, "k").await.status, 404);
     assert_eq!(rig.put(&signer, BUCKET, "k", b"payload").await.status, 404);
     delete_bucket(&rig, BUCKET)
@@ -993,7 +911,6 @@ async fn delete_bucket_removes_a_bucket_that_never_held_anything() {
         .expect_error(404, "NoSuchBucket");
     assert_eq!(rig.bridge.safety.keys(), stored);
 
-    // The name is free again, and the new bucket works.
     let again = rig.bucket(BUCKET, true).await;
     rig.grant(AKID, &again, Perm::Rw).await;
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
@@ -1008,13 +925,11 @@ async fn delete_bucket_keeps_a_bucket_that_holds_or_held_anything() {
             .starts_with("The bucket you tried to delete is not empty"));
     };
 
-    // A live object.
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
     let before = (rig.bridge.safety.keys(), catalogue_state(&rig));
     not_empty(&delete_bucket(&rig, BUCKET).await);
-    // A key that may write the bucket is told the same.
     not_empty(
         &rig.call(
             &signer,
@@ -1031,9 +946,6 @@ async fn delete_bucket_keeps_a_bucket_that_holds_or_held_anything() {
     assert_eq!((rig.bridge.safety.keys(), catalogue_state(&rig)), before);
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, b"payload");
 
-    // The object is deleted: its data is not released yet, and its
-    // recovery records stay for good. A replay would bring the bucket
-    // back from them, so the bucket is kept.
     delete_object(&rig, &signer, "k").await.expect(204);
     assert!(live_keys(&rig).is_empty());
     not_empty(&delete_bucket(&rig, BUCKET).await);
@@ -1050,7 +962,6 @@ async fn delete_bucket_keeps_a_bucket_that_holds_or_held_anything() {
     );
     assert_eq!(bucket_names(&rig), [BUCKET]);
 
-    // An upload in progress, with and without a part, and after its abort.
     let rig = self::rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let id = create(&rig, &signer, BUCKET, "big").await;
@@ -1062,8 +973,6 @@ async fn delete_bucket_keeps_a_bucket_that_holds_or_held_anything() {
     assert_eq!(bucket_names(&rig), [BUCKET]);
     assert_eq!(rig.count("uploads"), 1);
 
-    // A write that stored its record and was never published: only the
-    // floor of the key says so.
     let rig = self::rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.bridge
@@ -1086,8 +995,6 @@ async fn delete_bucket_is_refused_during_a_replay_and_allowed_under_maintenance(
     let (_, signer) = rig.standard(BUCKET).await;
     rig.bucket(OTHER, true).await;
 
-    // Under maintenance no client can write, and no replay is under way:
-    // an empty bucket can go, and an S3 key still deletes nothing.
     set_maintenance(&mut rig, Maintenance::Restore);
     let signed = rig
         .call(
@@ -1104,8 +1011,6 @@ async fn delete_bucket_is_refused_during_a_replay_and_allowed_under_maintenance(
     delete_bucket(&rig, OTHER).await.expect(204);
     assert_eq!(bucket_names(&rig), [BUCKET]);
 
-    // A replay is under way (its cursor is on record): the records it
-    // has yet to read may name the bucket. Refused in either mode.
     let now = rig.now();
     let begun = rig.bridge.catalog.restore_begin(UnixMs(0), now).await;
     assert!(begun.unwrap().is_ok());
@@ -1117,7 +1022,6 @@ async fn delete_bucket_is_refused_during_a_replay_and_allowed_under_maintenance(
         assert_eq!(bucket_names(&rig), [BUCKET]);
         assert_eq!(rig.count("grants"), 1);
     }
-    // The catalogue refuses on its own, whatever the handler checked.
     let bucket = rig.bridge.catalog.bucket_by_name(BUCKET).await.unwrap();
     assert_eq!(
         rig.bridge
@@ -1130,20 +1034,15 @@ async fn delete_bucket_is_refused_during_a_replay_and_allowed_under_maintenance(
     assert_eq!(bucket_names(&rig), [BUCKET]);
 }
 
-/// A request that was authorized before the bucket was deleted stores
-/// nothing afterwards: no record, no upload, no blob.
 #[tokio::test(flavor = "current_thread")]
 async fn a_write_that_lost_its_bucket_stores_no_record() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
-    // The PUT stops at its first write to the safety store or the
-    // catalogue; the bucket goes while it waits.
     let stored = rig.bridge.safety.keys();
     assert_eq!(
         rig.bridge.catalog.delete_bucket(&bucket).await.unwrap(),
         Guard::Applied(())
     );
-    // What the stopped request does next, with the bucket it was given.
     let id = GenerationId::mint(rig.now(), [7; 8]);
     assert!(rig
         .bridge
@@ -1166,7 +1065,6 @@ async fn a_write_that_lost_its_bucket_stores_no_record() {
     assert_eq!(rig.bridge.safety.keys(), stored);
     assert_eq!(rig.count("key_floors"), 0);
     assert_eq!(rig.count("uploads"), 0);
-    // And a new request finds no bucket.
     assert_eq!(rig.put(&signer, BUCKET, "k", b"payload").await.status, 404);
     assert_eq!(
         rig.call(
@@ -1184,9 +1082,6 @@ async fn a_write_that_lost_its_bucket_stores_no_record() {
     assert_eq!(rig.bridge.safety.keys(), stored);
 }
 
-/// One replay of every record, under the maintenance the caller set.
-/// Returns how many records it left out because another bucket holds
-/// their bucket's name.
 async fn replay_all(rig: &Rig) -> u64 {
     let mut body = serde_json::json!({ "since_ms": 0, "margin_ms": 0 });
     let mut other_bucket = 0;
@@ -1203,13 +1098,6 @@ async fn replay_all(rig: &Rig) -> u64 {
     other_bucket
 }
 
-/// A bucket is deleted, its name is given to a new bucket that takes
-/// data, and the catalogue is then set back to before the deletion. The
-/// catalogue names the deleted bucket again, and a replay leaves the
-/// records of the new one out and says so. Deleting the stale bucket,
-/// which is still empty, and replaying again brings the objects back.
-/// All of it runs under maintenance: the stale bucket still has its
-/// grants, and a client write into it would keep it for good.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_to_before_a_bucket_deletion_is_repaired_by_deleting_it_again() {
     let mut rig = rig_selected();
@@ -1236,28 +1124,22 @@ async fn a_rollback_to_before_a_bucket_deletion_is_repaired_by_deleting_it_again
     rollback(&rig);
     assert_eq!(bucket_ids(&rig), [stale.id.as_str()]);
 
-    // The replay ends, and reports the record it could not place.
     set_maintenance(&mut rig, Maintenance::Restore);
     assert_eq!(replay_all(&rig).await, 1);
     assert_eq!(bucket_ids(&rig), [stale.id.as_str()]);
     assert!(live_keys(&rig).is_empty());
 
-    // The key is granted the stale bucket again. Maintenance is what
-    // keeps its writes out until that bucket is gone.
     assert_eq!(rig.count("grants"), 1);
     let refused = rig.put(&signer, BUCKET, "window", b"payload").await;
     refused.expect_error(503, "ServiceUnavailable");
     assert_eq!(rig.count("generations"), 0);
 
-    // The stale bucket never held anything, so it can go; the next replay
-    // makes the bucket of the records and publishes them.
     delete_bucket(&rig, BUCKET).await.expect(204);
     assert_eq!(replay_all(&rig).await, 0);
     assert_eq!(bucket_ids(&rig), [fresh.id.as_str()]);
     assert_eq!(live_keys(&rig), ["k"]);
     set_maintenance(&mut rig, Maintenance::Off);
 
-    // Grants are not in the records: the key is granted the bucket again.
     assert_eq!(rig.count("grants"), 0);
     assert_eq!(get(&rig, &signer, "k").await.status, 404);
     let restored = rig

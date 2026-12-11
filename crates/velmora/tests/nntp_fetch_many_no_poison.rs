@@ -1,7 +1,3 @@
-//! Pre-review fix verification: a pre-write validation failure in
-//! `fetch_many` must not poison the connection (contrast: post-write
-//! failures invalidate because unread replies may be outstanding).
-
 use std::collections::VecDeque;
 use std::io;
 
@@ -72,16 +68,11 @@ async fn fetch_many_validation_failure_leaves_connection_usable() {
         matches!(err, Error::Malformed(_)),
         "expected Malformed, got {err:?}"
     );
-    // The connection must still be usable: a plain valid STAT succeeds.
     assert_eq!(client.stat("one@x").await.unwrap(), 42);
 }
 
 #[tokio::test]
 async fn validation_diagnostic_does_not_echo_argument() {
-    // Pins the generic no-echo diagnostic: an NZB-supplied id carrying ESC
-    // and CRLF must be refused without reaching logs verbatim via Display
-    // or Debug (log forgery / terminal escape). Would go green under an
-    // echo mutant like `format!("bad NNTP argument: {arg}")`.
     let readable = "200 ready\r\n200 mode ok\r\n";
     let config = NntpConfig {
         host: "nntp.example.com".into(),

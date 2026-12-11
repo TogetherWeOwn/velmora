@@ -1,34 +1,3 @@
-//! Work and cost meter of the S3 operations and of the pipeline stages:
-//! layer 1 of the benchmark (`bench/README.md`), local and deterministic.
-//!
-//! The real [`Bridge`] runs over the SQLite catalogue, in-memory blob
-//! stores and a real NNTP client talking to the in-process fake server,
-//! with the variables of the production `[vars]` of `wrangler.toml`
-//! (VERIFY_MODE, PACKED_PLANS, REQUIRED_BACKBONES, SAFETY_MIN_AGE_SECS,
-//! MAX_PUT_BYTES, ...) and local overrides (including `MAINTENANCE=off`).
-//! Every port is wrapped by a meter that charges what crosses it to the
-//! operation or stage that is running:
-//!
-//! - D1: calls (round trips), statements, batches, rows returned, and rows
-//!   written as D1 bills them (the meter of `tests/rows_written.rs`). The
-//!   statements are also written to a trace, which `bench/d1-replay.mjs`
-//!   runs through the local D1 runtime to read D1's own `rows_read` and
-//!   `rows_written` for each of them;
-//! - R2: operations by R2 price class (A: put, list; B: get, head; free:
-//!   delete) and bytes in each direction, per store;
-//! - Queues: send calls and messages, and redeliveries of a retried job;
-//! - NNTP: connects, posts and bytes posted, STAT/size asks, bodies and
-//!   bytes read;
-//! - invocations (one per S3 request, queue message and cron run) and the
-//!   wall time of the native run (indicative only: not the Worker's CPU).
-//!
-//! Operations run one after another and jobs run in turn, so each figure
-//! belongs to exactly one label. `bench_counts_full` (ignored) writes
-//! `counts.json` and `d1-trace.jsonl` into `$VELMORA_BENCH_OUT`;
-//! `bench/run-local.sh` runs it. `bench_counts_smoke` runs the same
-//! scenario at a small scale on every `cargo test`, so the harness keeps
-//! compiling and running as the code changes.
-
 mod service_support;
 
 use std::cell::{Cell, RefCell};
@@ -59,19 +28,9 @@ const ADMIN_TOKEN: &str = "bench-admin-token-0123456789abcdef0123";
 const CRON_SECS: u32 = 300;
 const DAY: u32 = 86_400;
 const MAX_ROUNDS: u32 = 2_000;
-/// How a job's claim of its outbox row begins (`sql/outbox.rs`).
 const CLAIM_SQL: &str = "UPDATE outbox SET lease_token = lease_token + 1, lease_owner = ?4";
-/// The late queue (`VELMORA_BENCH_LATE_QUEUE`): every message of the ingest
-/// loop is delivered this long after it is due, so a dispatcher run always
-/// comes first. (`ticks`, for the release and delete phases, gets the same
-/// order by delivering what is queued after its dispatcher run.)
 const LATE_SECS: u32 = CRON_SECS + 60;
 
-// ---------------------------------------------------------------------------
-// The meter
-// ---------------------------------------------------------------------------
-
-/// What crossed the ports under one label.
 #[derive(Clone, Debug, Default, Serialize)]
 struct Counts {
     invocations: u64,
@@ -96,9 +55,7 @@ struct Counts {
     r2_lists: u64,
     queue_sends: u64,
     queue_messages: u64,
-    /// Of `queue_messages`: eviction steps (a drain or a sweep).
     queue_evict_messages: u64,
-    /// Of `queue_messages`: scheduled garbage collection.
     queue_gc_messages: u64,
     queue_redeliveries: u64,
     nntp_connects: u64,
@@ -107,18 +64,8 @@ struct Counts {
     nntp_asks: u64,
     nntp_bodies: u64,
     nntp_body_bytes: u64,
-    /// Outbox claims by a job, and those that found nothing to do (the
-    /// row was not due, leased, or already past the job's stage).
     outbox_claims: u64,
     outbox_empty_claims: u64,
-    /// PostgreSQL catalogue (`VELMORA_TEST_PG_URL`, the production backend):
-    /// adapter calls; reads (one round trip, one autocommit transaction
-    /// each); write transactions (BEGIN READ WRITE, the W1 advisory lock,
-    /// the statements, COMMIT: one round trip on the single-Sync transport,
-    /// one per statement when a request is too large for it); every
-    /// statement the server runs, prelude and COMMIT included; rows
-    /// returned; failed calls. Zero on the D1 rig, and the `d1_*` figures
-    /// are zero here.
     pg_calls: u64,
     pg_reads: u64,
     pg_write_txns: u64,
@@ -128,7 +75,6 @@ struct Counts {
     pg_errors: u64,
 }
 
-/// The label in force and everything charged so far.
 #[derive(Default)]
 struct Hub {
     label: RefCell<String>,
@@ -136,9 +82,6 @@ struct Hub {
     calls: RefCell<BTreeMap<String, u64>>,
     trace: RefCell<Option<BufWriter<File>>>,
     seq: Cell<u64>,
-    /// Rig queries outside the meter (`Bench::sql_now`): one autocommit
-    /// transaction each on PostgreSQL, for the cross-check with the
-    /// server's own transaction count.
     fixture_calls: Cell<u64>,
 }
 
@@ -156,8 +99,6 @@ impl Hub {
         f(self.counts.borrow_mut().entry(label).or_default());
     }
 
-    /// One D1 call into the trace: its statements, their parameters and
-    /// whether the native run took it.
     fn trace(&self, kind: &str, stmts: &[(&str, &[SqlValue])], ok: bool) {
         let mut trace = self.trace.borrow_mut();
         let Some(out) = trace.as_mut() else {
@@ -192,16 +133,12 @@ fn param_json(v: &SqlValue) -> serde_json::Value {
     }
 }
 
-/// The catalogue behind the meter: D1 (SQLite) or PostgreSQL.
 struct MeterSql {
     inner: TestSql,
     hub: Rc<Hub>,
     pg_pipeline: bool,
 }
 
-/// The statements of one write transaction on PostgreSQL besides its own:
-/// BEGIN READ WRITE, four `SET LOCAL`s, the W1 advisory lock and COMMIT
-/// (`src/pg/batch.rs`, PRELUDE, LOCK, COMMIT).
 const PG_TX_OVERHEAD: u64 = 7;
 
 #[cfg(feature = "testkit-pg")]
@@ -209,7 +146,6 @@ use velmora_bridge::{
     pg::WriteTx,
     testkit::{pg_session_connects, pg_session_resets, pg_write_tx},
 };
-/// Test-pool session resets (none without the PostgreSQL rig).
 #[cfg(not(feature = "testkit-pg"))]
 fn pg_session_resets() -> u64 {
     0
@@ -219,8 +155,6 @@ fn pg_session_connects() -> u64 {
     0
 }
 
-/// Write transactions sent one statement per Sync because they were too
-/// large for one request (`src/pg/batch.rs`). None without PostgreSQL.
 #[cfg(feature = "pg")]
 fn pg_fallbacks() -> u64 {
     velmora_bridge::pg::oversize_fallbacks()
@@ -252,8 +186,6 @@ impl MeterSql {
         }
     }
 
-    /// One PostgreSQL call: a read (`write` false) or a write transaction
-    /// of `statements` statements.
     fn charge_pg(&self, write: bool, statements: u64, returned: u64, fallbacks: u64, ok: bool) {
         self.hub.add(|c| {
             c.pg_calls += 1;
@@ -336,7 +268,6 @@ impl Sql for MeterSql {
         let fb = pg_fallbacks();
         let out = self.inner.batch(stmts).await;
         if self.pg() {
-            // An empty batch sends nothing (`PgSql::batch`).
             if n > 0 {
                 let fb = pg_fallbacks() - fb;
                 self.charge_pg(true, n, 0, fb, out.is_ok());
@@ -448,7 +379,6 @@ impl BlobStore for MeterBlobs {
         start_after: &str,
         limit: u32,
     ) -> Result<Vec<BlobEntry>> {
-        // R2 gives size and MD5 in the listing: no read per key.
         let out = self.inner.list_entries(prefix, start_after, limit).await;
         let pages = list_pages(out.as_ref().map_or(0, Vec::len));
         self.charge(|c| {
@@ -493,7 +423,6 @@ impl JobSink for MeterJobs {
     }
 }
 
-/// Plaintext dial to the fake server, every command counted.
 struct MeterNntp {
     hub: Rc<Hub>,
 }
@@ -589,12 +518,6 @@ impl NntpConnector for MeterNntp {
 type BenchBridge =
     Bridge<SqlCatalog<MeterSql>, MeterBlobs, MeterNntp, MeterJobs, TestKek, FixedClock>;
 
-// ---------------------------------------------------------------------------
-// Configuration: production's [vars], fake providers
-// ---------------------------------------------------------------------------
-
-/// The `KEY = "value"` lines of the top-level `[vars]` of the Worker's
-/// `wrangler.toml` (the production configuration).
 fn production_vars() -> BTreeMap<String, String> {
     let file = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -631,11 +554,8 @@ fn production_vars() -> BTreeMap<String, String> {
     vars
 }
 
-/// What the run changes from production's `[vars]`, and why.
 fn overrides(server: &TestNntpServer) -> Vec<(&'static str, String)> {
     let addr = server.addr();
-    // As production: a post-only provider on a backbone that does not
-    // count, and two read providers on two backbones that do.
     let provider =
         |id: &str, user: &str, bb: &str, post: bool, read: bool, prio: u8, release: bool| {
             serde_json::json!({
@@ -650,16 +570,11 @@ fn overrides(server: &TestNntpServer) -> Vec<(&'static str, String)> {
         provider("f3", "reader3", "giganews", false, true, 2, true),
     ]);
     vec![
-        // Plaintext providers on the loopback are a dev-only allowance.
         ("ENVIRONMENT", "dev".into()),
         ("S3_HOST", HOST.into()),
         ("NEWSGROUPS", GROUP.into()),
-        // The benchmark measures successful writes even during a production restore.
         ("MAINTENANCE", "off".into()),
-        // Production runs light verification (a deployment variable).
         ("VERIFY_MODE", "light".into()),
-        // Production collects through the full planner, which this bench does not model; the sweep stage is measured on a
-        // disposable bucket, the only kind GC may touch here.
         ("GC_MODE", "disposable".into()),
         ("NNTP_PROVIDERS", providers.to_string()),
         ("ADMIN_TOKEN", ADMIN_TOKEN.into()),
@@ -670,8 +585,6 @@ fn overrides(server: &TestNntpServer) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Variables the rig needs as set above: overriding them would break the
-/// run itself (fake providers, request signing, the admin route, sealing).
 const FIXED_VARS: [&str; 5] = [
     "ENVIRONMENT",
     "S3_HOST",
@@ -680,10 +593,6 @@ const FIXED_VARS: [&str; 5] = [
     "VELMORA_KEK_1",
 ];
 
-/// `VELMORA_BENCH_VARS=KEY=VALUE,KEY=VALUE` (`bench/run-local.sh` sets it
-/// from `BENCH_VARS`): Worker variables changed for one run, applied after
-/// [`overrides`]. A value may hold commas: a new pair starts only at
-/// `,KEY=` with KEY in `[A-Z][A-Z0-9_]*`.
 fn parse_bench_vars(spec: &str) -> Vec<(String, String)> {
     fn is_key(k: &str) -> bool {
         let mut c = k.chars();
@@ -709,13 +618,11 @@ fn parse_bench_vars(spec: &str) -> Vec<(String, String)> {
             !FIXED_VARS.contains(&k.as_str()) && !k.starts_with("VELMORA_KEK"),
             "VELMORA_BENCH_VARS: {k} is fixed by the rig"
         );
-        // A secret would be written into counts.json and the report.
         let secret = ["TOKEN", "SECRET", "PASS", "KEK", "CREDENTIAL"]
             .iter()
             .any(|w| k.contains(w))
             || k.ends_with("_KEY");
         assert!(!secret, "VELMORA_BENCH_VARS: {k} looks like a secret");
-        // The rig collects whole bodies; a fan-out answer it cannot.
         assert!(
             k != "GET_FANOUT_BYTES",
             "VELMORA_BENCH_VARS: GET_FANOUT_BYTES is not measured by the rig"
@@ -746,10 +653,6 @@ fn bench_vars_parse() {
     assert!(std::panic::catch_unwind(|| parse_bench_vars("E2_SECRET_ACCESS_KEY=x")).is_err());
     assert!(std::panic::catch_unwind(|| parse_bench_vars("GET_FANOUT_BYTES=8388608")).is_err());
 }
-
-// ---------------------------------------------------------------------------
-// Scenario sizes
-// ---------------------------------------------------------------------------
 
 struct Scale {
     big: usize,
@@ -790,25 +693,17 @@ const SMOKE: Scale = Scale {
     range: 64 * 1024,
 };
 
-// ---------------------------------------------------------------------------
-// The rig
-// ---------------------------------------------------------------------------
-
 struct Bench {
     _server: TestNntpServer,
     bridge: Rc<BenchBridge>,
     hub: Rc<Hub>,
     signer: Signer,
     vars: BTreeMap<String, String>,
-    /// What `VELMORA_BENCH_VARS` changed for this run.
     bench_vars: Vec<(String, String)>,
-    /// Distinct extents, plaintext bytes and objects, by class.
     classes: BTreeMap<String, (u64, u64, u64)>,
-    /// The queue delivers late: see [`LATE_SECS`].
     late: bool,
 }
 
-/// Deterministic incompressible bytes.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut out = Vec::with_capacity(len + 32);
@@ -822,9 +717,6 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 impl Bench {
-    /// `set`: Worker variables of this run, as `VELMORA_BENCH_VARS` gives
-    /// them to a full run (a test cannot set the environment of its
-    /// process: the tests of a binary share it).
     async fn new(trace: Option<File>, late: bool, set: &[(&str, &str)]) -> Bench {
         let mut cfg = ServerConfig::for_test();
         cfg.group = GROUP.to_string();
@@ -856,8 +748,6 @@ impl Bench {
             vars.get(k).cloned()
         })
         .expect("bench configuration");
-        // A BENCH_VARS key the configuration never reads changed nothing:
-        // a typo, or a variable the measured commit does not have.
         let asked = asked.into_inner();
         for (k, _) in &bench_vars {
             assert!(
@@ -868,15 +758,6 @@ impl Bench {
 
         let hub = Rc::new(Hub::default());
         hub.set("setup");
-        // The migrations leave the usage counters off; production switches
-        // them on with its first recount, and counts with them on from then
-        // on. The rig starts from the migrations alone (as the replay
-        // does) and switches them on with a traced call, below, so the
-        // native run and the replay run the same statements from the same
-        // state.
-        // VELMORA_TEST_PG_URL selects the production backend, PostgreSQL
-        // (a disposable schema, `src/testkit_pg.rs`); without it D1's
-        // SQLite with the rows-written meter.
         let sql = TestSql::with_schema_unarmed_unrecorded().expect("schema");
         if sql.dialect() == Dialect::Sqlite {
             sql.sqlite().meter_writes().expect("write meter");
@@ -913,15 +794,7 @@ impl Bench {
             budget: ByteBudget::new(cfg.inflight_budget_bytes),
             cfg,
         });
-        // The schema is in place before the trace starts: the replay
-        // applies the same migrations itself.
         *hub.trace.borrow_mut() = trace.map(BufWriter::new);
-        // The counters on, as production runs once its first recount is
-        // done. Over an empty catalogue the recount's end state is this
-        // statement (zero is the right count of nothing). It is the first
-        // call of the trace, so the replay switches them on too: without
-        // it every counter trigger matched no row in the replay and wrote
-        // nothing there, while the native run counted them.
         bridge
             .catalog
             .sql
@@ -929,9 +802,6 @@ impl Bench {
             .await
             .expect("switch the usage counters on");
 
-        // One disposable bucket and one read-write key, as the admin API
-        // makes them.
-        // A secret drawn fresh for each test thread (the shared helper).
         let secret = service_support::secret();
         let mut rng = SystemRng;
         let id = BucketId::mint([7u8; 8]);
@@ -979,8 +849,6 @@ impl Bench {
         }
     }
 
-    /// A rig query (not catalogue work, so not metered), on either backend.
-    /// Its transactions are counted for the PostgreSQL cross-check.
     fn sql_now(&self, sql: &str, params: &[SqlValue]) -> Vec<Row> {
         self.hub.fixture_calls.set(self.hub.fixture_calls.get() + 1);
         self.bridge
@@ -1009,7 +877,6 @@ impl Bench {
         }
     }
 
-    /// One S3 request under `label`, signed at the rig's clock.
     async fn s3(
         &self,
         label: &str,
@@ -1122,7 +989,6 @@ impl Bench {
         (part * parts) as u64
     }
 
-    /// The class of an extent job: the first segment of its object's key.
     fn job_label(&self, job: &Job) -> String {
         let (generation, stage) = match job {
             Job::Extent {
@@ -1210,9 +1076,6 @@ impl Bench {
         )
     }
 
-    /// Queued jobs run in turn, delays honoured by moving the clock, and
-    /// the dispatcher on simulated cron ticks, until no outbox row is in
-    /// `post` or `verify` (the pump of `tests/slice.rs`).
     async fn pump(&self) {
         if self.late {
             return self.pump_late().await;
@@ -1255,11 +1118,6 @@ impl Bench {
         panic!("BENCH FAILED: outbox not drained: {}", self.outbox_dump());
     }
 
-    /// The pump with a late queue: the dispatcher runs every `CRON_SECS`
-    /// whatever is queued, and a message (a retried one too) is delivered
-    /// `LATE_SECS` after it is due. So every row a handler left due is
-    /// seen by a dispatcher run before the handler's own job arrives: the
-    /// state of a queue with a backlog.
     async fn pump_late(&self) {
         let b = &self.bridge;
         let mut pending: Vec<(UnixMs, Job, bool)> = Vec::new();
@@ -1276,9 +1134,6 @@ impl Bench {
                 pending.push((now.plus_secs(s.delay_secs + LATE_SECS), s.job, false));
             }
             if self.open_rows() == 0 {
-                // What is still queued: a second message for a row that
-                // is past its stage is delivered now (it finds nothing);
-                // the rest goes back to the queue for the next phase.
                 for (at, job, redelivery) in pending {
                     let open = matches!(&job, Job::Extent { stage, .. }
                         if matches!(stage, OutboxStage::Post | OutboxStage::Verify));
@@ -1286,7 +1141,6 @@ impl Bench {
                         self.run_job(&job, redelivery).await;
                     } else {
                         let left = u32::try_from((at.0 - now.0).max(0) / 1000).expect("delay");
-                        // (A wake-up that comes early sends itself on.)
                         let left = left.min(MAX_QUEUE_DELAY_SECS);
                         b.jobs.inner.send(&job, left).await.expect("requeue");
                     }
@@ -1318,18 +1172,11 @@ impl Bench {
         panic!("BENCH FAILED: outbox not drained: {}", self.outbox_dump());
     }
 
-    /// Cron runs (charged to `cron_label`) and the jobs they send, until
-    /// `done`. The release phase charges its dispatcher runs to ingest
-    /// (`stage:cron`), the delete phase to `stage:cron_gc`.
     async fn ticks(&self, what: &str, cron_label: &str, done: impl Fn(&Bench) -> bool) {
         for _ in 0..60 {
             if done(self) {
                 return;
             }
-            // Jobs already queued (the last verify round's release wakes,
-            // due after the clock jump) are delivered before the
-            // dispatcher runs, so it does not send their work again. A
-            // late queue delivers them after it.
             if !self.late {
                 for sent in self.bridge.jobs.inner.take() {
                     self.run_job(&sent.job, false).await;
@@ -1368,17 +1215,10 @@ impl Bench {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The scenario
-// ---------------------------------------------------------------------------
-
 async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str)]) -> Bench {
     let mut b = Bench::new(trace, late, set).await;
     let big_parts = s.part * s.parts;
 
-    // Ingest. `big/`: whole extents (PutObject and a multipart upload);
-    // `mix/`: small and mid objects and a sliced PutObject; `tiny/`: the
-    // keys of the listing.
     b.put("put_big", "big/p0", bytes(1, s.big)).await;
     b.put("put_big", "big/p1", bytes(2, s.big)).await;
     b.multipart("big/mpu", s.part, s.parts, 3).await;
@@ -1411,7 +1251,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
     }
     b.note_class("tiny", s.tiny as u64);
 
-    // Metadata reads while everything is still pinned.
     for i in 0..s.mids.max(1) {
         let key = if s.mids > 0 {
             format!("mix/m{i}")
@@ -1421,7 +1260,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
         let r = b.s3("head", Method::Head, &key, &[], &[], Vec::new()).await;
         b.expect("head", 200, r).await;
     }
-    // One page: S3 answers at most 1,000 keys.
     let page = s.tiny.min(1000);
     let max_keys = page.to_string();
     for _ in 0..2 {
@@ -1465,19 +1303,15 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
             Vec::new(),
         )
         .await;
-    // SERVER_SIDE_COPY=off (a BENCH_VARS run) answers 501 NotImplemented.
     let copy_status = if b.vars["SERVER_SIDE_COPY"] == "on" {
         200
     } else {
         501
     };
     b.expect("copy_big", copy_status, r).await;
-    // A GET before the post: served from the pinned safety copy.
     b.get("get_pinned_big", "big/p0", None, s.big).await;
 
-    // Post and verify, then the release after SAFETY_MIN_AGE_SECS.
     b.pump().await;
-    // The validated value (the reader trims it), widened before the sum.
     let min_age = u64::from(b.bridge.cfg.safety_min_age_secs);
     b.bridge
         .clock
@@ -1487,8 +1321,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
     })
     .await;
 
-    // Hot reads: the released copy is still in R2 until the hot tier
-    // evicts it.
     for _ in 0..2 {
         b.get("get_hot_big", "big/p0", None, s.big).await;
     }
@@ -1509,10 +1341,7 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
         }
     }
 
-    // Evict everything evictable, then cold reads from Usenet, then the
-    // same read again from the cache it filled.
     b.hub.set("stage:evict");
-    // The largest integer D1 takes (JavaScript's safe range).
     let all = (1u64 << 53) - 1;
     b.bridge
         .catalog
@@ -1532,7 +1361,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
         .entry("stage:evict".into())
         .or_default() += 1;
     b.hub.set("idle");
-    // A drain goes on in steps, each one a job the step before sent.
     for _ in 0..MAX_ROUNDS {
         let sent = b.bridge.jobs.inner.take();
         if sent.is_empty() {
@@ -1564,7 +1392,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
     }
     b.get("get_cache_big", "big/p1", None, s.big).await;
 
-    // Deletes, then the sweep of what they left.
     for i in 0..s.smalls {
         let r = b
             .s3(
@@ -1586,7 +1413,6 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
     }
     b.bridge.clock.advance_secs(30 * DAY);
     let now = b.bridge.clock.now().0;
-    // GC_MODE=off (a BENCH_VARS run) never sends a GC job: nothing to wait for.
     if b.vars["GC_MODE"] != "off" {
         b.ticks("gc", "stage:cron_gc", move |b| {
             b.sql_count(&format!(
@@ -1595,12 +1421,9 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
         })
         .await;
     }
-    // Cron runs with nothing due: the fixed cost of the dispatcher, which
-    // grows with the catalogue only through what its queries read.
     for _ in 0..3 {
         b.bridge.clock.advance_secs(CRON_SECS);
         b.cron_as("stage:cron_idle").await;
-        // Whatever it sends is charged to it too.
         let sent = b.bridge.jobs.inner.take();
         b.hub.set("stage:cron_idle");
         for s in sent {
@@ -1652,7 +1475,6 @@ fn report(b: &Bench, scale: &str) -> serde_json::Value {
             )
         })
         .collect();
-    // Bytes in use in the catalogue (pages less their free part).
     let pg = b.bridge.catalog.sql.dialect() == Dialect::Postgres;
     let used = b.sql_count(if pg {
         "SELECT CAST(COALESCE(SUM(pg_total_relation_size(c.oid)), 0) AS BIGINT) FROM pg_class c \
@@ -1669,7 +1491,6 @@ fn report(b: &Bench, scale: &str) -> serde_json::Value {
         "late_queue_secs": if b.late { LATE_SECS } else { 0 },
         "backend": if pg { "pg" } else { "d1" },
         "pg_write_tx": if b.bridge.catalog.sql.pg_pipeline { "pipeline" } else { "single-sync" },
-        // Rig queries after this report add to these (none follow it).
         "fixture_calls": b.hub.fixture_calls.get(),
         "classes": classes,
         "calls": *b.hub.calls.borrow(),
@@ -1700,13 +1521,6 @@ fn sanity(b: &Bench) {
     assert!(sum(|c| c.nntp_posts) > 0, "no post metered");
     assert!(sum(|c| c.nntp_bodies) > 0, "no cold read metered");
     assert!(sum(|c| c.queue_messages) > 0, "no queue message metered");
-    // Who releases. With RELEASE_AT_VERIFY=on the verify job does
-    // (its figures hold the release) whenever the minimum age is over
-    // when its round passes: always with a minimum age of 0, never with
-    // one longer than the scenario waits before the release, and with a
-    // short one in between it depends on the waits of the run, so
-    // either is taken. Read from the variables, so that a commit from
-    // before the switch is measured too.
     let var = |k: &str| b.vars.get(k).map(|v| v.trim());
     let on = var("RELEASE_AT_VERIFY") == Some("on");
     let min_age = b.bridge.cfg.safety_min_age_secs;
@@ -1731,23 +1545,15 @@ fn sanity(b: &Bench) {
             "a release job ran under RELEASE_AT_VERIFY=on without a minimum age"
         );
     }
-    // A cold read comes from Usenet and refills the cache; the read
-    // after it does not touch Usenet.
     assert!(counts["op:get_cold_big"].nntp_bodies > 0);
     assert_eq!(counts["op:get_cache_big"].nntp_bodies, 0);
 }
 
-/// The usage counters are on in the native run, and the call that
-/// switches them on is the first of the trace, so the replay runs with
-/// them on too (it starts from the migrations, which leave them off).
 #[tokio::test(flavor = "current_thread")]
 async fn bench_trace_switches_the_counters_on_first() {
-    // The D1 trace and its replay exist on the D1 rig only.
     if TestSql::postgres_selected() {
         return;
     }
-    // A directory of its own (create_dir refuses one that is already
-    // there), removed when the test ends, also on a failed assertion.
     struct Gone(std::path::PathBuf);
     impl Drop for Gone {
         fn drop(&mut self) {
@@ -1796,9 +1602,6 @@ async fn bench_counts_smoke() {
         "d1_calls"
     };
     assert!(json["counts"]["op:put_big"][calls].as_u64().unwrap_or(0) > 0);
-    // With the switch off, a release job asks again (four rows per
-    // extent). With inline release and no minimum age the two verify
-    // rows suffice; a positive minimum age can give a mix of both.
     let rows = &json["catalogue_rows"];
     let (checks, extents) = (rows["verifications"].as_u64(), rows["extents"].as_u64());
     let (checks, extents) = (checks.unwrap(), extents.unwrap());
@@ -1810,15 +1613,10 @@ async fn bench_counts_smoke() {
     }
 }
 
-/// The whole scenario on the real SQL with `RELEASE_AT_VERIFY=on` and no
-/// minimum age: every extent is released by the verify job that checked
-/// it, on the two rows of that job, and no release job runs.
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_smoke_release_at_verify() {
     let set = [("SAFETY_MIN_AGE_SECS", "0"), ("RELEASE_AT_VERIFY", "on")];
     let b = scenario(&SMOKE, None, false, &set).await;
-    // No figures of a release job (`sanity`), and the scenario went on
-    // only once no outbox row was left before `done`.
     sanity(&b);
     assert!(b
         .hub
@@ -1830,7 +1628,6 @@ async fn bench_counts_smoke_release_at_verify() {
         b.sql_count("SELECT count(*) FROM outbox WHERE stage <> 'done'"),
         0
     );
-    // One row for each of the two backbones, of the job that released.
     let extents = b.sql_count("SELECT count(*) FROM extents");
     assert!(extents > 0);
     assert_eq!(
@@ -1851,10 +1648,6 @@ async fn bench_counts_smoke_release_at_verify() {
     );
 }
 
-/// With a late queue (every message delivered after a dispatcher run),
-/// the dispatcher does not send again what a handler has sent: no second
-/// message (and so no mark, which it writes per message sent) and no
-/// claim that finds nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_smoke() {
     let b = scenario(&SMOKE, None, true, &[("GC_ORPHANS", "on")]).await;
@@ -1877,7 +1670,6 @@ async fn bench_counts_late_queue_release_at_verify() {
 fn assert_no_duplicate_dispatch(b: &Bench) {
     let counts = b.hub.counts.borrow();
     let cron = &counts["stage:cron"];
-    // Eviction and garbage collection originate in the dispatcher.
     assert_eq!(
         cron.queue_messages - cron.queue_evict_messages - cron.queue_gc_messages,
         0,
@@ -1887,8 +1679,6 @@ fn assert_no_duplicate_dispatch(b: &Bench) {
     assert_eq!(empty, 0, "a claim found nothing to do");
 }
 
-/// The full run: `VELMORA_BENCH_OUT=<dir> cargo test -p velmora-bridge
-/// --test bench_counts -- --ignored` (what `bench/run-local.sh` does).
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "benchmark: run by bench/run-local.sh"]
 async fn bench_counts_full() {
@@ -1896,29 +1686,19 @@ async fn bench_counts_full() {
         std::env::var("VELMORA_BENCH_OUT").expect("VELMORA_BENCH_OUT names the output directory");
     let dir = std::path::Path::new(&out);
     std::fs::create_dir_all(dir).expect("output directory");
-    // The D1 trace feeds the D1 replay; the PostgreSQL rig is checked
-    // against the server's own counters instead (bench/run-local.sh).
     let trace = (!TestSql::postgres_selected())
         .then(|| File::create(dir.join("d1-trace.jsonl")).expect("trace file"));
-    // VELMORA_BENCH_TINY: more (or fewer) keys under `tiny/`, to see how
-    // a figure grows with the size of the catalogue.
     let tiny = std::env::var("VELMORA_BENCH_TINY")
         .ok()
         .map(|v| v.parse().expect("VELMORA_BENCH_TINY is a count"))
         .unwrap_or(FULL.tiny);
     let scale = Scale { tiny, ..FULL };
-    // VELMORA_BENCH_LATE_QUEUE=1: every message is delivered after a
-    // dispatcher run (`bench/run-local.sh --late-queue`).
     let late = std::env::var("VELMORA_BENCH_LATE_QUEUE").is_ok_and(|v| v == "1");
     let b = scenario(&scale, trace, late, &[]).await;
     sanity(&b);
     let mut json = report(&b, "full");
-    // Every rig query of the run, the report's own included.
     json["fixture_calls"] = b.hub.fixture_calls.get().into();
-    // No session reset may still be in flight when the counts are read.
     b.bridge.catalog.sql.inner.settle().await;
-    // The test pool's session resets (one transaction each, never sent in
-    // production, where Hyperdrive owns the sessions).
     json["pg_session_resets"] = pg_session_resets().into();
     json["pg_session_connects"] = pg_session_connects().into();
     std::fs::write(

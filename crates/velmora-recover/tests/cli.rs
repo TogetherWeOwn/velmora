@@ -206,7 +206,6 @@ fn verify_kit_accepts_the_builder_detached_checksum() {
     kit.fixture();
     let checksum = kit.0.join("manifest.json.sha256");
     let digest = fs::read_to_string(&checksum).unwrap();
-    // The kit packager writes the GNU sha256sum text-mode representation.
     fs::write(checksum, format!("{digest}  manifest.json\n")).unwrap();
 
     let verify = kit.run("key", &["verify-kit"]);

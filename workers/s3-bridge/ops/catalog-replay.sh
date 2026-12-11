@@ -91,8 +91,6 @@ while :; do
     echo "catalog-replay: call $calls answered $status:" >&2
     head -c 600 "$WORK/step.json" >&2 2>/dev/null || true
     echo >&2
-    # A replay that is on record as unfinished started at an earlier
-    # restore point: the same command would answer 409 again.
     unfinished=$(jq -r '.unfinished_since_ms // empty' "$WORK/step.json" 2>/dev/null) || unfinished=
     conflicts=$(jq -r '(.tenant_conflicts // []) | join(" ")' "$WORK/step.json" 2>/dev/null) || conflicts=
     if [ "$status" = 409 ] && [ -n "$conflicts" ]; then

@@ -12,16 +12,6 @@
 #
 # The snapshot holds wrapped keys only (bucket keys and access key
 # secrets are sealed under the KEK). Still treat the bucket as private.
-#
-# Environment:
-#   VELMORA_D1             database name (default velmora-catalog)
-#   VELMORA_EXPORT_BUCKET  R2 bucket (default velmora-catalog-export)
-#   VELMORA_EXPORT_PART_BYTES     maximum part size (default 268435456)
-#   VELMORA_EXPORT_RCLONE_REMOTE  optional configured rclone remote
-#   VELMORA_EXPORT_SIZES_LOG      optional file for JSON lines of export sizes
-#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  for wrangler
-#
-# The manifest is uploaded last. Without it the parts are incomplete.
 
 set -euo pipefail
 set +x
@@ -34,7 +24,6 @@ cd "$HERE/.."
 DB=${VELMORA_D1:-velmora-catalog}
 BUCKET=${VELMORA_EXPORT_BUCKET:-velmora-catalog-export}
 remote=${VELMORA_EXPORT_RCLONE_REMOTE-}
-# 1000 parts at the default hold over 268 GB of compressed SQL.
 part_bytes=${VELMORA_EXPORT_PART_BYTES-268435456}
 part_limit=$(catalog_part_max_bytes)
 readonly D1_PAID_MAX_DB_BYTES=10000000000
@@ -52,7 +41,6 @@ while (( $# )); do
       else
         [[ -n ${1-} && $1 != -* ]] || catalog_error '--env-file requires a value'
       fi
-      # Pass array elements explicitly and leave the next flag for validation.
       while [[ -n ${1-} && $1 != -* ]]; do
         wrangler_args+=("--env-file=$1")
         shift
@@ -121,9 +109,6 @@ if [[ -n $remote ]]; then
   listing=$(<"$WORK/listing")
 elif get "$manifest" "$WORK/existing.json" "$check_log" "$@"; then
   listing=$manifest
-# Any 404 means there is no readable manifest at this key with these
-# credentials. If the bucket itself is missing, the first put fails and
-# the manifest is never written.
 elif catalog_wrangler_get_is_404 "$check_log"; then
   listing=
 else

@@ -1,5 +1,3 @@
-//! Selects the SQL adapter for both the Worker and the PermitGate object.
-
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -22,16 +20,12 @@ const _: () = assert!(
     "pg-test-unlocked must not be enabled in the S3 Worker"
 );
 
-// Direct-origin budget for a 25-connection instance with 3
-// superuser-reserved connections. The drill is absent at production rollout.
 const PG_WRITE_LIMIT: u16 = 5; // Hyperdrive minimum
 const PG_READ_LIMIT: u16 = 8;
 const PG_DRILL_LIMIT: u16 = 5; // Hyperdrive minimum
 const PG_OPS_RESERVE: u16 = 4;
 const PG_UNASSIGNED_MIN: u16 = 3;
 
-/// Checks the source budget only; cutover deploy preflight must check the
-/// actual Hyperdrive configurations and origin capacity against this budget.
 const fn connection_budget_ok(max_connections: u16, superuser_reserved: u16, drill: u16) -> bool {
     let usable = max_connections.saturating_sub(superuser_reserved);
     let pooled = PG_WRITE_LIMIT + PG_READ_LIMIT + drill;
@@ -117,8 +111,6 @@ pub fn scrub_backend_allowed(
     Ok(())
 }
 
-/// One line per write transaction over the single-Sync size bound, which
-/// then goes one Sync per statement. No SQL and no values.
 fn log_oversize(statements: usize) {
     worker::console_warn!(
         "pg: oversize write transaction sent one Sync per statement ({statements} statements)"
@@ -344,7 +336,6 @@ mod tests {
         assert_eq!(WriteTx::parse(None), Ok(WriteTx::SingleSync));
         assert_eq!(WriteTx::parse(Some("single-sync")), Ok(WriteTx::SingleSync));
         assert_eq!(WriteTx::parse(Some("pipeline")), Ok(WriteTx::Pipeline));
-        // The sequential transport is gone; its old switch values are typos.
         for old in ["0", "1", "sequential", "message", "SingleSync"] {
             assert_eq!(WriteTx::parse(Some(old)), Err("invalid PG_WRITE_TX"));
         }

@@ -10,14 +10,6 @@
 //! `tools/f7/terms.json` and `tools/f7/allow.json` at `bcc9dc5`, kept as
 //! SHA-256 hashes of the lowercase terms, as there. When the caller's list
 //! changes, copy it again.
-//!
-//! The port is conservative: it does not blank blobs before the short
-//! class, and also checks candidates where blanking could expose a new
-//! token or change a token part. Its email and whitespace rules can also
-//! flag more than the checker. Every file under `src/` must be Rust source;
-//! another kind fails the test until this port covers its rules.
-//!
-//! This file lives outside `src/`, so it is not part of the copy.
 
 use std::collections::HashSet;
 use std::fs;
@@ -25,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use velmora_mgmt_types::idem::{hex, key_hash};
 
-// The checker's lists (`terms.json`), as SHA-256 hex of the lowercase terms.
 const STRICT: [&str; 20] = [
     "0805febed88ee3f114f11b596db509d807297b6b97325446638ae97df6701b3d",
     "0aedb001db1b74b6344b5f172eb6c5507f0616ddc54864a4e44f4503321acba0",
@@ -73,7 +64,6 @@ const PROSE: [&str; 13] = [
     "f5c30f61e7389c2cf733ff6846d820421fb500fa9a127401f6c99af85c45cca5",
 ];
 
-/// Exact words the prose class skips (`allow.json`).
 const PROSE_ALLOW: [&str; 2] = ["POST", "POSTs"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,8 +153,6 @@ fn parts(raw: &str) -> Vec<String> {
     out
 }
 
-/// Short matches in an unblanked ASCII token, including candidates
-/// exposed by the checker's blob blanking.
 fn is_short(t: &Terms, raw: &str) -> bool {
     let matches_prefix = |candidate: &str| {
         SHORT_LENGTHS.iter().any(|&len| {
@@ -200,7 +188,6 @@ fn is_short(t: &Terms, raw: &str) -> bool {
         .any(|prefix| parts(prefix).last().is_some_and(|p| matches_prefix(p)))
 }
 
-/// Strict and short hits in one line.
 fn scan_line(t: &Terms, line: &str) -> Vec<(&'static str, String)> {
     let mut hits = Vec::new();
     for raw in tokens(line) {
@@ -306,8 +293,6 @@ fn comment(line: &str) -> Option<&str> {
     None
 }
 
-/// Any `local@domain.tld` address whose domain is not an allowed one
-/// (stricter than the checker: the domain is matched loosely).
 fn emails(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let b = line.as_bytes();
@@ -321,8 +306,6 @@ fn emails(line: &str) -> Vec<String> {
             end += 1;
         }
         let domain = line[at + 1..end].trim_end_matches(['.', '-']);
-        // `([A-Za-z0-9-]+\.)+[A-Za-z]{2,}` matches some prefix of the
-        // run when a label is followed by a dot and two letters.
         let d = domain.as_bytes();
         let looks = (1..d.len()).any(|k| {
             d[k] == b'.'
@@ -397,7 +380,6 @@ fn home_path(line: &str) -> bool {
     false
 }
 
-/// Every finding in one file: its path, then its text.
 fn scan_file(t: &Terms, rel: &str, text: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut push = |line: usize, class: &'static str, text: String| {
@@ -513,14 +495,10 @@ fn a_name_is_checked_as_the_checker_sees_it() {
         checked_name(src, &src.join("a/b.rs")),
         ("src/a/b.rs".to_string(), true)
     );
-    // `.rs` alone has no extension for the checker: prose, not Rust.
     assert!(!checked_name(src, &src.join(".rs")).1);
-    // Scan a Windows path as text, without native path joining.
     assert!(home_path(r"C:\Users\1.rs"));
 }
 
-/// Positive controls: each class finds a term this repository may name
-/// openly, and the rules around it behave as the checker's do.
 #[test]
 fn the_port_finds_what_the_checker_finds() {
     let t = Terms::new();
@@ -532,7 +510,6 @@ fn the_port_finds_what_the_checker_finds() {
         c.dedup();
         c
     };
-    // Strict: a substring of any token, in code as well as comments.
     assert_eq!(classes("let x = velmora_bridge;"), ["strict"]);
     assert_eq!(classes("const A: &str = \"MyVelmoraThing\";"), ["strict"]);
     assert_eq!(
@@ -540,7 +517,6 @@ fn the_port_finds_what_the_checker_finds() {
         ["strict"],
         "separators are removed"
     );
-    // Short: the start of a token or of a token part.
     assert_eq!(classes("fn nntp_client() {}"), ["short"]);
     assert_eq!(classes("fn fromNntp() {}"), ["short"]);
     assert!(classes("fn unntp() {}").is_empty(), "not at a part start");
@@ -548,7 +524,6 @@ fn the_port_finds_what_the_checker_finds() {
         classes("let h = \"0123456789abcdef0123456789abcdef\";").is_empty(),
         "a hex run without a short term is clean"
     );
-    // Prose: whole words of comments only.
     assert_eq!(classes("/// One article per call."), ["prose"]);
     assert_eq!(classes("let x = 1; // an article"), ["prose"]);
     assert_eq!(
@@ -564,7 +539,6 @@ fn the_port_finds_what_the_checker_finds() {
         classes("/// A `POST` with no body.").is_empty(),
         "the allowed exact token"
     );
-    // Addresses and home paths.
     assert_eq!(
         classes("/// a@example.com and b@kofra.app"),
         Vec::<&str>::new()
@@ -577,7 +551,6 @@ fn the_port_finds_what_the_checker_finds() {
     );
     assert_eq!(classes("/// see /home/someone/x"), ["path"]);
     assert_eq!(classes("/// see ~/notes"), ["path"]);
-    // Blanking can expose a token start or change the last acronym part.
     let padded = format!("\"{}==B.nn.tp\"", "A".repeat(40));
     let probes = [
         ("\"h1:abc.nn.tp\"", "short"),
@@ -595,7 +568,6 @@ fn the_port_finds_what_the_checker_finds() {
         .filter(|(line, class)| !classes(line).contains(class))
         .collect();
     assert!(missed.is_empty(), "missing expected findings: {missed:?}");
-    // File paths are checked too.
     assert_eq!(
         scan_file(&t, "src/velmora.rs", "")
             .first()
@@ -604,8 +576,6 @@ fn the_port_finds_what_the_checker_finds() {
     );
 }
 
-/// The hashes are what the checker compares: SHA-256 of the lowercase
-/// term, as lowercase hex.
 #[test]
 fn the_term_lists_are_hashes() {
     for h in STRICT.iter().chain(SHORT.iter()).chain(PROSE.iter()) {

@@ -1,15 +1,3 @@
-//! `fakesrv`: the synthetic NNTP server on a fixed loopback port, for
-//! end-to-end runs under `wrangler dev` (plaintext, dev only).
-//!
-//! ```text
-//! fakesrv [--listen 127.0.0.1:11119] [--max-conns 2]
-//! ```
-//!
-//! Login comes from `FAKESRV_USER` / `FAKESRV_PASS` (default
-//! `testuser` / `testpass`); they are throwaway test values. The listen
-//! address must be loopback. The server posts into an in-memory spool and
-//! serves until killed.
-
 use std::net::SocketAddr;
 use std::process::ExitCode;
 

@@ -65,10 +65,10 @@ fn refuses_impossible_read_coverage_before_a_run_starts() {
 fn rejects_a_write_plan_below_the_rate_tolerance() {
     let config =
         |rate| format!(r#"{{"batches_per_minute":{rate},"minutes":1,"mix":{{"delete":1}}}}"#);
-    assert!(parse_config(&config(4)).is_err()); // Plans 3, but needs 4.
+    assert!(parse_config(&config(4)).is_err());
     assert!(parse_config(&config(6)).is_ok());
-    assert!(parse_config(&config(20)).is_err()); // Plans 18, but needs 19.
-    assert!(parse_config(&config(22)).is_ok()); // Plans 21, which is within 5%.
+    assert!(parse_config(&config(20)).is_err());
+    assert!(parse_config(&config(22)).is_ok());
 }
 
 #[test]
@@ -94,7 +94,6 @@ fn dispatch_plan_cannot_pass_validation_with_an_underfilled_minute() {
 
 #[test]
 fn dispatch_plan_cannot_pass_validation_with_an_overfilled_minute() {
-    // The unvalidated plan is [24, 21, 21]; only the upper bound is exceeded.
     let input = r#"{"batches_per_minute":22,"minutes":3,"mix":{"dispatch":1}}"#;
     assert_eq!(
         parse_config(input).unwrap_err(),

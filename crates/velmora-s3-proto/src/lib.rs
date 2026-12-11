@@ -1,11 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/mod.rs. License: MIT.
-// Copied verbatim except: removed line 9 `pub mod archive;` (the archive module is not copied); this header.
-// Re-typed for S3 STANDARD semantics: the cold-archive restore module, its error codes,
-// limits and `Policy::restore` are removed; `storage_class` stores every class it
-// accepts as STANDARD and refuses the archive classes;
-// the `listing` module is added; `xml` also maps U+FFFE/U+FFFF to U+FFFD;
-// the `checksum` and `chunked` (aws-chunked) modules are added.
 
 //! Restricted archive S3 wire primitives, not an HTTP service or an IAM implementation.
 //!
@@ -53,11 +47,8 @@ pub enum ErrorCode {
     /// The `Authorization` header names a region this endpoint does not
     /// answer for. Says only what the endpoint is configured with.
     AuthorizationHeaderMalformed,
-    /// The same for the credential of a presigned URL.
     AuthorizationQueryParametersError,
-    /// `x-amz-storage-class` names a class that is not offered.
     InvalidStorageClass,
-    /// An ACL that would grant access (`x-amz-acl`, `x-amz-grant-*`).
     AccessControlListNotSupported,
     InvalidRequest,
     InvalidArgument,
@@ -124,20 +115,41 @@ pub struct Response {
 }
 
 fn xml(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '&' => "&amp;".into(),
-            '<' => "&lt;".into(),
-            '>' => "&gt;".into(),
-            '"' => "&quot;".into(),
-            '\'' => "&apos;".into(),
-            '\r' => "&#13;".into(),
-            '\u{fffe}' | '\u{ffff}' => "\u{fffd}".into(),
-            c if c == '\t' || c == '\n' || c >= ' ' => c.to_string(),
-            _ => "\u{fffd}".into(),
-        })
-        .collect()
+    let mut out = String::with_capacity(value.len());
+    let mut start = 0;
+    for (index, c) in value.char_indices() {
+        let replacement = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\r' => "&#13;",
+            '\u{fffe}' | '\u{ffff}' => "\u{fffd}",
+            c if c == '\t' || c == '\n' || c >= ' ' => continue,
+            _ => "\u{fffd}",
+        };
+        out.push_str(&value[start..index]);
+        out.push_str(replacement);
+        start = index + c.len_utf8();
+    }
+    out.push_str(&value[start..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml;
+
+    #[test]
+    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
+        assert_eq!(xml(""), "");
+        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
+        assert_eq!(
+            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
+            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
+        );
+    }
 }
 
 pub(crate) fn xml_response(body: String) -> Response {
@@ -159,8 +171,6 @@ pub struct Policy {
     pub(crate) limits: Limits,
     pub(crate) host: String,
     pub(crate) region: String,
-    /// Other regions a credential scope may name, see
-    /// [`Policy::with_region_aliases`].
     pub(crate) region_aliases: Vec<String>,
 }
 
@@ -224,7 +234,6 @@ impl Policy {
         Ok(self)
     }
 
-    /// The configured region: what a refused scope is told to use.
     pub fn region(&self) -> &str {
         &self.region
     }

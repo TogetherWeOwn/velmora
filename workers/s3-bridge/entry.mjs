@@ -34,7 +34,6 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import Bridge from "./build/index.js";
 import { marked, MGMT, WEBDAV } from "./entry-marker.mjs";
 
-// Durable Object classes and the other named exports of the Rust Worker.
 export * from "./build/index.js";
 
 // A throw from the Rust Worker (a trap, or an error its fetch handler
@@ -94,9 +93,7 @@ async function answered(request, env, fetch) {
         ],
         doubles: [500],
       });
-    } catch {
-      // Analytics is best effort, including when a binding is unavailable.
-    }
+    } catch {}
     return new Response(body, {
       status: 500,
       headers: {
@@ -109,11 +106,34 @@ async function answered(request, env, fetch) {
   }
 }
 
+// workerd's clock reads 0 outside a request, so the isolate's age counts from
+// its first default-entry request, not from module load.
+let isolateStarted;
+let served = 0;
+
+function timed(response, started, first) {
+  if (!(response instanceof Response) || !response.ok) return response;
+  const now = Date.now();
+  const value = `entry;dur=${Math.max(0, now - started)}, isolate;desc="${first ? "new" : "warm"}", age;dur=${Math.max(0, now - isolateStarted)}`;
+  try {
+    response.headers.append("server-timing", value);
+    return response;
+  } catch {
+    // Headers of a response that came from a fetch are immutable.
+    const copy = new Response(response.body, response);
+    copy.headers.append("server-timing", value);
+    return copy;
+  }
+}
+
 export default class extends WorkerEntrypoint {
   fetch(request) {
+    const first = served++ === 0;
+    const started = Date.now();
+    isolateStarted ??= started;
     return answered(request, this.env, () =>
       new Bridge(this.ctx, this.env).fetch(marked(request, null)),
-    );
+    ).then((response) => timed(response, started, first));
   }
 
   queue(batch) {

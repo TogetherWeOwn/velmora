@@ -13,11 +13,8 @@ use std::{fmt, future::Future};
 
 pub mod s3;
 
-/// Version of the portable archive contract.
 pub const API_VERSION: u16 = 1;
-/// Maximum ciphertext bytes in one part.
 pub const MAX_PART_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum number of parts in a manifest.
 pub const MAX_PARTS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +235,6 @@ impl ObjectRecord {
     }
 }
 
-/// A byte range within a committed ciphertext object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub offset: u64,

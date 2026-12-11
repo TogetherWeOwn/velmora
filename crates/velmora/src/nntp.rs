@@ -1,33 +1,3 @@
-//! NNTP client (RFC 3977) over a [`crate::transport::Transport`].
-//!
-//! Supported commands: greeting + `MODE READER`, `AUTHINFO USER/PASS`,
-//! `GROUP`, `STAT`, `ARTICLE`, `BODY`, `POST`, `QUIT`. Responses are parsed
-//! into numeric codes; the reply codes this client acts on are:
-//!
-//! - `430` — no such article → [`Error::ArticleNotFound`].
-//! - `480` (authentication required, RFC 4643) / `481` (rejected)
-//!   → [`Error::AuthFailed`]. A `482` is never stale credentials: on a
-//!   non-auth command it is an out-of-sequence protocol error, and on
-//!   `AUTHINFO` providers also use it for "too many connections". It
-//!   stays a generic [`Error::NntpReply`] with its code; from the login
-//!   its text is replaced, as that of every code without a kind of its
-//!   own, and says only whether it stated a connection limit
-//!   ([`REDACTED_LIMIT`], [`REDACTED_REPLY`], [`is_limit_reply`]).
-//! - `502` — no permission → [`Error::NoPermission`] (never a re-auth
-//!   signal). Reply text from the `AUTHINFO` exchange — including a
-//!   malformed reply line that never parses to a code — is redacted at
-//!   construction: it is attacker-influenced and may reflect credentials.
-//! - `POST` flow: `340` (send the article) then `240` (accepted) →
-//!   [`PostOutcome::Posted`]; a `435`/`441` duplicate reply is confirmed
-//!   with `STAT` and counts as success ([`PostOutcome::Duplicate`]); `440`
-//!   (posting not permitted) → [`Error::PostProhibited`]. Retry discipline
-//!   is postie-style: stale-connection (transport I/O) errors only, see
-//!   [`is_retryable_post_error`] and [`MAX_POST_ATTEMPTS`].
-//!
-//! NNTP is lock-step ordered, so pipelining is simply writing several
-//! commands before reading their replies in order ([`NntpClient::fetch_many`]
-//! batches `ARTICLE` this way, chunked by `max_pipelined`).
-
 use std::fmt;
 use std::time::Duration;
 
@@ -52,17 +22,10 @@ pub fn is_retryable_post_error(err: &Error) -> bool {
     matches!(err, Error::Io(io) if !is_article_limit_error(io))
 }
 
-/// Connection settings. `timeout` is enforced per transport operation by the
-/// [`Transport`] implementation (see its contract).
-///
-/// `Debug` is manual, not derived: `username`/`password` are credential
-/// material and must never reach logs or error bodies, so `{:?}` (ordinary
-/// and pretty) renders only their presence, as `Some("<redacted>")`.
 #[derive(Clone)]
 pub struct NntpConfig {
     /// Server hostname (TLS SNI + certificate name when `tls` is set).
     pub host: String,
-    /// Server port (119 plaintext, 563 implicit TLS by convention).
     pub port: u16,
     /// Use implicit TLS from the first byte (NNTPS).
     pub tls: bool,
@@ -75,13 +38,11 @@ pub struct NntpConfig {
     /// Paths that never carry a vault acknowledgment (NZB fetch) leave this
     /// `false` and stay TLS-only.
     pub allow_insecure_plaintext: bool,
-    /// AUTHINFO username. `None` means unauthenticated access.
     pub username: Option<String>,
     /// AUTHINFO password. Required when `username` is set.
     pub password: Option<String>,
     /// Per-operation read/write timeout, enforced by the transport.
     pub timeout: Duration,
-    /// Maximum `ARTICLE` commands in flight in [`NntpClient::fetch_many`].
     pub max_pipelined: usize,
     /// Maximum bytes appended per ARTICLE/BODY/raw dot-block, including CRLF.
     /// A limit violation makes the connection unusable; reconnect to retry.
@@ -90,8 +51,6 @@ pub struct NntpConfig {
 
 impl fmt::Debug for NntpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Redacted: only presence is shown, never the credential value
-        // (populated, empty-string, or absent alike).
         f.debug_struct("NntpConfig")
             .field("host", &self.host)
             .field("port", &self.port)
@@ -122,12 +81,9 @@ impl Default for NntpConfig {
     }
 }
 
-/// One parsed server reply line.
 #[derive(Debug, Clone)]
 pub struct Reply {
-    /// Numeric reply code (e.g. 220).
     pub code: u16,
-    /// Remainder of the line after the code.
     pub text: String,
 }
 
@@ -138,11 +94,6 @@ fn parse_reply(line: &[u8]) -> Result<Reply> {
             String::from_utf8_lossy(line)
         )));
     }
-    // The three digits must be followed by end-of-line or a space before
-    // the reply text. A fourth digit or attached suffix (`2000`, `281x`)
-    // is a different, malformed frame — never truncate it to a 3-digit
-    // code. The diagnostic is generic: the reply line is untrusted and
-    // must not be echoed.
     match line.get(3) {
         None | Some(b' ') => {}
         Some(_) => {
@@ -159,13 +110,6 @@ fn parse_reply(line: &[u8]) -> Result<Reply> {
     Ok(Reply { code, text })
 }
 
-/// Validates a caller-supplied NNTP command argument (message-id or group
-/// name) before it reaches the wire. Message-ids are framed as `<id>` and
-/// group names are a bare token, so `<`, `>`, whitespace or control
-/// characters would break out of the framing (`STAT <a> ARTICLE <b>`, an
-/// injected second command line via CRLF). Rejects with [`Error::Malformed`]
-/// before any byte is written. The diagnostic is generic: the argument may
-/// carry control characters that must not reach logs verbatim.
 fn validate_argument(arg: &str) -> Result<()> {
     if arg
         .chars()
@@ -178,20 +122,7 @@ fn validate_argument(arg: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates a successful article-envelope reply (`223`/`220`/`222`) against
-/// the requested Message-ID and returns the article number.
-///
-/// RFC 3977 envelopes carry `<number> <message-id>` ahead of any trailing
-/// prose. The number must be unsigned decimal that fits `u64` (a bare digit
-/// string: no sign, hex, suffix, or overflow), and the very next token must
-/// be exactly `<{message_id}>` — byte-identical, including case — so a reply
-/// naming another article is never accepted under the requested ID.
-/// Trailing explanatory text after the ID is not identity and is ignored.
 /// Article number 0 is valid: servers report it when fetching by Message-ID.
-///
-/// Every failure is [`Error::Malformed`] with a fixed diagnostic. Neither
-/// the envelope text nor the requested ID is echoed: both are untrusted
-/// bytes that must not reach logs or error bodies.
 fn parse_envelope(text: &str, message_id: &str) -> Result<u64> {
     let mut parts = text.split_whitespace();
     let invalid = || {
@@ -218,32 +149,24 @@ fn parse_envelope(text: &str, message_id: &str) -> Result<u64> {
     }
 }
 
-/// Summary returned by `GROUP`.
 #[derive(Debug, Clone)]
 pub struct GroupInfo {
     /// Estimated article count.
     pub count: u64,
-    /// First article number.
     pub first: u64,
-    /// Last article number.
     pub last: u64,
-    /// Group name as confirmed by the server.
     pub name: String,
 }
 
-/// Outcome of one pipelined `ARTICLE` fetch.
 #[derive(Debug)]
 pub struct FetchOutcome {
     /// Requested Message-ID (without brackets).
     pub message_id: String,
-    /// Raw article bytes (headers + body) on success.
     pub article: Vec<u8>,
 }
 
-/// Outcome of [`NntpClient::post_article`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostOutcome {
-    /// `240`: the server accepted the article.
     Posted,
     /// `435`/`441` followed by a `STAT` confirming the Message-ID is
     /// present: the article is already there, which counts as success (the
@@ -322,12 +245,6 @@ impl<T: Transport> NntpClient<T> {
                 })
             }
         }
-        // Best-effort on the reply code only: servers that require auth
-        // first answer 482 here, and the AUTHINFO exchange below resolves
-        // it, so any well-formed reply is tolerated. A broken exchange
-        // (write/read error, EOF, malformed reply) leaves the session
-        // state unknown and fails setup instead of handing back an
-        // unusable client.
         let _ = client.command("MODE READER").await?;
         if let Some(username) = &config.username {
             let password = config
@@ -346,7 +263,6 @@ impl<T: Transport> NntpClient<T> {
         let _ = self.transport.shutdown().await;
     }
 
-    /// Synchronously poisons the session without I/O or a close claim.
     pub(crate) fn invalidate(&mut self) {
         self.transport.invalidate();
     }
@@ -526,18 +442,11 @@ impl<T: Transport> NntpClient<T> {
         if article.is_empty() {
             return Err(Error::Malformed("POST article is empty".into()));
         }
-        // Framing is validated before the POST command: a refused article
-        // leaves zero bytes on the wire, so the server never enters
-        // send-article state and the connection stays usable.
         check_dot_block_framing(article).map_err(|_| {
             Error::Malformed("POST article holds a bare CR or LF outside CRLF".into())
         })?;
         let greeting = self.command("POST").await?;
         if greeting.code != 340 {
-            // Not yet in send-article state: map the bare-POST reply
-            // without the post-send 240 → Posted arm (no article byte has
-            // gone on the wire, so 240 here is a protocol error, not a
-            // posting).
             return self.initial_refusal(greeting, message_id).await;
         }
         match self
@@ -553,9 +462,6 @@ impl<T: Transport> NntpClient<T> {
             }) {
             Ok(()) => {}
             Err(err) => {
-                // Nothing was written on a framing refusal (write_dot_block
-                // validates first), so the connection stays usable; anything
-                // else is a stale connection.
                 if !matches!(err, Error::Malformed(_)) {
                     self.transport.invalidate();
                 }
@@ -583,9 +489,6 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
-    /// Maps the reply after the sent article onto an outcome. `240` posts;
-    /// `435`/`441` confirm via `STAT`; `440` is prohibited; everything else
-    /// follows [`classify`] (`480`/`481` stay stale-credential signals).
     async fn refusal_after_reply(&mut self, reply: Reply, message_id: &str) -> Result<PostOutcome> {
         match reply.code {
             240 => Ok(PostOutcome::Posted),
@@ -595,10 +498,6 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
-    /// Confirms a `435`/`441` duplicate with `STAT <message_id>`: `223`
-    /// (envelope correlated) counts as success; `430` returns the original
-    /// duplicate reply for a same-ID re-post; any other `STAT` outcome is
-    /// classified normally.
     async fn confirm_duplicate(
         &mut self,
         duplicate: Reply,
@@ -618,7 +517,6 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
-    /// `GROUP <name>`: selects a group and returns its counters.
     pub async fn group(&mut self, name: &str) -> Result<GroupInfo> {
         validate_argument(name)?;
         let reply = self.command(&format!("GROUP {name}")).await?;
@@ -663,9 +561,6 @@ impl<T: Transport> NntpClient<T> {
     /// reply discards the whole batch (no partial success) and invalidates
     /// the client.
     pub async fn fetch_many(&mut self, message_ids: &[&str]) -> Result<Vec<FetchOutcome>> {
-        // Pre-write refusal must not poison the connection: nothing is on
-        // the wire yet, so return before entering the invalidating path.
-        // (`fetch_many_inner` re-validates as defence in depth.)
         for id in message_ids {
             validate_argument(id)?;
         }
@@ -677,9 +572,6 @@ impl<T: Transport> NntpClient<T> {
     }
 
     async fn fetch_many_inner(&mut self, message_ids: &[&str]) -> Result<Vec<FetchOutcome>> {
-        // Validate the whole batch before writing: commands are written
-        // ahead of their replies, so a late escaping id must not leave a
-        // valid prefix on the wire with unread replies outstanding.
         for id in message_ids {
             validate_argument(id)?;
         }
@@ -695,9 +587,6 @@ impl<T: Transport> NntpClient<T> {
                 let reply = self.read_reply().await?;
                 match reply.code {
                     220 => {
-                        // Correlate before reading: a mismatched envelope
-                        // must never relabel foreign bytes, and the error
-                        // path in `fetch_many` invalidates the client.
                         parse_envelope(&reply.text, id)?;
                         let mut article = Vec::new();
                         self.transport
@@ -759,7 +648,6 @@ impl<T: Transport> NntpClient<T> {
     }
 
     fn max_pipelined(&self) -> usize {
-        // `connect` rejects 0; this is defence in depth.
         self.max_pipelined.max(1)
     }
 
@@ -769,13 +657,6 @@ impl<T: Transport> NntpClient<T> {
         password: &str,
         auth_guard: &mut impl FnMut() -> std::io::Result<()>,
     ) -> Result<()> {
-        // Every reply inside the AUTHINFO exchange is mapped through
-        // `auth_reply_error`, which drops the server text before it can
-        // reach logs or error bodies (see module docs). A reply that is
-        // not a parseable 3-digit code never reaches that mapping —
-        // `parse_reply` fails first and its `Malformed` payload echoes
-        // the raw line — so both commands go through `auth_command`,
-        // which replaces that payload with a fixed redacted message.
         let user_reply = self
             .auth_command(&format!("AUTHINFO USER {username}"), auth_guard)
             .await?;
@@ -794,12 +675,6 @@ impl<T: Transport> NntpClient<T> {
         }
     }
 
-    /// [`NntpClient::command`] for the `AUTHINFO` exchange: a malformed
-    /// reply line stays [`Error::Malformed`], exactly as for other
-    /// commands, but its payload — the reflected server line, which may
-    /// carry the credentials just sent — is replaced with a fixed
-    /// redacted message. Transport I/O (including timeouts) is
-    /// untouched: it carries no reply text.
     async fn auth_command(
         &mut self,
         cmd: &str,
@@ -860,12 +735,9 @@ pub const REDACTED_LIMIT: &str = "<redacted: connection limit>";
 /// `AUTHINFO` exchange, never from the greeting.
 pub const REDACTED_REPLY: &str = "<redacted>";
 
-/// The phrases by which a reply states a limit of connections, of
-/// sessions or of source addresses ([`is_limit_reply`]), in lower case.
 const LIMIT_PHRASES: [&str; 18] = [
     "already connected",
     "connected hosts",
-    // "too many connections", "too many connects".
     "too many connect",
     "too many simultaneous",
     "too many concurrent",
@@ -936,8 +808,6 @@ fn auth_reply_error(code: u16, text: String) -> Error {
 }
 
 impl<T: Transport> NntpClient<T> {
-    /// Sends a raw command and returns the parsed reply (escape hatch for
-    /// commands this client does not model, e.g. `DATE`, `CAPABILITIES`).
     pub async fn raw_command(&mut self, cmd: &str) -> Result<Reply> {
         self.command(cmd).await
     }
@@ -993,7 +863,6 @@ mod tests {
             "Too many connects",
             "Maximum number of sessions reached",
             "No more than 2 simultaneous sessions",
-            // "login" and "blocked" do not make a limit an account matter.
             "Too many connections for your login",
             "Too many simultaneous logins",
             "Too many connections from your address, temporarily blocked",
@@ -1021,7 +890,6 @@ mod tests {
             "Maximum quota exceeded on this connection",
             "Too many failed logins",
             "Permission denied",
-            // A limit phrase next to a word about the account.
             "Quota exceeded, closing connection",
             "Invalid login; max attempts exceeded, connection closed",
             "Block exhausted (unlimited connections plan)",
@@ -1029,7 +897,6 @@ mod tests {
             "Access denied: block quota exceeded",
             "Block quota exceeded, connection limit 50",
             "Too many connection attempts",
-            // No limit phrase: a block alone is not a connection limit.
             "Temporarily blocked",
             REDACTED_REPLY,
         ] {
@@ -1037,9 +904,6 @@ mod tests {
         }
     }
 
-    /// A login reply without a kind of its own keeps its code and loses
-    /// its text; all that stays is whether the text stated a connection
-    /// limit, under `482` and under any other code.
     #[test]
     fn a_login_reply_keeps_only_whether_it_states_a_limit() {
         let text_of = |code: u16, reply: &str| match auth_reply_error(code, reply.into()) {
@@ -1062,7 +926,6 @@ mod tests {
             assert_eq!(text_of(code, ""), REDACTED_REPLY);
         }
         assert_ne!(REDACTED_LIMIT, REDACTED_REPLY);
-        // The codes with a kind of their own keep the text for the caller.
         for (code, reply) in [(480, "a"), (481, "b"), (502, "c")] {
             match auth_reply_error(code, reply.into()) {
                 Error::AuthFailed(text) | Error::NoPermission(text) => assert_eq!(text, reply),

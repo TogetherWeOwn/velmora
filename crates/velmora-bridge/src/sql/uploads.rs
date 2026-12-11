@@ -25,10 +25,6 @@ use crate::types::{
 /// pinned ciphertext is due for deletion immediately.
 const SHRED_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
-// ---------------------------------------------------------------------------
-// Statement and row helpers (shared with `outbox`, `gc` and `permits`)
-// ---------------------------------------------------------------------------
-
 pub(super) type Stmt = (&'static str, Vec<SqlValue>);
 
 pub(super) fn text(s: &str) -> SqlValue {
@@ -53,7 +49,6 @@ fn bad(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("row decode: {what}"))
 }
 
-/// Reads one result row column by column, in statement order.
 pub(super) struct Cols(std::vec::IntoIter<SqlValue>);
 
 impl Cols {
@@ -65,7 +60,6 @@ impl Cols {
         self.0.next().ok_or_else(|| bad("missing column"))
     }
 
-    /// The next column as it is stored, of whatever type.
     pub(super) fn value(&mut self) -> Result<SqlValue> {
         self.next()
     }
@@ -108,18 +102,15 @@ impl Cols {
         self.opt_blob()?.ok_or_else(|| bad("unexpected NULL"))
     }
 
-    /// A fixed-length digest column.
     pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         <[u8; N]>::try_from(self.blob()?).map_err(|_| bad("digest length"))
     }
 
-    /// A `CHECK (… IN (…))` column through the enum's `parse`.
     pub(super) fn parsed<T>(&mut self, parse: fn(&str) -> Option<T>) -> Result<T> {
         parse(&self.text()?).ok_or_else(|| bad("unknown enum value"))
     }
 }
 
-/// Runs a batch whose first statement is a `tx_guard` insert.
 pub(super) async fn guarded<S: Sql>(c: &SqlCatalog<S>, stmts: Vec<Stmt>) -> Result<Guard<()>> {
     match c.sql.batch(stmts).await {
         Ok(_) => Ok(Guard::Applied(())),
@@ -163,25 +154,14 @@ pub(super) async fn published_stamped<S: Sql>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared statements
-// ---------------------------------------------------------------------------
-
 fn target(t: &UploadTarget<'_>) -> Vec<SqlValue> {
     vec![text(t.id.as_str()), text(t.bucket.as_str()), text(t.key)]
 }
 
-/// First statement of every upload mutation: the upload exists for this
-/// exact target and is still `open`.
 fn guard_open(t: &UploadTarget<'_>) -> Stmt {
     (GUARD_OPEN, target(t))
 }
 
-/// GC rows for this upload's part extents that are still `staged`: all of
-/// them, or only those currently stored under `part_number`. A part of
-/// several extents has its first in `upload_parts` and the others in
-/// `upload_part_extents`.
-///
 /// Two statement texts, not one with `?4 IS NULL OR part_number = ?4`:
 /// SQLite cannot seek on that `OR`, so the one-part form would walk every
 /// part of the upload (rows read growing with the part count on each
@@ -205,16 +185,10 @@ fn drop_pieces(id: &UploadId) -> Stmt {
     (DROP_PIECES, vec![text(id.as_str())])
 }
 
-// ---------------------------------------------------------------------------
-// Create and read
-// ---------------------------------------------------------------------------
-
 pub(super) async fn create_upload<S: Sql>(c: &SqlCatalog<S>, u: &UploadRow) -> Result<()> {
     if u.state != UploadState::Open || u.revision != 0 || u.completed_generation_id.is_some() {
         return Err(BridgeError::Invalid("a new upload is open at revision 0"));
     }
-    // Nothing for a bucket the catalogue does not have (it was deleted
-    // after the request was authorized): the upload is not opened.
     let mut args = vec![
         text(u.id.as_str()),
         text(u.bucket_id.as_str()),
@@ -241,9 +215,6 @@ pub(super) async fn create_upload<S: Sql>(c: &SqlCatalog<S>, u: &UploadRow) -> R
 /// An upload id is lowercase hex: this sorts after every one of them.
 const AFTER_EVERY_UPLOAD_ID: &str = "~";
 
-/// The open uploads of a bucket in `(key, upload id)` order. The prefix
-/// is a key range (no `LIKE`); a skipped common prefix moves the lower
-/// bound to its successor.
 pub(super) async fn list_uploads<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -252,7 +223,7 @@ pub(super) async fn list_uploads<S: Sql>(
     if q.limit == 0 || q.prefix.contains('\0') {
         return Ok(Vec::new());
     }
-    let mut from = q.prefix.clone(); // inclusive lower bound
+    let mut from = q.prefix.clone();
     if let Some(done) = &q.skip_prefix {
         match skip_prefix_bound(done) {
             Some(s) => from = from.max(s),
@@ -294,7 +265,6 @@ pub(super) async fn list_uploads<S: Sql>(
         .collect()
 }
 
-/// The upload status from its row alone (one primary-key seek).
 pub(super) async fn upload_status<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -314,9 +284,6 @@ pub(super) async fn upload_status<S: Sql>(
     }
 }
 
-/// The upload row is read before its parts: a part written in between
-/// makes the parts newer than `revision`, never older, and the revision
-/// guard of Complete then refuses that view.
 pub(super) async fn upload<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -362,8 +329,6 @@ pub(super) async fn upload<S: Sql>(
             uploaded_at: UnixMs(r.num()?),
             checksum_sha256: None,
         };
-        // A Worker running before the migration can replace the part
-        // without updating this column. Accept evidence of this extent only.
         part.checksum_sha256 = r.opt_text()?.and_then(|value| {
             let (extent, checksum) = value.split_once(':')?;
             (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
@@ -373,11 +338,6 @@ pub(super) async fn upload<S: Sql>(
     Ok(Some((upload, parts)))
 }
 
-// ---------------------------------------------------------------------------
-// UploadPart and Abort
-// ---------------------------------------------------------------------------
-
-/// The insert of one staged part extent.
 fn staged_extent(e: &ExtentRow) -> Result<Stmt> {
     Ok((
         INSERT_STAGED,
@@ -399,10 +359,6 @@ fn staged_extent(e: &ExtentRow) -> Result<Stmt> {
     ))
 }
 
-/// The statements that make `extents`, in body order, the part: the
-/// staged extents, the part row (replacing an earlier upload of the same
-/// number, whose extents go to GC) and the rows of the extents after the
-/// first. They follow the guards of the batch.
 fn part_statements(
     sql: &impl Sql,
     t: &UploadTarget<'_>,
@@ -457,7 +413,6 @@ fn part_statements(
         UPSERT_PART_D1
     };
     stmts.push((stmt, args));
-    // The extents after the first of the part that was replaced.
     stmts.push((CLEAR_PART_PIECES, vec![text(t.id.as_str()), number()]));
     for (piece, e) in extents.iter().enumerate().skip(1) {
         stmts.push((
@@ -477,9 +432,6 @@ fn bump_revision(t: &UploadTarget<'_>) -> Stmt {
     (BUMP_REVISION, target(t))
 }
 
-/// Stores one part of one extent: the staged extent, the part row
-/// (replacing an earlier upload of the same number, whose extents go to
-/// GC) and `revision + 1`.
 pub(super) async fn put_upload_part<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -521,7 +473,6 @@ pub(super) async fn put_upload_part_sliced<S: Sql>(
     guarded(c, stmts).await
 }
 
-/// Extents held under the other part numbers of the upload.
 pub(super) async fn extents_held<S: Sql>(
     c: &SqlCatalog<S>,
     upload: &UploadId,
@@ -540,8 +491,6 @@ pub(super) async fn extents_held<S: Sql>(
     }
 }
 
-/// Closes the upload and sends every part extent to GC. The rows that
-/// name the extents after the first of a part go with it.
 pub(super) async fn abort_upload<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -555,10 +504,6 @@ pub(super) async fn abort_upload<S: Sql>(
     ];
     guarded(c, stmts).await
 }
-
-// ---------------------------------------------------------------------------
-// Complete
-// ---------------------------------------------------------------------------
 
 /// The extents generation `?1` adopted, as `e`: its references, kept to
 /// the extents first published in it. Every adopted extent has its
@@ -753,9 +698,7 @@ pub(super) async fn complete_upload<S: Sql>(
         c.sql.dialect().pick(POST_ADOPTED, POST_ADOPTED_PG),
         vec![gen_id(), ms(now), sent.map_or(SqlValue::Null, ms)],
     ));
-    // After adoption: whatever is still staged was not listed.
     stmts.push(gc_staged_parts(c.sql.dialect(), t.id, None, now));
-    // Nothing reads the order within a part once the upload is closed.
     stmts.push(drop_pieces(t.id));
     // Retire the generation the live pointer names, before moving it
     // (with versioning configured: what the new version replaces).
@@ -1289,8 +1232,6 @@ mod complete_fence_tests {
             PublishOutcome::Refused(_)
         ));
 
-        // The next Complete request retains the upload, digest and parts,
-        // but publishes a fresh generation at the new upload revision.
         let mut retry = completion;
         let retry_id = GenerationId::new("g_retry");
         retry.generation.id = retry_id.clone();
@@ -1337,8 +1278,6 @@ mod complete_fence_tests {
 
     #[tokio::test]
     async fn complete_preserves_overload_class_after_fencing() {
-        // SQLite supplies the transactional fixture; the first Complete
-        // batch receives the same classified error as the PG adapter.
         complete_after_fence(RusqliteSql::with_schema().unwrap(), true).await;
     }
 }

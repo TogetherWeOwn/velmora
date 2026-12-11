@@ -1,12 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/tests/s3_contract.rs. License: MIT.
-// Copied verbatim except: line 1 `use qerith_core::s3::*;` -> `use velmora_s3_proto::*;`, which rustfmt then sorts after `use serde_json::Value;`; this header.
-// Changed for S3 STANDARD semantics: the cold-archive (restore/unavailable) cases are
-// removed, `plan_read` lost its `available` argument, and storage-class assertions
-// expect STANDARD. The streaming-payload refusal case now uses the SigV4a value,
-// since the SigV4 `STREAMING-*` values are qualified; the unknown-algorithm upload case
-// uses `XXHASH64`, since `CRC64NVME` is qualified.
-// Added: the unsigned `Range`/`If-Range` cases of presigned reads.
 
 use serde_json::Value;
 use velmora_s3_proto::sign::{object_path, presign_get, SigningKey};
@@ -170,7 +163,6 @@ fn presign_rejects_paths_and_hosts_that_clients_rewrite() {
 }
 
 fn limits() -> Limits {
-    // Synthetic fixture values ONLY, not selected production/admission limits.
     Limits {
         target_bytes: 8192,
         control_xml_bytes: 4096,
@@ -258,8 +250,6 @@ fn only_presigned_reads_accept_an_unsigned_range_or_if_range() {
             &[("Range", "bytes=0-9"), ("If-Range", "\"etag\"")],
             true,
         ),
-        // A date validator, comma and all, is let through to be compared
-        // (and never matched); unsigned, no comma rule applies to it.
         (
             "presign-get",
             &[
@@ -272,8 +262,6 @@ fn only_presigned_reads_accept_an_unsigned_range_or_if_range() {
         ("presign-put", &[("If-Range", "\"etag\"")], false),
         ("header-empty", &[("Range", "bytes=1000-1999")], false),
         ("header-empty", &[("If-Range", "\"etag\"")], false),
-        // Every other semantic header a presigned read did not sign is
-        // still refused.
         ("presign-get", &[("If-Match", "\"etag\"")], false),
         ("presign-get", &[("If-None-Match", "\"etag\"")], false),
         (
@@ -332,7 +320,6 @@ fn if_range_matches_only_the_exact_strong_etag() {
         "\"other\", \"opaque,not-md5\"",
         "*",
         "",
-        // Its own Last-Modified is not a match either.
         "Fri, 24 May 2013 00:00:00 GMT",
     ] {
         assert!(!m.matches_if_range(other), "{other}");
@@ -385,7 +372,6 @@ fn static_botocore_canonical_and_signature_goldens() {
                     AuthMode::Header
                 }
             );
-            // Mutating any signed method/path/header cannot authenticate.
             assert!(verify("DELETE", &target, &h, true, NOW, &policy(), &authority()).is_err());
             let changed =
                 Target::parse(&format!("{}x", v["target"].as_str().unwrap()), &policy()).unwrap();
@@ -669,8 +655,6 @@ fn unknown_integrity_encryption_tokens_and_policy_fields_fail_closed() {
         )
         .is_err());
     }
-    // aws-chunked SigV4 payloads are qualified (see tests/aws_chunked.rs);
-    // the SigV4a streaming payload is not.
     let mut f = fields(&v);
     set(
         &mut f,
@@ -692,9 +676,6 @@ fn unknown_integrity_encryption_tokens_and_policy_fields_fail_closed() {
     );
     assert_eq!(storage_class(None), Ok("STANDARD"));
     assert_eq!(storage_class(Some("STANDARD")), Ok("STANDARD"));
-    // Classes whose reads are synchronous at S3 are accepted and stored
-    // (and reported) as STANDARD; a class that would need a restore before
-    // a read, or an unknown one, is refused by name.
     for class in [
         "STANDARD_IA",
         "ONEZONE_IA",
@@ -1371,7 +1352,6 @@ fn signed_or_expanded_http_date_years_are_ignored() {
                 "{value}"
             );
         }
-        // -0002-01-01T00:00:00Z (proleptic Gregorian).
         let before = -62_230_291_200;
         let m =
             ObjectMetadata::new("g".into(), 10, "\"opaque\"".into(), before, vec![], None).unwrap();

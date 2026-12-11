@@ -26,64 +26,28 @@ use crate::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use crate::rng::{fill_alphabet, uniform_below, FillRandom};
 use crate::segment_identity::valid_segment_id;
 
-// ---------------------------------------------------------------------------
-// Obfuscation alphabet and field sizes (design §5)
-// ---------------------------------------------------------------------------
-
-/// Lowercase alphanumeric alphabet for generated identifiers (message-ID
-/// parts, yEnc names, From lines): printable ASCII, no whitespace, no
-/// specials that need header quoting.
 const LOWER_ALNUM: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// Mixed-case alphanumeric alphabet for generated subjects.
 const SUBJECT_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// Length of the random per-article Subject.
 pub const OBFUSCATED_SUBJECT_LEN: usize = 32;
-/// Length of the random per-article yEnc `name=` (no extension).
 pub const OBFUSCATED_YENC_NAME_LEN: usize = 12;
-/// Length of the random From local part (`{local}@{8}.{3}`).
 pub const OBFUSCATED_FROM_LOCAL_LEN: usize = 16;
 
-/// Message-ID shape `{rand32}@{rand8}.{rand3}` (design §5): 45 bytes, well
-/// inside the 250-byte [`segment_identity`](crate::segment_identity) ceiling.
 pub const MSGID_LOCAL_LEN: usize = 32;
-/// Domain half-widths of the generated message-ID domain.
 pub const MSGID_DOMAIN_LEFT_LEN: usize = 8;
-/// Domain half-widths of the generated message-ID domain.
 pub const MSGID_DOMAIN_RIGHT_LEN: usize = 3;
 
-/// Date jitter half-window in seconds (±6 h, uniform, design §3.1/§5).
 pub const DATE_JITTER_SECS: i64 = 6 * 3600;
 
-// ---------------------------------------------------------------------------
-// Article payload sizing (design §4)
-// ---------------------------------------------------------------------------
-
-/// Cipher chunks per posted article. Payload bytes are the
-/// [`velmora.media.v1`](crate::media) ciphertext (64 KiB plaintext chunks
-/// plus 16-byte tags, the 48-byte header in front of article 0), so every
-/// article decrypts on its own and an HTTP range maps to whole articles via
-/// the stored plaintext/ciphertext offsets.
 pub const ARTICLE_CIPHER_BLOCKS: usize = 11;
 
-/// Encoded article payload size: `k` ciphertext chunks
-/// (`11 * 65,552 = 721,072` B). yEnc article `size=` values and segment
-/// ranges for a full article equal this; article 0 adds the header
-/// ([`ARTICLE_ZERO_PAYLOAD_BYTES`]) and the last article of a file holds
-/// the remainder.
 pub const ARTICLE_PAYLOAD_BYTES: u64 = ARTICLE_CIPHER_BLOCKS as u64 * CIPHER_CHUNK_SIZE;
 
-/// A full article 0: the 48-byte header plus `k` chunks (`721,120` B).
 pub const ARTICLE_ZERO_PAYLOAD_BYTES: u64 = HEADER_SIZE + ARTICLE_PAYLOAD_BYTES;
 
-/// Plaintext covered by one full article (`11 * 65,536 = 720,896` B).
 pub const ARTICLE_PLAINTEXT_BYTES: u64 = ARTICLE_CIPHER_BLOCKS as u64 * PLAIN_CHUNK_SIZE;
-
-// ---------------------------------------------------------------------------
-// Newsgroup allow-list selection
-// ---------------------------------------------------------------------------
 
 /// Draws one group for a file, CSPRNG-uniform over `allow_list`.
 ///
@@ -109,13 +73,6 @@ pub fn select_newsgroup<R: FillRandom>(rng: &mut R, allow_list: &[&str]) -> Resu
     Ok(allow_list[index].to_string())
 }
 
-/// Bare group token: non-empty printable ASCII (`0x21..=0x7E`) minus
-/// `<`/`>` and `,`, so no whitespace, controls, or framing delimiters that
-/// could break the `Newsgroups` header or the NNTP command line. The comma
-/// is excluded because it is the header's group separator: one allow-list
-/// entry must stay one group on the wire and can never turn a draw into a
-/// cross-post. Newsgroup names carry no other structure this layer needs
-/// to enforce.
 fn valid_group_token(group: &str) -> bool {
     !group.is_empty()
         && group.len() <= 998
@@ -124,27 +81,16 @@ fn valid_group_token(group: &str) -> bool {
             .all(|b| (0x21..=0x7E).contains(&b) && b != b'<' && b != b'>' && b != b',')
 }
 
-// ---------------------------------------------------------------------------
-// Per-article obfuscation
-// ---------------------------------------------------------------------------
-
-/// Fully obfuscated wire metadata for one article. Render with
-/// [`ArticleHeaders`] (or [`render_obfuscated_headers`]); the caller pairs
-/// the headers with the yEnc body built under [`ObfuscatedArticle::yenc_name`].
 #[derive(Debug, Clone)]
 pub struct ObfuscatedArticle {
     /// Bare message-ID (`{rand32}@{rand8}.{rand3}`, no brackets — the
     /// header renderer and the NNTP wire layer add `<…>`).
     pub message_id: String,
-    /// Bare addr-spec From (`{rand16}@{rand8}.{rand3}`).
     pub from: String,
-    /// Random 32-character Subject.
     pub subject: String,
-    /// Random yEnc `name=`, no extension.
     pub yenc_name: String,
     /// Jittered posting date, already RFC 5322 formatted.
     pub date: String,
-    /// The chosen newsgroup (recorded in the DB posted-file record only).
     pub newsgroup: String,
 }
 
@@ -190,7 +136,6 @@ pub fn obfuscate_article<R: FillRandom>(
     fill_alphabet(rng, &mut from_local, LOWER_ALNUM)?;
     fill_alphabet(rng, &mut from_domain_left, LOWER_ALNUM)?;
     fill_alphabet(rng, &mut from_domain_right, LOWER_ALNUM)?;
-    // SAFETY: every byte comes from the ASCII alphabet above.
     let from = format!(
         "{}@{}.{}",
         std::str::from_utf8(&from_local[..]).expect("alphabet is ASCII"),
@@ -200,14 +145,12 @@ pub fn obfuscate_article<R: FillRandom>(
 
     let mut subject = [0u8; OBFUSCATED_SUBJECT_LEN];
     fill_alphabet(rng, &mut subject, SUBJECT_ALPHABET)?;
-    // SAFETY: every byte comes from the ASCII alphabet above.
     let subject = std::str::from_utf8(&subject[..])
         .expect("alphabet is ASCII")
         .to_string();
 
     let mut yenc_name = [0u8; OBFUSCATED_YENC_NAME_LEN];
     fill_alphabet(rng, &mut yenc_name, LOWER_ALNUM)?;
-    // SAFETY: every byte comes from the ASCII alphabet above.
     let yenc_name = std::str::from_utf8(&yenc_name[..])
         .expect("alphabet is ASCII")
         .to_string();
@@ -229,10 +172,6 @@ pub fn obfuscate_article<R: FillRandom>(
         newsgroup,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Header builder with folding
-// ---------------------------------------------------------------------------
 
 /// Outgoing article headers: From, Newsgroups, Subject, Date, Message-ID.
 /// Values are caller- or obfuscation-supplied; construction validates that
@@ -295,7 +234,6 @@ impl ArticleHeaders {
         })
     }
 
-    /// Builds directly from obfuscated metadata.
     pub fn obfuscated(ob: &ObfuscatedArticle) -> Result<Self> {
         ArticleHeaders::new(
             &ob.from,
@@ -319,12 +257,10 @@ impl ArticleHeaders {
             "Message-ID",
             &format!("<{}>", self.message_id),
         )?);
-        // Every line ends with CRLF; `assemble_article` appends the blank line.
         Ok(out)
     }
 }
 
-/// Renders obfuscated metadata straight to a header block.
 pub fn render_obfuscated_headers(ob: &ObfuscatedArticle) -> Result<Vec<u8>> {
     ArticleHeaders::obfuscated(ob)?.render()
 }
@@ -360,7 +296,6 @@ pub fn assemble_article_with(
     out.extend_from_slice(b"\r\n");
     let body_start = out.len();
     write_body(&mut out)?;
-    // `write_body` appends; one that cut or rewrote the headers is refused.
     if out.len() < body_start
         || out[..headers.len()] != *headers
         || out[headers.len()..body_start] != *b"\r\n"
@@ -373,9 +308,6 @@ pub fn assemble_article_with(
     Ok(out)
 }
 
-/// Fails closed on framing-breaking header values: CR, LF, or any control
-/// character (which includes DEL via `is_control`). Printable values pass;
-/// the 998-byte ceiling is enforced at render.
 fn check_header_value(name: &str, value: &str) -> Result<()> {
     if value
         .chars()
@@ -388,15 +320,10 @@ fn check_header_value(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fails closed on bodies that would corrupt dot-stuffing: every CR must be
-/// part of a CRLF pair and every LF must follow a CR. Callers build bodies
-/// with CRLF line endings (headers via [`ArticleHeaders::render`], yEnc via
-/// `yenc::encode_segment`).
 fn check_body_framing(body: &[u8]) -> Result<()> {
     if crate::transport::crlf_framing_is_clean(body) {
         return Ok(());
     }
-    // Something is off: walk the bytes to name the first violation.
     let mut i = 0;
     while i < body.len() {
         match body[i] {
@@ -424,14 +351,6 @@ fn check_body_framing(body: &[u8]) -> Result<()> {
 /// continuation lines starting with one space. A single token with no
 /// spaces (a long group name, the bracketed message-ID) cannot fold and is
 /// emitted whole; anything that still exceeds 998 bytes fails closed.
-///
-/// Separators are tracked explicitly (`split(' ')` yields one empty word
-/// per extra space, and a fold consumes exactly one separator — the
-/// continuation's leading space replaces it on unfolding). The rest of a
-/// run stays literal, so unfolding restores the value byte-for-byte,
-/// including repeated, leading and trailing spaces.
-///
-/// The returned bytes end with CRLF.
 fn fold_header(name: &str, value: &str) -> Result<Vec<u8>> {
     if name.is_empty() || name.bytes().any(|b| b <= b' ' || b == b':' || b >= 0x7F) {
         return Err(Error::Malformed(
@@ -443,13 +362,6 @@ fn fold_header(name: &str, value: &str) -> Result<Vec<u8>> {
     if first_prefix.len() + value.len() <= 78 {
         lines.push(format!("{first_prefix}{value}"));
     } else {
-        // Greedy word packing; words are split on spaces only, so commas
-        // stay glued to their group token and folding lands after ", ".
-        // `split(' ')` keeps one empty word per extra space, so every
-        // separator is explicit: `sep` records whether the next word is
-        // preceded by a space, and a fold always happens AT a separator —
-        // the continuation's leading space replaces exactly that one on
-        // unfolding, and the rest of a run stays literal.
         let words: Vec<&str> = value.split(' ').collect();
         let mut current = first_prefix.clone();
         let mut sep = false;
@@ -459,17 +371,10 @@ fn fold_header(name: &str, value: &str) -> Result<Vec<u8>> {
                     current.push(' ');
                     current.push_str(word);
                 } else {
-                    // Fold at the owed separator: it becomes the
-                    // continuation's leading space, so the word starts
-                    // the new line alone.
                     lines.push(current);
                     current = format!(" {word}");
                 }
             } else {
-                // The first word starts right after `Name: `; no
-                // separator is owed. An overlong first token (or a
-                // space-free value) is emitted whole — the 998-byte
-                // ceiling below is the backstop.
                 current.push_str(word);
             }
             sep = true;
@@ -489,10 +394,6 @@ fn fold_header(name: &str, value: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// RFC 5322 dates (always GMT)
-// ---------------------------------------------------------------------------
-
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -504,7 +405,6 @@ const MONTHS: [&str; 12] = [
 /// past-9999 inputs (fail closed; posting clocks never legitimately land
 /// there).
 pub fn format_nntp_date(unix_secs: i64) -> Result<String> {
-    // 9999-12-31 23:59:59 UTC; past that the 4-digit year rendering breaks.
     const MAX_UNIX: i64 = 253_402_300_799;
     if !(0..=MAX_UNIX).contains(&unix_secs) {
         return Err(Error::Malformed(
@@ -513,7 +413,6 @@ pub fn format_nntp_date(unix_secs: i64) -> Result<String> {
     }
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
-    // 1970-01-01 was a Thursday (index 3 with Monday 0).
     let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
     let (year, month, day) = civil_from_days(days);
     Ok(format!(
@@ -525,8 +424,6 @@ pub fn format_nntp_date(unix_secs: i64) -> Result<String> {
     ))
 }
 
-/// Days since the Unix epoch to (year, month, day): Howard Hinnant's
-/// `civil_from_days`, integer arithmetic only (no date dependency).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -544,8 +441,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
-    /// Deterministic byte source for unit tests: all-zero bytes make
-    /// `uniform_below` draw 0 and `fill_alphabet` repeat alphabet[0].
     struct ZeroRng;
 
     impl FillRandom for ZeroRng {
@@ -555,9 +450,6 @@ mod tests {
         }
     }
 
-    /// Reconstructs a folded header value: the continuation's leading
-    /// space stands for the folded separator, so unfolding is
-    /// `s/\r\n / /` — the inverse RFC 5322 §2.2.3 requires.
     fn unfold_value(name: &str, folded: &[u8]) -> String {
         let text = String::from_utf8(folded.to_vec()).unwrap();
         let stripped = text.strip_prefix(&format!("{name}: ")).unwrap();
@@ -577,17 +469,14 @@ mod tests {
 
     #[test]
     fn dates_format_gmt_with_correct_weekday() {
-        // 1970-01-01 00:00:00 UTC was a Thursday.
         assert_eq!(
             format_nntp_date(0).unwrap(),
             "Thu, 01 Jan 1970 00:00:00 +0000"
         );
-        // 2026-11-03 12:00:00 UTC is a Tuesday.
         assert_eq!(
             format_nntp_date(1_793_707_200).unwrap(),
             "Tue, 03 Nov 2026 12:00:00 +0000"
         );
-        // Leap day renders (2024-02-29 00:00:00 UTC was a Thursday).
         assert_eq!(
             format_nntp_date(1_709_164_800).unwrap(),
             "Thu, 29 Feb 2024 00:00:00 +0000"
@@ -597,8 +486,6 @@ mod tests {
 
     #[test]
     fn newsgroup_tokens_reject_commas_at_all_entry_points() {
-        // A comma inside one allow-list entry would render as two groups
-        // (the renderer joins with ", ") — an unintended cross-post.
         let mut rng = ZeroRng;
         assert!(select_newsgroup(&mut rng, &["a.b,c.d"]).is_err());
         assert!(select_newsgroup(&mut rng, &["a.b", "c.d"]).is_ok());
@@ -619,8 +506,6 @@ mod tests {
             "abc123@d.e",
         )
         .is_ok());
-        // `obfuscate_article` reaches the same validator through
-        // `select_newsgroup`.
         assert!(obfuscate_article(&mut rng, 1_793_707_200, &["a.b,c.d"]).is_err());
         assert!(obfuscate_article(&mut rng, 1_793_707_200, &["a.b"]).is_ok());
     }
@@ -637,14 +522,11 @@ mod tests {
             }
         }
 
-        // Regression: "a  b" must keep both spaces through a fold.
         let value = format!("a  b {}", "c ".repeat(40));
         let folded = fold_header("Subject", &value).unwrap();
         assert!(folded.windows(3).any(|w| w == b"\r\n "), "must fold");
         assert_eq!(unfold_value("Subject", &folded), value);
         assert_lines_fit(&folded);
-        // Leading, trailing and longer runs round-trip too, including a
-        // space run straddling the 78-column fold boundary.
         for value in [
             "  lead".to_string(),
             "trail  ".to_string(),
@@ -667,8 +549,6 @@ mod tests {
     fn folding_keeps_short_lines_and_wraps_long_newsgroups() {
         let single = fold_header("Subject", "short value").unwrap();
         assert_eq!(single, b"Subject: short value\r\n");
-        // Three long groups (116 chars with the prefix) force a fold: two
-        // short groups would fit 78 and never wrap.
         let long_groups = [
             "example.first.posting.group.name",
             "example.second.posting.group.name",
@@ -682,7 +562,6 @@ mod tests {
             let content = line.strip_suffix(b"\r").unwrap_or(line);
             assert!(content.len() <= 78, "overlong: {content:?}");
         }
-        // Continuation lines start with whitespace.
         let text = String::from_utf8(folded).unwrap();
         assert!(text.starts_with("Newsgroups: "));
         assert!(text.contains("\r\n "));

@@ -1,14 +1,3 @@
-//! Multipart uploads through `Bridge::handle`: SigV4-signed requests over
-//! the SQLite catalogue with the D1 schema and in-memory blob stores.
-//!
-//! The catalogue is single-writer per statement batch, so a race is two
-//! batches in either order. [`Probe`] can yield to the other request right
-//! before every batch; joining two requests then runs both up to their
-//! write and lets them commit in join order, each way round.
-//!
-//! Objects are checked through the catalogue and the safety store: the
-//! committed extents are decrypted and compared with the uploaded bytes.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -30,29 +19,18 @@ use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, RusqliteSql, TestKek, TestSql};
 use velmora_bridge::*;
 
-// None of these values is a secret: they exist only inside this test.
-/// 2026-11-13T00:00:00Z.
 const T0: UnixMs = UnixMs(1_794_528_000_000);
 const S3_HOST: &str = "127.0.0.1:8798";
 const REGION: &str = "auto";
 const RW_KEY: &str = "AKIDMULTIPARTRW00001";
-/// `rw` on bucket `alpha` only.
 const ALPHA_KEY: &str = "AKIDMULTIPARTALPHA01";
-/// `ro` on bucket `alpha`.
 const RO_KEY: &str = "AKIDMULTIPARTRO00001";
 const SIGNING_SECRET: &str = "multipart-test-signing-secret-0123456789";
 const MIB: usize = 1024 * 1024;
 const KEY: &str = "dir/big file+@.bin";
 
-// ---------------------------------------------------------------------------
-// Catalogue probe and unused NNTP
-// ---------------------------------------------------------------------------
-
-/// One statement and its parameters.
 type Recorded = (String, Vec<SqlValue>);
 
-// Pause only the terminal mutation. Both requests can validate the open
-// upload and reach their actual write before either starts a transaction.
 #[derive(Clone, Copy)]
 enum RaceWrite {
     Complete,
@@ -117,12 +95,8 @@ struct Probe {
     db: TestSql,
     multipart_sha256: bool,
     simulate_large_upload: Cell<bool>,
-    /// As `simulate_large_upload`, for the next count only: the Complete
-    /// that reads it is deferred, and publishes what it really holds.
     simulate_large_once: Cell<bool>,
-    /// When set, every statement is kept here with its parameters.
     recorded: RefCell<Option<Vec<Recorded>>>,
-    /// One synthetic PostgreSQL overload at a selected SQL boundary.
     overload: Cell<Option<(&'static str, Option<&'static str>)>>,
 }
 
@@ -155,8 +129,6 @@ impl Sql for Probe {
     fn supports_multipart_sha256(&self) -> bool {
         self.multipart_sha256
     }
-    // A schema without the SHA-256 columns (the frozen D1 one) has no
-    // versioning tables either.
     fn supports_bucket_versioning(&self) -> bool {
         self.multipart_sha256
     }
@@ -211,7 +183,6 @@ impl Sql for Probe {
     }
 }
 
-/// Multipart handlers never open an NNTP session.
 struct NoNntp;
 struct NoSession;
 
@@ -237,10 +208,6 @@ impl NntpConnector for NoNntp {
 
 type TestBridge = Bridge<SqlCatalog<Probe>, MemBlobStore, NoNntp, FakeJobs, TestKek, FixedClock>;
 
-// ---------------------------------------------------------------------------
-// Bytes, hashes, SigV4
-// ---------------------------------------------------------------------------
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -249,7 +216,6 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Deterministic incompressible test bytes.
 fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 32);
     let mut block = sha256(&[seed]);
@@ -261,13 +227,11 @@ fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     out
 }
 
-/// `"<md5 of the concatenated part MD5s>-<parts>"`.
 fn multipart_etag(parts: &[&[u8]]) -> String {
     let md5s: Vec<u8> = parts.iter().flat_map(|p| md5::compute(p).0).collect();
     format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), parts.len())
 }
 
-/// RFC 3986 unreserved bytes stay; everything else is `%XX` (uppercase).
 fn uri_encode(s: &str, keep_slash: bool) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -280,7 +244,6 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -306,8 +269,6 @@ struct Req {
     body: Vec<u8>,
 }
 
-/// Signs `method path?query` with header auth, independent of the server's
-/// verifier. `path` and `query` are decoded; extra headers are signed.
 fn sign(
     akid: &str,
     method: Method,
@@ -319,9 +280,6 @@ fn sign(
     sign_as(akid, method, path, query, extra, body, None).0
 }
 
-/// [`sign`] with an explicit `x-amz-content-sha256` (a `STREAMING-*`
-/// value): no `Content-Length` is added. Returns the request and its
-/// signature, the seed of a chunk-signature chain.
 fn sign_as(
     akid: &str,
     method: Method,
@@ -413,10 +371,6 @@ fn sign_as(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Responses
-// ---------------------------------------------------------------------------
-
 struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
@@ -442,7 +396,6 @@ impl Resp {
         assert_eq!(retry_after, ["1"], "expected exactly one Retry-After");
     }
 
-    /// `"<status> <S3 error code>"`, e.g. `404 NoSuchUpload`.
     fn outcome(&self) -> String {
         match xml_value(&self.body, "Code") {
             Some(code) => format!("{} {code}", self.status),
@@ -463,10 +416,6 @@ fn xml_value(xml: &str, tag: &str) -> Option<String> {
             .replace("&amp;", "&"),
     )
 }
-
-// ---------------------------------------------------------------------------
-// The rig
-// ---------------------------------------------------------------------------
 
 struct Rig {
     bridge: Rc<TestBridge>,
@@ -597,7 +546,6 @@ impl Rig {
     }
 
     async fn send(&self, r: Req) -> Resp {
-        // Arrives in 1 MiB chunks, like a streamed request body.
         self.send_in(r, MIB).await
     }
 
@@ -647,7 +595,6 @@ impl Rig {
         id
     }
 
-    /// Uploads one part and returns its ETag (quoted).
     async fn part(&self, bucket: &str, key: &str, id: &str, n: u16, bytes: &[u8]) -> String {
         let r = self.send(part_req(RW_KEY, bucket, key, id, n, bytes)).await;
         assert_eq!(r.outcome(), "200", "UploadPart {n}: {}", r.body);
@@ -664,8 +611,6 @@ impl Rig {
     async fn abort(&self, bucket: &str, key: &str, id: &str) -> Resp {
         self.send(abort_req(RW_KEY, bucket, key, id)).await
     }
-
-    // -- catalogue and store views --------------------------------------------
 
     async fn count(&self, sql: &str) -> i64 {
         let rows = self
@@ -693,8 +638,6 @@ impl Rig {
         found.map(|(upload, _)| upload.state)
     }
 
-    /// The live object of `key`: its generation and decrypted bytes, read
-    /// from the catalogue and the safety store.
     async fn object(&self, bucket: &Bucket, key: &str) -> Option<(GenerationRow, Vec<u8>)> {
         let (generation, extents) = self
             .bridge
@@ -734,8 +677,6 @@ impl Rig {
         Some((generation, plain))
     }
 
-    /// Runs two requests with every catalogue batch yielding first, so
-    /// both reach their write before either commits; `first` commits first.
     async fn race(&self, first: (RaceWrite, Req), second: (RaceWrite, Req)) -> (Resp, Resp) {
         let (first_gate, first_control) = batch_gate(first.0);
         let (second_gate, second_control) = batch_gate(second.0);
@@ -762,7 +703,6 @@ impl Rig {
                 .await
                 .expect("second batch finished");
         };
-        // A missing or changed SQL batch must fail, not leave the test hung.
         tokio::time::timeout(Duration::from_secs(20), join(requests, order))
             .await
             .expect("multipart requests did not reach and finish their gated batches")
@@ -837,10 +777,6 @@ fn abort_req(akid: &str, bucket: &str, key: &str, id: &str) -> Req {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn forty_mib_in_five_parts_round_trips() {
     let rig = Rig::new().await;
@@ -850,8 +786,6 @@ async fn forty_mib_in_five_parts_round_trips() {
     for (i, bytes) in parts.iter().enumerate() {
         etags.push(rig.part("alpha", KEY, &id, i as u16 + 1, bytes).await);
     }
-    // Parts are sealed into the safety store; nothing is published or
-    // queued for posting before Complete.
     assert_eq!(rig.bridge.safety.keys().len(), 5);
     assert!(rig.bridge.cache.keys().is_empty());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
@@ -886,7 +820,6 @@ async fn forty_mib_in_five_parts_round_trips() {
     assert_eq!(generation.extent_count, 5);
     assert!(plain == parts.concat(), "object bytes differ");
 
-    // One outbox row and one notification per extent.
     assert_eq!(
         rig.count("SELECT COUNT(*) FROM outbox WHERE stage = 'post'")
             .await,
@@ -903,7 +836,6 @@ async fn forty_mib_in_five_parts_round_trips() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Completed)
     );
-    // The same key in the other bucket is untouched.
     assert!(rig.object(&rig.beta, KEY).await.is_none());
 }
 
@@ -918,6 +850,8 @@ async fn create_stores_metadata_for_the_object() {
             &[
                 ("content-type", "text/plain"),
                 ("x-amz-meta-colour", "blue"),
+                ("cache-control", "max-age=120"),
+                ("x-amz-meta-comment", "a \"quoted\" value"),
             ],
         ))
         .await;
@@ -928,15 +862,13 @@ async fn create_stores_metadata_for_the_object() {
     assert_eq!(r.outcome(), "200", "{}", r.body);
     let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
     assert_eq!(plain, b"hello");
-    let content: BTreeMap<String, String> = serde_json::from_str(&generation.content_json).unwrap();
-    let user: BTreeMap<String, String> = serde_json::from_str(&generation.user_meta_json).unwrap();
     assert_eq!(
-        content.get("content-type").map(String::as_str),
-        Some("text/plain")
+        generation.content_json,
+        r#"{"cache-control":"max-age=120","content-type":"text/plain"}"#
     );
     assert_eq!(
-        user.get("x-amz-meta-colour").map(String::as_str),
-        Some("blue")
+        generation.user_meta_json,
+        r#"{"x-amz-meta-colour":"blue","x-amz-meta-comment":"a \"quoted\" value"}"#
     );
 }
 
@@ -953,13 +885,11 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     let tail_etag = rig.part("alpha", KEY, &id, 2, &tail).await;
     rig.part("alpha", KEY, &id, 7, &unlisted).await;
     assert_ne!(old_etag, new_etag);
-    // The replaced extent is queued for collection at once.
     assert_eq!(
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         1
     );
 
-    // The ETag of the replaced part no longer names a part.
     let r = rig
         .complete("alpha", KEY, &id, &[(1, &old_etag), (2, &tail_etag)])
         .await;
@@ -967,7 +897,6 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
 
-    // ETags are accepted with or without quotes.
     let r = rig
         .complete(
             "alpha",
@@ -981,8 +910,6 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     assert_eq!(generation.etag, multipart_etag(&[&new, &tail]));
     assert!(plain == [new.as_slice(), tail.as_slice()].concat());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 2);
-    // The replaced part and the unlisted part 7 are collected; the two
-    // published extents are not.
     assert_eq!(
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         2
@@ -1064,8 +991,6 @@ async fn complete_vs_upload_part_race() {
                 .await;
             (complete, part)
         };
-        // Both requests reach their terminal catalogue batch. The gates
-        // let the prescribed first batch finish before releasing the second.
         if complete_first {
             assert_eq!(complete.outcome(), "200", "{}", complete.body);
             assert_eq!(part.outcome(), "404 NoSuchUpload");
@@ -1076,8 +1001,6 @@ async fn complete_vs_upload_part_race() {
             assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == old);
             assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 1);
             assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 1);
-            // Both requests reached their batch, so the losing UploadPart
-            // wrote its safety blob but never acquired a catalogue row.
             let pinned = rig.bridge.safety.keys();
             assert_eq!(pinned.iter().filter(|k| k.starts_with("x/")).count(), 2);
         } else {
@@ -1107,7 +1030,6 @@ async fn complete_retry_returns_receipt() {
     assert_eq!(r.outcome(), "200", "{}", r.body);
     let first_etag = xml_value(&r.body, "ETag").unwrap();
 
-    // A later write to the same key.
     let later = test_bytes(2, 5000);
     let id2 = rig.create("alpha", KEY).await;
     let etag2 = rig.part("alpha", KEY, &id2, 1, &later).await;
@@ -1118,8 +1040,6 @@ async fn complete_retry_returns_receipt() {
     let generations = rig.count("SELECT COUNT(*) FROM generations").await;
     let sent = rig.bridge.jobs.sent().len();
 
-    // The retried Complete answers from its receipt and publishes nothing:
-    // the later object stays live.
     rig.bridge.clock.advance_secs(30);
     let retry = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(retry.outcome(), "200", "{}", retry.body);
@@ -1137,12 +1057,10 @@ async fn complete_retry_returns_receipt() {
     );
     assert_eq!(rig.bridge.jobs.sent().len(), sent);
 
-    // A different part list is not that Complete.
     let other = rig
         .complete("alpha", KEY, &id, &[(1, &etag), (2, &etag)])
         .await;
     assert_eq!(other.outcome(), "404 NoSuchUpload");
-    // A completed upload takes no parts and cannot be aborted.
     let r = rig
         .send(part_req(RW_KEY, "alpha", KEY, &id, 2, b"late"))
         .await;
@@ -1165,8 +1083,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
     let etag = rig.part("alpha", KEY, &id, 1, &bytes).await;
     let blobs = rig.bridge.safety.keys();
 
-    // A key that may write to both buckets presents alpha's upload id
-    // under beta.
     let r = rig
         .send(part_req(RW_KEY, "beta", KEY, &id, 2, &bytes))
         .await;
@@ -1176,8 +1092,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
     let r = rig.abort("beta", KEY, &id).await;
     assert_eq!(r.outcome(), "404 NoSuchUpload");
 
-    // A key without a grant on beta is refused before the id is looked at;
-    // so is a read-only key on its own bucket.
     let beta_id = rig.create("beta", KEY).await;
     for req in [
         part_req(ALPHA_KEY, "beta", KEY, &beta_id, 1, &bytes),
@@ -1205,7 +1119,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
         );
     }
 
-    // Nothing was stored, published or closed by any of it.
     assert_eq!(rig.bridge.safety.keys(), blobs);
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert!(rig.object(&rig.beta, KEY).await.is_none());
@@ -1219,7 +1132,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Open)
     );
-    // The upload still completes where it belongs.
     let r = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == bytes);
@@ -1241,7 +1153,6 @@ async fn upload_id_cross_key_is_nosuchupload() {
     assert_eq!(r.outcome(), "404 NoSuchUpload");
     let r = rig.abort("alpha", other, &id).await;
     assert_eq!(r.outcome(), "404 NoSuchUpload");
-    // An id this service never issued, and one that is not an id at all.
     for bad in ["00000000000000000000000000000000", "nope", "' OR 1=1 --"] {
         let r = rig.complete("alpha", KEY, bad, &[(1, &etag)]).await;
         assert_eq!(r.outcome(), "404 NoSuchUpload", "{bad}");
@@ -1265,9 +1176,6 @@ async fn refused_conditional_write_stores_nothing() {
     let bytes = test_bytes(1, 2048);
     let etag = rig.part("alpha", KEY, &id, 1, &bytes).await;
 
-    // A Complete is held to `If-None-Match: *` and to `If-Match` (here:
-    // on a key without an object). A condition it does not evaluate is
-    // refused, not skipped.
     for (header, outcome) in [
         (
             ("if-match", "\"0123456789abcdef0123456789abcdef\""),
@@ -1307,7 +1215,6 @@ async fn refused_conditional_write_stores_nothing() {
         Some(UploadState::Open)
     );
 
-    // Create with a condition opens no upload.
     let r = rig
         .send(create_req(
             RW_KEY,
@@ -1319,7 +1226,6 @@ async fn refused_conditional_write_stores_nothing() {
     assert_eq!(r.outcome(), "501 NotImplemented");
     assert_eq!(rig.count("SELECT COUNT(*) FROM uploads").await, 1);
 
-    // The upload is unharmed.
     let r = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
 }
@@ -1333,12 +1239,10 @@ async fn complete_validates_the_part_list() {
     let small_etag = rig.part("alpha", KEY, &id, 1, &small).await;
     let tail_etag = rig.part("alpha", KEY, &id, 2, &tail).await;
 
-    // A non-final part under 5 MiB.
     let r = rig
         .complete("alpha", KEY, &id, &[(1, &small_etag), (2, &tail_etag)])
         .await;
     assert_eq!(r.outcome(), "400 EntityTooSmall");
-    // Parts out of order, and a repeated part.
     let r = rig
         .complete("alpha", KEY, &id, &[(2, &tail_etag), (1, &small_etag)])
         .await;
@@ -1347,14 +1251,12 @@ async fn complete_validates_the_part_list() {
         .complete("alpha", KEY, &id, &[(1, &small_etag), (1, &small_etag)])
         .await;
     assert_eq!(r.outcome(), "400 InvalidPartOrder");
-    // A part that was never uploaded, and a wrong ETag.
     let r = rig
         .complete("alpha", KEY, &id, &[(2, &tail_etag), (3, &tail_etag)])
         .await;
     assert_eq!(r.outcome(), "400 InvalidPart");
     let r = rig.complete("alpha", KEY, &id, &[(2, &small_etag)]).await;
     assert_eq!(r.outcome(), "400 InvalidPart");
-    // Not a part list.
     let r = rig
         .send(sign(
             RW_KEY,
@@ -1366,7 +1268,6 @@ async fn complete_validates_the_part_list() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 MalformedXML");
-    // A part list without parts.
     for empty in [
         "<CompleteMultipartUpload/>",
         "<CompleteMultipartUpload></CompleteMultipartUpload>",
@@ -1384,7 +1285,6 @@ async fn complete_validates_the_part_list() {
         assert_eq!(r.outcome(), "400 MalformedXML", "{empty}");
     }
 
-    // None of the refusals published or closed anything.
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
     assert_eq!(rig.count("SELECT COUNT(*) FROM gc").await, 0);
@@ -1392,7 +1292,6 @@ async fn complete_validates_the_part_list() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Open)
     );
-    // The small part alone is a valid (final) part.
     let r = rig.complete("alpha", KEY, &id, &[(1, &small_etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == small);
@@ -1412,7 +1311,6 @@ async fn multipart_part_count_includes_part_10000() {
 
     parts.pop();
     let response = rig.complete("alpha", KEY, &id, &parts).await;
-    // The part list parsed successfully. Part 1 has not been uploaded.
     assert_eq!(response.outcome(), "400 InvalidPart");
     let response = rig.complete("alpha", KEY, &id, &parts[9_999..]).await;
     assert_eq!(response.outcome(), "200", "{}", response.body);
@@ -1475,11 +1373,9 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
             .await;
         assert_eq!(r.outcome(), "400 InvalidArgument", "partNumber={number}");
     }
-    // Body does not match the signed payload hash.
     let mut tampered = part_req(RW_KEY, "alpha", KEY, &id, 1, &bytes);
     tampered.body[0] ^= 1;
     assert_eq!(rig.send(tampered).await.outcome(), "400 BadDigest");
-    // Wrong Content-MD5.
     let wrong_md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(b"other").0);
     let r = rig
         .send(sign(
@@ -1492,7 +1388,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 BadDigest");
-    // A forged signature.
     let mut forged = part_req(RW_KEY, "alpha", KEY, &id, 1, &bytes);
     for (name, value) in &mut forged.headers {
         if name == "authorization" {
@@ -1504,7 +1399,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         rig.send(forged).await.outcome(),
         "403 SignatureDoesNotMatch"
     );
-    // Larger than one extent: refused from the declared length.
     let r = rig
         .send(part_req(
             RW_KEY,
@@ -1516,7 +1410,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 EntityTooLarge");
-    // UploadPartCopy from a key that does not exist.
     let r = rig
         .send(sign(
             RW_KEY,
@@ -1532,7 +1425,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
     assert!(rig.bridge.safety.keys().is_empty());
     assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 0);
     assert_eq!(rig.count("SELECT COUNT(*) FROM upload_parts").await, 0);
-    // All in-flight bytes were released.
     let r = rig
         .send(part_req(
             RW_KEY,
@@ -1563,7 +1455,6 @@ async fn abort_collects_parts_and_closes_the_upload() {
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         2
     );
-    // Aborting again is harmless; everything else finds no upload.
     assert_eq!(rig.abort("alpha", KEY, &id).await.outcome(), "204");
     let r = rig
         .send(part_req(RW_KEY, "alpha", KEY, &id, 3, &bytes))
@@ -1593,10 +1484,6 @@ async fn restore_maintenance_refuses_every_call() {
     assert!(rig.bridge.safety.keys().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// aws-chunked bodies (PutObject and UploadPart)
-// ---------------------------------------------------------------------------
-
 const SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 const SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
 const UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
@@ -1625,7 +1512,6 @@ fn crc32c(data: &[u8]) -> [u8; 4] {
     (!c).to_be_bytes()
 }
 
-/// The scope and timestamp `sign_as` uses.
 fn stamp_scope() -> (String, String) {
     let secs = T0.0.div_euclid(1000);
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
@@ -1648,8 +1534,6 @@ fn signing_key() -> Vec<u8> {
     hmac(&k, b"aws4_request")
 }
 
-/// A signed aws-chunked body chained from `seed`, with an optional signed
-/// trailer.
 fn signed_chunks(
     seed: &str,
     data: &[u8],
@@ -1703,8 +1587,6 @@ fn unsigned_chunks(data: &[u8], chunk: usize, trailer: &str) -> Vec<u8> {
     out
 }
 
-/// A streaming request: `extra` plus the aws-chunked headers, signed with
-/// `payload`. Returns the request without a body and the seed signature.
 fn chunked_req(
     path: &str,
     query: &[(&str, &str)],
@@ -1765,16 +1647,12 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
     assert_eq!(r.header("x-amz-checksum-crc64nvme"), Some("bgGah9vCkZ4="));
     let (generation, plain) = rig.object(&rig.alpha, "small.txt").await.unwrap();
     assert_eq!(plain, small);
-    // The trailer checksum is stored for GET/HEAD with checksum mode, and
-    // aws-chunked is not stored as a content coding.
     let stored: serde_json::Value =
         serde_json::from_str(generation.checksum_json.as_deref().unwrap()).unwrap();
     assert_eq!(stored["algorithm"], "CRC64NVME");
     assert_eq!(stored["value"], "bgGah9vCkZ4=");
     assert!(!generation.content_json.contains("aws-chunked"));
 
-    // A full 16 MiB extent: the encoded body is larger than the cap, the
-    // decoded body is not. Signed chunks, with Content-Length.
     let full = test_bytes(7, 16 * MIB);
     let path = object_path("alpha", "full.bin");
     let (r, seed) = chunked_req(&path, &[], SIGNED, full.len(), &[]);
@@ -1783,8 +1661,6 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
     let r = rig.send_in(with_body(r, body, true), 100_003).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert_eq!(rig.object(&rig.alpha, "full.bin").await.unwrap().1, full);
-    // Sealed and stored while it arrives: charged for a window of the
-    // body, whatever its length.
     assert_eq!(rig.bridge.budget.peak(), ingress::STREAM_CHARGE_BYTES);
 
     // Multipart, as s3transfer sends it: Create names an algorithm.
@@ -2112,7 +1988,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let q = [("partNumber", "1"), ("uploadId", id.as_str())];
     let data = test_bytes(4, 20_000);
 
-    // A tampered chunk signature.
     let (r, seed) = chunked_req(&path, &q, SIGNED, data.len(), &[]);
     let mut body = signed_chunks(&seed, &data, 8192, None);
     let at = body.iter().position(|&b| b == b'=').unwrap() + 1;
@@ -2120,13 +1995,11 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, true)).await;
     assert_eq!(r.outcome(), "403 SignatureDoesNotMatch");
 
-    // A decoded length that does not match the chunks.
     let (r, seed) = chunked_req(&path, &q, SIGNED, data.len() + 1, &[]);
     let body = signed_chunks(&seed, &data, 8192, None);
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 IncompleteBody");
 
-    // A trailer checksum that does not match the data.
     let (r, _) = chunked_req(
         &path,
         &q,
@@ -2142,12 +2015,9 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 BadDigest");
 
-    // Unsigned streams must declare a checksum; these cases declare a
-    // correct one so they fail for their own reason.
     let crc = [("x-amz-trailer", "x-amz-checksum-crc32c")];
     let good_trailer = format!("x-amz-checksum-crc32c:{}", b64(&crc32c(&data)));
 
-    // The final 0-chunk never arrives.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &crc);
     let mut body = unsigned_chunks(&data, 4096, &good_trailer);
     let end = body.windows(5).rposition(|w| w == b"\r\n0\r\n").unwrap() + 2;
@@ -2155,7 +2025,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 IncompleteBody");
 
-    // Content-Length longer than what is sent.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &crc);
     let body = unsigned_chunks(&data, 4096, &good_trailer);
     let mut r = with_body(r, body, true);
@@ -2166,8 +2035,6 @@ async fn aws_chunked_refusals_store_nothing() {
     }
     assert_eq!(rig.send(r).await.outcome(), "400 IncompleteBody");
 
-    // Over the cap by the decoded length, and no decoded length at all:
-    // refused before any byte is read.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, 16 * MIB + 1, &crc);
     let r = rig.send(with_body(r, b"0\r\n\r\n".to_vec(), false)).await;
     assert_eq!(r.outcome(), "400 EntityTooLarge");
@@ -2186,7 +2053,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, b"0\r\n\r\n".to_vec(), false)).await;
     assert_eq!(r.outcome(), "411 MissingContentLength");
 
-    // Complete with an object checksum, Create with COMPOSITE: 501.
     let r = rig
         .send(complete_req(
             RW_KEY,
@@ -2211,7 +2077,6 @@ async fn aws_chunked_refusals_store_nothing() {
         .await;
     assert_eq!(r.outcome(), "501 NotImplemented");
 
-    // An unsigned stream that declares no checksum at all is refused.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &[]);
     let body = unsigned_chunks(&data, 4096, "");
     let r = rig.send(with_body(r, body, false)).await;
@@ -2223,14 +2088,10 @@ async fn aws_chunked_refusals_store_nothing() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// No statement an UploadPart runs, the check before the body included,
-/// walks the parts of the upload: the part tables are sought on
-/// (upload, part number) or on an extent id, so the rows read do not grow
-/// with the parts already uploaded.
 #[tokio::test]
 async fn upload_part_reads_no_other_part_of_the_upload() {
     if TestSql::postgres_selected() {
-        return; // sqlite_only: asserts SQLite EXPLAIN QUERY PLAN output.
+        return;
     }
     let rig = Rig::new().await;
     let id = rig.create("alpha", KEY).await;
@@ -2255,11 +2116,6 @@ async fn upload_part_reads_no_other_part_of_the_upload() {
                 let SqlValue::Text(step) = &row[3] else {
                     panic!("unexpected {row:?}")
                 };
-                // Whatever the alias: only the part tables have an
-                // `upload_id` column, so `(upload_id=?)` alone is a walk of
-                // the upload's parts; and nothing is scanned but constant
-                // rows (`q` is the one row the authentication read joins
-                // the key to) and the one-row `restore_state`.
                 by_part += usize::from(step.contains("(upload_id=? AND part_number=?)"));
                 let scan_ok = [
                     "SCAN CONSTANT ROW",
@@ -2281,7 +2137,6 @@ async fn upload_part_reads_no_other_part_of_the_upload() {
 #[tokio::test]
 async fn nul_upload_id_is_unknown_on_all_multipart_paths() {
     let rig = Rig::new().await;
-    // Use an otherwise-valid length so this exercises the character check.
     let id = concat!("0000000000000000", "\0", "000000000000000");
     assert_eq!(id.len(), 32);
     let path = object_path("alpha", KEY);
@@ -2412,8 +2267,6 @@ async fn pg_overload_fences_complete_and_discards_its_record() {
         .unwrap();
     let safety_before = rig.bridge.safety.keys();
 
-    // Refuse the whole publish batch before it reaches SQLite. The real
-    // catalogue then settles the PG error by committing the revision fence.
     sql.overload.set(Some(("INSERT INTO generations", None)));
     let response = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert!(sql.overload.get().is_none(), "publish fault not reached");
@@ -2462,8 +2315,6 @@ async fn pg_overload_during_put_publication_leaves_no_catalogue_rows() {
     assert_no_publication(&rig).await;
     assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 0);
 
-    // Only Complete can fence its publication. PUT's catalogue returns
-    // the overload error directly and leaves the record for recovery.
     assert_eq!(
         rig.bridge
             .safety
@@ -2564,7 +2415,6 @@ async fn pg_overload_during_delete_many_preserves_other_key_results() {
     let rig = Rig::new().await;
     assert_eq!(rig.send(plain_put("first")).await.outcome(), "200");
     assert_eq!(rig.send(plain_put("second")).await.outcome(), "200");
-    // Two chunks. Only the second chunk's delete mutator is overloaded.
     let keys = std::iter::once("first".to_owned())
         .chain((1..50).map(|i| format!("missing-{i}")))
         .chain(std::iter::once("second".to_owned()))
@@ -2594,7 +2444,6 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     assert_eq!(rig.send(plain_put("source")).await.outcome(), "200");
     let sql = &rig.bridge.catalog.sql;
     let preflight = [
-        // The key, its bucket and its grant: one read.
         ("LEFT JOIN access_keys k", plain_put("preflight")),
         (
             "SELECT max(id) FROM",
@@ -2623,11 +2472,6 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     }
 }
 
-/// A deferred Complete whose bucket has versioning configured while its
-/// batch waits, with nothing else at the upload: its batch is refused by
-/// the configuration alone (`GUARD_UNVERSIONED`), it answers SlowDown as
-/// its sent headers carry no version id, the upload stays open, and the
-/// client's retry publishes a version.
 #[tokio::test]
 async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
     let mut cfg = config("off");
@@ -2673,17 +2517,6 @@ async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
     assert_ne!(version, "null");
 }
 
-/// A deferred Complete sends its headers before it publishes. When an
-/// identical Complete, answered in full with a version id (the bucket had
-/// versioning configured after the deferred one read its status), wins
-/// before the deferred one's turn, the deferred one finds the receipt,
-/// whose version id its sent headers cannot carry: it answers SlowDown,
-/// and the client's retry, which is not deferred, answers as the winner.
-///
-/// The deferred Complete is held at its batch while the other wins; its
-/// refused batch would answer SlowDown on its own when it sees the
-/// configuration, so the row is out of the way until the next turn reads
-/// the receipt, as for a turn that began after the winner.
 #[tokio::test]
 async fn a_deferred_complete_refuses_a_versioned_receipt() {
     let mut cfg = config("off");

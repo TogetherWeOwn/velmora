@@ -1,5 +1,3 @@
-//! Bucket CORS catalogue rows and isolate-local, bounded lookup cache.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -14,7 +12,6 @@ use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::{BridgeError, Bucket, Guard, Result, Sql, SqlValue, UnixMs};
 
-// One round trip whether the name is unknown, has no config, or has a rule.
 const CORS_BY_NAME: &str = "SELECT c.doc, c.doc_sha256, c.rules FROM buckets b \
     LEFT JOIN bucket_cors c ON c.bucket_id = b.id WHERE b.name = ?1";
 const BUCKET_CORS: &str = "SELECT doc, doc_sha256, rules FROM bucket_cors WHERE bucket_id = ?1";

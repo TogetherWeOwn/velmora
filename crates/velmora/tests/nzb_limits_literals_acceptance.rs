@@ -1,54 +1,8 @@
-//! NZB parse-limits literal pins (tests-only).
-//!
-//! Contract under test (`crates/velmora/src/nzb.rs:32,34,38,42`):
-//!
-//! - `MAX_FILES == 1024` — most `<file>` elements one document holds.
-//! - `MAX_SEGMENTS_PER_FILE == 4096` — most `<segment>` elements in one file.
-//! - `MAX_DOCUMENT_BYTES == 32 << 20` (33_554_432) — most input bytes fed to
-//!   the parser, enforced at the `BufRead` boundary.
-//! - `MAX_SEGMENT_BYTES == (1 << 31) - 1` (2_147_483_647) — most declared
-//!   `bytes=` on a single `<segment>`.
-//!
-//! Pins in this file:
-//!
-//! - each literal stays exactly its value above (spelled as a local `const`
-//!   plus an arithmetic form, never by aliasing the crate symbol, so a silent
-//!   value change fails the pin instead of following the code);
-//! - exactly-at-cap documents validate through `Parser::new(Limits { .. })`
-//!   and parse through the default limits, while cap+1 fails closed —
-//!   `Bounds` on the parse path, construction error on the `Limits` validate
-//!   path (`MAX_SEGMENT_BYTES` has no `Limits` field, so only the parse path
-//!   applies there).
-//!
-//! Sensitivity (implementation stays untouched):
-//!
-//! - lowering any cap (e.g. files to 1023) turns the corresponding at-cap
-//!   parse test red (`Bounds` where success is expected) and the validate
-//!   construction red;
-//! - raising any cap (e.g. files to 1025) turns the corresponding cap+1 test
-//!   red (the over-cap document parses instead of failing with `Bounds`);
-//! - rewording a bound name fails the exact `expect_bounds` match;
-//! - moving a check (e.g. counting files after parsing) still fails the
-//!   cap+1 test on the missing `Bounds`, but with a different error shape.
-//!
-//! Out of scope: `MAX_ENCODED_BYTES` (different const, total declared bytes),
-//! ingest-side transport byte/count caps, prolog/metadata/segment-text caps
-//! (pinned elsewhere). Fixtures are synthetic only; no I/O is touched.
-//!
-//! Run only this file:
-//!
-//! ```sh
-//! cargo test -p velmora --test nzb_limits_literals_acceptance
-//! ```
-
 use velmora::error::Error;
 use velmora::nzb::{
     Limits, Parser, MAX_DOCUMENT_BYTES, MAX_FILES, MAX_SEGMENTS_PER_FILE, MAX_SEGMENT_BYTES,
 };
 
-/// Local literals: the bounds under test. Fixtures below are built from
-/// these, never from the crate constants, so a bound-value change fails the
-/// `literals_are_pinned` assertion instead of silently following the code.
 const FILES_CAP: usize = 1024;
 const SEGMENTS_CAP: usize = 4096;
 const DOCUMENT_CAP: u64 = 32 << 20;
@@ -67,7 +21,6 @@ fn expect_bounds(err: Error, bound: &str, limit: i64) {
     }
 }
 
-/// One single-segment file with a unique Message-ID per index.
 fn one_file(index: usize) -> String {
     format!(
         "<file poster=\"p\" date=\"1\" subject=\"s\">\
@@ -110,8 +63,6 @@ const DOC_PAD_PREFIX: &str = "<nzb>";
 const DOC_PAD_REST: &str = "<file poster=\"p\" date=\"1\" subject=\"s\">\
     <segments><segment bytes=\"1\" number=\"1\">a@b</segment></segments></file></nzb>";
 
-/// Pads with spaces between `<nzb>` and `<file>` (a `Text` event the parser
-/// ignores) so the total length is exactly `total` bytes.
 fn doc_padded_to(total: usize) -> Vec<u8> {
     let base = DOC_PAD_PREFIX.len() + DOC_PAD_REST.len();
     assert!(total >= base, "pad target {total} below base {base}");

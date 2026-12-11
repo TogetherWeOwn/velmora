@@ -30,96 +30,32 @@ use crate::metrics::download::observe_metadata;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{Method, S3Request, S3Response};
 
-/// One routed operation. Bucket and key are raw (still percent-encoded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route<'a> {
-    /// `/_admin` or `/_admin/...`; `rest` is the path after `/_admin`.
-    Admin {
-        rest: &'a str,
-    },
+    Admin { rest: &'a str },
     ListBuckets,
-    /// Created with the admin bearer. Signed with an access key it only
-    /// answers `BucketAlreadyOwnedByYou` for a bucket the key may write.
-    CreateBucket {
-        bucket: &'a str,
-    },
-    /// Deleted with the admin bearer, and only while nothing of the
-    /// bucket is on record. Signed with an access key it never deletes.
-    DeleteBucket {
-        bucket: &'a str,
-    },
-    HeadBucket {
-        bucket: &'a str,
-    },
-    GetBucketLocation {
-        bucket: &'a str,
-    },
-    BucketCors {
-        bucket: &'a str,
-    },
-    /// `GET|PUT /<bucket>?versioning`.
-    BucketVersioning {
-        bucket: &'a str,
-    },
-    /// `GET /<bucket>?versions`.
-    ListObjectVersions {
-        bucket: &'a str,
-    },
-    ListObjects {
-        bucket: &'a str,
-    },
-    /// `POST /<bucket>?delete`.
-    DeleteObjects {
-        bucket: &'a str,
-    },
-    /// `GET /<bucket>?uploads`.
-    ListMultipartUploads {
-        bucket: &'a str,
-    },
-    PutObject {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    GetObject {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    HeadObject {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    DeleteObject {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    CreateMultipartUpload {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    UploadPart {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    CompleteMultipartUpload {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    AbortMultipartUpload {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    /// `GET /<bucket>/<key>?uploadId=`.
-    ListParts {
-        bucket: &'a str,
-        key: &'a str,
-    },
-    /// Recognised S3 shape outside the slice (ACLs, tagging, …).
+    CreateBucket { bucket: &'a str },
+    DeleteBucket { bucket: &'a str },
+    HeadBucket { bucket: &'a str },
+    GetBucketLocation { bucket: &'a str },
+    BucketCors { bucket: &'a str },
+    BucketVersioning { bucket: &'a str },
+    ListObjectVersions { bucket: &'a str },
+    ListObjects { bucket: &'a str },
+    DeleteObjects { bucket: &'a str },
+    ListMultipartUploads { bucket: &'a str },
+    PutObject { bucket: &'a str, key: &'a str },
+    GetObject { bucket: &'a str, key: &'a str },
+    HeadObject { bucket: &'a str, key: &'a str },
+    DeleteObject { bucket: &'a str, key: &'a str },
+    CreateMultipartUpload { bucket: &'a str, key: &'a str },
+    UploadPart { bucket: &'a str, key: &'a str },
+    CompleteMultipartUpload { bucket: &'a str, key: &'a str },
+    AbortMultipartUpload { bucket: &'a str, key: &'a str },
+    ListParts { bucket: &'a str, key: &'a str },
     NotImplemented,
 }
 
-/// Whether the request is a bucket versioning operation, or names an
-/// object version (`versionId`). A catalogue without bucket versioning
-/// answers it `NotImplemented`.
 pub(crate) fn uses_versioning(route: &Route<'_>, raw_target: &str) -> bool {
     match route {
         Route::BucketVersioning { .. } | Route::ListObjectVersions { .. } => true,
@@ -132,7 +68,6 @@ pub(crate) fn uses_versioning(route: &Route<'_>, raw_target: &str) -> bool {
 }
 
 impl Route<'_> {
-    /// The operation's S3 name, as the request log line gives it.
     pub fn name(&self) -> &'static str {
         match self {
             Route::Admin { .. } => "Admin",
@@ -219,7 +154,6 @@ fn decode_name(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decoded query parameter names; `None` if any name is malformed.
 pub(crate) fn query_names(query: &str) -> Option<Vec<Vec<u8>>> {
     query
         .split('&')
@@ -251,8 +185,6 @@ fn unsupported_route(target: &str, versioning_disabled: bool) -> &'static str {
     }
 }
 
-/// Whether a listing target asks for V2 as the listing handler reads it:
-/// exactly one `list-type`, equal to `2`, both percent-decoded.
 pub fn lists_v2(raw_target: &str) -> bool {
     let query = raw_target.split_once('?').map_or("", |(_, q)| q);
     let mut values = query.split('&').filter(|p| !p.is_empty()).filter_map(|p| {
@@ -262,7 +194,6 @@ pub fn lists_v2(raw_target: &str) -> bool {
     matches!((values.next(), values.next()), (Some(Some(v)), None) if v.as_slice() == b"2")
 }
 
-/// Classifies an origin-form target (`/path?query`).
 pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     if path == "/_admin" || path.starts_with("/_admin/") {
@@ -289,7 +220,6 @@ pub fn classify<'a>(method: &Method, raw_target: &'a str) -> Route<'a> {
     };
 
     if bucket.is_empty() {
-        // Only the bare service root is ListBuckets; `//k` is not.
         return match (method, sub.as_slice(), path.is_empty()) {
             (Method::Get, [], true) => Route::ListBuckets,
             _ => Route::NotImplemented,
@@ -350,7 +280,6 @@ where
     K: Kek,
     T: Clock,
 {
-    /// Entry point for every fetch: S3 and `/_admin`.
     pub async fn handle(self: Rc<Self>, req: S3Request) -> S3Response
     where
         Self: 'static,
@@ -359,7 +288,6 @@ where
             .await
     }
 
-    /// As `handle`, with redacted failure diagnostics for the request datapoint.
     pub async fn handle_observed(
         self: Rc<Self>,
         req: S3Request,
@@ -372,8 +300,6 @@ where
             .await
     }
 
-    /// As `handle_observed`, with a request-scoped background scheduler
-    /// for best-effort cache hit flushes. Never awaited by the response.
     pub async fn handle_observed_with_hit_flush(
         self: Rc<Self>,
         req: S3Request,
@@ -385,7 +311,6 @@ where
     {
         if self.cfg.hot_ctl.mode != crate::config::HotCtlMode::Fixed {
             if let Some(spawner) = &hit_flush {
-                // A busy isolate need not see another hit to flush old hits.
                 get::record_hit(&self, spawner, 0);
             }
         }
@@ -494,9 +419,6 @@ where
             Route::AbortMultipartUpload { bucket, key } => {
                 multipart::abort(&self, req, observed, bucket, key).await
             }
-            // A host that is not this endpoint is the likelier cause
-            // (virtual-hosted style shifts the bucket out of the path), so
-            // it is named first, as on the routes that parse a target.
             Route::NotImplemented | Route::BucketCors { .. } => req
                 .headers
                 .iter()
@@ -657,7 +579,6 @@ mod tests {
                     key: "k",
                 },
             ),
-            // Outside the slice: never silently the plain operation.
             (Get, "/b/k?acl", Route::NotImplemented),
             (
                 Get,
@@ -730,8 +651,6 @@ mod tests {
             ),
             (Post, "/b?delete", Route::DeleteObjects { bucket: "b" }),
             (Post, "/b/?%64elete", Route::DeleteObjects { bucket: "b" }),
-            // Each of the new shapes only under its own method and
-            // sub-resource set.
             (Put, "/b?delete", Route::NotImplemented),
             (Get, "/b?delete", Route::NotImplemented),
             (Post, "/b/k?delete", Route::NotImplemented),
@@ -759,11 +678,9 @@ mod tests {
             (Get, "/b/k?location", Route::NotImplemented),
             (Other("PATCH".into()), "/b/k", Route::NotImplemented),
             (Get, "b/k", Route::NotImplemented),
-            // Only `/` is the service root.
             (Get, "//k", Route::NotImplemented),
             (Get, "//", Route::NotImplemented),
             (Get, "/?x-id=ListBuckets", Route::ListBuckets),
-            // Sub-resource names compare decoded and exactly.
             (
                 Post,
                 "/b/k?%75ploads",

@@ -51,8 +51,6 @@ pub fn choose<'a>(
             let mut h = Sha256::new();
             h.update(seed.as_bytes());
             h.update(o.generation_id.as_bytes());
-            // Use the smallest qualifying multipart object to bound the
-            // drill's download while still testing the required size bin.
             (
                 if i == 2 { o.size } else { 0 },
                 <[u8; 32]>::from(h.finalize()),
@@ -76,8 +74,6 @@ pub struct SampleRecords {
     pub deleted: bool,
 }
 
-/// Include selected article plans, historical generations/tombstones for
-/// their keys, and one tombstoned key with a prior record when present.
 pub fn records(
     entries: &[Entry],
     objects: &[&Object],
@@ -186,8 +182,6 @@ pub fn records(
     })
 }
 
-/// Translate independent evidence identities to generation IDs using a
-/// bucket/key/size join plus an equal source MD5 in the authenticated index.
 fn match_candidates(entries: &[Entry], evidence: &[Evidence]) -> BTreeMap<String, i64> {
     let names: BTreeMap<_, _> = entries
         .iter()
@@ -517,8 +511,6 @@ mod tests {
             &["m/art/extent".into(), "m/x/t_1/art/extent".into()],
         );
         let projected = projection.apply(entries.clone()).unwrap();
-        // Both archived record names remain, but the sample's extent is an
-        // exact copy of the full index plan, not re-selected from the pack.
         assert_eq!(projected[0], entries[0]);
         assert!(projected
             .iter()
@@ -680,5 +672,44 @@ mod tests {
         assert_eq!(timeline_case(90, 2, Some(100)).len(), 1);
         assert!(timeline_case(90, 2, Some(101)).is_empty());
         assert!(timeline_case(90, 2, None).is_empty());
+    }
+
+    #[test]
+    fn evidence_matches_only_the_generation_with_its_md5() {
+        let object = |generation: &str, md5: u8| {
+            Entry::Object(Object {
+                bucket_id: "bucket".into(),
+                generation_id: generation.into(),
+                key: "k".into(),
+                size: 1,
+                etag: "etag".into(),
+                content_type: None,
+                headers: BTreeMap::new(),
+                checksum: None,
+                user_meta: BTreeMap::new(),
+                source_md5: Some(serde_bytes::ByteBuf::from(vec![md5; 16])),
+                extents: vec![],
+            })
+        };
+        let entries = vec![
+            Entry::Bucket(velmora_kit::Bucket {
+                id: "bucket".into(),
+                name: "name".into(),
+                bdk_wrapped: vec![0; 73],
+                kek_version: 1,
+            }),
+            object("earlier", 1),
+            object("later", 2),
+        ];
+        let evidence = [Evidence {
+            bucket_name: "name".into(),
+            key: "k".into(),
+            size: 1,
+            md5: vec![2; 16],
+            evidence_at: 100,
+            source: EvidenceSource::Run48Released,
+        }];
+        let matched: Vec<_> = match_candidates(&entries, &evidence).into_keys().collect();
+        assert_eq!(matched, ["later"]);
     }
 }

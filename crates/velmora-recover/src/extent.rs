@@ -37,7 +37,6 @@ pub struct Extent {
     pub plain_md5: [u8; 16],
     pub plain_sha256: [u8; 32],
     pub cipher_sha256: [u8; 32],
-    /// Empty if and only if the authenticated kit has no usable plan.
     pub articles: Vec<Article>,
     pub parity: Option<Parity>,
 }
@@ -93,7 +92,6 @@ pub trait BodySource {
         message_id: &str,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, FetchError>>;
 
-    /// Called after a failed retrieval or a rejected candidate.
     fn rejected(&mut self) {}
 
     fn candidate(

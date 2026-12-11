@@ -66,19 +66,14 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
-/// Permit lifetime of a class; holders renew on a timer or before each
-/// call to the provider.
 const fn ttl_ms(class: PermitClass) -> i64 {
     class.permit_secs() as i64 * 1000
 }
 
-/// Slots of a pool that background jobs leave free for cold reads.
 fn read_reserve(max: u32) -> u32 {
     u32::from(max >= 2)
 }
 
-/// Inserts the missing slots `0..max_conns` of each provider. Existing
-/// slots, held or free, are left alone.
 pub(super) async fn seed_permits<S: Sql>(
     c: &SqlCatalog<S>,
     providers: &[ProviderConfig],
@@ -93,7 +88,6 @@ async fn seed<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig) -> Result<u64> {
     seed_slots(c, &p.id, SqlValue::Int(i64::from(p.max_conns))).await
 }
 
-/// Inserts the missing slots `0..conns` under `key`.
 async fn seed_slots<S: Sql>(c: &SqlCatalog<S>, key: &str, conns: SqlValue) -> Result<u64> {
     c.sql
         .exec(
@@ -103,13 +97,8 @@ async fn seed_slots<S: Sql>(c: &SqlCatalog<S>, key: &str, conns: SqlValue) -> Re
         .await
 }
 
-/// The least time between two rollout steps one catalogue runs because
-/// an acquire found nothing.
 pub(super) const NUDGE_EVERY_MS: i64 = 30_000;
 
-/// The rollout step of the permit gates ([`crate::gate`]): reads which
-/// gates hold slot rows and lets the gate client tell each one whether
-/// it is in charge. Without a gate there is nothing to do.
 pub(super) async fn sweep_gates<S: Sql>(
     c: &SqlCatalog<S>,
     gate: Option<&dyn PermitGate>,
@@ -124,7 +113,6 @@ pub(super) async fn sweep_gates<S: Sql>(
     let mut seized_by = Vec::with_capacity(rows.len());
     for row in rows {
         let holder = Cols::new(row).text()?;
-        // A retired gate that has not freed its rows yet is told again.
         let name = holder
             .strip_prefix(GATE_HOLDER_PREFIX)
             .or_else(|| holder.strip_prefix(GATE_IDLE_PREFIX));
@@ -176,17 +164,6 @@ macro_rules! take_slot {
     };
 }
 
-/// Takes a free or expired slot below the caller's limit: all
-/// `max_conns` slots for a read, and for a background job
-/// [`ProviderConfig::background_conns`]. A provider in a pool also needs
-/// room under `pool_max_conns`, counted over every account of the pool
-/// with a reserve of its own. `None` = no connection may be opened.
-///
-/// `holder` names the caller's invocation. On a provider with `max_ips`
-/// a holder that has no live slot there yet is refused while `max_ips`
-/// holders do. A background job that has no live background slot there
-/// yet is also refused while [`ProviderConfig::background_ips`] holders
-/// have one.
 pub(super) async fn acquire_permit<S: Sql>(
     c: &SqlCatalog<S>,
     p: &ProviderConfig,
@@ -202,7 +179,6 @@ pub(super) async fn acquire_permit<S: Sql>(
         PermitClass::Read | PermitClass::Drill => p.max_conns,
         PermitClass::Background => p.background_conns(),
     };
-    // The pool keeps a read reserve of its own, like each provider.
     let (pool, pool_limit) = match (&p.pool, p.pool_max_conns) {
         (Some(pool), Some(max)) if background => (text(pool), max - read_reserve(max)),
         (Some(pool), Some(max)) => (text(pool), max),
@@ -224,13 +200,10 @@ pub(super) async fn acquire_permit<S: Sql>(
         SqlValue::Int(i64::from(background)),
         opt(p.background_ips()),
     ];
-    // Reads fill from the top, so they use the reserved slot first and
-    // leave the shared ones to background jobs.
     let sql = match class {
         PermitClass::Read | PermitClass::Drill => c.sql.dialect().pick(TAKE_DESC, TAKE_DESC_PG),
         PermitClass::Background => c.sql.dialect().pick(TAKE_ASC, TAKE_ASC_PG),
     };
-    // A second try only when this call had to create the provider's slots.
     for attempt in 0..2 {
         let rows = c.sql.query(sql, &params).await?;
         if let Some(row) = rows.into_iter().next() {
@@ -274,7 +247,6 @@ async fn acquire_drill<S: Sql>(
         conns.clone(),
         ms(now),
     ];
-    // A second try only when this call had to create the slots.
     for attempt in 0..2 {
         let rows = c.sql.query(ACQUIRE_DRILL, &params).await?;
         if let Some(row) = rows.into_iter().next() {
@@ -293,16 +265,11 @@ async fn acquire_drill<S: Sql>(
     Ok(None)
 }
 
-/// Frees every slot of `p` that expired before `now`, so that no late
-/// renewal can extend it (see the module docs). Free slots are not
-/// written again.
 async fn free_expired<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig, now: UnixMs) -> Result<()> {
     c.sql.exec(REAP_EXPIRED, &[text(&p.id), ms(now)]).await?;
     Ok(())
 }
 
-/// The name a permit's slot is kept under: the provider's id, or for a
-/// drill slot what [`ProviderConfig::drill_key`] makes of it.
 fn slot_key(p: &Permit) -> SqlValue {
     match p.class {
         PermitClass::Drill => {
@@ -331,9 +298,6 @@ pub(super) async fn renew_permit<S: Sql>(
     Ok(c.sql.exec(sql, &params).await? > 0)
 }
 
-/// The renewal of one permit as a statement, for batches. The slot is
-/// extended by the lifetime of the class it was taken for, which the row
-/// records: a read cannot renew itself into the long lifetime of a job.
 pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {
     let mut params = permit_params(p)?;
     params.extend([
@@ -344,7 +308,6 @@ pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt
     Ok((RENEW_PERMIT, params))
 }
 
-/// Frees the slot if this permit still owns it; otherwise does nothing.
 pub(super) async fn release_permit<S: Sql>(c: &SqlCatalog<S>, p: &Permit) -> Result<()> {
     c.sql.exec(RELEASE_PERMIT, &permit_params(p)?).await?;
     Ok(())
@@ -381,7 +344,6 @@ const TAKE_DESC: &str = take_slot!("DESC", "?6", "?8");
 const TAKE_ASC_PG: &str = take_slot!("ASC", "?6::text", "?8::bigint");
 const TAKE_DESC_PG: &str = take_slot!("DESC", "?6::text", "?8::bigint");
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);
@@ -425,15 +387,14 @@ mod postgres_tests {
 
     #[tokio::test]
     async fn permit_quotas_match_sqlite_and_postgres() {
-        // provider, holder, pool, IP limit, background, expected free slot
         let cases = [
             ("p", "job1", Some("pool"), Some(2_i64), 1_i64, Some(0_i64)),
-            ("q", "job2", Some("pool"), Some(2), 1, None), // Pool spans providers.
-            ("p", "job2", None, Some(2), 1, None),         // Background IP reserve.
-            ("p", "job1", None, Some(2), 1, Some(1)),      // Same job adds no IP.
-            ("p", "reader", None, Some(2), 0, Some(3)),    // Read reserve.
-            ("p", "other-reader", None, Some(2), 0, None), // Slot 2 free, IP cap full.
-            ("q", "unlimited", None, None, 0, Some(3)),    // Both limits NULL.
+            ("q", "job2", Some("pool"), Some(2), 1, None),
+            ("p", "job2", None, Some(2), 1, None),
+            ("p", "job1", None, Some(2), 1, Some(1)),
+            ("p", "reader", None, Some(2), 0, Some(3)),
+            ("p", "other-reader", None, Some(2), 0, None),
+            ("q", "unlimited", None, None, 0, Some(3)),
         ];
         let sqlite = RusqliteSql::with_schema_unarmed().unwrap();
         sqlite.with_conn(|db| {
@@ -479,8 +440,6 @@ mod postgres_tests {
             assert_eq!(tx.execute(&seed, &[&provider, &4_i64]).await.unwrap(), 0);
         }
         use tokio_postgres::types::Type;
-        // Match the adapter's explicit INT8 and TEXT wire types, not
-        // PostgreSQL's inference for untyped integer or JSON literals.
         const T: Type = Type::TEXT;
         const I: Type = Type::INT8;
         let types = [T, T, I, I, I, T, I, I, I, I];

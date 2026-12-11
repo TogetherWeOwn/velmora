@@ -1,9 +1,3 @@
-//! Large GETs in sub-ranges (`velmora_bridge::fanout`): the front's
-//! response is the one a single invocation would give, each sub-request
-//! is admitted by its token alone, all sub-ranges come from the
-//! generation the front planned, and a failing sub-range fails the
-//! download instead of shortening it.
-
 mod service_support;
 
 use std::cell::{Cell, RefCell};
@@ -21,8 +15,6 @@ use velmora_bridge::testkit::TestKek;
 use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-fan";
-/// Extents of 256 bytes, sub-ranges of 1000: no sub-range boundary falls
-/// on an extent boundary.
 const SLICE: u64 = 256;
 const CHUNK: u64 = 1000;
 const SIZE: usize = 4000;
@@ -39,14 +31,10 @@ fn fan_rig(chunk: Option<u64>) -> Rig {
 type Before = Box<dyn Fn(u64)>;
 type Forge = Box<dyn Fn(&SubRequest) -> String>;
 
-/// What the test does to the service binding.
 #[derive(Default)]
 struct Faults {
-    /// Runs before sub-request `n` is sent (0-based, counting retries).
     before: RefCell<Option<Before>>,
-    /// Rewrites the token of every sub-request.
     forge: RefCell<Option<Forge>>,
-    /// Extra headers on every sub-request.
     headers: RefCell<Vec<(String, String)>>,
     transport: bool,
     wrong_length: bool,
@@ -54,8 +42,6 @@ struct Faults {
     no_retry: bool,
 }
 
-/// The service binding and the client's stream, in memory: a sub-request
-/// is handled by the same bridge, and a piped body is appended to `out`.
 struct Loopback<'a> {
     rig: &'a Rig,
     faults: Faults,
@@ -150,7 +136,6 @@ impl SubPipe for Loopback<'_> {
         })
     }
 
-    /// As the runtime does it: the body must run to its declared length.
     async fn pipe(&self, (body, length): Self::Body) -> std::result::Result<(), FanoutError> {
         let wait = self.first_write.take();
         if let Some(wait) = wait {
@@ -199,7 +184,6 @@ impl SubPipe for Loopback<'_> {
     }
 }
 
-/// The front's answer to a signed GET: status, headers and the body plan.
 async fn front(rig: &Rig, signer: &Signer, key: &str, headers: &[(&str, &str)]) -> S3Response {
     let req = signer.sign(
         rig.now(),
@@ -219,7 +203,6 @@ fn fanout_of(resp: S3Response) -> (u16, Vec<(String, String)>, Fanout) {
     }
 }
 
-/// Drives a planned body to its end through `pipe`.
 async fn drive(fan: &Fanout, pipe: &Loopback<'_>) -> std::result::Result<(), FanoutError> {
     let first = fan
         .open_first(pipe, || S3Response::error(500, "InternalError", "x"))
@@ -278,8 +261,6 @@ async fn full_get_is_served_in_sub_ranges_with_the_same_headers() {
         ]
     );
 
-    // The same object from a bridge that serves it in one invocation:
-    // the same status and headers.
     let (plain, _, plain_signer, _) = seeded(None).await;
     let one = front(&plain, &plain_signer, "big", &[]).await;
     assert!(matches!(one.body, RespBody::Stream(_)));
@@ -397,7 +378,6 @@ async fn frozen_warm_get_fans_out_and_returns_the_full_body() {
 async fn frozen_parent_refuses_a_cold_extent_in_the_last_subrange() {
     let (rig, signer, _, extents) = frozen_fixture(CHUNK).await;
     let id = &extents.last().unwrap().id;
-    // Inject eviction out of band; the bridge's stores still refuse writes.
     rig.bridge
         .cache
         .inner
@@ -414,8 +394,6 @@ async fn frozen_parent_refuses_a_cold_extent_in_the_last_subrange() {
     assert_no_frozen_writes(&rig);
 }
 
-/// The frozen preflight answers the same 503 for a piece it cannot find
-/// and for one whose heads failed; the log names which.
 #[tokio::test]
 async fn frozen_preflight_logs_a_missing_extent_and_a_failed_head_apart() {
     for fail_head in [false, true] {
@@ -428,9 +406,6 @@ async fn frozen_preflight_logs_a_missing_extent_and_a_failed_head_apart() {
             .await
             .unwrap();
         if fail_head {
-            // The one safety head of the preflight (the only piece the
-            // cache lacks) fails. The wire counts the catalogue's calls
-            // too: two come before it.
             rig.bridge.safety.trip.arm(2, Trip::Fail);
         } else {
             rig.bridge
@@ -453,9 +428,6 @@ async fn frozen_preflight_logs_a_missing_extent_and_a_failed_head_apart() {
         let resp = Rc::clone(&rig.bridge)
             .handle_observed(req.into_request(), &mut get)
             .await;
-        // One read of the key, bucket, grant and generation, the extents
-        // of the whole range (more than the read brings along), then the
-        // head.
         assert_eq!(rig.bridge.safety.trip.calls() - calls, 3);
         assert_frozen_refusal(resp);
         assert_eq!(
@@ -475,8 +447,6 @@ async fn frozen_child_uses_safety_or_refuses_without_writes_after_parent_preflig
     for (chunk, evict) in [(SLICE, 0), (CHUNK, 2)] {
         let (rig, signer, data, extents) = frozen_fixture(chunk).await;
         let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
-        // R2 lifecycle expiry or an out-of-band delete can race the
-        // parent's HEAD and the child's read, even while SQL is frozen.
         let id = &extents[evict].id;
         rig.bridge
             .cache
@@ -511,8 +481,6 @@ async fn frozen_parent_refuses_an_over_budget_plan_before_probing() {
     let (bucket, signer) = rig.standard(BUCKET).await;
     let data = pattern(7, MAX_SUBRANGES as usize);
     rig.put(&signer, BUCKET, "big", &data).await.expect(200);
-    // 8,192 children + 1,024 retries + 512 HEADs does not fit in the
-    // front's 9,500 subrequests reserved for the download.
     assert_eq!(warm_and_freeze(&rig, &bucket).await.len(), 512);
     let cache_calls = rig.bridge.cache.trip.calls();
     assert_frozen_refusal(front(&rig, &signer, "big", &[]).await);
@@ -523,9 +491,6 @@ async fn frozen_parent_refuses_an_over_budget_plan_before_probing() {
 #[tokio::test]
 async fn frozen_parent_refuses_when_only_a_child_exceeds_its_budget() {
     const EXTENT_BYTES: u64 = 16;
-    // Up to two HEADs and four GETs per extent (cache, safety and
-    // a possible re-read). 1,583 aligned extents fit; a one-byte
-    // shift touches 1,584, so that child could need 9,504 calls.
     const CHILD_BYTES: u64 = 1_583 * EXTENT_BYTES;
     let mut rig = fan_rig(Some(CHILD_BYTES));
     let cfg = &mut Rc::get_mut(&mut rig.bridge).unwrap().cfg;
@@ -534,7 +499,6 @@ async fn frozen_parent_refuses_when_only_a_child_exceeds_its_budget() {
     let (bucket, signer) = rig.standard(BUCKET).await;
     let data = pattern(7, (CHILD_BYTES + 2 * EXTENT_BYTES) as usize);
     rig.put(&signer, BUCKET, "big", &data).await.expect(200);
-    // The front's 3,170 HEADs, two children and 1,024 retries fit.
     let count = warm_and_freeze(&rig, &bucket).await.len();
     assert_eq!(count, 1_585);
     let cache_calls = rig.bridge.cache.trip.calls();
@@ -542,7 +506,6 @@ async fn frozen_parent_refuses_when_only_a_child_exceeds_its_budget() {
     assert_eq!(rig.bridge.cache.trip.calls(), cache_calls);
     assert_no_frozen_writes(&rig);
 
-    // The same extents fit when the range starts on a child boundary.
     let (status, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
     assert_eq!(status, 200);
     assert_eq!(fan.count(), 2);
@@ -556,9 +519,6 @@ async fn frozen_parent_refuses_a_huge_range_before_looking_up_extents() {
         .await
         .expect(200);
     let (generation, _) = rig.live(&bucket, "big").await.unwrap();
-    // A 1 TiB object would need at least 65,536 full 16 MiB extents.
-    // Only the generation metadata is needed to refuse it; do not
-    // allocate that many fixtures or give the catalogue that query.
     let sql = &rig.bridge.catalog.sql;
     sql.inner
         .fixture_exec(
@@ -573,8 +533,6 @@ async fn frozen_parent_refuses_a_huge_range_before_looking_up_extents() {
     sql.frozen.set(true);
     rig.bridge.cache.frozen.set(true);
     rig.bridge.safety.frozen.set(true);
-    // Both backends count calls at the fixture boundary. The freeze checks
-    // reject writes before this counter, and the test asserts none were tried.
     let before = sql.trip.calls();
     rig.head(&signer, BUCKET, "big").await.expect(200);
     let metadata_queries = sql.trip.calls() - before;
@@ -621,7 +579,6 @@ async fn frozen_parent_accepts_safety_and_checks_only_requested_extents() {
 #[tokio::test]
 async fn ranged_get_spans_sub_ranges_and_keeps_its_206() {
     let (rig, _, signer, data) = seeded(Some(CHUNK)).await;
-    // 3,499 bytes from 301: three full sub-ranges and one of 499.
     let (status, headers, fan) =
         fanout_of(front(&rig, &signer, "big", &[("range", "bytes=301-3799")]).await);
     assert_eq!(status, 206);
@@ -642,7 +599,6 @@ async fn ranged_get_spans_sub_ranges_and_keeps_its_206() {
         [(301, 1000), (1301, 1000), (2301, 1000), (3301, 499)]
     );
 
-    // A suffix range of exactly one sub-range more one byte.
     let (_, headers, fan) =
         fanout_of(front(&rig, &signer, "big", &[("range", "bytes=-1001")]).await);
     assert_eq!(
@@ -674,8 +630,6 @@ async fn a_body_of_one_sub_range_or_less_is_served_by_the_front() {
         assert_eq!(got.body, want, "{range}");
         assert_eq!(got.stream_error, None);
     }
-    // HEAD never has a body to split, and a failed condition is answered
-    // by the front.
     let head = rig.head(&signer, BUCKET, "big").await;
     head.expect(200);
     assert_eq!(head.header("content-length"), Some("4000"));
@@ -689,23 +643,19 @@ async fn a_body_of_one_sub_range_or_less_is_served_by_the_front() {
 fn sub_range_arithmetic_at_the_boundaries() {
     let mint: Rc<dyn Fn(u64, u64) -> Option<String>> = Rc::new(|_, _| Some("t".into()));
     let fan = |start, len, chunk| Fanout::new(start, len, chunk, Rc::clone(&mint));
-    // Not above one sub-range: not split.
     assert!(fan(0, 10, 10).is_none());
     assert!(fan(0, 9, 10).is_none());
     assert!(fan(0, 0, 10).is_none());
     assert!(fan(0, 11, 0).is_none());
-    // One byte more than a sub-range.
     let f = fan(5, 11, 10).unwrap();
     assert_eq!(f.count(), 2);
     assert_eq!(
         (f.span(0), f.span(1), f.span(2)),
         (Some((5, 10)), Some((15, 1)), None)
     );
-    // An exact multiple: no empty tail.
     let f = fan(0, 30, 10).unwrap();
     assert_eq!(f.count(), 3);
     assert_eq!((f.span(2), f.span(3)), (Some((20, 10)), None));
-    // The spans tile the range exactly, whatever the sizes.
     for (start, len, chunk) in [
         (0u64, 4000u64, 1000u64),
         (301, 3499, 1000),
@@ -723,8 +673,6 @@ fn sub_range_arithmetic_at_the_boundaries() {
         assert_eq!(f.span(f.count()), None);
         assert_eq!(f.span(u64::MAX), None);
     }
-    // 5 TiB at 1 GiB is 5,120 sub-ranges; the most one GET may have is a
-    // bound, and a range that would need more is refused whole.
     assert_eq!(fan(0, 5 << 40, 1 << 30).unwrap().count(), 5120);
     assert!(fan(0, MAX_SUBRANGES * 10, 10).is_some());
     assert!(fan(0, MAX_SUBRANGES * 10 + 1, 10).is_none());
@@ -738,7 +686,6 @@ async fn a_range_with_too_many_sub_ranges_is_refused_whole() {
     rig.put(&signer, BUCKET, "big", &pattern(1, SIZE))
         .await
         .expect(200);
-    // 4,000 one-byte sub-ranges are fine; the bound is on their number.
     assert!(matches!(
         front(&rig, &signer, "big", &[]).await.body,
         RespBody::Fanout(_)
@@ -750,8 +697,6 @@ async fn a_range_with_too_many_sub_ranges_is_refused_whole() {
 async fn a_failing_sub_range_aborts_the_download() {
     let (rig, bucket, signer, data) = seeded(Some(CHUNK)).await;
     let extents = rig.live(&bucket, "big").await.unwrap().1;
-    // The extent at 2,304..2,560 lies in the third sub-range: lost from
-    // both stores, with no provider to read it from.
     let lost = &extents[9];
     assert_eq!(lost.plain_offset, Some(2304));
     assert!(rig.bridge.safety.lose(&lost.id.safety_key()));
@@ -760,12 +705,8 @@ async fn a_failing_sub_range_aborts_the_download() {
     let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
     let pipe = Loopback::new(&rig);
     let err = drive(&fan, &pipe).await.unwrap_err();
-    // The third sub-range began (its first extent was readable) and
-    // broke while it was piped.
     assert_eq!(err, FanoutError::Pipe);
     assert!(pipe.aborted.get() && !pipe.closed.get());
-    // What was sent is a true prefix. At most one later sub-range could
-    // have been opened while the failing body was being sent.
     let out = pipe.out.borrow();
     assert!(out.len() < data.len() && data.starts_with(&out));
     assert!((3..=4).contains(&pipe.sent.borrow().len()));
@@ -775,8 +716,6 @@ async fn a_failing_sub_range_aborts_the_download() {
 async fn a_sub_range_that_cannot_start_is_retried_then_aborts() {
     let (rig, bucket, signer, _) = seeded(Some(CHUNK)).await;
     let extents = rig.live(&bucket, "big").await.unwrap().1;
-    // From byte 24 the second sub-range begins at 1,024, the first byte
-    // of the fifth extent: that sub-request is a 503 before any byte.
     let lost = &extents[4];
     assert_eq!(lost.plain_offset, Some(1024));
     assert!(rig.bridge.safety.lose(&lost.id.safety_key()));
@@ -785,14 +724,12 @@ async fn a_sub_range_that_cannot_start_is_retried_then_aborts() {
     let err = drive(&fan, &pipe).await.unwrap_err();
     assert_eq!(err, FanoutError::Status(503));
     assert!(pipe.aborted.get() && !pipe.closed.get());
-    // Sub-range 0 once, sub-range 1 three times, each with its own token.
     let sent = pipe.sent.borrow();
     assert_eq!(
         sent.iter().map(|s| s.index).collect::<Vec<_>>(),
         [0, 1, 1, 1]
     );
     assert_eq!(*pipe.slept.borrow(), [500, 2000]);
-    // No refusal is left unread: each of the three was cancelled.
     assert_eq!(pipe.discarded.get(), 3);
 }
 
@@ -823,7 +760,6 @@ async fn a_transient_refusal_is_retried_and_the_download_completes() {
     assert!(rig.bridge.safety.lose(&key));
     let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[("range", "bytes=24-")]).await);
     let pipe = Loopback::new(&rig);
-    // Back in the cache before the third request (the first retry).
     let bridge = Rc::clone(&rig.bridge);
     let (cache_key, bucket_id, extent) = (
         extents[4].id.cache_key(),
@@ -860,8 +796,6 @@ async fn an_unreadable_first_sub_range_is_an_error_response() {
     else {
         panic!("the first sub-range cannot be read");
     };
-    // The 503 a GET in one invocation gives for it, with its document,
-    // at once: the first sub-range is asked for one time.
     assert_eq!(resp.status, 503);
     assert_eq!(pipe.sent.borrow().len(), 1);
     assert!(pipe.slept.borrow().is_empty());
@@ -874,8 +808,6 @@ async fn an_unreadable_first_sub_range_is_an_error_response() {
         .contains("<Code>ServiceUnavailable</Code>"));
     assert!(pipe.out.borrow().is_empty());
 
-    // A refused token on the first sub-range is the front's 500, never
-    // the sub-request's 403.
     let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
     let pipe = Loopback::new(&rig);
     *pipe.faults.forge.borrow_mut() = Some(Box::new(|_| "v1.1.1.0.1.b.g.00".into()));
@@ -938,7 +870,6 @@ async fn first_subrange_500s_carry_distinct_stages_without_changing_the_xml() {
         let Err(resp) = fan.open_first_observed(&pipe, fallback, &mut get).await else {
             panic!("the first subrange must fail: {failure}");
         };
-        // The request log line names the cause, the status included.
         assert_eq!(get.log_fields(), fields, "{failure}");
         let point = request_point(
             &Request {
@@ -977,9 +908,6 @@ async fn every_sub_range_comes_from_the_generation_the_front_planned() {
         .await
         .unwrap();
 
-    // With the download under way (the first sub-range is open, no other
-    // has been asked for) the key is overwritten with other bytes of the
-    // same length.
     let new = pattern(99, SIZE);
     rig.bridge.clock.advance_ms(5);
     rig.put(&signer, BUCKET, "big", &new).await.expect(200);
@@ -988,7 +916,6 @@ async fn every_sub_range_comes_from_the_generation_the_front_planned() {
 
     fan.pump(&pipe, first).await.unwrap();
     assert!(pipe.sent.borrow().len() > 2);
-    // Every byte is the old object's: no sub-range saw the new one.
     assert_eq!(*pipe.out.borrow(), old);
     let now = rig.now();
     for sub in pipe.sent.borrow().iter() {
@@ -997,14 +924,12 @@ async fn every_sub_range_comes_from_the_generation_the_front_planned() {
         assert_eq!(grant.bucket, bucket.id);
         assert_eq!((grant.start, grant.len), (sub.start, sub.len));
     }
-    // A GET planned now is pinned to the new one.
     let (_, _, fan) = fanout_of(front(&rig, &signer, "big", &[]).await);
     let pipe = Loopback::new(&rig);
     drive(&fan, &pipe).await.unwrap();
     assert_eq!(*pipe.out.borrow(), new);
 }
 
-/// Sends one sub-request with exactly these headers.
 async fn sub(rig: &Rig, method: Method, target: &str, headers: &[(&str, &str)]) -> Resp {
     let req = S3Request {
         method,
@@ -1015,7 +940,6 @@ async fn sub(rig: &Rig, method: Method, target: &str, headers: &[(&str, &str)]) 
             .collect(),
         body: Body::Empty,
     };
-    // Through the front of every fetch, as the Worker calls it.
     let resp = ingress::front(req, &rig.bridge.cfg, true, |req| {
         Rc::clone(&rig.bridge).handle(req)
     })
@@ -1107,8 +1031,6 @@ fn grant_refusal_point(
     status: u16,
     observed: GetObservation,
 ) -> velmora_bridge::metrics::Point {
-    // Refused requests are not classified as admitted sub-requests by
-    // the Worker. Keep that route, the size class and the blob count.
     request_point(
         &Request {
             method,
@@ -1309,7 +1231,6 @@ async fn a_forged_sub_request_is_refused() {
     let good = grant_for(&bucket, &generation, 100, 300, now);
     let token = good.seal(kek).unwrap();
 
-    // The real thing: exactly the granted bytes.
     let ok = sub(
         &rig,
         Method::Get,
@@ -1333,7 +1254,6 @@ async fn a_forged_sub_request_is_refused() {
         );
     };
 
-    // No token; an empty one; garbage.
     denied(
         sub(&rig, Method::Get, INTERNAL_TARGET, &[]).await,
         "no token",
@@ -1344,7 +1264,6 @@ async fn a_forged_sub_request_is_refused() {
             bad,
         );
     }
-    // A valid S3 signature is no authority here.
     let signed = signer.sign(now, Method::Get, INTERNAL_TARGET, &[], &[], Vec::new());
     let headers: Vec<(&str, &str)> = signed
         .headers
@@ -1355,7 +1274,6 @@ async fn a_forged_sub_request_is_refused() {
         sub(&rig, Method::Get, INTERNAL_TARGET, &headers).await,
         "sigv4 only",
     );
-    // The admin bearer neither.
     denied(
         sub(
             &rig,
@@ -1370,7 +1288,6 @@ async fn a_forged_sub_request_is_refused() {
         "admin bearer",
     );
 
-    // Each field changed under the same tag.
     let fields: Vec<&str> = token.split('.').collect();
     assert_eq!(fields.len(), 8);
     let other_generation = GenerationId::mint(now, [9; 8]);
@@ -1399,7 +1316,6 @@ async fn a_forged_sub_request_is_refused() {
             &format!("field {at}"),
         );
     }
-    // One bit of the tag; a non-canonical number; a ninth field.
     let mut flipped = token.clone().into_bytes();
     let last = flipped.len() - 1;
     flipped[last] = if flipped[last] == b'0' { b'1' } else { b'0' };
@@ -1422,8 +1338,6 @@ async fn a_forged_sub_request_is_refused() {
         Err(Refused::Malformed)
     );
 
-    // A tag under another key: a KEK the ring does not hold, and one it
-    // holds under another version.
     let foreign = TestKek::with_versions(1, &[(1, [0x22; 32])]);
     let foreign_token = good.seal(&foreign).unwrap();
     assert_eq!(Grant::open(kek, &foreign_token, now), Err(Refused::BadTag));
@@ -1443,8 +1357,6 @@ async fn a_forged_sub_request_is_refused() {
         Err(Refused::UnknownKey)
     );
 
-    // Two tokens; another method; a request that came through the edge,
-    // valid token and all.
     denied(
         sub(
             &rig,
@@ -1479,7 +1391,6 @@ async fn a_forged_sub_request_is_refused() {
         );
     }
 
-    // Expired: good until the last millisecond, then never again.
     rig.bridge.clock.advance_ms(TOKEN_TTL_MS - 1);
     sub(
         &rig,
@@ -1507,7 +1418,6 @@ async fn a_forged_sub_request_is_refused() {
         "expired",
     );
 
-    // The token is not an S3 credential for anything else.
     let fresh = grant_for(&bucket, &generation, 0, 10, rig.now())
         .seal(kek)
         .unwrap();
@@ -1528,8 +1438,6 @@ async fn a_grant_outside_its_generation_is_not_served() {
     let generation = rig.live(&bucket, "big").await.unwrap().0.id;
     let kek = &rig.bridge.kek;
     let now = rig.now();
-    // Sealed grants that the front would never mint: past the end, an
-    // unknown generation, a generation of another bucket.
     let past = grant_for(&bucket, &generation, 3990, 11, now)
         .seal(kek)
         .unwrap();
@@ -1551,8 +1459,6 @@ async fn a_grant_outside_its_generation_is_not_served() {
         assert_eq!(resp.status, 500);
         assert_eq!(resp.code(), "InternalError");
     }
-    // A grant cannot be sealed for nothing, for an overflowing range or
-    // with an id that would not survive the token's framing.
     assert!(grant_for(&bucket, &generation, 0, 0, now)
         .seal(kek)
         .is_none());
@@ -1586,7 +1492,6 @@ async fn extents_in_returns_the_run_that_holds_the_range() {
             .unwrap();
         assert_eq!(got, all[want], "{start}..{end}");
     }
-    // Nothing for an empty range at 0 or an unknown generation.
     assert!(catalog
         .extents_in(&generation.id, 0, 0)
         .await

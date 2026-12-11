@@ -436,8 +436,6 @@ mod tests {
         }
     }
 
-    // Use the framing layer directly so all invalid CBOR fixtures are
-    // nevertheless authenticated, without bypassing the reader's validation.
     fn read_raw(value: &Value) -> Result<Vec<Entry>, Error> {
         let key = Key(KekBytes::new([4; 32]));
         let mut output = MAGIC.to_vec();

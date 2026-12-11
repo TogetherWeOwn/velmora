@@ -33,26 +33,16 @@ use futures_util::stream;
 use crate::ingress::Sleeper;
 use crate::types::{ByteStream, RespBody, S3Response};
 
-/// The XML declaration a streamed document starts with.
 pub const XML_DECLARATION: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
-/// Time between two whitespace bytes of a streamed document.
 pub const KEEPALIVE_INTERVAL_MS: u32 = 5_000;
-/// How long [`settle_response`] waits for a document before it streams.
 pub const BUFFER_WINDOW_MS: u32 = 2_000;
-/// What is sent every [`KEEPALIVE_INTERVAL_MS`].
 pub const KEEPALIVE_BYTE: &[u8] = b"\n";
-/// Most time a streamed body waits for its document. Past it the body
-/// ends with the fallback document: work that neither ends nor is
-/// dropped (a call that is never answered) does not hold the client
-/// forever.
 pub const MAX_STREAM_MS: u32 = 600_000;
 
 enum State {
     Running,
     Done(Vec<u8>),
-    /// The work was dropped before it was done.
     Abandoned,
-    /// The document went to the body.
     Taken,
 }
 
@@ -61,8 +51,6 @@ struct Shared {
     waker: Option<Waker>,
 }
 
-/// Sets the state and wakes the body, outside the borrow: an executor
-/// that polls inside `wake` finds the cell free.
 fn set(shared: &RefCell<Shared>, state: State) {
     let waker = {
         let mut s = shared.borrow_mut();
@@ -74,7 +62,6 @@ fn set(shared: &RefCell<Shared>, state: State) {
     }
 }
 
-/// Marks the work done, or abandoned when it is dropped first.
 struct Finish(Rc<RefCell<Shared>>);
 
 impl Drop for Finish {
@@ -86,7 +73,6 @@ impl Drop for Finish {
     }
 }
 
-/// A document that is still being computed. See the module docs.
 pub struct Deferred {
     work: Option<LocalBoxFuture<'static, ()>>,
     shared: Rc<RefCell<Shared>>,
@@ -94,9 +80,6 @@ pub struct Deferred {
 }
 
 impl Deferred {
-    /// `doc` resolves to the whole document without an XML declaration
-    /// (the bytes a buffered answer carries). `fallback` is the document
-    /// when `doc` is dropped before it is done; it must not need the work.
     pub fn new(
         doc: impl Future<Output = Vec<u8>> + 'static,
         fallback: impl FnOnce() -> Vec<u8> + 'static,
@@ -118,14 +101,10 @@ impl Deferred {
         }
     }
 
-    /// The work, once. Whoever takes it drives it to its end or drops it;
-    /// the body then only waits for it. `None` when it was taken before.
     pub fn take_work(&mut self) -> Option<LocalBoxFuture<'static, ()>> {
         self.work.take()
     }
 
-    /// The document once it is there; drives the work when it was not
-    /// taken.
     fn poll_doc(&mut self, cx: &mut Context<'_>) -> Poll<Vec<u8>> {
         if let Some(work) = &mut self.work {
             if work.poll_unpin(cx).is_ready() {
@@ -139,7 +118,6 @@ impl Deferred {
                 drop(s);
                 Poll::Ready(self.fallback())
             }
-            // Never polled again once the document was taken.
             State::Taken => Poll::Ready(Vec::new()),
             State::Running => {
                 s.state = State::Running;
@@ -149,13 +127,11 @@ impl Deferred {
         }
     }
 
-    /// The fallback document, once (the state is `Taken` after it).
     fn fallback(&mut self) -> Vec<u8> {
         self.shared.borrow_mut().state = State::Taken;
         self.fallback.take().map(|f| f()).unwrap_or_default()
     }
 
-    /// The document if it is done before `window` elapses, or `self`.
     pub async fn settle(
         mut self,
         mut window: LocalBoxFuture<'static, ()>,
@@ -170,14 +146,9 @@ impl Deferred {
         doc.ok_or(self)
     }
 
-    /// The streamed body: [`XML_DECLARATION`] at once, [`KEEPALIVE_BYTE`]
-    /// every `interval_ms` (slept with `sleeper`) while the document is
-    /// not done, then the document; the fallback document instead once
-    /// [`MAX_STREAM_MS`] worth of ticks have passed. Never yields an error.
     pub fn into_stream(self, sleeper: Sleeper, interval_ms: u32) -> ByteStream {
         enum Phase {
             Head(Deferred),
-            /// The ticks still allowed, and the next one.
             Wait(Deferred, u32, LocalBoxFuture<'static, ()>),
             End,
         }
@@ -201,8 +172,6 @@ impl Deferred {
                         .await;
                         match ready {
                             Some(doc) => Some((Ok(doc), Phase::End)),
-                            // Waited long enough: the keys are not known
-                            // to be deleted.
                             None if left <= 1 => Some((Ok(d.fallback()), Phase::End)),
                             None => {
                                 let tick = sleeper(interval_ms);

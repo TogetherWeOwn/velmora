@@ -104,7 +104,7 @@ def r2_class(action):
         return "b"
     if action in R2_FREE:
         return "free"
-    return "a"  # unknown: priced as Class A, conservatively
+    return "a"
 
 
 def gql(query, variables):
@@ -205,11 +205,10 @@ DLQ_Q = """query($a:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTa
  q: queueMessageOperationsAdaptiveGroups(limit:10000, filter:{datetime_geq:$s, datetime_lt:$e, actionType:"WriteMessage"}){
    sum{billableOperations} dimensions{queueId}}
 }}}"""
-DRAIN_SECS = 2700  # a post or verify message's last retry: 20 retries, up to 120 s apart, and slack
+DRAIN_SECS = 2700
 
 
 def dlq_writes(start, end, prefix):
-    """Messages dead-lettered from `start` until `end`: past the window, as the last retries drain."""
     names = queue_ids(prefix)
     acct = gql(DLQ_Q, {"s": start, "e": end})
     return sum(
@@ -233,7 +232,6 @@ def in_window(t, start, end):
 
 
 def replay_totals(ops_path, start, end, run_id=None):
-    """Bytes moved and customer requests in the window, from the replay receipt."""
     c = Counter()
     events = set()
     with open(ops_path) as f:
@@ -246,7 +244,6 @@ def replay_totals(ops_path, start, end, run_id=None):
                 c["untagged_rows"] += 1
             elif run_id is not None and row["run_id"] != run_id:
                 sys.exit("the request receipt contains an outcome from another run")
-            # Whole-run accounting: every scheduled request needs an outcome, sent or skipped.
             if "ev" in row:
                 if row["ev"] in events or row["ev"].partition(":")[0] != row["kind"]:
                     c["invalid_outcomes"] += 1
@@ -272,7 +269,6 @@ def replay_totals(ops_path, start, end, run_id=None):
     for ev in events:
         kind, _, n = ev.partition(":")
         per_kind[kind].add(int(n))
-    # Each kind's ids are 0..k-1 when every scheduled request of the run left an outcome.
     c["ids_contiguous"] = all(ns == set(range(len(ns))) for ns in per_kind.values())
     c["events_by_kind"] = {kind: len(ns) for kind, ns in per_kind.items()}
     return c
@@ -313,7 +309,6 @@ def ts(iso):
 
 
 def logical_bytes(ledger, start, end, run_id=None):
-    """Live replay bytes averaged over the window: each object's size times its lifetime inside it."""
     import sqlite3
 
     s, e = ts(start), ts(end)
@@ -344,7 +339,6 @@ def pg_delta(before, after):
 
 
 def run_files(state):
-    """The run's own records in its state directory: start, finish and run id."""
     out = {}
     try:
         out["started"] = float((state / "started").read_text())
@@ -364,7 +358,6 @@ def run_files(state):
 
 
 def completeness(summary, r, start, end, min_hours, ledger_ok, run=None):
-    """Why this window cannot carry a final verdict, if it cannot."""
     run = run or {}
     why = []
     if not ledger_ok:
@@ -453,7 +446,6 @@ def report(a):
     pg_txns = pg_delta(a.pg_before, a.pg_after)
     cost = usd(m, prices, pg_txns)
     up_tb, down_tb = r["bytes_up"] / 1e12, r["bytes_down"] / 1e12
-    # A bucket the build never touched (no CACHE fill, say) is legitimate; no operations at all is a gap.
     used = {bk for bk, _ in m["r2_ops"]}
     missing = [] if used & set(buckets) else buckets
     fetches = m["workers"].get("fetch", {}).get("requests", 0)
@@ -481,14 +473,12 @@ def report(a):
         else summary["live_bytes"]
     ) / 1e12
     gets = sum(n for (_, act), n in m["r2_ops"].items() if act == "GetObject")
-    # Dead letters are counted from the window start until now, not only inside the window.
     dlq_end = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     dlq = dlq_writes(a.start, dlq_end, a.queue_prefix)
     storage = {
         "safety_bytes_avg": avg_storage(m["storage"], a.safety),
         "cache_bytes_avg": avg_storage(m["storage"], a.cache),
     }
-    # A bucket with no operations in the window and no storage rows holds nothing: count it as 0.
     for key, bucket in (("safety_bytes_avg", a.safety), ("cache_bytes_avg", a.cache)):
         if storage[key] is None and bucket not in used:
             storage[key] = 0.0
@@ -508,11 +498,9 @@ def report(a):
         "r2_gets_per_customer_get": gets / r["customer_gets"]
         if r["customer_gets"]
         else None,
-        # No storage rows for either bucket is a missing meter, never a free month.
         "storage_usd_per_stored_tb_month": storage_month / stored_tb
         if stored_tb and have_storage
         else None,
-        # Errors and mismatches of the whole run, verify included, not only this window.
         "errors": summary["errors"] + summary["sha_mismatches"] + dlq,
     }
     out = {
@@ -535,7 +523,6 @@ def report(a):
     if a.idle_start and a.idle_end:
         im = meters(a.idle_start, a.idle_end, a.worker, buckets, a.queue_prefix)
         ih = hours(a.idle_start, a.idle_end)
-        # The idle window must be idle: no replay, seed or verify rows, and only stray Worker fetches.
         busy = replay_totals(a.ops, a.idle_start, a.idle_end)
         idle_fetches = im["workers"].get("fetch", {}).get("requests", 0)
         if any(v for k, v in busy.items() if ":" in k):
@@ -600,7 +587,6 @@ def report(a):
     out["min_hours"] = a.min_hours
     out["final"] = not a.interim
     met = all(v["result"] == "PASS" for v in out["targets"].values())
-    # An interim readback never carries a proof verdict; a final one needs the whole run verified.
     out["pass"] = met and not a.interim and not out["incomplete"]
     text = json.dumps(out, indent=1, sort_keys=True, default=str)
     if a.out:

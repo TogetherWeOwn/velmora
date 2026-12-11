@@ -14,7 +14,7 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parent
 WORKER = TOOLS.parent
-WORKFLOW = WORKER.parents[1] / ".github/workflows/ci.yml"
+WORKFLOW = WORKER.parents[1] / ".github/workflows/deploy-production.yml"
 MANIFEST = "d1-frozen-migrations.sha256"
 
 

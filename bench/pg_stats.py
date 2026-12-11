@@ -77,11 +77,6 @@ def main(argv):
             if not int(psql(OTHERS)) or time.monotonic() >= deadline:
                 break
             time.sleep(0.5)
-        # Our own psql sessions are transactions too, counted here and
-        # taken off by report.py: `before`'s query (its login came before
-        # the read), each wait probe's login and query, and the final
-        # read's login (its query reads before it commits). Measured: every
-        # login is one transaction.
         after = json.loads(psql(Q))
         print(json.dumps({"before": before, "after": after, "probe_xacts": 2 * probes + 2,
                           "probe_sessions": probes + 1,

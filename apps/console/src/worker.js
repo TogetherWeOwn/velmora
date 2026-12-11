@@ -14,9 +14,14 @@ export const PART_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_DELETE_KEYS = 1000;
 
+const BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js";
+const BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum";
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
   "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+const ANALYTICS_CSP = CSP
+  .replace("script-src 'self'", `script-src 'self' ${BEACON_SCRIPT}`)
+  .replace("connect-src 'self'", `connect-src 'self' ${BEACON_COLLECTOR}`);
 
 function secure(headers, csp = CSP) {
   headers.set("content-security-policy", csp);
@@ -62,9 +67,7 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
   if (typeof v !== "string" || v.length === 0 || !v.isWellFormed()) throw new BadRequest("key");
   if (new TextEncoder().encode(v).length > 1024) throw new BadRequest("key");
   // A `.` or `..` segment would be resolved away by the URL parser.
-  // (Keys sent in an XML body, as for DeleteObjects, are not parsed as a path.)
   if (inPath && v.split("/").some((seg) => seg === "." || seg === "..")) throw new BadRequest("key");
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(v)) throw new BadRequest("key");
   if (!allowSlashEnd && v.endsWith("/")) throw new BadRequest("key");
   return v;
@@ -72,7 +75,6 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
 
 function prefixOf(v) {
   if (v === undefined || v === null || v === "") return "";
-  // A prefix travels in the query, never in the path.
   objectKey(v, { inPath: false });
   return v;
 }
@@ -148,7 +150,6 @@ async function download(s3, url, request) {
   const bucket = bucketName(url.searchParams.get("bucket"));
   const key = objectKey(url.searchParams.get("key"));
   if (request.method === "HEAD") {
-    // A HEAD never starts a read of the object's bytes.
     const head = await s3.head(bucket, key);
     const h = secure(new Headers({ "cache-control": "private, no-store", "content-type": "application/octet-stream" }), "default-src 'none'; sandbox");
     h.set("content-length", String(head.size));
@@ -157,7 +158,6 @@ async function download(s3, url, request) {
     return new Response(null, { status: 200, headers: h });
   }
   const range = request.headers.get("range");
-  // A multi-range or odd value is not forwarded: the whole object comes.
   const upstream = await s3.get(bucket, key, range && RANGE_RE.test(range) ? range : undefined);
   if (!upstream.ok && upstream.status !== 206) {
     if (upstream.status === 416) {
@@ -188,8 +188,6 @@ async function api(request, env, s3, claims, url, observation) {
   const m = request.method;
   const q = (n) => url.searchParams.get(n);
 
-  // `adopt`: whether this deploy lets the console take over any existing
-  // bucket at all (the server still checks each name).
   if (path === "/session" && m === "GET") {
     observation?.route("session");
     return json(200, { email: claims.email, adopt: adoptEnabled(env) });
@@ -233,7 +231,6 @@ async function api(request, env, s3, claims, url, observation) {
     return download(s3, url, request);
   }
 
-  // Existence only (no velmora state lookup): used before large uploads.
   if (path === "/head" && m === "GET") {
     observation?.route("head");
     const bucket = bucketName(q("bucket"));
@@ -333,7 +330,6 @@ async function api(request, env, s3, claims, url, observation) {
     try {
       return json(200, await s3.completeUpload(bucket, key, uploadId(body.uploadId), parts, body.overwrite === true));
     } catch (e) {
-      // A refused complete leaves the upload open with its parts.
       if (e instanceof UpstreamError && e.status === 412) return exists();
       throw e;
     }
@@ -378,7 +374,6 @@ async function api(request, env, s3, claims, url, observation) {
       if (e instanceof UpstreamError && e.status === 412) {
         return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
       }
-      // Deleted by someone else in between: the copy stands, so it moved.
       if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
       throw e;
     }
@@ -396,7 +391,6 @@ async function api(request, env, s3, claims, url, observation) {
     return json(200, await s3.deleteObjects(bucket, keys));
   }
 
-  // Not polled by the UI: velmora's status reads the outbox.
   if (path === "/status" && m === "GET") {
     observation?.route("status");
     return json(200, await s3.status());
@@ -405,7 +399,6 @@ async function api(request, env, s3, claims, url, observation) {
   return error(404, "NotFound", "No such route.");
 }
 
-/** `ALLOW_ADOPT=1`, or the exact name in the comma-separated `ADOPT_BUCKETS`. */
 export function adoptAllowed(env, name) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -414,7 +407,6 @@ export function adoptAllowed(env, name) {
     .includes(name);
 }
 
-/** Whether adopt is on for some bucket (the UI only offers it then). */
 export function adoptEnabled(env) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -453,7 +445,36 @@ function configured(env) {
   );
 }
 
-/** The whole request path; `deps` lets tests swap the clock and certs. */
+function isPage(asset) {
+  return asset.status === 200 && /^text\/html(?:;|$)/i.test(asset.headers.get("content-type") ?? "");
+}
+
+async function serveAsset(request, env) {
+  let asset = await env.ASSETS.fetch(request);
+  const token = env.VELMORA_WEB_ANALYTICS_TOKEN;
+  const analytics = typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
+  if (analytics && request.method === "GET" && asset.status === 304) {
+    const fresh = new Request(request);
+    fresh.headers.delete("if-none-match");
+    fresh.headers.delete("if-modified-since");
+    const candidate = await env.ASSETS.fetch(fresh);
+    if (isPage(candidate)) asset = candidate;
+  }
+  const instrumented = analytics && isPage(asset);
+  const headers = secure(new Headers(asset.headers), instrumented ? ANALYTICS_CSP : CSP);
+  headers.set("cache-control", "no-store");
+  let body = asset.body;
+  if (instrumented) {
+    headers.delete("etag");
+    headers.delete("content-length");
+    if (body) {
+      const beacon = `<script type="module" src="${BEACON_SCRIPT}" data-cf-beacon='{"token":"${token}","spa":false}'></script>`;
+      body = (await asset.text()).replace("</head>", `${beacon}</head>`);
+    }
+  }
+  return new Response(body, { status: asset.status, headers });
+}
+
 export async function handle(request, env, deps = {}, observation) {
   let claims;
   try {
@@ -500,16 +521,11 @@ export async function handle(request, env, deps = {}, observation) {
   observation?.route("unmatched");
   if (request.method !== "GET" && request.method !== "HEAD") return error(405, "MethodNotAllowed", "");
   observation?.route("asset");
-  const asset = await env.ASSETS.fetch(request);
-  const h = secure(new Headers(asset.headers));
-  h.set("cache-control", "no-store");
-  return new Response(asset.body, { status: asset.status, headers: h });
+  return serveAsset(request, env);
 }
 
-/** Keeps a declared length on a stream body (Workers runtime only). */
 function defaultFixedLength(len, body) {
   if (typeof FixedLengthStream === "undefined" || !(body instanceof ReadableStream)) return body;
-  // eslint-disable-next-line no-undef
   const fixed = new FixedLengthStream(len);
   body.pipeTo(fixed.writable).catch(() => {});
   return fixed.readable;

@@ -1,6 +1,3 @@
-// Run after building the Worker: node tools/test_queue_metrics.mjs (Node 24).
-// Load the actual Wasm/JS queue export with local binding doubles. No I/O to
-// Cloudflare or any provider is possible: the sockets stub always throws.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';

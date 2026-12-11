@@ -1,13 +1,10 @@
-//! S3 STANDARD semantics, the signed comma-value rule, ListObjectsV2 paging and
-//! tokens, ListBuckets, and the commit renderers.
-
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use velmora_s3_proto::listing::*;
 use velmora_s3_proto::mutation::{CommitResult, UploadMetadata};
 use velmora_s3_proto::*;
 
-const NOW: i64 = 1369353600; // 2013-05-24T00:00:00Z
+const NOW: i64 = 1369353600;
 const DATE: &str = "20130524T000000Z";
 const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const HOST: &str = "s3.us-east-1.amazonaws.com";
@@ -49,7 +46,6 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     m.update(data);
     m.finalize().into_bytes().to_vec()
 }
-/// Test-only token key, derived per label so no key literal is needed.
 fn key(label: &str) -> Vec<u8> {
     Sha256::digest(label.as_bytes()).to_vec()
 }
@@ -57,7 +53,6 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Header-mode SigV4 over `fields`; returns the headers with Authorization added.
 fn sign(
     method: &str,
     target: &Target,
@@ -101,8 +96,6 @@ fn check(method: &str, target: &Target, all: &[(String, String)]) -> Result<Veri
 fn signed_comma_duplicate_rejected() {
     let t = Target::parse("/bucket/key", &policy()).unwrap();
     let base = "host;x-amz-content-sha256;x-amz-date";
-    // A merged duplicate arrives as one comma-joined value, and two fields with
-    // the same name are combined the same way: both are refused when signed.
     for fields in [
         vec![("x-amz-meta-a", "1, 2")],
         vec![("x-amz-meta-b", "a,b")],
@@ -120,7 +113,6 @@ fn signed_comma_duplicate_rejected() {
             ErrorCode::InvalidRequest,
             "{fields:?}"
         );
-        // Refused before signature work: a forged signature gets the same answer.
         let auth = all.pop().unwrap().1;
         all.push((
             "authorization".into(),
@@ -131,10 +123,8 @@ fn signed_comma_duplicate_rejected() {
             ErrorCode::InvalidRequest
         );
     }
-    // Unsigned comma values are not the auth layer's concern.
     let all = sign("GET", &t, &[("user-agent", "a, b")], base);
     assert!(check("GET", &t, &all).is_ok());
-    // Presigned: the signed-header list comes from the query; same rule.
     let t = Target::parse(
         "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-amz-meta-a&X-Amz-Signature=00",
         &policy(),
@@ -186,7 +176,6 @@ fn single_value_headers_keep_literal_commas() {
         &[
             ("content-type", "text/plain; a=1, b=2"),
             ("range", "bytes=0-1, 3-4"),
-            // An HTTP date has a comma after its weekday.
             ("if-range", "Fri, 01 Jan 2100 00:00:00 GMT"),
         ],
         "content-type;host;if-range;range;x-amz-content-sha256;x-amz-date",
@@ -205,8 +194,6 @@ fn signed_cache_control_with_commas_verifies() {
         signed,
     );
     assert_eq!(check("GET", &t, &all).unwrap().principal, "p");
-    // A duplicate the client signed as two fields ("public,no-store") but the
-    // edge merged into one ("public, no-store") fails closed, never verifies.
     let mut all = sign(
         "GET",
         &t,
@@ -229,14 +216,12 @@ fn storage_class_and_read_plan_are_standard() {
         Err(ErrorCode::InvalidStorageClass)
     );
     let m = ObjectMetadata::new("g".into(), 10, "\"e\"".into(), NOW, vec![], None).unwrap();
-    // No availability gate: a GET plans a body straight away.
     let plan = plan_read(&m, false, &Conditions::default(), None, false).unwrap();
     assert_eq!(plan.status, 200);
     assert_eq!(plan.body, Some(ByteRange { start: 0, end: 9 }));
     assert!(plan
         .headers
         .contains(&("x-amz-storage-class".into(), "STANDARD".into())));
-    // The restore subresource is gone with the archive semantics.
     let t = Target::parse("/bucket/key?restore", &policy()).unwrap();
     let all = sign("POST", &t, &[], "host;x-amz-content-sha256;x-amz-date");
     assert_eq!(
@@ -300,8 +285,6 @@ fn upload_metadata_from_headers_keeps_persistent_fields_only() {
     }
 }
 
-// ---- ListObjectsV2 ----
-
 fn row(key: &str) -> ObjectEntry {
     ObjectEntry {
         key: key.into(),
@@ -318,15 +301,12 @@ fn between<'a>(xml: &'a str, open: &str, close: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// One page against an in-memory "catalogue": `batch` rows per query, at most
-/// `queries` queries, like the service does against D1.
 fn page(rows: &[&str], query: &str, batch: usize, queries: usize) -> String {
     let t = Target::parse(&format!("/bucket?list-type=2{query}"), &policy()).unwrap();
     let mut list = ListObjectsV2::parse(&t, &key("list")).unwrap();
     let mut exhausted = false;
     for _ in 0..queries {
         let after = list.after().map(str::to_owned);
-        // Like the catalogue: seek past an already delivered group.
         let skip = list.skip_prefix().map(str::to_owned);
         let found: Vec<_> = rows
             .iter()
@@ -351,7 +331,6 @@ fn page(rows: &[&str], query: &str, batch: usize, queries: usize) -> String {
     String::from_utf8(list.finish(exhausted, &key("list")).unwrap().body).unwrap()
 }
 
-/// Follow continuation tokens to the end; returns every emitted Key/Prefix.
 fn walk(rows: &[&str], query: &str, batch: usize, queries: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut token: Option<String> = None;
@@ -388,7 +367,6 @@ fn delimiter_listing_never_reemits_common_prefix() {
         walk(&rows, "&delimiter=%2F&max-keys=1", 1000, 200),
         ["a/", "b/"]
     );
-    // Same answer when every page runs out of query budget mid-group.
     for batch in [1, 2, 3] {
         for queries in [1, 2, 200] {
             for max in [1, 2, 1000] {
@@ -423,7 +401,6 @@ fn listing_pages_match_a_reference_listing() {
                 Some(i) => k[..prefix.len() + i + delimiter.len()].to_owned(),
                 None => k.to_string(),
             };
-            // As at S3: a group is skipped only when it is the marker itself.
             if !(entry.ends_with(delimiter) && !delimiter.is_empty() && *entry == *start_after)
                 && out.last() != Some(&entry)
             {
@@ -518,12 +495,10 @@ fn continuation_token_is_bound_to_scope_and_key() {
             Err(ErrorCode::InvalidArgument)
         );
     }
-    // A short key is a caller bug, not a client error.
     assert_eq!(
         issue_token(&key("short")[..16], &scope("a"), &cursor),
         Err(ErrorCode::InternalError)
     );
-    // Through the request parser: same token, different listing parameters.
     let t = Target::parse(
         &format!("/bucket?list-type=2&prefix=b&delimiter=%2F&continuation-token={token}"),
         &policy(),
@@ -544,7 +519,6 @@ fn list_objects_xml_fields() {
 <Contents><Key>k&amp;&lt;&quot;</Key><LastModified>2013-05-24T00:00:00.007Z</LastModified><ETag>&quot;k&amp;&lt;&quot;&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Contents>\
 <Contents><Key>x</Key><LastModified>2013-05-24T00:00:00.007Z</LastModified><ETag>&quot;x&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"
     );
-    // Keys that XML 1.0 cannot carry need encoding-type=url.
     let control = ["a\u{1}b"];
     let t = Target::parse("/bucket?list-type=2", &policy()).unwrap();
     let mut list = ListObjectsV2::parse(&t, &key("list")).unwrap();
@@ -579,8 +553,6 @@ fn list_objects_xml_fields() {
             "{query}"
         );
     }
-    // The caller must feed in-prefix rows in ascending order, and a page that
-    // scanned nothing cannot be truncated (it would loop the client).
     let t = Target::parse("/bucket?list-type=2&prefix=b", &policy()).unwrap();
     let mut list = ListObjectsV2::parse(&t, &key("list")).unwrap();
     assert_eq!(list.push(row("a")), Err(ErrorCode::InternalError));
@@ -591,7 +563,6 @@ fn list_objects_xml_fields() {
         list.finish(false, &key("list")).unwrap_err(),
         ErrorCode::InternalError
     );
-    // max-keys=0 is an empty, untruncated page.
     let xml = page(&["a"], "&max-keys=0", 1000, 1);
     assert!(
         xml.contains("<KeyCount>0</KeyCount><MaxKeys>0</MaxKeys><IsTruncated>false</IsTruncated>")
@@ -630,8 +601,6 @@ fn list_buckets_xml() {
     .is_err());
 }
 
-// ---- Commit renderers ----
-
 const ABC_SHA_B64: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
 
 fn commit(checksum: Option<StoredChecksum>) -> CommitResult {
@@ -660,7 +629,6 @@ fn complete_multipart_result_renders_committed_destination() {
             "<CompleteMultipartUploadResult><Location>https://{HOST}/bucket/dir/a%20b%26c</Location><Bucket>bucket</Bucket><Key>dir/a b&amp;c</Key><ETag>&quot;abc-2&quot;</ETag><ChecksumSHA256>{value}</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType></CompleteMultipartUploadResult>"
         )
     );
-    // Never renders a destination other than the one committed.
     for other in [
         "/bucket/dir/other?uploadId=u",
         "/other/dir/a%20b%26c?uploadId=u",
@@ -732,9 +700,7 @@ fn object_keys_are_bounded_and_xml_safe() {
             "{bad}"
         );
     }
-    // DEL and other XML 1.0 characters stay valid key bytes.
     assert!(Target::parse("/bucket/a%7Fb%C3%A9", &policy()).is_ok());
-    // The XML escaper never emits the two non-characters either.
     let body = ErrorCode::NoSuchKey.response(false, "a\u{fffe}b\u{ffff}");
     assert!(String::from_utf8(body.body)
         .unwrap()
@@ -760,7 +726,6 @@ fn longest_key_token_round_trips() {
         walk(&rows, "&delimiter=%2F&max-keys=1", 1000, 200),
         [format!("{}/", "a".repeat(MAX_KEY_BYTES - 2)), "b/".into()]
     );
-    // A cursor that would not fit a resumable token is never issued.
     let scope = TokenScope {
         bucket: "bucket".into(),
         prefix: String::new(),
@@ -815,16 +780,12 @@ fn completion_result_parses_every_checksum_this_crate_renders() {
     }
 }
 
-// ---- ListObjects V1 ----
-
-/// One V1 page against the in-memory "catalogue" (see `page`).
 fn page_v1(rows: &[&str], query: &str, batch: usize, queries: usize) -> String {
     let t = Target::parse(&format!("/bucket?{query}"), &policy()).unwrap();
     let mut list = ListObjectsV2::parse_v1(&t).unwrap();
     let mut exhausted = false;
     for _ in 0..queries {
         let after = list.after().map(str::to_owned);
-        // Like the catalogue: seek past an already delivered group.
         let skip = list.skip_prefix().map(str::to_owned);
         let found: Vec<_> = rows
             .iter()
@@ -846,16 +807,13 @@ fn page_v1(rows: &[&str], query: &str, batch: usize, queries: usize) -> String {
             break;
         }
     }
-    // The token key is never used for a V1 page.
     String::from_utf8(list.finish(exhausted, &key("list")).unwrap().body).unwrap()
 }
 
-/// Pages like a V1 client: `NextMarker` when present, else the last key.
 fn walk_v1(rows: &[&str], query: &str, batch: usize, queries: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut marker: Option<String> = None;
     for _ in 0..100 {
-        // The resume marker replaces the caller's own.
         let q = match &marker {
             Some(m) => query
                 .split('&')
@@ -905,7 +863,6 @@ fn v1_listing_pages_match_a_reference_listing() {
                 Some(i) => k[..prefix.len() + i + delimiter.len()].to_owned(),
                 None => k.to_string(),
             };
-            // As at S3: a group is skipped only when it is the marker itself.
             if !(entry.ends_with(delimiter) && !delimiter.is_empty() && *entry == *marker)
                 && out.last() != Some(&entry)
             {
@@ -953,7 +910,6 @@ fn v1_listing_xml_fields() {
         "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix></Prefix><Marker></Marker><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated>\
 <Contents><Key>k&amp;&lt;&quot;</Key><LastModified>2013-05-24T00:00:00.007Z</LastModified><ETag>&quot;k&amp;&lt;&quot;&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"
     );
-    // With a delimiter a truncated page names NextMarker.
     let xml = page_v1(
         &["a/1", "a/2", "b"],
         "delimiter=%2F&max-keys=1&marker=0",
@@ -964,7 +920,6 @@ fn v1_listing_xml_fields() {
         xml.contains("<Marker>0</Marker><NextMarker>a/</NextMarker><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><Delimiter>/</Delimiter><CommonPrefixes><Prefix>a/</Prefix></CommonPrefixes>"),
         "{xml}"
     );
-    // encoding-type=url encodes Marker, NextMarker and keys.
     let xml = page_v1(
         &["a b/1", "a b/2", "c"],
         "encoding-type=url&delimiter=%2F&max-keys=1&marker=a%20",
@@ -975,7 +930,6 @@ fn v1_listing_xml_fields() {
         xml.contains("<Marker>a%20</Marker><NextMarker>a%20b%2F</NextMarker>"),
         "{xml}"
     );
-    // An empty marker is no marker.
     assert_eq!(
         between(&page_v1(&["a"], "marker=", 1000, 1), "<Key>", "</Key>"),
         ["a"]
@@ -990,7 +944,29 @@ fn v1_listing_xml_fields() {
     }
 }
 
-/// restic (minio-go) lists with `fetch-owner=true&encoding-type=url`.
+#[test]
+fn url_encoded_listing_preserves_key_bytes() {
+    let xml = page(
+        &["a %/group/one", "a %/~_-.é+<&>\"'\r\u{1}"],
+        "&encoding-type=url&prefix=a%20%25%2F&start-after=a%20%25%2F0&delimiter=%2F",
+        1000,
+        1,
+    );
+    assert_eq!(
+        between(&xml, "<Prefix>", "</Prefix>"),
+        ["a%20%25%2F", "a%20%25%2Fgroup%2F"]
+    );
+    assert_eq!(between(&xml, "<Delimiter>", "</Delimiter>"), ["%2F"]);
+    assert_eq!(
+        between(&xml, "<StartAfter>", "</StartAfter>"),
+        ["a%20%25%2F0"]
+    );
+    assert_eq!(
+        between(&xml, "<Key>", "</Key>"),
+        ["a%20%25%2F~_-.%C3%A9%2B%3C%26%3E%22%27%0D%01"]
+    );
+}
+
 #[test]
 fn fetch_owner_is_accepted_and_changes_nothing() {
     let rows = ["repo/keys/a", "repo/keys/b"];
@@ -1011,9 +987,6 @@ fn fetch_owner_is_accepted_and_changes_nothing() {
     }
 }
 
-/// As at S3, only a marker that is a CommonPrefix itself skips that group
-/// (and the page starts seeking past it); a hand-chosen marker inside a group
-/// rolls the later members into the group again.
 #[test]
 fn v1_marker_skips_a_group_only_when_it_is_the_group() {
     for (query, want) in [
@@ -1030,18 +1003,15 @@ fn v1_marker_skips_a_group_only_when_it_is_the_group() {
         assert_eq!(list.skip_prefix(), want, "{query}");
     }
     let rows = ["a/1", "a/5", "a/6", "a/7", "b"];
-    // marker=a/5: a/6 and a/7 roll into a/ again.
     let xml = page_v1(&rows, "delimiter=%2F&marker=a%2F5", 1000, 1);
     assert_eq!(
         between(&xml, "<CommonPrefixes><Prefix>", "</Prefix>"),
         ["a/"]
     );
     assert_eq!(between(&xml, "<Key>", "</Key>"), ["b"]);
-    // marker=a/ (a resumed page): the group is not repeated.
     let xml = page_v1(&rows, "delimiter=%2F&marker=a%2F", 1000, 1);
     assert!(!xml.contains("<CommonPrefixes>"), "{xml}");
     assert_eq!(between(&xml, "<Key>", "</Key>"), ["b"]);
-    // V2 start-after follows the same rule.
     let xml = page(&rows, "&delimiter=%2F&start-after=a%2F5", 1000, 1);
     assert_eq!(
         between(&xml, "<CommonPrefixes><Prefix>", "</Prefix>"),
@@ -1050,8 +1020,6 @@ fn v1_marker_skips_a_group_only_when_it_is_the_group() {
     let xml = page(&rows, "&delimiter=%2F&start-after=a%2F", 1000, 1);
     assert!(!xml.contains("<CommonPrefixes>"), "{xml}");
 }
-
-// ---- Region aliases and named header refusals ----
 
 fn policy_for(region: &str, aliases: &[&str]) -> Policy {
     Policy::new(
@@ -1076,7 +1044,6 @@ fn policy_for(region: &str, aliases: &[&str]) -> Policy {
 #[test]
 fn a_scope_region_is_the_configured_one_or_an_alias() {
     let t = Target::parse("/bucket/key", &policy()).unwrap();
-    // `sign` signs for us-east-1.
     let all = sign("GET", &t, &[], "host;x-amz-content-sha256;x-amz-date");
     let run = |policy: &Policy, all: &[(String, String)]| {
         let pairs: Vec<_> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1089,8 +1056,6 @@ fn a_scope_region_is_the_configured_one_or_an_alias() {
         run(&policy_for("auto", &["us-east-1", "eu-central-1"]), &all).unwrap(),
         "p"
     );
-    // Not configured and not an alias: refused for the region, whatever
-    // the key or the signature.
     for policy in [policy_for("auto", &[]), policy_for("auto", &["eu-west-1"])] {
         assert_eq!(
             run(&policy, &all).unwrap_err(),
@@ -1105,8 +1070,6 @@ fn a_scope_region_is_the_configured_one_or_an_alias() {
             ErrorCode::AuthorizationHeaderMalformed
         );
     }
-    // The alias names the scope the signature is checked with: a scope
-    // rewritten to another accepted region no longer matches it.
     let moved: Vec<_> = all
         .iter()
         .map(|(k, v)| (k.clone(), v.replace("/us-east-1/", "/auto/")))
@@ -1115,8 +1078,6 @@ fn a_scope_region_is_the_configured_one_or_an_alias() {
         run(&policy_for("auto", &["us-east-1"]), &moved).unwrap_err(),
         ErrorCode::SignatureDoesNotMatch
     );
-    // Only the region is told apart: another service or terminator is
-    // the refusal it always was.
     for (from, to) in [("/s3/", "/sts/"), ("aws4_request,", "aws4,")] {
         let other: Vec<_> = all
             .iter()
@@ -1126,7 +1087,6 @@ fn a_scope_region_is_the_configured_one_or_an_alias() {
         assert_ne!(err, ErrorCode::AuthorizationHeaderMalformed, "{to}");
     }
 
-    // A presigned URL is refused with the query-parameter code.
     let presigned = Target::parse(
         "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=00",
         &policy(),
@@ -1139,7 +1099,6 @@ fn a_scope_region_is_the_configured_one_or_an_alias() {
         ErrorCode::AuthorizationQueryParametersError
     );
 
-    // An alias is a plain region name.
     for bad in [&[""][..], &["us east"], &["a/b"], &["é"]] {
         assert!(policy_for("auto", &[]).with_region_aliases(bad).is_err());
     }

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Velmora Testing"
+  short_description: "Run the S3 Worker locally against fakesrv"
+  default_prompt: "Use $test-app to verify the affected flow in a local run of the Velmora S3 Worker."

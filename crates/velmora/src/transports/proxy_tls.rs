@@ -13,10 +13,6 @@
 //!
 //! The proxy relays ciphertext. Nothing of NNTP is written before step 2
 //! is done: this module hands out a TLS stream and no plain one.
-//!
-//! The steps are generic over the stream so that the native tests run
-//! them over TCP; the Workers connector is
-//! [`super::worker_socks5`].
 
 use std::future::{poll_fn, Future};
 use std::io;
@@ -61,7 +57,6 @@ pub fn public_connector() -> io::Result<TlsConnector> {
     super::peer_tls::public_connector()
 }
 
-/// The plain connection to the proxy, for the handshake only.
 struct Plain<'a, S>(&'a mut S);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Transport for Plain<'_, S> {
@@ -117,8 +112,6 @@ where
             progress,
         )
         .await?;
-        // The handshake read every reply to its end, so the first byte
-        // rustls reads is the server's.
         connector
             .connect(name, stream)
             .await
@@ -135,7 +128,6 @@ where
     .await;
     match out {
         Some(out) => out,
-        // The proxy accepted the login: the wait was for the host.
         None if progress.logged_in() => Err(socks5::target_failure(
             io::ErrorKind::TimedOut,
             socks5::ERR_TIMEOUT,

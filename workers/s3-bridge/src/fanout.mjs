@@ -115,7 +115,6 @@ export class FanoutOutput {
         total += chunk.byteLength;
       }
     } catch {
-      // Keep any of the error document already read.
     } finally {
       signal.removeEventListener('abort', stop);
       stop();

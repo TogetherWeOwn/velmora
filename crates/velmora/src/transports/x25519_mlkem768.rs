@@ -41,7 +41,6 @@ fn fill_random(out: &mut [u8]) -> Result<(), Error> {
         .map_err(|_| Error::FailedToGetRandomBytes)
 }
 
-/// `ml-kem secret || x25519 secret`; wipes the caller's ML-KEM secret.
 fn combine(pq_secret: &mut ml_kem::SharedKey, classical: &[u8]) -> SharedSecret {
     let secret = SharedSecret::from([pq_secret.as_slice(), classical].concat());
     pq_secret.as_mut_slice().zeroize();
@@ -72,8 +71,6 @@ impl SupportedKxGroup for X25519MlKem768 {
         }))
     }
 
-    /// The server side: encapsulate to the client's ML-KEM key and answer
-    /// its X25519 share.
     fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
         if client_share.len() != EK_LEN + X25519_LEN {
             return Err(INVALID_KEY_SHARE);
@@ -164,7 +161,6 @@ mod tests {
         let (group, share) = client.hybrid_component().unwrap();
         assert_eq!(group, NamedGroup::X25519);
         assert_eq!(share, &client.pub_key()[EK_LEN..]);
-        // A classic-only server answers that share with plain X25519.
         let server = x25519().start_and_complete(share).unwrap();
         let secret = client.complete_hybrid_component(&server.pub_key).unwrap();
         assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());

@@ -1,9 +1,3 @@
-//! Scrub and repair (`velmora_bridge::scrub`) against two in-process NNTP
-//! servers, one per backbone, and the SQL catalogue: released extents are
-//! read back from Usenet alone, a loss is confirmed before it is
-//! repaired, the repair goes through the verify and release stages
-//! again, and what cannot be repaired is said.
-
 mod nntp_support;
 mod service_support;
 
@@ -20,7 +14,6 @@ type ScrubRig = Rig<TcpConnector>;
 
 const BUCKET: &str = "bkt-scrub";
 const DAY_SECS: u32 = 86_400;
-/// Two articles: the first is 721,120 bytes of payload.
 const PLAIN: usize = 1_000_000;
 
 thread_local! {
@@ -114,7 +107,6 @@ async fn world_on(
     ]);
     cfg.required_backbones = 2;
     cfg.scrub.on = true;
-    // The scheduled checks alone; the age sample's tests turn it on.
     cfg.scrub.age_sample_per_week = 0;
     tune(&mut cfg);
     let rig = if sqlite_only {
@@ -136,7 +128,6 @@ async fn world_on(
     }
 }
 
-/// [`world`], with a byte budget that has `sleeper`.
 async fn world_sleeping(sleeper: velmora_bridge::ingress::Sleeper) -> World {
     velmora_bridge::trace::log_alerts(note_alert);
     ALERTS.with(|a| a.borrow_mut().clear());
@@ -178,9 +169,6 @@ impl World {
         self.bridge().clock.advance_secs(secs);
     }
 
-    /// Uploads `key`, posts it, copies every article to the backbone
-    /// that lacks it, and runs verify and release: the extent ends
-    /// released on both backbones.
     async fn released(&self, key: &str, seed: u8) -> Obj {
         let o = self.released_unenrolled(key, seed).await;
         self.align_clocks(&o).await;
@@ -211,8 +199,6 @@ impl World {
         o
     }
 
-    /// [`Self::released`], with the articles copied to `extra` servers
-    /// too before verify.
     async fn released_on(&self, extra: &[&TestNntpServer], key: &str, seed: u8) -> Obj {
         let plain = pattern(seed, PLAIN);
         self.rig
@@ -252,8 +238,6 @@ impl World {
         o
     }
 
-    // Older repair tests bring all STAT clocks due at once. Separate tests
-    // below exercise enrollment, staggering, and independently due clocks.
     async fn align_clocks(&self, o: &Obj) {
         let c = &self.bridge().catalog;
         let now = self.bridge().clock.now();
@@ -319,7 +303,6 @@ impl World {
         (UnixMs(stat), UnixMs(full))
     }
 
-    /// Runs the object's jobs until its outbox row is `done`.
     async fn drive(&self, o: &Obj) {
         for _ in 0..12 {
             let stage = self.stage(o).await;
@@ -349,7 +332,6 @@ impl World {
         self.bridge().catalog.articles(&o.extent).await.unwrap()
     }
 
-    /// The data articles and then any parity articles of the object.
     async fn all_articles(&self, o: &Obj) -> Vec<ArticleRow> {
         let stored = self.bridge().catalog.stored_plan(&o.extent).await.unwrap();
         let size: u64 = self
@@ -363,8 +345,6 @@ impl World {
         rows
     }
 
-    /// Copies every article of the object, parity included, to the
-    /// server that lacks it, as propagation between backbones would.
     async fn mirror(&self, o: &Obj) {
         for row in self.all_articles(o).await {
             let id = row.message_id.as_str();
@@ -484,12 +464,10 @@ impl World {
         self.bridge().safety.contains(&o.extent.safety_key())
     }
 
-    /// The POSTs sent so far in this test (every one, logged as it starts).
     fn posts(&self) -> u32 {
         nntp_support::post_starts().len() as u32
     }
 
-    /// Reads the object back through S3 and compares it.
     async fn read_back(&self, key: &str, o: &Obj) {
         let got = self
             .rig
@@ -500,7 +478,6 @@ impl World {
     }
 }
 
-/// A released extent is not checked before either copy clock is due.
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_is_read_before_the_first_copy_deadline() {
     let w = world().await;
@@ -651,7 +628,6 @@ async fn stat_miss_confirmation_interrupted_body_does_not_record_loss() {
 #[tokio::test(flavor = "current_thread")]
 async fn stat_miss_confirmation_body_fallback_spends_the_same_run_budget() {
     let w = world().await;
-    // Two articles per extent. Each HEAD + BODY spends two commands.
     let completed = ASK_MANY / 2;
     for idx in 0..=completed {
         w.released(&format!("confirm-budget-{idx}"), idx as u8)
@@ -671,8 +647,6 @@ async fn stat_miss_confirmation_body_fallback_spends_the_same_run_budget() {
     assert_eq!(beta.head_requests().await, ASK_MANY + 2);
 }
 
-/// On a healthy monthly STAT pass only the STAT clocks move. Nothing is
-/// posted and nothing is written to a blob store.
 #[tokio::test(flavor = "current_thread")]
 async fn a_healthy_stat_pass_moves_only_the_stat_clocks() {
     let w = world().await;
@@ -712,7 +686,6 @@ async fn a_healthy_stat_pass_moves_only_the_stat_clocks() {
     assert_eq!(state.lease_until, None, "the run gave the lease back");
     assert!(alerts().is_empty(), "{:?}", alerts());
 
-    // A late check retains its scheduled phase, rather than drifting.
     w.advance_secs(28 * DAY_SECS);
     assert_eq!(w.scrub().await.checked, 0);
     w.advance_secs(DAY_SECS);
@@ -731,7 +704,6 @@ async fn mixed_due_kinds_advance_only_their_own_backbone_and_interval() {
     let later = now.plus_secs(100 * DAY_SECS);
     w.set_clocks(&o, "alpha", now, later).await;
     w.set_clocks(&o, "beta", later, now).await;
-    // An alpha BODY would fail; only alpha STAT and beta BODY are due.
     w.servers[0].set_body_gone(true).await;
     let run = w.scrub().await;
     assert_eq!((run.checked, run.ok, run.suspect), (1, 1, 0));
@@ -878,7 +850,6 @@ async fn light_verify_waits_for_alpha_full_read(alpha_failed_earlier: bool) {
     if alpha_failed_earlier {
         w.set_clocks(&o, "alpha", later, now).await;
         assert_eq!(w.scrub().await.suspect, 1);
-        // A persisted failure must count even when its full retry is not due.
         w.set_clocks(&o, "alpha", later, later).await;
     } else {
         w.set_clocks(&o, "alpha", later, now.plus_secs(confirm))
@@ -955,9 +926,6 @@ async fn enrollment_preserves_a_legacy_pending_loss_as_full_work() {
     legacy_pending_loss(Some(90)).await;
 }
 
-/// With no full read-back on a schedule (and no sample), the legacy loss
-/// is still read in full once: its recheck is not taken for a leftover
-/// cadence deadline and moved to never unread.
 #[tokio::test(flavor = "current_thread")]
 async fn with_full_reads_off_a_legacy_pending_loss_is_still_read_in_full() {
     legacy_pending_loss(None).await;
@@ -1070,10 +1038,6 @@ async fn a_single_body_failure_does_not_upgrade_a_stat_incident() {
     assert_eq!(state.incident_clean, 0);
 }
 
-/// An article lost on one backbone: seen once it is only `suspect`;
-/// seen again after the confirm interval the extent is re-pinned, the
-/// verify stage posts the article to that backbone again under its
-/// message-id, and the release needs both backbones again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_on_one_backbone_is_confirmed_then_reposted_there_and_released_on_two() {
     let w = world().await;
@@ -1085,7 +1049,6 @@ async fn a_loss_on_one_backbone_is_confirmed_then_reposted_there_and_released_on
     assert_eq!((first.checked, first.suspect, first.repaired), (1, 1, 0));
     assert_eq!(w.result(&o).await, "suspect");
     assert_eq!(w.safety_state(&o).await, "released", "nothing repaired yet");
-    // Not looked at again before the confirm interval.
     w.advance_secs(3599);
     assert_eq!(w.scrub().await.checked, 0);
     w.advance_secs(1);
@@ -1102,8 +1065,6 @@ async fn a_loss_on_one_backbone_is_confirmed_then_reposted_there_and_released_on
     let state = w.state().await;
     assert_eq!((state.suspect, state.repaired), (1, 1));
 
-    // The pipeline: verify posts the article to beta again and reads it
-    // back; the release then needs both backbones.
     let plan = w.plan(&o).await;
     let posts = w.posts();
     assert!(w.servers[1].is_hidden(&plan[1].message_id).await);
@@ -1125,7 +1086,6 @@ async fn a_loss_on_one_backbone_is_confirmed_then_reposted_there_and_released_on
         "{evidence}"
     );
 
-    // At its repair bound the extent is released: checked as any, ok.
     let bound = repair_bound_secs(w.bridge().cfg.safety_min_age_secs, 3600);
     w.advance_secs(u32::try_from(bound).unwrap());
     let after = w.scrub().await;
@@ -1134,8 +1094,6 @@ async fn a_loss_on_one_backbone_is_confirmed_then_reposted_there_and_released_on
     w.read_back("a", &o).await;
 }
 
-/// A loss that is gone when it is looked at again (a provider that
-/// answered `430` for a while) is never repaired.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_that_heals_before_it_is_confirmed_is_not_repaired() {
     let w = world().await;
@@ -1152,8 +1110,6 @@ async fn a_loss_that_heals_before_it_is_confirmed_is_not_repaired() {
     assert_eq!(w.safety_state(&o).await, "released");
 }
 
-/// Lost on every backbone, with neither the safety copy nor Usenet to
-/// read it from: the cache copy is checked against the digest and used.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_on_every_backbone_is_repaired_from_the_cache_copy() {
     let w = world().await;
@@ -1164,7 +1120,6 @@ async fn a_loss_on_every_backbone_is_repaired_from_the_cache_copy() {
         .stored(&o.extent.safety_key())
         .unwrap()
         .bytes;
-    // The safety copy was evicted; a read had filled the cache.
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     let extent = w.rig.live(&w.bucket, "a").await.unwrap().1.remove(0);
     let meta = BlobMeta {
@@ -1177,9 +1132,6 @@ async fn a_loss_on_every_backbone_is_repaired_from_the_cache_copy() {
     w.hide(1, &o, 0).await;
 
     assert_eq!(w.scrub().await.suspect, 1);
-    // The read that fills the cache comes after the first sighting:
-    // at the sighting the scrub writes a fill that is the only R2 copy
-    // to the safety store itself (`scrub-protect`).
     w.bridge()
         .cache
         .put(&o.extent.cache_key(), cipher, &meta)
@@ -1200,9 +1152,6 @@ async fn a_loss_on_every_backbone_is_repaired_from_the_cache_copy() {
     }
 }
 
-/// Lost on every backbone, and no intact copy in R2: `unrecoverable`,
-/// an alert line every time, and a counter. A corrupt cache copy is not
-/// used.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_with_no_intact_copy_anywhere_is_unrecoverable_and_alerted() {
     let w = world().await;
@@ -1225,7 +1174,6 @@ async fn a_loss_with_no_intact_copy_anywhere_is_unrecoverable_and_alerted() {
         .put(&o.extent.cache_key(), cipher, &meta)
         .await
         .unwrap();
-    // The cache copy rotted.
     assert!(w
         .bridge()
         .cache
@@ -1253,8 +1201,6 @@ async fn a_loss_with_no_intact_copy_anywhere_is_unrecoverable_and_alerted() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains(o.extent.as_str()));
 
-    // Checked again at the confirm interval: a backbone that comes back
-    // ends it.
     let plan = w.plan(&o).await;
     w.servers[1].unhide(&plan[1].message_id).await;
     w.advance_secs(3600);
@@ -1262,7 +1208,6 @@ async fn a_loss_with_no_intact_copy_anywhere_is_unrecoverable_and_alerted() {
     assert_eq!(back.repaired, 1, "beta has it again: repaired from Usenet");
 }
 
-/// A busy backbone cannot complete its check or block later healthy work.
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_without_a_free_slot_defers_only_its_own_check() {
     let w = world_on(true, |cfg| {
@@ -1278,7 +1223,6 @@ async fn a_provider_without_a_free_slot_defers_only_its_own_check() {
     let now = w.bridge().clock.now();
     let later = now.plus_secs(30 * DAY_SECS);
     w.set_clocks(&healthy, "beta", later, later).await;
-    // Another job holds beta's only slot.
     let beta = w.bridge().cfg.providers[1].clone();
     let held = w
         .bridge()
@@ -1313,7 +1257,6 @@ async fn a_provider_without_a_free_slot_defers_only_its_own_check() {
         "alpha completed independently"
     );
     assert_eq!(w.clocks(&o, "beta").await, beta_due);
-    // A run with only this partial result still completes alpha's check.
     w.set_clocks(&o, "alpha", now, later).await;
     w.set_clocks(&o, "beta", now, later).await;
     assert_eq!(w.scrub().await.checked, 0);
@@ -1341,7 +1284,6 @@ async fn an_unreachable_backbone_backlog_cannot_spend_the_run_quota() {
     w.advance_secs(1);
     w.set_clocks(&healthy, "alpha", w.bridge().clock.now(), later)
         .await;
-    // Drop the listener at the address the configured beta provider uses.
     drop(std::mem::replace(&mut w.servers[1], server().await));
 
     let run = w.scrub().await;
@@ -1383,10 +1325,6 @@ async fn held_copy_checks_wait_for_the_repair_watch() {
     assert_eq!(w.clocks(&held, "alpha").await, (next_watch, later));
 }
 
-/// The breaker: 8 extents of 8 lacking articles on one backbone is a
-/// backbone event, not lost articles. The run stops, nothing is
-/// repaired, and no loss there is repaired until a run that could have
-/// tripped it again does not.
 #[tokio::test(flavor = "current_thread")]
 async fn a_backbone_that_lacks_many_extents_trips_the_breaker_and_re_pins_trickle() {
     let w = world().await;
@@ -1408,8 +1346,6 @@ async fn a_backbone_that_lacks_many_extents_trips_the_breaker_and_re_pins_trickl
     assert_eq!(state.incidents, 1);
     assert_eq!(state.blocked(), ["beta"]);
 
-    // Confirmed an hour later, but beta is still under the incident: one
-    // re-pin a run at most (BLOCKED_REPINS_PER_RUN), the rest stay.
     w.advance_secs(3600);
     let second = w.scrub().await;
     assert_eq!(
@@ -1422,21 +1358,17 @@ async fn a_backbone_that_lacks_many_extents_trips_the_breaker_and_re_pins_trickl
     }
     assert_eq!(held, 1);
 
-    // Beta comes back: 8 clean checks in a row clear the incident.
     for o in &objs {
         let plan = w.plan(o).await;
         w.servers[1].unhide(&plan[0].message_id).await;
     }
     w.advance_secs(3600);
     let third = w.scrub().await;
-    // The one re-pinned in the second run is not due until its bound.
     assert_eq!((third.checked, third.ok, third.repaired), (8, 8, 0));
     assert_eq!(w.state().await.last_incident, None);
     assert!(w.state().await.blocked().is_empty());
 }
 
-/// A run checks at most `SCRUB_EXTENTS_PER_RUN` extents, the one
-/// verified longest ago first; the next run goes on with the rest.
 #[tokio::test(flavor = "current_thread")]
 async fn a_run_checks_its_quota_oldest_verified_first() {
     let w = world_with(|cfg| cfg.scrub.extents_per_run = 2).await;
@@ -1457,8 +1389,6 @@ async fn a_run_checks_its_quota_oldest_verified_first() {
     assert_eq!(w.result(&c).await, "ok");
 }
 
-/// One run at a time: a run while another holds the lease does nothing,
-/// and the dispatcher sends a run only while the lease is free.
 #[tokio::test(flavor = "current_thread")]
 async fn one_run_at_a_time_and_the_dispatcher_sends_one_only_while_the_lease_is_free() {
     let w = world().await;
@@ -1494,7 +1424,6 @@ async fn one_run_at_a_time_and_the_dispatcher_sends_one_only_while_the_lease_is_
             .count(),
         1
     );
-    // The job runs the scrub.
     assert_eq!(
         w.bridge().run_job(&Job::Scrub { v: JOB_VERSION }).await,
         JobOutcome::Ack
@@ -1502,8 +1431,6 @@ async fn one_run_at_a_time_and_the_dispatcher_sends_one_only_while_the_lease_is_
     assert_eq!(w.state().await.checked, 1);
 }
 
-/// `SCRUB=off` (the default): no run is sent, and a run job that arrives
-/// does nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn with_the_scrub_off_nothing_is_sent_and_no_extent_is_checked() {
     let w = world_with(|cfg| cfg.scrub.on = false).await;
@@ -1526,9 +1453,6 @@ async fn with_the_scrub_off_nothing_is_sent_and_no_extent_is_checked() {
     assert_eq!(w.state().await.runs, 0);
 }
 
-/// A repair that does not end (here: nothing runs the verify stage) is
-/// looked at when it should have ended: `stalled`, with an alert, and a
-/// safety copy that went missing meanwhile is written again from Usenet.
 #[tokio::test(flavor = "current_thread")]
 async fn a_repair_that_does_not_end_is_reported_stalled_and_its_safety_copy_kept() {
     let w = world().await;
@@ -1540,7 +1464,6 @@ async fn a_repair_that_does_not_end_is_reported_stalled_and_its_safety_copy_kept
     assert_eq!(w.scrub().await.repaired, 1);
     assert_eq!(w.safety_state(&o).await, "held");
 
-    // An eviction that began before the re-pin took the copy.
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     let bound = repair_bound_secs(w.bridge().cfg.safety_min_age_secs, 3600);
     w.advance_secs(u32::try_from(bound).unwrap() - 1);
@@ -1559,13 +1482,10 @@ async fn a_repair_that_does_not_end_is_reported_stalled_and_its_safety_copy_kept
         .iter()
         .any(|a| a.starts_with("scrub-stalled ") && a.contains("written again")));
 
-    // The pipeline then finishes the repair.
     w.drive(&o).await;
     assert_eq!(w.safety_state(&o).await, "released");
 }
 
-/// An extent of an object that was deleted is never read again and never
-/// brought back: it is skipped, with nothing written to a blob store.
 #[tokio::test(flavor = "current_thread")]
 async fn an_extent_of_a_deleted_object_is_skipped_and_not_re_pinned() {
     let w = world().await;
@@ -1588,14 +1508,12 @@ async fn an_extent_of_a_deleted_object_is_skipped_and_not_re_pinned() {
         puts,
         "no copy written"
     );
-    // Not even selected again at the confirmation interval.
     w.advance_secs(3600);
     let catalog = &w.bridge().catalog;
     let labels = ["alpha".into(), "beta".into()];
     let now = w.bridge().clock.now();
     assert!(catalog.scrub_due(&labels, now, 8).await.unwrap().is_empty());
 
-    // Once GC has marked it deleted, remove its indexed schedules.
     catalog
         .sql
         .inner
@@ -1617,7 +1535,6 @@ async fn an_extent_of_a_deleted_object_is_skipped_and_not_re_pinned() {
     );
 }
 
-/// A 20,000-row ready backlog still reads just one page and its PK joins.
 #[tokio::test(flavor = "current_thread")]
 async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
     let w = world().await;
@@ -1665,8 +1582,6 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
             "an index page, not a scan: {reads:?}"
         );
     }
-    // The age sample's page seeks to its cursor: near the tail of 20,000
-    // copies it reads one page, not the index up to the cursor.
     if db.dialect() == Dialect::Sqlite {
         db.sqlite().reset_read_stats();
     }
@@ -1745,11 +1660,6 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
     }
 }
 
-/// What a healthy check costs the catalogue in rows written, as D1
-/// bills them: one result row per extent, each STAT clock and its index
-/// entry per copy, and per run the lease, its totals and provider slots.
-/// The slots are a per-run cost: the sessions are kept from one extent
-/// to the next, so a run of more extents does not take more of them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_healthy_check_writes_its_result_and_the_run_its_slots() {
     let w = world_on(true, |_| {}).await;
@@ -1778,7 +1688,6 @@ async fn a_healthy_check_writes_its_result_and_the_run_its_slots() {
     assert_eq!(state, 2, "the lease taken, the totals added");
     let copies = spent.table("scrub_copies");
     assert_eq!(copies, 4 * 2 * 2, "each STAT clock and its index entry");
-    // Everything else is the run's provider slots, kept across extents.
     assert_eq!(spent.billed(), extents + copies + state + slots);
     let one = {
         let w = world_on(true, |_| {}).await;
@@ -1816,13 +1725,10 @@ async fn write_meter_separates_enrollment_from_independent_copy_checks() {
     let spent = db.writes().since(&before);
     let enrollment = spent.table("extents") + spent.table("scrub_copies");
     println!("rows written per initial enrollment: {enrollment} (excluding run state)");
-    // The two copies with their due and age index entries, and the
-    // extent's update with its pending-index entry.
     assert_eq!(enrollment, 8);
     assert!(c.scrub_free(token, now).await.unwrap());
     let later = now.plus_secs(100 * DAY_SECS);
     w.set_clocks(&o, "beta", later, later).await;
-    // A BODY pass also moves `last_verified_at` (H6): one row more.
     for (stat, full, kind, expected) in [(now, later, "STAT", 3), (later, now, "BODY", 4)] {
         w.set_clocks(&o, "alpha", stat, full).await;
         let before = db.writes();
@@ -1835,9 +1741,6 @@ async fn write_meter_separates_enrollment_from_independent_copy_checks() {
     }
 }
 
-/// While an incident on a backbone stands, a confirmed loss there is not
-/// re-pinned beyond one a run, and a loss with no intact copy anywhere is
-/// still said to be unrecoverable.
 #[tokio::test(flavor = "current_thread")]
 async fn under_an_incident_one_re_pin_a_run_and_unrecoverable_is_still_said() {
     let w = world().await;
@@ -1864,13 +1767,9 @@ async fn under_an_incident_one_re_pin_a_run_and_unrecoverable_is_still_said() {
     let held = [w.safety_state(&kept).await, w.safety_state(&also).await];
     assert_eq!(held.iter().filter(|s| *s == "held").count(), 1);
     assert_eq!(w.result(&lost).await, "unrecoverable");
-    // The run checked fewer extents than a trip needs: the incident stands.
     assert_eq!(w.state().await.blocked(), ["beta"]);
 }
 
-/// A provider whose drill connections are all the reader may take: the
-/// `STAT` session takes a background slot, so the reader is never short
-/// of its own.
 #[tokio::test(flavor = "current_thread")]
 async fn the_stat_session_never_takes_a_drill_slot_the_reader_needs() {
     let w = world_with(|cfg| {
@@ -1883,7 +1782,6 @@ async fn the_stat_session_never_takes_a_drill_slot_the_reader_needs() {
     let o = w.released("a", 90).await;
     let b = w.released("b", 92).await;
     w.advance_secs(31 * DAY_SECS);
-    // `a` is due for STAT, `b` for a full read in the same run.
     w.full_checks_now(&b).await;
     let run = w.scrub().await;
     assert_eq!((run.checked, run.ok, run.ended), (2, 2, ScrubEnd::Idle));
@@ -1892,8 +1790,6 @@ async fn the_stat_session_never_takes_a_drill_slot_the_reader_needs() {
     assert_eq!(w.result(&b).await, "ok");
 }
 
-/// A re-pinned extent whose watch found no intact copy anywhere stays
-/// watched: once Usenet has it again, its safety copy is written back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_watched_repair_without_any_copy_is_watched_again_and_restored() {
     let w = world().await;
@@ -1903,7 +1799,6 @@ async fn a_watched_repair_without_any_copy_is_watched_again_and_restored() {
     w.scrub().await;
     w.advance_secs(3600);
     assert_eq!(w.scrub().await.repaired, 1);
-    // The copy goes, and so does the article on the other backbone.
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     w.hide(0, &o, 0).await;
     let bound = repair_bound_secs(w.bridge().cfg.safety_min_age_secs, 3600);
@@ -1911,7 +1806,6 @@ async fn a_watched_repair_without_any_copy_is_watched_again_and_restored() {
     assert_eq!(w.scrub().await.unrecoverable, 1);
     assert_eq!(w.result(&o).await, "unrecoverable");
     assert_eq!(w.safety_state(&o).await, "held");
-    // Usenet has it again: the next look writes the copy back.
     let plan = w.plan(&o).await;
     w.servers[0].unhide(&plan[0].message_id).await;
     w.advance_secs(3600);
@@ -1921,14 +1815,10 @@ async fn a_watched_repair_without_any_copy_is_watched_again_and_restored() {
     assert_eq!(w.result(&o).await, "stalled");
 }
 
-/// A provider past its retention answers 430 for what it no longer keeps:
-/// that is no loss of its backbone. Presence is asked of a provider that
-/// retains the articles, as verify asks.
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_past_its_retention_is_not_asked_for_presence() {
     let short = server().await;
     let w = world_with(|cfg| {
-        // First in its backbone's order, keeps 30 days, and has nothing.
         let mut p = provider("p0b", "alpha", &short);
         p.retention_days = Some(30);
         p.post = false;
@@ -1936,7 +1826,6 @@ async fn a_provider_past_its_retention_is_not_asked_for_presence() {
         cfg.providers.insert(0, p);
     })
     .await;
-    // Posted, then on all three servers, then verified and released.
     let plain = pattern(92, PLAIN);
     w.rig.put(&w.signer, BUCKET, "a", &plain).await.expect(200);
     let (generation, extents) = w.rig.live(&w.bucket, "a").await.unwrap();
@@ -1967,7 +1856,6 @@ async fn a_provider_past_its_retention_is_not_asked_for_presence() {
     w.drive(&o).await;
     assert_eq!(w.safety_state(&o).await, "released");
     w.align_clocks(&o).await;
-    // Past its 30 days the short account no longer has them.
     w.advance_secs(31 * DAY_SECS);
     for row in w.plan(&o).await {
         short.hide(&row.message_id).await;
@@ -1977,8 +1865,6 @@ async fn a_provider_past_its_retention_is_not_asked_for_presence() {
     assert_eq!(w.result(&o).await, "ok");
 }
 
-/// A trip on a second backbone keeps the first one's block: no loss on
-/// either is repaired until a clean run.
 #[tokio::test(flavor = "current_thread")]
 async fn incidents_on_two_backbones_block_both() {
     let w = world().await;
@@ -2002,8 +1888,6 @@ async fn incidents_on_two_backbones_block_both() {
     assert_eq!(w.state().await.blocked(), ["alpha", "beta"]);
 }
 
-/// Every write of a run names its lease's token: one whose lease was
-/// taken over writes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_run_whose_lease_was_taken_writes_nothing() {
     let w = world().await;
@@ -2034,15 +1918,12 @@ async fn a_run_whose_lease_was_taken_writes_nothing() {
     assert_eq!(w.result(&o).await, "NULL");
     assert_eq!(w.safety_state(&o).await, "released");
     assert_eq!(w.state().await.runs, 0);
-    // The run that holds it writes.
     assert!(c
         .scrub_record(new, &o.extent, ScrubResult::Ok, now, Some(next))
         .await
         .unwrap());
 }
 
-/// The re-pin's guard: only a released extent whose posting is done and
-/// that a live object holds.
 #[tokio::test(flavor = "current_thread")]
 async fn the_re_pin_is_refused_unless_released_done_and_live() {
     let w = world().await;
@@ -2054,7 +1935,6 @@ async fn the_re_pin_is_refused_unless_released_done_and_live() {
         .unwrap()
         .unwrap();
     let at = (now, now.plus_secs(60));
-    // Held: not yet released.
     let plain = pattern(111, PLAIN);
     w.rig
         .put(&w.signer, BUCKET, "held", &plain)
@@ -2062,7 +1942,6 @@ async fn the_re_pin_is_refused_unless_released_done_and_live() {
         .expect(200);
     let held = w.rig.live(&w.bucket, "held").await.unwrap().1.remove(0);
     assert!(!c.scrub_repin(token, &held.id, at, &[]).await.unwrap());
-    // Released, but its outbox row is not `done`.
     let o = w.released_unenrolled("a", 112).await;
     c.sql
         .inner
@@ -2073,22 +1952,18 @@ async fn the_re_pin_is_refused_unless_released_done_and_live() {
         .await
         .unwrap();
     assert!(!c.scrub_repin(token, &o.extent, at, &[]).await.unwrap());
-    // Released and done, but no live object holds it.
     let gone = w.released_unenrolled("b", 113).await;
     w.rig
         .call(&w.signer, Method::Delete, &path(BUCKET, "b"), &[], &[], b"")
         .await
         .expect(204);
     assert!(!c.scrub_repin(token, &gone.extent, at, &[]).await.unwrap());
-    // Released, done and live: re-pinned.
     let ok = w.released_unenrolled("c", 114).await;
     assert!(c.scrub_repin(token, &ok.extent, at, &[]).await.unwrap());
     assert_eq!(w.safety_state(&ok).await, "held");
     assert_eq!(w.stage(&ok).await, "verify");
 }
 
-/// At most `SCRUB_REPAIRS_PER_RUN` re-pins in a run: the rest stay
-/// `suspect` and come back at the confirm interval.
 #[tokio::test(flavor = "current_thread")]
 async fn a_run_re_pins_at_most_its_cap() {
     let w = world_with(|cfg| cfg.scrub.repairs_per_run = 1).await;
@@ -2105,8 +1980,6 @@ async fn a_run_re_pins_at_most_its_cap() {
     assert_eq!(states.iter().filter(|s| *s == "held").count(), 1);
 }
 
-/// An eviction that began before the re-pin does not delete the safety
-/// copy the re-pin put back: the delete asks again first.
 #[tokio::test(flavor = "current_thread")]
 async fn an_eviction_begun_before_the_re_pin_keeps_the_safety_copy() {
     let w = world().await;
@@ -2140,13 +2013,9 @@ async fn an_eviction_begun_before_the_re_pin_keeps_the_safety_copy() {
         EvictCheck::Moved,
         "re-pinned since the begin: the safety copy stays"
     );
-    // A listing from before the re-pin cannot begin either.
     assert!(!c.begin_evict(&mine).await.unwrap());
 }
 
-/// Bodies no provider serves while every backbone answers `STAT`: the
-/// re-pin records a failed full read on every backbone, so even the
-/// light check reads them in full and releases nothing on `STAT` alone.
 #[tokio::test(flavor = "current_thread")]
 async fn bodies_no_provider_serves_are_never_released_on_stat_alone() {
     let w = world_with(|cfg| {
@@ -2190,10 +2059,6 @@ async fn bodies_no_provider_serves_are_never_released_on_stat_alone() {
     assert!(w.has_safety(&o));
 }
 
-/// A loss on a backbone no provider posts to: verify cannot put it back
-/// there, so the operator is told; the extent is still re-pinned, since
-/// `STAT` and a read assembled across providers do not prove that the
-/// backbones left hold it whole.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_nobody_can_post_is_re_pinned_and_said() {
     let third = server().await;
@@ -2217,9 +2082,6 @@ async fn a_loss_nobody_can_post_is_re_pinned_and_said() {
         .any(|a| a.starts_with("scrub-unpostable ") && a.contains("lacking=[beta]")));
 }
 
-/// A check that still finds a loss on a backbone under an incident sets
-/// the count of clean checks back: short runs do not clear an incident
-/// that lasts.
 #[tokio::test(flavor = "current_thread")]
 async fn a_lasting_incident_is_not_cleared_by_short_runs() {
     let w = world().await;
@@ -2242,7 +2104,6 @@ async fn a_lasting_incident_is_not_cleared_by_short_runs() {
     let state = w.state().await;
     assert_eq!(state.blocked(), ["beta"], "a or b still lacks there");
     assert!(state.incident_clean <= 1, "{}", state.incident_clean);
-    // Clean checks in a row clear it.
     let plan = w.plan(&a).await;
     w.servers[1].unhide(&plan[0].message_id).await;
     for i in 0..8u8 {
@@ -2254,8 +2115,6 @@ async fn a_lasting_incident_is_not_cleared_by_short_runs() {
     let _ = b;
 }
 
-/// A provider without drill connections whose one background slot the
-/// run's `STAT` session holds: the read gets it, and the run goes on.
 #[tokio::test(flavor = "current_thread")]
 async fn the_read_gets_the_slot_the_stat_session_held() {
     let w = world_with(|cfg| {
@@ -2270,8 +2129,6 @@ async fn the_read_gets_the_slot_the_stat_session_held() {
     let p = w.released("b", 191).await;
     let q = w.released("c", 192).await;
     w.advance_secs(31 * DAY_SECS);
-    // STAT, then a full read, then STAT again, on the same constrained
-    // providers: each needs the slot the one before it kept.
     let now = w.bridge().clock.now();
     let far = now.plus_secs(60 * DAY_SECS);
     for name in ["alpha", "beta"] {
@@ -2287,7 +2144,6 @@ async fn the_read_gets_the_slot_the_stat_session_held() {
     }
 }
 
-/// All scheduler listings use bounded ranges on their actual indexes.
 #[tokio::test(flavor = "current_thread")]
 async fn scheduler_queries_use_indexed_ranges_without_sorting() {
     let w = world_on(true, |_| {}).await;
@@ -2342,9 +2198,6 @@ async fn scheduler_queries_use_indexed_ranges_without_sorting() {
     }
 }
 
-/// Two backbones whose providers share one pool of slots: the run's kept
-/// `STAT` session of one is given up for the other, so the run is not
-/// stopped by its own sessions.
 #[tokio::test(flavor = "current_thread")]
 async fn backbones_that_share_a_pool_are_both_asked() {
     let w = world_with(|cfg| {
@@ -2364,8 +2217,6 @@ async fn backbones_that_share_a_pool_are_both_asked() {
     assert_eq!(w.result(&b).await, "ok");
 }
 
-/// A re-pinned extent whose object was deleted meanwhile is left to
-/// garbage collection: the watch writes no copy back for it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_watch_leaves_an_extent_of_a_deleted_object_alone() {
     let w = world().await;
@@ -2393,8 +2244,6 @@ async fn the_watch_leaves_an_extent_of_a_deleted_object_alone() {
     assert_eq!(w.next_at(&o).await, None, "off the due list");
 }
 
-/// The re-pin's guard asks for `released` itself: a held extent whose
-/// posting is done and that a live object holds is not re-pinned.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_extent_whose_posting_is_done_is_not_re_pinned() {
     let w = world().await;
@@ -2421,9 +2270,6 @@ async fn a_held_extent_whose_posting_is_done_is_not_re_pinned() {
         .unwrap());
 }
 
-/// The re-pin counts the copy it puts back as pinned bytes of the
-/// extent: an extent whose released copy was evicted (count 0) has it
-/// counted again.
 #[tokio::test(flavor = "current_thread")]
 async fn the_re_pin_counts_the_copy_it_puts_back() {
     let w = world().await;
@@ -2451,9 +2297,6 @@ async fn the_re_pin_counts_the_copy_it_puts_back() {
     assert_eq!(counted, "1");
 }
 
-/// A copy that cannot be written back after the re-pin is tried again,
-/// and said when it still is not there; the extent stays pinned for the
-/// watch.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_that_cannot_be_written_back_is_tried_again_and_said() {
     let w = world().await;
@@ -2475,7 +2318,6 @@ async fn a_copy_that_cannot_be_written_back_is_tried_again_and_said() {
         .iter()
         .any(|a| a.starts_with("scrub-repair-copy-missing ")));
     assert_eq!(w.safety_state(&o).await, "held");
-    // Looked at again after the confirm interval, not at the bound.
     assert_eq!(
         w.next_at(&o).await,
         Some(w.bridge().clock.now().0 + 3_600_000)
@@ -2483,8 +2325,6 @@ async fn a_copy_that_cannot_be_written_back_is_tried_again_and_said() {
     *w.bridge().safety.fail_put_prefix.borrow_mut() = None;
     let repinned_at = w.scrubbed_at(&o).await.unwrap();
     w.advance_secs(3600);
-    // The early look writes the copy; the repair has not stalled, and is
-    // due again at its own bound.
     let early = w.scrub().await;
     assert_eq!(early.stalled, 0);
     assert!(w.has_safety(&o), "written by the watch");
@@ -2493,8 +2333,6 @@ async fn a_copy_that_cannot_be_written_back_is_tried_again_and_said() {
     assert_eq!(w.next_at(&o).await, Some(repinned_at + bound * 1000));
 }
 
-/// The scrub's reader never takes the read slot a request's cold read is
-/// kept: with that slot held by a request, the run still reads.
 #[tokio::test(flavor = "current_thread")]
 async fn the_scrub_never_takes_the_read_reserve() {
     let w = world_with(|cfg| {
@@ -2507,7 +2345,6 @@ async fn the_scrub_never_takes_the_read_reserve() {
     .await;
     let o = w.released("a", 203).await;
     w.advance_secs(31 * DAY_SECS);
-    // A full read too, not only STAT.
     let now = w.bridge().clock.now();
     for name in ["alpha", "beta"] {
         w.set_clocks(&o, name, now, now).await;
@@ -2521,7 +2358,6 @@ async fn the_scrub_never_takes_the_read_reserve() {
             .unwrap();
         assert!(held.is_some(), "the read reserve of {}", p.id);
     }
-    // Any take of a read slot fails from here on: the run must take none.
     *w.bridge().catalog.sql.fail_matching.borrow_mut() = Some(("ORDER BY slot DESC", 0));
     let run = w.scrub().await;
     *w.bridge().catalog.sql.fail_matching.borrow_mut() = None;
@@ -2533,15 +2369,11 @@ async fn the_scrub_never_takes_the_read_reserve() {
     assert_eq!(w.result(&o).await, "ok");
 }
 
-/// The eviction job, begun before a re-pin, deletes the cache copy but not
-/// the safety copy the re-pin keeps.
 #[tokio::test(flavor = "current_thread")]
 async fn the_eviction_job_keeps_the_safety_copy_of_an_extent_re_pinned_under_it() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
     let o = w.released("a", 204).await;
     assert!(w.has_safety(&o));
-    // Right before the eviction asks whether the copy may still go, the
-    // scrub re-pins the extent.
     *w.bridge().catalog.sql.before_matching.borrow_mut() = Some((
         "FROM extents WHERE id = ?1 AND evict_seq = ?2",
         0,
@@ -2558,9 +2390,6 @@ async fn the_eviction_job_keeps_the_safety_copy_of_an_extent_re_pinned_under_it(
     assert!(w.has_safety(&o), "the safety copy stays");
 }
 
-/// A BODY interruption defers the first extent without changing the due
-/// clocks. After both backbones fail, the rest of their backlog waits for
-/// the next run rather than repeating the same probes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_breaks_off_leaves_its_backbone_due_for_the_next_run() {
     let w = world().await;
@@ -2586,9 +2415,6 @@ async fn a_read_that_breaks_off_leaves_its_backbone_due_for_the_next_run() {
     assert_eq!(again.ok, 2);
 }
 
-/// The extent at which the breaker trips is classified like any other
-/// confirmed loss: with no intact copy anywhere it is `unrecoverable`,
-/// not left `suspect`.
 #[tokio::test(flavor = "current_thread")]
 async fn the_extent_that_trips_the_breaker_is_still_found_unrecoverable() {
     let w = world().await;
@@ -2613,8 +2439,6 @@ async fn the_extent_that_trips_the_breaker_is_still_found_unrecoverable() {
     }
 }
 
-/// A trip is stored at once: a run whose end is never written still
-/// leaves the next one blocked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_trip_is_stored_when_it_happens() {
     let w = world().await;
@@ -2635,8 +2459,6 @@ async fn a_trip_is_stored_when_it_happens() {
     assert_eq!(state.blocked(), ["beta"]);
 }
 
-/// From the cache copy (the last copy), the safety copy is written before
-/// the re-pin and kept even if the guard refuses the re-pin.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cache_sourced_copy_is_written_first_and_kept_when_refused() {
     let w = world().await;
@@ -2658,15 +2480,11 @@ async fn a_cache_sourced_copy_is_written_first_and_kept_when_refused() {
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
     w.scrub().await;
-    // The read that fills the cache comes after the first sighting:
-    // at the sighting the scrub writes a fill that is the only R2 copy
-    // to the safety store itself (`scrub-protect`).
     w.bridge()
         .cache
         .put(&o.extent.cache_key(), cipher, &meta)
         .await
         .unwrap();
-    // The guard will refuse: the outbox row is not `done`.
     w.bridge()
         .catalog
         .sql
@@ -2715,8 +2533,6 @@ async fn a_transient_safety_read_then_lease_loss_does_not_delete_the_copy() {
     assert_eq!(w.scrub().await.repaired, 0);
     w.advance_secs(bridge.cfg.scrub.confirm_secs);
 
-    // Fail the next safety GET, then pause the cache-sourced PUT so
-    // another run can take the scrub lease.
     safety.fail_next_get.set(true);
     safety.hold_put_prefix.replace(Some(safety_key.clone()));
     let run = w.scrub();
@@ -2769,9 +2585,6 @@ async fn cache_repair_does_not_leave_a_copy_after_gc_collects_the_extent() {
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
     assert_eq!(w.scrub().await.repaired, 0);
-    // The read that fills the cache comes after the first sighting:
-    // at the sighting the scrub writes a fill that is the only R2 copy
-    // to the safety store itself (`scrub-protect`).
     bridge
         .cache
         .put(&o.extent.cache_key(), cipher, &meta)
@@ -2877,8 +2690,6 @@ async fn cache_repair_during_gc(enqueue_fault: Option<Trip>, expected_obligation
         ));
         safety.delete(&key).await.unwrap();
         if let Some(fault) = enqueue_fault {
-            // Let the R2 PUT and guarded re-pin batch run; trip the
-            // first enqueue either before it commits or on its reply.
             w.rig.trip().arm(2, fault);
         }
         safety.hold_put_prefix.replace(None);
@@ -2929,8 +2740,6 @@ async fn cache_repair_during_gc(enqueue_fault: Option<Trip>, expected_obligation
     );
 }
 
-/// A clean check carries the count of clean checks across runs: at 8 in a
-/// row the incident clears, however short the runs.
 #[tokio::test(flavor = "current_thread")]
 async fn clean_checks_count_across_runs() {
     let w = world().await;
@@ -2950,8 +2759,6 @@ async fn clean_checks_count_across_runs() {
     assert!(w.state().await.blocked().is_empty(), "7 + 1 clean checks");
 }
 
-/// A run that fails before its first extent gives the lease back and
-/// leaves the incidents as they were.
 #[tokio::test(flavor = "current_thread")]
 async fn a_run_that_fails_at_its_start_keeps_the_incidents() {
     let w = world().await;
@@ -2971,15 +2778,11 @@ async fn a_run_that_fails_at_its_start_keeps_the_incidents() {
     assert_eq!(state.lease_until, None, "the lease is free");
 }
 
-/// A backbone that answers `STAT` for every article but whose provider
-/// does not serve one whole is a loss there too: after the re-pin it gets
-/// a failed full read, so no release counts it on `STAT` alone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_backbone_that_does_not_serve_what_it_says_it_holds_is_read_in_full() {
     let w = world().await;
     let o = w.released("a", 250).await;
     w.full_checks_now(&o).await;
-    // Alpha serves no body (but answers STAT); beta serves them all.
     w.servers[0].set_body_gone(true).await;
     let first = w.scrub().await;
     assert_eq!(first.suspect, 1, "a loss, not ok");
@@ -2989,16 +2792,10 @@ async fn a_backbone_that_does_not_serve_what_it_says_it_holds_is_read_in_full() 
     assert!(alerts().iter().any(|a| a.contains("lacking=[alpha]")));
 }
 
-/// A loss seen once (`suspect`) whose second look breaks off stays
-/// confirmed: the read that broke off records nothing over it, the next
-/// look that finds the loss re-pins the extent, and looks that keep
-/// breaking off are said once the last look that ended is two confirm
-/// intervals old.
 #[tokio::test(flavor = "current_thread")]
 async fn a_confirmed_loss_stays_confirmed_through_a_read_that_breaks_off() {
     let w = world().await;
     let o = w.released("a", 251).await;
-    // No copy in R2: the repair has to come from Usenet.
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     w.advance_secs(31 * DAY_SECS);
     w.hide(1, &o, 1).await;
@@ -3011,7 +2808,6 @@ async fn a_confirmed_loss_stays_confirmed_through_a_read_that_breaks_off() {
             .count()
     };
 
-    // The second look breaks off (no body served anywhere).
     w.advance_secs(3600);
     for s in &w.servers {
         s.drop_next_bodies(1000).await;
@@ -3022,7 +2818,6 @@ async fn a_confirmed_loss_stays_confirmed_through_a_read_that_breaks_off() {
     assert_eq!(w.scrubbed_at(&o).await, seen, "the last look that ended");
     assert_eq!(deferred(o.extent.as_str()), 0, "once is not said");
 
-    // Again, more than two confirm intervals after the look that ended.
     w.advance_secs(3700);
     w.scrub().await;
     assert_eq!(w.result(&o).await, "suspect");
@@ -3032,7 +2827,6 @@ async fn a_confirmed_loss_stays_confirmed_through_a_read_that_breaks_off() {
         "looks that keep breaking off"
     );
 
-    // The next look that reads it confirms the loss and re-pins.
     for s in &w.servers {
         s.drop_next_bodies(0).await;
     }
@@ -3044,16 +2838,8 @@ async fn a_confirmed_loss_stays_confirmed_through_a_read_that_breaks_off() {
     assert!(w.has_safety(&o), "the copy is back, read from alpha");
 }
 
-// ---------------------------------------------------------------------------
-// Review fixes: parity repair, blob-lifetime races, a bad plan, H6 stamp
-// ---------------------------------------------------------------------------
-
-/// Plaintext of three data articles: their extent gets a parity article.
 const PARITY_PLAIN: usize = 1_500_000;
 
-/// Lost on every backbone, within the extent's parity, with no copy in
-/// R2: the repair read rebuilds the lost article from parity. The extent
-/// is re-pinned from the rebuilt bytes, not said to be unrecoverable.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_on_every_backbone_within_its_parity_is_rebuilt_not_lost() {
     let w = world_with(|cfg| {
@@ -3091,8 +2877,6 @@ async fn a_loss_on_every_backbone_within_its_parity_is_rebuilt_not_lost() {
         .any(|a| a.starts_with("scrub-unrecoverable ")));
 }
 
-/// The repair watch of a re-pinned parity extent whose safety copy is
-/// gone rebuilds it from parity too.
 #[tokio::test(flavor = "current_thread")]
 async fn the_repair_watch_rebuilds_a_missing_copy_from_parity() {
     let w = world_with(|cfg| {
@@ -3108,7 +2892,6 @@ async fn the_repair_watch_rebuilds_a_missing_copy_from_parity() {
     w.hide(1, &o, 1).await;
     w.scrub().await;
     w.advance_secs(3600);
-    // The re-pin cannot write its copy: the watch looks again early.
     *w.bridge().safety.fail_put_prefix.borrow_mut() = Some("x/".to_string());
     assert_eq!(w.scrub().await.repaired, 1);
     assert!(!w.has_safety(&o));
@@ -3128,12 +2911,6 @@ async fn the_repair_watch_rebuilds_a_missing_copy_from_parity() {
     assert_eq!(w.result(&o).await, "repairing");
 }
 
-/// The eviction job is paused right after its catalogue check, at the
-/// delete of the safety copy. The scrub then confirms a loss on every
-/// backbone and re-pins the extent from that copy, its last intact one.
-/// The delete that follows must not take the copy of the re-pinned
-/// extent. (Before the fix the check passed, and the copy was deleted
-/// after the re-pin.)
 #[tokio::test(flavor = "current_thread")]
 async fn an_eviction_paused_after_its_check_cannot_delete_a_copy_the_scrub_re_pins() {
     use std::cell::Cell;
@@ -3176,8 +2953,6 @@ async fn an_eviction_paused_after_its_check_cannot_delete_a_copy_the_scrub_re_pi
         }
         () = at_delete => true,
     };
-    // The eviction is past its check (paused at the delete), or it is
-    // over and kept the copy.
     let run = w.scrub().await;
     assert_eq!(run.repaired, 1);
     assert!(alerts().iter().any(|a| a.contains("source=safety")));
@@ -3192,11 +2967,6 @@ async fn an_eviction_paused_after_its_check_cannot_delete_a_copy_the_scrub_re_pi
     );
 }
 
-/// An eviction past its check before any loss was on record ends within
-/// one queue invocation. A loss first seen after that check is not
-/// re-pinned before such an eviction can still be deleting: the scrub
-/// waits two invocation lifetimes from the first sighting, whatever the
-/// confirm interval (short here, as in dev).
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_first_seen_under_a_running_eviction_is_not_re_pinned_before_it_ends() {
     use std::cell::Cell;
@@ -3247,17 +3017,11 @@ async fn a_loss_first_seen_under_a_running_eviction_is_not_re_pinned_before_it_e
     go.set(true);
     evict.await.unwrap();
     assert!(!w.has_safety(&o), "the eviction took the copy, as it may");
-    // Once that eviction is surely over, the loss is handled as found:
-    // no copy is left anywhere, which is said.
     w.bridge().clock.advance_ms(2 * JOB_MAX_AGE_MS);
     let later = w.scrub().await;
     assert_eq!((later.repaired, later.unrecoverable), (0, 1));
 }
 
-/// A re-pin from Usenet writes the safety copy after its catalogue
-/// write. The object is deleted and garbage collection finishes while
-/// that PUT is in flight; the copy that then lands must be collected by
-/// a later GC pass, also when the PUT's reply is lost.
 async fn usenet_repair_put_after_gc(lost_reply: bool, defer_fails: bool) {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
     let o = w.released("a", 243).await;
@@ -3288,13 +3052,11 @@ async fn usenet_repair_put_after_gc(lost_reply: bool, defer_fails: bool) {
         );
         assert_eq!(w.safety_state(&o).await, "deleted", "GC ran to its end");
         if lost_reply {
-            // Both PUTs of the re-pin land and lose their replies.
             let wire = w.rig.trip().clone();
             *safety.before_put.borrow_mut() = Some(Box::new(move |_| wire.arm(0, Trip::Lost)));
             w.rig.trip().arm(0, Trip::Lost);
         }
         if defer_fails {
-            // The watch's early look cannot be scheduled.
             *bridge.catalog.sql.fail_matching.borrow_mut() = Some(("SET scrub_next_at = ?3", 0));
         }
         safety.hold_put_prefix.replace(None);
@@ -3335,16 +3097,11 @@ async fn a_usenet_repair_copy_whose_put_reply_is_lost_after_gc_is_collected() {
     usenet_repair_put_after_gc(true, false).await;
 }
 
-/// The cleanup row is written before the watch is rescheduled: a failed
-/// reschedule cannot leave the copy behind.
 #[tokio::test(flavor = "current_thread")]
 async fn a_lost_repair_put_is_collected_even_if_the_watch_cannot_be_rescheduled() {
     usenet_repair_put_after_gc(true, true).await;
 }
 
-/// The repair watch writes a missing safety copy again after its
-/// liveness check. GC that finishes before that PUT lands must not leave
-/// the copy behind.
 #[tokio::test(flavor = "current_thread")]
 async fn a_watch_rewrite_that_lands_after_gc_is_collected() {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
@@ -3393,9 +3150,6 @@ async fn a_watch_rewrite_that_lands_after_gc_is_collected() {
     assert!(!w.has_safety(&o), "a later GC pass collects it");
 }
 
-/// A plan whose parity addendum cannot be read: that extent is said and
-/// deferred, its loss evidence kept and no pass recorded, and the run
-/// goes on to the next due extent.
 #[tokio::test(flavor = "current_thread")]
 async fn a_malformed_plan_defers_its_extent_and_the_run_goes_on() {
     let w = world_with(|cfg| cfg.packed_plans = true).await;
@@ -3440,7 +3194,6 @@ async fn a_malformed_plan_defers_its_extent_and_the_run_goes_on() {
     assert!(alerts()
         .iter()
         .any(|l| l.starts_with("scrub-bad-plan ") && l.contains(a.extent.as_str())));
-    // a: deferred, its loss kept, no pass recorded.
     assert_eq!(w.result(&a).await, result_before);
     let loss = w
         .scalar(
@@ -3457,8 +3210,6 @@ async fn a_malformed_plan_defers_its_extent_and_the_run_goes_on() {
     assert!(stat < now.plus_secs(DAY_SECS), "deferred, not passed");
 }
 
-/// H6: a successful scheduled BODY check moves `last_verified_at`
-/// forward, never back; a STAT pass and a failed BODY check do not.
 #[tokio::test(flavor = "current_thread")]
 async fn a_scheduled_body_pass_advances_last_verified_at() {
     let w = world().await;
@@ -3472,11 +3223,9 @@ async fn a_scheduled_body_pass_advances_last_verified_at() {
     };
     let released = stamp().await;
     assert_ne!(released, "NULL", "verify stamped the release read");
-    // A STAT pass: nothing read, nothing stamped.
     w.advance_secs(31 * DAY_SECS);
     assert_eq!(w.scrub().await.ok, 1);
     assert_eq!(stamp().await, released);
-    // A BODY pass on both backbones.
     w.advance_secs(60);
     w.full_checks_now(&o).await;
     let now = w.bridge().clock.now();
@@ -3484,7 +3233,6 @@ async fn a_scheduled_body_pass_advances_last_verified_at() {
     assert_eq!(run.ok, 1);
     assert!(run.bytes_read > 0);
     assert_eq!(stamp().await, now.0.to_string());
-    // Never back: a stamp ahead stays.
     let ahead = now.0 + 86_400_000;
     w.bridge()
         .catalog
@@ -3503,7 +3251,6 @@ async fn a_scheduled_body_pass_advances_last_verified_at() {
     w.full_checks_now(&o).await;
     assert_eq!(w.scrub().await.ok, 1);
     assert_eq!(stamp().await, ahead.to_string());
-    // Failed BODY checks stamp nothing.
     w.bridge()
         .catalog
         .sql
@@ -3526,15 +3273,8 @@ async fn a_scheduled_body_pass_advances_last_verified_at() {
     assert_eq!(stamp().await, now.0.to_string());
 }
 
-/// With the scrub on, an extent with a loss on record is not listed for
-/// eviction: both copies stay, counted. One whose loss is recorded after
-/// the listing, right before the deletes, keeps both copies too: the
-/// cache fill can be the only R2 copy left (its safety copy already
-/// evicted), and the repair of that loss may need it. With the scrub off
-/// the old rule holds: both go.
 #[tokio::test(flavor = "current_thread")]
 async fn eviction_keeps_and_counts_the_copies_of_an_extent_with_a_loss_on_record() {
-    // (scrub on, loss recorded only after the listing, safety copy already evicted)
     for (scrub, late, cache_only) in [
         (true, false, false),
         (true, true, false),
@@ -3621,11 +3361,6 @@ async fn eviction_keeps_and_counts_the_copies_of_an_extent_with_a_loss_on_record
     }
 }
 
-/// A full eviction batch of extents with a loss on record (as when a
-/// backbone outage leaves many extents suspect) is at the head of the
-/// eviction order. The extent behind them is evicted by the same drain,
-/// their copies stay, and their read stamps (what the adaptive cap
-/// measures) are not touched.
 #[tokio::test(flavor = "current_thread")]
 async fn kept_copies_at_the_head_of_the_order_do_not_stall_eviction() {
     use velmora_bridge::jobs::EVICT_BATCH;
@@ -3684,8 +3419,6 @@ async fn kept_copies_at_the_head_of_the_order_do_not_stall_eviction() {
     }
 }
 
-/// Re-pins `o` from Usenet (beta lacks article 0) without its safety
-/// copy: the PUT is refused, so its watch looks again early.
 async fn repinned_without_its_copy(w: &World, o: &Obj) {
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     w.advance_secs(31 * DAY_SECS);
@@ -3699,9 +3432,6 @@ async fn repinned_without_its_copy(w: &World, o: &Obj) {
     assert_eq!(w.safety_state(o).await, "held");
 }
 
-/// The watch's safety GET fails while Usenet and the cache have nothing:
-/// that is no proof the copy is gone. Not `unrecoverable`; looked at
-/// again, and said once the stores answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_safety_read_in_the_watch_is_not_called_unrecoverable() {
     let w = world().await;
@@ -3724,13 +3454,10 @@ async fn a_failed_safety_read_in_the_watch_is_not_called_unrecoverable() {
         Some(w.bridge().clock.now().0 + 3_600_000),
         "looked at again after the confirm interval"
     );
-    // With every store answering, nothing intact anywhere is said.
     w.advance_secs(3600);
     assert_eq!(w.scrub().await.unrecoverable, 1);
 }
 
-/// The watch's Usenet read breaks off, and the cache holds an intact
-/// copy: the safety copy is written from the cache, not deferred.
 #[tokio::test(flavor = "current_thread")]
 async fn an_interrupted_watch_read_restores_the_copy_from_the_cache() {
     let w = world().await;
@@ -3766,8 +3493,6 @@ async fn an_interrupted_watch_read_restores_the_copy_from_the_cache() {
     assert_eq!(w.result(&o).await, "repairing");
 }
 
-/// A cache-sourced repair PUT that lands while GC finishes, and whose
-/// reply is lost: the copy is collected by a later GC pass.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cache_repair_put_with_a_lost_reply_after_gc_is_collected() {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
@@ -3787,9 +3512,6 @@ async fn a_cache_repair_put_with_a_lost_reply_after_gc_is_collected() {
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
     assert_eq!(w.scrub().await.suspect, 1);
-    // The read that fills the cache comes after the first sighting:
-    // at the sighting the scrub writes a fill that is the only R2 copy
-    // to the safety store itself (`scrub-protect`).
     bridge
         .cache
         .put(&o.extent.cache_key(), cipher, &meta)
@@ -3829,13 +3551,9 @@ async fn a_cache_repair_put_with_a_lost_reply_after_gc_is_collected() {
     assert!(!w.has_safety(&o), "a later GC pass collects it");
 }
 
-/// A loss recorded on a backbone that no longer counts is never checked
-/// again, so it must not keep an extent out of eviction: only losses on
-/// the backbones that count now fence it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_loss_on_a_backbone_that_no_longer_counts_does_not_keep_the_copies() {
     for (backbone, kept) in [("beta", false), ("alpha", true)] {
-        // beta reads, but no longer counts toward a release.
         let w = world_with(|cfg| {
             cfg.hot_cap_bytes = 1;
             cfg.required_backbones = 1;
@@ -3845,7 +3563,6 @@ async fn a_loss_on_a_backbone_that_no_longer_counts_does_not_keep_the_copies() {
         let o = w.released("a", 255).await;
         assert!(w.has_safety(&o));
         let now = w.bridge().clock.now().0;
-        // The loss beta's copy had while it still counted, or a loss on alpha.
         w.bridge()
             .catalog
             .sql
@@ -3884,12 +3601,6 @@ async fn a_loss_on_a_backbone_that_no_longer_counts_does_not_keep_the_copies() {
     }
 }
 
-/// A copy check reads the provider pool while the run keeps a session
-/// from the check before. A pool read that outlasts that session's slot
-/// does not keep the socket past it: the session is ended (its slot
-/// freed) while the read is still pending, and the same read then goes
-/// on and the check completes. The rig's budget gets a sleeper on the
-/// test clock for this.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_pool_read_ends_the_retained_sessions_before_their_slots_run_out() {
     use std::cell::RefCell;
@@ -3929,7 +3640,6 @@ async fn a_slow_pool_read_ends_the_retained_sessions_before_their_slots_run_out(
         }
     };
     let sql = &w.bridge().catalog.sql;
-    // The pool read of the second copy check (beta), with alpha's session kept.
     sql.stall_query_matching
         .set(Some(("SUM(held), SUM(uses)", 1)));
     let run = w.scrub();
@@ -3943,11 +3653,7 @@ async fn a_slow_pool_read_ends_the_retained_sessions_before_their_slots_run_out(
             "0",
             "alpha's session is kept into beta's check"
         );
-        // The pool read outlasts the slot of the kept session.
         w.advance_secs(PERMIT_SECS + 60);
-        // Bounded by time, not executor turns: ending the session is
-        // catalogue I/O, which on PostgreSQL takes real round trips.
-        // The whole wait is bounded, a stalled count read with it.
         let ended = async {
             while held().await != "0" {
                 tokio::task::yield_now().await;
@@ -3967,21 +3673,12 @@ async fn a_slow_pool_read_ends_the_retained_sessions_before_their_slots_run_out(
     assert_eq!(w.result(&o).await, "ok");
 }
 
-// ---------------------------------------------------------------------------
-// Second re-review: releasability, write-ahead PUT intents, bad packed
-// plans, bounded eviction windows, lost re-pin replies
-// ---------------------------------------------------------------------------
-
 fn cfg_mut(w: &mut World) -> &mut velmora_bridge::config::BridgeConfig {
     &mut std::rc::Rc::get_mut(&mut w.rig.bridge)
         .expect("no request in flight")
         .cfg
 }
 
-/// A backbone that held a released extent stops counting: the extent is
-/// no longer releasable under the backbones that count now (one of the
-/// two required), so eviction must not delete its last R2 copy, with no
-/// loss on record anywhere and with the scrub off as well.
 #[tokio::test(flavor = "current_thread")]
 async fn eviction_keeps_the_last_copy_of_an_extent_not_releasable_under_the_counting_backbones() {
     for scrub in [true, false] {
@@ -3994,7 +3691,6 @@ async fn eviction_keeps_the_last_copy_of_an_extent_not_releasable_under_the_coun
         cfg_mut(&mut w).providers[1].release = false;
         w.bridge().evict_batch(0).await.unwrap();
         assert!(w.has_safety(&o), "scrub={scrub}: the last copy stays");
-        // Both backbones counting again: it may go.
         cfg_mut(&mut w).providers[1].release = true;
         w.bridge().evict_batch(0).await.unwrap();
         assert!(
@@ -4004,10 +3700,6 @@ async fn eviction_keeps_the_last_copy_of_an_extent_not_releasable_under_the_coun
     }
 }
 
-/// The protection clears by itself: with beta retired and gamma counting
-/// in its place, the scrub's next look re-verifies the extent (re-pinned,
-/// posted to gamma, released on alpha and gamma), and eviction may then
-/// take its R2 copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_retired_backbone_is_replaced_by_a_scrub_re_verify_and_eviction_then_proceeds() {
     let gamma = server().await;
@@ -4049,10 +3741,6 @@ async fn a_retired_backbone_is_replaced_by_a_scrub_re_verify_and_eviction_then_p
     assert!(!w.has_safety(&o), "releasable again: evicted");
 }
 
-/// A cache-sourced repair whose run stops between the PUT and its
-/// catalogue update (the re-pin batch never runs), after GC collected
-/// the extent: the write-ahead intent is reconciled by a later run, once
-/// the PUT can no longer land, and GC collects the copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later() {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
@@ -4072,9 +3760,6 @@ async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later()
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
     assert_eq!(w.scrub().await.suspect, 1);
-    // The read that fills the cache comes after the first sighting:
-    // at the sighting the scrub writes a fill that is the only R2 copy
-    // to the safety store itself (`scrub-protect`).
     bridge
         .cache
         .put(&o.extent.cache_key(), cipher, &meta)
@@ -4098,7 +3783,6 @@ async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later()
             JobOutcome::Ack
         );
         assert_eq!(w.safety_state(&o).await, "deleted", "GC ran to its end");
-        // The re-pin batch that follows the PUT never answers.
         bridge.catalog.sql.stall_batch_key.set(Some(id));
         safety.hold_put_prefix.replace(None);
         while bridge.catalog.sql.stall_batch_key.get().is_some() {
@@ -4109,7 +3793,6 @@ async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later()
         () = collect => {}
         _ = &mut run => panic!("the run ended with its re-pin stalled"),
     }
-    // The invocation is cancelled there: the PUT landed, nothing after it ran.
     drop(run);
     bridge.catalog.sql.selected_batch.disarm();
     assert!(w.has_safety(&o), "the PUT landed");
@@ -4118,7 +3801,6 @@ async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later()
         JobOutcome::Ack
     );
     assert!(w.has_safety(&o), "no cleanup was queued before the cancel");
-    // Once the cancelled invocation can no longer write, a run reconciles.
     bridge
         .clock
         .advance_ms(velmora_bridge::jobtable::JOB_MAX_AGE_MS + 1);
@@ -4138,12 +3820,8 @@ async fn a_repair_put_cancelled_before_its_catalogue_update_is_collected_later()
     );
 }
 
-/// A packed data plan that cannot be decoded: its extent is said and
-/// deferred, its evidence kept, and the run goes on, on the scheduled
-/// path and on the repair watch's.
 #[tokio::test(flavor = "current_thread")]
 async fn a_corrupt_packed_plan_defers_its_extent_and_the_run_goes_on() {
-    // Scheduled checks.
     let w = world_with(|cfg| cfg.packed_plans = true).await;
     let a = w.released("a", 12).await;
     let b = w.released("b", 13).await;
@@ -4183,7 +3861,6 @@ async fn a_corrupt_packed_plan_defers_its_extent_and_the_run_goes_on() {
     let (stat, _) = w.clocks(&a, "alpha").await;
     assert!(stat > now && stat < now.plus_secs(DAY_SECS), "deferred");
 
-    // The repair watch of a re-pinned extent.
     let w = world_with(|cfg| cfg.packed_plans = true).await;
     let a = w.released("a", 14).await;
     let b = w.released("b", 15).await;
@@ -4219,9 +3896,6 @@ async fn a_corrupt_packed_plan_defers_its_extent_and_the_run_goes_on() {
     );
 }
 
-/// 20,000 extents with a loss on record (protected) sit at the head of
-/// the eviction order, ahead of one that may go. Each drain step reads
-/// one bounded window, and the steps reach that extent.
 #[tokio::test(flavor = "current_thread")]
 async fn eviction_steps_stay_bounded_past_a_long_protected_prefix() {
     use velmora_bridge::jobs::EVICT_WINDOW;
@@ -4304,7 +3978,6 @@ async fn eviction_steps_stay_bounded_past_a_long_protected_prefix() {
     }
     assert!(!w.has_safety(&o), "reached and evicted after {steps} steps");
     assert!(steps >= 20_000 / EVICT_WINDOW as usize, "one window a step");
-    // PostgreSQL: the window's index scan stops at the window.
     #[cfg(feature = "testkit-pg")]
     if let Some(pg) = db.postgres() {
         let client = pg.client().await.unwrap();
@@ -4352,8 +4025,6 @@ async fn eviction_steps_stay_bounded_past_a_long_protected_prefix() {
     }
 }
 
-/// The SQLite windows read `extents_evictable` in order with key lookups
-/// in `scrub_copies`: no sort, no scan.
 #[tokio::test(flavor = "current_thread")]
 async fn the_eviction_windows_read_their_index_in_order() {
     let w = world_on(true, |_| {}).await;
@@ -4387,9 +4058,6 @@ async fn the_eviction_windows_read_their_index_in_order() {
     }
 }
 
-/// A Usenet-sourced re-pin whose batch committed but whose reply was
-/// lost: a point read finds it re-pinned, and the safety copy is written
-/// as after any re-pin, not left missing until the repair bound.
 #[tokio::test(flavor = "current_thread")]
 async fn a_re_pin_whose_reply_is_lost_still_writes_the_safety_copy() {
     let w = world().await;
@@ -4399,7 +4067,6 @@ async fn a_re_pin_whose_reply_is_lost_still_writes_the_safety_copy() {
     w.hide(1, &o, 0).await;
     assert_eq!(w.scrub().await.suspect, 1);
     w.advance_secs(3600);
-    // The re-pin batch (the statement that pins the extent again).
     w.bridge()
         .catalog
         .sql
@@ -4415,9 +4082,6 @@ async fn a_re_pin_whose_reply_is_lost_still_writes_the_safety_copy() {
     assert!(w.has_safety(&o), "the copy is written as after any re-pin");
 }
 
-/// Expired PUT intents are reconciled oldest first: newer intents of
-/// extents whose ids sort lower cannot keep an expired one out of the
-/// page.
 #[tokio::test(flavor = "current_thread")]
 async fn an_expired_put_intent_is_not_held_up_by_newer_ones() {
     let w = world().await;
@@ -4440,9 +4104,6 @@ async fn an_expired_put_intent_is_not_held_up_by_newer_ones() {
     );
 }
 
-/// A re-verify that waits on the extent's own deadline (no copy check
-/// due) keeps a deadline whatever stops it: past the run's re-pins, or a
-/// plan that cannot be decoded. It is never left without one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deferred_re_verify_keeps_its_deadline() {
     let mut w = world_with(|cfg| {
@@ -4452,12 +4113,9 @@ async fn a_deferred_re_verify_keeps_its_deadline() {
     .await;
     let o = w.released("a", 18).await;
     cfg_mut(&mut w).providers[1].release = false;
-    // A passing check: not releasable under alpha alone, no re-pin left.
     w.advance_secs(31 * DAY_SECS);
     w.scrub().await;
     let deferred = w.next_at(&o).await.expect("a deadline");
-    // Its own deadline comes, with no copy check due, and the plan
-    // cannot be decoded.
     w.bridge()
         .catalog
         .sql
@@ -4480,9 +4138,6 @@ async fn a_deferred_re_verify_keeps_its_deadline() {
     );
 }
 
-/// With the scrub on, the cache fill of a pinned extent under a scrub
-/// repair stays: its safety copy could not be written, and the repair
-/// watch writes it from that fill.
 #[tokio::test(flavor = "current_thread")]
 async fn the_cache_fill_of_an_extent_under_repair_is_not_evicted() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4517,8 +4172,6 @@ async fn the_cache_fill_of_an_extent_under_repair_is_not_evicted() {
     );
 }
 
-/// A backlog of expired PUT intents is reconciled a bounded page a run,
-/// whatever the configured re-pins: the run's own work is not held up.
 #[tokio::test(flavor = "current_thread")]
 async fn a_backlog_of_put_intents_is_reconciled_a_bounded_page_a_run() {
     let w = world_with(|cfg| cfg.scrub.repairs_per_run = 10_000).await;
@@ -4536,12 +4189,6 @@ async fn a_backlog_of_put_intents_is_reconciled_a_bounded_page_a_run() {
     assert_eq!(w.rig.count("scan_cursors WHERE k LIKE 'scrub-put:%'"), 0);
 }
 
-// ---------------------------------------------------------------------------
-// Round 4: one release rule for eviction and the scrub
-// ---------------------------------------------------------------------------
-
-/// Sets an extent's release evidence to `entries` (backbone, kind) for its
-/// current plan.
 async fn set_evidence(w: &World, o: &Obj, entries: &[(&str, &str)]) {
     let json = entries
         .iter()
@@ -4566,11 +4213,6 @@ async fn set_evidence(w: &World, o: &Obj, entries: &[(&str, &str)]) {
         .unwrap();
 }
 
-/// Retiring the only backbone with a full pass: two counting backbones
-/// still hold presence passes, but the release rule wants a full pass on
-/// a counting backbone (`VERIFY_MODE=body`, and a sampled extent under
-/// the light check). Eviction keeps the last copy, and the scrub
-/// re-verifies.
 #[tokio::test(flavor = "current_thread")]
 async fn retiring_the_only_backbone_with_a_full_pass_keeps_the_last_copy() {
     use velmora_bridge::config::VerifyMode;
@@ -4598,7 +4240,6 @@ async fn retiring_the_only_backbone_with_a_full_pass_keeps_the_last_copy() {
             w.has_safety(&o),
             "{mode:?}: no full pass on a counting backbone"
         );
-        // The scrub's next passing look re-verifies it.
         w.advance_secs(31 * DAY_SECS);
         w.scrub().await;
         assert!(
@@ -4611,10 +4252,6 @@ async fn retiring_the_only_backbone_with_a_full_pass_keeps_the_last_copy() {
     }
 }
 
-/// Release evidence that cannot be read strictly (an object instead of an
-/// array, a plan revision that is not a number, a missing kind) is no
-/// release on SQLite and PostgreSQL alike: those extents keep their copy,
-/// and the window goes on to the next extent, which is evicted.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_release_evidence_is_no_release_and_the_window_goes_on() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4662,9 +4299,6 @@ async fn malformed_release_evidence_is_no_release_and_the_window_goes_on() {
     assert!(!w.has_safety(&good), "the window went on past them");
 }
 
-/// A re-pinned extent whose safety copy could not be written and whose
-/// cache fill is intact: eviction keeps that fill with the scrub turned
-/// off as well, since the fence reads the safety copy, not the switch.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pending_repairs_cache_fill_stays_with_the_scrub_off() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4701,10 +4335,6 @@ async fn a_pending_repairs_cache_fill_stays_with_the_scrub_off() {
     );
 }
 
-/// Every re-verify that does not end in a re-pin keeps a retry one
-/// confirm interval ahead, also when no regular check is due: a cache
-/// copy that could not be written as the safety copy, and a read that
-/// broke off.
 #[tokio::test(flavor = "current_thread")]
 async fn an_incomplete_re_verify_always_keeps_a_retry() {
     for case in ["put-refused", "interrupted"] {
@@ -4737,7 +4367,6 @@ async fn an_incomplete_re_verify_always_keeps_a_retry() {
                 w.bridge().safety.refuse_puts(true);
             }
             _ => {
-                // No R2 copy either: the read that breaks off is all.
                 assert!(w.bridge().safety.lose(&o.extent.safety_key()));
                 for s in &w.servers {
                     s.drop_next_bodies(1000).await;
@@ -4753,8 +4382,6 @@ async fn an_incomplete_re_verify_always_keeps_a_retry() {
             Some(now + 3_600_000),
             "{case}: a retry"
         );
-        // The retry itself, with no regular check due, fails the same way
-        // and keeps the next one.
         w.advance_secs(3600);
         w.scrub().await;
         let now = w.bridge().clock.now().0;
@@ -4766,8 +4393,6 @@ async fn an_incomplete_re_verify_always_keeps_a_retry() {
     }
 }
 
-/// With `EVICTION=paused` no drain starts and a queued step does nothing,
-/// even over the cap.
 #[tokio::test(flavor = "current_thread")]
 async fn a_paused_eviction_deletes_nothing() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4781,10 +4406,6 @@ async fn a_paused_eviction_deletes_nothing() {
     assert!(!w.has_safety(&o), "resumed: evicted");
 }
 
-/// With the scrub on, an extent eviction keeps for want of a release whose
-/// only R2 copy is a cache fill (which the cache bucket's lifecycle rule
-/// may expire) gets a scrub deadline at once, and the re-verify then
-/// writes a safety copy, with no regular check due.
 #[tokio::test(flavor = "current_thread")]
 async fn a_kept_cache_only_extent_gets_a_safety_copy_back_soon() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4827,7 +4448,6 @@ async fn a_kept_cache_only_extent_gets_a_safety_copy_back_soon() {
     assert!(w.has_safety(&o), "the re-verify wrote a safety copy");
 }
 
-/// Puts an intact cache fill of `o` in place and counts it.
 async fn cache_fill(w: &World, o: &Obj, name: &str, cipher: Vec<u8>) {
     let extent = w.rig.live(&w.bucket, name).await.unwrap().1.remove(0);
     let meta = BlobMeta {
@@ -4847,9 +4467,6 @@ async fn cache_fill(w: &World, o: &Obj, name: &str, cipher: Vec<u8>) {
         .unwrap();
 }
 
-/// A pinned extent's cache fill that eviction keeps (no safety copy in
-/// place) does not end the drain: the extents behind it in the order
-/// still go.
 #[tokio::test(flavor = "current_thread")]
 async fn a_kept_cache_fill_does_not_end_the_drain() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4863,7 +4480,6 @@ async fn a_kept_cache_fill_does_not_end_the_drain() {
         .bytes;
     repinned_without_its_copy(&w, &a).await;
     cache_fill(&w, &a, "a", cipher).await;
-    // `b` was read after `a`: it comes after it in the order.
     w.bridge()
         .catalog
         .sql
@@ -4886,10 +4502,6 @@ async fn a_kept_cache_fill_does_not_end_the_drain() {
     assert!(!w.has_safety(&b), "the drain went on past the kept fill");
 }
 
-/// A Usenet repair whose safety PUTs fail leaves no object with other
-/// bytes under the safety key: eviction would take it for the copy and
-/// delete a later intact cache fill, and a catalogue replay for a pinned
-/// copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_wrong_safety_object_is_not_taken_for_the_copy() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4919,9 +4531,6 @@ async fn a_wrong_safety_object_is_not_taken_for_the_copy() {
     );
 }
 
-/// A refill between the begin and the pre-delete check (the sequence
-/// moved) ends the drain, as a refused claim does: what it still has to
-/// evict is no longer known. A loss alone is passed over.
 #[tokio::test(flavor = "current_thread")]
 async fn a_moved_sequence_at_the_pre_delete_check_ends_the_drain() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -4954,11 +4563,6 @@ async fn a_moved_sequence_at_the_pre_delete_check_ends_the_drain() {
     assert!(w.has_safety(&b), "the drain ended at the moved extent");
 }
 
-/// Where the scrub holds no verified bytes of the extent (Usenet lacks
-/// it too), a safety object whose bytes are not the extent's is uncounted
-/// but kept: its intact chunks are the last readable bytes. A range read
-/// of an intact chunk still serves verified bytes; one that touches the
-/// bad chunk is still refused.
 #[tokio::test(flavor = "current_thread")]
 async fn without_verified_bytes_a_wrong_safety_object_is_uncounted_and_kept() {
     let w = world().await;
@@ -5000,9 +4604,6 @@ async fn without_verified_bytes_a_wrong_safety_object_is_uncounted_and_kept() {
     );
 }
 
-/// The race the compare-and-set closes: a cold fill counts the copy it
-/// wrote between the scrub's check of the object and its uncount. The
-/// copy stays counted, and the scrub deletes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_counted_after_the_scrubs_check_stays_counted_and_is_not_deleted() {
     let w = world().await;
@@ -5019,8 +4620,6 @@ async fn a_copy_counted_after_the_scrubs_check_stays_counted_and_is_not_deleted(
     *w.bridge().safety.before_delete.borrow_mut() = Some(Box::new(move |k: &str| {
         *seen.borrow_mut() = Some(k.to_owned())
     }));
-    // Right after the scrub's check of the object, before its uncount:
-    // what a cold fill's count of the copy it wrote does (`SAFETY_WRITTEN`).
     let bridge = std::rc::Rc::clone(&w.rig.bridge);
     let extent = o.extent.as_str().to_owned();
     let fired = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -5057,7 +4656,6 @@ async fn a_copy_counted_after_the_scrubs_check_stays_counted_and_is_not_deleted(
             && a.ends_with("; changed since the check; kept, still counted")));
 }
 
-/// Writes the extent's own bytes under its safety key, as a checked put.
 async fn put_safety_copy(w: &World, o: &Obj, name: &str, cipher: Vec<u8>) {
     let extent = w.rig.live(&w.bucket, name).await.unwrap().1.remove(0);
     let meta = BlobMeta {
@@ -5072,9 +4670,6 @@ async fn put_safety_copy(w: &World, o: &Obj, name: &str, cipher: Vec<u8>) {
         .unwrap();
 }
 
-/// A pinned extent's cache fill goes only while its safety copy is in
-/// place: a blob the store checked as the extent's bytes. A blob that is
-/// only there (other bytes, never checked) is not the copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_fill_stays_while_the_safety_blob_is_not_the_extents() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5092,9 +4687,6 @@ async fn a_pinned_fill_stays_while_the_safety_blob_is_not_the_extents() {
     );
 }
 
-/// The scrub moves the sequence before it stops counting a safety object: an
-/// eviction that claimed the pinned row and found the copy in place, but
-/// whose claim moved before the delete, deletes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_fill_eviction_checks_its_claim_after_the_safety_check() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5109,7 +4701,6 @@ async fn a_pinned_fill_eviction_checks_its_claim_after_the_safety_check() {
     put_safety_copy(&w, &o, "a", cipher.clone()).await;
     cache_fill(&w, &o, "a", cipher).await;
     let c = &w.bridge().catalog;
-    // What the scrub does before it deletes a safety object.
     *c.sql.before_matching.borrow_mut() = Some((
         "FROM extents WHERE id = ?1 AND evict_seq = ?2",
         0,
@@ -5129,10 +4720,6 @@ async fn a_pinned_fill_eviction_checks_its_claim_after_the_safety_check() {
     );
 }
 
-/// A released extent eviction keeps for want of a release, whose only R2
-/// copy is a cache fill 29.9 days old: the fill is written to the safety
-/// store when eviction keeps it, so the cache's 30-day lifecycle rule
-/// cannot take the last R2 copy. With the scrub on and off alike.
 #[tokio::test(flavor = "current_thread")]
 async fn a_kept_fill_near_the_cache_expiry_is_promoted_to_the_safety_store() {
     for scrub in [true, false] {
@@ -5152,13 +4739,11 @@ async fn a_kept_fill_near_the_cache_expiry_is_promoted_to_the_safety_store() {
             .await
             .unwrap();
         cache_fill(&w, &o, "a", cipher.clone()).await;
-        // The fill is 29.9 days old when eviction looks at it.
         w.advance_secs(29 * DAY_SECS + 77_760);
         cfg_mut(&mut w).scrub.on = scrub;
         cfg_mut(&mut w).providers[1].release = false;
         w.bridge().evict_batch(0).await.unwrap();
         assert!(w.bridge().cache.contains(&o.extent.cache_key()), "kept");
-        // Day 30: the cache's lifecycle rule takes the fill.
         w.advance_secs(8_640);
         assert!(w.bridge().cache.lose(&o.extent.cache_key()));
         let stored = w.bridge().safety.stored(&key);
@@ -5180,9 +4765,6 @@ async fn a_kept_fill_near_the_cache_expiry_is_promoted_to_the_safety_store() {
     }
 }
 
-/// The retry of a re-verify is on record before the re-verify writes or
-/// records anything: an invocation that ends during its cache-to-safety
-/// write (after the copy checks were recorded) leaves the retry behind.
 #[tokio::test(flavor = "current_thread")]
 async fn a_re_verify_retry_is_on_record_before_its_safety_write() {
     let mut w = world().await;
@@ -5208,7 +4790,6 @@ async fn a_re_verify_retry_is_on_record_before_its_safety_write() {
         () = held => {}
         _ = &mut run => panic!("the run ended before its safety write"),
     }
-    // The invocation ends there.
     drop(run);
     safety.hold_put_prefix.replace(None);
     let now = w.bridge().clock.now().0;
@@ -5219,9 +4800,6 @@ async fn a_re_verify_retry_is_on_record_before_its_safety_write() {
     );
 }
 
-/// `/_admin/evict` applies eviction's last-copy rule and its pause: a
-/// cache fill that is an unreleasable extent's only R2 copy stays, and
-/// nothing is deleted while `EVICTION=paused`.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_evict_keeps_a_last_copy_and_honours_the_pause() {
     let mut w = world().await;
@@ -5262,7 +4840,6 @@ async fn admin_evict_keeps_a_last_copy_and_honours_the_pause() {
     );
 }
 
-/// Makes `o` a released extent whose only R2 copy is a counted cache fill.
 async fn cache_only(w: &World, o: &Obj, name: &str) {
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
@@ -5280,7 +4857,6 @@ async fn cache_only(w: &World, o: &Obj, name: &str) {
     cache_fill(w, o, name, cipher).await;
 }
 
-/// Runs every queued eviction step, the ones they queue too.
 async fn drain_steps(w: &World) {
     loop {
         let steps: Vec<Job> = w
@@ -5301,9 +4877,6 @@ async fn drain_steps(w: &World) {
     }
 }
 
-/// More kept cache-only fills in one window than a step writes: the drain
-/// goes on from the first one not written, and every one gets its safety
-/// copy, however the drain's target falls.
 #[tokio::test(flavor = "current_thread")]
 async fn every_kept_fill_of_a_window_is_promoted_before_the_drain_moves_past_it() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5323,10 +4896,6 @@ async fn every_kept_fill_of_a_window_is_promoted_before_the_drain_moves_past_it(
     }
 }
 
-/// `deleted` names a safety copy given up (a restore without one, a
-/// drill), not an extent out of service: a live extent in that state with
-/// no release evidence keeps its cache fill, in the drain and in
-/// `/_admin/evict`, and no safety copy is written for it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_live_extent_without_its_safety_copy_keeps_its_fill_unwritten() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5367,9 +4936,6 @@ async fn a_live_extent_without_its_safety_copy_keeps_its_fill_unwritten() {
     assert_eq!(r.status, 200);
 }
 
-/// `/_admin/evict` decides each extent's last-copy rule right before its
-/// deletes: a loss the scrub records after the request began keeps the
-/// fill that is the extent's only R2 copy.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_evict_sees_a_loss_recorded_during_the_request() {
     let w = world().await;
@@ -5405,10 +4971,6 @@ async fn admin_evict_sees_a_loss_recorded_during_the_request() {
     );
 }
 
-/// Kept fills with nothing to write (the fill is gone from the cache, as
-/// the lifecycle rule takes it while it is still counted) do not take a
-/// step's share: with nine of them at the head (unstamped legacy rows), the
-/// drain still reaches the extent behind them.
 #[tokio::test(flavor = "current_thread")]
 async fn kept_fills_with_nothing_to_write_do_not_hold_the_drain() {
     let w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5452,10 +5014,6 @@ async fn kept_fills_with_nothing_to_write_do_not_hold_the_drain() {
     assert!(!w.has_safety(&last), "the extent behind them was evicted");
 }
 
-/// An eviction step that ends between a promotion's write and its
-/// collection guard, after the object was deleted and collected: a later
-/// eviction step reconciles the write-ahead intent, with the scrub off,
-/// and the copy is collected.
 #[tokio::test(flavor = "current_thread")]
 async fn an_interrupted_promotion_is_collected_by_a_later_step() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5480,7 +5038,6 @@ async fn an_interrupted_promotion_is_collected_by_a_later_step() {
             bridge.run_job(&Job::Gc { v: JOB_VERSION }).await,
             JobOutcome::Ack
         );
-        // The guard after the write never answers.
         bridge
             .catalog
             .sql
@@ -5512,8 +5069,6 @@ async fn an_interrupted_promotion_is_collected_by_a_later_step() {
     );
 }
 
-/// As above, with the tier under its cap afterwards: no eviction step runs,
-/// and the dispatcher's eviction check reconciles the intent.
 #[tokio::test(flavor = "current_thread")]
 async fn an_interrupted_promotion_is_collected_by_the_dispatcher_under_the_cap() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5538,7 +5093,6 @@ async fn an_interrupted_promotion_is_collected_by_the_dispatcher_under_the_cap()
             bridge.run_job(&Job::Gc { v: JOB_VERSION }).await,
             JobOutcome::Ack
         );
-        // The guard after the write never answers.
         bridge
             .catalog
             .sql
@@ -5559,8 +5113,6 @@ async fn an_interrupted_promotion_is_collected_by_the_dispatcher_under_the_cap()
     bridge
         .clock
         .advance_ms(velmora_bridge::jobtable::JOB_MAX_AGE_MS + 1);
-    // The tier is under its cap now: no drain runs, the dispatcher's check
-    // still reconciles.
     cfg_mut(&mut w).hot_cap_bytes = u64::MAX / 4;
     let bridge = w.bridge();
     bridge
@@ -5577,9 +5129,6 @@ async fn an_interrupted_promotion_is_collected_by_the_dispatcher_under_the_cap()
     );
 }
 
-/// A promotion takes its share of the jobs' memory first. With none to
-/// spare nothing is written, the step does not move past the fill, and a
-/// later step writes it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_promotion_waits_for_the_jobs_memory() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5611,10 +5160,6 @@ async fn a_promotion_waits_for_the_jobs_memory() {
     assert!(w.has_safety(&o), "written by the later step");
 }
 
-/// A kept fill the cache's lifecycle rule took is no longer counted, or
-/// its bytes would make the drain take other copies: for a released
-/// extent kept for want of a release, and for one whose safety copy was
-/// given up (`deleted`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_kept_fill_the_lifecycle_took_is_no_longer_counted() {
     for state in ["released", "deleted"] {
@@ -5649,8 +5194,6 @@ async fn a_kept_fill_the_lifecycle_took_is_no_longer_counted() {
     }
 }
 
-/// The same for a kept extent that has its safety copy: its fill that the
-/// lifecycle rule took is no longer counted either.
 #[tokio::test(flavor = "current_thread")]
 async fn a_gone_fill_of_a_kept_extent_with_its_safety_copy_is_no_longer_counted() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5676,9 +5219,6 @@ async fn a_gone_fill_of_a_kept_extent_with_its_safety_copy_is_no_longer_counted(
     );
 }
 
-/// Bytes of a gone fill are not part of what the drain has to free: when
-/// they were all of the tier's excess, the drain leaves an evictable copy
-/// alone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_gone_fill_does_not_make_the_drain_take_another_copy() {
     let mut w = world().await;
@@ -5694,21 +5234,15 @@ async fn a_gone_fill_does_not_make_the_drain_take_another_copy() {
         .await
         .parse()
         .unwrap();
-    // Over the cap only by the fill that is no longer there.
     cfg_mut(&mut w).hot_cap_bytes = 2 * size - 1;
     assert!(w.bridge().cache.lose(&kept.extent.cache_key()));
     w.bridge().evict_batch(0).await.unwrap();
     assert!(w.has_safety(&other), "the evictable copy stays");
 }
 
-/// Kept fills still to be written when the drain has nothing left to free
-/// (gone fills took its whole excess): the next step writes them, though
-/// it starts as a new drain and the tier, with the copies written so far,
-/// is no longer over its cap.
 #[tokio::test(flavor = "current_thread")]
 async fn kept_fills_are_promoted_after_the_excess_runs_out() {
     let mut w = world().await;
-    // Nine fills the lifecycle rule took, ahead of nine to write.
     let mut gone = Vec::new();
     for i in 0..9u8 {
         let name = format!("g{i}");
@@ -5743,8 +5277,6 @@ async fn kept_fills_are_promoted_after_the_excess_runs_out() {
         .await
         .parse()
         .unwrap();
-    // 18 fills counted, over the cap; once the gone ones are not counted,
-    // the nine fills and the eight copies written in a step are under it.
     cfg_mut(&mut w).hot_cap_bytes = 18 * size - 1;
     for o in &gone {
         assert!(w.bridge().cache.lose(&o.extent.cache_key()));
@@ -5757,8 +5289,6 @@ async fn kept_fills_are_promoted_after_the_excess_runs_out() {
     }
 }
 
-/// A step HEADs only the kept fills it gets to: with twenty to write and
-/// a share of eight, the first step stops within its first batch of HEADs.
 #[tokio::test(flavor = "current_thread")]
 async fn a_step_heads_only_the_kept_fills_it_gets_to() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5775,8 +5305,6 @@ async fn a_step_heads_only_the_kept_fills_it_gets_to() {
     assert!(heads <= 16, "{heads} cache HEADs for a share of 8");
 }
 
-/// A drain over the cap that finds a promotion marker writes those fills,
-/// then evicts from the head of the order: the oldest copy goes first.
 #[tokio::test(flavor = "current_thread")]
 async fn a_drain_after_a_promotion_marker_evicts_the_oldest_copy_first() {
     let mut w = world().await;
@@ -5799,7 +5327,6 @@ async fn a_drain_after_a_promotion_marker_evicts_the_oldest_copy_first() {
     let now = w.bridge().clock.now().0;
     read(&old, now - 2_000).await;
     read(&new, now - 1_000).await;
-    // A marker left past the oldest copy.
     c.set_evict_cursor(&EvictCursor::Promote(Box::new(EvictCursor::After(
         now - 2_000,
         old.extent.as_str().to_owned(),
@@ -5811,7 +5338,6 @@ async fn a_drain_after_a_promotion_marker_evicts_the_oldest_copy_first() {
         .await
         .parse()
         .unwrap();
-    // Over the cap by less than one copy.
     cfg_mut(&mut w).hot_cap_bytes = 2 * size - 1;
     w.bridge().jobs.inner.take();
     w.bridge().evict_batch(0).await.unwrap();
@@ -5820,9 +5346,6 @@ async fn a_drain_after_a_promotion_marker_evicts_the_oldest_copy_first() {
     assert!(w.has_safety(&new), "the newer one stays");
 }
 
-/// A promotion step that came during a pause leaves its marker: once
-/// eviction resumes, the dispatcher's check starts a step for it though
-/// the tier is under its cap.
 #[tokio::test(flavor = "current_thread")]
 async fn the_dispatcher_resumes_promotions_a_pause_deferred() {
     let mut w = world().await;
@@ -5848,9 +5371,6 @@ async fn the_dispatcher_resumes_promotions_a_pause_deferred() {
     assert!(w.has_safety(&o), "the deferred fill was written");
 }
 
-/// A step that fails part way through its kept fills (here a cache HEAD)
-/// leaves a promotion marker behind it, and the dispatcher's check writes
-/// the fills later, with the tier under its cap.
 #[tokio::test(flavor = "current_thread")]
 async fn a_step_that_fails_mid_promotion_leaves_its_fills_to_a_later_one() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5873,10 +5393,6 @@ async fn a_step_that_fails_mid_promotion_leaves_its_fills_to_a_later_one() {
     assert!(w.has_safety(&o), "written by the later step");
 }
 
-/// A continuation that fails after the first step wrote part of a
-/// window's kept fills, whose claim the failure used up (a second
-/// delivery does nothing): the marker it left lets the dispatcher's check
-/// finish the rest.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_continuation_after_partial_promotion_is_finished_later() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -5904,11 +5420,9 @@ async fn a_failed_continuation_after_partial_promotion_is_finished_later() {
         panic!("a continuation was queued: {next:?}")
     };
     assert!(remaining > 0, "a drain step, not a new drain");
-    // The continuation fails at its cache checks, after its claim.
     w.bridge().cache.trip.arm(0, Trip::Fail);
     assert!(w.bridge().evict_batch(remaining).await.is_err());
     w.bridge().cache.trip.disarm();
-    // A second delivery finds its claim used.
     w.bridge().run_job(&step).await;
     assert_eq!(
         objs.iter().filter(|o| w.has_safety(o)).count(),
@@ -5928,8 +5442,6 @@ async fn a_failed_continuation_after_partial_promotion_is_finished_later() {
     }
 }
 
-/// Runs the dispatcher's eviction check (due once per `EVICT_CHECK_SECS`)
-/// and every eviction step it queues.
 async fn evict_check_now(w: &World) {
     let bridge = w.bridge();
     bridge
@@ -5940,26 +5452,18 @@ async fn evict_check_now(w: &World) {
     drain_steps(w).await;
 }
 
-/// A loss the scrub records keeps the extent from eviction, and under
-/// the cap no drain lists it: the fill that is its only R2 copy (29.9
-/// days old here) is written to the safety store at the sighting, so the
-/// cache's 30-day rule cannot take the last R2 copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_lost_extents_only_fill_under_the_cap_is_written_at_the_sighting() {
     let w = world().await;
     let o = w.released("a", 150).await;
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
-    // The fill is written a day after the release; its checks fall due
-    // when it is 29.9 days old.
     w.advance_secs(95_040);
     cache_only(&w, &o, "a").await;
     w.advance_secs(29 * DAY_SECS + 77_760);
     w.hide(0, &o, 0).await;
     w.hide(1, &o, 0).await;
-    // The sighting; the repair waits for its confirmation.
     assert_eq!(w.scrub().await.suspect, 1);
-    // Day 30: the cache's lifecycle rule takes the fill.
     w.advance_secs(8_640);
     assert!(w.bridge().cache.lose(&o.extent.cache_key()));
     assert_eq!(
@@ -5972,10 +5476,6 @@ async fn a_lost_extents_only_fill_under_the_cap_is_written_at_the_sighting() {
         .any(|a| a.starts_with("scrub-protect ") && a.contains(o.extent.as_str())));
 }
 
-/// A rule change that retires a counting backbone, with the tier under
-/// its cap and the fill 29.9 days old: the dispatcher's check sweeps the
-/// whole eviction order and writes the fill to the safety store. With the
-/// scrub on and off.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rule_change_under_the_cap_sweeps_the_kept_fills_to_safety() {
     for scrub in [true, false] {
@@ -5985,7 +5485,6 @@ async fn a_rule_change_under_the_cap_sweeps_the_kept_fills_to_safety() {
         let key = o.extent.safety_key();
         let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
         cache_only(&w, &o, "a").await;
-        // The rule the dispatcher first runs under is recorded.
         evict_check_now(&w).await;
         w.advance_secs(29 * DAY_SECS + 77_760);
         cfg_mut(&mut w).providers[1].release = false;
@@ -6004,11 +5503,6 @@ async fn a_rule_change_under_the_cap_sweeps_the_kept_fills_to_safety() {
     }
 }
 
-/// Over the cap, a drain frees what it must from the head of the order
-/// and stops; a fill read a moment ago sits at the tail, past where any
-/// drain gets. After a rule change (here `VERIFY_MODE` from `light` to
-/// `body`, which leaves only the tail's STAT-only release unreleasable)
-/// the sweep reaches it all the same.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rule_change_reaches_a_hot_fill_at_the_tail() {
     let mut w = world().await;
@@ -6025,7 +5519,6 @@ async fn a_rule_change_reaches_a_hot_fill_at_the_tail() {
         .await
         .parse()
         .unwrap();
-    // A hundred older copies ahead of it, released on a full read.
     let db = &w.bridge().catalog.sql.inner;
     let evidence = r#"[{"backbone":"alpha","kind":"body","plan_rev":0},{"backbone":"beta","kind":"stat","plan_rev":0}]"#;
     let seed = db.fixture(
@@ -6051,7 +5544,6 @@ async fn a_rule_change_reaches_a_hot_fill_at_the_tail() {
     cfg_mut(&mut w).verify.mode = velmora_bridge::config::VerifyMode::Light;
     cfg_mut(&mut w).hot_cap_bytes = u64::MAX / 4;
     evict_check_now(&w).await;
-    // Over the cap by about ten copies: a drain frees them from the head.
     cfg_mut(&mut w).hot_cap_bytes = 101 * size - 1;
     cfg_mut(&mut w).verify.mode = velmora_bridge::config::VerifyMode::Body;
     evict_check_now(&w).await;
@@ -6062,9 +5554,6 @@ async fn a_rule_change_reaches_a_hot_fill_at_the_tail() {
     );
 }
 
-/// A count that outlived its copy (a finish that lost its compare-and-set
-/// after the deletes leaves `hot_safety_bytes` with no `x/` object): a
-/// sweep looks rather than trusts it, and writes the kept fill.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sweep_writes_a_kept_fill_whose_safety_count_outlived_its_copy() {
     let mut w = world().await;
@@ -6072,7 +5561,6 @@ async fn a_sweep_writes_a_kept_fill_whose_safety_count_outlived_its_copy() {
     let key = o.extent.safety_key();
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
     cache_fill(&w, &o, "a", cipher.clone()).await;
-    // The copy is gone; its count stands.
     assert!(w.bridge().safety.lose(&key));
     assert_ne!(
         w.scalar(
@@ -6092,9 +5580,6 @@ async fn a_sweep_writes_a_kept_fill_whose_safety_count_outlived_its_copy() {
     );
 }
 
-/// A marker's step (a sweep, or fills left to write) evicts nothing and
-/// does not total the tier: that aggregate over the whole eviction order
-/// would run on every step of a sweep.
 #[tokio::test(flavor = "current_thread")]
 async fn a_marker_step_does_not_total_the_tier() {
     let mut w = world_with(|cfg| cfg.hot_cap_bytes = 1).await;
@@ -6113,10 +5598,6 @@ async fn a_marker_step_does_not_total_the_tier() {
     assert!(w.has_safety(&o), "the marked fill was written");
 }
 
-/// A catalogue with no rule on record (the first check after this
-/// release) sweeps the whole eviction order: an unreleasable cache-only
-/// fill present then is written to the safety store, without relying on
-/// any count made before.
 #[tokio::test(flavor = "current_thread")]
 async fn the_first_check_sweeps_and_writes_an_unreleasable_fill() {
     let mut w = world().await;
@@ -6139,9 +5620,6 @@ async fn the_first_check_sweeps_and_writes_an_unreleasable_fill() {
     );
 }
 
-/// A sweep step covers a whole window: rows that may go do not end it
-/// early, as they end a drain's step at a batch. 450 releasable rows take
-/// three windows of 200, not nine batches of 50.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sweep_step_covers_a_whole_window() {
     let w = world().await;
@@ -6194,10 +5672,6 @@ async fn a_sweep_step_covers_a_whole_window() {
     assert!(steps <= 4, "{steps} steps for 451 rows");
 }
 
-/// `SCRUB` decides whether a loss on record keeps a row from a sweep's
-/// promotion. An unreleasable extent with a loss on record, whose fill
-/// the scrub never managed to write, is promoted by the sweep that
-/// turning `SCRUB` off starts, with the tier under its cap.
 #[tokio::test(flavor = "current_thread")]
 async fn turning_the_scrub_off_sweeps_a_lost_extents_fill_to_safety() {
     let mut w = world().await;
@@ -6206,7 +5680,6 @@ async fn turning_the_scrub_off_sweeps_a_lost_extents_fill_to_safety() {
     let cipher = w.bridge().safety.stored(&key).unwrap().bytes;
     cache_only(&w, &o, "a").await;
     cfg_mut(&mut w).providers[1].release = false;
-    // A loss on record on alpha; the scrub's writes of the fill failed.
     w.bridge()
         .catalog
         .sql
@@ -6220,7 +5693,6 @@ async fn turning_the_scrub_off_sweeps_a_lost_extents_fill_to_safety() {
         )
         .await
         .unwrap();
-    // The sweep under `SCRUB=on` leaves the lost row to the scrub.
     evict_check_now(&w).await;
     assert!(!w.has_safety(&o));
     cfg_mut(&mut w).scrub.on = false;
@@ -6232,7 +5704,6 @@ async fn turning_the_scrub_off_sweeps_a_lost_extents_fill_to_safety() {
     );
 }
 
-/// Makes `o` a released extent with no R2 copy at all (Usenet only).
 async fn usenet_only(w: &World, o: &Obj) {
     assert!(w.bridge().safety.lose(&o.extent.safety_key()));
     w.bridge()
@@ -6247,7 +5718,6 @@ async fn usenet_only(w: &World, o: &Obj) {
         .unwrap();
 }
 
-/// A GET that reads the object from Usenet.
 async fn read_cold(w: &World, o: &Obj, name: &str) {
     let r = w
         .rig
@@ -6257,15 +5727,11 @@ async fn read_cold(w: &World, o: &Obj, name: &str) {
     assert_eq!(r.body, o.plain, "the object reads back");
 }
 
-/// An unreleasable extent needs a durable R2 fill. Its only write and
-/// serving read go to SAFETY.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_fill_of_an_unreleasable_extent_serves_from_safety() {
     unreleasable_cold_fill(false).await;
 }
 
-/// The same under `COLD_FILL=reread` with no read stamp: a first read
-/// that would not fill the cache still writes the safety copy.
 #[tokio::test(flavor = "current_thread")]
 async fn under_reread_a_first_cold_read_of_an_unreleasable_extent_still_fills_safety() {
     unreleasable_cold_fill(true).await;
@@ -6296,7 +5762,6 @@ async fn unreleasable_cold_fill(reread: bool) {
     read_cold(&w, &o, "a").await;
     assert_eq!(w.bridge().cache.puts.borrow().len(), cache_puts);
     assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts + 1);
-    // No miss probe before the fill: its one read is the readback.
     assert_eq!(w.bridge().safety.gets_under(&key), safety_gets + 1);
     assert_eq!(
         w.bridge().safety.stored(&key).map(|b| b.bytes),
@@ -6312,8 +5777,6 @@ async fn unreleasable_cold_fill(reread: bool) {
     );
 }
 
-/// A safety copy written by a cold fill serves nothing until it is
-/// counted: a failed count fails the GET, as a failed write does.
 #[tokio::test(flavor = "current_thread")]
 async fn an_uncounted_fill_time_safety_copy_is_not_served() {
     let mut w = world().await;
@@ -6335,8 +5798,6 @@ async fn an_uncounted_fill_time_safety_copy_is_not_served() {
     assert_eq!(w.bridge().safety.gets_under(&key), safety_gets);
 }
 
-/// A failed safety write prevents both the cache fill and the GET. The
-/// next read can retry the fill.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     let mut w = world().await;
@@ -6364,9 +5825,6 @@ async fn a_failed_fill_time_safety_write_leaves_no_cache_only_copy() {
     );
 }
 
-/// A blob under the safety key that is not the extent's (the read skipped
-/// it) does not stand for its copy: the cold fill replaces it with the
-/// verified bytes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_fill_replaces_a_safety_blob_that_is_not_the_extents() {
     let mut w = world().await;
@@ -6386,8 +5844,6 @@ async fn a_cold_fill_replaces_a_safety_blob_that_is_not_the_extents() {
     );
 }
 
-/// A releasable extent's cold fill writes nothing to the safety store: no
-/// cost for the common case.
 #[tokio::test(flavor = "current_thread")]
 async fn a_releasable_extents_cold_fill_writes_no_safety_copy() {
     let w = world().await;
@@ -6400,8 +5856,6 @@ async fn a_releasable_extents_cold_fill_writes_no_safety_copy() {
     assert_eq!(w.bridge().safety.puts.borrow().len(), safety_puts);
 }
 
-/// Scrub rows of extents that are no longer in the catalogue (there is no
-/// foreign key to remove them).
 async fn orphan_scrub_rows(w: &World) -> String {
     let rows = w
         .bridge()
@@ -6420,10 +5874,6 @@ async fn orphan_scrub_rows(w: &World) -> String {
     }
 }
 
-/// Deleting an object's data: GC marks its extent `deleted` (no extent
-/// row is ever deleted), and the scrub's next look at it removes its scrub
-/// rows in the batch that retires it. No scrub row is left behind, on
-/// either engine.
 #[tokio::test(flavor = "current_thread")]
 async fn a_collected_extent_leaves_no_scrub_rows() {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
@@ -6459,9 +5909,6 @@ async fn a_collected_extent_leaves_no_scrub_rows() {
     assert_eq!(orphan_scrub_rows(&w).await, "0");
 }
 
-/// No catalogue statement, in either dialect, deletes an `extents` row: the
-/// scrub's rows reference extents without a foreign key, so a statement
-/// that did would have to delete them in the same batch.
 #[test]
 fn no_catalogue_statement_deletes_an_extent_row() {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -6496,10 +5943,6 @@ fn no_catalogue_statement_deletes_an_extent_row() {
     assert!(found.is_empty(), "{found:?}");
 }
 
-/// The frozen D1 catalogue has none of the scrub's schema, and on D1 the
-/// Worker runs with `SCRUB` off. Then nothing needs that schema: an
-/// object's whole life runs on a catalogue without it (upload, release,
-/// the first sweep and a drain, a cold read, a delete and its GC).
 #[tokio::test(flavor = "current_thread")]
 async fn with_the_scrub_off_nothing_needs_the_scrub_schema() {
     let mut w = world_on(true, |cfg| {
@@ -6507,7 +5950,6 @@ async fn with_the_scrub_off_nothing_needs_the_scrub_schema() {
         cfg.gc_mode = velmora_bridge::config::GcMode::Disposable;
     })
     .await;
-    // As D1: the scrub's twins never applied.
     w.bridge()
         .catalog
         .sql
@@ -6547,13 +5989,8 @@ async fn with_the_scrub_off_nothing_needs_the_scrub_schema() {
     assert_eq!(w.safety_state(&o).await, "deleted", "collected");
 }
 
-/// Makes `o`'s safety object one whose bytes are not the extent's, and
-/// lets the scrub find it while Usenet lacks the extent too: no verified
-/// bytes anywhere, so it is uncounted and kept, the extent unrecoverable.
-/// What the safety store was asked to delete since is returned.
 async fn bad_copy_found(w: &World, o: &Obj) -> std::rc::Rc<RefCell<Option<String>>> {
     let key = o.extent.safety_key();
-    // In the middle: a span read of it fails authentication.
     assert!(w.bridge().safety.corrupt(&key, |b| {
         let mid = b.len() / 2;
         b[mid] ^= 1
@@ -6583,7 +6020,6 @@ async fn bad_copy_found(w: &World, o: &Obj) -> std::rc::Rc<RefCell<Option<String
     deleted
 }
 
-/// Usenet has `o`'s hidden article again.
 async fn usenet_again(w: &World, o: &Obj) {
     let plan = w.plan(o).await;
     for server in &w.servers {
@@ -6591,11 +6027,6 @@ async fn usenet_again(w: &World, o: &Obj) {
     }
 }
 
-/// A read of an extent whose bad safety copy the scrub uncounted serves
-/// only verified bytes: the whole object is read from Usenet once it has
-/// it again. An extent not releasable now has its verified fill written
-/// over the bad copy, counted; a releasable one has it cached, the bad
-/// copy left uncounted.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_after_a_bad_copy_serves_verified_bytes_and_rewrites_it() {
     for releasable in [false, true] {
@@ -6625,8 +6056,6 @@ async fn a_read_after_a_bad_copy_serves_verified_bytes_and_rewrites_it() {
     }
 }
 
-/// GC removes a bad safety copy the scrub kept, with its extent, once
-/// nothing references it.
 #[tokio::test(flavor = "current_thread")]
 async fn gc_removes_a_kept_bad_copy_once_the_extent_is_unreferenced() {
     let w = world_with(|cfg| cfg.gc_mode = velmora_bridge::config::GcMode::Disposable).await;
@@ -6656,9 +6085,6 @@ async fn gc_removes_a_kept_bad_copy_once_the_extent_is_unreferenced() {
     );
 }
 
-/// A catalogue replay after the scrub kept a bad safety copy (no verified
-/// bytes to replace it) restores the extent as `held`: the copy is still
-/// there, its intact chunks readable.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_after_the_scrub_keeps_a_bad_copy_restores_it_held() {
     let w = world().await;
@@ -6682,17 +6108,11 @@ async fn a_replay_after_the_scrub_keeps_a_bad_copy_restores_it_held() {
     assert_eq!(w.safety_state(&o).await, "held", "the kept copy is pinned");
 }
 
-// ---------------------------------------------------------------------------
-// The weekly age sample, and no full read-back on a schedule
-// (`SCRUB_AGE_SAMPLE_PER_WEEK`, `SCRUB_FULL_INTERVAL_DAYS=off`)
-// ---------------------------------------------------------------------------
-
 thread_local! {
     static SCRUB_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
-    /// A clock the next sample read moves 10 s on (once).
     static CLOCK_HOOK: RefCell<Option<velmora_bridge::testkit::FixedClock>> =
         const { RefCell::new(None) };
 }
@@ -6706,7 +6126,6 @@ fn note_scrub_line(line: &str) {
     }
 }
 
-/// The age sample's `scrub:` lines since the last call.
 fn sample_lines() -> Vec<String> {
     SCRUB_LINES
         .with(|l| core::mem::take(&mut *l.borrow_mut()))
@@ -6715,7 +6134,6 @@ fn sample_lines() -> Vec<String> {
         .collect()
 }
 
-/// The `(extent, backbone)` of each sampled read in `lines`, in order.
 fn sampled(lines: &[String]) -> Vec<(String, String)> {
     lines
         .iter()
@@ -6736,7 +6154,6 @@ fn sampled(lines: &[String]) -> Vec<(String, String)> {
 const NEVER: UnixMs = UnixMs(velmora_bridge::scrub::NEVER_MS);
 const DAY_MS_I64: i64 = 86_400_000;
 
-/// No full read-back on a schedule, and `per_week` extents sampled.
 async fn sampling_world(per_week: u32) -> World {
     let w = world_with(|cfg| {
         cfg.scrub.full_interval_days = None;
@@ -6765,7 +6182,6 @@ impl World {
             .unwrap()
     }
 
-    /// Uploads `key` and nothing more: its extent is created, not posted.
     async fn uploaded(&self, key: &str, seed: u8) -> Obj {
         let plain = pattern(seed, PLAIN);
         self.rig
@@ -6780,7 +6196,6 @@ impl World {
         }
     }
 
-    /// Posts an uploaded object and runs it to its release.
     async fn post_and_release(&self, o: &Obj) {
         self.run(o, OutboxStage::Post).await;
         self.mirror(o).await;
@@ -6788,7 +6203,6 @@ impl World {
         assert_eq!(self.safety_state(o).await, "released");
     }
 
-    /// Moves the clock to just past the start of the next sample week.
     fn to_next_week(&self) {
         let now = self.bridge().clock.now().0;
         let week = velmora_bridge::scrub::WEEK_MS;
@@ -6804,10 +6218,6 @@ fn posted_age_days(line: &str) -> f64 {
         .unwrap_or_else(|| panic!("no posted age in {line}"))
 }
 
-/// `SCRUB_FULL_INTERVAL_DAYS=off`: copies are enrolled with no full
-/// deadline, and over 400 days of runs nothing is read in full while the
-/// STAT checks go on. A full deadline with no loss on record (one left by
-/// a cadence, or a repaired copy's own pass) is moved to never, unread.
 #[tokio::test(flavor = "current_thread")]
 async fn with_full_reads_off_no_copy_is_read_in_full_on_a_schedule() {
     let w = sampling_world(0).await;
@@ -6838,9 +6248,6 @@ async fn with_full_reads_off_no_copy_is_read_in_full_on_a_schedule() {
     assert!(alerts().is_empty(), "{:?}", alerts());
 }
 
-/// Switching the full read-back off moves the deadlines enrolled under a
-/// cadence to never at the next run; switching it on again gives every
-/// copy a deadline within the new interval, and it is read then.
 #[tokio::test(flavor = "current_thread")]
 async fn switching_full_reads_off_and_on_moves_the_enrolled_deadlines() {
     let mut w = world_with(|cfg| cfg.scrub.age_sample_per_week = 0).await;
@@ -6876,10 +6283,6 @@ async fn switching_full_reads_off_and_on_moves_the_enrolled_deadlines() {
     assert!(w.scrub().await.bytes_read > 0, "read in full again");
 }
 
-/// The sample reads the oldest extents a live object holds, oldest
-/// first, on each counting backbone. An older extent of a deleted
-/// object, or one that is held, is passed over and not counted; younger
-/// ones wait for their turn.
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_reads_only_live_released_extents_oldest_first() {
     let w = sampling_world(2).await;
@@ -6941,7 +6344,6 @@ async fn the_age_sample_reads_only_live_released_extents_oldest_first() {
             .unwrap();
         assert_eq!(state.after, Some((first, id(&young))));
         assert!(state.oldest_ok_ms.unwrap() > 0);
-        // Read intact: the copy keeps no full deadline.
         assert_eq!(w.clocks(&old, backbone).await.1, NEVER);
         assert_eq!(w.clocks(&younger, backbone).await.1, NEVER);
     }
@@ -6949,9 +6351,6 @@ async fn the_age_sample_reads_only_live_released_extents_oldest_first() {
     assert!(alerts().is_empty(), "{:?}", alerts());
 }
 
-/// However many runs a week has, each backbone's sample reads at most
-/// `SCRUB_AGE_SAMPLE_PER_WEEK` extents in it; the next week it starts
-/// again from the oldest.
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_is_bounded_per_week() {
     let w = sampling_world(3).await;
@@ -6986,7 +6385,6 @@ async fn the_age_sample_is_bounded_per_week() {
         let state = w.sample_state(backbone).await;
         assert_eq!((state.week, state.taken), (week, 3));
     }
-    // A run after the week's sample is taken writes no sample row.
     let db = &w.bridge().catalog.sql.inner;
     if db.dialect() == Dialect::Sqlite {
         let sqlite = db.sqlite();
@@ -7007,20 +6405,11 @@ async fn the_age_sample_is_bounded_per_week() {
     assert!(sample_lines().is_empty());
 }
 
-/// An old article that a backbone no longer serves: the sample's read is
-/// an alert with the articles' posted age and a loss on record, and the
-/// existing path does the rest: confirmed at the next look after
-/// `SCRUB_CONFIRM_SECS`, re-pinned, re-posted there by verify, and
-/// released on both backbones again. The week after, the re-posted extent
-/// is passed over (its fresh copy says nothing of retention) and the next
-/// oldest is read instead.
 #[tokio::test(flavor = "current_thread")]
 async fn an_old_article_the_sample_finds_lacking_is_alerted_and_repaired() {
     sample_miss_is_repaired(false).await;
 }
 
-/// [`an_old_article_the_sample_finds_lacking_is_alerted_and_repaired`],
-/// with packed plans: post times on the extent row.
 #[tokio::test(flavor = "current_thread")]
 async fn an_old_packed_article_the_sample_finds_lacking_is_alerted_and_repaired() {
     sample_miss_is_repaired(true).await;
@@ -7040,7 +6429,6 @@ async fn sample_miss_is_repaired(packed: bool) {
         "the oldest, read once while young"
     );
 
-    // Only the sample can find it: no STAT check is due meanwhile.
     let far = w.bridge().clock.now().plus_secs(1000 * DAY_SECS);
     for x in [&o, &next] {
         for backbone in ["alpha", "beta"] {
@@ -7097,8 +6485,6 @@ async fn sample_miss_is_repaired(packed: bool) {
     assert_eq!(w.posts(), posts + 1, "one POST: the lost article");
     w.read_back("aged", &o).await;
 
-    // The week after: the re-posted extent is passed over, uncounted, and
-    // the next oldest is read on both backbones.
     sample_lines();
     w.to_next_week();
     w.scrub().await;
@@ -7116,9 +6502,6 @@ async fn sample_miss_is_repaired(packed: bool) {
     }
 }
 
-/// A loss the sample found is confirmed at its own deadline
-/// (`SCRUB_CONFIRM_SECS`), never sooner: a new week's sample does not read
-/// the copy again early and re-pin it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_new_weeks_sample_does_not_confirm_a_loss_before_its_deadline() {
     let w = sampling_world(1).await;
@@ -7129,7 +6512,6 @@ async fn a_new_weeks_sample_does_not_confirm_a_loss_before_its_deadline() {
     for backbone in ["alpha", "beta"] {
         w.set_clocks(&o, backbone, far, NEVER).await;
     }
-    // 40 minutes before the next week.
     w.to_next_week();
     w.advance_secs(7 * DAY_SECS - 40 * 60 - 2);
     w.hide(1, &o, 1).await;
@@ -7138,8 +6520,6 @@ async fn a_new_weeks_sample_does_not_confirm_a_loss_before_its_deadline() {
     assert!(sample_lines()
         .iter()
         .any(|l| l.contains("backbone=beta") && l.ends_with("result=lacking")));
-    // The week turns 40 minutes after the sighting: past the two
-    // invocations a re-pin waits for, short of the confirm interval.
     w.advance_secs(40 * 60 + 2);
     let run = w.scrub().await;
     assert_eq!(run.repaired, 0, "not before SCRUB_CONFIRM_SECS");
@@ -7149,9 +6529,6 @@ async fn a_new_weeks_sample_does_not_confirm_a_loss_before_its_deadline() {
     assert_eq!(w.scrub().await.repaired, 1, "at its deadline");
 }
 
-/// While extents wait for their enrollment (a backlog larger than a run
-/// enrolls) an older one may be among them: the sample waits, and then
-/// reads the oldest, not the oldest of those enrolled first.
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_waits_for_a_backlog_of_enrollment() {
     let w = sampling_world(1).await;
@@ -7172,8 +6549,6 @@ async fn the_age_sample_waits_for_a_backlog_of_enrollment() {
     )
     .await
     .unwrap();
-    // 1,100 released extents whose ids enroll before it (a run enrolls
-    // 1,024), none of them held by a live object.
     let seed = db.fixture(
         "WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x+1 FROM n WHERE x < 1100) \
          INSERT INTO extents(id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,plain_sha256,cipher_sha256,safety_state,created_at) \
@@ -7221,9 +6596,6 @@ async fn the_age_sample_waits_for_a_backlog_of_enrollment() {
     assert_ne!(id(&old), id(&young));
 }
 
-/// A run that crosses into the next week stops its sample there: the old
-/// week's count does not carry reads into the new one, so the new week
-/// reads no more than its own `SCRUB_AGE_SAMPLE_PER_WEEK`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_run_across_the_week_boundary_keeps_the_new_weeks_cap() {
     let w = sampling_world(3).await;
@@ -7232,7 +6604,6 @@ async fn a_run_across_the_week_boundary_keeps_the_new_weeks_cap() {
     }
     w.to_next_week();
     w.advance_secs(7 * DAY_SECS - 5);
-    // The first sample read takes the clock 10 s on: into the next week.
     CLOCK_HOOK.with(|h| *h.borrow_mut() = Some(w.bridge().clock.clone()));
     w.scrub().await;
     let mut reads = sampled(&sample_lines());
@@ -7241,8 +6612,6 @@ async fn a_run_across_the_week_boundary_keeps_the_new_weeks_cap() {
     w.advance_secs(300);
     w.scrub().await;
     reads.extend(sampled(&sample_lines()));
-    // After the first read (the old week's), each backbone reads at most
-    // the new week's three.
     let alpha = reads.iter().filter(|(_, b)| b == "alpha").count();
     let beta = reads.iter().filter(|(_, b)| b == "beta").count();
     assert_eq!((alpha - 1, beta), (3, 3), "{reads:?}");
@@ -7251,10 +6620,6 @@ async fn a_run_across_the_week_boundary_keeps_the_new_weeks_cap() {
     }
 }
 
-/// One order for every plan kind: the first post of the extent. With a
-/// cap of one, the oldest copy is read, here a packed plan posted before
-/// an article-row extent that was uploaded earlier; neither the upload nor
-/// the plan kind decides.
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_reads_the_oldest_first_post_whatever_the_plan() {
     let mut w = sampling_world(1).await;
@@ -7274,14 +6639,9 @@ async fn the_age_sample_reads_the_oldest_first_post_whatever_the_plan() {
     );
 }
 
-/// The age is from the newest post of the extent's articles, never its
-/// upload or its first post, and so is the order. An extent with any
-/// article whose post time is unknown is not sampled (nor counted).
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
     let mut w = sampling_world(8).await;
-    // An article-row extent posted two days after its upload, its two
-    // articles an hour apart.
     let rows = w.uploaded("rows", 80).await;
     w.advance_secs(2 * DAY_SECS);
     w.post_and_release(&rows).await;
@@ -7292,7 +6652,6 @@ async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
     )
     .await
     .unwrap();
-    // One article without a post time on record.
     let partly = w.released_unenrolled("partly", 81).await;
     db.fixture_exec(
         "UPDATE articles SET posted_at = NULL WHERE extent_id = ?1 AND idx = 1",
@@ -7344,10 +6703,6 @@ async fn the_age_sample_reports_the_newest_post_and_unknown_ages() {
     assert!(!lines.iter().any(|l| l.contains(partly.extent.as_str())));
 }
 
-/// One age definition in both layouts: packing article rows before their
-/// copies are enrolled gives the same order (by the newest post), and an
-/// extent with an article of unknown post time stays unknown once packed:
-/// not sampled, not counted.
 #[tokio::test(flavor = "current_thread")]
 async fn packing_before_enrollment_keeps_the_age_order() {
     let mut orders = Vec::new();
@@ -7358,8 +6713,6 @@ async fn packing_before_enrollment_keeps_the_age_order() {
         let partly = w.released_unenrolled("partly-unknown", 92).await;
         let base = w.bridge().clock.now().0;
         let db = &w.bridge().catalog.sql.inner;
-        // `early` first posted three hours before `late`, but its newest
-        // article an hour after it.
         for (o, idx0, idx1) in [
             (&early, base - 3 * 3_600_000, base),
             (&late, base - 3_600_000, base - 3_600_000),
@@ -7418,8 +6771,6 @@ async fn packing_before_enrollment_keeps_the_age_order() {
     assert_eq!(orders[1], orders[0], "packed and unpacked agree");
 }
 
-/// A held extent at the head of the order (here re-pinned for a repair)
-/// is passed over and not counted; the next one is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_oldest_extent_is_passed_over() {
     let mut w = sampling_world(1).await;
@@ -7448,9 +6799,6 @@ async fn a_held_oldest_extent_is_passed_over() {
     assert_eq!(w.sample_state("alpha").await.taken, 1);
 }
 
-/// With no full read-back on a schedule, a legacy pending recheck on an
-/// extent a visit finds not live is looked at again within the STAT
-/// interval, not parked at never, and read in full when it is due.
 #[tokio::test(flavor = "current_thread")]
 async fn with_full_reads_off_a_legacy_recheck_outlives_a_visit_while_not_live() {
     let w = world_with(|cfg| cfg.scrub.full_interval_days = None).await;
@@ -7492,10 +6840,6 @@ async fn with_full_reads_off_a_legacy_recheck_outlives_a_visit_while_not_live() 
     assert_eq!(run.suspect, 1, "read in full when due");
 }
 
-/// With no full read-back on a schedule, a full loss on record survives a
-/// visit that finds the extent held by no live object: once it is live
-/// again the loss is looked at, confirmed and repaired, not parked at
-/// never.
 #[tokio::test(flavor = "current_thread")]
 async fn with_full_reads_off_a_loss_outlives_a_visit_while_not_live() {
     let w = sampling_world(1).await;
@@ -7545,10 +6889,6 @@ async fn with_full_reads_off_a_loss_outlives_a_visit_while_not_live() {
     assert_eq!(w.safety_state(&o).await, "held");
 }
 
-/// The sample's read is counted in a week; if that week ends before the
-/// read begins (here while the provider pool is read, after the count was
-/// stored), the read does not begin, and the new week reads no more than
-/// its own cap.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sample_read_does_not_begin_after_its_week() {
     let w = sampling_world(1).await;
@@ -7556,8 +6896,6 @@ async fn a_sample_read_does_not_begin_after_its_week() {
     w.to_next_week();
     w.advance_secs(7 * DAY_SECS - 5);
     let sql = &w.bridge().catalog.sql;
-    // The pool read of alpha's sample check: after its count is stored,
-    // before its BODY.
     sql.stall_query_matching
         .set(Some(("SUM(held), SUM(uses)", 0)));
     let run = w.scrub();
@@ -7588,9 +6926,6 @@ async fn a_sample_read_does_not_begin_after_its_week() {
     assert_eq!(alpha, 1, "the new week's one: {run1:?} {run2:?}");
 }
 
-/// A legacy pending loss whose recheck is still ahead keeps it across a
-/// switch of the full cadence to `off`, and the sample leaves it alone
-/// until then.
 #[tokio::test(flavor = "current_thread")]
 async fn a_legacy_recheck_ahead_survives_switching_full_reads_off() {
     let mut w = sampling_world(1).await;
@@ -7620,7 +6955,6 @@ async fn a_legacy_recheck_ahead_survives_switching_full_reads_off() {
     assert_eq!(run.suspect, 1, "read in full at its deadline");
 }
 
-/// The sample's state is written only by the run that holds the lease.
 #[tokio::test(flavor = "current_thread")]
 async fn the_age_sample_state_is_written_only_under_the_lease() {
     let w = sampling_world(1).await;
@@ -7660,10 +6994,6 @@ async fn the_age_sample_state_is_written_only_under_the_lease() {
     );
 }
 
-/// Stage 0010 needs an empty `scrub_copies` (a catalogue where the scrub
-/// never ran): on a populated one it fails, and no copy is left without
-/// its age key. Here on SQLite, and on PostgreSQL 18 with the stages
-/// through 0009.
 #[tokio::test(flavor = "current_thread")]
 async fn stage_0010_refuses_a_populated_scrub_copies() {
     use velmora_bridge::testkit::{RusqliteSql, MIGRATION_SCRUB_AGE_INDEX};
@@ -7702,15 +7032,11 @@ async fn stage_0010_refuses_a_populated_scrub_copies() {
     }
 }
 
-/// A copy left without its age key (one copy per backbone passes the
-/// stage) is caught at run time: the sample refuses that backbone, with
-/// an alert, and goes on with the others.
 #[tokio::test(flavor = "current_thread")]
 async fn a_backbone_with_an_unkeyed_copy_is_refused_by_the_sample() {
     let w = sampling_world(1).await;
     let o = w.released_unenrolled("unkeyed", 96).await;
     w.released_unenrolled("keyed", 97).await;
-    // Enrolled by the first run; then the key is taken off one alpha copy.
     w.scrub().await;
     sample_lines();
     w.bridge()
@@ -7733,8 +7059,6 @@ async fn a_backbone_with_an_unkeyed_copy_is_refused_by_the_sample() {
         .any(|a| a.starts_with("scrub-sample-unkeyed backbone=alpha")));
 }
 
-/// SQLite seeks past a tie of 40,000 copies posted at one time: a page
-/// deep in the tie reads one page, not the tie up to the cursor.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_page_seeks_past_a_tie_of_many_copies() {
     let w = world().await;
@@ -7783,8 +7107,6 @@ async fn the_sample_page_seeks_past_a_tie_of_many_copies() {
     }
 }
 
-/// Due work comes first: a loss confirmation that is due is serviced even
-/// when the age sample could take the run's whole quota.
 #[tokio::test(flavor = "current_thread")]
 async fn a_due_confirmation_comes_before_the_sample() {
     let mut w = sampling_world(0).await;
@@ -7817,11 +7139,6 @@ async fn a_due_confirmation_comes_before_the_sample() {
     assert_eq!(w.safety_state(&o).await, "held");
 }
 
-/// A plan the sample's read would not be a read of is passed over,
-/// uncounted, as a plan that cannot be read is: a parity addendum that
-/// cannot be read, an article back to `planned`, a plan short of a row
-/// (fewer rows than the extent's article count).
-/// The next one is read.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_passes_over_an_unreadable_addendum() {
     let mut w = sampling_world(1).await;
@@ -7863,13 +7180,9 @@ async fn the_sample_passes_over_an_unreadable_addendum() {
     assert_eq!(w.sample_state("alpha").await.taken, 1);
 }
 
-/// The sample keeps its reserve of each run: with more copies due than
-/// the run's quota, the due checks end on the quota and the sample still
-/// reads within the week.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
     let mut w = sampling_world(0).await;
-    // 10: the reserve of 2 leaves the due checks the breaker's 8.
     cfg_mut(&mut w).scrub.extents_per_run = 10;
     let mut objs = Vec::new();
     for i in 0..12u8 {
@@ -7886,13 +7199,10 @@ async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
     w.advance_secs(60);
     let run = w.scrub().await;
     assert_eq!(run.ended, ScrubEnd::Quota, "the due backlog is larger");
-    // Eight due checks (the quota less the reserve) and the sample's two.
     assert_eq!(run.ok, 10);
     let reads = sampled(&sample_lines());
     assert_eq!(reads.len(), 2, "the reserve: {reads:?}");
 
-    // Every backbone's week spent: no reserve, the due checks take the
-    // whole quota, and nothing is sampled.
     let c = &w.bridge().catalog;
     let now = w.bridge().clock.now();
     let token = c.scrub_take(now, now.plus_secs(60)).await.unwrap().unwrap();
@@ -7915,8 +7225,6 @@ async fn the_sample_reads_while_the_due_backlog_exceeds_the_quota() {
     assert!(sample_lines().is_empty(), "the week is spent");
 }
 
-/// At the smallest quota the sample's reserve never takes the breaker's
-/// share: a backbone that lost every extent still trips the incident.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sample_reserve_leaves_the_breaker_its_extents() {
     let w = world_with(|cfg| {
@@ -7938,15 +7246,12 @@ async fn the_sample_reserve_leaves_the_breaker_its_extents() {
     assert!(alerts().iter().any(|a| a == "scrub-incident beta 8/8"));
 }
 
-/// The run's time running out while a candidate is looked up leaves the
-/// candidate, uncounted, for the next run.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sample_lookup_past_the_runs_time_leaves_the_extent() {
     let w = sampling_world(1).await;
     let o = w.released_unenrolled("slow-lookup", 112).await;
     w.released_unenrolled("younger", 113).await;
     let sql = &w.bridge().catalog.sql;
-    // The live lookup of alpha's first candidate.
     sql.stall_query_matching
         .set(Some(("FROM generation_extents lr", 0)));
     let run = w.scrub();
@@ -7976,8 +7281,6 @@ async fn a_sample_lookup_past_the_runs_time_leaves_the_extent() {
     );
 }
 
-/// A copy with a STAT loss on record is the scheduled check's, as one with
-/// a full loss is: the sample passes over it there, and reads the next.
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_with_a_stat_loss_on_record_is_not_sampled() {
     let mut w = sampling_world(0).await;

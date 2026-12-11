@@ -68,7 +68,6 @@ def staging_config(name, host, database_id, collector):
             "NEWSGROUPS": "alt.binaries.test",
             "VELMORA_KEK_ACTIVE": "1",
             "INFLIGHT_BUDGET_BYTES": "50331648",
-            # This Worker has no scheduled trigger or queue consumers.
             "GC_MODE": "full",
             "MAINTENANCE": "off",
             "SERVER_SIDE_COPY": "off",
@@ -99,8 +98,6 @@ def interrupted(signum, _frame):
 def gc_dry_run_route(host, admin_token):
     connection = http.client.HTTPSConnection(host, timeout=30)
     try:
-        # The staging D1 fixture has no schema. This still exercises
-        # config parsing, bearer auth and the route before its first read.
         connection.request("GET", "/_admin/gc-dry-run?after=invalid",
                            headers={"Authorization": f"Bearer {admin_token}"})
         response = connection.getresponse()
@@ -119,7 +116,7 @@ def main():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     if not all(re.fullmatch(r"[1-9][0-9]{0,15}", part) for part in (run_id, attempt)):
         raise SystemExit("Invalid staging run identity")
-    name = f"{FIXTURE}-{run_id}-{attempt}"
+    name = f"ts-velmora-s3-{run_id}-{attempt}"
     collector = f"ts-velmora-s3{run_id}r{attempt}-telemetry"
     collector_command = [sys.executable, "-I", "../telemetry/deploy.py"]
     if cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is not None:
@@ -161,8 +158,6 @@ def main():
             ]
             if len(versions) != 1 or not re.fullmatch(UUID, versions[0]):
                 raise SystemExit("Missing staging deployment version")
-            # The URL is unique to this attempt, so a response from an
-            # earlier deploy cannot pass the smoke while this one propagates.
             clean_env = {key: value for key, value in os.environ.items()
                          if key not in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")}
             subprocess.run(["bash", "smoke/unsigned-get.sh", host], env=clean_env, check=True)

@@ -1,10 +1,3 @@
-//! Management catalogue routes, reached only after the entrypoint gate.
-//!
-//! In the initial release, `DELETE …/buckets/{b}` only removes pristine
-//! buckets. A bucket with retained history answers `409 bucket_not_empty`
-//! even when it has no live objects. The plane keeps that history so a
-//! recovery replay cannot recreate a deleted bucket, as on the S3 path.
-
 use serde::Serialize;
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_mgmt_types::{
@@ -35,9 +28,6 @@ use crate::{
     },
 };
 
-/// Keys per tenant (`Limits.active_keys`): every key that is not
-/// revoked counts. A create past it answers `409 key_limit_reached`
-/// (`super::keys`).
 pub const MAX_ACTIVE_KEYS: u32 = 20;
 
 pub(super) async fn dispatch<S: Sql, B: BlobStore, K: Kek>(
@@ -137,7 +127,6 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
                 &tenant_answer(tenant.tenant(), plane.meter, true)?,
             );
         }
-        // A pre-read cannot decide which concurrent request created the tenant.
         return match tenancy::create_tenant(
             catalog,
             plane.safety,
@@ -197,9 +186,6 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             json(200, &bucket_answer(owned(catalog, owner, &bucket).await?)?)
         }
         Call::BucketDelete { bucket, .. } => {
-            // The initial release deletes only pristine buckets. Retained
-            // history would let a replay recreate a retired bucket, so it
-            // preserves that history and returns bucket_not_empty instead.
             let row = owned(catalog, owner, &bucket).await?;
             match from_store(catalog.mgmt_delete_bucket(owner, &row).await)? {
                 Guard::Applied(()) => Ok(Answer {
@@ -214,7 +200,6 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
                     if from_store(catalog.bucket_in_use(&row.id).await)? {
                         Err(Code::BucketNotEmpty)
                     } else {
-                        // E.g. a recovery replay is in progress.
                         Err(Code::ServiceUnavailable)
                     }
                 }
@@ -258,8 +243,6 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
     }
 }
 
-/// Apply a fresh create and its exact success answer in one catalogue batch.
-/// The initial release has no bucket cap and does not emit `bucket_limit_reached`.
 async fn create_bucket<C: Catalog, K: Kek>(
     catalog: &C,
     owner: &str,
@@ -275,7 +258,6 @@ async fn create_bucket<C: Catalog, K: Kek>(
     let fingerprint = admitted
         .bucket_create_fingerprint
         .ok_or(Code::InternalError)?;
-    // Acting refs are not resolved to principals in the initial release.
     let scope = Scope::new(owner, None, &key_hash(key));
     let rid = match from_store(idem::admit(catalog, &scope, &fingerprint).await)? {
         Admit::Replay(answer) => return Ok(stored_response(&answer)),
@@ -514,8 +496,6 @@ async fn list_objects<S: Sql>(
             .await,
     )?
     .ok_or(Code::BucketNotFound)?;
-    // The ordered walk records the last item actually returned, not its
-    // lookahead row or the last raw object below a common prefix.
     let next = page.next.map(|last| {
         last.skip_prefix
             .map_or(ObjectPosition::Key(last.after), ObjectPosition::Prefix)

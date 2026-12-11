@@ -8,8 +8,6 @@ type CodecError = Box<dyn std::error::Error + Sync + Send>;
 
 pub(super) struct Params(Vec<(Encoded, Type)>);
 
-// Only Wire type and raw bytes are retained, not driver coercions. Debug must
-// not expose bindings; in particular these can contain auth data.
 struct Encoded(Option<Vec<u8>>);
 
 impl core::fmt::Debug for Encoded {
@@ -71,7 +69,6 @@ impl Params {
             .map(Self)
     }
 
-    /// The number of values and their encoded bytes, for sizing a request.
     pub(super) fn wire_size(&self) -> (usize, usize) {
         let bytes = self
             .0

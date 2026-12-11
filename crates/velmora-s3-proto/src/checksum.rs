@@ -1,5 +1,3 @@
-//! Incremental S3 checksums: the one algorithm a request asked for.
-//!
 //! CRC-32C and CRC-64/NVME are reflected, table-driven CRCs with an
 //! all-ones initial value and final XOR, as S3 and the AWS SDKs compute
 //! them. Values are the big-endian bytes of the CRC, base64-encoded on the
@@ -60,9 +58,6 @@ const fn tables64(poly: u64) -> [[u64; 256]; 8] {
 
 /// CRC-32C (Castagnoli), reflected polynomial.
 static CRC32C: [u32; 256] = table32(0x82F6_3B78);
-/// CRC-64/NVME, reflected polynomial. Table n advances the contribution
-/// of one byte through n more bytes, so an eight-byte block takes eight
-/// independent lookups instead of eight dependent CRC updates.
 static CRC64NVME: [[u64; 256]; 8] = tables64(0x9A6C_9329_AC4B_C9B5);
 
 fn crc64nvme_update(crc: &mut u64, bytes: &[u8]) {
@@ -83,7 +78,6 @@ fn crc64nvme_update(crc: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// The running state of one checksum.
 pub(crate) enum Running {
     Crc32(crc32fast::Hasher),
     Crc32c(u32),
@@ -117,7 +111,6 @@ impl Running {
         }
     }
 
-    /// The raw digest bytes (CRCs big-endian).
     pub(crate) fn finish(self) -> Vec<u8> {
         match self {
             Self::Crc32(h) => h.finalize().to_be_bytes().to_vec(),

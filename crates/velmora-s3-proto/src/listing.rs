@@ -1,18 +1,8 @@
-// Provenance: the delimiter fold, lookahead, XML field rules and `url_encode` /
-// `xml_character` are carved from TogetherWeOwn/qerith at commit fc09396c,
+// Provenance: the delimiter fold, lookahead and listing field rules are carved
+// from TogetherWeOwn/qerith at commit fc09396c,
 // crates/qerith-core/src/s3/archive/listing.rs (the `Cursor` type, the body of
 // `Adapter::list` and the two helpers), and the ListBuckets XML from
 // crates/qerith-core/src/s3/archive/mod.rs lines 231-243. License: MIT.
-// Re-typed away from the catalogue: the caller feeds rows instead of the adapter
-// scanning a catalogue port, the server-side `TokenPort` handle store is replaced
-// by a self-contained HMAC-tagged token whose key the caller supplies, and objects
-// render with StorageClass STANDARD. `max-keys` above 1000 is capped (as S3 does)
-// instead of rejected. ListObjects V1 (`marker`) is added on the same fold.
-// `NS`, `xml_character` and `url_encode` are crate-visible for `multipart_listing`.
-
-//! ListObjectsV2, ListObjects (V1) and ListBuckets: request parsing, the delimiter fold over rows
-//! the caller fetches in key order, continuation tokens, and the XML renderers.
-//! Pure: no I/O and no key material of its own.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
@@ -24,12 +14,9 @@ const MAX_KEYS: u32 = 1000;
 const TOKEN_VERSION: u8 = 1;
 const TAG_LEN: usize = 32;
 const MAX_TOKEN_CHARS: usize = 8192;
-/// Below this the caller passed the wrong thing, not a derived key.
 const MIN_TOKEN_KEY: usize = 32;
 pub(crate) const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
-/// Everything a continuation token is bound to. A token issued for one scope is
-/// `InvalidArgument` under any other (other bucket, prefix, delimiter, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenScope {
     pub bucket: String,
@@ -64,8 +51,6 @@ impl TokenScope {
     }
 }
 
-/// Resume point: the last key scanned, plus the CommonPrefix already emitted so
-/// that its remaining members are skipped instead of emitted again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub after: String,
@@ -98,7 +83,6 @@ fn mac(key: &[u8]) -> Result<Hmac<Sha256>> {
     Hmac::<Sha256>::new_from_slice(key).map_err(|_| ErrorCode::InternalError)
 }
 
-/// Token = base64url(version, after, skip_prefix, scope_hash, HMAC-SHA256 tag).
 pub fn issue_token(key: &[u8], scope: &TokenScope, cursor: &Cursor) -> Result<String> {
     let mut body = vec![TOKEN_VERSION];
     put_str(&mut body, &cursor.after);
@@ -114,14 +98,12 @@ pub fn issue_token(key: &[u8], scope: &TokenScope, cursor: &Cursor) -> Result<St
     m.update(&body);
     body.extend_from_slice(&m.finalize().into_bytes());
     let token = URL_SAFE_NO_PAD.encode(body);
-    // resolve_token refuses longer tokens; never hand out one that cannot resume.
     if token.len() > MAX_TOKEN_CHARS {
         return Err(ErrorCode::InternalError);
     }
     Ok(token)
 }
 
-/// Any malformed, forged or out-of-scope token is `InvalidArgument`.
 pub fn resolve_token(key: &[u8], token: &str, scope: &TokenScope) -> Result<Cursor> {
     let mut m = mac(key)?;
     if token.len() > MAX_TOKEN_CHARS {
@@ -153,7 +135,6 @@ pub fn resolve_token(key: &[u8], token: &str, scope: &TokenScope) -> Result<Curs
     parse().ok_or(ErrorCode::InvalidArgument)
 }
 
-/// One object row as the catalogue returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectEntry {
     pub key: String,
@@ -168,13 +149,6 @@ enum Entry {
     CommonPrefix(String),
 }
 
-/// One ListObjectsV2 page, or a V1 page from [`ListObjectsV2::parse_v1`].
-/// The caller loops: query rows with
-/// `key starts_with prefix() AND key > after()` in ascending key order, `push`
-/// each while `wants_more()` (rows under `skip_prefix()` may be left out: they
-/// would be ignored), then `finish(exhausted)`, where `exhausted` means
-/// the scan reached the end of the prefix range (false = the caller's query
-/// budget ran out, which yields a valid truncated page).
 #[derive(Clone, Debug)]
 pub struct ListObjectsV2 {
     scope: TokenScope,
@@ -184,10 +158,6 @@ pub struct ListObjectsV2 {
     has_after: bool,
     scanned: usize,
     entries: Vec<(Entry, Cursor)>,
-    /// ListObjects V1: `marker` is held as `start_after` (same semantics:
-    /// keys after it are listed; a CommonPrefix is skipped only when it is
-    /// the marker itself) and the page resumes by `NextMarker` instead of a
-    /// token.
     v1: bool,
 }
 
@@ -235,10 +205,6 @@ impl ListObjectsV2 {
         })
     }
 
-    /// ListObjects V1: `prefix`, `delimiter`, `marker`, `max-keys`,
-    /// `encoding-type`. No token: the next page starts after `NextMarker`
-    /// (or, without a delimiter, the last key), which the client sends back
-    /// as `marker`.
     pub fn parse_v1(target: &Target) -> Result<Self> {
         let max_keys = target
             .one("max-keys")?
@@ -279,28 +245,19 @@ impl ListObjectsV2 {
     pub fn prefix(&self) -> &str {
         &self.scope.prefix
     }
-    /// CommonPrefix already emitted; rows under it are skipped, so the caller
-    /// may seek past it instead of scanning them.
     pub fn skip_prefix(&self) -> Option<&str> {
         self.cursor.skip_prefix.as_deref()
     }
-    /// Exclusive lower bound for the next query; None = from the prefix start.
     pub fn after(&self) -> Option<&str> {
         self.has_after.then_some(self.cursor.after.as_str())
     }
-    /// False once the page holds `max-keys` entries plus one lookahead.
     pub fn wants_more(&self) -> bool {
         self.max_keys > 0 && self.entries.len() <= self.max_keys as usize
     }
 
-    /// Rows the page can still take: what is missing to `max-keys`
-    /// entries plus the one lookahead. A caller that seeks past each
-    /// group needs no more rows than this, since every row it then
-    /// feeds becomes an entry (but for the one group a marker names).
     pub fn wanted(&self) -> u32 {
         (self.max_keys + 1).saturating_sub(self.entries.len() as u32)
     }
-    /// The delimiter the page folds at; None = no folding.
     pub fn delimiter(&self) -> Option<&str> {
         (!self.scope.delimiter.is_empty()).then_some(self.scope.delimiter.as_str())
     }
@@ -314,7 +271,6 @@ impl ListObjectsV2 {
         }
         self.scanned += 1;
         self.has_after = true;
-        // Even filtered group members advance a budget-limited page.
         self.cursor.after = row.key.clone();
         if self
             .cursor
@@ -357,13 +313,11 @@ impl ListObjectsV2 {
         let overflow = self.entries.len() > max;
         let budget = !overflow && !exhausted && max > 0;
         if budget && self.scanned == 0 {
-            // A truncated page that scanned nothing would loop the client forever.
             return Err(ErrorCode::InternalError);
         }
         let truncated = overflow || budget;
         if overflow {
             self.entries.pop();
-            // Revisit the lookahead entry: only delivered entries are consumed.
             self.cursor = self
                 .entries
                 .last()
@@ -372,17 +326,7 @@ impl ListObjectsV2 {
                 .clone();
         }
         let scope = &self.scope;
-        // XML 1.0 cannot represent every valid UTF-8 object key. Require URL
-        // encoding for those pages; do not replace/control-normalize key bytes.
-        let field = |s: &str| -> Result<String> {
-            if scope.url_encoding {
-                Ok(xml(&url_encode(s)))
-            } else if s.chars().all(xml_character) {
-                Ok(xml(s))
-            } else {
-                Err(ErrorCode::InvalidArgument)
-            }
-        };
+        let field = |s: &str| listing_field(s, scope.url_encoding);
         let mut out = if self.v1 {
             let mut head = format!(
                 "<ListBucketResult xmlns=\"{NS}\"><Name>{}</Name><Prefix>{}</Prefix><Marker>{}</Marker>",
@@ -401,8 +345,6 @@ impl ListObjectsV2 {
                     .skip_prefix
                     .as_deref()
                     .unwrap_or(&self.cursor.after);
-                // A page that names its own marker would loop the client;
-                // a caller that seeks past `skip_prefix` never gets here.
                 if scope.start_after.as_deref() == Some(next) {
                     return Err(ErrorCode::InternalError);
                 }
@@ -464,10 +406,6 @@ impl ListObjectsV2 {
     }
 }
 
-/// The marker (start-after) when it is exactly one CommonPrefix under the
-/// request's prefix and delimiter, i.e. a resumed page's `NextMarker`. That
-/// group is already delivered, so a page starts with it skipped and the
-/// caller seeks past its members.
 fn marker_group(scope: &TokenScope) -> Option<String> {
     let marker = scope.start_after.as_deref()?;
     let d = scope.delimiter.as_str();
@@ -482,7 +420,6 @@ pub struct BucketEntry {
     pub created_ms: i64,
 }
 
-/// ListBuckets for the buckets the caller's key is granted, in caller order.
 pub fn list_buckets_response(buckets: &[BucketEntry]) -> Result<Response> {
     let mut out = format!("<ListAllMyBucketsResult xmlns=\"{NS}\"><Buckets>");
     for b in buckets {
@@ -500,15 +437,23 @@ pub(crate) fn xml_character(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
-pub(crate) fn url_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
+pub(crate) fn listing_field(value: &str, url_encoding: bool) -> Result<String> {
+    if url_encoding {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                encoded.push(char::from(byte));
             } else {
-                format!("%{b:02X}")
+                encoded.push('%');
+                encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
             }
-        })
-        .collect()
+        }
+        Ok(encoded)
+    } else if value.chars().all(xml_character) {
+        Ok(xml(value))
+    } else {
+        Err(ErrorCode::InvalidArgument)
+    }
 }

@@ -2,7 +2,7 @@
 """Tests for the production config generator of the deploy job.
 
 The generator is the Python script of the step "Generate the production
-wrangler config" in .github/workflows/ci.yml. These tests take the
+wrangler config" in .github/workflows/deploy-production.yml. These tests take the
 script from that file as it stands and run it with the call the step
 makes (`python3 -I - wrangler.toml wrangler.deploy.toml`), on the
 shipped wrangler.toml and with made-up values. No credential, no
@@ -12,7 +12,7 @@ that what runs here is all that runs there.
 
 Run: python3 -I tools/test_deploy_config.py
 
-With DEPLOY_CONFIG_BASELINE=<path of another ci.yml> the generator of
+With DEPLOY_CONFIG_BASELINE=<path of another deploy-production.yml> the generator of
 that file runs beside this one: wherever the record layout is not asked
 for, the two must write the same bytes (see BaselineTest).
 """
@@ -30,7 +30,7 @@ sys.dont_write_bytecode = True
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.normpath(os.path.join(_HERE, "..", "..", ".."))
-CI_YML = os.path.join(_ROOT, ".github", "workflows", "ci.yml")
+CI_YML = os.path.join(_ROOT, ".github", "workflows", "deploy-production.yml")
 WRANGLER_TOML = os.path.join(_HERE, "..", "wrangler.toml")
 
 STEP = "- name: Generate the production wrangler config"
@@ -42,7 +42,6 @@ END = "PY"
 # and a failed step fails the job.
 STEP_KEYS = ["if", "working-directory", "env", "run"]
 
-# Made-up values of the right shape. Neither is a real host or database.
 HOST = "s3.generator-test.example"
 DBID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 PREFIX = "generator-test/records/"
@@ -68,8 +67,6 @@ LOG = "record layout in the generated config: "
 REFUSED_READ_BACK = "the generated config does not carry the record layout that was asked for"
 REFUSED_TOML = "the generated config is not valid TOML with a prod [vars] table"
 
-# The segment writer: on when MAX_OBJECT_EXTENTS is above what one
-# recovery record holds.
 WRITER = "MAX_OBJECT_EXTENTS"
 SINGLE_RECORD_EXTENTS = 10000
 REFUSED_WRITER = (
@@ -89,7 +86,7 @@ def indent_of(line):
 
 
 class Step:
-    """The generator step of a ci.yml: its script and what it is given.
+    """The generator step of a deploy-production.yml: its script and what it is given.
 
     The step must have this shape and no other, or nothing is run:
 
@@ -123,7 +120,6 @@ class Step:
         self.lines = lines[self.line:self.stop]
         while self.lines and not self.lines[-1].strip():
             self.lines.pop()
-        # The keys of the step are the lines two columns right of its dash.
         key_pad = " " * (level + 2)
         keys = [
             (i, line[len(key_pad):].split(":", 1)[0])
@@ -138,8 +134,6 @@ class Step:
             raise AssertionError("the step's env is not a table of its own lines")
         if self.lines[where["run"]] != key_pad + "run: |":
             raise AssertionError("the step's run is not a `|` block")
-        # `NAME: ${{ vars.NAME }}` lines of the step's env table, and no
-        # line of another form.
         self.env = {}
         for line in self.lines[where["env"] + 1: where["run"]]:
             m = re.fullmatch(r"\s+([A-Z0-9_]+): \$\{\{ (.+) \}\}", line)
@@ -286,9 +280,7 @@ class GeneratorCase(unittest.TestCase):
         return err
 
 
-# The values under which the record layout is not asked for.
 NOT_ASKED = (None, "", "flat")
-# Every setting of the two older switches: the layout must not depend on them.
 OLDER = [
     {"VELMORA_RECOVERY_COPY": copy, "VELMORA_RECOVERY_PREFIX": prefix, "VELMORA_VERIFY_MODE": mode}
     for (copy, prefix), mode in itertools.product(
@@ -415,7 +407,6 @@ class RecordLayoutTest(GeneratorCase):
             for value in NOT_ASKED:
                 _, written = self.ok({**older, SWITCH: value})
                 self.assertEqual(written, want, f"{older!r} {value!r}")
-        # body or light, copy off or on: four files, and no more.
         self.assertEqual(len(seen), 4)
 
     def test_tenant_adds_one_line_to_the_prod_vars(self):
@@ -429,8 +420,6 @@ class RecordLayoutTest(GeneratorCase):
             self.assertEqual(len(at), 1, older)
             want = lines[: at[0] + 1] + [TENANT_LINE] + lines[at[0] + 1:]
             self.assertEqual(tenant.decode("utf-8").split("\n"), want, older)
-            # The line is in the prod [vars] table and nowhere else, and
-            # nothing else of the document moved.
             flat_doc = tomllib.loads(flat.decode("utf-8"))
             tenant_doc = tomllib.loads(tenant.decode("utf-8"))
             self.assertEqual(tenant_doc["vars"].pop("RECORD_LAYOUT"), "tenant", older)
@@ -459,12 +448,10 @@ class RecordLayoutTest(GeneratorCase):
 
     def test_a_layout_the_line_check_does_not_see_is_caught_on_read_back(self):
         anchor = 'VERIFY_MODE = "body"'
-        # A quoted key is the same key to TOML and is not matched as a line.
         for line in ('"RECORD_LAYOUT" = "tenant"', '"RECORD_LAYOUT" = "flat"', "'RECORD_LAYOUT' = \"x\""):
             doctored = add_after(self.shipped, anchor, line)
             for value in NOT_ASKED:
                 self.refused({SWITCH: value}, REFUSED_READ_BACK, doctored)
-            # With "tenant" the key would be there twice: not valid TOML.
             self.refused({SWITCH: "tenant"}, REFUSED_TOML, doctored)
 
     def test_the_log_names_the_layout_and_no_value(self):
@@ -478,15 +465,11 @@ class RecordLayoutTest(GeneratorCase):
     def test_the_step_hands_the_variable_to_the_script_before_the_deploy(self):
         step = self.step
         self.assertEqual(step.env.get(SWITCH), f"vars.{SWITCH}")
-        # Every variable the script reads is handed to it, from `vars`
-        # under its own name, and nothing is handed that it does not read.
         read_by_script = set(re.findall(r'os\.environ\.get\("([A-Z0-9_]+)"', step.script))
         self.assertEqual(read_by_script, set(step.env))
         for name, source in step.env.items():
             self.assertEqual(source, f"vars.{name}")
         self.assertIn(SWITCH, read_by_script)
-        # A refusal ends the job before any Wrangler command, including
-        # the deployment status read before migrations and deployment.
         lines = self.ci.split("\n")
         deploy = lines.index("  deploy:")
         first_wrangler = next(
@@ -499,7 +482,6 @@ class RecordLayoutTest(GeneratorCase):
             hits = [i for i, line in enumerate(lines) if line.strip() == later]
             self.assertEqual(len(hits), 1, later)
             self.assertLess(step.line, hits[0], later)
-        # Nothing outside the step chooses a layout.
         outside = [
             line for i, line in enumerate(lines)
             if "RECORD_LAYOUT" in line and not line.strip().startswith("#")
@@ -508,16 +490,12 @@ class RecordLayoutTest(GeneratorCase):
         self.assertEqual(outside, [])
 
     def test_the_step_is_the_script_and_nothing_else(self):
-        # Step() refuses any other shape; this holds the shape in a test
-        # of its own, by name.
         step = self.step
         self.assertEqual(step.keys, STEP_KEYS)
         self.assertEqual(step.shell[:2], [STRICT, CALL])
         self.assertEqual(step.shell[-1], END)
         self.assertEqual("\n".join(step.shell[2:-1]) + "\n", step.script)
         self.assertEqual(step.shell.count(END), 1)
-        # Inside the step the layout is named by the env line and by the
-        # script, and by no other line.
         named = [line.strip() for line in step.lines if "RECORD_LAYOUT" in line]
         in_script = [line.strip() for line in step.script.split("\n") if "RECORD_LAYOUT" in line]
         self.assertEqual(named, [f"{SWITCH}: ${{{{ vars.{SWITCH} }}}}"] + in_script)
@@ -537,7 +515,7 @@ class RecordLayoutTest(GeneratorCase):
         def drop(at):
             return "\n".join(lines[:at] + lines[at + 1:])
 
-        Step(put(step.stop, ""))  # the file as it stands, one empty line more: accepted
+        Step(put(step.stop, ""))
         for name, text in {
             "a shell line before the call": put(call, pad + f"export {SWITCH}=tenant"),
             "a shell line before set": put(call - 1, pad + f"export {SWITCH}=tenant"),
@@ -631,18 +609,11 @@ class SegmentWriterTest(GeneratorCase):
         self.assertIn(f"single = {SINGLE_RECORD_EXTENTS}\n", self.step.script)
 
     def test_absent_is_off_in_the_worker_too(self):
-        # The generator takes an absent or empty MAX_OBJECT_EXTENTS as
-        # the writer off. That is true only while the value the Worker
-        # takes then is no more than one record holds. A build that
-        # raises it must make the generator take absent as on.
         config = read(os.path.join(BRIDGE_SRC, "config.rs"))
         arm = re.findall(
             r'match optional_u64\(&get, "MAX_OBJECT_EXTENTS"\)\? \{\n\s*None => ([A-Z_]+),\n', config)
         self.assertEqual(len(arm), 1, "the Worker's read of MAX_OBJECT_EXTENTS has another shape")
         self.assertLessEqual(self.bridge_const(arm[0]), SINGLE_RECORD_EXTENTS, arm[0])
-        # Unset and empty are one case there, as they are here: the
-        # function gives `None` for everything but a value that is not
-        # empty after a trim.
         body = re.findall(r"\nfn optional_u64\([^{]*\{\n(.*?)\n\}\n", config, re.S)
         self.assertEqual(len(body), 1)
         arms = [line.strip() for line in body[0].split("\n")]
@@ -653,10 +624,7 @@ class SegmentWriterTest(GeneratorCase):
     def test_the_writer_on_is_refused_with_the_flat_layout(self):
         for value in (
             '"10001"', '"131072"', '" 10001 "', '"99999"', '"100000"', '"18446744073709551615"',
-            # Not a plain number: the Worker reads some of these as a
-            # number, the generator takes every one as on.
             '"+10001"', '"+1"', '"10k"', '"0x2711"', '"1e5"', '"١٠٠٠١"', '"on"', '"-1"',
-            # Not a string at all.
             "10001", "20000", "1", "true", '["10001"]',
         ):
             doctored = self.with_extents(value)
@@ -681,16 +649,12 @@ class SegmentWriterTest(GeneratorCase):
             self.assertEqual(doc["vars"]["RECORD_LAYOUT"], "tenant", value)
             self.assertEqual(doc["vars"][WRITER], tomllib.loads(f"v = {value}")["v"], value)
             self.assertEqual(out.splitlines()[-2], LOG + "tenant", value)
-            # The bytes: what the step wrote for this file before the
-            # rule, and the one line.
             self.one_line_more(without_switches(doctored), written, value)
 
     def test_the_writer_off_is_generated_with_either_layout(self):
         for value in ('"10000"', '"1"', '"0"', '" 10000 "', '"09999"', '""', '"  "'):
             doctored = self.with_extents(value)
             for older in (OLDER[0], OLDER[-1]):
-                # The bytes the step wrote for this file before the
-                # rule, worked out here.
                 want = with_older(doctored, older)
                 self.assertIn(f"\n{WRITER} = {value}\n".encode("utf-8"), want, value)
                 for layout in NOT_ASKED:
@@ -700,15 +664,12 @@ class SegmentWriterTest(GeneratorCase):
             self.one_line_more(without_switches(doctored), written, value)
 
     def test_a_writer_line_the_eye_does_not_see_is_still_read(self):
-        # A quoted key, and a key set in a later line of the prod [vars]
-        # table: the check reads the document, not the lines.
         for line in (f'"{WRITER}" = "10001"', f"'{WRITER}' = \"131072\""):
             doctored = add_after(self.shipped, self.ANCHOR, line)
             self.refused({SWITCH: "flat"}, REFUSED_WRITER, doctored)
             self.ok({SWITCH: "tenant"}, doctored)
 
     def test_another_environment_does_not_count(self):
-        # The writer on in [env.dev] only: the prod table decides.
         lines = self.shipped.split("\n")
         at = [i for i, line in enumerate(lines) if line.startswith("vars = {") and i > prod_end(lines) - 1]
         self.assertEqual(len(at), 1)
@@ -837,7 +798,6 @@ class ReleaseAtVerifyTest(GeneratorCase):
                     self.refused({self.switch: value}, message, doctored)
 
 
-# The scrub's numeric settings, as the Worker names them.
 NUMBERS = (
     "SCRUB_INTERVAL_DAYS",
     "SCRUB_FULL_INTERVAL_DAYS",
@@ -850,7 +810,6 @@ class ScrubSettingsTest(GeneratorCase):
     """The scrub and its durability fence: seven production variables,
     each one line in the prod [vars] table when set, nothing otherwise."""
 
-    # GitHub variable -> Worker variable.
     names = {
         "VELMORA_SCRUB": "SCRUB",
         "VELMORA_EVICTION": "EVICTION",
@@ -861,8 +820,6 @@ class ScrubSettingsTest(GeneratorCase):
         "VELMORA_D1_ROLLBACK_RETIRED": "D1_ROLLBACK_RETIRED",
     }
     log = "scrub and fence settings in the generated config: "
-    # The settings of the switch-on (no full read-back on a schedule, the
-    # weekly sample), in the order the lines are written.
     on = {
         "VELMORA_SCRUB": "on",
         "VELMORA_SCRUB_INTERVAL_DAYS": "90",
@@ -913,13 +870,9 @@ class ScrubSettingsTest(GeneratorCase):
 
     def test_each_step_of_the_fence_generates(self):
         steps = [
-            # 1. Pause eviction and repairs (the scrub still off).
             {"VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
-            # 3. The change, still paused.
             {**self.on, "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
-            # 4. Eviction on, repairs restored.
             self.on,
-            # Turning it off: step 3 with the scrub off.
             {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0",
              "VELMORA_D1_ROLLBACK_RETIRED": "1"},
         ]
@@ -966,12 +919,6 @@ class ScrubSettingsTest(GeneratorCase):
                     self.refused({name: value}, message)
 
     def test_the_numeric_bounds_are_the_bridges(self):
-        # The bounds `ScrubConfig::from_vars` parses each number with
-        # (`number_or(get, "NAME", default, (min, max))`, each bound a
-        # literal or a `pub const` of config.rs), read from the bridge's
-        # config.rs, against what the generator accepts. Every one of the
-        # four must be found in that shape: a bound written any other way
-        # (an expression, say) fails here rather than going unchecked.
         config = read(os.path.join(BRIDGE_SRC, "config.rs"))
         consts = dict(re.findall(r"^pub const ([A-Z_]+): u32 = ([0-9_]+);$", config, re.M))
 
@@ -1002,8 +949,6 @@ class ScrubSettingsTest(GeneratorCase):
                 self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
 
     def test_off_is_refused_for_every_number_but_the_full_cadence(self):
-        # Only the full read-back has an `off`; the Worker refuses it for
-        # every other number (number_or parses digits only).
         for name in NUMBERS:
             if name == "SCRUB_FULL_INTERVAL_DAYS":
                 continue
@@ -1012,10 +957,6 @@ class ScrubSettingsTest(GeneratorCase):
                 self.refused({var: "off"}, f"{var} must be unset, or a whole number from")
 
     def test_off_is_accepted_only_where_the_bridge_parses_it(self):
-        # The generator writes SCRUB_FULL_INTERVAL_DAYS = "off"; a Worker
-        # whose ScrubConfig::from_vars does not map it to no full cadence
-        # refuses its whole configuration. So the bridge of this tree must
-        # parse it, or this generator must not ship.
         found, _ = self.settings_of(self.ok({"VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off"})[1])
         self.assertEqual(found, {"SCRUB_FULL_INTERVAL_DAYS": "off"})
         config = read(os.path.join(BRIDGE_SRC, "config.rs"))
@@ -1087,7 +1028,6 @@ class ManagementEntryTest(GeneratorCase):
                 assignment = "\n" if backend is None else f'\nCATALOG_BACKEND = "{backend}"\n'
                 doctored = self.shipped.replace('\nCATALOG_BACKEND = "pg"\n', assignment, 1)
                 self.assertNotEqual(doctored, self.shipped)
-                # An environment value alone must not satisfy the guard.
                 self.refused({self.switch: "on", "CATALOG_BACKEND": "pg"},
                              "VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg", doctored)
                 self.ok({self.switch: "off"}, doctored)
@@ -1160,7 +1100,6 @@ class ConsoleDownloadTest(GeneratorCase):
 
 class HyperdriveTest(GeneratorCase):
     def with_catalog_backend(self, value=None):
-        # Use explicit fixtures even when the shipped config selects a backend.
         before, header, after = self.shipped.partition("\n[vars]\n")
         prod_vars, separator, rest = after.partition("\n[")
         prod_vars = re.sub(r"(?m)^CATALOG_BACKEND[ \t]*=.*(?:\n|$)", "", prod_vars)
@@ -1211,10 +1150,10 @@ class HyperdriveTest(GeneratorCase):
 
 @unittest.skipUnless(
     os.environ.get("DEPLOY_CONFIG_BASELINE"),
-    "set DEPLOY_CONFIG_BASELINE to the ci.yml of the commit to compare with",
+    "set DEPLOY_CONFIG_BASELINE to the deploy-production.yml of the commit to compare with",
 )
 class BaselineTest(GeneratorCase):
-    """Beside the generator of another ci.yml (the one in production, for
+    """Beside the generator of another deploy-production.yml (the one in production, for
     a change of the generator): with the layout not asked for, the same
     bytes for every setting of the older switches, and the same first
     log line apart from the release-at-verify summary suffix."""
@@ -1231,8 +1170,6 @@ class BaselineTest(GeneratorCase):
             for value in NOT_ASKED:
                 got_out, got = self.ok({**older, SWITCH: value})
                 expected = want
-                # A baseline predating the Hyperdrive bindings preserves
-                # the placeholders verbatim. Account only for the new fills.
                 for old, new in HD_FILLS.items():
                     expected = expected.replace(("\n" + old + "\n").encode(),
                                                 ("\n" + new + "\n").encode(), 1)

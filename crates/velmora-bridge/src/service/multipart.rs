@@ -32,7 +32,7 @@
 //! all of them have SHA-256 evidence, and saves it in the retry receipt.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -68,8 +68,8 @@ use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS
 use crate::service::common::{
     auth_refused, check_precondition_observed, discard_failure, discard_refused,
     discard_unless_present, header_refused, hold_precondition, host_refused, parse_stored_checksum,
-    precondition, restore_gate_observed, send_post_jobs, signed_host, store_streamed,
-    writes_refused, REGION_ALIASES,
+    precondition, restore_gate_observed, send_post_jobs, serialize_metadata, signed_host,
+    store_streamed, writes_refused, REGION_ALIASES,
 };
 use crate::service::slices::{SliceError, SliceSink};
 use crate::service::streamed_parts::{store_part_slices, StoredPartSlices};
@@ -80,31 +80,19 @@ use crate::types::{
     UploadRow, UploadState, VersionStamp, WriteId,
 };
 
-/// Smallest non-final part.
 pub const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
-/// Highest part number, and the most parts one Complete may list.
 pub const MAX_PARTS: u16 = 10_000;
-/// Covers one bounded extent page, one segment seal, and the part list.
 const SEGMENTED_COMPLETE_BYTES: u64 = 32 * 1024 * 1024;
-/// Largest accepted CompleteMultipartUpload body.
 pub const MAX_COMPLETE_BODY_BYTES: u64 = 2 * 1024 * 1024;
-/// How often Complete reads, validates and tries to publish before it
-/// answers `503 SlowDown`.
 const COMPLETE_ATTEMPTS: u32 = 3;
 /// `KeyMode::Random`.
 const KEY_MODE_RANDOM: u8 = 1;
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
 
 /// Why a call failed. Carries a class only, never request data.
 enum Fail {
     S3(ErrorCode),
     Ingress(IngressError),
-    /// Catalogue, blob, crypto or RNG failure: `500 InternalError`.
     Internal,
-    /// An answer a shared helper already rendered.
     Response(S3Response),
 }
 
@@ -218,10 +206,6 @@ fn respond(outcome: Outcome<S3Response>) -> S3Response {
     outcome.unwrap_or_else(Fail::response)
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
-
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -232,7 +216,6 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// The raw MD5 behind a part ETag this service issued (`"<32 hex>"`).
 fn part_md5(etag: &str) -> Option<[u8; 16]> {
     let digits = bare_etag(etag).as_bytes();
     if digits.len() != 32 {
@@ -247,7 +230,6 @@ fn part_md5(etag: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// An ETag without its surrounding quotes; clients send either form.
 fn bare_etag(etag: &str) -> &str {
     etag.strip_prefix('"')
         .and_then(|e| e.strip_suffix('"'))
@@ -287,7 +269,6 @@ fn from_proto(resp: velmora_s3_proto::Response) -> S3Response {
     }
 }
 
-/// The policy for requests signed for `host` (see `common::signed_host`).
 fn policy(cfg: &BridgeConfig, host: &str) -> Outcome<Policy> {
     Policy::new(
         host.to_owned(),
@@ -307,8 +288,6 @@ fn policy(cfg: &BridgeConfig, host: &str) -> Outcome<Policy> {
     .map_err(|_| Fail::Internal)
 }
 
-/// The single value of a query parameter. `None` when absent; repeated or
-/// non-UTF-8 is `InvalidRequest`.
 fn query_one<'a>(target: &'a Target, name: &str) -> Outcome<Option<&'a str>> {
     let mut values = target
         .query()
@@ -325,19 +304,10 @@ fn query_one<'a>(target: &'a Target, name: &str) -> Outcome<Option<&'a str>> {
         .map_err(|_| ErrorCode::InvalidRequest.into())
 }
 
-// ---------------------------------------------------------------------------
-// Authentication
-// ---------------------------------------------------------------------------
-
-/// The one access key a request named, if it is active, and whether it may
-/// write to the addressed bucket.
 #[derive(Default)]
 struct OneKey {
     key: Option<KeyMaterial>,
-    /// Name of the bucket this key holds an `rw` grant on (the addressed
-    /// one, or none).
     writable_bucket: Option<String>,
-    /// The key holds a grant on the addressed bucket, of either kind.
     granted: bool,
     /// Set when `authorize` refused a bucket this key has no grant on.
     /// The verifier asks `authorize` only once the signature has
@@ -390,14 +360,12 @@ fn presented_access_key(target: &Target, headers: &Headers) -> Option<String> {
         .then(|| id.to_string())
 }
 
-/// A request whose signature verified for an `rw` key of `bucket`.
 struct Authed {
     policy: Policy,
     target: Target,
     headers: Headers,
     verified: VerifiedRequest,
     bucket: Bucket,
-    /// Decoded object key.
     key: String,
 }
 
@@ -547,8 +515,6 @@ fn refuse_conditional(headers: &Headers) -> Outcome<()> {
     Ok(())
 }
 
-/// The `uploadId` of the request. Anything that is not an id this service
-/// could have issued is an unknown upload.
 fn upload_id(target: &Target) -> Outcome<UploadId> {
     let raw = query_one(target, "uploadId")?.ok_or(ErrorCode::InvalidRequest)?;
     if raw.len() != 32
@@ -584,8 +550,6 @@ fn part_number(target: &Target, max_part_bytes: u64) -> Outcome<u16> {
     }
 }
 
-/// Reads and validates the signed Complete XML body. The checksum type
-/// describes the published object and is handled by Complete.
 async fn read_verified_body<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
@@ -623,10 +587,6 @@ where
     drop(charge);
     Ok(body)
 }
-
-// ---------------------------------------------------------------------------
-// CreateMultipartUpload
-// ---------------------------------------------------------------------------
 
 pub(super) async fn create<
     C: Catalog,
@@ -669,13 +629,11 @@ where
         (None, _) | (Some("COMPOSITE"), true) | (Some("FULL_OBJECT"), false) => {}
         _ => return Err(ErrorCode::NotImplemented.into()),
     }
-    let metadata = UploadMetadata::from_headers(&a.headers)?;
-    let (user, content): (BTreeMap<String, String>, BTreeMap<String, String>) = metadata
-        .headers
-        .into_iter()
-        .partition(|(name, _)| name.starts_with("x-amz-meta-"));
-    let json = |m: &BTreeMap<String, String>| serde_json::to_string(m).map_err(|_| Fail::Internal);
-
+    let (content_json, user_meta_json) = {
+        let metadata = UploadMetadata::from_headers(&a.headers)?;
+        let json = |user| serialize_metadata(&metadata, user).map_err(|_| Fail::Internal);
+        (json(false)?, json(true)?)
+    };
     let id = UploadId::mint(random()?);
     bridge
         .catalog
@@ -683,8 +641,8 @@ where
             id: id.clone(),
             bucket_id: a.bucket.id.clone(),
             key: a.key.clone(),
-            content_json: json(&content)?,
-            user_meta_json: json(&user)?,
+            content_json,
+            user_meta_json,
             state: UploadState::Open,
             revision: 0,
             completed_generation_id: None,
@@ -711,10 +669,6 @@ where
     })
 }
 
-// ---------------------------------------------------------------------------
-// UploadPart
-// ---------------------------------------------------------------------------
-
 pub(super) async fn upload_part<
     C: Catalog,
     B: BlobStore,
@@ -730,8 +684,6 @@ pub(super) async fn upload_part<
     respond(upload_part_inner(bridge, req, observed).await)
 }
 
-/// One part body stored as one extent in the safety store: what its
-/// catalogue row records.
 struct StoredPart {
     plain_size: u64,
     cipher_size: u64,
@@ -775,7 +727,6 @@ where
 {
     let a = authenticate(bridge, &req, observed).await?;
     refuse_conditional(&a.headers)?;
-    // UploadPartCopy is this request with a source header and no body.
     let copy = a.headers.get("x-amz-copy-source").is_some();
     if !copy && a.headers.get("x-amz-copy-source-range").is_some() {
         return Err(ErrorCode::InvalidRequest.into());
@@ -811,7 +762,6 @@ where
             &a.bucket.bdk_wrapped,
         )
     };
-    // For aws-chunked bodies every length below is the decoded one.
     let stored = if copy {
         // Plaintext and ciphertext live together while sealing: the
         // charge covers both and is held until the ciphertext has been
@@ -979,10 +929,6 @@ where
     let slice_bytes = bridge.cfg.multipart_slice_bytes;
     let count =
         usize::try_from(lengths.decoded.div_ceil(slice_bytes)).map_err(|_| Fail::Internal)?;
-    // Complete refuses an upload that holds more extents than an object
-    // may have. A part that would take it there is refused here, before
-    // its body is read, so the client learns it at this part and not
-    // after it has sent them all. Parts in flight are not counted.
     let limit = bridge.cfg.max_object_extents;
     let held = bridge
         .catalog
@@ -1022,7 +968,6 @@ where
         .inspect_err(observed.on_error(Stage::Commit))?
     {
         Guard::Applied(()) => {}
-        // A replay started after this request passed the gate.
         Guard::Lost => {
             restore_gate_observed(bridge, observed).await?;
             return Err(writes_refused().into());
@@ -1177,8 +1122,6 @@ where
     Ok(upload_part_response(part))
 }
 
-/// `x-amz-copy-source-range`: `bytes=first-last`, both ends given and
-/// inside an object of `size` bytes. Returns the start and the length.
 fn copy_range(value: &str, size: u64) -> Outcome<(u64, u64)> {
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -1218,12 +1161,9 @@ where
     K: Kek,
     T: Clock,
 {
-    // A copy has no body; one that was sent would be silently dropped.
-    // It can come without a declared length, so the stream is asked too.
     if declared_length(raw)?.is_some_and(|len| len != 0) || !body_is_empty(sent).await {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    // Nor bytes a checksum value could be checked against.
     if ChecksumAlgorithm::ALL
         .iter()
         .any(|alg| a.headers.get(alg.header()).is_some())
@@ -1268,10 +1208,6 @@ where
     Ok((body, charge))
 }
 
-// ---------------------------------------------------------------------------
-// CompleteMultipartUpload
-// ---------------------------------------------------------------------------
-
 /// SHA-256 of the canonical `(part_number, etag)` list of a Complete
 /// request: one `<number>:<etag without quotes>\n` line per part.
 fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
@@ -1300,26 +1236,19 @@ fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// One listed part as the upload holds it.
 struct ListedPart {
     number: u16,
-    /// The first extent of the part.
     first: ExtentId,
     size: u64,
 }
 
-/// The object a validated part list describes.
 struct Publication {
     parts: Vec<ListedPart>,
     size: u64,
-    /// `"<md5 of the concatenated part MD5s>-<parts>"`.
     etag: String,
     checksum: Option<StoredChecksum>,
 }
 
-/// Checks the listed parts (already ascending) against the stored ones:
-/// each must exist with the same ETag, and every part but the last must be
-/// at least [`MIN_PART_BYTES`].
 fn plan(
     listed: &[PartEvidence],
     stored: &[UploadPartRow],
@@ -1344,8 +1273,6 @@ fn plan(
             }
         }
         checksums.extend(have.checksum_sha256.iter().cloned());
-        // A missing or mismatched part anywhere in the list is reported
-        // before a size problem.
         too_small |= i + 1 < listed.len() && have.size < MIN_PART_BYTES;
         md5s.extend_from_slice(&part_md5(&have.etag).ok_or(Fail::Internal)?);
         parts.push(ListedPart {
@@ -1449,8 +1376,6 @@ pub(super) async fn complete<
     respond(complete_inner(bridge, req, observed).await)
 }
 
-/// The answer to a Complete of an upload that holds more than `limit`
-/// extents. Nothing was published and the upload is still open.
 fn too_many_extents(limit: u32) -> S3Response {
     S3Response::error(
         400,
@@ -1498,8 +1423,6 @@ where
     Err(refusal.into())
 }
 
-/// The version a completed upload published, for the answer to a retry
-/// of its Complete. Only where the catalogue has versioning.
 async fn receipt_version<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     upload: &UploadRow,
@@ -1534,10 +1457,6 @@ fn complete_from_receipt(
     version: &VersionStamp,
 ) -> Outcome<S3Response> {
     let a = &request.authed;
-    // A deferred answer sent its headers before it found the receipt:
-    // one that carries a checksum or a version id (the bucket has had
-    // versioning configured since this request read it) cannot be told
-    // whole. The client's retry is not deferred and answers in full.
     if request.deferred
         && (upload.result_checksum_json.is_some() || *version != VersionStamp::Unversioned)
     {
@@ -1649,7 +1568,6 @@ where
     // *` or `If-Match` is a condition on the key, held to by the batch
     // that publishes. Any other conditional header is refused.
     let condition = precondition(&a.headers)?;
-    // Complete validates part evidence supplied in the XML body.
     let sha256_enabled = bridge.catalog.multipart_sha256_enabled();
     let checksum_type = a.headers.get("x-amz-checksum-type");
     if ChecksumAlgorithm::ALL
@@ -1674,8 +1592,6 @@ where
     )
     .map_err(|e| match e {
         ErrorCode::InvalidArgument => part_count_error(bridge.cfg.max_put_bytes).into(),
-        // A document that lists no part at all is not a part list,
-        // whether its root is empty or self-closing.
         ErrorCode::InvalidPart | ErrorCode::InvalidRequest
             if !body.windows(5).any(|w| w == b"<Part") =>
         {
@@ -1702,9 +1618,6 @@ where
             .await
             .inspect_err(observed.on_error(Stage::Lookup))?
             > u64::from(SINGLE_RECORD_EXTENTS);
-    // A streaming Complete sends its response headers before publication.
-    // SHA-256 completions wait for the guarded commit so the checksum header
-    // describes the same generation as the XML and receipt.
     let initial = if large && sha256_enabled {
         bridge
             .catalog
@@ -1721,9 +1634,6 @@ where
                 || upload.result_checksum_json.is_some()
                 || parts.iter().any(|part| part.checksum_sha256.is_some())
         });
-    // A deferred answer has sent its headers before the object is
-    // published, so a bucket with versioning configured, whose answer
-    // carries the new version id, is answered when the batch is done.
     let deferred = large
         && !sha256_response
         && !(bridge.catalog.bucket_versioning_enabled()
@@ -1807,7 +1717,6 @@ where
     };
     let digest = receipt_digest(listed);
 
-    // Revision of the previous attempt, if its batch lost the guard.
     let mut lost_at: Option<u64> = None;
     for _ in 0..COMPLETE_ATTEMPTS {
         let loaded = match initial.take() {
@@ -1838,8 +1747,6 @@ where
             }
         }
         if lost_at == Some(upload.revision) {
-            // Nothing changed the upload, so the batch was not refused by
-            // a race: the catalogue would not adopt the listed parts.
             return Err(ErrorCode::InvalidPart.into());
         }
         // A condition that does not hold now is answered before anything
@@ -1864,8 +1771,6 @@ where
             return Err(super::common::object_too_large(max).into());
         }
         if request.deferred && publication.checksum.is_some() {
-            // A part gained evidence after the response started. Retry
-            // before publishing so the checksum can accompany the commit.
             return Err(ErrorCode::SlowDown.into());
         }
         observed.record_size(publication.size);
@@ -1914,8 +1819,6 @@ where
         if staged.len() as u64 > u64::from(limit) {
             return Err(too_many_extents(limit).into());
         }
-        // A part can be added between the count and the bounded lookup.
-        // Take the paged path, with its own charge, in that case too.
         let use_segments = held > u64::from(SINGLE_RECORD_EXTENTS)
             || staged.len() > SINGLE_RECORD_EXTENTS as usize;
         let sliced = use_segments || staged.iter().any(|p| p.piece > 0);
@@ -2023,8 +1926,6 @@ where
                 parts,
                 now,
             };
-            // The durable outbox dispatches these extents incrementally.
-            // A response does not wait for hundreds of queue requests.
             bridge
                 .catalog
                 .complete_upload_parts_stamped(
@@ -2106,9 +2007,6 @@ where
                 {
                     return Err(ErrorCode::SlowDown.into());
                 }
-                // A deferred answer whose bucket has had versioning
-                // configured since: refused, as its headers carry no
-                // version id. The client's retry is answered in full.
                 if request.deferred
                     && bridge
                         .catalog
@@ -2131,10 +2029,6 @@ where
                         observed.mark_stage(Stage::Commit);
                         return Err(Fail::Internal);
                     }
-                    // The batch does not say which guard refused it. If
-                    // the condition fails now, that is the answer, so
-                    // the upload is not blamed below for what the key
-                    // did.
                     if let Err(refusal) = check_precondition_observed(
                         bridge,
                         &a.bucket.id,
@@ -2150,16 +2044,11 @@ where
                         .await;
                     }
                 }
-                // Otherwise refused for the id (the key took a newer one
-                // since it was read) or for the upload. Only the second
-                // is judged by the revision on the next turn.
                 let newest = bridge
                     .catalog
                     .newest_id(&a.bucket.id, &a.key)
                     .await
                     .inspect_err(observed.on_error(Stage::Lookup))?;
-                // The floor is this id itself unless something newer
-                // came: only a higher one outran it.
                 let outrun = newest.is_some_and(|n| n > generation.id);
                 lost_at = (!outrun).then_some(upload.revision);
             }
@@ -2181,10 +2070,6 @@ where
     observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(ErrorCode::SlowDown.into())
 }
-
-// ---------------------------------------------------------------------------
-// AbortMultipartUpload
-// ---------------------------------------------------------------------------
 
 pub(super) async fn abort<
     C: Catalog,
@@ -2229,8 +2114,6 @@ where
         headers: Vec::new(),
         body: RespBody::Empty,
     };
-    // A lost guard means the upload is not open (any more): answer from
-    // its state. `Open` after a loss cannot last, so one more try decides.
     for _ in 0..2 {
         if let Guard::Applied(()) = bridge
             .catalog

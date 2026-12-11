@@ -25,7 +25,6 @@ pub(super) fn bucket_row(row: Row) -> Result<Bucket> {
     })
 }
 
-/// `Lost` = the name is taken (the row is left untouched).
 pub(super) async fn create_bucket<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Result<Guard<()>> {
     let (sql, params) = create_bucket_stmt(b);
     let changed = c.sql.exec(sql, &params).await?;
@@ -41,7 +40,6 @@ pub(super) async fn create_access_key<S: Sql>(c: &SqlCatalog<S>, k: &AccessKeyRo
     c.sql.exec(sql, &params).await.map(|_| ())
 }
 
-/// Sets the key's permission on the bucket, replacing an earlier grant.
 pub(super) async fn put_grant<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -62,12 +60,6 @@ pub(super) async fn put_grant<S: Sql>(
 /// write commit together. The `WHERE` of the `SELECT` also keeps SQLite
 /// from reading `ON CONFLICT` as a join constraint. When the `WHERE` of
 /// `DO UPDATE` fails, SQLite (and D1) count no change.
-///
-/// After no change, one read tells the cases apart: the key's principal
-/// and the bucket's owner (either missing is `Lost`; two different ones
-/// are `CrossOwner`), then the grant row, which exists only while the key
-/// and the bucket do (their deletes take it along), so a row there means
-/// the write was a narrowing.
 pub(super) async fn put_grant_if_present<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -103,9 +95,6 @@ pub(super) async fn bucket_by_name<S: Sql>(
     rows.into_iter().next().map(bucket_row).transpose()
 }
 
-/// `true` while a row of any table names the bucket, other than a grant.
-/// `extents` and `uploads` have no index on the bucket: this reads them
-/// through, which a rare call can afford.
 pub(super) async fn bucket_in_use<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) -> Result<bool> {
     let sql = if c.sql.supports_bucket_versioning() {
         BUCKET_IN_USE_VERSIONS
@@ -149,8 +138,6 @@ pub(super) async fn delete_bucket_guarded<S: Sql>(
         (DELETE_BUCKET_GRANTS, id()),
     ];
     if versions {
-        // What the guard lets through: removed delete markers of keys
-        // that never held data, and the floors they raised.
         stmts.push((DELETE_BUCKET_FLOORS, id()));
         stmts.push((DELETE_BUCKET_MARKERS, id()));
     }
@@ -164,7 +151,6 @@ pub(super) async fn delete_bucket_guarded<S: Sql>(
     guarded(c, stmts).await
 }
 
-/// The insert of a new bucket; it changes nothing when the name is taken.
 pub(super) fn create_bucket_stmt(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
     (
         CREATE_BUCKET,
@@ -180,7 +166,6 @@ pub(super) fn create_bucket_stmt(b: &Bucket) -> (&'static str, Vec<SqlValue>) {
     )
 }
 
-/// The insert of a new key row ([`create_access_key`]'s statement).
 pub(super) fn create_key_stmt(k: &AccessKeyRow) -> (&'static str, Vec<SqlValue>) {
     (
         CREATE_KEY,
@@ -210,8 +195,6 @@ pub(super) fn present_grant_stmt(
 }
 
 #[cfg(feature = "tenancy-catalogue")]
-/// The two deletes of [`delete_access_keys`] for one key: its grants,
-/// then its row (and with it the wrapped secret).
 pub(super) fn delete_key_stmts(
     dialect: crate::ports::Dialect,
     akid: &str,
@@ -293,8 +276,6 @@ impl<S: Sql> SqlCatalog<S> {
     }
 }
 
-/// See [`crate::ports::Catalog::authority`]: one statement, so one round
-/// trip and one snapshot for what a signed request is authorized by.
 pub(super) async fn authority<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -308,8 +289,6 @@ pub(super) async fn authority<S: Sql>(
     authority_row(row)
 }
 
-/// See [`crate::ports::Catalog::write_authority`]: [`authority`] and the
-/// replay flag of [`super::replay::restore_pending`] in one statement.
 pub(super) async fn write_authority<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -330,8 +309,6 @@ pub(super) async fn write_authority<S: Sql>(
     Ok((authority_row(row)?, replaying))
 }
 
-/// The columns of `authority_cols!`, decoded as the single lookups
-/// decode them.
 pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if row.len() != AUTHORITY_WIDTH {
         return Err(BridgeError::Sql("authority: width".into()));
@@ -341,9 +318,6 @@ pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
         Some(value) => Some(Cols::new(vec![value]).parsed(Perm::parse)?),
     };
     let bucket = row.split_off(KEY_WIDTH);
-    // A joined row is there when its NOT NULL column is: the key's id (the
-    // join's own condition) and the bucket's name. Its columns are then
-    // decoded as the single lookups decode them.
     let key = joined(row, 0).map(access_key_row).transpose()?;
     let bucket = joined(bucket, 1).map(bucket_row).transpose()?;
     // The statement reads a bucket only with the key and a permission only
@@ -355,8 +329,6 @@ pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     Ok(Authority { key, bucket, perm })
 }
 
-/// The columns of a LEFT JOINed row, or `None` when the join found none:
-/// its NOT NULL column `at` is NULL.
 fn joined(cols: Row, at: usize) -> Option<Row> {
     (!matches!(cols.get(at), None | Some(SqlValue::Null))).then_some(cols)
 }
@@ -378,7 +350,6 @@ pub(super) async fn grant<S: Sql>(
     Cols::new(row).parsed(Perm::parse).map(Some)
 }
 
-/// See [`crate::ports::Catalog::access_key_exists`].
 pub(super) async fn access_key_exists<S: Sql>(c: &SqlCatalog<S>, akid: &str) -> Result<bool> {
     let rows = c.sql.query(KEY_EXISTS, &[text(akid)]).await?;
     match rows.first().map(Vec::as_slice) {
@@ -501,9 +472,6 @@ pub(super) const BUCKET_IN_USE: &str =
                  OR EXISTS (SELECT 1 FROM uploads WHERE bucket_id = ?1) \
                  OR EXISTS (SELECT 1 FROM extents WHERE bucket_id = ?1)";
 
-/// A delete marker removed by its version id: a `deleted` row without
-/// extents, bytes or ETag (every object has one). Unlike a deleted
-/// object, it never held data.
 macro_rules! removed_marker {
     ($g:literal) => {
         concat!(
@@ -521,9 +489,6 @@ macro_rules! removed_marker {
     };
 }
 
-/// What keeps a bucket where the catalogue has versioning: as
-/// [`BUCKET_IN_USE`], except that removed delete markers, and the floors
-/// they left (nothing written on the key after them), do not.
 macro_rules! in_use_versions {
     () => {
         concat!(
@@ -549,7 +514,6 @@ pub(super) const GUARD_EMPTY_BUCKET_VERSIONS: &str = concat!(
     in_use_versions!()
 );
 
-/// After [`GUARD_EMPTY_BUCKET_VERSIONS`]: only removed markers are left.
 const DELETE_BUCKET_MARKERS: &str = "DELETE FROM generations WHERE bucket_id = ?1";
 const DELETE_BUCKET_FLOORS: &str = "DELETE FROM key_floors WHERE bucket_id = ?1";
 
@@ -609,7 +573,6 @@ macro_rules! authority_cols {
                    AND gr.bucket_id = b.id)"
     };
 }
-/// The one row [`AUTHORITY`] reads: `?1` key id, `?2` bucket name.
 macro_rules! authority_from {
     () => {
         "(SELECT 1 AS one) q \
@@ -621,8 +584,6 @@ macro_rules! authority_from {
 pub(super) use authority_cols;
 pub(super) use authority_from;
 const AUTHORITY: &str = concat!("SELECT ", authority_cols!(), " FROM ", authority_from!());
-/// [`AUTHORITY`] with the replay flag (`replay_active!`) as its last
-/// column, for a request that writes.
 const WRITE_AUTHORITY: &str = concat!(
     "SELECT ",
     authority_cols!(),
@@ -632,7 +593,6 @@ const WRITE_AUTHORITY: &str = concat!(
     authority_from!()
 );
 
-/// Columns of the key row, then of the key, bucket and permission.
 const KEY_WIDTH: usize = 6;
 pub(super) const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
 
@@ -657,8 +617,6 @@ pub(super) const MARK_REVOKED: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?2, 
                        WHERE k.access_key_id = mgmt_keys.access_key_id), tenant) \
     WHERE access_key_id IN (SELECT value FROM json_each(?1)) AND revoked_at_ms IS NULL";
 
-/// [`MARK_REVOKED`] on PostgreSQL: the ids as one array, so the primary
-/// key is probed for each id.
 pub(super) const MARK_REVOKED_PG: &str = "UPDATE mgmt_keys SET revoked_at_ms = ?2, \
     tenant = COALESCE((SELECT k.principal FROM access_keys k \
                        WHERE k.access_key_id = mgmt_keys.access_key_id), tenant) \
@@ -706,8 +664,6 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (UPSERT_PRESENT_GRANT, "TTT"),
         (GRANT_STATE, "TT"),
         (BUCKET_BY_NAME, "T"),
-        // `BUCKET_IN_USE` and `GUARD_EMPTY_BUCKET` are not here:
-        // PostgreSQL always has versioning, and takes the variants below.
         (GUARD_BUCKET_ID, "TT"),
         (GUARD_EMPTY_BUCKET_VERSIONS, "T"),
         (BUCKET_IN_USE_VERSIONS, "T"),

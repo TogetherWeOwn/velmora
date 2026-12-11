@@ -1,10 +1,3 @@
-//! `run_job`, the GC job and the cron dispatcher, over the SQL catalogue
-//! (SQLite with the production schema) and the in-process NNTP server.
-//!
-//! Objects are committed straight through the catalogue, so each test
-//! starts from exactly what a finished PUT leaves behind: a live
-//! generation, a pinned ciphertext and an outbox row at `post`.
-
 mod nntp_support;
 
 use std::cell::{Cell, RefCell};
@@ -34,16 +27,9 @@ const T0: UnixMs = UnixMs(1_800_000_000_000);
 const BUDGET: u64 = 48 * 1024 * 1024;
 const VERIFY_DELAY_SECS: u32 = 30;
 
-// ---------------------------------------------------------------------------
-// Ports
-// ---------------------------------------------------------------------------
-
-/// One isolated catalogue database shared by the bridge and the test.
 struct Shared {
     db: Rc<TestSql>,
-    /// Calls made through this handle. A batch is one call, as on D1.
     calls: Rc<Cell<u32>>,
-    /// The dispatcher's mark of sent rows fails.
     no_marks: Rc<Cell<bool>>,
 }
 
@@ -89,15 +75,11 @@ impl Clock for SharedClock {
     }
 }
 
-/// A blob store that panics on any call while `forbid` is set.
 struct GuardedBlob {
     inner: MemBlobStore,
     forbid: Rc<Cell<bool>>,
-    /// A key whose delete fails.
     broken: RefCell<Option<String>>,
-    /// Puts of keys with this prefix fail.
     no_put: RefCell<Option<String>>,
-    /// Puts and lists so far (all the dispatcher may do).
     calls: Cell<u32>,
 }
 
@@ -105,8 +87,6 @@ impl GuardedBlob {
     fn check(&self) {
         assert!(!self.forbid.get(), "blob store touched");
     }
-    /// The rollback stamp is the one thing the dispatcher may put and
-    /// list.
     fn check_unless_stamp(&self, key: &str) {
         if !velmora_bridge::stamp::is_stamp_key(key) {
             self.check();
@@ -154,9 +134,6 @@ impl BlobStore for GuardedBlob {
     }
 }
 
-/// The TCP connector, plus two test hooks: it panics while `forbid` is
-/// set, and with a `target` it lets a second worker take that extent's
-/// lease while the first is opening its connection.
 struct Connector {
     inner: TcpConnector,
     forbid: Rc<Cell<bool>>,
@@ -173,7 +150,6 @@ impl NntpConnector for Connector {
         assert!(!self.forbid.get(), "NNTP connection opened");
         let target = self.target.borrow_mut().take();
         if let Some((extent, generation, stage)) = target {
-            // The running job stalls past its lease and another takes it.
             self.clock.advance_secs(601);
             let lease = self
                 .thief
@@ -189,10 +165,6 @@ impl NntpConnector for Connector {
 type TestBridge =
     Bridge<SqlCatalog<Shared>, GuardedBlob, Connector, FakeJobs, TestKek, SharedClock>;
 
-// ---------------------------------------------------------------------------
-// Fixture
-// ---------------------------------------------------------------------------
-
 struct Fx {
     bridge: TestBridge,
     sql: Rc<TestSql>,
@@ -202,7 +174,6 @@ struct Fx {
     seed: Cell<u32>,
 }
 
-/// A committed single-extent object.
 struct Obj {
     extent: ExtentId,
     generation: GenerationId,
@@ -341,8 +312,6 @@ impl Fx {
             budget: ByteBudget::new(BUDGET),
             cfg,
         };
-        // A catalogue whose first sweep of the eviction order has run:
-        // these tests are about the dispatcher's other work.
         bridge
             .catalog
             .set_evict_rule_seen(&bridge.rule_fingerprint())
@@ -358,8 +327,6 @@ impl Fx {
         }
     }
 
-    /// The bytes of the next id: a counter, so that ids sort in the
-    /// order they were made in and thousands of them stay distinct.
     fn next<const N: usize>(&self) -> [u8; N] {
         let n = self.seed.get();
         self.seed.set(n + 1);
@@ -386,8 +353,6 @@ impl Fx {
         bucket
     }
 
-    /// What a finished PUT leaves: the sealed extent in both blob stores
-    /// and one committed generation. No queue message is sent.
     async fn put(&self, bucket: &Bucket, key: &str, plain: &[u8]) -> Obj {
         let n: [u8; 13] = self.next();
         let now = self.clock.now();
@@ -468,7 +433,6 @@ impl Fx {
         }
     }
 
-    /// First column of the first row, as text.
     async fn scalar(&self, sql: &str, params: &[SqlValue]) -> String {
         let rows = self.sql.fixture_query(sql, params).await.unwrap();
         match rows.first().and_then(|r| r.first()) {
@@ -489,13 +453,11 @@ impl Fx {
         self.scalar(&sql, &[text(o.extent.as_str())]).await
     }
 
-    /// Closed GC rows of an object's extent.
     async fn gc_done(&self, o: &Obj) -> String {
         let sql = "SELECT COUNT(*) FROM gc WHERE extent_id = ?1 AND done_at IS NOT NULL";
         self.scalar(sql, &[text(o.extent.as_str())]).await
     }
 
-    /// Everything a job may write, for "nothing changed" checks.
     async fn dump(&self) -> Vec<Row> {
         let mut out = Vec::new();
         for sql in [
@@ -511,8 +473,6 @@ impl Fx {
         out
     }
 
-    /// Removes the dispatcher's marks of sent rows, for "nothing else
-    /// changed" checks across a dispatcher run.
     async fn unmark(&self) {
         let sql = "UPDATE outbox SET sent_at = NULL";
         self.sql.fixture_exec(sql, &[]).await.unwrap();
@@ -526,8 +486,6 @@ impl Fx {
         self.bridge.cache.inner.contains(&o.extent.cache_key())
     }
 
-    /// Delivers queued jobs in due order, moving the clock to each due
-    /// time, until the queue is empty. Returns the number of deliveries.
     async fn pump(&self) -> u32 {
         let mut queue: Vec<(UnixMs, Job)> = Vec::new();
         let mut runs = 0;
@@ -553,14 +511,9 @@ impl Fx {
     }
 }
 
-/// Three articles' worth of plaintext.
 fn plaintext() -> Vec<u8> {
     nntp_support::marked_plaintext(2 * 1024 * 1024 + 4321)
 }
-
-// ---------------------------------------------------------------------------
-// run_job
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn post_verify_release_over_fake_nntp() {
@@ -588,11 +541,6 @@ async fn post_verify_release_over_fake_nntp() {
         .unwrap();
     let runs = fx.pump().await;
 
-    // One delivery per stage; one backbone, so one verify job. The clock
-    // stands still here, so the release job's `STAT` falls in the
-    // millisecond of the verify job's full read, which stays on record
-    // in its place: that release job asks again from a later instant,
-    // and only a pass of its own claim counts.
     assert_eq!(runs, 4);
     assert_eq!(fx.outbox(&o, "stage").await, "done");
     assert_eq!(fx.outbox(&o, "last_error").await, "NULL");
@@ -603,14 +551,12 @@ async fn post_verify_release_over_fake_nntp() {
     let posted = "SELECT COUNT(*) FROM articles WHERE state = 'posted'";
     assert_eq!(fx.scalar(posted, &[]).await, "3");
 
-    // The release deletes nothing: the copy stays in R2, now evictable.
     assert!(fx.has_safety(&o));
     assert_eq!(
         fx.extent(&o, "hot_safety_bytes").await,
         fx.extent(&o, "cipher_size").await
     );
     assert!(fx.has_cache(&o));
-    // The recovery records stay beside it.
     assert_eq!(
         fx.bridge.safety.inner.keys(),
         [
@@ -623,7 +569,6 @@ async fn post_verify_release_over_fake_nntp() {
     assert_eq!(status.len(), 1);
     assert!(status[0].counts && status[0].articles_ok == 3);
 
-    // Every job gave its memory and its connection slot back.
     assert_eq!(fx.bridge.budget.in_use(), 0);
     assert!(fx.bridge.budget.peak() >= o.plain.len() as u64);
     assert_eq!(fx.bridge.nntp.inner.live(), 0);
@@ -632,9 +577,6 @@ async fn post_verify_release_over_fake_nntp() {
     assert_eq!(fx.scalar(held, &[]).await, "0");
 }
 
-/// The article plan record is stored before the first POST: while it
-/// cannot be written nothing is posted, and the record that is written
-/// later holds the plan the catalogue has.
 #[tokio::test]
 async fn no_post_before_the_article_plan_record() {
     let fx = Fx::new().await;
@@ -647,7 +589,6 @@ async fn no_post_before_the_article_plan_record() {
     assert_eq!(fx.server.posted_count().await, 0);
     assert_eq!(fx.outbox(&o, "stage").await, "post");
     assert!(!fx.bridge.safety.inner.contains(&article_key(&o.extent)));
-    // The plan itself is in the catalogue: the retry reuses it.
     assert_eq!(fx.extent(&o, "article_count").await, "3");
     let planned = fx.bridge.catalog.articles(&o.extent).await.unwrap();
 
@@ -668,7 +609,6 @@ async fn no_post_before_the_article_plan_record() {
     .unwrap()
     .record
     .expect("the record exists");
-    // The record names the revision the catalogue gave the plan.
     assert_eq!(fx.extent(&o, "plan_rev").await, "1");
     assert_eq!(record.plan_rev, 1);
     let rows = record.rows(ArticleState::Planned).unwrap();
@@ -690,10 +630,8 @@ async fn no_post_before_the_article_plan_record() {
         );
     }
 
-    // A record that no longer opens is replaced by the next write.
     let name = article_key(&o.extent);
     assert!(fx.bridge.safety.inner.corrupt(&name, |b| b[8] ^= 1));
-    // It is named, and is no plan.
     let broken = read_article_plan(
         &fx.bridge.safety,
         &fx.bridge.kek,
@@ -733,12 +671,7 @@ async fn no_post_before_the_article_plan_record() {
     assert_eq!(again.rows(ArticleState::Planned).unwrap().len(), 3);
 }
 
-// ---------------------------------------------------------------------------
-// Provider pool, on the SQL catalogue
-// ---------------------------------------------------------------------------
-
 impl Fx {
-    /// Makes the object's outbox row claimable now.
     async fn make_due(&self, o: &Obj) {
         let sql = "UPDATE outbox SET next_at = 0, lease_until = NULL WHERE extent_id = ?1";
         self.sql
@@ -747,7 +680,6 @@ impl Fx {
             .unwrap();
     }
 
-    /// Connection slots handed out so far, over all providers.
     async fn uses(&self) -> u64 {
         let load = self.bridge.catalog.provider_load(self.clock.now());
         load.await.unwrap().iter().map(|l| l.uses).sum()
@@ -759,18 +691,11 @@ impl Fx {
     }
 }
 
-/// Three post jobs that cannot connect start a cooldown in
-/// `provider_health`. While it lasts a job waits without an attempt and
-/// without a connection slot; after it, a good session clears the record.
 #[tokio::test]
 async fn provider_cooldown_on_the_sql_catalogue() {
     let mut fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "a/cool.bin", &plaintext()).await;
-    // A port nothing listens on, reserved until the end of the test: each
-    // connect is refused at once. A listener would take the connect and
-    // never greet, and each job would wait out the read timeout of the
-    // client.
     let dead = DeadPort::reserve();
     let port = core::mem::replace(&mut fx.bridge.cfg.providers[0].port, dead.port());
 
@@ -788,7 +713,6 @@ async fn provider_cooldown_on_the_sql_catalogue() {
     assert_eq!(fx.health("cooldown_until").await, until.0.to_string());
     assert_eq!(fx.health("cooldowns").await, "1");
 
-    // Cooling: the job is put off to the end of the cooldown.
     let before = fx.uses().await;
     fx.clock.advance_secs(20);
     fx.make_due(&o).await;
@@ -798,7 +722,6 @@ async fn provider_cooldown_on_the_sql_catalogue() {
     assert_eq!(fx.outbox(&o, "next_at").await, until.0.to_string());
     assert_eq!(fx.uses().await, before);
 
-    // Repaired: the first good session after the cooldown clears it.
     fx.bridge.cfg.providers[0].port = port;
     fx.clock.set(until);
     fx.bridge
@@ -814,9 +737,6 @@ async fn provider_cooldown_on_the_sql_catalogue() {
     drop(dead);
 }
 
-/// Two accounts of one pool share `pool_max_conns` in `provider_permits`:
-/// while the other account holds the pool's background slot, a post job
-/// waits without an attempt; once the slot is free it posts.
 #[tokio::test]
 async fn pool_limit_on_the_sql_catalogue() {
     let mut fx = Fx::new().await;
@@ -826,7 +746,6 @@ async fn pool_limit_on_the_sql_catalogue() {
     fx.bridge.cfg.providers.push(twin);
     for p in &mut fx.bridge.cfg.providers {
         p.pool = Some("bundle".to_string());
-        // One background slot and one kept for reads.
         p.pool_max_conns = Some(2);
     }
     let bucket = fx.bucket("scratch", true).await;
@@ -868,7 +787,6 @@ async fn duplicate_and_stale_jobs_are_noops() {
     let before = fx.dump().await;
     let connects = fx.bridge.nntp.inner.connects();
 
-    // From here on any NNTP or blob call fails the test.
     fx.forbid_io.set(true);
     let other = Obj {
         extent: ExtentId::mint([0xee; 13]),
@@ -876,18 +794,12 @@ async fn duplicate_and_stale_jobs_are_noops() {
         plain: Vec::new(),
     };
     let stale = [
-        // A second delivery of the post message.
         post.clone(),
-        // The verify message, before the row is due.
         o.job(OutboxStage::Verify),
-        // A stage the row has not reached.
         o.job(OutboxStage::Release),
-        // Stages no job runs.
         o.job(OutboxStage::Done),
         o.job(OutboxStage::Dead),
         o.job(OutboxStage::Cancelled),
-        // An extent that does not exist, and a generation that is not
-        // this extent's.
         other.job(OutboxStage::Post),
         Job::Extent {
             v: JOB_VERSION,
@@ -895,7 +807,6 @@ async fn duplicate_and_stale_jobs_are_noops() {
             generation: other.generation.clone(),
             stage: OutboxStage::Verify,
         },
-        // A message format this build does not know.
         Job::Extent {
             v: JOB_VERSION + 1,
             extent: o.extent.clone(),
@@ -916,7 +827,6 @@ async fn duplicate_and_stale_jobs_are_noops() {
     assert_eq!(fx.bridge.nntp.inner.connects(), connects);
     assert_eq!(fx.server.posted_count().await, 3);
 
-    // Two deliveries of one message at once: one runs, one is a no-op.
     fx.forbid_io.set(false);
     fx.clock.advance_secs(VERIFY_DELAY_SECS);
     let verify = o.job(OutboxStage::Verify);
@@ -934,15 +844,12 @@ async fn stale_lease_is_fenced() {
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
 
-    // The job outlives its lease while it connects; a second worker
-    // claims the row in that gap.
     *fx.bridge.nntp.target.borrow_mut() =
         Some((o.extent.clone(), o.generation.clone(), OutboxStage::Post));
     let outcome = fx.bridge.run_job(&o.job(OutboxStage::Post)).await;
     assert_eq!(outcome, JobOutcome::Ack, "a fenced job stops and acks");
     let thief = fx.bridge.nntp.stolen.borrow_mut().take().expect("stolen");
 
-    // The stale job changed nothing the new holder owns.
     assert_eq!(fx.outbox(&o, "stage").await, "post");
     assert_eq!(fx.outbox(&o, "lease_owner").await, "thief");
     assert_eq!(fx.outbox(&o, "lease_token").await, thief.token.to_string());
@@ -958,7 +865,6 @@ async fn stale_lease_is_fenced() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
     assert_eq!(fx.bridge.nntp.inner.live(), 0);
 
-    // The new holder's lease still works, and its job finishes the stage.
     let now = fx.clock.now();
     assert!(fx.bridge.catalog.renew(&thief, now).await.unwrap());
     let row = fx
@@ -970,7 +876,6 @@ async fn stale_lease_is_fenced() {
         .unwrap();
     assert_eq!(fx.bridge.post_stage(&thief, &row).await, JobOutcome::Ack);
     assert_eq!(fx.outbox(&o, "stage").await, "verify");
-    // Both workers used the one stored plan: no article exists twice.
     assert_eq!(fx.server.posted_count().await, 3);
 }
 
@@ -1000,9 +905,6 @@ async fn job_waits_for_memory_without_spending_an_attempt() {
     assert_eq!(fx.outbox(&o, "stage").await, "verify");
 }
 
-/// A job charges against the job limit (`JOB_BUDGET_BYTES`), not the
-/// request limit: it runs beside other jobs that already hold almost the
-/// whole request limit, and waits once the job limit itself is full.
 #[tokio::test]
 async fn job_charges_against_the_job_limit() {
     const MIB: u64 = 1024 * 1024;
@@ -1012,7 +914,6 @@ async fn job_charges_against_the_job_limit() {
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
 
-    // Other jobs hold all but 1 MiB of the job limit: no room for this one.
     let others = fx
         .bridge
         .budget
@@ -1026,10 +927,6 @@ async fn job_charges_against_the_job_limit() {
     assert_eq!(fx.bridge.nntp.inner.connects(), 0);
     drop(others);
 
-    // Other jobs hold all but 2 MiB of the request limit. Under that limit
-    // this job would not fit; under the job limit it does.
-    // A request holds bytes as well, all through the job. A budget of its
-    // own, so that the peak is this phase's.
     fx.bridge.budget = ByteBudget::new(BUDGET).with_job_capacity(BUDGET / 2 * 3);
     let others = fx.bridge.budget.try_charge_job(BUDGET - 2 * MIB).unwrap();
     let request = fx.bridge.budget.try_charge(4 * MIB).unwrap();
@@ -1073,17 +970,12 @@ async fn restore_maintenance_stops_jobs_and_dispatch() {
     assert_eq!(stats.last_dispatch_at, None);
 }
 
-// ---------------------------------------------------------------------------
-// Dispatcher
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn dispatch_recovers_lost_notification() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "a/lost.bin", &plaintext()).await;
 
-    // The PUT committed, but its queue message never arrived.
     fx.bridge.jobs.drop_next(1);
     fx.bridge
         .jobs
@@ -1095,7 +987,6 @@ async fn dispatch_recovers_lost_notification() {
     assert_eq!(fx.outbox(&o, "stage").await, "post");
     assert_eq!(fx.outbox(&o, "attempts").await, "0");
 
-    // The next cron tick finds the row and sends the message again.
     fx.clock.advance_secs(300);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!(report.enqueued, 1);
@@ -1108,7 +999,6 @@ async fn dispatch_recovers_lost_notification() {
     assert_eq!(fx.outbox(&o, "stage").await, "done");
     assert_eq!(fx.extent(&o, "safety_state").await, "released");
 
-    // Nothing is due any more: a tick sends nothing.
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.enqueued, report.gc_enqueued), (0, false));
     assert!(fx.bridge.jobs.sent().is_empty());
@@ -1120,7 +1010,6 @@ async fn dispatch_recovers_a_message_lost_between_stages() {
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
 
-    // The post job's hand-over to verify is lost.
     fx.bridge.jobs.drop_next(1);
     assert_eq!(
         fx.bridge.run_job(&o.job(OutboxStage::Post)).await,
@@ -1129,11 +1018,7 @@ async fn dispatch_recovers_a_message_lost_between_stages() {
     assert_eq!(fx.bridge.jobs.dropped(), 1);
     assert_eq!(fx.outbox(&o, "stage").await, "verify");
 
-    // Too early: the verify row is not due, so the tick sends nothing.
     assert_eq!(fx.bridge.dispatch().await.unwrap().enqueued, 0);
-    // Due, but marked as sent by the hand-over: the message may be
-    // waiting in its queue, so the row is left alone until the resend
-    // timeout, counted from the time the row was due.
     let due = UnixMs(fx.outbox(&o, "next_at").await.parse().unwrap());
     assert_eq!(fx.outbox(&o, "sent_at").await, due.0.to_string());
     fx.clock.set(due.plus_secs(RESEND_SECS).plus_ms(-1));
@@ -1155,7 +1040,6 @@ async fn dispatch_is_bounded() {
         objects.push(fx.put(&bucket, &format!("k{i}"), b"tiny").await);
     }
 
-    // One row has used up its attempts, one is held by a running job.
     let spent = &objects[0];
     fx.sql
         .fixture_exec(
@@ -1192,12 +1076,10 @@ async fn dispatch_is_bounded() {
     for skipped in [spent, running] {
         assert!(sent.iter().all(|s| s.job != skipped.job(OutboxStage::Post)));
     }
-    // The dispatcher claims nothing: every row is as due as before.
     let leased = "SELECT COUNT(*) FROM outbox WHERE lease_until IS NOT NULL";
     assert_eq!(fx.scalar(leased, &[]).await, "1");
     let tried = "SELECT COUNT(*) FROM outbox WHERE attempts > 0 AND stage = 'post'";
     assert_eq!(fx.scalar(tried, &[]).await, "1");
-    // The next run sends the rest, and none of the first run again.
     assert_eq!(fx.bridge.dispatch().await.unwrap().enqueued, 28);
     let rest = fx.bridge.jobs.take();
     assert!(rest.iter().all(|r| sent.iter().all(|s| s.job != r.job)));
@@ -1207,9 +1089,6 @@ async fn dispatch_is_bounded() {
     assert_eq!(stats.dead, 1);
 }
 
-/// The cron report names the backbones that are read in full for every
-/// extent after a failed sample read, under the light check only, and
-/// only those that count toward a release.
 #[tokio::test]
 async fn dispatch_reports_the_backbones_under_full_reads() {
     use velmora_bridge::config::VerifyMode;
@@ -1225,14 +1104,12 @@ async fn dispatch_reports_the_backbones_under_full_reads() {
         };
         fx.bridge.catalog.escalate_verify(&raised, 1).await.unwrap();
     }
-    // Under `body` every extent is read in full anyway.
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!(report.verify_escalated, Vec::<String>::new());
 
     fx.bridge.cfg.verify.mode = VerifyMode::Light;
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!(report.verify_escalated, ["bb0"]);
-    // When the period is over the report is empty again.
     fx.clock.advance_secs(3_601);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!(report.verify_escalated, Vec::<String>::new());
@@ -1242,7 +1119,6 @@ async fn dispatch_reports_the_backbones_under_full_reads() {
 async fn dispatch_does_no_blob_or_nntp_io() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
-    // A due outbox row and due GC rows (the overwritten generation).
     fx.put(&bucket, "k", b"one").await;
     let o = fx.put(&bucket, "k", b"two").await;
     let before = fx.dump().await;
@@ -1286,7 +1162,6 @@ async fn dispatch_does_no_blob_or_nntp_io() {
         sent,
         vec![o.job(OutboxStage::Post), Job::Gc { v: JOB_VERSION }]
     );
-    // Its one write: the mark on the row it sent a job for.
     assert_eq!(fx.outbox(&o, "sent_at").await, fx.clock.now().0.to_string());
     fx.unmark().await;
     assert_eq!(
@@ -1297,10 +1172,6 @@ async fn dispatch_does_no_blob_or_nntp_io() {
     assert_eq!(fx.scalar(slots, &[]).await, "2", "one slot per connection");
     assert_eq!(fx.bridge.budget.peak(), 0);
 }
-
-// ---------------------------------------------------------------------------
-// GC
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn gc_off_deletes_nothing() {
@@ -1326,11 +1197,8 @@ async fn gc_off_deletes_nothing() {
         .iter()
         .all(|s| s.job != Job::Gc { v: JOB_VERSION }));
 
-    // Apart from the mark on the row it sent a job for, the run wrote
-    // nothing.
     fx.unmark().await;
 
-    // Even a GC message that does arrive does nothing.
     fx.forbid_io.set(true);
     assert_eq!(
         fx.bridge.run_job(&Job::Gc { v: JOB_VERSION }).await,
@@ -1350,7 +1218,6 @@ async fn gc_disposable_skips_real_buckets() {
     let scratch_new = fx.put(&scratch, "k", b"two").await;
     let real_old = fx.put(&real, "k", b"one").await;
     let real_new = fx.put(&real, "k", b"two").await;
-    // A live object nobody overwrote.
     let untouched = fx.put(&scratch, "other", b"three").await;
 
     assert!(fx.bridge.dispatch().await.unwrap().gc_enqueued);
@@ -1360,7 +1227,6 @@ async fn gc_disposable_skips_real_buckets() {
         JobOutcome::Ack
     );
 
-    // Only the retired generation of the disposable bucket lost its blobs.
     assert!(!fx.has_safety(&scratch_old) && !fx.has_cache(&scratch_old));
     for kept in [&scratch_new, &real_old, &real_new, &untouched] {
         assert!(fx.has_safety(kept) && fx.has_cache(kept));
@@ -1370,7 +1236,6 @@ async fn gc_disposable_skips_real_buckets() {
     assert_eq!(fx.gc_done(&scratch_old).await, "2");
     assert_eq!(fx.gc_done(&real_old).await, "0");
 
-    // The real bucket's rows stay due, and stay untouched on every run.
     assert_eq!(
         fx.bridge.run_job(&Job::Gc { v: JOB_VERSION }).await,
         JobOutcome::Ack
@@ -1384,7 +1249,6 @@ async fn gc_disposable_skips_real_buckets() {
 async fn gc_job_caps_actions() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
-    // 30 overwrites: 60 blob deletes are due at once.
     let mut old = Vec::new();
     for i in 0..30 {
         let key = format!("k{i}");
@@ -1405,7 +1269,6 @@ async fn gc_job_caps_actions() {
     );
     assert_eq!(fx.scalar(done, &[]).await, GC_BATCH.to_string());
     assert_eq!(blobs(&fx), 60 - GC_BATCH as usize);
-    // It asks for one more run instead of working on.
     let sent = fx.bridge.jobs.take();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].job, Job::Gc { v: JOB_VERSION });
@@ -1420,7 +1283,6 @@ async fn gc_job_caps_actions() {
         fx.bridge.jobs.sent().is_empty(),
         "nothing left: no re-enqueue"
     );
-    // Blobs of live generations were never candidates.
     assert_eq!(fx.bridge.safety.inner.keys().len(), 30);
     assert_eq!(fx.bridge.cache.inner.keys().len(), 30);
 }
@@ -1437,7 +1299,6 @@ async fn gc_failing_row_does_not_block_the_batch() {
     }
     let open = "SELECT COUNT(*) FROM gc WHERE done_at IS NULL AND action LIKE 'delete_%'";
     assert_eq!(fx.scalar(open, &[]).await, "6");
-    // The first extent's cache object cannot be deleted right now.
     let stuck = old[0].extent.cache_key();
     *fx.bridge.cache.broken.borrow_mut() = Some(stuck.clone());
 
@@ -1446,28 +1307,18 @@ async fn gc_failing_row_does_not_block_the_batch() {
         fx.bridge.run_job(&gc).await,
         JobOutcome::Retry { .. }
     ));
-    // Every other row was handled; the failing one is still due.
     assert_eq!(fx.scalar(open, &[]).await, "1");
     assert!(fx.has_cache(&old[0]) && !fx.has_safety(&old[0]));
     for o in &old[1..] {
         assert!(!fx.has_cache(o) && !fx.has_safety(o));
     }
 
-    // Once the store recovers, the retry finishes the row.
     *fx.bridge.cache.broken.borrow_mut() = None;
     assert_eq!(fx.bridge.run_job(&gc).await, JobOutcome::Ack);
     assert_eq!(fx.scalar(open, &[]).await, "0");
     assert!(!fx.has_cache(&old[0]));
 }
 
-// ---------------------------------------------------------------------------
-// Re-drive
-// ---------------------------------------------------------------------------
-
-/// An object stored while one backbone was configured stops at `done` with
-/// its safety copy held. Once a second backbone is configured, the
-/// dispatcher sends it back to verify, and the copy is released on the
-/// evidence of both.
 #[tokio::test]
 async fn dispatch_redrives_done_extents_when_a_backbone_is_added() {
     let mut fx = Fx::new().await;
@@ -1484,17 +1335,13 @@ async fn dispatch_redrives_done_extents_when_a_backbone_is_added() {
     assert_eq!(fx.extent(&o, "safety_state").await, "held");
     assert!(fx.has_safety(&o));
 
-    // One backbone can never satisfy two: the tick leaves the row alone
-    // instead of verifying it again on every run.
     fx.clock.advance_secs(300);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.redriven, report.enqueued), (0, 0));
-    // And says so on every run, for the cron to log.
     assert!(report.release_paused);
     assert!(fx.bridge.cfg.release_paused().is_some());
     assert_eq!(fx.outbox(&o, "stage").await, "done");
 
-    // A second backbone that has the articles by peering.
     let mut config = ServerConfig::for_test();
     config.articles = Vec::new();
     config.missing_ids.clear();
@@ -1531,15 +1378,12 @@ async fn dispatch_redrives_done_extents_when_a_backbone_is_added() {
     p1.post = false;
     fx.bridge.cfg.providers.push(p1);
 
-    // Not while the new backbone does not count toward a release: there
-    // is still only one that does.
     fx.bridge.cfg.providers[1].release = false;
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.redriven, report.enqueued), (0, 0));
     assert!(report.release_paused);
     assert_eq!(fx.outbox(&o, "stage").await, "done");
     fx.bridge.cfg.providers[1].release = true;
-    // The sweep a new rule starts is covered in `scrub.rs`.
     fx.bridge
         .catalog
         .set_evict_rule_seen(&fx.bridge.rule_fingerprint())
@@ -1558,28 +1402,22 @@ async fn dispatch_redrives_done_extents_when_a_backbone_is_added() {
     assert!(fx.has_safety(&o));
     let status = fx.bridge.catalog.backbone_status(&o.extent).await.unwrap();
     assert_eq!(status.iter().filter(|s| s.counts).count(), 2);
-    // Read in full on the first backbone, asked for on the second.
     let kinds: Vec<_> = status
         .iter()
         .map(|s| (s.backbone.as_str(), s.kind))
         .collect();
     assert!(kinds.contains(&("bb1", VerifyKind::Stat)), "{kinds:?}");
-    // The release asked both with `STAT`, later than the full read, which
-    // stays on record.
     let full = fx.bridge.catalog.body_checks(&o.extent).await.unwrap();
     let full: Vec<_> = full.iter().filter(|b| b.counts).collect();
     assert_eq!(full.len(), 1, "{kinds:?}");
     assert_eq!(full[0].kind, VerifyKind::Body);
-    // Nothing was posted twice.
     assert_eq!(fx.server.posted_count().await, 3);
 
-    // Released: the next tick has nothing to re-drive.
     fx.clock.advance_secs(300);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.redriven, report.enqueued), (0, 0));
 }
 
-/// An NNTP server with the test account and no articles.
 async fn empty_server() -> TestNntpServer {
     let mut config = ServerConfig::for_test();
     config.articles = Vec::new();
@@ -1594,15 +1432,10 @@ async fn empty_server() -> TestNntpServer {
     TestNntpServer::spawn(config).await
 }
 
-/// Three backbones, two required, and the third never receives the
-/// extent. Two good copies are enough: the third is recorded as missing
-/// and the safety copy is released, once. The extent must not go round
-/// between verify and release for ever.
 #[tokio::test]
 async fn release_with_a_backbone_that_never_has_the_extent() {
     let mut fx = Fx::new().await;
     fx.bridge.cfg.required_backbones = 2;
-    // bb1 is a second account on the server that has the articles.
     let mut p1 = fx.bridge.cfg.providers[0].clone();
     p1.id = "p1".to_string();
     p1.backbone = "bb1".to_string();
@@ -1613,7 +1446,6 @@ async fn release_with_a_backbone_that_never_has_the_extent() {
     p2.backbone = "bb2".to_string();
     p2.port = third.addr().port();
     fx.bridge.cfg.providers.extend([p1, p2]);
-    // The sweep a new rule starts is covered in `scrub.rs`.
     fx.bridge
         .catalog
         .set_evict_rule_seen(&fx.bridge.rule_fingerprint())
@@ -1627,7 +1459,6 @@ async fn release_with_a_backbone_that_never_has_the_extent() {
         .send(&o.job(OutboxStage::Post), 0)
         .await
         .unwrap();
-    // Post, three verify reads with bb2's four waits, one release.
     let runs = fx.pump().await;
     assert!(runs <= 12, "{runs} deliveries");
 
@@ -1636,7 +1467,6 @@ async fn release_with_a_backbone_that_never_has_the_extent() {
     assert!(fx.has_safety(&o));
     let evidence = fx.extent(&o, "release_evidence").await;
     let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
-    // The two backbones asked at release, then the full check on record.
     let evidence: Vec<_> = evidence
         .as_array()
         .unwrap()
@@ -1654,7 +1484,6 @@ async fn release_with_a_backbone_that_never_has_the_extent() {
     assert_eq!(of("bb2").result, VerifyResult::Missing);
     assert_eq!(third.posted_count().await, 0);
 
-    // Released: a later tick finds nothing to send or to re-drive.
     fx.clock.advance_secs(300);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.redriven, report.enqueued), (0, 0));
@@ -1662,7 +1491,6 @@ async fn release_with_a_backbone_that_never_has_the_extent() {
     assert_eq!(fx.outbox(&o, "stage").await, "done");
 }
 
-/// A re-drive that fails is reported and the due rows still go out.
 #[tokio::test(flavor = "current_thread")]
 async fn dispatch_survives_a_failed_redrive() {
     let fx = Fx::new().await;
@@ -1678,9 +1506,6 @@ async fn dispatch_survives_a_failed_redrive() {
 }
 
 impl Fx {
-    /// Copies the object to `key`, deletes the original, and cancels the
-    /// posting of the extent the copy now holds alone: what a Worker from
-    /// before extent references can leave behind after a rollback.
     async fn cancelled_under_a_copy(&self, bucket: &Bucket, from: &str, key: &str, o: &Obj) {
         let cat = &self.bridge.catalog;
         let (source, _) = cat.live_object(&bucket.id, from).await.unwrap().unwrap();
@@ -1708,8 +1533,6 @@ impl Fx {
     }
 }
 
-/// The dispatcher arms a cancelled posting again when a live copy still
-/// references the extent, and sends it in the same run.
 #[tokio::test(flavor = "current_thread")]
 async fn dispatch_revives_a_cancelled_posting_under_a_live_copy() {
     let fx = Fx::new().await;
@@ -1723,12 +1546,10 @@ async fn dispatch_revives_a_cancelled_posting_under_a_live_copy() {
     assert_eq!(fx.outbox(&o, "stage").await, "post");
     assert_eq!(fx.bridge.jobs.sent()[0].job, o.job(OutboxStage::Post));
 
-    // Nothing is left to revive.
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!(report.redriven, 0);
 }
 
-/// A revival that fails is reported; the rows that are due still go out.
 #[tokio::test(flavor = "current_thread")]
 async fn dispatch_survives_a_failed_revival() {
     let fx = Fx::new().await;
@@ -1737,7 +1558,6 @@ async fn dispatch_survives_a_failed_revival() {
     fx.cancelled_under_a_copy(&bucket, "k", "copy", &o).await;
     let due = fx.put(&bucket, "due", &plaintext()).await;
     fx.make_due(&due).await;
-    // Only the revival's own write is refused.
     fx.sql
         .fixture_script(fx.sql.fixture(
             "CREATE TRIGGER no_revive BEFORE UPDATE OF stage ON outbox \
@@ -1756,25 +1576,12 @@ async fn dispatch_survives_a_failed_revival() {
     assert_eq!(fx.outbox(&o, "stage").await, "cancelled");
 }
 
-// ---------------------------------------------------------------------------
-// Release throughput: the wake-up of a release, the dispatcher's batches
-// and its mark of a sent row
-// ---------------------------------------------------------------------------
-
-/// The production minimum age of a safety copy.
 const DAY_SECS: u32 = 86_400;
-/// The cron dispatcher runs every five minutes.
 const TICK_SECS: u32 = 300;
-/// Calls to other services one invocation may make on the platform.
 const SUBREQUEST_LIMIT: u32 = 1000;
-/// Queues one `send_many` may reach: every queue of both kinds a
-/// deployment may bind.
 const QUEUES_MOST: u32 = 16;
 
 impl Fx {
-    /// Like `pump`, with the queue kept by the caller: delivers the jobs
-    /// that are due by `until`, in due order, and leaves the later ones
-    /// in `queue`. The clock ends at `until`. Returns the deliveries.
     async fn pump_to(&self, queue: &mut Vec<(UnixMs, Job)>, until: UnixMs) -> u32 {
         let mut runs = 0;
         loop {
@@ -1809,7 +1616,6 @@ impl Fx {
         self.bridge.catalog.sql.calls.get() + blobs + self.bridge.jobs.calls() * QUEUES_MOST
     }
 
-    /// One dispatcher run: the extent jobs it sent and the calls it made.
     async fn tick(&self) -> (Vec<Job>, u32) {
         let before = self.calls();
         let report = self.bridge.dispatch().await.unwrap();
@@ -1845,9 +1651,6 @@ impl Obj {
     }
 }
 
-/// With the production minimum age a verified extent is released a day
-/// after its post, by a message that was on its way since the verify:
-/// no dispatcher run, no mark, and nothing a moment too early.
 #[tokio::test]
 async fn release_wakes_itself_after_the_minimum_age() {
     let mut fx = Fx::new().await;
@@ -1864,7 +1667,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
         objects.push(o);
     }
     let n = objects.len();
-    // Posted at T0, so the minimum age is over a day after T0.
     let due = T0.plus_secs(DAY_SECS);
     let verified = T0.plus_secs(VERIFY_DELAY_SECS);
     let released = "SELECT COUNT(*) FROM extents WHERE safety_state != 'held'";
@@ -1873,8 +1675,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
         due.0
     );
 
-    // Post and verify. Each verify leaves one wake-up with the longest
-    // queue delay, which names the time the release is due.
     let mut queue = Vec::new();
     assert_eq!(fx.pump_to(&mut queue, verified).await as usize, 2 * n);
     assert_eq!(fx.count(&waiting).await, n);
@@ -1887,8 +1687,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
     let attempts = "SELECT SUM(attempts) FROM outbox";
     let claims = fx.scalar(attempts, &[]).await;
 
-    // The wake-up arrives half a day early: it is sent on for the rest
-    // of the wait without a single catalogue call.
     let sql_calls = fx.bridge.catalog.sql.calls.get();
     assert_eq!(fx.pump_to(&mut queue, due.plus_ms(-1)).await as usize, n);
     assert_eq!(fx.bridge.catalog.sql.calls.get(), sql_calls);
@@ -1898,8 +1696,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
         let wake = (due, o.wake(OutboxStage::Release, due));
         assert!(queue.contains(&wake), "{queue:?}");
     }
-    // A millisecond before the minimum age is over nothing is released,
-    // neither by a job that comes early nor by the dispatcher.
     for o in &objects {
         let early = fx.bridge.run_job(&o.job(OutboxStage::Release)).await;
         assert_eq!(early, JobOutcome::Ack);
@@ -1908,7 +1704,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
     assert_eq!(fx.count(released).await, 0);
     assert_eq!(fx.count(&waiting).await, n);
 
-    // At the minimum age every wake-up releases its extent.
     assert_eq!(fx.pump_to(&mut queue, due).await as usize, n);
     assert!(queue.is_empty());
     for o in &objects {
@@ -1916,12 +1711,10 @@ async fn release_wakes_itself_after_the_minimum_age() {
         assert_eq!(fx.extent(o, "safety_state").await, "released");
         assert_eq!(fx.extent(o, "released_at").await, due.0.to_string());
     }
-    // The dispatcher had no part in it and wrote no mark.
     let marked = "SELECT COUNT(*) FROM outbox WHERE sent_at IS NOT NULL";
     assert_eq!(fx.count(marked).await, 0);
     assert_eq!(fx.tick().await.0, []);
 
-    // Every message again, in both forms: nothing is released twice.
     let before = fx.dump().await;
     for o in &objects {
         for job in [
@@ -1935,8 +1728,6 @@ async fn release_wakes_itself_after_the_minimum_age() {
     assert!(fx.bridge.jobs.take().is_empty());
 }
 
-/// A wake-up is a hint: one that names a time before the row is due
-/// releases nothing, and one of another version is dropped.
 #[tokio::test]
 async fn a_wake_up_cannot_release_early() {
     let mut fx = Fx::new().await;
@@ -1954,14 +1745,12 @@ async fn a_wake_up_cannot_release_early() {
     assert_eq!(fx.outbox(&o, "stage").await, "release");
     let before = fx.dump().await;
 
-    // It claims to be due already.
     let lying = o.wake(OutboxStage::Release, T0);
     assert_eq!(fx.bridge.run_job(&lying).await, JobOutcome::Ack);
     assert_eq!(fx.dump().await, before);
     assert_eq!(fx.extent(&o, "safety_state").await, "held");
     assert!(fx.bridge.jobs.take().is_empty());
 
-    // Far ahead: sent on with the longest delay a queue takes.
     let far = o.wake(OutboxStage::Release, T0.plus_secs(30 * DAY_SECS));
     assert_eq!(fx.bridge.run_job(&far).await, JobOutcome::Ack);
     let sent = fx.bridge.jobs.take();
@@ -1970,7 +1759,6 @@ async fn a_wake_up_cannot_release_early() {
         (&sent[0].job, sent[0].delay_secs),
         (&far, MAX_QUEUE_DELAY_SECS)
     );
-    // One of another version is dropped: the dispatcher covers its row.
     let mut other = far.clone();
     if let Job::Wake { v, .. } = &mut other {
         *v = JOB_VERSION + 1;
@@ -2036,10 +1824,6 @@ async fn a_slow_group_member_flushes_its_verify_wake_before_retry() {
     assert_eq!(sent[0].delay_secs, 0);
 }
 
-/// The dispatcher alone (every wake-up lost) against 5,000 verified
-/// extents whose minimum age of a day ends at the same moment: nothing
-/// is sent before that, then 2,000 jobs per run, each extent once, and
-/// every run within its budget of calls.
 #[tokio::test]
 async fn dispatch_keeps_pace_with_5000_due_releases() {
     const EXTENTS: usize = 5000;
@@ -2049,9 +1833,6 @@ async fn dispatch_keeps_pace_with_5000_due_releases() {
     for i in 0..EXTENTS {
         fx.put(&bucket, &format!("k{i}"), b"tiny").await;
     }
-    // As the verify of each leaves its row (see
-    // `release_wakes_itself_after_the_minimum_age`): at `release`, due a
-    // minimum age after the post.
     let due = T0.plus_secs(DAY_SECS);
     fx.sql
         .fixture_exec(
@@ -2061,7 +1842,6 @@ async fn dispatch_keeps_pace_with_5000_due_releases() {
         .await
         .unwrap();
 
-    // Not before the minimum age is over.
     fx.clock.set(due.plus_ms(-1));
     assert_eq!(fx.tick().await.0, []);
 
@@ -2088,21 +1868,15 @@ async fn dispatch_keeps_pace_with_5000_due_releases() {
     let limit = DISPATCH_LIMIT as usize;
     assert_eq!(per_tick, [limit, limit, EXTENTS - 2 * limit, 0]);
     assert_eq!(seen.len(), EXTENTS);
-    // Every extent has its job two runs after the first: ten minutes.
     let drained_after_secs = (per_tick.len() as u32 - 2) * TICK_SECS;
     assert_eq!(drained_after_secs, 600);
-    // One row written per extent: its mark.
     let marked = "SELECT COUNT(*) FROM outbox WHERE sent_at IS NOT NULL";
     assert_eq!(fx.count(marked).await, EXTENTS);
 
-    // The budget of one run: well inside what an invocation may call,
-    // with every queue a deployment may bind counted for every batch.
     assert_eq!(DISPATCH_LIMIT, DISPATCH_BATCH * DISPATCH_BATCHES);
     assert!(most_calls >= DISPATCH_BATCHES * (1 + QUEUES_MOST));
     assert!(most_calls <= SUBREQUEST_LIMIT / 2, "{most_calls} calls");
 
-    // Capacity: three times the migration (75,000 extents a day) with
-    // room to spare.
     let per_day = u64::from(DISPATCH_LIMIT) * u64::from(DAY_SECS / TICK_SECS);
     assert_eq!(per_day, 576_000);
     assert!(per_day >= 2 * 225_000);
@@ -2112,9 +1886,6 @@ async fn dispatch_keeps_pace_with_5000_due_releases() {
          {per_day} extents per day"
     );
 
-    // No job claimed anything, so the messages count as lost once the
-    // resend timeout is over: the rows are sent again, as bounded as
-    // before, in the same order.
     fx.clock.set(due.plus_secs(RESEND_SECS).plus_ms(-1));
     assert_eq!(fx.tick().await.0, []);
     fx.clock.set(due.plus_secs(RESEND_SECS));
@@ -2122,9 +1893,6 @@ async fn dispatch_keeps_pace_with_5000_due_releases() {
     assert_eq!(fx.tick().await.0, []);
 }
 
-/// A due row is sent once and then left alone: until a job has claimed
-/// it, until it moves on, or until the resend timeout. And however many
-/// jobs are sent for an extent, it is posted and released once.
 #[tokio::test]
 async fn dispatch_sends_a_due_row_once() {
     let fx = Fx::new().await;
@@ -2136,22 +1904,17 @@ async fn dispatch_sends_a_due_row_once() {
     let at = |secs: u32| T0.plus_secs(secs);
     let mut every_job = Vec::new();
 
-    // No PUT's message arrived: the first run sends all three.
     let (jobs, _) = fx.tick().await;
     assert_eq!(jobs, [post(&moved), post(&crashed), post(&lost)]);
     every_job.extend(jobs);
-    // They wait in their queue: the next run adds no duplicate.
     fx.clock.set(at(300));
     assert_eq!(fx.tick().await.0, []);
 
-    // One is posted, and the queue refuses its hand-over to verify: the
-    // row is left unmarked.
     fx.bridge.jobs.fail_after(Some(0));
     assert_eq!(fx.bridge.run_job(&post(&moved)).await, JobOutcome::Ack);
     fx.bridge.jobs.fail_after(None);
     assert_eq!(fx.outbox(&moved, "stage").await, "verify");
     assert_eq!(fx.outbox(&moved, "sent_at").await, "NULL");
-    // One is claimed by a job that dies.
     let claim = fx
         .bridge
         .catalog
@@ -2166,22 +1929,16 @@ async fn dispatch_sends_a_due_row_once() {
         .unwrap();
     assert!(claim.is_some());
 
-    // The verify is sent as soon as it is due: the mark of the post job
-    // does not hold it back.
     fx.clock.set(at(600));
     let (jobs, _) = fx.tick().await;
     assert_eq!(jobs, [moved.job(OutboxStage::Verify)]);
     every_job.extend(jobs);
-    // The dead job's row is sent as soon as its lease is over, not at
-    // the resend timeout: its claim cleared the mark.
     fx.clock.set(at(300 + LEASE_SECS));
     assert_eq!(fx.tick().await.0, []);
     fx.clock.set(at(300 + LEASE_SECS + 1));
     let (jobs, _) = fx.tick().await;
     assert_eq!(jobs, [post(&crashed)]);
     every_job.extend(jobs);
-    // The third message was lost and nothing claimed its row: it is sent
-    // again at the resend timeout, and not before.
     fx.clock.set(at(RESEND_SECS).plus_ms(-1));
     assert_eq!(fx.tick().await.0, []);
     fx.clock.set(at(RESEND_SECS));
@@ -2189,7 +1946,6 @@ async fn dispatch_sends_a_due_row_once() {
     assert_eq!(jobs, [post(&lost)]);
     every_job.extend(jobs);
 
-    // Every job the dispatcher sent is delivered, twice over.
     for job in every_job.iter().chain(&every_job) {
         fx.bridge.jobs.send(job, 0).await.unwrap();
     }
@@ -2201,7 +1957,6 @@ async fn dispatch_sends_a_due_row_once() {
     assert_eq!(fx.server.posted_count().await, 3, "one article each, once");
     let passes = "SELECT COUNT(*) FROM extents WHERE release_evidence IS NOT NULL";
     assert_eq!(fx.count(passes).await, 3);
-    // And once more, with nothing left to do.
     let before = fx.dump().await;
     for o in [&moved, &crashed, &lost] {
         for stage in [OutboxStage::Post, OutboxStage::Verify, OutboxStage::Release] {
@@ -2212,11 +1967,6 @@ async fn dispatch_sends_a_due_row_once() {
     assert_eq!(fx.tick().await.0, []);
 }
 
-// ---------------------------------------------------------------------------
-// The resend wait follows what the queues hold
-// ---------------------------------------------------------------------------
-
-/// What the post queues hold, for the dispatcher runs that follow.
 fn post_backlog(fx: &Fx, post: Oldest) {
     fx.bridge.jobs.set_backlog(Backlog {
         post,
@@ -2224,8 +1974,6 @@ fn post_backlog(fx: &Fx, post: Oldest) {
     });
 }
 
-/// Counts every outbox row written from now on, whatever the write
-/// changes ([`outbox_writes`]).
 async fn count_outbox_writes(fx: &Fx) {
     fx.sql.fixture_script(fx.sql.fixture(
         "CREATE TABLE outbox_writes (n INTEGER NOT NULL); INSERT INTO outbox_writes VALUES (0); \
@@ -2241,8 +1989,6 @@ async fn outbox_writes(fx: &Fx) -> usize {
     fx.count("SELECT n FROM outbox_writes").await
 }
 
-/// The dispatcher run of a Worker from before the wait followed the
-/// queues: every marked row is due again after [`RESEND_SECS`].
 async fn old_tick(fx: &Fx) -> Vec<Job> {
     let now = fx.clock.now();
     let fixed = Resend::after(RESEND_SECS);
@@ -2264,16 +2010,13 @@ async fn old_tick(fx: &Fx) -> Vec<Job> {
 fn the_resend_wait_is_the_age_of_the_oldest_message_within_its_bounds() {
     let now = T0;
     let ago = |secs: u32| Oldest::At(now.plus_ms(-i64::from(secs) * 1000));
-    // Nothing waits, or the queues do not say: as before.
     assert_eq!(resend_secs(now, Oldest::Unknown), RESEND_SECS);
     assert_eq!(resend_secs(now, Oldest::Empty), RESEND_SECS);
-    // A queue that keeps up changes nothing.
     assert_eq!(resend_secs(now, ago(0)), RESEND_SECS);
     assert_eq!(
         resend_secs(now, ago(RESEND_SECS - RESEND_SLACK_SECS)),
         RESEND_SECS
     );
-    // Behind: the age of its oldest message and the slack.
     assert_eq!(
         resend_secs(now, ago(RESEND_SECS - RESEND_SLACK_SECS + 1)),
         RESEND_SECS + 1
@@ -2282,10 +2025,8 @@ fn the_resend_wait_is_the_age_of_the_oldest_message_within_its_bounds() {
         resend_secs(now, ago(7 * 3600)),
         7 * 3600 + RESEND_SLACK_SECS
     );
-    // A part of a second counts as a whole one: never sent early.
     let part = Oldest::At(now.plus_ms(-7_200_001));
     assert_eq!(resend_secs(now, part), 7201 + RESEND_SLACK_SECS);
-    // Never over the bound, whatever a queue names.
     assert_eq!(
         resend_secs(now, ago(RESEND_MAX_SECS - RESEND_SLACK_SECS)),
         RESEND_MAX_SECS
@@ -2295,8 +2036,6 @@ fn the_resend_wait_is_the_age_of_the_oldest_message_within_its_bounds() {
         resend_secs(now, ago(QUEUE_RETENTION_MAX_SECS)),
         RESEND_MAX_SECS
     );
-    // A time no message in a queue can have is not believed: seconds
-    // read as milliseconds, the epoch, a stale value.
     assert_eq!(
         resend_secs(now, ago(QUEUE_RETENTION_MAX_SECS + 1)),
         RESEND_SECS
@@ -2306,7 +2045,6 @@ fn the_resend_wait_is_the_age_of_the_oldest_message_within_its_bounds() {
     for at in [UnixMs(0), UnixMs(1), in_secs, UnixMs(i64::MIN), UnixMs(-1)] {
         assert_eq!(resend_secs(now, Oldest::At(at)), RESEND_SECS, "{at:?}");
     }
-    // A time ahead of this clock is no age.
     for at in [now.plus_ms(1), now.plus_secs(DAY_SECS), UnixMs(i64::MAX)] {
         assert_eq!(resend_secs(now, Oldest::At(at)), RESEND_SECS, "{at:?}");
     }
@@ -2316,16 +2054,12 @@ fn the_resend_wait_is_the_age_of_the_oldest_message_within_its_bounds() {
     const { assert!(RESEND_SECS < RESEND_MAX_SECS) };
 }
 
-/// A queue that is hours behind gets no second message for a row that
-/// waits in it, and the runs that leave the row alone write nothing for
-/// it. When its job is delivered at last, it does its work.
 #[tokio::test]
 async fn a_slow_queue_gets_no_second_message() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
     let a = fx.put(&bucket, "a", b"tiny").await;
     let b = fx.put(&bucket, "b", b"tiny").await;
-    // The post queues hold messages from two hours before these rows.
     let oldest = T0.plus_ms(-7_200_000);
     post_backlog(&fx, Oldest::At(oldest));
     let (jobs, _) = fx.tick().await;
@@ -2335,9 +2069,6 @@ async fn a_slow_queue_gets_no_second_message() {
     assert_eq!(report.resend_verify_secs, RESEND_SECS);
     let outbox = fx.dump().await;
 
-    // The queue does not move for most of a day. Every five minutes a
-    // run: none sends, and none writes an outbox row, not even with
-    // the values the row has.
     count_outbox_writes(&fx).await;
     let mut at = TICK_SECS;
     while at < RESEND_MAX_SECS {
@@ -2351,13 +2082,10 @@ async fn a_slow_queue_gets_no_second_message() {
     assert_eq!(outbox_writes(&fx).await, 0);
     assert_eq!(fx.dump().await, outbox);
     assert_eq!(fx.outbox(&a, "sent_at").await, T0.0.to_string());
-    // At the bound the rows are sent again, and a send still writes one
-    // row per row sent: its mark.
     fx.clock.set(T0.plus_secs(RESEND_MAX_SECS));
     assert_eq!(fx.tick().await.0.len(), 2);
     assert_eq!(outbox_writes(&fx).await, 2);
 
-    // The jobs are delivered at last: each posts its extent, once.
     for o in [&a, &b] {
         fx.bridge
             .jobs
@@ -2372,9 +2100,6 @@ async fn a_slow_queue_gets_no_second_message() {
     assert_eq!(fx.server.posted_count().await, 2, "one article each, once");
 }
 
-/// A message that was lost is sent again as soon as every message left
-/// in its queues is from after the row's mark, and at the latest
-/// [`RESEND_MAX_SECS`] after the mark when the queues never get there.
 #[tokio::test]
 async fn a_lost_message_is_sent_again_within_the_bound() {
     let fx = Fx::new().await;
@@ -2384,35 +2109,25 @@ async fn a_lost_message_is_sent_again_within_the_bound() {
     let slack_ms = i64::from(RESEND_SLACK_SECS) * 1000;
     let at = |secs: u32| T0.plus_secs(secs);
 
-    // Sent at T0 behind three hours of other messages, and lost.
     post_backlog(&fx, Oldest::At(T0.plus_ms(-3 * 3_600_000)));
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
 
-    // Two hours on the queue has worked its way to the messages of the
-    // row's own run: its message may be the next one.
     fx.clock.set(at(7200));
     post_backlog(&fx, Oldest::At(T0));
     assert_eq!(fx.tick().await.0, []);
     post_backlog(&fx, Oldest::At(T0.plus_ms(slack_ms - 1)));
     assert_eq!(fx.tick().await.0, []);
-    // Every message left is from after the mark and the slack: the
-    // row's message is gone. One run later it is sent again.
     post_backlog(&fx, Oldest::At(T0.plus_ms(slack_ms)));
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
     assert_eq!(fx.outbox(&o, "sent_at").await, at(7200).0.to_string());
     assert_eq!(fx.tick().await.0, []);
 
-    // Lost again, and the queues never get past the mark (they stand
-    // still, or keep a message that is older for another reason): the
-    // row waits the longest wait, to the millisecond, and no longer.
     post_backlog(&fx, Oldest::At(T0.plus_ms(-3 * 3_600_000)));
     fx.clock.set(at(7200 + RESEND_MAX_SECS).plus_ms(-1));
     assert_eq!(fx.tick().await.0, []);
     fx.clock.set(at(7200 + RESEND_MAX_SECS));
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
 
-    // Lost a third time, from queues that are empty now: nothing can
-    // be waiting, and the resend timeout is all the row waits.
     let third = fx.clock.now();
     post_backlog(&fx, Oldest::Empty);
     fx.clock.set(third.plus_secs(RESEND_SECS).plus_ms(-1));
@@ -2420,7 +2135,6 @@ async fn a_lost_message_is_sent_again_within_the_bound() {
     fx.clock.set(third.plus_secs(RESEND_SECS));
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
 
-    // This one arrives, and so does a late copy.
     for _ in 0..2 {
         fx.bridge.jobs.send(&post, 0).await.unwrap();
     }
@@ -2429,16 +2143,12 @@ async fn a_lost_message_is_sent_again_within_the_bound() {
     assert_eq!(fx.server.posted_count().await, 1);
 }
 
-/// The wait of one kind of queue does not hold back the rows of the
-/// other: verify rows whose queues keep up are sent again at the resend
-/// timeout while the post queues are behind.
 #[tokio::test]
 async fn each_kind_of_queue_has_its_own_wait() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
     let posting = fx.put(&bucket, "posting", b"tiny").await;
     let verifying = fx.put(&bucket, "verifying", b"tiny").await;
-    // One extent is posted; the queue refuses its hand-over to verify.
     fx.bridge.jobs.fail_after(Some(0));
     let posted = fx.bridge.run_job(&verifying.job(OutboxStage::Post)).await;
     fx.bridge.jobs.fail_after(None);
@@ -2454,7 +2164,6 @@ async fn each_kind_of_queue_has_its_own_wait() {
     let verify = verifying.job(OutboxStage::Verify);
     assert_eq!(jobs, [posting.job(OutboxStage::Post), verify.clone()]);
 
-    // Both messages are lost. The verify queues keep up.
     fx.clock.set(due.plus_secs(RESEND_SECS).plus_ms(-1));
     assert_eq!(fx.tick().await.0, []);
     fx.clock.set(due.plus_secs(RESEND_SECS));
@@ -2465,12 +2174,6 @@ async fn each_kind_of_queue_has_its_own_wait() {
     assert_eq!(fx.tick().await.0, [verify]);
 }
 
-/// Old and new Workers side by side, and a Worker whose queues do not
-/// say what they hold. An old dispatcher run sends a waiting row again
-/// after the resend timeout, as it always did, and marks it; a run that
-/// cannot ask the queues does the same. Neither keeps a new run from
-/// its work, no run leaves a row waiting past the bound, and every copy
-/// of the job finds the work done once.
 #[tokio::test]
 async fn old_and_new_dispatchers_share_the_mark() {
     let fx = Fx::new().await;
@@ -2481,16 +2184,12 @@ async fn old_and_new_dispatchers_share_the_mark() {
     let behind = Oldest::At(T0.plus_ms(-2 * 3_600_000));
     let mut copies = 0;
 
-    // A new run sends the row into queues that are two hours behind.
     post_backlog(&fx, behind);
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
     copies += 1;
-    // An old run leaves the fresh mark alone, like a new one.
     fx.clock.set(at(TICK_SECS));
     assert_eq!(old_tick(&fx).await, []);
 
-    // At the resend timeout a new run still waits; an old one sends a
-    // duplicate and marks the row with its own time.
     fx.clock.set(at(RESEND_SECS));
     assert_eq!(fx.tick().await.0, []);
     assert_eq!(old_tick(&fx).await, std::slice::from_ref(&post));
@@ -2499,29 +2198,20 @@ async fn old_and_new_dispatchers_share_the_mark() {
         fx.outbox(&o, "sent_at").await,
         at(RESEND_SECS).0.to_string()
     );
-    // The new runs read that mark like their own.
     fx.clock.set(at(2 * RESEND_SECS - 1));
     assert_eq!(fx.tick().await.0, []);
 
-    // A new Worker that cannot ask its queues (a restarted isolate
-    // whose calls fail, a runtime without the metrics) falls back to
-    // the resend timeout.
     fx.clock.set(at(2 * RESEND_SECS));
     post_backlog(&fx, Oldest::Unknown);
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
     copies += 1;
-    // The queues answer again: the row is left alone again.
     post_backlog(&fx, behind);
     fx.clock.set(at(3 * RESEND_SECS));
     assert_eq!(fx.tick().await.0, []);
-    // An old run at the same moment sends, and a new run right after
-    // it sees the old run's mark.
     assert_eq!(old_tick(&fx).await, std::slice::from_ref(&post));
     copies += 1;
     assert_eq!(fx.tick().await.0, []);
 
-    // A job claims the row and dies: whichever Worker runs next sends
-    // the row as soon as the lease is over, whatever the queues hold.
     let died_at = fx.clock.now();
     let catalog = &fx.bridge.catalog;
     let claim = catalog.claim(&o.extent, &o.generation, OutboxStage::Post, "w", died_at);
@@ -2534,7 +2224,6 @@ async fn old_and_new_dispatchers_share_the_mark() {
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&post));
     copies += 1;
 
-    // All five copies are delivered: the extent is posted once.
     assert_eq!(copies, 5);
     for _ in 0..copies {
         fx.bridge.jobs.send(&post, 0).await.unwrap();
@@ -2547,12 +2236,9 @@ async fn old_and_new_dispatchers_share_the_mark() {
     assert_eq!(old_tick(&fx).await, []);
 }
 
-/// A job that holds a newer lease on the row is not disturbed by the
-/// mark, and a job whose lease was taken over cannot release.
 #[tokio::test]
 async fn a_resent_release_job_is_fenced() {
     let mut fx = Fx::new().await;
-    // The release is due a minute after the post.
     fx.bridge.cfg.safety_min_age_secs = 60;
     let due = T0.plus_secs(60);
     let bucket = fx.bucket("scratch", true).await;
@@ -2570,8 +2256,6 @@ async fn a_resent_release_job_is_fenced() {
     assert_eq!(queue, [(due, release.clone())]);
     fx.clock.set(due);
 
-    // A first job holds the row when the dispatcher runs: nothing is
-    // sent for it and its lease is untouched.
     let cat = &fx.bridge.catalog;
     let now = fx.clock.now();
     let first = cat
@@ -2580,8 +2264,6 @@ async fn a_resent_release_job_is_fenced() {
         .unwrap()
         .unwrap();
     assert_eq!(fx.tick().await.0, []);
-    // The first job stalls past its lease. The dispatcher sends the job
-    // again, and the second delivery takes the row over and releases.
     fx.clock.advance_secs(LEASE_SECS + 1);
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&release));
     assert_eq!(fx.bridge.run_job(&release).await, JobOutcome::Ack);
@@ -2589,8 +2271,6 @@ async fn a_resent_release_job_is_fenced() {
     let evidence = fx.extent(&o, "release_evidence").await;
     let released_at = fx.extent(&o, "released_at").await;
 
-    // The stalled job wakes up with its old lease: every write it could
-    // make is refused, and the release stands as it was made.
     let later = fx.clock.now().plus_secs(1);
     assert!(!cat.renew(&first, later).await.unwrap());
     let counting = ["bb0".to_string()];
@@ -2599,14 +2279,11 @@ async fn a_resent_release_job_is_fenced() {
     assert!(!cat.finish_release(&first, later).await.unwrap());
     assert_eq!(fx.extent(&o, "release_evidence").await, evidence);
     assert_eq!(fx.extent(&o, "released_at").await, released_at);
-    // The messages still in flight find nothing to do.
     let before = fx.dump().await;
     assert_eq!(fx.pump_to(&mut queue, later).await, 1);
     assert_eq!(fx.dump().await, before);
 }
 
-/// A wake-up that cannot be sent on goes back to its queue for the same
-/// wait: the wait is never cut short and no row is touched.
 #[tokio::test]
 async fn a_wake_up_that_cannot_be_sent_on_is_retried() {
     let fx = Fx::new().await;
@@ -2626,10 +2303,6 @@ async fn a_wake_up_that_cannot_be_sent_on_is_retried() {
     assert_eq!(fx.dump().await, before);
 }
 
-/// The dispatcher runs at the very moment a release is due, before the
-/// wake-up is delivered: the row was marked as sent when the verify job
-/// sent the wake-up, so that costs no second job and no write, and the
-/// extent is released once.
 #[tokio::test]
 async fn a_dispatcher_run_ahead_of_the_wake_up_costs_nothing() {
     let mut fx = Fx::new().await;
@@ -2646,14 +2319,10 @@ async fn a_dispatcher_run_ahead_of_the_wake_up_costs_nothing() {
     fx.pump_to(&mut queue, due.plus_ms(-1)).await;
     assert_eq!(queue, [(due, o.wake(OutboxStage::Release, due))]);
 
-    // The mark is the time the row is due: a mark from before it would
-    // be out of date the moment the row is due.
     assert_eq!(fx.outbox(&o, "sent_at").await, due.0.to_string());
     fx.clock.set(due);
     count_outbox_writes(&fx).await;
     assert_eq!(fx.tick().await.0, []);
-    // The runs that follow leave it alone too while the wake-up waits
-    // for a free consumer.
     fx.clock.advance_secs(TICK_SECS);
     assert_eq!(fx.tick().await.0, []);
     assert_eq!(outbox_writes(&fx).await, 0);
@@ -2664,9 +2333,6 @@ async fn a_dispatcher_run_ahead_of_the_wake_up_costs_nothing() {
     assert_eq!(fx.tick().await.0, []);
 }
 
-/// A wake-up that is lost after the queue took it: the release is sent
-/// again by the dispatcher at the resend timeout after it was due, and
-/// not before.
 #[tokio::test]
 async fn a_lost_wake_up_is_made_up_for_at_the_resend_timeout() {
     let mut fx = Fx::new().await;
@@ -2682,7 +2348,6 @@ async fn a_lost_wake_up_is_made_up_for_at_the_resend_timeout() {
     let mut queue = Vec::new();
     fx.pump_to(&mut queue, due.plus_ms(-1)).await;
     assert_eq!(queue, [(due, o.wake(OutboxStage::Release, due))]);
-    // The wake-up is gone.
     queue.clear();
 
     let release = o.job(OutboxStage::Release);
@@ -2695,15 +2360,12 @@ async fn a_lost_wake_up_is_made_up_for_at_the_resend_timeout() {
     assert_eq!(fx.outbox(&o, "stage").await, "done");
 }
 
-/// A hand-over the queue refuses leaves the row unmarked, at every
-/// stage: the next dispatcher run sends the job as soon as it is due.
 #[tokio::test]
 async fn a_refused_hand_over_is_sent_by_the_next_dispatcher_run() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch", true).await;
     let o = fx.put(&bucket, "k", b"tiny").await;
 
-    // Post to verify.
     fx.bridge.jobs.fail_after(Some(0));
     let post = o.job(OutboxStage::Post);
     assert_eq!(fx.bridge.run_job(&post).await, JobOutcome::Ack);
@@ -2715,7 +2377,6 @@ async fn a_refused_hand_over_is_sent_by_the_next_dispatcher_run() {
     let verify = o.job(OutboxStage::Verify);
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&verify));
 
-    // Verify to release.
     fx.bridge.jobs.fail_after(Some(0));
     assert_eq!(fx.bridge.run_job(&verify).await, JobOutcome::Ack);
     assert_eq!(fx.outbox(&o, "stage").await, "release");
@@ -2725,17 +2386,12 @@ async fn a_refused_hand_over_is_sent_by_the_next_dispatcher_run() {
         .set(UnixMs(fx.outbox(&o, "next_at").await.parse().unwrap()));
     let release = o.job(OutboxStage::Release);
     assert_eq!(fx.tick().await.0, std::slice::from_ref(&release));
-    // A millisecond after verify's checks: a `STAT` in their millisecond
-    // is not on record beside the full read, and asks again.
     fx.clock.set(fx.clock.now().plus_ms(1));
     assert_eq!(fx.bridge.run_job(&release).await, JobOutcome::Ack);
     assert_eq!(fx.outbox(&o, "stage").await, "done");
     assert_eq!(fx.server.posted_count().await, 1);
 }
 
-/// A queue that refuses a batch ends the sending, not the checks after
-/// it: the batches sent before are marked, the rest stay unmarked for
-/// the next run, and the failed run is not recorded.
 #[tokio::test]
 async fn a_refused_batch_leaves_the_rest_for_the_next_run() {
     let fx = Fx::new().await;
@@ -2755,12 +2411,9 @@ async fn a_refused_batch_leaves_the_rest_for_the_next_run() {
     assert_eq!(fx.count(marked).await, 2 * batch);
     let stats = fx.bridge.catalog.outbox_stats().await.unwrap();
     assert_eq!(stats.last_dispatch_at, None);
-    // The checks after the sending still ran: the hot-tier check left
-    // its stamp.
     let checked = "SELECT COUNT(*) FROM meta WHERE k = 'hot_checked_at'";
     assert_eq!(fx.count(checked).await, 1);
 
-    // The queue takes jobs again: only the rows left over are sent.
     fx.bridge.jobs.fail_after(None);
     let (rest, _) = fx.tick().await;
     assert_eq!(rest.len(), total - 2 * batch);
@@ -2770,7 +2423,6 @@ async fn a_refused_batch_leaves_the_rest_for_the_next_run() {
     assert_eq!(fx.tick().await.0, []);
 }
 
-/// A mark that cannot be written costs duplicates, not the run.
 #[tokio::test]
 async fn dispatch_survives_a_failed_mark() {
     let fx = Fx::new().await;
@@ -2790,12 +2442,6 @@ async fn dispatch_survives_a_failed_mark() {
     assert_eq!(fx.tick().await.0, []);
 }
 
-// ---------------------------------------------------------------------------
-// A job whose invocation ends without it
-// ---------------------------------------------------------------------------
-
-/// Advances the fixed clock instead of sleeping, so a wait for budget
-/// takes no real time.
 fn clock_sleeper(clock: &Rc<FixedClock>) -> velmora_bridge::ingress::Sleeper {
     let clock = Rc::clone(clock);
     Rc::new(move |ms| {
@@ -2804,8 +2450,6 @@ fn clock_sleeper(clock: &Rc<FixedClock>) -> velmora_bridge::ingress::Sleeper {
     })
 }
 
-/// Polls `job` until it holds its bytes: it is then in the middle of its
-/// work.
 async fn poll_until_charged<F: std::future::Future + Unpin>(job: &mut F, budget: &ByteBudget) {
     let charged = std::future::poll_fn(|cx| {
         assert!(
@@ -2823,8 +2467,6 @@ async fn poll_until_charged<F: std::future::Future + Unpin>(job: &mut F, budget:
         .expect("the job never charged the budget");
 }
 
-/// A job that is dropped in the middle of its work gives its bytes back:
-/// the charge is released by its destructor.
 #[tokio::test]
 async fn a_job_dropped_mid_flight_gives_its_bytes_back() {
     let fx = Fx::new().await;
@@ -2839,23 +2481,12 @@ async fn a_job_dropped_mid_flight_gives_its_bytes_back() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// The production stall. The runtime cancels the invocation of a job in
-/// the middle of its work: the future is never polled again and never
-/// dropped, so no destructor runs and its bytes stay charged in an
-/// isolate that goes on serving. Every later job then waits the full
-/// time for room, is put off without spending an attempt, and posts
-/// nothing, for as long as the isolate lives.
-///
-/// Held in the isolate's job table, the abandoned job is dropped once it
-/// is older than an invocation can be: its bytes come back, the jobs
-/// behind it run, and its own extent is posted by the next job for it.
 #[tokio::test]
 async fn an_abandoned_job_does_not_hold_the_budget_for_ever() {
     use velmora_bridge::ingress::CHARGE_WAIT_MS;
     use velmora_bridge::jobtable::{JobTable, JOB_MAX_AGE_MS};
 
     let mut fx = Fx::new().await;
-    // Room for one post job of this size, not for two.
     let room = plaintext().len() as u64 + 6 * 1024 * 1024;
     fx.bridge.budget = ByteBudget::new(room).with_sleeper(clock_sleeper(&fx.clock));
     let bucket = fx.bucket("scratch", true).await;
@@ -2863,7 +2494,6 @@ async fn an_abandoned_job_does_not_hold_the_budget_for_ever() {
     let second = fx.put(&bucket, "second", &plaintext()).await;
     let (first_job, second_job) = (first.job(OutboxStage::Post), second.job(OutboxStage::Post));
 
-    // The invocation begins its job, and is cancelled mid-flight.
     let table = JobTable::new();
     let began = fx.clock.now();
     let mut abandoned = table.run(began, fx.bridge.run_job(&first_job));
@@ -2872,8 +2502,6 @@ async fn an_abandoned_job_does_not_hold_the_budget_for_ever() {
     let held = fx.bridge.budget.in_use();
     assert!(held >= first.plain.len() as u64);
 
-    // The symptom: each job behind it waits the full time and is put
-    // off; no attempt is spent, no error is recorded, nothing is posted.
     for _ in 0..3 {
         let waited_from = fx.clock.now();
         let outcome = fx.bridge.run_job(&second_job).await;
@@ -2885,15 +2513,12 @@ async fn an_abandoned_job_does_not_hold_the_budget_for_ever() {
         assert_eq!(fx.outbox(&second, "attempts").await, "0");
         assert_eq!(fx.outbox(&second, "last_error").await, "NULL");
         assert_eq!(fx.bridge.budget.in_use(), held);
-        // Nobody is counted as waiting once the job has given up.
         assert_eq!(fx.bridge.budget.waiting(), 0);
         fx.clock.advance_secs(delay_secs);
-        // Too young to be dropped: its invocation may still be running.
         assert_eq!(table.reap(fx.clock.now(), JOB_MAX_AGE_MS), 0);
     }
     assert_eq!(fx.bridge.budget.refused(), 3);
 
-    // Older than any invocation: the next invocation drops it.
     fx.clock
         .advance_ms(began.0 + JOB_MAX_AGE_MS - fx.clock.now().0);
     let reaped = table.reap(fx.clock.now(), JOB_MAX_AGE_MS);
@@ -2907,8 +2532,6 @@ async fn an_abandoned_job_does_not_hold_the_budget_for_ever() {
     assert_eq!(fx.outbox(&second, "stage").await, "verify");
     assert_eq!(fx.bridge.budget.in_use(), 0);
 
-    // The extent of the abandoned job is not lost: its lease runs out
-    // and the next job for it posts it.
     fx.clock.advance_secs(3600);
     assert_eq!(fx.bridge.run_job(&first_job).await, JobOutcome::Ack);
     assert_eq!(fx.outbox(&first, "stage").await, "verify");

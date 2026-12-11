@@ -107,9 +107,6 @@ def main():
         )
         assert report["allocations"] == [cap], f"declared {declared}: allocated again: {report}"
 
-    # Valid framing cannot pad one decoded byte to 64 KiB. An overstated
-    # wire length must still fail; an absent wire length must use the
-    # declared decoded length (up to 64 KiB), not the copy probe cap.
     for decoded, wire, cap in [(1, 65536, 1), (1, "exact", 1), (1, None, 1), (32768, None, 32768), (65537, None, 65536)]:
         key = f"w/byob-aws-chunked-{decoded}-{wire}"
         payload = b"x" * decoded
@@ -157,7 +154,6 @@ def main():
         for name, framing in ((operation, {}), (f"{operation} with aws-chunked headers", copy_framing)):
             headers = {"transfer-encoding": "chunked", **for_copy, **framing}
             with send("PUT", key, headers, query=query) as conn:
-                # Send one byte and keep the socket open without a final chunk.
                 conn.send(b"1\r\nx\r\n")
                 conn.sock.settimeout(3)
                 try:

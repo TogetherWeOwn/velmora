@@ -168,10 +168,7 @@ use crate::types::{
     VerificationRow, VerifyEscalation, VerifyKind, VerifyResult, JOB_VERSION,
 };
 
-/// Waits before a backbone with missing articles is read again. After the
-/// last one the backbone is recorded as `missing`.
 pub const MISSING_BACKOFF_SECS: [u32; 4] = [120, 600, 3600, 21_600];
-/// Wait before an extent with a failed backbone is verified again.
 pub const REVERIFY_SECS: u32 = 21_600;
 /// `Lease::cursor` = `backbone index * CURSOR_STEPS + missing retries used`.
 const CURSOR_STEPS: u32 = 8;
@@ -181,7 +178,6 @@ const REPOSTED: u32 = CURSOR_STEPS - 1;
 
 type Staged<V> = core::result::Result<V, Stop>;
 
-/// One backbone's entry in `extents.release_evidence`.
 #[derive(Serialize)]
 struct Evidence<'a> {
     backbone: &'a str,
@@ -198,35 +194,25 @@ struct Evidence<'a> {
     /// one. Nothing decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     size_command: Option<SizeCommand>,
-    /// How many of `total` are parity articles. Left out for a plan
-    /// without parity.
     #[serde(skip_serializing_if = "Option::is_none")]
     parity: Option<u32>,
 }
 
-/// The posted plan of an extent as verify and release walk it.
 struct Posted {
-    /// Every article: the data articles, then the parity articles.
     rows: Vec<ArticleRow>,
-    /// The parity plan, when the plan has an addendum: the last
-    /// `articles.len()` of `rows`.
     parity: Option<ParityPlan>,
 }
 
 impl Posted {
-    /// How many articles a complete pass covers
-    /// (`VerificationRow::articles_total`).
     fn total(&self) -> u32 {
         u32::try_from(self.rows.len()).unwrap_or(u32::MAX)
     }
 
-    /// How many of them are parity articles. `None` = no parity.
     fn parity_count(&self) -> Option<u32> {
         let parity = self.parity.as_ref()?;
         u32::try_from(parity.articles.len()).ok()
     }
 
-    /// The data articles.
     fn data(&self) -> &[ArticleRow] {
         let parity = self.parity.as_ref().map_or(0, |p| p.articles.len());
         &self.rows[..self.rows.len() - parity]
@@ -234,7 +220,6 @@ impl Posted {
 }
 
 const SAMPLE_KEY_INFO: &[u8] = b"velmora/verify-sample/v1";
-/// The sample is drawn in parts per million.
 const SAMPLE_SCALE: u64 = 1_000_000;
 
 /// The draw of an extent for the sample of the light check:
@@ -259,25 +244,15 @@ fn draw_word(draw: &[u8; 32], at: usize) -> u64 {
     u64::from_be_bytes(word)
 }
 
-/// Whether `extent` is in the sample that the light check reads in full,
-/// at a rate of `ppm` parts per million.
 pub fn in_sample(kek: &KekBytes, extent: &ExtentId, ppm: u32) -> bool {
     draw_word(&sample_draw(kek, extent), 0) % SAMPLE_SCALE < u64::from(ppm)
 }
 
-/// Which of `backbones` backbones (an index below it) a sampled extent
-/// is read in full on. It is drawn too, so every backbone is sampled.
 pub fn sample_backbone(kek: &KekBytes, extent: &ExtentId, backbones: usize) -> usize {
     let count = u64::try_from(backbones.max(1)).unwrap_or(u64::MAX);
-    // Below `backbones`, so it fits a `usize`.
     (draw_word(&sample_draw(kek, extent), 8) % count) as usize
 }
 
-/// A read of a backbone made ahead of the round ([`VERIFY_OVERLAP`]):
-/// the kind it asked for, the time before its first question, its result,
-/// and the health of its sessions, not reported yet.
-///
-/// [`VERIFY_OVERLAP`]: crate::config::VerifyConfig::overlap
 struct Overlapped<'p> {
     kind: VerifyKind,
     began: UnixMs,
@@ -285,31 +260,22 @@ struct Overlapped<'p> {
     health: Vec<(&'p str, Health)>,
 }
 
-/// What the light check asks for one extent.
 struct Light {
-    /// The extent is in the sample.
     sampled: bool,
-    /// Index of the backbone a sampled extent is read in full on.
     sample_index: usize,
-    /// The backbones that count and are read in full for every extent.
     escalated: Vec<String>,
 }
 
 impl Light {
-    /// Whether a release of this extent needs the full check on record.
     fn need_full(&self) -> bool {
         self.sampled || !self.escalated.is_empty()
     }
 
-    /// Whether the backbone `name`, at `index` among those that count,
-    /// is one this extent is read in full on.
     fn names(&self, index: usize, name: &str) -> bool {
         self.escalated.iter().any(|e| e == name) || (self.sampled && index == self.sample_index)
     }
 }
 
-/// A backbone label as it is compared and recorded: trimmed, lower case.
-/// Two spellings of one backbone must never count as two copies.
 pub(crate) fn label(backbone: &str) -> String {
     backbone.trim().to_lowercase()
 }
@@ -343,10 +309,6 @@ pub(crate) fn release_backbones(
     groups
 }
 
-/// Whether two backbones of `groups` have providers in one connection
-/// pool (`pool`). Their reads would compete for its slots if asked at
-/// once, where one after the other each finds the slot the other gave
-/// back: such a round is not overlapped.
 fn shares_a_pool(groups: &[(String, Vec<&ProviderConfig>)]) -> bool {
     let mut seen: Vec<(&str, usize)> = Vec::new();
     for (index, (_, providers)) in groups.iter().enumerate() {
@@ -361,7 +323,6 @@ fn shares_a_pool(groups: &[(String, Vec<&ProviderConfig>)]) -> bool {
     false
 }
 
-/// The labels of [`release_backbones`].
 pub(crate) fn release_labels(providers: &[ProviderConfig]) -> Vec<String> {
     release_backbones(providers)
         .into_iter()
@@ -369,14 +330,6 @@ pub(crate) fn release_labels(providers: &[ProviderConfig]) -> Vec<String> {
         .collect()
 }
 
-/// The release rule. `passes` are complete passes (every article of the
-/// current plan), one per backbone and kind of check; `counting` are the
-/// labels of the backbones that count ([`release_backbones`]).
-///
-/// True only if, among the backbones that count, at least one has a
-/// `BODY` pass and `required` distinct ones have a pass of either kind.
-/// Two passes on one backbone are one copy, and a pass on a backbone that
-/// does not count is nothing.
 pub fn releasable<'a>(
     passes: impl IntoIterator<Item = (&'a str, VerifyKind)>,
     counting: &[String],
@@ -385,10 +338,6 @@ pub fn releasable<'a>(
     release_rule(passes, counting, required, true)
 }
 
-/// [`releasable`], with the full check asked for or not. `need_full` is
-/// false only under the light check, for an extent outside the sample:
-/// then `required` distinct backbones that count, each with a pass of
-/// any kind, are enough.
 pub fn release_rule<'a>(
     passes: impl IntoIterator<Item = (&'a str, VerifyKind)>,
     counting: &[String],
@@ -410,10 +359,6 @@ pub fn release_rule<'a>(
     required > 0 && (full || !need_full) && holding.len() >= required as usize
 }
 
-/// The passes a release recorded in `extents.release_evidence` for plan
-/// `plan_rev`, read strictly: a JSON array of objects, each with a string
-/// `backbone`, a whole `plan_rev` and a known `kind`. Anything else is no
-/// evidence (`None`), on every catalogue alike.
 pub fn evidence_passes(raw: &str, plan_rev: u32) -> Option<Vec<(String, VerifyKind)>> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
     let mut out = Vec::with_capacity(rows.len());
@@ -460,11 +405,6 @@ pub fn evidence_releasable(
     )
 }
 
-/// Whether the `BODY` row `b` is a full read that failed: it found an
-/// article missing or wrong, or it did not read all `total` articles of
-/// the plan. The second is a read from before parity, of the data
-/// articles alone: it says nothing of the parity articles, so it does
-/// not clear an earlier failure on one of them.
 fn read_failed(b: &BackboneStatus, total: u32) -> bool {
     b.result != VerifyResult::Ok || b.articles_ok != b.articles_total || b.articles_total != total
 }
@@ -488,14 +428,6 @@ where
     K: Kek,
     T: Clock,
 {
-    /// Runs the verify stage for a claimed extent: every backbone that
-    /// counts, one after the other in this job, then the decision once
-    /// each has a recorded result.
-    ///
-    /// A job that stops part way (no slot on the next backbone, a broken
-    /// connection) leaves the row at the first backbone without a
-    /// result, so the next job does not read the ones before it again:
-    /// the resume point goes with the write that gives the lease back.
     pub async fn verify_stage(&self, lease: &Lease, job: &JobExtent) -> JobOutcome {
         let mut reached = None;
         match self.verify_extent(lease, job, &mut reached).await {
@@ -504,9 +436,6 @@ where
         }
     }
 
-    /// Runs the release stage for a claimed extent: ask every backbone
-    /// that counts for every article now (`STAT`), require the full check
-    /// on record from verify, then mark the safety copy evictable.
     pub async fn release_stage(&self, lease: &Lease, job: &JobExtent) -> JobOutcome {
         match self.release_extent(lease, job).await {
             Ok(()) => JobOutcome::Ack,
@@ -514,12 +443,6 @@ where
         }
     }
 
-    /// The posted plan, or a failure if the extent is not fully posted.
-    ///
-    /// The parity articles of its addendum follow the data articles. An
-    /// addendum that cannot be read, or that is not the one the job's
-    /// row counts (`JobExtent::parity_count`), is a failure: the extent
-    /// is neither verified nor released without its parity.
     async fn posted_plan(&self, job: &JobExtent) -> Staged<Posted> {
         let extent = &job.extent;
         let stored = self.catalog.stored_plan(&extent.id).await?;
@@ -560,17 +483,11 @@ where
             .plus_secs(self.cfg.safety_min_age_secs)
     }
 
-    /// What the light check asks for `extent`; `None` under
-    /// `VERIFY_MODE=body`. `labels` are the backbones that count.
     async fn light(&self, extent: &ExtentRow, labels: &[String]) -> Staged<Option<Light>> {
         if self.cfg.verify.mode != VerifyMode::Light {
             return Ok(None);
         }
         let (_, kek) = self.kek.active();
-        // Every escalation that had not ended when the extent was
-        // stored, not only those that run now: an extent that waited
-        // through one (a backlog, a release that came late) is read in
-        // full all the same.
         let raised = self.catalog.verify_escalations(extent.created_at).await?;
         let escalated = raised
             .into_iter()
@@ -584,16 +501,11 @@ where
         }))
     }
 
-    /// Whether a group of providers has a size command at all.
     fn has_size_command(&self, providers: &[&ProviderConfig]) -> bool {
         let known = |p: &&ProviderConfig| self.cfg.verify.size_command(&p.id).is_some();
         providers.iter().any(known)
     }
 
-    /// The kind a pass that was asked for as `asked` is recorded as. A
-    /// size pass is one only if every article that is there had a size:
-    /// one that fits, or one that does not (then the result is
-    /// `corrupt`). Without a size it is the `STAT` pass it was.
     fn recorded_kind(asked: VerifyKind, tally: &ReadTally) -> VerifyKind {
         match asked {
             VerifyKind::Size if tally.corrupt.is_empty() => {
@@ -606,12 +518,6 @@ where
         }
     }
 
-    /// Checks every article on one backbone, with `BODY` and the payload
-    /// hash, with the provider's size command, or with `STAT` (`kind`),
-    /// through its first provider in pool order with a free slot. A
-    /// provider without a size command answers a size pass with `STAT`. Providers that still retain the
-    /// oldest article are preferred; when none does, the others answer,
-    /// because a result needs a read.
     async fn read_backbone<'p>(
         &self,
         lease: &Lease,
@@ -623,11 +529,6 @@ where
             .await
     }
 
-    /// [`Self::read_backbone`]; without `wait` a backbone with no free
-    /// slot ends at once with [`Stop::NoPermit`] instead of waiting for
-    /// one. With `deferred` the health of each session is put there
-    /// instead of being reported: the caller reports it only if it takes
-    /// the read ([`report_deferred`]).
     async fn read_backbone_or_wait<'p>(
         &self,
         lease: &Lease,
@@ -651,12 +552,8 @@ where
         }
         let mut waited = false;
         loop {
-            // The pool as it is now: a wait may have outlasted a cooldown,
-            // or seen one begin.
             let at = self.clock.now();
             let pool = match Pool::load(&self.catalog, &self.cfg.providers, at).await {
-                // A later ask that cannot read the pool ends the wait as
-                // a put-off: the attempt of the claim is handed back.
                 Err(_) if waited => return Err(Stop::NoPermit),
                 pool => pool?,
             };
@@ -695,8 +592,6 @@ where
                     VerifyKind::Body | VerifyKind::Sampled => {
                         read_articles(&mut session, Some(lease), &rows, |_, _| {}).await
                     }
-                    // Under the light check the articles of an extent are
-                    // asked for together; under `body` one by one, as before.
                     VerifyKind::Stat if together => {
                         ask_articles_together(&mut session, Some(lease), &rows, None).await
                     }
@@ -714,8 +609,6 @@ where
                     None => session.close().await,
                 }
                 match tally {
-                    // The provider refused the account: the next one of the
-                    // backbone is asked.
                     Err(Stop::Refused) => refused = true,
                     tally => return Ok((provider, tally?)),
                 }
@@ -726,10 +619,6 @@ where
             if !wait {
                 return Err(Stop::NoPermit);
             }
-            // No slot on this backbone. It is waited for under the claim
-            // for a bounded time ([`crate::jobs::SLOT_WAIT_MS`]): the
-            // row is not given back and delivered again for a slot
-            // that comes free in seconds.
             if !self.slot_wait(lease, asked).await {
                 return Err(Stop::NoPermit);
             }
@@ -737,10 +626,6 @@ where
         }
     }
 
-    /// Records one result under the claim of `lease`. `true` with the
-    /// row: it is on record as written. `false`: a row of the backbone at
-    /// the same millisecond stays in its place ([`VerifyRecord::Kept`]),
-    /// so this result is evidence of nothing.
     async fn record(
         &self,
         lease: &Lease,
@@ -779,8 +664,6 @@ where
         }
     }
 
-    /// Ends a verify round that did not pass: the next one reads every
-    /// backbone again, from the first.
     async fn round_failed(&self, lease: &Lease, class: FailClass) -> Staged<()> {
         if lease.cursor != 0 {
             self.cursor(lease, 0).await?;
@@ -832,8 +715,6 @@ where
             return;
         };
         let latest = wakes.iter().map(|(_, due)| *due).max().expect("nonempty");
-        // Never delay the earlier verify checks by more than ten seconds
-        // for a shared delivery. Slow posts keep their individual wakes.
         if wakes.len() == 1 || wakes.iter().any(|(_, due)| due.plus_secs(10) < latest) {
             for (lease, due) in wakes {
                 self.notify_at(&lease, OutboxStage::Verify, due).await;
@@ -853,8 +734,6 @@ where
         };
         let delay = self.delay_until(latest).min(MAX_QUEUE_DELAY_SECS);
         if self.jobs.send(&job, delay).await.is_err() {
-            // Each row has its own send mark. A refused shared wake
-            // must hand every one back separately with its original due.
             for (lease, due) in wakes {
                 let job = Job::Extent {
                     v: JOB_VERSION,
@@ -907,18 +786,6 @@ where
         }
     }
 
-    /// A backbone lacks articles. `Some` = the wait before it is read
-    /// again; `None` = record the result now. `cursor` is the resume
-    /// point of that backbone in this job: the row's own for the
-    /// backbone the job started at, without retries for a later one.
-    /// What is stored here names the backbone and its retries both.
-    ///
-    /// Until the propagation grace is over the articles may still arrive
-    /// on their own, so the backbone is only read again. Once it is over
-    /// they are posted straight to a provider of this backbone, once per
-    /// round, and read again; what that read finds is recorded. A parity
-    /// article is posted from its shard, computed again from the safety
-    /// copy and checked against the addendum.
     async fn missing_wait(
         &self,
         lease: &Lease,
@@ -966,31 +833,11 @@ where
             return Ok(None);
         };
         self.cursor(lease, cursor + 1).await?;
-        // Never past the end of the grace: the repost is due then.
         let left = grace_ends.map(|ends| (ends.0 - now.0).saturating_add(999).div_euclid(1000));
         let left = left.map_or(u32::MAX, |secs| u32::try_from(secs).unwrap_or(u32::MAX));
         Ok(Some(wait.min(left.max(1))))
     }
 
-    /// A full read under the light check failed on `backbone`: decides
-    /// whether the provider answered for bytes it does not serve, and if
-    /// so raises the sample to every extent there for a while.
-    ///
-    /// A corrupt article is that at once. A missing one is that only if
-    /// the same provider (`providers`) says with `STAT` that it has it
-    /// and then still does not serve it: an article that is simply not
-    /// there is found by every check, the light one too, and one that
-    /// arrived between the read and the `STAT` is read the second time.
-    /// What that second read finds is the word on those articles, and
-    /// `tally` is brought up to it: one it read and checked is no longer
-    /// missing, one it found with other bytes is corrupt.
-    ///
-    /// An extent raises a backbone once for a plan
-    /// ([`Catalog::verify_raised`]): its bytes are as bad on a retry as
-    /// they were, and what another extent finds there is what is news.
-    /// That is stored with the escalation and nowhere else, so a raise
-    /// that was not stored is made by the next job that fails the read,
-    /// whatever the record of the reads says by then.
     async fn sample_failed(
         &self,
         lease: &Lease,
@@ -1016,7 +863,6 @@ where
             let (_, stat) = self
                 .read_backbone(lease, &gone, providers, VerifyKind::Stat)
                 .await?;
-            // Those the provider says it has, read once more.
             let listed: Vec<ArticleRow> = gone
                 .into_iter()
                 .filter(|a| !stat.missing.contains(&a.idx))
@@ -1064,11 +910,6 @@ where
         Ok(())
     }
 
-    /// Whether the last check of the bytes of `backbone` for the current
-    /// plan is on record as a failure: a full read, or a size that did
-    /// not fit ([`Catalog::body_checks`]). A full read that was not one
-    /// of all `total` articles of the plan is a failure too (one from
-    /// before parity read the data alone).
     async fn full_read_failed(
         &self,
         extent: &ExtentRow,
@@ -1081,12 +922,6 @@ where
         }))
     }
 
-    /// Whether a backbone the light check does not name for `extent` is
-    /// read in full all the same: the release needs a full check, none
-    /// is on record for the current plan, and every backbone that was
-    /// named has failed its own. Without this an extent whose named
-    /// backbone lacks it would wait for that backbone for good, however
-    /// many others hold it.
     async fn full_read_owed(
         &self,
         extent: &ExtentRow,
@@ -1106,12 +941,6 @@ where
         Ok(named.all(|(_, name)| failed(name)))
     }
 
-    /// How the backbone `name` at `index` is checked in this round.
-    ///
-    /// `BODY` until a backbone before this one has passed it, and `BODY`
-    /// again on a backbone whose last full read failed: the release takes
-    /// no `STAT` answer from it until it has passed one, so `STAT` here
-    /// would send the extent round for ever.
     #[allow(clippy::too_many_arguments)]
     async fn backbone_kind(
         &self,
@@ -1137,9 +966,6 @@ where
             }
             return Ok(VerifyKind::Body);
         };
-        // The light check: a full read only where the last check of the
-        // bytes failed, where the backbone is under full reads, and for
-        // the sample; the size or `STAT` else.
         Ok(
             if self.full_read_failed(extent, name, plan.total()).await? {
                 VerifyKind::Body
@@ -1155,19 +981,6 @@ where
         )
     }
 
-    /// The reads of a round asked of every backbone at once
-    /// (`VERIFY_OVERLAP`), each with its kind and the time before the
-    /// first question; empty when the round reads one backbone after the
-    /// other.
-    ///
-    /// Only a `light` round that needs no full read and starts at the
-    /// first backbone is overlapped, when every later backbone has a
-    /// healthy provider with a free slot. There the kind of each backbone
-    /// depends on nothing an earlier backbone of the round records: a
-    /// full read is asked for only when one failed before, and then the
-    /// round runs in order. A read whose answer the round does not reach
-    /// (an earlier backbone stopped it) is not recorded, as if it had not
-    /// been made.
     async fn overlapped_reads<'p>(
         &self,
         lease: &Lease,
@@ -1185,9 +998,6 @@ where
         let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
         let mut kinds = Vec::with_capacity(groups.len());
         for (index, (name, providers)) in groups.iter().enumerate() {
-            // A catalogue error here runs the round in order, which asks
-            // for this backbone's kind only once the ones before it are
-            // on record.
             let kind = self
                 .backbone_kind(extent, plan, &labels, index, name, providers, Some(light))
                 .await;
@@ -1196,11 +1006,6 @@ where
                 _ => return Vec::new(),
             }
         }
-        // A backbone after the first is asked ahead of the round only
-        // where that asks nothing of a provider the round in order would
-        // not: no strike or cooldown that a failure of the read would
-        // add to, and a slot free now, so that the first backbone's
-        // answer is not kept waiting for one.
         let now = self.clock.now();
         let Ok(pool) = Pool::load(&self.catalog, &self.cfg.providers, now).await else {
             return Vec::new();
@@ -1214,9 +1019,6 @@ where
         let began = self.clock.now();
         let wanted = u32::try_from(kinds.len()).unwrap_or(u32::MAX);
         crate::trace::job_note(|t| t.wanted = t.wanted.max(wanted));
-        // The health of a later backbone's sessions is reported only when
-        // the round in order takes its read: a read the round does not
-        // reach leaves no strike, as if it had not been made.
         let deferred: Vec<RefCell<Vec<(&'p str, Health)>>> =
             groups.iter().map(|_| RefCell::new(Vec::new())).collect();
         let reads = groups
@@ -1224,8 +1026,6 @@ where
             .zip(&kinds)
             .enumerate()
             .map(|(index, ((_, providers), kind))| {
-                // Only the first backbone waits for a slot: the round in
-                // order reads one that had none when it gets there.
                 let later = (index > 0).then(|| &deferred[index]);
                 self.read_backbone_or_wait(lease, &plan.rows, providers, *kind, index == 0, later)
             });
@@ -1245,17 +1045,12 @@ where
             .collect()
     }
 
-    /// Reports the health a read of [`Self::overlapped_reads`] put off.
     async fn report_deferred(&self, health: Vec<(&str, Health)>) {
         for (id, health) in health {
             report_health(&self.catalog, &self.clock, id, health).await;
         }
     }
 
-    /// `reached` is the resume point the job has got to and the row does
-    /// not say yet: `Some` once a backbone has its result and until a
-    /// write stores a resume point or the reads are over. The caller
-    /// stores it when the job stops ([`settle_at`]).
     async fn verify_extent(
         &self,
         lease: &Lease,
@@ -1269,29 +1064,17 @@ where
         let first = (lease.cursor / CURSOR_STEPS) as usize;
         let light = self.light(extent, &labels).await?;
         let need_full = light.as_ref().is_none_or(Light::need_full);
-        // What this job records, under its own claim: the checks a
-        // release by this job may take as presence. Each with the time
-        // before its first question to the provider: a check counts as
-        // made after the minimum age only if all of it was.
         let mut seen: Vec<(UnixMs, VerificationRow)> = Vec::new();
-        // Under `VERIFY_OVERLAP` every backbone of a round that asks only
-        // for presence or size is asked at once, and the answers are taken
-        // below in backbone order, as if they had come one after the other.
         let mut overlapped = self
             .overlapped_reads(lease, extent, &plan, &groups, first, light.as_ref())
             .await
             .into_iter();
 
         for (index, (name, providers)) in groups.iter().enumerate().skip(first) {
-            // The retries used count for the backbone the row names;
-            // a later one starts without.
             let cursor = match index == first {
                 true => lease.cursor,
                 false => index as u32 * CURSOR_STEPS,
             };
-            // A later read that found no slot is read again here, in
-            // order; its own health stays unreported, as the read was
-            // not taken.
             let ahead = overlapped
                 .next()
                 .filter(|o| index == first || !matches!(o.read, Err(Stop::NoPermit)));
@@ -1317,23 +1100,15 @@ where
                     (kind, began, read)
                 }
             };
-            // Under the light check a full read that fails may raise the
-            // backbone to full reads, once for this extent and plan
-            // ([`Self::sample_failed`]).
             let watched = light.is_some() && kind.is_full();
             let mut asked = false;
             let (provider, mut tally) = read?;
             if watched && result_of(&tally) == VerifyResult::Missing {
-                // Before the waits for a missing article, which may take
-                // hours: a provider that says with `STAT` it has what it
-                // does not serve is answering for other extents all that
-                // time. An article this reads after all is not missing.
                 self.sample_failed(lease, extent, &plan.rows, &[provider], name, &mut tally)
                     .await?;
                 asked = true;
             }
             if result_of(&tally) == VerifyResult::Missing {
-                // What this stores is the resume point of this backbone.
                 let stored = reached.take();
                 let wait = self
                     .missing_wait(lease, extent, &plan, name, &tally.missing, cursor)
@@ -1341,14 +1116,11 @@ where
                 let wait = match wait {
                     Ok(wait) => wait,
                     Err(stop) => {
-                        // Nothing may have been stored: the job still
-                        // has to say where it got to.
                         *reached = stored;
                         return Err(stop);
                     }
                 };
                 if let Some(wait) = wait {
-                    // Not recorded yet: read this backbone again later.
                     return Err(Stop::Fail(FailClass::MissingPending, Some(wait)));
                 }
                 *reached = stored;
@@ -1357,49 +1129,23 @@ where
             let (row, stored) = self
                 .record(lease, extent, provider, &tally, kind, plan.total())
                 .await?;
-            // A check that is not on record as made is no check of this
-            // job for the release: that backbone is asked again.
             if stored {
                 seen.push((began, row.clone()));
             }
             if watched && !asked && row.result != VerifyResult::Ok {
-                // Recorded first: the failure stands whatever comes of
-                // this. A raise that is not stored is made by the next
-                // job that fails this read.
                 // Asked of the provider that failed the read: another
                 // provider of the backbone may answer differently.
-                // A backbone read in place of a named one is raised like
-                // any other: the rows do not say which articles failed,
-                // so bytes that were bad when posted cannot be told from
-                // damage of its own.
                 self.sample_failed(lease, extent, &plan.rows, &[provider], name, &mut tally)
                     .await?;
             }
-            // The next backbone is read by this job, under the same
-            // claim. Its resume point is stored only if the job stops
-            // before the round is over.
             *reached = Some((index as u32 + 1) * CURSOR_STEPS);
         }
-        // The reads are over: a stop from here on stores no resume
-        // point. A job that comes back finds the row where its claim
-        // found it and reads again from there.
         *reached = None;
 
-        // Every backbone has a recorded result for this round. The next
-        // round starts at the first backbone: a move to another stage
-        // resets the resume point itself ([`Catalog::advance`]), a round
-        // that fails resets it first ([`Self::round_failed`]).
-        // Results for backbones that are no longer configured, or that do
-        // not count toward a release, are not looked at.
         let mut status = self.catalog.backbone_status(&extent.id).await?;
         status.retain(|s| labels.contains(&label(&s.backbone)));
         let full_now = status.iter().any(|s| s.counts && s.kind.is_full());
         if light.is_some() && need_full && !full_now {
-            // Under the light check a backbone that was read in full
-            // before is asked for presence in a later round, and that
-            // row is its latest. The full read on record still stands,
-            // as it does for the release: a pass now on a backbone with
-            // a complete full read of this plan is the full check.
             let checks = self.catalog.body_checks(&extent.id).await?;
             let read = |s: &BackboneStatus| {
                 let on = |b: &&BackboneStatus| label(&b.backbone) == label(&s.backbone);
@@ -1418,16 +1164,9 @@ where
             .map(|s| (s.backbone.as_str(), s.kind));
         let now = self.clock.now();
         if release_rule(passes, &labels, self.cfg.required_backbones, need_full) {
-            // Read again: a repost by this job stamped its articles after
-            // the plan was loaded. This includes the parity articles.
             let plan = self.posted_plan(job).await?;
             let ready = self.min_age_over(extent, &plan.rows);
             if ready <= now && self.releases_at_verify(job) {
-                // The minimum age is over, so the checks this job has
-                // just made are the presence a release asks for. A check
-                // that began before it was over is not, whenever it
-                // ended: some of its answers may be from before. That
-                // backbone is asked again.
                 let seen: Vec<VerificationRow> = seen
                     .into_iter()
                     .filter(|(began, _)| *began >= ready)
@@ -1438,8 +1177,6 @@ where
             return self.to_release(lease, ready.max(now)).await;
         }
         if groups.is_empty() {
-            // No backbone counts toward a release: nothing was checked
-            // and nothing can be. The safety copy stays held.
             return self.advance(lease, OutboxStage::Done, now).await;
         }
         let failed = |r| status.iter().any(|s| s.result == r);
@@ -1450,11 +1187,8 @@ where
             return self.round_failed(lease, FailClass::MissingPending).await;
         }
         if need_full && !status.iter().any(|s| s.kind.is_full()) {
-            // Passes, but none of them the full check: read again.
             return self.round_failed(lease, FailClass::Internal).await;
         }
-        // Every backbone that counts holds the extent, but there are fewer
-        // of them than a release needs: the safety copy stays held.
         self.advance(lease, OutboxStage::Done, now).await
     }
 
@@ -1462,7 +1196,6 @@ where
         let extent = &job.extent;
         let now = self.clock.now();
         if job.generation_state == GenerationState::Deleted {
-            // Garbage collection owns a deleted generation's blobs.
             return self.advance(lease, OutboxStage::Cancelled, now).await;
         }
         let required = self.cfg.required_backbones;
@@ -1484,16 +1217,9 @@ where
                 return self.advance(lease, OutboxStage::Done, now).await;
             }
         }
-        // One backbone is never enough outside development.
         if required == 0 || !(required >= 2 || self.cfg.is_dev()) {
             return self.advance(lease, OutboxStage::Done, now).await;
         }
-        // Too few backbones count toward a release: nothing is released
-        // and nothing is read for it. The safety copy stays held and the
-        // row stays in this stage, looked at again later without an
-        // attempt spent. Parked as `done` it would stay there for good:
-        // its earlier passes still count, so the re-drive of the
-        // dispatcher would never pick it up once the list is put right.
         if self.cfg.release_paused().is_some() {
             if !self
                 .catalog
@@ -1504,7 +1230,6 @@ where
             }
             return Ok(());
         }
-        // The plan first: the minimum age counts from its newest post.
         let plan = self.posted_plan(job).await?;
         let ready = self.min_age_over(extent, &plan.rows);
         if now < ready {
@@ -1516,13 +1241,6 @@ where
         self.release_checked(lease, extent, &plan, now, &[]).await
     }
 
-    /// Whether a verify job whose round passed releases the extent
-    /// itself ([`Self::release_checked`]) once the minimum age is over:
-    /// only with `RELEASE_AT_VERIFY` on, and only where a release job
-    /// would get as far as its checks. Everything else is left to the
-    /// release stage, which answers it as before: a deleted generation,
-    /// a count of required backbones that releases nothing, a release
-    /// that is paused.
     fn releases_at_verify(&self, job: &JobExtent) -> bool {
         let required = self.cfg.required_backbones;
         self.cfg.release_at_verify
@@ -1532,20 +1250,6 @@ where
             && self.cfg.release_paused().is_none()
     }
 
-    /// The release of an extent whose minimum age is over, by the job
-    /// that holds `lease`: a release job, or the verify job whose round
-    /// has just passed (`RELEASE_AT_VERIFY`).
-    ///
-    /// `seen` are the checks this job has already made and recorded
-    /// under its claim, none begun before the minimum age was over: the
-    /// rows of a verify round, none for a release job. A backbone with a row
-    /// among them is not asked again, and counts only if that row is a
-    /// complete pass. Every other backbone that counts is asked now with
-    /// `STAT`. So the presence a release rests on is always asked in the
-    /// job that releases, once, and the guard of the catalogue counts
-    /// only rows recorded under this claim, whoever calls. A release job
-    /// marks the copy and then finishes; a verify job does both in one
-    /// write.
     async fn release_checked(
         &self,
         lease: &Lease,
@@ -1557,45 +1261,27 @@ where
         let required = self.cfg.required_backbones;
         let groups = release_backbones(&self.cfg.providers);
         let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
-        // The full check is not repeated here: it is taken from the
-        // record, a complete `BODY` pass of the current plan on a
-        // backbone that counts. A plan without one was never read in
-        // full (or its pass was cancelled since): back to verify, which
-        // reads it, and nothing is asked of a provider here.
         let mut checks = self.catalog.body_checks(&extent.id).await?;
         checks.retain(|b| b.plan_rev == extent.plan_rev && labels.contains(&label(&b.backbone)));
-        // A backbone whose last full read failed holds no copy, whatever
-        // it answers to `STAT`, until verify reads it in full again.
         let (full, failed): (Vec<_>, Vec<_>) = checks.into_iter().partition(|b| b.counts);
         let mut failed: Vec<String> = failed
             .iter()
             .filter(|b| read_failed(b, plan.total()))
             .map(|b| label(&b.backbone))
             .collect();
-        // The light check asks for the full check only for the sample
-        // and while a backbone is under full reads; `body` always does.
         let light = self.light(extent, &labels).await?;
         let need_full = light.as_ref().is_none_or(Light::need_full);
         if need_full && full.is_empty() {
             return self.back_to_verify(lease, now, 0).await;
         }
-        // A backbone under full reads holds a copy only with its own
-        // full check on record.
         for name in light.iter().flat_map(|l| &l.escalated) {
             let read = full.iter().any(|b| label(&b.backbone) == *name);
             if !read && !failed.contains(name) {
                 failed.push(name.clone());
             }
         }
-        // What verify recorded last for each backbone, for the evidence:
-        // read before this job's own rows hide it.
         let mut verified = self.catalog.backbone_status(&extent.id).await?;
         if light.is_some() {
-            // Under the light check a backbone holds a copy only if
-            // verify's last word on it was a complete pass: an answer to
-            // `STAT` here does not stand in for a size check that failed
-            // or was never made (a backbone that lacked the extent at
-            // verify and has it now).
             for name in &labels {
                 let passed = verified
                     .iter()
@@ -1605,9 +1291,6 @@ where
                 }
             }
         }
-        // A check this job made already (`seen`) stands for its backbone
-        // only as the complete pass the catalogue has as its last word
-        // there, of the current plan, on a backbone that holds a copy.
         let passed = |row: &VerificationRow| {
             row.result == VerifyResult::Ok
                 && row.plan_rev == extent.plan_rev
@@ -1618,10 +1301,6 @@ where
                         && s.verified_at == row.verified_at
                 })
         };
-        // Presence: only what this job finds counts. Every backbone that
-        // counts and that it has not asked yet is asked now with `STAT`,
-        // and no `BODY` is read: one that lacks the extent does not hold
-        // the release up while enough others pass.
         let mut read = Vec::new();
         let mut taken: Vec<VerificationRow> = Vec::new();
         let mut lacking = false;
@@ -1639,9 +1318,6 @@ where
             };
             match asked.await {
                 Ok(asked) => read.push(asked),
-                // When an extra question cannot finish, let the release
-                // stage retry it. A verify retry would repeat the round
-                // that has already passed and record its checks again.
                 Err(Stop::NoPermit | Stop::Refused | Stop::Fail(FailClass::NntpError, _))
                     if lease.stage == OutboxStage::Verify =>
                 {
@@ -1656,8 +1332,6 @@ where
         verified.retain(|s| {
             s.counts && s.kind == VerifyKind::Size && labels.contains(&label(&s.backbone))
         });
-        // A backbone is the full check only if it was read in full on
-        // record and still answers for every article now.
         let read_in_full = |backbone: &str| {
             let name = label(backbone);
             full.iter().any(|b| label(&b.backbone) == name)
@@ -1676,18 +1350,10 @@ where
         if !release_rule(passes, &labels, required, need_full) {
             if read.iter().all(holds) && !lacking {
                 return match lease.stage {
-                    // The next verify round reads every backbone again.
                     OutboxStage::Verify => self.round_failed(lease, FailClass::Internal).await,
                     _ => Err(Stop::Fail(FailClass::Internal, Some(REVERIFY_SECS))),
                 };
             }
-            // An article is missing where it has to be, or a backbone
-            // that is needed was last read in full and failed. Nothing is
-            // recorded: back to verify, which owns the retry waits, the
-            // repost, the record, and the next full read. It starts
-            // after the usual wait before a verify, so a provider that
-            // answers `STAT` wrongly cannot make the two stages take
-            // turns without a pause, one full read each time.
             let wait = self.cfg.verify_delay_secs.max(1);
             return self.back_to_verify(lease, now, wait).await;
         }
@@ -1695,11 +1361,6 @@ where
         for (provider, tally) in &read {
             let held = failed.contains(&label(&provider.backbone));
             if light.is_some() && held && result_of(tally) == VerifyResult::Ok {
-                // Under the light check the last row of a backbone is
-                // what verify found there. A `STAT` pass of this job on a
-                // backbone verify did not pass would hide that, and a
-                // release that is tried again would count it. A failure
-                // is recorded: it counts for nothing and cancels nothing.
                 continue;
             }
             let (row, stored) = self
@@ -1713,23 +1374,13 @@ where
                 )
                 .await?;
             if !stored {
-                // A row of this backbone at the same millisecond stays,
-                // so this answer is not on record and the guard would
-                // count that row in its place: a check of this job that
-                // began before the minimum age was over, or one of an
-                // earlier claim. Nothing is released on it. The release
-                // stage asks again, from a later millisecond.
                 return self.to_release(lease, row.verified_at.plus_ms(1)).await;
             }
             if row.result == VerifyResult::Ok && !failed.contains(&label(&row.backbone)) {
                 rows.push(row);
             }
         }
-        // The passes this job recorded before, as a verify round.
         rows.extend(taken);
-        // The evidence: this job's passes, then the full checks on record
-        // of the backbones among them. A row is named once: a check of
-        // this job that is also the one on record is among its passes.
         let named = |b: &BackboneStatus| {
             let name = label(&b.backbone);
             let own = |r: &&VerificationRow| r.backbone == name;
@@ -1740,8 +1391,6 @@ where
                     .any(|r| r.verified_at == b.verified_at && r.kind == b.kind)
         };
         let on_record = full.iter().filter(|b| named(b));
-        // Then the size passes verify recorded on those backbones, each
-        // with the command its provider was asked with.
         let on_record = on_record.chain(verified.iter().filter(|s| named(s)));
         let on_record = on_record.map(|b| Evidence {
             backbone: &b.backbone,
@@ -1779,10 +1428,6 @@ where
             serde_json::to_string(&evidence).map_err(|_| Stop::fail(FailClass::Internal))?;
         let at = self.clock.now();
         if lease.stage == OutboxStage::Verify {
-            // The verify job that releases: the same guard, over its
-            // own claim, and the last step with it in one batch. A job
-            // that dies here has released or has not, and no copy is
-            // left `releasing` under a row in `verify`.
             let light = light.as_ref().map(|_| need_full);
             let released = self
                 .catalog
@@ -1790,7 +1435,6 @@ where
                 .await?;
             return match released {
                 Guard::Applied(()) => Ok(()),
-                // As below: the job comes back and reads again.
                 Guard::Lost => Err(Stop::fail(FailClass::Internal)),
             };
         }
@@ -1809,24 +1453,15 @@ where
         crate::trace::job_note(|t| t.advance_ms += crate::trace::elapsed(at, self.clock.now()));
         match begun? {
             Guard::Applied(()) => self.finish_release(lease, extent).await,
-            // The lease is gone or a newer result cancelled a pass. If the
-            // lease still holds, the job comes back and reads again.
             Guard::Lost => Err(Stop::fail(FailClass::Internal)),
         }
     }
 
-    /// The row of a verify round that passed goes to the release stage,
-    /// due at `due`.
     async fn to_release(&self, lease: &Lease, due: UnixMs) -> Staged<()> {
         self.advance_notify(lease, OutboxStage::Release, due).await
     }
 
-    /// Sends a release that cannot go through back to the start of verify,
-    /// due in `wait_secs` and without an attempt spent. For a verify job
-    /// that is its own stage: the row starts it again, from the first
-    /// backbone.
     async fn back_to_verify(&self, lease: &Lease, now: UnixMs, wait_secs: u32) -> Staged<()> {
-        // The move resets the resume point itself ([`Catalog::advance`]).
         let due = now.plus_secs(wait_secs);
         self.advance_notify(lease, OutboxStage::Verify, due).await
     }

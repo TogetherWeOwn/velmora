@@ -801,8 +801,8 @@ fails the job before the deploy). Step 2 in production:
 5. Run the job `deploy (production)` of that push run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
    same commit with the toolchain of that day, which is not the bundle
-   that serves. The rerun smokes the archived release on staging before
-   touching production. (`workflow_dispatch` does not deploy.)
+   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   tip of `main` from a fresh build.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,
    and the deploy message carries the same commit as the version that
@@ -1126,8 +1126,8 @@ layout](#record-layout): first check the other variables read by the deploy
 config generator (including the `VELMORA_*` variables) against the serving
 version with `wrangler versions view <id> --json`. Use the next normal
 `main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
-push run while its bundle artifact is still available. `workflow_dispatch`
-does not deploy. Read the `management entry in the generated config:` log
+push run while its bundle artifact is still available, or run
+`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 
@@ -3149,15 +3149,7 @@ and some usage could be missing. If metering is interrupted or the Worker is
 rolled back across this change, hold billing for the affected interval
 until it has been reconciled.
 
-## S3 release staging
-
-The main push workflow packages the Worker entry module and Wasm once.
-The production job checks their SHA-256 manifest, deploys those modules
-to a per-attempt workers.dev staging Worker, and expects an unsigned
-root GET to return 403 with the S3 `AccessDenied` code. After the smoke
-passes, the job deletes the staging Worker and checks the same module
-digest and main tip before starting production. Both deployments
-disable Wrangler bundling. The run summary records both digests.
+## S3 release and preview staging
 
 When a production health check reports a Worker exception with HTTP 200
 or 206, check Workers Analytics for `scriptThrewException` by Worker
@@ -3166,15 +3158,8 @@ body fails. Compare the failure signature before and after deployment,
 and compare the shipped-file digests and version settings with the
 rollback target before attributing the exception to the release.
 
-When the main push run fails a test job, `ci-ok` fails and the
-production job is skipped, so main is ahead of the live Worker. Before
-merging a code change, confirm that the commit on main has the same tree
-as the pull request head that passed CI, and find the failing test. If
-the failure is unrelated to the change, release main with a separate
-documentation-only pull request, so the deployed change can still be
-attributed to one release. Do not re-run the failed main run.
-
-The staging script uses the empty D1 database `velmora-release-stage`,
+The preview staging script (`tools/staging_smoke.py`, run by
+`preview.yml`) uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
 `velmora-release-stage-post` and `velmora-release-stage-verify`. Keep

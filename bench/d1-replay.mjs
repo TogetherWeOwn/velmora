@@ -1,24 +1,3 @@
-// d1-replay.mjs: runs the D1 trace of the local benchmark through the local
-// D1 runtime (workerd, via wrangler's getPlatformProxy) and sums D1's own
-// meta.rows_read and meta.rows_written by label and by statement.
-//
-//   node bench/d1-replay.mjs <trace.jsonl> <migrations dir> <work dir> <out.json>
-//
-// The replay works in a new directory it makes inside <work dir> and
-// removes at the end; nothing else in <work dir> is touched.
-//
-// NODE_DIR names a directory with wrangler installed (npm ci of
-// workers/s3-bridge/package.json); run-local.sh sets it up.
-//
-// The trace is the exact sequence of D1 calls of the native run, with their
-// parameters, after the same migrations. Replayed in order from the same
-// schema, every statement meets the same rows, so the figures are what D1
-// reports for that run. Each call is replayed as the Worker makes it: a
-// query with .all() (the Worker uses .raw(); same execution), a write with
-// .run(), a batch with db.batch() (one transaction). A call that failed in
-// the native run must fail here too, and the other way round: the number
-// of disagreements is reported and must be 0.
-
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -130,7 +109,6 @@ for await (const line of rl) {
 }
 await dispose();
 
-// The 8 statements that read the most, for each label.
 const topByLabel = {};
 for (const [label, stmts] of Object.entries(byLabelStatement)) {
   topByLabel[label] = Object.entries(stmts)

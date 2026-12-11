@@ -8,7 +8,6 @@ license = "MIT"
 repository = "https://github.com/TogetherWeOwn/velmora"
 publish = false
 
-# `cdylib`: the wasm that `run.mjs` times. `rlib`: the native smoke test.
 [lib]
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"

@@ -53,7 +53,6 @@ function decodeJson(part) {
   }
 }
 
-/** Parses the comma-separated allow list into lower-case emails. */
 export function parseEmails(list) {
   return String(list ?? "")
     .split(",")
@@ -61,14 +60,6 @@ export function parseEmails(list) {
     .filter(Boolean);
 }
 
-/**
- * @param {object} opts
- * @param {string} opts.teamDomain  e.g. `example.cloudflareaccess.com`
- * @param {string} opts.aud         the Access application's AUD tag
- * @param {string[]} opts.allowedEmails
- * @param {(url: string) => Promise<Response>} [opts.fetchCerts]
- * @param {() => number} [opts.now] milliseconds
- */
 export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCerts, now }) {
   const configured =
     typeof teamDomain === "string" &&
@@ -83,10 +74,9 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
   const clock = now ?? (() => Date.now());
   const allowed = new Set((allowedEmails ?? []).map((e) => String(e).toLowerCase()));
 
-  let keys = new Map(); // kid -> CryptoKey
+  let keys = new Map();
   let fetchedAt = -Infinity;
   let lastRefresh = -Infinity;
-  // When a refresh last actually failed (not merely was abandoned).
   let lastFailure = -Infinity;
 
   async function refresh() {
@@ -125,7 +115,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
     fetchedAt = clock();
   }
 
-  // One certs fetch at a time; concurrent requests wait for it.
   // A fetch started by a request that was then cancelled may never
   // settle; after INFLIGHT_MAX_MS it is no longer waited on.
   let inflight = null;
@@ -147,7 +136,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
     return inflight;
   }
 
-  // Each wait has its own bound, whoever started the fetch.
   function waitFor(p) {
     let timer;
     const limit = new Promise((_, reject) => {
@@ -159,7 +147,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
   async function keyFor(kid) {
     if (clock() - fetchedAt > CERTS_TTL_MS) {
       if (inflight && clock() - inflightAt <= INFLIGHT_MAX_MS) await waitFor(inflight);
-      // The last attempt failed, and recently: refuse without fetching again.
       else if (lastFailure > fetchedAt && clock() - lastFailure < REFRESH_MIN_INTERVAL_MS) deny("certs-unavailable");
       else await waitFor(refreshOnce());
     }
@@ -172,7 +159,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
     return key;
   }
 
-  /** Returns the verified claims, or throws `AccessDenied`. */
   return async function verify(token) {
     if (!configured) deny("not-configured");
     if (typeof token !== "string" || token.length === 0) deny("missing");

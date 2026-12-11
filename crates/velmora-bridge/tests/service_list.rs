@@ -1,5 +1,3 @@
-//! ListObjectsV2, ListObjects (V1) and ListBuckets over the SQL catalogue.
-
 mod service_support;
 
 use std::rc::Rc;
@@ -33,7 +31,6 @@ async fn list<N: NntpConnector + 'static>(
 fn page(resp: &Resp) -> Page {
     resp.expect(200);
     let text = resp.text();
-    // Common prefixes are the `<Prefix>` values after the request's own.
     let prefixes = text
         .split("<CommonPrefixes><Prefix>")
         .skip(1)
@@ -51,7 +48,6 @@ fn page(resp: &Resp) -> Page {
     }
 }
 
-/// Follows continuation tokens to the end and returns every page.
 async fn all_pages<N: NntpConnector + 'static>(
     rig: &Rig<N>,
     signer: &Signer,
@@ -99,7 +95,6 @@ async fn pages_follow_tokens_without_gaps_or_repeats() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let mut keys: Vec<String> = (0..25).map(|i| format!("key-{i:03}")).collect();
-    // Written out of order: the listing sorts.
     keys.reverse();
     put_all(&rig, &signer, &keys).await;
     keys.sort();
@@ -113,12 +108,10 @@ async fn pages_follow_tokens_without_gaps_or_repeats() {
     let listed: Vec<String> = pages.into_iter().flat_map(|p| p.keys).collect();
     assert_eq!(listed, keys);
 
-    // A page that ends exactly at the last key is not truncated.
     let pages = all_pages(&rig, &signer, &[("max-keys", "25")]).await;
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].keys, keys);
 
-    // Size and ETag come from the catalogue.
     let resp = list(&rig, &signer, BUCKET, &[("max-keys", "1")]).await;
     assert_eq!(resp.values("Size"), ["7"]);
     let etag = format!("&quot;{}&quot;", hex(&md5::compute(b"key-000").0));
@@ -138,7 +131,6 @@ async fn prefix_and_start_after_bound_the_listing() {
 
     let p = page(&list(&rig, &signer, BUCKET, &[("prefix", "a/")]).await);
     assert_eq!(p.keys, ["a/1", "a/2"]);
-    // LIKE wildcards in a prefix are literal.
     let p = page(&list(&rig, &signer, BUCKET, &[("prefix", "a%")]).await);
     assert_eq!(p.keys, ["a%/3"]);
     let p = page(&list(&rig, &signer, BUCKET, &[("prefix", "a_")]).await);
@@ -186,7 +178,6 @@ async fn delimiter_folds_common_prefixes() {
     assert_eq!(p.keys, ["a/1", "a/2"]);
     assert_eq!(p.prefixes, ["a/sub/"]);
 
-    // Paging counts a folded prefix once and never repeats it.
     for max in ["1", "2", "3"] {
         let pages = all_pages(&rig, &signer, &[("delimiter", "/"), ("max-keys", max)]).await;
         let max: usize = max.parse().unwrap();
@@ -208,7 +199,6 @@ async fn listings_larger_than_one_catalogue_batch() {
     put_all(&rig, &signer, &keys).await;
     keys.sort();
 
-    // Default page size, across catalogue batches.
     let pages = all_pages(&rig, &signer, &[]).await;
     assert_eq!(
         pages.iter().map(|p| p.keys.len()).collect::<Vec<_>>(),
@@ -217,8 +207,6 @@ async fn listings_larger_than_one_catalogue_batch() {
     let listed: Vec<String> = pages.into_iter().flat_map(|p| p.keys).collect();
     assert_eq!(listed, keys);
 
-    // A prefix wider than a batch folds to one entry and the keys after
-    // it are still found.
     let p = page(&list(&rig, &signer, BUCKET, &[("delimiter", "/")]).await);
     assert_eq!(p.prefixes, ["big/", "zz/"]);
     assert_eq!(p.keys.len(), 700);
@@ -255,12 +243,10 @@ async fn tokens_are_bound_to_their_listing() {
         q
     };
 
-    // The same listing continues.
     let q = with(&[("prefix", "p/"), ("max-keys", "2")]);
     let p = page(&list(&rig, &signer, BUCKET, &q).await);
     assert_eq!(p.keys, ["p/2", "p/3"]);
 
-    // Another prefix, another delimiter, another bucket.
     for extra in [
         vec![("prefix", "q/")],
         vec![],
@@ -274,7 +260,6 @@ async fn tokens_are_bound_to_their_listing() {
         .await
         .expect_error(400, "InvalidArgument");
 
-    // A forged or damaged token.
     let mut forged = token.clone().into_bytes();
     let last = forged.len() - 1;
     forged[last] = if forged[last] == b'A' { b'B' } else { b'A' };
@@ -347,7 +332,6 @@ async fn reserved_keys_are_listed_verbatim() {
     assert_eq!(unescaped, keys);
     assert!(p.keys.contains(&"amp&amp;lt&lt;gt&gt;.txt".to_string()));
 
-    // `//` is two delimiters, not one.
     let p = page(
         &list(
             &rig,
@@ -364,7 +348,6 @@ async fn reserved_keys_are_listed_verbatim() {
 async fn only_list_objects_v1_and_v2_are_served() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // No list-type is V1 (served; see `list_objects_v1_pages_by_marker`).
     rig.call(&signer, Method::Get, "/bkt-list", &[], &[], b"")
         .await
         .expect(200);
@@ -410,12 +393,10 @@ async fn list_buckets_shows_only_granted_buckets() {
     assert_eq!(resp.values("Name"), ["bkt-alpha", "bkt-zeta"]);
     assert!(!resp.text().contains("bkt-hidden"));
 
-    // A key with no grants sees an empty list, not an error.
     let resp = rig.call(&stranger, Method::Get, "/", &[], &[], b"").await;
     resp.expect(200);
     assert!(resp.values("Name").is_empty());
 
-    // Unknown and disabled keys are refused as S3 refuses an unknown key.
     let unknown = Signer::new("AKIDUNKNOWN000000000", secret());
     let disabled = rig
         .key("AKIDDISABLED00000000", secret(), KeyStatus::Disabled)
@@ -437,7 +418,6 @@ async fn list_objects_v1_pages_by_marker() {
         rig.put(&signer, BUCKET, k, k.as_bytes()).await.expect(200);
     }
 
-    // No delimiter: the client resumes after the last key.
     let mut got = Vec::new();
     let mut marker: Option<String> = None;
     for _ in 0..20 {
@@ -460,7 +440,6 @@ async fn list_objects_v1_pages_by_marker() {
     }
     assert_eq!(got, keys);
 
-    // Delimiter: NextMarker, and a common prefix appears once.
     let mut got = Vec::new();
     let mut marker: Option<String> = None;
     for _ in 0..20 {
@@ -491,8 +470,6 @@ async fn list_objects_v1_pages_by_marker() {
     }
     assert_eq!(got, ["a/", "b", "c/", "d e", "z"]);
 
-    // As at S3: a marker inside a group rolls the later members into the
-    // group again; only the group itself as marker skips it.
     for (marker, prefixes) in [("a/1", vec!["a/", "c/"]), ("a/", vec!["c/"])] {
         let resp = rig
             .call(
@@ -537,7 +514,6 @@ async fn list_objects_v1_needs_a_grant() {
     .expect(400);
 }
 
-/// restic (minio-go) lists with exactly this query.
 #[tokio::test(flavor = "current_thread")]
 async fn restic_listing_query_is_served() {
     let rig = rig_selected();
@@ -561,9 +537,6 @@ async fn restic_listing_query_is_served() {
     assert_eq!(resp.values("Key"), ["repo%2Fkeys%2Fk1"]);
 }
 
-/// Seeds `folders` sub-folders of `per` keys each straight into the
-/// catalogue: every key is a copy of the generation row and the live
-/// pointer of `template`, an object that was really put.
 fn seed_folders<N: NntpConnector + 'static>(
     rig: &Rig<N>,
     bucket: &Bucket,
@@ -611,14 +584,8 @@ fn seed_folders<N: NntpConnector + 'static>(
     });
 }
 
-/// The cost of opening a folder with 150 sub-folders (what rclone, a
-/// file browser and the console do): catalogue round trips, rows
-/// returned and SQLite VM steps for one delimiter page. Prints the
-/// numbers; the bounds keep the page from going back to a query per
-/// sub-folder.
 #[tokio::test(flavor = "current_thread")]
 async fn a_folder_of_150_subfolders_is_one_catalogue_query() {
-    // sqlite_only: measures SQLite VM and row counts.
     let rig = rig();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "template", b"abc")
@@ -641,8 +608,6 @@ async fn a_folder_of_150_subfolders_is_one_catalogue_query() {
     assert_eq!(p.prefixes.len(), 150);
     assert!(p.keys.is_empty() && !p.truncated);
 
-    // What authentication alone costs, to tell the listing's share: a
-    // HEAD reads its object in the same statement as its authority.
     sql.reset_read_stats();
     rig.head(&signer, BUCKET, "photos/none").await.expect(404);
     let auth = sql.read_stats();
@@ -654,15 +619,9 @@ async fn a_folder_of_150_subfolders_is_one_catalogue_query() {
     let listing = cost.queries - auth.queries;
     assert_eq!(listing, 1, "catalogue queries for the page itself");
     assert!(cost.rows < 200, "rows returned: {}", cost.rows);
-    // The work does not grow with the 30 000 keys under the sub-folders:
-    // walking them takes several VM steps a key.
     assert!(cost.vm_steps < 30_000, "vm steps: {}", cost.vm_steps);
 }
 
-/// What S3 lists for `keys` (sorted): one page of at most `max` entries
-/// after another, each a pair of keys and common prefixes. A group is
-/// one entry, at the place of its first key past `after`; `after` equal
-/// to a group skips that group.
 fn model(
     keys: &[String],
     prefix: &str,
@@ -708,11 +667,6 @@ fn model(
     pages
 }
 
-/// Every page of every listing equals the model: prefixes, multi-byte
-/// and multi-character delimiters, a start inside, at and past a group,
-/// and page sizes that end a page on a key, on a group and in the
-/// middle of one. The catalogue hands the service one row per group, so
-/// this is what holds that scan to the listing a full scan gives.
 #[tokio::test(flavor = "current_thread")]
 async fn every_page_matches_a_full_scan() {
     let rig = rig_selected();
@@ -786,7 +740,6 @@ async fn every_page_matches_a_full_scan() {
                     listings += 1;
                 }
 
-                // ListObjects (V1) reads the same range with `marker`.
                 let mut q = vec![("prefix", prefix)];
                 if !delimiter.is_empty() {
                     q.push(("delimiter", delimiter));
@@ -815,11 +768,8 @@ async fn every_page_matches_a_full_scan() {
     assert_eq!(listings, 7 * 9 * 10 * 4);
 }
 
-/// A page costs what it returns, not what its groups hold: one catalogue
-/// query per page whatever `max-keys` is, and rows in step with it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_reads_in_step_with_max_keys() {
-    // sqlite_only: measures SQLite VM and row counts.
     let rig = rig();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "template", b"abc")
@@ -829,7 +779,6 @@ async fn a_page_reads_in_step_with_max_keys() {
     let sql = &rig.bridge.catalog.sql;
 
     sql.reset_read_stats();
-    // A HEAD reads its object in the same statement as its authority.
     rig.head(&signer, BUCKET, "photos/none").await.expect(404);
     let auth = sql.read_stats().queries;
 
@@ -853,7 +802,6 @@ async fn a_page_reads_in_step_with_max_keys() {
             assert!(cost.rows <= max + 1 + 3, "max-keys {max}: {}", cost.rows);
             assert!(p.keys.is_empty());
             seen.extend(p.prefixes);
-            // A token is bound to its page size: start each size afresh.
             token = p.token;
         }
         if max == 1 {

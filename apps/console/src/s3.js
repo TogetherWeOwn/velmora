@@ -18,7 +18,6 @@ async function failure(res) {
   try {
     body = await res.text();
   } catch {
-    /* ignore */
   }
   let code = text(body, "Code");
   let message = text(body, "Message");
@@ -28,7 +27,6 @@ async function failure(res) {
       code = j.error;
       message = j.message;
     } catch {
-      /* not JSON */
     }
   }
   return new UpstreamError(res.status, code || `HTTP${res.status}`, message || "");
@@ -52,17 +50,6 @@ function assertPath(url, path) {
   if (new URL(url).pathname !== path) throw new UpstreamError(400, "InvalidKey", "The key does not map to a path.");
 }
 
-/**
- * @param {object} cfg
- * @param {{fetch: (req: Request) => Promise<Response>}} cfg.upstream service binding
- * @param {string} cfg.host       the S3 host velmora answers to
- * @param {string} cfg.region
- * @param {string} cfg.accessKeyId
- * @param {string} cfg.secretAccessKey
- * @param {string} cfg.adminToken
- * @param {() => number} [cfg.now]
- * @param {(len: number, body: ReadableStream) => ReadableStream} [cfg.fixedLength]
- */
 export function createClient(cfg) {
   const now = cfg.now ?? (() => Date.now());
 
@@ -125,7 +112,6 @@ export function createClient(cfg) {
     return res.status === 204 ? null : res.json();
   }
 
-  /** A stream body with a declared length, so velmora gets Content-Length. */
   function sized(stream, len) {
     return cfg.fixedLength ? cfg.fixedLength(len, stream) : stream;
   }
@@ -177,7 +163,6 @@ export function createClient(cfg) {
       };
     },
 
-    /** The raw upstream response, streamed; the caller maps it. */
     get(bucket, key, range) {
       const headers = range ? { range } : {};
       return send({ operation: "get", method: "GET", bucket, key, headers });

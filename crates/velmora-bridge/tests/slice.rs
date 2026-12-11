@@ -1,28 +1,3 @@
-//! Slice acceptance, natively: the same seven properties `e2e/slice.sh`
-//! proves through aws-cli under `wrangler dev`, here over the real
-//! [`Bridge`] with the SQLite catalogue, in-memory blob stores and a real
-//! NNTP client talking to the in-process fake server.
-//!
-//! 1. read-after-write (served from SAFETY);
-//! 2. HEAD, LIST (prefix, delimiter, continuation), the multipart ETag
-//!    shape and a key with reserved characters;
-//! 3. a range read across an extent boundary, plus the safety rules: a
-//!    conditional write is refused before anything is stored, and an
-//!    upload ID is bound to its bucket and key;
-//! 4. posting and verification reach `release`/`done` with a counting
-//!    backbone; the fake server's spool equals the catalogue's message-id
-//!    set, and no article carries plaintext or the object's name;
-//! 5. a cold read after evicting CACHE and SAFETY comes from NNTP and
-//!    refills the cache;
-//! 6. delete;
-//! 7. a lost queue notification is recovered by `Bridge::dispatch`.
-//!
-//! `permits_never_exceed_max_conns` checks that the fake's per-user
-//! connection cap (set to the provider's `max_conns`) is never exceeded
-//! while posts, verifies and a cold read overlap.
-//!
-//! Every failure names the step and shows the expected and actual value.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Debug, Display};
@@ -45,11 +20,6 @@ use velmora_bridge::testkit::{
 use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
-// ---------------------------------------------------------------------------
-// Fixed test values (none of them is a secret)
-// ---------------------------------------------------------------------------
-
-/// 2026-11-13T00:00:00Z.
 const T0: UnixMs = UnixMs(1_794_528_000_000);
 const S3_HOST: &str = "127.0.0.1:8798";
 const REGION: &str = "auto";
@@ -57,27 +27,18 @@ const GROUP: &str = "alt.binaries.test";
 const ADMIN_TOKEN: &str = "slice-test-admin-token-0123456789abcdef";
 const POSTER_USER: &str = "testuser";
 const POSTER_PASS: &str = "testpass";
-/// A second login for the test's own article audit, so it never counts
-/// against the poster's connection cap.
 const AUDIT_USER: &str = "auditor";
 const AUDIT_PASS: &str = "auditpass";
 const MAX_CONNS: u32 = 2;
 const MIB: usize = 1024 * 1024;
 /// S3's smallest non-final part.
 const PART: usize = 5 * MIB;
-/// Plaintext size of `a/big.bin`: parts of 5, 5 and 1 MiB (3 extents).
 const BIG_LEN: usize = 2 * PART + MIB;
-/// Cron period of the dispatcher (`*/5 * * * *`).
 const CRON_SECS: u32 = 300;
-/// Upper bound on pump rounds; a round runs every due job once.
 const MAX_ROUNDS: u32 = 400;
 
 type TestBridge =
     Bridge<SqlCatalog<RusqliteSql>, MemBlobStore, CountingConnector, FakeJobs, TestKek, FixedClock>;
-
-// ---------------------------------------------------------------------------
-// Failure reporting: step, what, expected, actual
-// ---------------------------------------------------------------------------
 
 #[track_caller]
 fn fail(step: &str, what: &str, expected: impl Display, actual: impl Display) -> ! {
@@ -106,7 +67,6 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Compares bodies without dumping them: lengths, digests, first difference.
 #[track_caller]
 fn expect_bytes(step: &str, what: &str, expected: &[u8], actual: &[u8]) {
     if expected == actual {
@@ -133,7 +93,6 @@ fn expect_bytes(step: &str, what: &str, expected: &[u8], actual: &[u8]) {
     );
 }
 
-/// Deterministic incompressible test bytes.
 fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 32);
     let mut block: [u8; 32] = sha256(&[seed; 1]);
@@ -144,10 +103,6 @@ fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     out.truncate(len);
     out
 }
-
-// ---------------------------------------------------------------------------
-// Counting NNTP connector over the real client
-// ---------------------------------------------------------------------------
 
 fn nntp_config(host: &str, port: u16, user: &str, pass: &str) -> NntpConfig {
     NntpConfig {
@@ -170,19 +125,16 @@ async fn dial(cfg: &NntpConfig) -> velmora::Result<NntpClient<NativeTlsTransport
     NntpClient::connect(transport, cfg).await
 }
 
-/// Session and command counters shared by the connector and its sessions.
 #[derive(Default)]
 struct NntpCounters {
     live: Cell<u32>,
     peak: Cell<u32>,
     connects: Cell<u32>,
-    /// Connects the server refused (a cap breach answers `502`).
     refused: Cell<u32>,
     posts: Cell<u32>,
     bodies: Cell<u32>,
 }
 
-/// Dials the provider in plaintext (the fake only) and counts sessions.
 #[derive(Default)]
 struct CountingConnector {
     n: Rc<NntpCounters>,
@@ -259,11 +211,6 @@ impl NntpConnector for CountingConnector {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SigV4 header signing (independent of the server's verifier)
-// ---------------------------------------------------------------------------
-
-/// RFC 3986 unreserved bytes stay; everything else is `%XX` (uppercase).
 fn uri_encode(s: &str, keep_slash: bool) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for &b in s.as_bytes() {
@@ -276,7 +223,6 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -290,7 +236,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// `(yyyymmddThhmmssZ, yyyymmdd)`.
 fn amz_date(now: UnixMs) -> (String, String) {
     let secs = now.0.div_euclid(1000);
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
@@ -313,7 +258,6 @@ struct Signer {
     region: String,
 }
 
-/// One request: method, raw origin-form target, headers, body.
 struct Req {
     method: Method,
     target: String,
@@ -322,8 +266,6 @@ struct Req {
 }
 
 impl Signer {
-    /// Signs `method /bucket/key?query` with header auth. `path` is the
-    /// decoded path; `query` the decoded pairs. Extra headers are signed.
     fn sign(
         &self,
         now: UnixMs,
@@ -408,10 +350,6 @@ impl Signer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Responses
-// ---------------------------------------------------------------------------
-
 struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
@@ -430,7 +368,6 @@ impl Resp {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// Status plus the S3 error code (or a short body excerpt).
     fn summary(&self) -> String {
         let text = self.text();
         match xml_values(&text, "Code").first() {
@@ -455,7 +392,6 @@ fn expect_status(step: &str, what: &str, want: u16, r: &Resp) {
     }
 }
 
-/// Status and S3 error code, e.g. `404 NoSuchUpload`.
 #[track_caller]
 fn expect_error(step: &str, what: &str, want_status: u16, want_code: &str, r: &Resp) {
     let code = xml_values(&r.text(), "Code").into_iter().next();
@@ -469,8 +405,6 @@ fn expect_error(step: &str, what: &str, want_status: u16, want_code: &str, r: &R
     }
 }
 
-/// Every `<tag>…</tag>` text, XML entities decoded. Enough for the S3
-/// documents the slice returns.
 fn xml_values(xml: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut out = Vec::new();
@@ -491,7 +425,6 @@ fn xml_values(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
-/// Common prefixes are `<CommonPrefixes><Prefix>p</Prefix></CommonPrefixes>`.
 fn common_prefixes(xml: &str) -> Vec<String> {
     xml_values(xml, "CommonPrefixes")
         .iter()
@@ -518,10 +451,6 @@ async fn collect(body: RespBody) -> std::result::Result<Vec<u8>, String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The rig
-// ---------------------------------------------------------------------------
-
 struct Rig {
     server: TestNntpServer,
     bridge: Rc<TestBridge>,
@@ -534,14 +463,10 @@ impl Rig {
         Rig::with_vars(&[]).await
     }
 
-    /// The dev configuration with `extra` variables set on top of it.
     async fn with_vars(extra: &[(&'static str, &str)]) -> Rig {
         Rig::with_backbones(extra, 1).await
     }
 
-    /// As [`Rig::with_vars`], with `backbones` providers: each its own
-    /// login and backbone, all on the one fake server (an article posted
-    /// through one is at once readable through the others).
     async fn with_backbones(extra: &[(&'static str, &str)], backbones: usize) -> Rig {
         let mut cfg = ServerConfig::for_test();
         cfg.group = GROUP.to_string();
@@ -593,7 +518,6 @@ impl Rig {
             })
             .collect();
         let providers = serde_json::Value::Array(providers).to_string();
-        // The `[env.dev]` vars of wrangler.toml, plus the dev secrets.
         let mut vars: BTreeMap<&str, String> = [
             ("ENVIRONMENT", "dev"),
             ("S3_HOST", S3_HOST),
@@ -618,7 +542,6 @@ impl Rig {
         for (k, v) in extra {
             vars.insert(k, v.to_string());
         }
-        // TestKek's version 1; the config only checks its presence and shape.
         vars.insert(
             "VELMORA_KEK_1",
             base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]),
@@ -658,7 +581,6 @@ impl Rig {
                 Body::Empty
             } else {
                 let len = r.body.len() as u64;
-                // Arrives in 1 MiB chunks, like a streamed request body.
                 let chunks: Vec<Result<Vec<u8>>> =
                     r.body.chunks(MIB).map(|c| Ok(c.to_vec())).collect();
                 Body::Stream {
@@ -677,8 +599,6 @@ impl Rig {
             body,
         }
     }
-
-    // -- admin --------------------------------------------------------------
 
     async fn admin(&self, method: Method, path: &str, json: Option<serde_json::Value>) -> Resp {
         let body = json.map(|j| j.to_string().into_bytes()).unwrap_or_default();
@@ -711,7 +631,6 @@ impl Rig {
         r.json(step, &format!("admin {path}"))
     }
 
-    /// Creates the disposable buckets and one rw key for both.
     async fn setup_buckets_and_key(&self, step: &str) {
         for name in ["slice", "other"] {
             let r = self
@@ -757,8 +676,6 @@ impl Rig {
         });
     }
 
-    // -- S3 -----------------------------------------------------------------
-
     fn sign(
         &self,
         method: Method,
@@ -796,14 +713,10 @@ impl Rig {
         self.s3(Method::Head, path, &[], &[], Vec::new()).await
     }
 
-    /// Create, upload the parts concurrently, complete. Returns the
-    /// Complete response.
     async fn multipart_put(&self, step: &str, path: &str, body: &[u8], part: usize) -> Resp {
         self.multipart_put_after(step, path, body, part, 0).await
     }
 
-    /// [`Rig::multipart_put`] with `wait_secs` between the last part and
-    /// the Complete.
     async fn multipart_put_after(
         &self,
         step: &str,
@@ -860,8 +773,6 @@ impl Rig {
         .await
     }
 
-    // -- catalogue views ----------------------------------------------------
-
     async fn bucket_id(&self, name: &str) -> BucketId {
         self.bridge
             .catalog
@@ -887,8 +798,6 @@ impl Rig {
         }
     }
 
-    /// Bytes in use per table and index (`dbstat`: page size less the
-    /// unused part of each page), largest first.
     fn db_used(&self) -> BTreeMap<String, i64> {
         self.bridge.catalog.sql.with_conn(|c| {
             let mut stmt = c
@@ -911,7 +820,6 @@ impl Rig {
             .expect("count query")
     }
 
-    /// One line per outbox row, for failure messages.
     fn outbox_dump(&self) -> String {
         self.bridge.catalog.sql.with_conn(|c| {
             let mut stmt = c
@@ -941,7 +849,6 @@ impl Rig {
         })
     }
 
-    /// Outbox rows still owing work (`post` or `verify`).
     fn outbox_open(&self) -> i64 {
         self.sql_count("SELECT count(*) FROM outbox WHERE stage IN ('post', 'verify')")
     }
@@ -950,20 +857,10 @@ impl Rig {
         self.sql_count("SELECT count(*) FROM outbox WHERE stage = 'dead'")
     }
 
-    // -- the queue and the cron, driven by hand ------------------------------
-
-    /// Runs queued jobs (concurrently within a round, so posts and
-    /// verifies overlap) and the dispatcher on simulated cron ticks, until
-    /// no outbox row is in `post` or `verify`. Queue delays are honoured by
-    /// moving the fixed clock; nothing sleeps.
     async fn pump(&self, step: &str) {
         self.pump_jobs(step, false).await;
     }
 
-    /// `pump`, with the jobs that are due at one time run one after the
-    /// other when `in_turn`: no job is ever put off because another one
-    /// holds the provider's slots, so the catalogue writes of a run do
-    /// not depend on how the jobs happen to interleave.
     async fn pump_jobs(&self, step: &str, in_turn: bool) {
         let b = &self.bridge;
         let mut pending: Vec<(UnixMs, Job)> = Vec::new();
@@ -1017,8 +914,6 @@ impl Rig {
         );
     }
 
-    // -- the test's own NNTP audit -----------------------------------------
-
     async fn audit_client(&self) -> NntpClient<NativeTlsTransport> {
         let a = self.server.addr();
         dial(&nntp_config(
@@ -1032,8 +927,6 @@ impl Rig {
     }
 }
 
-/// Every 16-byte-aligned block of each plaintext. A plaintext run of 31 or
-/// more bytes anywhere in an article contains one of them.
 fn plaintext_blocks(plaintexts: &[&[u8]]) -> HashSet<[u8; 16]> {
     plaintexts
         .iter()
@@ -1054,12 +947,6 @@ fn bare(id: &str) -> String {
         .to_string()
 }
 
-// ---------------------------------------------------------------------------
-// The slice
-// ---------------------------------------------------------------------------
-
-// Compile the Worker runner itself with a local table and recording sink.
-// The Worker and its tests do not need any new bindings or dependencies.
 #[path = "../../../workers/s3-bridge/src/queue_attempt.rs"]
 mod worker_queue_attempt;
 
@@ -1173,7 +1060,6 @@ async fn slice_acceptance() {
     let small = test_bytes(1, MIB);
     let big = test_bytes(2, BIG_LEN);
 
-    // Setup: buckets, key, uploads, memory bound, guard self-test.
     let s = "0 setup";
     rig.setup_buckets_and_key(s).await;
     let r = rig.put("/slice/a/small.bin", &small).await;
@@ -1198,7 +1084,6 @@ async fn slice_acceptance() {
         g["rolled_back"].as_bool(),
     );
 
-    // 1 read-after-write, served from SAFETY.
     let s = "1 read-after-write";
     let slice_id = rig.bucket_id("slice").await;
     let (_, big_extents) = rig
@@ -1225,7 +1110,6 @@ async fn slice_acceptance() {
     expect_status(s, "GET a/small.bin", 200, &r);
     expect_bytes(s, "GET a/small.bin body", &small, &r.body);
 
-    // 2 HEAD / LIST / multipart ETag / reserved-character key.
     let s = "2 head-list-etag";
     let r = rig.head("/slice/a/big.bin").await;
     expect_status(s, "HEAD a/big.bin", 200, &r);
@@ -1270,7 +1154,6 @@ async fn slice_acceptance() {
         vec!["a/sp ace+plus%25/".to_string()],
         common_prefixes(&xml),
     );
-    // Continuation: one key per page, three pages in key order.
     let mut seen = Vec::new();
     let mut token: Option<String> = None;
     for page in 1..=4 {
@@ -1299,7 +1182,6 @@ async fn slice_acceptance() {
         seen,
     );
 
-    // 3 range across the extent boundary at 5 MiB.
     let s = "3 range-across-extents";
     let (start, end) = (PART - 880, PART + 120);
     let range = format!("bytes={start}-{end}");
@@ -1321,7 +1203,6 @@ async fn slice_acceptance() {
     );
     expect_bytes(s, "range body", &big[start..=end], &r.body);
 
-    // 3b safety rules.
     let s = "3b safety-rules";
     let r = rig
         .s3(
@@ -1342,7 +1223,6 @@ async fn slice_acceptance() {
     let r = rig.head("/slice/a/cond").await;
     expect_eq(s, "HEAD a/cond after the refused PUT", 404, r.status);
 
-    // 3a conditional writes: create once, replace only what is named.
     let s = "3a conditional-writes";
     let cond = |headers: &'static [(&'static str, &'static str)], body: Vec<u8>| {
         rig.s3(Method::Put, "/slice/a/cond", &[], headers, body)
@@ -1476,7 +1356,6 @@ async fn slice_acceptance() {
         r.summary(),
     );
 
-    // 4 posting and verification reached.
     let s = "4 post-and-verify";
     rig.pump(s).await;
     let st = rig.status(s, "slice", "a/big.bin").await;
@@ -1514,7 +1393,6 @@ async fn slice_acceptance() {
         view,
     );
 
-    // The spool is exactly the catalogue's article set.
     let catalogued: BTreeSet<String> = rig.bridge.catalog.sql.with_conn(|c| {
         let mut stmt = c
             .prepare("SELECT message_id FROM articles")
@@ -1547,7 +1425,6 @@ async fn slice_acceptance() {
             ),
         );
     }
-    // No article carries plaintext or the object's names.
     let blocks = plaintext_blocks(&[&small, &big]);
     let mut audit = rig.audit_client().await;
     for id in &posted {
@@ -1561,7 +1438,6 @@ async fn slice_acceptance() {
             .position(|w| w == b"\r\n\r\n")
             .unwrap_or(article.len());
         let body = &article[split..];
-        // Headers and the yEnc `=ybegin name=` line alike.
         for name in ["small.bin", "big.bin", "ü.bin", "slice"] {
             if article.windows(name.len()).any(|w| w == name.as_bytes()) {
                 fail(
@@ -1579,7 +1455,6 @@ async fn slice_acceptance() {
             !payload.is_empty(),
             "empty",
         );
-        // Raw body too: an unencoded post would be garbled by the decode.
         if let Some(at) = find_block(&payload, &blocks).or_else(|| find_block(body, &blocks)) {
             fail(
                 s,
@@ -1591,7 +1466,6 @@ async fn slice_acceptance() {
     }
     audit.quit().await;
 
-    // 5 cold read: wipe CACHE and SAFETY, then GET from NNTP.
     let s = "5 cold-read";
     let ev = rig
         .admin_json(
@@ -1648,7 +1522,6 @@ async fn slice_acceptance() {
         view,
     );
 
-    // 6 delete.
     let s = "6 delete";
     let r = rig
         .s3(Method::Delete, "/slice/a/small.bin", &[], &[], Vec::new())
@@ -1659,7 +1532,6 @@ async fn slice_acceptance() {
     let r = rig.get("/slice/a/small.bin").await;
     expect_error(s, "GET a/small.bin after delete", 404, "NoSuchKey", &r);
 
-    // 7 dispatcher recovery: the queue notification is lost.
     let s = "7 dispatcher-recovery";
     rig.pump(s).await;
     rig.bridge.jobs.take();
@@ -1696,8 +1568,6 @@ async fn slice_acceptance() {
                 .collect::<Vec<_>>()
         ),
     );
-    // The queue took the message, so the row is marked as sent: the
-    // dispatcher leaves it alone until the mark has aged.
     let report = rig
         .bridge
         .dispatch()
@@ -1745,9 +1615,6 @@ async fn slice_acceptance() {
     );
 }
 
-/// A copy shares the extents of its source. Deleting or overwriting the
-/// source, before or after posting, must leave the copy readable from
-/// Usenet alone, and garbage collection must wait for the last reference.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_outlives_its_source() {
     let rig = Rig::new().await;
@@ -1824,8 +1691,6 @@ async fn copy_outlives_its_source() {
     );
     expect_bytes(s, "range body", &big[5_242_870..5_242_890], &r.body);
 
-    // The sources go before anything was posted: one deleted, one
-    // overwritten. Posting must carry on for the copies.
     let s = "copy 2 sources-gone";
     let r = rig
         .s3(Method::Delete, "/slice/c/small.bin", &[], &[], Vec::new())
@@ -1870,7 +1735,6 @@ async fn copy_outlives_its_source() {
         rig.bridge.run_job(&gc).await,
     );
 
-    // Only Usenet holds the bytes now.
     let s = "copy 3 cold-read";
     for key in ["d/small-copy.bin", "d/big-copy.bin"] {
         let ev = rig
@@ -1915,7 +1779,6 @@ async fn copy_outlives_its_source() {
     let r = rig.get("/slice/c/big.bin").await;
     expect_bytes(s, "GET the overwritten source", &other, &r.body);
 
-    // The last references go: now the extents are collected.
     let s = "copy 4 last-reference";
     for key in ["/slice/d/small-copy.bin", "/slice/d/big-copy.bin"] {
         let r = rig.s3(Method::Delete, key, &[], &[], Vec::new()).await;
@@ -1956,17 +1819,12 @@ async fn copy_outlives_its_source() {
     );
 }
 
-/// The fake enforces `max_connections = max_conns` for the poster login.
-/// Posts, verifies and a cold read run concurrently; the bridge's permits
-/// must keep the open sessions at or under the cap, and the server must
-/// never refuse a login.
 #[tokio::test(flavor = "current_thread")]
 async fn permits_never_exceed_max_conns() {
     let rig = Rig::new().await;
     let s = "permits setup";
     rig.setup_buckets_and_key(s).await;
 
-    // One object posted and verified, then evicted so its GET is cold.
     let cold = test_bytes(9, MIB);
     let r = rig.put("/slice/p/cold.bin", &cold).await;
     expect_status(s, "PUT p/cold.bin", 200, &r);
@@ -1986,7 +1844,6 @@ async fn permits_never_exceed_max_conns() {
         &ev,
     );
 
-    // Four more objects: four post jobs queued at once.
     let s = "permits overlap";
     let bodies: Vec<Vec<u8>> = (0..4).map(|i| test_bytes(10 + i, MIB)).collect();
     for (i, b) in bodies.iter().enumerate() {
@@ -1995,14 +1852,11 @@ async fn permits_never_exceed_max_conns() {
     }
     let queued: Vec<Job> = rig.bridge.jobs.take().into_iter().map(|j| j.job).collect();
     expect(s, "post jobs are queued", queued.len() >= 4, queued.len());
-    // All posts and the cold read at once; the clock stands still so no
-    // lease or permit expires mid-flight.
     let posts = join_all(queued.iter().map(|j| rig.bridge.run_job(j)));
     let (_, r) = join(posts, rig.get("/slice/p/cold.bin")).await;
     expect_status(s, "cold GET p/cold.bin under load", 200, &r);
     expect_bytes(s, "cold GET p/cold.bin body", &cold, &r.body);
 
-    // The rest (retries, verifies) also overlaps within each round.
     rig.pump(s).await;
     expect(
         s,
@@ -2023,24 +1877,16 @@ async fn permits_never_exceed_max_conns() {
     );
 }
 
-/// Catalogue recovery with nothing but Usenet and the recovery records:
-/// after posting, the catalogue, the cache and every pinned
-/// extent are lost. A replay rebuilds the catalogue and the objects are
-/// read back from NNTP, byte for byte.
 #[tokio::test(flavor = "current_thread")]
 async fn rebuild_from_usenet_after_losing_the_catalogue() {
     rebuild_from_usenet("off").await;
 }
 
-/// The same loss and rebuild with every article plan stored packed: the
-/// replay restores the packed plans from their records, without a row
-/// per article, and the objects read back from Usenet.
 #[tokio::test(flavor = "current_thread")]
 async fn rebuild_from_usenet_with_packed_plans() {
     rebuild_from_usenet("on").await;
 }
 
-/// Catalogue rows that a wipe of the catalogue removes.
 const WIPE: &str = "DELETE FROM generation_extents; DELETE FROM outbox; DELETE FROM key_floors; \
      DELETE FROM verifications; DELETE FROM articles; \
      DELETE FROM upload_parts; DELETE FROM uploads; DELETE FROM gc; \
@@ -2085,8 +1931,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         .filter(|k| k.starts_with("m/"))
         .collect();
 
-    // Post, verify, release: the records stay and every posted extent
-    // has an article plan record.
     let s = "recovery post-and-release";
     rig.pump(s).await;
     let extents: Vec<String> = rig.bridge.catalog.sql.with_conn(|c| {
@@ -2125,15 +1969,8 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         format!("{:?}", records_before_posting.difference(&records)),
     );
 
-    // First lose the catalogue alone. The replay puts every extent back
-    // at the first stage of the pipeline, which finds the articles
-    // already posted and verifies them again without posting twice.
     let s = "recovery catalogue-only loss";
     let posted_before = rig.server.posted_ids().await.len();
-    // A release keeps the copy in R2 until the hot tier evicts it. Evict
-    // all that may go, so that the replay meets extents with a copy
-    // (still pinned) and without one.
-    // More than any tier holds, and still an integer the database takes.
     let all = MAX_SQL_INT as u64;
     rig.bridge
         .catalog
@@ -2156,8 +1993,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         format!("{pinned} pinned, {released} released"),
     );
     let wipe = WIPE;
-    // A packed plan is one value on its extent: no row per article at
-    // any time. As rows there is one per article.
     let article_rows = rig.sql_count("SELECT COUNT(*) FROM articles");
     let packed_extents = rig
         .sql_count("SELECT COUNT(*) FROM extents WHERE plan IS NOT NULL AND posted_at IS NOT NULL");
@@ -2219,9 +2054,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         ),
     );
 
-    // Then lose the catalogue, the cache and whatever SAFETY holds
-    // besides the records and the rollback stamps (no delete removes
-    // either).
     let s = "recovery loss";
     for key in rig.bridge.cache.keys() {
         rig.bridge.cache.delete(&key).await.expect("cache delete");
@@ -2283,9 +2115,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         0,
         rig.outbox_open(),
     );
-    // The replay restores each plan in the form the catalogue stores
-    // them in: packed from the seed in its record (well under a hundred
-    // bytes per article), or one row per article.
     let article_rows = rig.sql_count("SELECT COUNT(*) FROM articles");
     let small_plans = rig.sql_count(
         "SELECT COUNT(*) FROM extents WHERE plan IS NOT NULL AND length(plan) < 1024 \
@@ -2307,8 +2136,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     }
 
     if packed {
-        // A catalogue that lost the packed plans alone (each extent
-        // still has its article count) gets them back from the records.
         let s = "recovery of lost plans";
         rig.bridge.catalog.sql.with_conn(|c| {
             c.execute_batch(
@@ -2340,10 +2167,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     }
 
     if packed {
-        // A stored plan that cannot be read (a damaged value, the plan
-        // of another extent) is no plan, and the schema keeps it on an
-        // extent in service: the replay puts the record's plan in its
-        // place. A plan that reads is left as it is.
         let s = "recovery of unreadable plans";
         let plans = |rig: &Rig| -> Vec<(String, Vec<u8>)> {
             rig.bridge.catalog.sql.with_conn(|c| {
@@ -2358,8 +2181,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         };
         let mut before = plans(&rig);
         expect_eq(s, "packed plans before", 4, before.len());
-        // The fourth plan reads, and is not what the replay would
-        // store: the same articles in the other packed form.
         let other_form = {
             let (id, seeded) = &before[3];
             let id = ExtentId::new(id.clone());
@@ -2387,15 +2208,12 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         cut.truncate(cut.len() - 1);
         let mut flipped = before[1].1.clone();
         *flipped.last_mut().expect("a plan") ^= 1;
-        // The third extent gets the plan of the fourth.
         let damage = [
             (before[0].0.clone(), cut),
             (before[1].0.clone(), flipped),
             (before[2].0.clone(), before[3].1.clone()),
             (before[3].0.clone(), other_form.clone()),
         ];
-        // What the replay must leave: three plans of the records, and
-        // the fourth as it is now.
         before[3].1 = other_form;
         rig.bridge.catalog.sql.with_conn(|c| {
             for (id, plan) in &damage {
@@ -2432,7 +2250,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         );
     }
 
-    // The key and its grants are issued again, then S3 reads work.
     let s = "recovery read-back";
     let key = rig
         .admin_json(
@@ -2463,8 +2280,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     );
     let r = rig.get("/slice/a/gone.bin").await;
     expect_error(s, "GET a/gone.bin stays deleted", 404, "NoSuchKey", &r);
-    // Nothing is left for the pipeline: a released extent comes back as
-    // done, and its verification history is the scrub's to rebuild.
     let s = "recovery dispatch";
     rig.bridge.clock.advance_secs(CRON_SECS);
     if let Err(e) = rig.bridge.dispatch().await {
@@ -2474,9 +2289,6 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     expect_eq(s, "dead outbox rows", 0, rig.outbox_dead());
 }
 
-/// A PutObject above one extent is stored in slices. Each slice is an
-/// extent like any other: it is posted and verified, and the object is
-/// rebuilt from its recovery record and read from Usenet.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
     use velmora_bridge::replay::ReplayCursor;
@@ -2484,7 +2296,6 @@ async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
     let rig = Rig::with_vars(&[("MAX_PUT_BYTES", "103809024")]).await;
     let s = "sliced setup";
     rig.setup_buckets_and_key(s).await;
-    // Three slices of the default 8 MiB: two full ones and 4 MiB + 1 B.
     let body = test_bytes(21, 20 * MIB + 1);
     let r = rig.put("/slice/a/sliced.bin", &body).await;
     expect_status(s, "PUT a/sliced.bin", 200, &r);
@@ -2562,8 +2373,6 @@ async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
         );
     }
 
-    // Lose the catalogue, the cache and everything in SAFETY besides
-    // the records and the rollback stamps.
     for key in rig.bridge.cache.keys() {
         rig.bridge.cache.delete(&key).await.expect("cache delete");
     }
@@ -2619,7 +2428,6 @@ async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
         region: REGION.to_string(),
     });
     let bodies_before = rig.n.bodies.get();
-    // A range over the border of the first two slices.
     let (from, to) = (8 * MIB - 3, 8 * MIB + 2);
     let r = rig
         .s3(
@@ -2650,8 +2458,6 @@ async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
     );
 }
 
-/// One row per extent: when it was stored, its outbox stage and due time,
-/// when the newest of its articles was posted, and its safety state.
 type Soak = (i64, String, i64, i64, String);
 
 impl Rig {
@@ -2676,7 +2482,6 @@ impl Rig {
         })
     }
 
-    /// One cron tick, and every job it sends run once.
     async fn tick(&self, step: &str) {
         let b = &self.bridge;
         if let Err(e) = b.dispatch().await {
@@ -2688,11 +2493,6 @@ impl Rig {
     }
 }
 
-/// The parts of a multipart upload are stored when they are uploaded and
-/// posted only once the upload is completed, here two days later. The
-/// minimum age of their safety copies counts from the post: they are not
-/// released the moment the articles are verified, although the extents
-/// are twice the minimum age old by then.
 #[tokio::test(flavor = "current_thread")]
 async fn parts_completed_late_keep_their_safety_copy_for_the_minimum_age() {
     const DAY: u32 = 86_400;
@@ -2734,8 +2534,6 @@ async fn parts_completed_late_keep_their_safety_copy_for_the_minimum_age() {
         expect_eq(s, "safety copy", "held", safety.as_str());
     }
 
-    // Up to the last cron tick before the first one is due, nothing is
-    // released.
     let first = soaks.iter().map(|r| r.2).min().expect("extents");
     let last = soaks.iter().map(|r| r.2).max().expect("extents");
     rig.bridge.clock.set(UnixMs(first - 1));
@@ -2749,8 +2547,6 @@ async fn parts_completed_late_keep_their_safety_copy_for_the_minimum_age() {
         );
     }
 
-    // The pump above dropped the wake-ups the verify jobs sent, so the
-    // releases are sent by the dispatcher, once their marks have aged.
     rig.bridge
         .clock
         .set(UnixMs(last).plus_secs(velmora_bridge::jobs::RESEND_SECS));
@@ -2766,10 +2562,6 @@ async fn parts_completed_late_keep_their_safety_copy_for_the_minimum_age() {
     }
 }
 
-/// Plans stored as rows are packed by the dispatcher once the switch is
-/// on: every article stays what it was, no recovery record changes, the
-/// objects read from Usenet through the packed plans, and a catalogue
-/// rebuilt from the records gets them packed again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     use velmora_bridge::replay::ReplayCursor;
@@ -2788,8 +2580,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     let r = rig.multipart_put(s, "/slice/b/big.bin", &big, PART).await;
     expect_status(s, "Complete b/big.bin", 200, &r);
     rig.pump(s).await;
-    // Uploaded after the others were posted, and not posted itself when
-    // the backfill runs: an extent without a plan is left alone.
     let late = test_bytes(23, 200_000);
     expect_status(
         s,
@@ -2834,7 +2624,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     let records_before = records(&rig);
 
     let s = "backfill";
-    // Off: the dispatcher packs nothing.
     rig.bridge.clock.advance_secs(CRON_SECS);
     let report = rig
         .bridge
@@ -2851,7 +2640,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
         .expect("the rig holds the only bridge")
         .cfg
         .packed_plans = true;
-    // In steps, as the rotation of the dispatcher does it.
     let step = |limit| {
         let rig = &rig;
         async move {
@@ -2902,8 +2690,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
             .articles(id)
             .await
             .unwrap_or_else(|e| fail(s, "Catalog::articles", "Ok", e));
-        // All of each article is kept but the provider that took it,
-        // which nothing reads (a recovery record does not keep it either).
         let mut kept = rows.clone();
         kept.iter_mut().for_each(|a| a.provider_id = None);
         expect(
@@ -2920,10 +2706,8 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
         "records differ",
     );
 
-    // Cold: no cache, and no safety copy where the hot tier may drop it.
     let s = "backfill cold read";
     rig.pump(s).await;
-    // More than any tier holds, and still an integer the database takes.
     let all = MAX_SQL_INT as u64;
     rig.bridge
         .catalog
@@ -2951,8 +2735,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
         format!("{} BODY commands", rig.n.bodies.get() - bodies_before),
     );
 
-    // Everything but the records and Usenet is lost. Their records say
-    // nothing about packing: the replay packs each plan from its articles.
     let s = "backfill replay";
     for key in rig.bridge.cache.keys() {
         rig.bridge.cache.delete(&key).await.expect("cache delete");
@@ -3039,9 +2821,6 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     );
 }
 
-/// An article of a packed plan that a provider lost is posted again from
-/// the safety copy: the repost is stamped on the extent, the release
-/// waits for the minimum age after it, and the object reads back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_packed_plan_is_repaired_by_a_repost() {
     let rig = Rig::with_vars(&[
@@ -3059,7 +2838,6 @@ async fn a_packed_plan_is_repaired_by_a_repost() {
         200,
         &rig.put("/slice/r/one.bin", &body).await,
     );
-    // The post job alone.
     let sent = rig.bridge.jobs.take();
     expect_eq(s, "jobs after the upload", 1, sent.len());
     let outcome = rig.bridge.run_job(&sent[0].job).await;
@@ -3136,8 +2914,6 @@ async fn a_packed_plan_is_repaired_by_a_repost() {
             now.iter().map(|a| a.reposted_at).collect::<Vec<_>>()
         ),
     );
-    // The pump stops once nothing is in post or verify: the release
-    // waits for the minimum age after the repost, not after the post.
     expect_eq(
         s,
         "release due",
@@ -3155,12 +2931,6 @@ async fn a_packed_plan_is_repaired_by_a_repost() {
     expect_bytes(s, "GET r/one.bin body", &body, &r.body);
 }
 
-/// The crash window of a packed plan, on the SQL catalogue: the provider
-/// accepts every article, and the job ends before the plan is recorded
-/// as posted. The next job did not draw the plan, so it asks for every
-/// article before it sends one: it finds them all and sends nothing. The
-/// plan is stamped once, and a second delivery of the job at the same
-/// time writes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
     let rig = Rig::with_vars(&[("PACKED_PLANS", "on")]).await;
@@ -3178,8 +2948,6 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
     let job = &sent[0].job;
     let stamped = "SELECT COUNT(*) FROM extents WHERE posted_at IS NOT NULL";
 
-    // The write that records the plan as posted fails, each time the
-    // job tries it: the job ends as one that died there.
     let s = "crash window";
     rig.bridge.catalog.sql.with_conn(|c| {
         c.execute_batch(
@@ -3219,8 +2987,6 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
         rig.sql_count("SELECT COUNT(*) FROM outbox WHERE stage = 'post'"),
     );
 
-    // The provider takes no POST from here on: a job that sent an
-    // article before it asked for it would fail.
     let s = "crash window, the next job";
     rig.bridge.catalog.sql.with_conn(|c| {
         c.execute_batch("DROP TRIGGER the_job_dies")
@@ -3249,7 +3015,6 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
         rig.sql_count("SELECT COUNT(*) FROM outbox WHERE stage = 'post'"),
     );
     let posted_at = rig.sql_count("SELECT posted_at FROM extents WHERE plan IS NOT NULL");
-    // Delivered once more, long after: the stamp stands.
     rig.bridge.clock.advance_secs(600);
     let outcome = rig.bridge.run_job(job).await;
     expect(
@@ -3265,7 +3030,6 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
         rig.sql_count("SELECT posted_at FROM extents WHERE plan IS NOT NULL"),
     );
 
-    // The rest of the pipeline, and the object from Usenet alone.
     let s = "crash window, read-back";
     rig.server.set_posting_allowed(true).await;
     rig.pump(s).await;
@@ -3283,10 +3047,6 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
     expect_bytes(s, "GET w/one.bin body", &body, &r.body);
 }
 
-/// The post job with parity, on the SQL catalogue. The addendum is on the
-/// extent's row before an article is sent, the plan is recorded as posted
-/// by one write, made after the data articles and the parity articles
-/// are all on the provider, and no article row is written.
 #[tokio::test(flavor = "current_thread")]
 async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
     let rig = Rig::with_vars(&[("PACKED_PLANS", "on"), ("PARITY", "on")]).await;
@@ -3311,8 +3071,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
         .expect("the extent");
     let id = ExtentId::new(id);
 
-    // The provider takes no article: the addendum is stored, and in the
-    // extent's recovery record, with nothing sent.
     let s = "parity, before the first POST";
     let planned = "SELECT COUNT(*) FROM extents WHERE parity IS NOT NULL";
     expect_eq(s, "addenda before the job", 0, rig.sql_count(planned));
@@ -3355,8 +3113,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
     rig.server.set_posting_allowed(true).await;
     rig.bridge.clock.advance_secs(3600);
 
-    // The write that records the plan as posted fails: what the job had
-    // done when it came to it is all there is.
     let s = "parity, before the plan is recorded";
     rig.bridge.catalog.sql.with_conn(|c| {
         c.execute_batch(
@@ -3443,8 +3199,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
         &parity.articles[0].message_id,
     );
 
-    // The next job finds every article and sends none: the plan is
-    // recorded, the parity articles with it.
     let s = "parity, the next job";
     rig.bridge.catalog.sql.with_conn(|c| {
         c.execute_batch("DROP TRIGGER the_job_dies")
@@ -3491,7 +3245,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
         posted.articles[0].state,
     );
 
-    // The rest of the pipeline, and the object from Usenet alone.
     let s = "parity, read-back";
     rig.server.set_posting_allowed(true).await;
     rig.pump(s).await;
@@ -3507,8 +3260,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
         0,
         rig.sql_count("SELECT COUNT(*) FROM articles"),
     );
-    // Released: the safety copy goes too, so the GET has no source but
-    // the articles.
     let ev = rig
         .admin_json(
             s,
@@ -3537,16 +3288,6 @@ async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
     expect_bytes(s, "GET y/one.bin body", &body, &r.body);
 }
 
-/// What D1 bills, in rows written, for an object over its whole life:
-/// upload, post, verification on two backbones, a day's wait and the
-/// release. Objects of one and of three 16 MiB extents give the cost of an
-/// extent and the cost of an object apart from its extents. Returns
-/// `(rows per extent, rows per object, bytes kept per extent)`: the bytes
-/// are what the catalogue holds for a released extent (`dbstat`, without
-/// the free space of its pages).
-/// `counters`: with the usage counters on, as production runs once
-/// counted. `dropped`: on the schema of the next release, without the
-/// indexes `extents_safety` replaced.
 async fn rows_written(packed_plans: &str, counters: bool, dropped: bool) -> (u64, u64, i64) {
     const DAY: u32 = 86_400;
     const EXTENT: usize = 16 * MIB;
@@ -3562,8 +3303,6 @@ async fn rows_written(packed_plans: &str, counters: bool, dropped: bool) -> (u64
     )
     .await;
     let s = "rows written";
-    // A catalogue whose first sweep of the eviction order has run: the
-    // figures are the life of an object, not of the catalogue.
     rig.bridge
         .catalog
         .set_evict_rule_seen(&rig.bridge.rule_fingerprint())
@@ -3571,14 +3310,12 @@ async fn rows_written(packed_plans: &str, counters: bool, dropped: bool) -> (u64
         .unwrap();
     let sql = &rig.bridge.catalog.sql;
     if !counters {
-        // The usage counters as the migration leaves them: off.
         sql.apply("UPDATE usage_global SET all_x = 0, all_o = 0, all_g = 0")
             .expect("counters off");
     }
     if dropped {
         sql.apply(NEXT_DROP_SUPERSEDED_INDEXES)
             .expect("the index drops apply");
-        // The meter reads the schema again.
         sql.reset_writes();
     }
     rig.setup_buckets_and_key(s).await;
@@ -3633,7 +3370,6 @@ async fn rows_written(packed_plans: &str, counters: bool, dropped: bool) -> (u64
         }
         let kept: i64 = grew.iter().map(|(bytes, _)| bytes).sum();
         totals.push((*extents as u64, released.since(&start).billed(), kept));
-        // The object reads back whole from Usenet in either form.
         let r = rig.get(&path).await;
         expect_status(s, "GetObject after the release", 200, &r);
         expect_eq(
@@ -3651,7 +3387,6 @@ async fn rows_written(packed_plans: &str, counters: bool, dropped: bool) -> (u64
     println!(
         "rows written, PACKED_PLANS={packed_plans}, dropped={dropped}: {per_extent} per extent + {per_object} per object"
     );
-    // 10^12 bytes of 16 MiB extents.
     let per_tb = 1_000_000_000_000 / EXTENT as i64;
     println!(
         "bytes kept, PACKED_PLANS={packed_plans}: {bytes} per extent, {:.3} GB per TB \
@@ -3675,40 +3410,17 @@ async fn rows_written_per_extent() {
         "usage counters, packed: {} -> {} rows per extent, {} -> {} per object",
         uncounted.0, packed.0, uncounted.1, packed.1
     );
-    // A packed plan costs two writes however many articles it has: the
-    // plan and the stamp. As rows, every article is three (the row, its
-    // message-id index entry, the posted mark).
     assert!(rows.0 >= packed.0 + 3 * 24 - 2, "{rows:?} {packed:?}");
-    // The whole life of an extent and of an object: a change that adds a
-    // write to either shows up here. The jobs run in turn, so none is
-    // put off for a provider slot; each such put-off is four more (the
-    // claim and the put-off, a row and an index entry each).
-    // A verify job reads every backbone under one claim, and a job
-    // that makes its calls within 20 s of its claim renews nothing.
-    //
-    // 48, not 46, while `extents_safety` and the two indexes it replaces
-    // exist side by side: its entry at the upload and at the start of
-    // the release. The drops give both back and three more.
-    // 49 with the scrub's pending index (migration 0006): a released extent
-    // has an entry there, written once by the release.
     assert!(
         uncounted.0 <= 49,
         "rows written per packed extent: {}",
         uncounted.0
     );
-    // 22 with the bucket lookup index entry written by the extent insert.
-    // 24 with the entries of the live generation in `generations_versions`
-    // and `generations_null_versions` (migration 0016).
     assert!(
         uncounted.1 <= 24,
         "rows written per object: {}",
         uncounted.1
     );
-    // The usage counters, once switched on, add one row per counted
-    // change. An extent has six: its row and its outbox row are written,
-    // the outbox row moves through three stages, and the safety copy is
-    // released. An object measured two more here: the bound is what this
-    // run wrote, and a regression guard rather than a derivation.
     assert!(
         packed.0 <= uncounted.0 + 6,
         "rows written per packed extent, counted: {}",
@@ -3719,9 +3431,6 @@ async fn rows_written_per_extent() {
         "rows written per object, counted: {}",
         packed.1
     );
-    // What a 16 MiB extent keeps in the catalogue for good: 0.15 GB per
-    // TB is 2,516 bytes an extent. A third of it is the record of its
-    // checks, one row per backbone and check.
     assert!(
         packed.2 <= 2_516,
         "bytes kept per packed extent: {}",
@@ -3730,21 +3439,14 @@ async fn rows_written_per_extent() {
     assert!(rows.2 >= 5 * packed.2, "{rows:?} {packed:?}");
 }
 
-/// The same on the schema of the next release, without the indexes
-/// `extents_safety` replaced: an extent of a multipart upload is three
-/// writes cheaper than before this release (its part, twice, and its
-/// adoption).
 #[tokio::test(flavor = "current_thread")]
 async fn rows_written_per_extent_after_the_index_drops() {
     let packed = rows_written("on", false, true).await;
-    // 44 with the scrub's due index entry of a released extent.
     assert!(
         packed.0 <= 44,
         "rows written per packed extent: {}",
         packed.0
     );
-    // With the entries in `generations_versions` and
-    // `generations_null_versions` (migration 0016).
     assert!(packed.1 <= 24, "rows written per object: {}", packed.1);
 }
 
@@ -3771,13 +3473,10 @@ async fn rows_written_per_tb_for_sliced_parts() {
     assert!(totals[1] < totals[0]);
 }
 
-/// Rows written by one PutObject of one extent, the common upload.
 async fn rows_written_per_put(dropped: bool) -> u64 {
     let rig = Rig::with_backbones(&[("PACKED_PLANS", "on")], 2).await;
     let s = "rows written per PutObject";
     let sql = &rig.bridge.catalog.sql;
-    // The figures are without the usage counters, as the migration
-    // leaves them (the `uncounted` case of `rows_written`).
     sql.apply("UPDATE usage_global SET all_x = 0, all_o = 0, all_g = 0")
         .expect("counters off");
     rig.setup_buckets_and_key(s).await;
@@ -3786,8 +3485,6 @@ async fn rows_written_per_put(dropped: bool) -> u64 {
             .expect("the index drops apply");
         sql.reset_writes();
     }
-    // The first write of a key and an overwrite cost the same here; the
-    // second is measured, so nothing a first request sets up is counted.
     let r = rig.put("/slice/w/put.bin", &test_bytes(7, 4096)).await;
     expect_status(s, "PutObject", 200, &r);
     let before = sql.writes();
@@ -3798,10 +3495,6 @@ async fn rows_written_per_put(dropped: bool) -> u64 {
     written.billed()
 }
 
-/// A PutObject writes 20 rows, including the extent's bucket index entry
-/// and the generation's entries in `generations_versions` and
-/// `generations_null_versions` (migration 0016), or 17 after the
-/// superseded indexes are dropped.
 #[tokio::test(flavor = "current_thread")]
 async fn rows_written_per_put_object() {
     assert_eq!(rows_written_per_put(false).await, 20);

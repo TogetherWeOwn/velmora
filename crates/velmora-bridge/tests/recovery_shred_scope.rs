@@ -85,8 +85,6 @@ async fn client_delete_can_raise_the_shred_scope_floor_above_the_stored_tombston
         GcStep::Done
     ));
 
-    // Keep the production SELECT intact except for the psql binding
-    // syntax and transaction wrapper, which TestSql supplies separately.
     let select = SCOPE_SQL
         .split_once("\nWITH")
         .unwrap()

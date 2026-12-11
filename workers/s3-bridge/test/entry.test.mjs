@@ -1,5 +1,3 @@
-// entry.mjs: the default entrypoint never lets a client set the entry
-// marker; the named WebDAV entrypoint always sets it.
 import { register } from "node:module";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -74,9 +72,6 @@ test("the management entrypoint sets its marker, replacing any sent", async () =
 });
 
 test("the default entrypoint deletes a management marker a client sent", () => {
-  // From the Internet on every host, and over a binding that names no
-  // entrypoint: the request reaches Rust with no marker, so the S3
-  // handler (which has no /v1 router) answers it.
   for (const url of [
     "https://s3.test/v1/tenants",
     "https://s3.customer.test/v1/tenants/t_1a2b3c4d5e6f7a8b/keys",
@@ -164,7 +159,6 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
     for (const fragment of ["secret", "Signature", "AWS4", "trap"])
       assert.ok(!JSON.stringify(line).includes(fragment), "a request fragment is in the record");
   assert.equal(lines[2].cfRay, null);
-  // The HEAD answer has no body.
   assert.equal(lines[1].bytesOut, 0);
 });
 
@@ -181,16 +175,31 @@ test("queue and scheduled reach the Rust Worker unchanged", () => {
 
 test("the main module exports entrypoints and classes only", () => {
   assert.equal(typeof entry.PermitGate, "function");
-  // The runtime refuses a main module with any other export.
   for (const [name, value] of Object.entries(entry)) {
     assert.equal(typeof value, "function", name);
   }
   assert.equal(marker.ENTRY_HEADER, "x-velmora-entry");
   assert.equal(marker.WEBDAV, "webdav");
   assert.equal(marker.MGMT, "mgmt");
-  // The named entrypoints have no queue or cron handler.
   for (const named of [entry.DavEntry, entry.MgmtEntry]) {
     assert.equal(named.prototype.queue, undefined);
     assert.equal(named.prototype.scheduled, undefined);
+  }
+});
+
+test("a successful answer carries the time this Worker held it and the isolate's age", async () => {
+  const get = (status) =>
+    new entry.default(ctx, env).fetch(
+      new Request("https://s3.test/b/k", { headers: { "x-stub-status": String(status) } }),
+    );
+  await get(200);
+  const ok = await get(206);
+  assert.equal(await ok.text(), "body");
+  assert.match(
+    ok.headers.get("server-timing"),
+    /^entry;dur=\d+, isolate;desc="warm", age;dur=\d+$/,
+  );
+  for (const status of [404, 500]) {
+    assert.equal((await get(status)).headers.has("server-timing"), false, String(status));
   }
 });

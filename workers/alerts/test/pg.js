@@ -17,8 +17,6 @@ export async function pgCatalog() {
   fixtures.push({ db, schema });
   await db.query(`CREATE SCHEMA ${schema}`);
   for (const sql of schemaSql) await db.query(sql);
-  // Tests give outbox rows synthetic extent IDs. Keep the real indexes,
-  // column types and catalogue defaults without seeding unrelated tables.
   await db.query("ALTER TABLE outbox DROP CONSTRAINT outbox_extent_id_fkey");
   url.searchParams.set("options", `-c search_path=${schema} -c default_transaction_read_only=on`);
   return { db, binding: { connectionString: url.toString() } };

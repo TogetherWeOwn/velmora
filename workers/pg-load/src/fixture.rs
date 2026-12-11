@@ -53,8 +53,6 @@ pub(crate) async fn seed(client: &Client, jobs: &[Job]) -> std::result::Result<(
         .await
         .map_err(|e| sql_error("create fixture bucket", e))?;
     if jobs.iter().any(|job| job.family == Family::Usage) {
-        // A fresh local schema needs a full first recount chunk. A clone
-        // already has real extents beyond the seeded rows.
         client.execute_typed("INSERT INTO extents (id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,plain_sha256,cipher_sha256,safety_state,created_at) \
              SELECT 'x_ffffffffff'||lpad(to_hex(n),16,'0'),$1,'staged',1,65,decode(repeat('00',48),'hex'), \
              decode(repeat('00',16),'hex'),decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'),'held',1 \
@@ -65,8 +63,6 @@ pub(crate) async fn seed(client: &Client, jobs: &[Job]) -> std::result::Result<(
         .batch_execute("COMMIT")
         .await
         .map_err(|e| sql_error("commit fixture seed", e))?;
-    // Dispatch jobs seed a full send batch; keep that expansion inside
-    // the same per-transaction fixture budget as other setup rows.
     const CHUNK: usize = 4096;
     let mut offset = 0;
     let mut rows = READ_KEYS;
@@ -273,8 +269,6 @@ impl Row {
     }
 }
 
-// The synthetic record is stored only for the duration of one catalogue operation.
-// The real write_generation path issues the floor transaction and constructs its proof.
 #[derive(Default)]
 struct RecordBuffer(RefCell<Option<(String, Vec<u8>)>>);
 impl BlobStore for RecordBuffer {
@@ -347,7 +341,7 @@ async fn publish<C: PgConnect>(
         &extents,
     )
     .await?;
-    count(); // floor transaction is separate, including when publish fails
+    count();
     let outcome = if family == Family::PutPublish {
         cat.commit_generation(
             &CommitGeneration {
@@ -419,7 +413,6 @@ pub(crate) async fn write<C: PgConnect>(
         }
         Family::Delete => {
             let tombstone = id(row.i, now);
-            // Catalogue writes of write_tombstone; no blob I/O is in this drill.
             cat.raise_floor(&row.bucket, &row.key, &tombstone, false)
                 .await?;
             count();
@@ -453,7 +446,6 @@ pub(crate) async fn write<C: PgConnect>(
         Family::Dispatch => {
             cat.bury_exhausted(50, now).await?;
             count();
-            // Match the disjoint dispatch extent IDs seeded for this job.
             let due: Vec<_> = (0..DISPATCH_KEYS)
                 .map(|piece| {
                     ExtentId::new(format!(

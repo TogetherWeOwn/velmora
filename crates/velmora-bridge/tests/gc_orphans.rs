@@ -1,26 +1,3 @@
-//! `GC_ORPHANS`: the collector of upload parts that nothing refers to.
-//!
-//! The rule is in `src/sql/gc.rs`. These tests hold it against a model
-//! that never reads the catalogue's own idea of a reference: it learns
-//! the blobs of a part from what the safety store gained while the part
-//! was uploaded, and from then on follows the S3 calls. A part becomes
-//! an orphan when it is uploaded again under its number, when its
-//! upload is aborted, and when a completion leaves it out; the collector
-//! must delete the blobs of orphans older than the grace period, and
-//! nothing else, whatever ran in between. One thing holds an orphan
-//! back: a recovery record a replay could still publish over its key.
-//! The model knows those from the writes it made fail, and at the end
-//! of every history the catalogue is lost and rebuilt from the records.
-//! For a part whose upload the catalogue no longer knows, the collector
-//! asks about the whole bucket once a day and keeps the answer. The
-//! model reads the kept answer back, holds it against the writes it had
-//! made fail when the answer was given, and expects the claims of that
-//! day to go by it, also under a record stored since.
-//!
-//! Everything runs with collection off, a bucket that is
-//! not disposable. One test turns both collectors on in a disposable
-//! bucket.
-
 mod service_support;
 
 use std::cell::Cell;
@@ -40,15 +17,9 @@ use velmora_bridge::*;
 const BUCKET: &str = "vault";
 const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
-/// Past the rest between two passes of the scan, and past the time the
-/// answer about the marks of a bucket is kept.
 const REST: i64 = DAY + 1;
-/// One extent up to 8 KiB and slices of 4 KiB: a part above 8 KiB is
-/// several extents, the ones after the first in `upload_part_extents`.
 const EXTENT: usize = 8 * 1024;
-/// Keys that may carry a record that was never published.
 const MARKS: &str = "SELECT COUNT(*) FROM key_floors WHERE unpublished <> 0";
-/// What a lost catalogue loses, children first.
 const TABLES: [&str; 15] = [
     "upload_part_extents",
     "generation_extents",
@@ -70,7 +41,6 @@ const TABLES: [&str; 15] = [
 struct T {
     rig: Rig,
     signer: Signer,
-    /// The bucket the calls below go to.
     bucket: Cell<&'static str>,
 }
 
@@ -98,7 +68,6 @@ async fn setup() -> T {
     setup_with(|_| ()).await
 }
 
-/// An open `gc` row, as the catalogue has it.
 #[derive(Clone, Debug)]
 struct Queued {
     id: i64,
@@ -124,7 +93,6 @@ impl T {
         self.rig.bridge.clock.advance_ms(ms);
     }
 
-    /// The ciphertext blobs in the safety store.
     fn blobs(&self) -> BTreeSet<String> {
         self.rig
             .bridge
@@ -279,7 +247,6 @@ impl T {
         r.body
     }
 
-    /// One cron run and the GC job it sent, if it sent one.
     async fn tick(&self) -> bool {
         self.rig.bridge.jobs.inner.take();
         let report = self.rig.bridge.dispatch().await.unwrap();
@@ -301,8 +268,6 @@ impl T {
         !jobs.is_empty()
     }
 
-    /// Cron runs until the scan rests: the rest of a pass. Returns the
-    /// number of GC jobs.
     async fn pass(&self) -> u32 {
         let mut jobs = 0;
         while self.tick().await {
@@ -312,14 +277,10 @@ impl T {
         jobs
     }
 
-    /// The scan starts a pass at the next cron run, whatever rest it
-    /// was in.
     fn wake(&self) {
         self.sql("DELETE FROM scan_cursors WHERE k = 'orphans'");
     }
 
-    /// What the catalogue last found about the marks of the buckets:
-    /// the rows it keeps for a day (`clean:<ms>` or `marked:<ms>`).
     fn verdicts(&self) -> Vec<String> {
         self.catalog().sql.with_conn(|c| {
             let mut stmt = c
@@ -330,7 +291,6 @@ impl T {
         })
     }
 
-    /// The tables of the catalogue, in the order they were made.
     fn tables(&self) -> Vec<String> {
         self.catalog().sql.with_conn(|c| {
             let mut stmt = c
@@ -344,8 +304,6 @@ impl T {
         })
     }
 
-    /// Keeps the catalogue as it is now under a name: a state that Time
-    /// Travel can return to.
     fn bookmark(&self, name: &str) {
         for table in self.tables() {
             self.sql(&format!(
@@ -355,9 +313,6 @@ impl T {
         }
     }
 
-    /// Every table is as it was at the bookmark: what a Time Travel
-    /// restore does. The tables that triggers keep come after the ones
-    /// they follow, so they end as they were too.
     fn time_travel(&self, name: &str) {
         self.sql("PRAGMA foreign_keys = OFF;");
         for table in self.tables() {
@@ -368,15 +323,10 @@ impl T {
         self.sql("PRAGMA foreign_keys = ON;");
     }
 
-    /// The restore route, from the first record to the last, with the
-    /// service in maintenance for it: the replay that follows a
-    /// restore, on the catalogue as it is.
     async fn replay_in_place(&mut self) {
         self.replay_taking(0).await;
     }
 
-    /// The same, with `took` milliseconds between its first request and
-    /// the ones that follow.
     async fn replay_taking(&mut self, took: i64) {
         self.maintenance(Maintenance::Restore);
         let started = self.now();
@@ -400,7 +350,6 @@ impl T {
         self.maintenance(Maintenance::Off);
     }
 
-    /// One call of the restore route.
     async fn restore_call(&self, body: &Value) -> (u16, Value) {
         let mut req = Req {
             method: Method::Post,
@@ -421,13 +370,10 @@ impl T {
         Rc::get_mut(&mut self.rig.bridge).unwrap().cfg.maintenance = mode;
     }
 
-    /// What the GC job does with one row, through the catalogue.
     async fn collect(&self, row: &GcRow, cutoff: UnixMs) -> bool {
         self.collect_all(std::slice::from_ref(row), cutoff).await[0]
     }
 
-    /// What the GC job does with the rows of a window, through the
-    /// catalogue: one claim for all of them, then the blobs it granted.
     async fn collect_all(&self, rows: &[GcRow], cutoff: UnixMs) -> Vec<bool> {
         let granted = claim_rows(self.catalog(), rows, self.now(), cutoff).await;
         assert_eq!(granted.len(), rows.len());
@@ -446,15 +392,11 @@ impl T {
         granted
     }
 
-    /// The generation records in the safety store.
     fn records(&self) -> BTreeSet<String> {
         let keys = self.rig.bridge.safety.keys().into_iter();
         keys.filter(|k| k.starts_with("m/g_")).collect()
     }
 
-    /// Runs one write whose record is stored, whose batch does not run
-    /// and whose record cannot be removed afterwards: the request fails
-    /// and the record stays.
     async fn lost(&self, req: Req) {
         let before = self.records();
         self.rig.bridge.safety.fail_record_deletes.set(1000);
@@ -483,9 +425,6 @@ impl T {
         self.call(Method::Get, key, &[], &[], b"").await.status
     }
 
-    /// The catalogue is lost and rebuilt from the recovery records, to
-    /// the end. Returns the report of the last call, which counts the
-    /// live objects that cannot be read.
     async fn restore(&self) -> ReplayReport {
         for table in TABLES {
             self.sql(&format!("DELETE FROM {table};"));
@@ -508,8 +447,6 @@ impl T {
             assert!(step.unreadable.is_empty(), "{step:?}");
             last = step;
         }
-        // Keys and grants are not in the records, and neither is a
-        // bucket nothing was ever published in.
         let bucket = match self.catalog().bucket_by_name(BUCKET).await.unwrap() {
             Some(bucket) => bucket,
             None => self.rig.bucket(BUCKET, false).await,
@@ -520,7 +457,6 @@ impl T {
     }
 }
 
-/// A claim that no error cuts short.
 async fn claim_rows<C: Catalog>(
     catalog: &C,
     rows: &[GcRow],
@@ -546,8 +482,6 @@ fn blob_of(extent: &str) -> String {
     format!("x/{extent}")
 }
 
-/// Runs `then` in the middle of the next put to the safety store of a
-/// key under `prefix`, before the blob is stored.
 fn at_put_of(bridge: &Rc<TestBridge<NoNntp>>, prefix: &'static str, then: Rc<dyn Fn()>) {
     let again = Rc::clone(bridge);
     *bridge.safety.before_put.borrow_mut() = Some(Box::new(move |key: &str| {
@@ -558,10 +492,6 @@ fn at_put_of(bridge: &Rc<TestBridge<NoNntp>>, prefix: &'static str, then: Rc<dyn
         }
     }));
 }
-
-// ---------------------------------------------------------------------------
-// The switch
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn off_by_default_and_nothing_is_deleted_while_off() {
@@ -574,8 +504,6 @@ async fn off_by_default_and_nothing_is_deleted_while_off() {
     let blobs = t.blobs();
     assert_eq!(blobs.len(), 2);
     t.advance(400 * DAY);
-    // The cron run sends no job, and a job that arrives all the same
-    // (sent before the switch went off) does nothing.
     assert!(!t.tick().await);
     let job = Job::Gc { v: 1 };
     assert_eq!(t.rig.bridge.run_job(&job).await, JobOutcome::Ack);
@@ -590,15 +518,9 @@ async fn off_by_default_and_nothing_is_deleted_while_off() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The three ways a part is dropped, and the grace period
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() {
     let t = setup().await;
-    // Replaced: part 1 uploaded twice. Unlisted: part 2 is left out of
-    // the completion. Aborted: the second upload.
     let a = t.create("a").await;
     t.part("a", &a, 1, &pattern(1, 3000)).await;
     let replaced = t.blobs();
@@ -614,7 +536,6 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
     let aborted: BTreeSet<String> = t.blobs().difference(&before).cloned().collect();
     assert_eq!((replaced.len(), unlisted.len(), aborted.len()), (1, 1, 6));
 
-    // The three drops, a day apart.
     let t0 = t.now();
     t.advance(DAY);
     t.complete("a", &a, &[(1, &etag)]).await;
@@ -629,7 +550,6 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
         left
     };
 
-    // One millisecond short of the grace period of the first drop.
     t.rig.bridge.clock.set(t0.plus_ms(ORPHAN_GRACE_MS - 1));
     t.pass().await;
     assert_eq!(t.blobs(), all);
@@ -638,13 +558,10 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
         0
     );
 
-    // At it: the replaced part and nothing else. (A pass rests for a
-    // day; the scan is woken here, to show the millisecond.)
     t.advance(1);
     t.wake();
     t.pass().await;
     assert_eq!(t.blobs(), gone(&[&replaced]));
-    // A day later the unlisted part, another day later the aborted ones.
     t.rig
         .bridge
         .clock
@@ -664,7 +581,6 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
     t.pass().await;
     assert_eq!(t.blobs(), gone(&[&replaced, &unlisted, &aborted]));
 
-    // The catalogue says exactly that, and the object reads back.
     assert_eq!(
         t.count("SELECT COUNT(*) FROM extents WHERE safety_state = 'deleted'"),
         8
@@ -673,7 +589,6 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
         t.count("SELECT COUNT(*) FROM gc WHERE done_at IS NOT NULL AND action = 'delete_safety'"),
         8
     );
-    // The key of a collected part is not this collector's to shred.
     assert_eq!(
         t.count("SELECT COUNT(*) FROM gc WHERE done_at IS NOT NULL AND action <> 'delete_safety'"),
         0
@@ -685,10 +600,6 @@ async fn a_dropped_part_goes_at_the_grace_period_and_not_a_millisecond_before() 
     assert!(t.get("a").await == kept);
 }
 
-/// The scan binds its place as integers, and the database takes only
-/// those a JS number holds exactly (the fixture refuses the others as
-/// D1 does). A first pass, a pass after a rest, and a cursor this code
-/// did not write all start before every row, with a number it takes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pass_starts_at_a_number_the_database_takes() {
     let t = setup().await;
@@ -705,7 +616,6 @@ async fn a_pass_starts_at_a_number_the_database_takes() {
         Some("at:0:9223372036854775807"),
         Some("rest:9223372036854775807"),
         Some("rest:-9007199254740992"),
-        // A rest that is over.
         Some("rest:1"),
     ];
     for (i, cursor) in cursors.into_iter().enumerate() {
@@ -734,7 +644,6 @@ async fn a_pass_starts_at_a_number_the_database_takes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_upload_in_progress_keeps_every_part_however_old() {
-    // Production limits: three parts of 5 MiB and a tail.
     let t = setup_with(|cfg| {
         cfg.max_extent_bytes = 16 * MIB as u64;
         cfg.slice_bytes = 8 * MIB as u64;
@@ -752,21 +661,17 @@ async fn an_upload_in_progress_keeps_every_part_however_old() {
     for (i, body) in bodies.iter().enumerate() {
         etags.push(t.part("big", &id, i as u16 + 1, body).await);
     }
-    // Part 2 is sent again with the same bytes (a client that retried):
-    // the same ETag, another extent. The first copy is an orphan.
     let before = t.blobs();
     assert_eq!(t.part("big", &id, 2, &bodies[1]).await, etags[1]);
     let live: BTreeSet<String> = t.blobs().difference(&before).cloned().collect();
     assert_eq!(live.len(), 1);
 
-    // A year passes with the upload open, and the collector runs.
     t.advance(365 * DAY);
     assert!(t.pass().await >= 1);
     let left = t.blobs();
     assert_eq!(left.len(), 4, "only the first copy of part 2 went");
     assert!(live.is_subset(&left));
 
-    // The upload completes and reads back byte for byte.
     let listed: Vec<(u16, &str)> = etags
         .iter()
         .enumerate()
@@ -779,8 +684,6 @@ async fn an_upload_in_progress_keeps_every_part_however_old() {
 #[tokio::test(flavor = "current_thread")]
 async fn deleted_and_replaced_objects_are_not_this_collectors() {
     let t = setup().await;
-    // An object of two extents, a copy of it, an object made of one
-    // upload part, and an overwrite: every extent was part of an object.
     t.put("one", &pattern(1, 12_000)).await;
     t.copy("one", "two").await;
     let id = t.create("three").await;
@@ -791,9 +694,6 @@ async fn deleted_and_replaced_objects_are_not_this_collectors() {
     t.delete("one").await;
     t.delete("three").await;
     let blobs = t.blobs();
-    // Rows are queued for the extents no object reads any more: those
-    // of `three` and of the first `four`. (`one` is still read by its
-    // copy.)
     assert!(t.count("SELECT COUNT(*) FROM gc WHERE action = 'delete_safety'") >= 2);
 
     t.advance(400 * DAY);
@@ -803,7 +703,6 @@ async fn deleted_and_replaced_objects_are_not_this_collectors() {
         t.count("SELECT COUNT(*) FROM gc WHERE done_at IS NOT NULL"),
         0
     );
-    // Nor by a claim made for each of their rows.
     for q in t.queued() {
         assert!(!t.collect(&gc_row(q.id, &q.extent), t.cutoff()).await);
     }
@@ -811,14 +710,6 @@ async fn deleted_and_replaced_objects_are_not_this_collectors() {
     assert!(t.get("two").await == pattern(1, 12_000));
 }
 
-// ---------------------------------------------------------------------------
-// The claim
-// ---------------------------------------------------------------------------
-
-/// A completion is under way (its parts were read and checked, its
-/// recovery record is being written) when the collector runs a whole
-/// pass, and claims are made for every extent of the upload against
-/// the row of a real orphan. The completion then commits.
 #[tokio::test(flavor = "current_thread")]
 async fn a_completion_racing_the_collector_loses_nothing() {
     let t = setup().await;
@@ -835,7 +726,6 @@ async fn a_completion_racing_the_collector_loses_nothing() {
     assert_eq!(listed.len(), 5);
     let orphan_row = t.queued().remove(0);
     assert_eq!(orphan_row.action, "delete_safety");
-    // An aborted upload of another key, as old.
     let z = t.create("z").await;
     t.part("z", &z, 1, &pattern(3, 100)).await;
     t.abort("z", &z).await;
@@ -863,13 +753,8 @@ async fn a_completion_racing_the_collector_loses_nothing() {
     );
     t.complete("k", &id, &[(1, &etag)]).await;
     assert!(fired.get());
-    // The pass inside the completion took the part of the other key and
-    // nothing of this one: the completion's record was being stored,
-    // and until it is published or gone it may be all that names the
-    // part that was uploaded twice.
     assert_eq!(t.blobs().len(), 6);
     assert!(t.blobs().is_superset(&orphan));
-    // Published: the next pass takes that part, and only it.
     t.advance(REST);
     t.pass().await;
     assert!(t.blobs().is_disjoint(&orphan));
@@ -877,10 +762,6 @@ async fn a_completion_racing_the_collector_loses_nothing() {
     assert!(t.get("k").await == body);
 }
 
-/// Point 5 on its own: nothing queues a row for a part of an open
-/// upload, and a row that names one all the same is refused, for the
-/// extent `upload_parts` names and for the further extents of a sliced
-/// part alike.
 #[tokio::test(flavor = "current_thread")]
 async fn a_row_that_names_a_part_of_an_open_upload_is_refused() {
     let t = setup().await;
@@ -907,7 +788,6 @@ async fn a_row_that_names_a_part_of_an_open_upload_is_refused() {
             t.count("SELECT COUNT(*) FROM extents WHERE safety_state <> 'held'"),
             0
         );
-        // And once they are an object's, for that reason (3 and 4).
         if !published {
             t.complete("k", &id, &[(1, &etag)]).await;
         }
@@ -915,13 +795,6 @@ async fn a_row_that_names_a_part_of_an_open_upload_is_refused() {
     assert!(t.get("k").await == body);
 }
 
-// ---------------------------------------------------------------------------
-// Records that were never published (point 7)
-// ---------------------------------------------------------------------------
-
-/// A completion stored its record, its batch never ran and the record
-/// could not be removed. The parts it names are then dropped, one by a
-/// second upload of its number and the other by the abort.
 #[tokio::test(flavor = "current_thread")]
 async fn a_part_named_by_a_record_that_was_never_published_stays() {
     let t = setup().await;
@@ -946,13 +819,11 @@ async fn a_part_named_by_a_record_that_was_never_published_stays() {
     let of_k = t.blobs();
     assert_eq!(of_k.len(), 5);
 
-    // Dropped parts of another key: one uploaded twice, one aborted.
     let other = t.create("other").await;
     t.part("other", &other, 1, &pattern(4, 100)).await;
     let twice = since(&of_k);
     t.part("other", &other, 1, &pattern(5, 100)).await;
     t.abort("other", &other).await;
-    // And the same under the key of that name in another bucket.
     t.bucket.set("second");
     let far = t.create("k").await;
     t.part("k", &far, 1, &pattern(6, 100)).await;
@@ -961,9 +832,6 @@ async fn a_part_named_by_a_record_that_was_never_published_stays() {
     t.bucket.set(BUCKET);
     assert_eq!(t.blobs().len(), 5 + 2 + 4);
 
-    // What stays: every part of `k`, and the part of `other` that was
-    // uploaded twice. No row says which upload that one was of, and an
-    // upload of its bucket was made on a key that carries the mark.
     let stays: BTreeSet<String> = of_k.union(&twice).cloned().collect();
     for days in [40, 400] {
         t.advance(days * DAY);
@@ -979,9 +847,6 @@ async fn a_part_named_by_a_record_that_was_never_published_stays() {
         5
     );
 
-    // An acknowledged write of the key puts its record above the one
-    // that lingers: a replay ends with this object, whatever became of
-    // the parts.
     t.put("k", b"new").await;
     assert_eq!(t.count(MARKS), 0);
     t.advance(REST);
@@ -992,9 +857,6 @@ async fn a_part_named_by_a_record_that_was_never_published_stays() {
     assert!(t.get("k").await == b"new");
 }
 
-/// What the rule is for. The catalogue is lost, and the replay
-/// publishes the record of the completion that was never acknowledged:
-/// its object reads, because its parts stayed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_publishes_the_lingering_record_and_its_object_reads() {
     let t = setup().await;
@@ -1013,16 +875,12 @@ async fn a_replay_publishes_the_lingering_record_and_its_object_reads() {
     let report = t.restore().await;
     assert_eq!(report.damaged_total, 0, "{report:?}");
     assert!(t.get("k").await == body);
-    // The part is an object's now, and stays; the one the completion
-    // left out is no upload's any more, and stays too.
     t.advance(400 * DAY);
     t.pass().await;
     assert_eq!(t.blobs(), blobs);
     assert!(t.get("k").await == body);
 }
 
-/// A delete of the key covers the record as well: it writes a
-/// tombstone though it finds nothing to delete.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_of_the_key_covers_the_lingering_record() {
     let t = setup().await;
@@ -1044,9 +902,6 @@ async fn a_delete_of_the_key_covers_the_lingering_record() {
     assert_eq!(t.status("k").await, 404);
 }
 
-/// The operator's abort of an upload in a restored catalogue
-/// (ops/README.md, "After a restore"): the batch of AbortMultipartUpload,
-/// as the migration role runs it while the service stays in restore.
 fn operator_abort(upload: &str, now: UnixMs) -> String {
     format!(
         "INSERT INTO gc(extent_id, action, due_at) \
@@ -1067,8 +922,6 @@ fn operator_abort(upload: &str, now: UnixMs) -> String {
     )
 }
 
-/// One replay from the first record, in restore maintenance: the totals
-/// of the copies found dropped and missing, and the missing ones listed.
 async fn replay_held_counts(t: &T) -> (u64, u64, Vec<String>) {
     let mut body = json!({ "since_ms": 0 });
     let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());
@@ -1087,14 +940,6 @@ async fn replay_held_counts(t: &T) -> (u64, u64, Vec<String>) {
     }
 }
 
-/// A catalogue restored to a moment before a collection still says
-/// `held` for the parts collected since. The replay counts their missing
-/// copies apart (`held_dropped_total`): nothing can need them, and the
-/// restore must not stop for them, also when an unrelated key of the
-/// bucket carries a mark. A part that an open upload lists still counts
-/// as missing, until the operator aborts that upload in the restored
-/// catalogue; a client cannot complete it then. A mark on the key of the
-/// aborted upload makes its parts count as missing again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     let mut t = setup().await;
@@ -1110,13 +955,11 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     let etag = t.part("o", &o, 1, &pattern(6, 700)).await;
     let open: Vec<String> = t.blobs().difference(&before).cloned().collect();
     assert_eq!((aborted.len(), open.len()), (6, 1));
-    // A write on another key whose outcome is not known.
     t.sql(
         "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) \
          SELECT bucket_id, 'z', 'g_0', 1 FROM uploads LIMIT 1",
     );
 
-    // The state a restore returns to, then the collection after it.
     t.advance(ORPHAN_GRACE_MS);
     t.bookmark("before");
     t.advance(HOUR);
@@ -1126,24 +969,18 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     assert!(aborted.iter().all(|k| !all.contains(k)));
     assert!(open.iter().all(|k| all.contains(k)));
 
-    // Taken back: the catalogue says `held` for the collected parts.
-    // The copy of the open upload's part is lost as well.
     t.time_travel("before");
     t.rig.bridge.safety.delete(&open[0]).await.unwrap();
     t.maintenance(Maintenance::Restore);
     assert_eq!(replay_held_counts(&t).await, (6, 1, open.clone()));
 
-    // The operator aborts the open upload; its part is dropped now.
     t.sql(&operator_abort(&o, t.now()));
     assert_eq!(replay_held_counts(&t).await, (7, 0, Vec::new()));
-    // Run again, it changes nothing.
     let rows = "SELECT COUNT(*) FROM gc";
     let queued = t.count(rows);
     t.sql(&operator_abort(&o, t.now()));
     assert_eq!(t.count(rows), queued);
 
-    // A mark on the key of the aborted upload: its parts could be named
-    // by a record a replay may publish, so they count as missing.
     t.sql(
         "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) \
          SELECT bucket_id, 'b', 'g_0', 1 FROM uploads WHERE key = 'b'",
@@ -1151,17 +988,12 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     let (dropped, missing, _) = replay_held_counts(&t).await;
     assert_eq!((dropped, missing), (1, 6));
 
-    // Writes open again: the aborted upload cannot be completed.
     t.maintenance(Maintenance::Off);
     let r = t.rig.send(t.complete_req("o", &o, &[(1, &etag)])).await;
     assert_eq!(r.status, 404, "{}", r.text());
     assert_eq!(r.values("Code"), ["NoSuchUpload"]);
 }
 
-/// A cursor of a replay that has ended publishes nothing. The catalogue
-/// no longer refuses claims for that replay, so a step taken now would
-/// publish beside a claim that deletes the parts it adopts. The check of
-/// the held extents only reads, and is still answered.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cursor_of_an_ended_replay_publishes_nothing() {
     let mut t = setup().await;
@@ -1170,8 +1002,6 @@ async fn a_cursor_of_an_ended_replay_publishes_nothing() {
     let run = t.count("SELECT started_at FROM restore_state WHERE id = 1");
     let objects = "SELECT COUNT(*) FROM objects WHERE key = 'k'";
 
-    // After the replay, the pinned copy of "a" goes missing, and a
-    // completion is lost: its record lingers.
     let held = t.rig.bridge.catalog.held_extents("", 10).await.unwrap();
     assert_eq!(held.len(), 1);
     t.rig
@@ -1184,8 +1014,6 @@ async fn a_cursor_of_an_ended_replay_publishes_nothing() {
     let one = t.part("k", &id, 1, &pattern(1, 3000)).await;
     t.complete_lost("k", &id, &[(1, &one)]).await;
 
-    // Cursors of that replay, sent again: each is behind what the
-    // replay reached, so the route takes it as one of that replay.
     t.maintenance(Maintenance::Restore);
     let first = ReplayCursor {
         run_ms: run,
@@ -1210,24 +1038,18 @@ async fn a_cursor_of_an_ended_replay_publishes_nothing() {
         0
     );
 
-    // A rollback found since does not make the ended replay one under
-    // way again.
     t.sql("UPDATE rollback_stamp SET rolled_back_at = 1 WHERE id = 1;");
     let (status, report) = t.restore_call(&json!({ "cursor": first })).await;
     assert_eq!(status, 409, "{report}");
     assert_eq!(t.count(objects), 0);
 }
 
-/// The held check of an ended replay pages without writing: its `next`
-/// is not recorded, a page past what the replay reached is refused, and
-/// a rollback found since is answered before any page.
 #[tokio::test(flavor = "current_thread")]
 async fn the_held_pages_of_an_ended_replay_write_nothing() {
     let mut t = setup().await;
     t.put("a", b"a").await;
     t.replay_in_place().await;
     let run = t.count("SELECT started_at FROM restore_state WHERE id = 1");
-    // More pinned copies than one page of the check holds.
     let page = ReplayLimits::default().extents;
     for i in 0..page {
         t.put(&format!("h{i}"), b"h").await;
@@ -1259,7 +1081,6 @@ async fn the_held_pages_of_an_ended_replay_write_nothing() {
     assert_eq!(report["held_checked"], page, "{report}");
     assert!(!report["next"].is_null(), "{report}");
     unchanged();
-    // The next page is past what the replay reached.
     let (status, again) = t.restore_call(&json!({ "cursor": report["next"] })).await;
     assert_eq!(status, 400, "{again}");
     unchanged();
@@ -1299,13 +1120,10 @@ async fn a_claim_proves_its_row_again() {
         async move { claim_rows(catalog, &[row], now, cutoff).await[0] }
     };
 
-    // Too young by a millisecond; the row of another action; a row that
-    // does not exist; the live part under the orphan's row.
     assert!(!claim(safety.id, &orphan, cutoff.plus_ms(-1)).await);
     assert!(!claim(shred.id, &orphan, t.now()).await);
     assert!(!claim(9999, &orphan, cutoff).await);
     assert!(!claim(safety.id, &live, cutoff).await);
-    // A part that was dropped a moment ago, under the row of the old one.
     let before = t.blobs();
     let other = t.create("y").await;
     t.part("y", &other, 1, &pattern(3, 100)).await;
@@ -1313,7 +1131,6 @@ async fn a_claim_proves_its_row_again() {
     let young: Vec<String> = t.blobs().difference(&before).cloned().collect();
     let young = young[0].trim_start_matches("x/").to_string();
     assert!(!claim(safety.id, &young, cutoff).await);
-    // While a replay is under way, and while a rollback waits for one.
     t.sql(
         "INSERT INTO restore_state(id, state, since_ms, started_at) VALUES (1, 'replaying', 0, 1)",
     );
@@ -1325,8 +1142,6 @@ async fn a_claim_proves_its_row_again() {
     );
     assert!(!claim(safety.id, &orphan, cutoff).await);
     t.sql("UPDATE rollback_stamp SET rolled_back_at = NULL");
-    // An extent a replay inserted and has not published yet looks like
-    // a part: staged, no generation. It has no open row.
     t.sql(&format!(
         "UPDATE gc SET done_at = 1 WHERE id = {}",
         safety.id
@@ -1336,7 +1151,6 @@ async fn a_claim_proves_its_row_again() {
         "UPDATE gc SET done_at = NULL WHERE id = {}",
         safety.id
     ));
-    // A reference of any generation, live or not.
     t.put("other", b"x").await;
     t.sql(&format!(
         "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
@@ -1348,8 +1162,6 @@ async fn a_claim_proves_its_row_again() {
     t.sql(&format!(
         "DELETE FROM generation_extents WHERE extent_id = '{orphan}'"
     ));
-    // An extent of a generation, also one that no reference row names
-    // (the write path never leaves such a one).
     t.sql(&format!(
         "UPDATE extents SET state = 'committed', \
            generation_id = (SELECT id FROM generations LIMIT 1) WHERE id = '{orphan}'"
@@ -1369,17 +1181,12 @@ async fn a_claim_proves_its_row_again() {
     t.sql(&format!(
         "UPDATE extents SET state = 'staged' WHERE id = '{orphan}'"
     ));
-    // Nothing above wrote anything.
     assert_eq!(
         t.count("SELECT COUNT(*) FROM extents WHERE safety_state <> 'held'"),
         0
     );
     assert_eq!(t.blobs().len(), 4);
 
-    // The claim itself, and again: the second one is granted too and
-    // leaves the copy `deleted`. It bumps the eviction fence once more,
-    // as every statement that sets `safety_state` must, and a bump only
-    // refuses an eviction listing taken before it.
     assert!(claim(safety.id, &orphan, cutoff).await);
     let seq = t.count(&format!(
         "SELECT evict_seq FROM extents WHERE id = '{orphan}'"
@@ -1394,9 +1201,6 @@ async fn a_claim_proves_its_row_again() {
     );
 }
 
-/// The catalogue of a test, with a change that is committed right after
-/// the first read through it: between the read that sorts the rows of
-/// a claim and the batch that decides them.
 struct ChangedAfterRead<'a> {
     inner: &'a FailSql,
     change: Cell<Option<String>>,
@@ -1418,20 +1222,13 @@ impl Sql for ChangedAfterRead<'_> {
     }
 }
 
-/// The read that sorts the rows of a claim proves nothing: a claim
-/// whose extent is not what that read said is refused by its batch.
-/// Neither change happens in the service (an extent keeps its bucket,
-/// and the part row of a dropped part stays), so both are made by hand:
-/// what is shown is that the batch does not lean on the read.
 #[tokio::test(flavor = "current_thread")]
 async fn the_read_that_sorts_the_rows_of_a_claim_proves_nothing() {
     let t = setup().await;
     let other = t.rig.bucket("other", false).await;
-    // A part of an aborted upload: its upload is known.
     let a = t.create("a").await;
     t.part("a", &a, 1, &pattern(1, 100)).await;
     t.abort("a", &a).await;
-    // The older bytes of a part of an upload that goes on: not known.
     let b = t.create("b").await;
     t.part("b", &b, 1, &pattern(2, 100)).await;
     t.part("b", &b, 1, &pattern(3, 100)).await;
@@ -1467,9 +1264,6 @@ async fn the_read_that_sorts_the_rows_of_a_claim_proves_nothing() {
     let held = || t.count("SELECT COUNT(*) FROM extents WHERE safety_state = 'held'");
     assert_eq!(held(), 3);
 
-    // The part row is gone after the read, and the key of the upload it
-    // led to carries a mark: the claim that was sorted as one of a
-    // known upload is refused. So is the other one, by the mark itself.
     t.sql("CREATE TABLE put_back AS SELECT * FROM upload_parts");
     let granted = claim(format!(
         "DELETE FROM upload_parts WHERE extent_id = '{of_upload}'; \
@@ -1487,10 +1281,6 @@ async fn the_read_that_sorts_the_rows_of_a_claim_proves_nothing() {
          DROP TABLE put_back",
     );
 
-    // The extent is in another bucket after the read, one with a marked
-    // key that an upload was begun on: the claim that was sorted into
-    // the first bucket is refused, behind a guard that passed (the
-    // first bucket is asked about again, and found clean).
     assert_eq!(t.verdicts().len(), 1);
     assert!(t.verdicts()[0].starts_with("marked:"));
     t.sql("DELETE FROM scan_cursors WHERE k LIKE 'orphans:bucket:%'");
@@ -1512,16 +1302,12 @@ async fn the_read_that_sorts_the_rows_of_a_claim_proves_nothing() {
     assert_eq!(t.blobs().len(), 3);
 }
 
-/// The parts whose upload is not known wait while a key of their bucket
-/// carries the mark. Those of another bucket, claimed in the same
-/// call, do not wait with them, whichever bucket comes first.
 #[tokio::test(flavor = "current_thread")]
 async fn a_marked_key_holds_back_the_parts_of_its_own_bucket_only() {
     for marked in [BUCKET, "other"] {
         let t = setup().await;
         let other = t.rig.bucket("other", false).await;
         t.rig.grant(AKID, &other, Perm::Rw).await;
-        // In each bucket, the older bytes of a part that was uploaded again.
         for bucket in [BUCKET, "other"] {
             t.bucket.set(bucket);
             let id = t.create("k").await;
@@ -1555,13 +1341,7 @@ async fn a_marked_key_holds_back_the_parts_of_its_own_bucket_only() {
         assert_eq!(granted.iter().filter(|g| **g).count(), 1);
     }
 }
-// ---------------------------------------------------------------------------
-// The answer about the marks of a bucket, kept for a day
-// ---------------------------------------------------------------------------
 
-/// An upload on `key` with one part that was uploaded again: the older
-/// bytes are a part whose upload the catalogue no longer knows. Returns
-/// their blob.
 async fn replaced_part(t: &T, key: &str, seed: u8) -> String {
     let before = t.blobs();
     let id = t.create(key).await;
@@ -1572,7 +1352,6 @@ async fn replaced_part(t: &T, key: &str, seed: u8) -> String {
     old.into_iter().next().unwrap()
 }
 
-/// The open `delete_safety` row of a blob.
 fn row_of(t: &T, blob: &str) -> GcRow {
     let queued = t.queued();
     let q = queued
@@ -1582,16 +1361,10 @@ fn row_of(t: &T, blob: &str) -> GcRow {
     gc_row(q.id, &q.extent)
 }
 
-/// A bucket with a marked key is asked once, and for the rest of the
-/// day its parts of unknown uploads are refused without a statement
-/// that writes or reads the uploads. Settling the key frees them with
-/// the next answer, a day after the last.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bucket_with_a_marked_key_is_asked_once_a_day() {
     let t = setup().await;
     let old = replaced_part(&t, "k", 1).await;
-    // A completion on another key of the bucket fails after it stored
-    // its record.
     let other = t.create("other").await;
     let etag = t.part("other", &other, 1, &pattern(9, 100)).await;
     t.complete_lost("other", &other, &[(1, &etag)]).await;
@@ -1603,28 +1376,21 @@ async fn a_bucket_with_a_marked_key_is_asked_once_a_day() {
     assert!(t.verdicts().is_empty());
     assert!(!t.collect(&row, cutoff).await);
     assert_eq!(t.verdicts(), [format!("marked:{}", asked.0)]);
-    // Asked again the same day: no batch at all.
     let sql = &t.catalog().sql;
     sql.reset_write_steps();
     t.advance(DAY - 1);
     assert!(!t.collect(&row, t.cutoff()).await);
     assert_eq!(sql.write_steps(), 0);
-    // The key is settled. The answer of the day stands.
     t.delete("other").await;
     assert_eq!(t.count(MARKS), 0);
     assert!(!t.collect(&row, t.cutoff()).await);
     assert_eq!(t.verdicts(), [format!("marked:{}", asked.0)]);
-    // A day after it the bucket is asked again, and the part goes.
     t.advance(1);
     assert!(t.collect(&row, t.cutoff()).await);
     assert_eq!(t.verdicts(), [format!("clean:{}", t.now().0)]);
     assert!(!t.blobs().contains(&old));
 }
 
-/// A mark that is raised after the bucket was found clean holds back
-/// nothing that day, and need not: its record was stored now, from a
-/// part list that the part dropped 31 days ago is not in. The replay
-/// makes an object of that record, and it reads.
 #[tokio::test(flavor = "current_thread")]
 async fn a_mark_raised_after_the_answer_names_no_part_dropped_before_it() {
     let t = setup().await;
@@ -1635,20 +1401,14 @@ async fn a_mark_raised_after_the_answer_names_no_part_dropped_before_it() {
     assert!(t.collect(&row_of(&t, &first), cutoff).await);
     assert_eq!(t.verdicts(), [format!("clean:{}", t.now().0)]);
 
-    // An hour later a completion on the same key fails after it stored
-    // its record: the key is marked, and the record names the parts
-    // that upload lists now.
     t.advance(HOUR);
     let id = t.create("k").await;
     let body = pattern(7, 300);
     let etag = t.part("k", &id, 1, &body).await;
     t.complete_lost("k", &id, &[(1, &etag)]).await;
     assert_eq!(t.count(MARKS), 1);
-    // The other old part goes by the answer of an hour ago.
     assert!(t.collect(&row_of(&t, &second), cutoff).await);
     assert!(!t.blobs().contains(&second));
-    // A part of the marked upload itself does not: its upload is known,
-    // and that check is made by the claim.
     t.abort("k", &id).await;
     t.advance(ORPHAN_GRACE_MS - HOUR);
     for q in t.queued().iter().filter(|q| !q.done) {
@@ -1660,8 +1420,6 @@ async fn a_mark_raised_after_the_answer_names_no_part_dropped_before_it() {
     assert!(t.get("k").await == body);
 }
 
-/// The claim does not lean on what it read about the answer: the batch
-/// proves that the row says clean, and young enough.
 #[tokio::test(flavor = "current_thread")]
 async fn the_answer_about_a_bucket_is_proved_by_the_batch_of_the_claim() {
     let t = setup().await;
@@ -1673,13 +1431,10 @@ async fn the_answer_about_a_bucket_is_proved_by_the_batch_of_the_claim() {
     ];
     t.advance(ORPHAN_GRACE_MS);
     let (now, cutoff) = (t.now(), t.cutoff());
-    // The bucket is found clean.
     assert!(t.collect(&row_of(&t, &blobs[0]), cutoff).await);
     let clean = format!("clean:{}", now.0);
     assert_eq!(t.verdicts(), std::slice::from_ref(&clean));
 
-    // An answer from a time that is still to come is not used: the
-    // bucket is asked about again.
     t.sql(&format!(
         "UPDATE scan_cursors SET v = 'marked:{}' WHERE k LIKE 'orphans:bucket:%'",
         now.0 + 1
@@ -1687,10 +1442,6 @@ async fn the_answer_about_a_bucket_is_proved_by_the_batch_of_the_claim() {
     assert!(t.collect(&row_of(&t, &blobs[3]), cutoff).await);
     assert_eq!(t.verdicts(), std::slice::from_ref(&clean));
 
-    // Between the read of a claim and its batch the row comes to say
-    // something else: marked, clean a day ago, nothing a number can be
-    // read from, a word that is not "clean" before a time, or it is
-    // gone.
     let stale = now.0 - DAY;
     let changes = [
         format!(
@@ -1724,7 +1475,6 @@ async fn the_answer_about_a_bucket_is_proved_by_the_batch_of_the_claim() {
         t.count("SELECT COUNT(*) FROM extents WHERE safety_state = 'deleted'"),
         2
     );
-    // One millisecond younger than a day is young enough.
     t.sql(&format!(
         "INSERT INTO scan_cursors(k, v) SELECT 'orphans:bucket:' || id, 'clean:{}' FROM buckets \
          WHERE true ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -1734,36 +1484,15 @@ async fn the_answer_about_a_bucket_is_proved_by_the_batch_of_the_claim() {
     assert_eq!(t.verdicts(), [format!("clean:{}", stale + 1)]);
 }
 
-// ---------------------------------------------------------------------------
-// After a replay
-// ---------------------------------------------------------------------------
-
-/// What `undone_restore` leaves.
 struct Undone {
-    /// The older bytes of part 1, dropped on the history that was kept.
     old: String,
     dropped: UnixMs,
-    /// When the replay after the undoing ended.
     ended: UnixMs,
-    /// The upload as the history that was left has it: its id, the
-    /// ETag of its part 1, and that part's bytes (the older ones).
     id: String,
     etag: String,
     body: Vec<u8>,
 }
 
-/// The history that one history of the database cannot have:
-///
-/// - day 9: an upload is open, with two parts;
-/// - day 10: part 1 is uploaded again, and its older bytes are dropped;
-/// - day 10.5: the database is taken back to day 9, where the upload
-///   lists the older bytes, and replayed. The service runs on;
-/// - day 11.9: the state `left`;
-/// - day 12: the restore is undone (the database is taken back to day
-///   10.5 less a moment) and replayed, which takes the hour before day
-///   12. The drop of day 10 is back.
-///
-/// Time Travel reaches `left` until day 41.9.
 async fn undone_restore(t: &mut T) -> Undone {
     let before = t.blobs();
     let id = t.create("k").await;
@@ -1783,8 +1512,6 @@ async fn undone_restore(t: &mut T) -> Undone {
     t.bookmark("day10");
     t.advance(1);
 
-    // Taken back to day 9. The cron run finds the catalogue behind its
-    // stamp, and the replay opens it again.
     let behind = |t: &T| {
         t.rig.bridge.jobs.inner.take();
         let report = t.rig.bridge.dispatch().now_or_never().unwrap().unwrap();
@@ -1799,8 +1526,6 @@ async fn undone_restore(t: &mut T) -> Undone {
     t.bookmark("left");
     t.advance(DAY / 10 - HOUR);
 
-    // The restore is undone. The replay takes an hour, and it is from
-    // its end that the collector waits.
     t.time_travel("day10");
     assert!(behind(t));
     t.replay_taking(HOUR).await;
@@ -1818,9 +1543,6 @@ async fn undone_restore(t: &mut T) -> Undone {
     }
 }
 
-/// After a replay the collector waits the grace period once more, to
-/// the millisecond: a part dropped 31 days ago stays until the replay
-/// ended 31 days ago as well.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_holds_the_collector_for_the_grace_period() {
     let mut t = setup().await;
@@ -1828,7 +1550,6 @@ async fn a_replay_holds_the_collector_for_the_grace_period() {
     let row = row_of(&t, &u.old);
     let all = t.blobs();
 
-    // The part was dropped 31 days ago, and more.
     for at in [
         u.dropped.plus_ms(ORPHAN_GRACE_MS),
         u.dropped.plus_ms(ORPHAN_GRACE_MS + DAY),
@@ -1839,7 +1560,6 @@ async fn a_replay_holds_the_collector_for_the_grace_period() {
         t.pass().await;
         assert_eq!(t.blobs(), all, "{at:?}");
         assert!(!t.collect(&row, t.cutoff()).await);
-        // No answer about the bucket is asked for or kept meanwhile.
         assert!(t.verdicts().is_empty());
     }
     assert_eq!(
@@ -1854,10 +1574,6 @@ async fn a_replay_holds_the_collector_for_the_grace_period() {
     assert_eq!(t.blobs(), left);
 }
 
-/// Why it waits. On the day the part has been dropped for 31 days, the
-/// history that the undone restore left is 29 days old: the database is
-/// taken back to it, the upload there lists the older bytes of part 1,
-/// and it completes with them and reads back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_history_left_by_an_undone_restore_still_reads_its_parts() {
     let mut t = setup().await;
@@ -1875,12 +1591,6 @@ async fn a_history_left_by_an_undone_restore_still_reads_its_parts() {
     assert!(t.get("k").await == u.body);
 }
 
-// ---------------------------------------------------------------------------
-// A claim that an error cuts short
-// ---------------------------------------------------------------------------
-
-/// The catalogue of a test, with one batch that fails: the one after
-/// `pass` batches that went through.
 struct FailsABatch<'a> {
     inner: &'a FailSql,
     pass: Cell<Option<u32>>,
@@ -1907,20 +1617,10 @@ impl Sql for FailsABatch<'_> {
     }
 }
 
-/// The rows of a window are claimed in more than one batch. When one
-/// fails, the claims of the others, before it and after it, are still
-/// decided and answered as granted, with the error: the catalogue says
-/// those copies are gone, so they must go now and not wait for a pass
-/// that finds them again; and a group whose batch fails does not hold
-/// up the groups after it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_claim_that_an_error_cuts_short_keeps_what_it_granted() {
-    // The batch that fails: the one of the known uploads (the first),
-    // the one that asks about the bucket, then the one that claims
-    // behind the answer. The rows: of an unknown upload, of a known.
     for (pass, expect) in [(0, [true, false]), (1, [false, true]), (2, [false, true])] {
         let t = setup().await;
-        // A part of a known upload, and one of an unknown.
         let before = t.blobs();
         let id = t.create("a").await;
         t.part("a", &id, 1, &pattern(1, 100)).await;
@@ -1943,13 +1643,10 @@ async fn a_claim_that_an_error_cuts_short_keeps_what_it_granted() {
             t.count("SELECT COUNT(*) FROM extents WHERE safety_state = 'deleted'"),
             1
         );
-        // The row that was not decided goes with a later claim.
         assert_eq!(t.collect_all(&rows, cutoff).await, [true, true]);
     }
 }
 
-/// A bucket that cannot be asked about does not hold up the next one:
-/// whichever of two comes first, the parts of the other are decided.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bucket_whose_batch_fails_does_not_hold_up_the_next() {
     for down in [BUCKET, "other"] {
@@ -1976,8 +1673,6 @@ async fn a_bucket_whose_batch_fails_does_not_hold_up_the_next() {
     }
 }
 
-/// The same through the job. It deletes the copies that its claim was
-/// granted, closes their rows, and asks to run again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_job_whose_claim_an_error_cuts_short_deletes_what_was_granted() {
     let t = setup().await;
@@ -1987,14 +1682,12 @@ async fn a_job_whose_claim_an_error_cuts_short_deletes_what_was_granted() {
     t.abort("a", &id).await;
     let known: BTreeSet<String> = t.blobs().difference(&before).cloned().collect();
     let unknown = replaced_part(&t, "b", 3).await;
-    // The upload on `b` is open, and keeps the bytes of now.
     let kept: BTreeSet<String> = t
         .blobs()
         .into_iter()
         .filter(|blob| !known.contains(blob))
         .collect();
     t.advance(ORPHAN_GRACE_MS);
-    // The database fails the batch that keeps the answer about a bucket.
     t.sql(
         "CREATE TRIGGER down BEFORE INSERT ON scan_cursors WHEN NEW.k LIKE 'orphans:bucket:%' \
          BEGIN SELECT RAISE(ABORT, 'database down'); END;",
@@ -2007,7 +1700,6 @@ async fn a_job_whose_claim_an_error_cuts_short_deletes_what_was_granted() {
         t.rig.bridge.run_job(&job).await,
         JobOutcome::Retry { .. }
     ));
-    // The part of the aborted upload went, and its row is closed.
     assert_eq!(t.blobs(), kept);
     assert!(kept.contains(&unknown));
     assert_eq!(
@@ -2019,7 +1711,6 @@ async fn a_job_whose_claim_an_error_cuts_short_deletes_what_was_granted() {
         1
     );
 
-    // The other goes with the next pass.
     t.sql("DROP TRIGGER down;");
     t.advance(REST);
     t.pass().await;
@@ -2028,10 +1719,6 @@ async fn a_job_whose_claim_an_error_cuts_short_deletes_what_was_granted() {
     assert_eq!(t.blobs(), left);
 }
 
-/// A row is closed only where the catalogue says the copy is gone. A
-/// database taken back, between the claim of a job and its last step,
-/// to before that claim says `held`: the row stays open there, and the
-/// next claim sets the state and the usage right and closes it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_row_is_closed_only_where_the_catalogue_says_the_copy_is_gone() {
     let t = setup().await;
@@ -2084,7 +1771,6 @@ async fn a_blob_delete_that_fails_is_repeated_by_the_next_pass() {
     t.advance(ORPHAN_GRACE_MS);
     *t.rig.bridge.safety.fail_delete.borrow_mut() = Some(stuck.clone());
 
-    // The job fails and asks to run again; the other part went.
     t.rig.bridge.jobs.inner.take();
     assert!(t.rig.bridge.dispatch().await.unwrap().gc_enqueued);
     let job = t.rig.bridge.jobs.inner.take().remove(0).job;
@@ -2093,7 +1779,6 @@ async fn a_blob_delete_that_fails_is_repeated_by_the_next_pass() {
         JobOutcome::Retry { .. }
     ));
     assert_eq!(t.blobs(), BTreeSet::from([stuck.clone()]));
-    // The catalogue already says the copy is gone; its row is open.
     assert_eq!(
         t.count("SELECT COUNT(*) FROM extents WHERE safety_state = 'deleted'"),
         2
@@ -2102,7 +1787,6 @@ async fn a_blob_delete_that_fails_is_repeated_by_the_next_pass() {
         t.count("SELECT COUNT(*) FROM gc WHERE done_at IS NULL AND action = 'delete_safety'"),
         1
     );
-    // The job that runs again reads the rest of the pass: nothing.
     assert_eq!(t.rig.bridge.run_job(&job).await, JobOutcome::Ack);
     assert_eq!(t.blobs().len(), 1);
 
@@ -2122,15 +1806,12 @@ async fn nothing_is_deleted_on_a_catalogue_behind_its_stamp() {
     let id = t.create("k").await;
     t.part("k", &id, 1, &pattern(1, 100)).await;
     t.abort("k", &id).await;
-    // The stamp was raised (a cron run does), and the catalogue is then
-    // taken back to before that.
     t.rig.bridge.dispatch().await.unwrap();
     assert!(t.count("SELECT counter FROM rollback_stamp") >= 1);
     t.sql("UPDATE rollback_stamp SET counter = counter - 1");
     let blobs = t.blobs();
     t.advance(ORPHAN_GRACE_MS + DAY);
 
-    // The job on its own: it compares the stamp before it reads a row.
     let job = Job::Gc { v: 1 };
     assert_eq!(t.rig.bridge.run_job(&job).await, JobOutcome::Ack);
     assert_eq!(t.blobs(), blobs);
@@ -2138,8 +1819,6 @@ async fn nothing_is_deleted_on_a_catalogue_behind_its_stamp() {
         t.count("SELECT COUNT(*) FROM scan_cursors WHERE k = 'orphans'"),
         0
     );
-    // The cron run finds the rollback and records it; from then on the
-    // claim refuses as well.
     t.rig.bridge.jobs.inner.take();
     assert!(t.rig.bridge.dispatch().await.unwrap().rolled_back);
     for q in t.queued() {
@@ -2148,14 +1827,6 @@ async fn nothing_is_deleted_on_a_catalogue_behind_its_stamp() {
     assert_eq!(t.blobs(), blobs);
 }
 
-// ---------------------------------------------------------------------------
-// The scan
-// ---------------------------------------------------------------------------
-
-/// Many open rows that are not parts (the rows of deleted objects, all
-/// due at the same millisecond) in front of, between and behind the
-/// orphans: every window reads its share and no more, and a pass finds
-/// every orphan.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pass_steps_over_the_rows_of_deleted_objects_a_window_at_a_time() {
     let t = setup().await;
@@ -2203,7 +1874,6 @@ async fn a_pass_steps_over_the_rows_of_deleted_objects_a_window_at_a_time() {
     assert_eq!(t.blobs().len(), 4);
     let open = t.count("SELECT COUNT(*) FROM gc") as usize;
 
-    // One window a cron run, each at most ORPHAN_SCAN rows further.
     let mut jobs = 0;
     let mut at = (i64::MIN, 0);
     while t.tick().await {
@@ -2230,8 +1900,6 @@ async fn a_pass_steps_over_the_rows_of_deleted_objects_a_window_at_a_time() {
         assert!(stepped <= scan, "{stepped}");
         at = next;
     }
-    // Rows closed by the pass leave the count of open ones behind it,
-    // so the windows are as many as the open rows need, or one more.
     let windows = open.div_ceil(scan) as u32;
     assert!(
         jobs == windows || jobs == windows + 1,
@@ -2246,7 +1914,6 @@ async fn a_pass_steps_over_the_rows_of_deleted_objects_a_window_at_a_time() {
         t.count("SELECT COUNT(*) FROM gc WHERE done_at IS NOT NULL"),
         3
     );
-    // The scan rests: no job until the day is over.
     assert!(!t.tick().await);
     t.advance(DAY - 1);
     assert!(!t.tick().await);
@@ -2254,8 +1921,6 @@ async fn a_pass_steps_over_the_rows_of_deleted_objects_a_window_at_a_time() {
     assert!(t.tick().await);
 }
 
-/// A job takes at most `ORPHAN_BATCH` parts, and the next one goes on
-/// behind the last it took.
 #[tokio::test(flavor = "current_thread")]
 async fn a_job_takes_a_bounded_number_of_parts() {
     let t = setup().await;
@@ -2286,11 +1951,6 @@ async fn a_job_takes_a_bounded_number_of_parts() {
     );
 }
 
-/// `GC_MODE=disposable` and `GC_ORPHANS=on` together, in a disposable
-/// bucket, where a dropped part has a row that both collectors take.
-/// Whichever gets to a row first, and wherever the other one comes in,
-/// the copy goes once, the row is closed once, and a row that is closed
-/// is not claimed again.
 #[tokio::test(flavor = "current_thread")]
 async fn both_collectors_on_one_row() {
     let t = setup_with(|cfg| cfg.gc_mode = GcMode::Disposable).await;
@@ -2337,13 +1997,9 @@ async fn both_collectors_on_one_row() {
         })
     };
 
-    // 0: this collector claimed, and its job ended before the delete.
-    // The other one takes the row from there.
     assert!(claim(&rows[0]).await);
     assert_eq!(state(&rows[0]), ("deleted".to_string(), 0));
     assert!(begins(&rows[0]).await);
-    // 1: the other one was told to delete, and this one claims before
-    // it did; then both finish, this one first.
     assert!(begins(&rows[1]).await);
     assert!(claim(&rows[1]).await);
     catalog.gc_orphan_done(rows[1].id, now).await.unwrap();
@@ -2351,16 +2007,12 @@ async fn both_collectors_on_one_row() {
     assert_eq!(state(&rows[1]), ("deleted".to_string(), 1));
     assert!(!claim(&rows[1]).await);
     assert!(!begins(&rows[1]).await);
-    // 2: the same, and the other one finishes first.
     assert!(begins(&rows[2]).await);
     assert!(claim(&rows[2]).await);
     catalog.gc_done(rows[2].id, now).await.unwrap();
     catalog.gc_orphan_done(rows[2].id, now).await.unwrap();
     assert_eq!(state(&rows[2]), ("deleted".to_string(), 1));
     assert!(!claim(&rows[2]).await);
-    // No blob was deleted yet. The jobs delete those of 0 and 3; the
-    // rows of 1 and 2 were closed above by hand, without a delete, and
-    // a closed row is nobody's any more.
     assert_eq!(t.blobs().len(), 4);
     t.pass().await;
     t.advance(REST);
@@ -2382,22 +2034,10 @@ async fn both_collectors_on_one_row() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Rows read and written
-// ---------------------------------------------------------------------------
-
-/// The parts whose upload is not known (here: each uploaded twice) need
-/// the one statement that reads every upload of the catalogue. It runs
-/// once a day for a bucket, however many such parts and windows there
-/// are: with a thousand more uploads in the catalogue, the first claim
-/// of a day costs a few steps per upload more, and the claims of the
-/// rest of that day cost what they cost without them.
 #[tokio::test(flavor = "current_thread")]
 async fn the_uploads_of_a_bucket_are_read_once_a_day() {
     const PARTS: u16 = 40;
     const UPLOADS: u64 = 1000;
-    // When the windows are claimed, from the first: the same
-    // millisecond, the last one of that day, the first of the next.
     const AT: [i64; 4] = [0, 0, DAY - 1, DAY];
     let mut cost = Vec::new();
     for uploads in [0, UPLOADS] {
@@ -2407,7 +2047,6 @@ async fn the_uploads_of_a_bucket_are_read_once_a_day() {
             t.part("k", &id, n, &[1, n as u8]).await;
             t.part("k", &id, n, &[2, n as u8]).await;
         }
-        // Uploads of other keys, long over.
         t.sql(&format!(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {uploads}) \
              INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, \
@@ -2431,12 +2070,10 @@ async fn the_uploads_of_a_bucket_are_read_once_a_day() {
             sql.reset_write_steps();
             let granted = claim_rows(t.catalog(), window, t.now(), t.cutoff()).await;
             assert_eq!(granted, vec![true; window.len()]);
-            // One read sorts the rows.
             assert_eq!(sql.read_stats().queries, 1);
             steps.push(sql.write_steps());
         }
         assert_eq!(steps.len(), AT.len());
-        // The answer of the first day, then the one of the second.
         assert_eq!(t.verdicts(), [format!("clean:{}", start.0 + DAY)]);
         cost.push(steps);
     }
@@ -2450,15 +2087,9 @@ async fn the_uploads_of_a_bucket_are_read_once_a_day() {
     for asked in [more[0], more[3]] {
         assert!((1..=30).contains(&(asked / UPLOADS)), "{few:?} {many:?}");
     }
-    // What it must not cost: a read of the uploads for every window.
     assert_eq!(more[1..3], [0, 0], "{few:?} {many:?}");
 }
 
-/// What D1 bills for one collected part, on the schema of today and on
-/// the one after the superseded indexes are dropped: three rows. The
-/// extent row, the usage counter its trigger moves, and the `gc` row.
-/// The partial indexes the two rows leave cost nothing (an index entry
-/// removed is not billed).
 #[tokio::test(flavor = "current_thread")]
 async fn rows_written_per_collected_part() {
     for next_schema in [false, true] {
@@ -2473,7 +2104,6 @@ async fn rows_written_per_collected_part() {
         }
         t.abort("k", &id).await;
         t.advance(ORPHAN_GRACE_MS);
-        // The job on its own, without the cron run that sent it.
         t.rig.bridge.jobs.inner.take();
         assert!(t.rig.bridge.dispatch().await.unwrap().gc_enqueued);
         t.rig.bridge.jobs.inner.take();
@@ -2496,7 +2126,6 @@ async fn rows_written_per_collected_part() {
         let parts = u64::from(parts);
         assert_eq!(by("UPDATE extents SET safety_state = 'deleted'"), 2 * parts);
         assert_eq!(by("UPDATE gc SET done_at"), parts);
-        // And one for the job: where the scan is.
         assert_eq!(by("INSERT INTO scan_cursors"), 1);
         assert_eq!(
             writes.billed(),
@@ -2511,11 +2140,6 @@ async fn rows_written_per_collected_part() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Random histories
-// ---------------------------------------------------------------------------
-
-/// splitmix64: the histories are the same on every run.
 struct Dice(u64);
 
 impl Dice {
@@ -2531,7 +2155,6 @@ impl Dice {
         &of[self.roll(of.len() as u64) as usize]
     }
 
-    /// A body of one extent, or (one time in four) of several.
     fn body(&mut self) -> Vec<u8> {
         let len = if self.roll(4) == 0 {
             EXTENT + 1 + self.roll(12_000) as usize
@@ -2546,7 +2169,6 @@ struct Part {
     etag: String,
     body: Vec<u8>,
     blobs: BTreeSet<String>,
-    /// The blob of its first extent.
     first: String,
 }
 
@@ -2556,65 +2178,37 @@ struct Upload {
     parts: BTreeMap<u16, Part>,
 }
 
-/// The blob of a dropped part.
 #[derive(Clone, Copy)]
 struct Orphan {
     dropped: i64,
-    /// The key of its upload.
     key: &'static str,
-    /// The first extent of a part that an abort or a completion
-    /// dropped: the one the catalogue can still tell the upload of.
     known: bool,
 }
 
-/// What the S3 calls of a history add up to.
 #[derive(Default)]
 struct Model {
     open: Vec<Upload>,
     objects: BTreeMap<&'static str, Vec<u8>>,
-    /// Keys an upload was ever begun on.
     uploaded: BTreeSet<&'static str>,
-    /// Keys a write failed on after it stored its record, with no
-    /// write or delete acknowledged since: the keys the catalogue marks.
     marked: BTreeSet<&'static str>,
-    /// Of those, the ones whose newest record is such a one, and the
-    /// object a replay makes of it. A PutObject mints its first id by
-    /// its own clock: its record can sort under one the key already has.
     lingering: BTreeMap<&'static str, Vec<u8>>,
-    /// The newest id a record of the key was stored under.
     top: BTreeMap<&'static str, String>,
-    /// The names of the records seen so far.
     records: BTreeSet<String>,
-    /// Every ciphertext blob that was ever stored.
     stored: BTreeSet<String>,
-    /// The blobs of dropped parts.
     orphans: BTreeMap<String, Orphan>,
-    /// The blobs the collector was right to delete.
     collected: BTreeSet<String>,
-    /// Blobs taken by a claim made after later S3 calls.
     raced: usize,
-    /// Claims that had to be refused, and were.
     refused: usize,
-    /// Of those, the ones for an orphan old enough that a lingering
-    /// record held back.
     held: usize,
-    /// What the collector was last told about the marks of the bucket,
-    /// and when: (the time, no key of an upload was marked).
     answer: Option<(i64, bool)>,
-    /// Old enough parts of unknown uploads that an answer of the day
-    /// let go under a mark raised since, and ones that it held back
-    /// after the last mark was gone.
     let_go_by_answer: usize,
     held_by_answer: usize,
 }
 
-/// Keys of uploads, and one that only ever sees whole objects.
 const KEYS: [&str; 4] = ["k0", "k1", "k2", "k3"];
 const EVERY_KEY: [&str; 5] = ["k0", "k1", "k2", "k3", "plain"];
 
 impl Model {
-    /// The blobs the store gained since the last call, and the first of
-    /// them that was sent to it.
     fn gained(&mut self, t: &T) -> (BTreeSet<String>, Option<String>) {
         let new: BTreeSet<String> = t.blobs().difference(&self.stored).cloned().collect();
         self.stored.extend(new.iter().cloned());
@@ -2626,7 +2220,6 @@ impl Model {
         (new.clone(), first.cloned())
     }
 
-    /// `again` = dropped by a second upload of its number.
     fn drop_part(&mut self, part: Part, key: &'static str, again: bool, now: UnixMs) {
         for blob in part.blobs {
             let orphan = Orphan {
@@ -2638,8 +2231,6 @@ impl Model {
         }
     }
 
-    /// The id of the record the last call stored, a generation's or a
-    /// tombstone: one at most.
     fn stored_record(&mut self, t: &T) -> Option<String> {
         let mut new = Vec::new();
         for name in t.rig.bridge.safety.keys() {
@@ -2655,9 +2246,6 @@ impl Model {
         new.pop()
     }
 
-    /// A write or a delete of the key was acknowledged: its record is
-    /// above every record of the key. Only a delete that found nothing,
-    /// on a key that is not marked, stores none.
     fn acknowledged(&mut self, t: &T, key: &'static str) {
         match self.stored_record(t) {
             Some(id) => {
@@ -2670,7 +2258,6 @@ impl Model {
         self.lingering.remove(key);
     }
 
-    /// A write of the key failed and left its record.
     fn lost(&mut self, t: &T, key: &'static str, body: Vec<u8>) {
         let id = self.stored_record(t).unwrap();
         self.marked.insert(key);
@@ -2680,12 +2267,10 @@ impl Model {
         }
     }
 
-    /// No key that an upload was ever begun on is marked.
     fn clean(&self) -> bool {
         !self.marked.iter().any(|key| self.uploaded.contains(key))
     }
 
-    /// Point 7 of the rule by the marks of now, in the model's words.
     fn free_now(&self, orphan: &Orphan) -> bool {
         if orphan.known {
             !self.marked.contains(orphan.key)
@@ -2694,9 +2279,6 @@ impl Model {
         }
     }
 
-    /// The answer about the bucket that the catalogue keeps, after a
-    /// claim at the time of now. It changes only when the last one is a
-    /// day old, and then it is what the marks of now say.
     #[track_caller]
     fn asked(&mut self, t: &T) {
         let now = t.now().0;
@@ -2717,10 +2299,6 @@ impl Model {
         }
     }
 
-    /// Point 7 of the rule for an old enough part that a claim at the
-    /// time of now named, after that claim. A part of a known upload
-    /// goes by the mark of its key. One of an unknown upload goes by
-    /// the answer about the bucket, which by then is a day old at most.
     #[track_caller]
     fn free(&mut self, orphan: &Orphan, now: UnixMs) -> bool {
         if orphan.known {
@@ -2739,7 +2317,6 @@ impl Model {
         clean
     }
 
-    /// The orphans old enough at `cutoff` that are still there.
     fn ripe(&self, cutoff: UnixMs) -> BTreeSet<String> {
         self.orphans
             .iter()
@@ -2748,14 +2325,12 @@ impl Model {
             .collect()
     }
 
-    /// The ones of them that no mark of now holds back.
     fn due_now(&self, cutoff: UnixMs) -> BTreeSet<String> {
         let mut ripe = self.ripe(cutoff);
         ripe.retain(|blob| self.free_now(&self.orphans[blob]));
         ripe
     }
 
-    /// The store holds every blob ever stored but the collected ones.
     #[track_caller]
     fn check_blobs(&self, t: &T, what: &str) {
         let expected: BTreeSet<String> = self.stored.difference(&self.collected).cloned().collect();
@@ -2784,7 +2359,6 @@ impl Model {
         }
     }
 
-    /// One S3 call.
     async fn write(&mut self, t: &T, dice: &mut Dice) -> &'static str {
         let now = t.now();
         match dice.roll(82) {
@@ -2802,7 +2376,6 @@ impl Model {
             10..=39 if !self.open.is_empty() => {
                 let u = dice.roll(self.open.len() as u64) as usize;
                 let n = 1 + dice.roll(3) as u16;
-                // One time in five the bytes it already has: a retry.
                 let body = match self.open[u].parts.get(&n) {
                     Some(have) if dice.roll(5) == 0 => have.body.clone(),
                     _ => dice.body(),
@@ -2826,7 +2399,6 @@ impl Model {
                 }
                 let key = self.open[u].key;
                 let etag = t.part_copy(key, &self.open[u].id, n, from).await;
-                // A part made by a copy is stored again, never shared.
                 let part = self.new_part(t, etag, body);
                 if let Some(old) = self.open[u].parts.insert(n, part) {
                     self.drop_part(old, key, true, now);
@@ -2865,15 +2437,12 @@ impl Model {
                     return "skip";
                 }
                 t.copy(from, to).await;
-                // A server-side copy stores nothing: it reads the
-                // extents of its source.
                 assert!(self.gained(t).0.is_empty());
                 let body = self.objects[from].clone();
                 self.objects.insert(to, body);
                 self.acknowledged(t, to);
                 "copy"
             }
-            // A delete, also of a key that has no object.
             68..=73 => {
                 let key = *dice.pick(&EVERY_KEY);
                 t.delete(key).await;
@@ -2881,8 +2450,6 @@ impl Model {
                 self.acknowledged(t, key);
                 "delete"
             }
-            // A completion whose record is stored and stays, and whose
-            // batch never runs. The upload is as it was.
             74..=78 => {
                 let Some(u) = self.with_parts(dice) else {
                     return "skip";
@@ -2902,12 +2469,10 @@ impl Model {
                 self.lost(t, key, body);
                 "lost complete"
             }
-            // The same of a PutObject.
             79..=81 => {
                 let key = *dice.pick(&EVERY_KEY);
                 let body = pattern(dice.roll(250) as u8, 1 + dice.roll(2000) as usize);
                 t.put_lost(key, &body).await;
-                // Its blob stays: the record names it.
                 assert_eq!(self.gained(t).0.len(), 1);
                 self.lost(t, key, body);
                 "lost put"
@@ -2916,7 +2481,6 @@ impl Model {
         }
     }
 
-    /// An open upload that has a part.
     fn with_parts(&self, dice: &mut Dice) -> Option<usize> {
         let with_parts: Vec<usize> = (0..self.open.len())
             .filter(|u| !self.open[*u].parts.is_empty())
@@ -2924,8 +2488,6 @@ impl Model {
         (!with_parts.is_empty()).then(|| *dice.pick(&with_parts))
     }
 
-    /// Completes the upload `u` with one of its parts; the others are
-    /// left out of the list.
     async fn complete(&mut self, t: &T, u: usize, dice: &mut Dice) {
         let now = t.now();
         let mut up = self.open.remove(u);
@@ -2941,15 +2503,12 @@ impl Model {
         }
     }
 
-    /// The collector, one of four ways.
     async fn collector(&mut self, t: &T, dice: &mut Dice) -> &'static str {
         match dice.roll(4) {
-            // Whole passes of the job, as the cron runs them.
             0 => {
                 self.passes(t, "pass").await;
                 "pass"
             }
-            // Whole passes through the catalogue, in small windows.
             1 => {
                 let (scan, limit) = (1 + dice.roll(9) as u32, 1 + dice.roll(4) as u32);
                 for whole in [false, true] {
@@ -2973,11 +2532,6 @@ impl Model {
                 }
                 "windows"
             }
-            // A window is read, S3 calls run, and only then are its
-            // rows claimed: what a job does that was slow. Half of the
-            // time its first row is claimed before the calls, so the
-            // bucket may be asked about before them and the answer
-            // used after.
             2 => {
                 let (now, cutoff) = (t.now(), t.cutoff());
                 let mut rows = t
@@ -2997,19 +2551,14 @@ impl Model {
                 }
                 "stale window"
             }
-            // A claim for every row there is, and for extents under
-            // rows that are not theirs.
             _ => {
                 let (now, cutoff) = (t.now(), t.cutoff());
                 let (ripe, due) = (self.ripe(cutoff), self.due_now(cutoff));
                 let queued = t.queued();
-                // First the extents under rows that are not theirs,
-                // while those rows are open.
                 let left: Vec<String> = t.blobs().into_iter().collect();
                 let open_due = queued.iter().filter(|q| {
                     !q.done && q.action == "delete_safety" && due.contains(&blob_of(&q.extent))
                 });
-                // (the row, the row it was made of, whether it is crossed)
                 let mut asked: Vec<(GcRow, &Queued, bool)> = Vec::new();
                 for row in open_due.take(3) {
                     for _ in 0..6 {
@@ -3020,8 +2569,6 @@ impl Model {
                     }
                 }
                 asked.extend(queued.iter().map(|q| (gc_row(q.id, &q.extent), q, false)));
-                // One call for each row, or one for all of them as the
-                // job makes it: the answers must be the same.
                 let answers = if dice.roll(2) == 0 {
                     let rows: Vec<GcRow> = asked.iter().map(|(row, ..)| row.clone()).collect();
                     t.collect_all(&rows, cutoff).await
@@ -3059,10 +2606,6 @@ impl Model {
         }
     }
 
-    /// A row the scan returned: it is a ripe orphan. Its claim goes
-    /// through whatever ran since, unless a record lingers over it by
-    /// now, or did when the bucket was last asked about. Returns
-    /// whether it went through.
     async fn take(&mut self, t: &T, row: &GcRow, cutoff: UnixMs, what: &str) -> bool {
         let blob = row.extent_id.safety_key();
         let orphan = self.orphans.get(&blob).copied();
@@ -3085,9 +2628,6 @@ impl Model {
         free
     }
 
-    /// Two passes of the job, as the cron runs them, a rest apart. The
-    /// first is the rest of the pass that the windows read before it
-    /// left off; the second is a whole one.
     async fn passes(&mut self, t: &T, what: &str) {
         for whole in [false, true] {
             t.advance(REST);
@@ -3096,8 +2636,6 @@ impl Model {
         }
     }
 
-    /// After a pass at the time of now. Whatever went was an orphan
-    /// that was due; after a whole pass every orphan that was due went.
     fn passed(&mut self, t: &T, whole: bool, what: &str) {
         let (now, cutoff) = (t.now(), t.cutoff());
         self.asked(t);
@@ -3114,8 +2652,6 @@ impl Model {
         self.check_blobs(t, what);
     }
 
-    /// The catalogue's own account matches: the extents it calls
-    /// deleted are the collected ones, and their rows are closed.
     fn check_catalogue(&self, t: &T) {
         let deleted: BTreeSet<String> = t.catalog().sql.with_conn(|c| {
             let mut stmt = c
@@ -3137,7 +2673,6 @@ impl Model {
         assert_eq!(closed, self.collected);
     }
 
-    /// Every key reads as the model has it.
     async fn check_objects(&self, t: &T, what: &str) {
         for key in EVERY_KEY {
             match self.objects.get(key) {
@@ -3148,26 +2683,20 @@ impl Model {
     }
 }
 
-/// What a history came to.
 #[derive(Default)]
 struct Tally {
-    /// Blobs stored, and the ones of dropped parts among them.
     stored: usize,
     orphans: usize,
-    /// Collected before the end of the history.
     early: usize,
     raced: usize,
     refused: usize,
     held: usize,
-    /// Blobs of dropped parts that a lingering record kept to the end,
-    /// and the objects the replay made of lingering records.
     kept: usize,
     revived: usize,
     let_go_by_answer: usize,
     held_by_answer: usize,
 }
 
-/// One history.
 async fn history(seed: u64, steps: u32) -> Tally {
     let t = setup().await;
     let mut dice = Dice(seed);
@@ -3187,8 +2716,6 @@ async fn history(seed: u64, steps: u32) -> Tally {
     m.check_catalogue(&t);
     let early = m.collected.len();
 
-    // Every object reads back, and every upload still open completes
-    // and reads back, whatever was collected around them.
     m.check_objects(&t, &format!("seed {seed}")).await;
     while let Some(u) = (0..m.open.len()).find(|u| !m.open[*u].parts.is_empty()) {
         let key = m.open[u].key;
@@ -3201,8 +2728,6 @@ async fn history(seed: u64, steps: u32) -> Tally {
     for up in std::mem::take(&mut m.open) {
         t.abort(up.key, &up.id).await;
     }
-    // In the end every dropped part goes but the ones a lingering
-    // record holds back, and nothing else ever does.
     let end = |m: &mut Model, what: &str| {
         t.advance(ORPHAN_GRACE_MS);
         let what = format!("seed {seed} {what}");
@@ -3217,8 +2742,6 @@ async fn history(seed: u64, steps: u32) -> Tally {
         .iter()
         .filter(|(blob, _)| !m.collected.contains(*blob));
     assert_eq!(left.filter(|(_, o)| !m.free_now(o)).count(), kept);
-    // Half of the histories go on: the keys are written or deleted,
-    // and then every dropped part goes.
     if seed.is_multiple_of(2) {
         for key in m.marked.iter().copied().collect::<Vec<_>>() {
             if dice.roll(2) == 0 {
@@ -3241,16 +2764,12 @@ async fn history(seed: u64, steps: u32) -> Tally {
         assert!(!t.collect(&gc_row(q.id, &q.extent), t.now()).await);
     }
 
-    // The catalogue is lost. The replay publishes every record: the
-    // lingering ones become objects, and every object reads, the
-    // collector having taken nothing a record on top of its key names.
     let revived = m.lingering.len();
     let report = t.restore().await;
     assert_eq!(report.damaged_total, 0, "seed {seed}: {report:?}");
     m.objects.append(&mut m.lingering);
     m.check_objects(&t, &format!("seed {seed} after the replay"))
         .await;
-    // And nothing goes after it.
     t.advance(ORPHAN_GRACE_MS);
     for _ in 0..2 {
         t.advance(REST);
@@ -3309,7 +2828,6 @@ async fn random_histories_delete_exactly_the_dropped_parts() {
          of the day about the bucket {let_go_by_answer} went under a mark raised since and \
          {held_by_answer} stayed after the last mark was gone"
     );
-    // The histories are worth their name.
     assert!(
         orphans > 1500 && stored > orphans + 1000,
         "{orphans} of {stored}"

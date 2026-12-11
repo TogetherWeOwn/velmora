@@ -1,25 +1,12 @@
-//! PAR2 creation benches at track-scale FLAC sizes. Report as ms/MB for the
-//! canary card; these numbers feed the card, not the `review_bench_guard`
-//! gate (that gate pins the verify/precheck benches only).
-//!
-//! Native runs: `cargo bench -p velmora --bench par2_create`.
-//!
-//! Geometry mirrors the posting pipeline: the slice is the design §4 example
-//! (11 cipher blocks = 721,072 article bytes, rounded down to 721,024), and
-//! bytes stream in article-sized pushes so slice assembly crosses chunk
-//! boundaries exactly as it will in production.
-
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::hint::black_box;
 use std::time::Duration;
 use velmora::par2::creator::{create_single_file, Par2Creator};
 
-// Design §4 example: 11 cipher blocks of article payload, aligned to 128.
 const ARTICLE_PUSH: usize = 721_072;
 const SLICE: u64 = 721_024;
 const FILENAME: &[u8] = b"par2-create-bench.bin";
 
-/// Deterministic PRNG (xorshift64*) so benches are stable across runs.
 fn pseudorandom(len: usize) -> Vec<u8> {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let mut out = Vec::with_capacity(len);
@@ -36,7 +23,6 @@ fn pseudorandom(len: usize) -> Vec<u8> {
 
 fn bench_create_group(c: &mut Criterion, label: &str, len: usize) {
     let data = pseudorandom(len);
-    // Sanity: the streaming path and the one-shot helper agree before timing.
     let mut streamed = Par2Creator::new(FILENAME, data.len() as u64, SLICE).unwrap();
     for chunk in data.chunks(ARTICLE_PUSH) {
         streamed.push(chunk).unwrap();

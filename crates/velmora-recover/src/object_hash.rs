@@ -1,5 +1,3 @@
-//! Streaming whole-object verification shared by restores and read-only checks.
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use crc::{Crc, CRC_32_ISCSI, CRC_32_ISO_HDLC, CRC_64_NVME};
 use sha2::Digest;

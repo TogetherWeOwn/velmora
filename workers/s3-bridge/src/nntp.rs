@@ -44,11 +44,8 @@ use velmora_bridge::{
     ProxyConfig, Result, SizeCommand, SizeOutcome, UnixMs, QUIT_SECS,
 };
 
-/// Largest article the bridge reads or posts (velmora articles are about
-/// 744 KB on the wire).
 pub const MAX_ARTICLE_BYTES: usize = 1024 * 1024;
 
-/// Per-operation socket timeout; one 1 MiB POST is a single write.
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(target_arch = "wasm32")]
@@ -65,8 +62,6 @@ async fn within_call<T>(secs: u32, call: impl Future<Output = Result<T>>) -> Res
     within(after(secs), call).await
 }
 
-/// `call`, unless `limit` ends first. A call that is done when the limit
-/// is too counts as done.
 async fn within<T>(
     limit: impl Future<Output = ()>,
     call: impl Future<Output = Result<T>>,
@@ -82,18 +77,15 @@ async fn within<T>(
     }
 }
 
-/// Ends after `secs` on the runtime's timer.
 async fn after(secs: u32) {
     after_ms(secs.saturating_mul(1000)).await
 }
 
-/// Ends after `ms` milliseconds on the runtime's timer.
 #[cfg(target_arch = "wasm32")]
 async fn after_ms(ms: u32) {
     worker::Delay::from(Duration::from_millis(u64::from(ms))).await;
 }
 
-/// Native builds open no socket, so there is nothing to bound.
 #[cfg(not(target_arch = "wasm32"))]
 async fn after_ms(_ms: u32) {
     std::future::pending().await
@@ -187,7 +179,6 @@ impl NntpSession for WorkerSession {
     }
 
     async fn quit(self) {
-        // A goodbye nobody answers must not hold the job either.
         let _ = within_call(QUIT_SECS, async {
             self.0.quit().await;
             Ok(())
@@ -196,8 +187,6 @@ impl NntpSession for WorkerSession {
     }
 }
 
-/// Opens sessions; keeps, per isolate, which host of a provider with
-/// several answered fastest.
 pub struct WorkerConnector {
     hosts: HostPicker,
 }
@@ -222,7 +211,6 @@ impl WorkerConnector {
         if permit.provider != provider.id {
             return Err(BridgeError::Invalid("permit is for another provider"));
         }
-        // Every endpoint passes the policy before any socket opens.
         for host in provider.endpoints() {
             nntp_config(provider, host)?;
         }
@@ -264,8 +252,6 @@ impl NntpConnector for WorkerConnector {
     }
 }
 
-/// One `connect`'s access to the network, for the host picker. Its
-/// sockets are opened under the caller's permit, one at a time.
 struct Dial<'a> {
     provider: &'a ProviderConfig,
     class: PermitClass,
@@ -277,18 +263,12 @@ impl Dialer for Dial<'_> {
     async fn probe(&self, host: &str, limit_ms: u32) -> Option<u32> {
         let cfg = nntp_config(self.provider, host).ok()?;
         let start = now();
-        // The socket is dropped, which closes it, at the end of this
-        // block: also after a probe that was cut off.
         let memory = proxy_memory();
         let net = WorkerNet(&self.provider.id);
-        // No proxy could be used a moment ago: a probe would measure
-        // the proxies, not the host, and cost its whole limit.
         if memory.all_down(&self.provider.proxies, start.0) {
             return None;
         }
         let (code, ms) = {
-            // One limit for opening and greeting. The proxy stage of a
-            // provider with proxies counts into the time.
             let mut opened = None;
             let code = within(after_ms(limit_ms), async {
                 let socket = open_routed(&net, &memory, &self.provider.proxies, &cfg).await?;
@@ -298,7 +278,6 @@ impl Dialer for Dial<'_> {
             .ok()
             .flatten();
             let mut socket = opened?;
-            // Timed to the greeting; the goodbye is not measured.
             let ms = now().0.saturating_sub(start.0);
             let _ = within(after_ms(PROBE_GOODBYE_MS), async {
                 hosts::goodbye(&mut socket, code.is_some()).await;
@@ -320,16 +299,11 @@ impl Dialer for Dial<'_> {
         bounded: bool,
     ) -> core::result::Result<WorkerSession, DialError> {
         let cfg = nntp_config(self.provider, host).map_err(DialError::Account)?;
-        // A failure of the proxy stage is the proxies' or the host's,
-        // never the account's: no login was sent.
         let net = WorkerNet(&self.provider.id);
         let socket = open_routed(&net, &proxy_memory(), &self.provider.proxies, &cfg)
             .await
             .map_err(|e| DialError::classify(e, false))?;
         let class = self.class;
-        // Set when the engine is about to log in: the greeting was
-        // accepted. A refusal before that is the host's, as a probe
-        // would count it; one after it is the account's.
         let greeted = Cell::new(false);
         let handshake = async {
             let client = NntpClient::connect_with_auth_guard(socket, &cfg, || {
@@ -369,8 +343,6 @@ fn refused(msg: String) -> BridgeError {
     )))
 }
 
-/// The engine config for one provider on one of its hosts, after the TLS
-/// policy.
 fn nntp_config(p: &ProviderConfig, host: &str) -> Result<NntpConfig> {
     let with_auth = !p.user.is_empty();
     let cfg = NntpConfig {
@@ -411,8 +383,6 @@ fn open_failed() -> BridgeError {
     )))
 }
 
-/// None of the provider's proxies could be used
-/// (`velmora_bridge::hosts::proxy_failure`).
 fn proxies_failed() -> BridgeError {
     BridgeError::Nntp(velmora::Error::Io(socks5::proxy_failure(
         io::ErrorKind::ConnectionRefused,
@@ -429,18 +399,11 @@ fn socks5_proxy(p: &ProxyConfig) -> Socks5Proxy {
     }
 }
 
-/// The two ways a socket to a provider is opened, and the timer that
-/// bounds the proxy stage. A trait so that the routing rule
-/// ([`open_routed`]) is tested without a socket.
 trait Net {
     type Socket;
 
-    /// A socket straight to the host of `cfg`.
     fn direct(&self, cfg: &NntpConfig) -> Result<Self::Socket>;
 
-    /// A socket to the host of `cfg` through `proxy`, under TLS with
-    /// the host. `progress` is set once the proxy accepted
-    /// the login.
     async fn via_proxy(
         &self,
         cfg: &NntpConfig,
@@ -448,10 +411,8 @@ trait Net {
         progress: &Progress,
     ) -> io::Result<Self::Socket>;
 
-    /// Ends after `ms` milliseconds.
     async fn limit(&self, ms: u32);
 
-    /// The time, in Unix milliseconds.
     fn now_ms(&self) -> i64;
 
     /// The proxy at `index` of the configured list was found unusable,
@@ -459,27 +420,13 @@ trait Net {
     fn note(&self, index: usize, outcome: &'static str);
 }
 
-/// Why a proxy is in the [`ProxyMemory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
-    /// The proxy itself could not be used: it did not answer, or
-    /// refused. Tried after the others.
     Failed,
-    /// The proxy accepted the login and did not get to the host. Tried
-    /// after the others as well, and not counted as down: what failed
-    /// may have been the host.
     Demoted,
-    /// Callers gave up on the proxy before its time limit was over,
-    /// after waiting this long in all (ms). It keeps its place, and has
-    /// that much less time on the next try.
     Waited(u32),
 }
 
-/// What is known about the proxies from the connects of a moment ago,
-/// by host and port, each with the time until which it holds. Kept per
-/// isolate, so that one proxy that does not answer costs its time limit
-/// once and not on every connect. It only changes the order: a proxy in
-/// here is still tried, and a provider with proxies has no other way.
 #[derive(Default)]
 struct ProxyMemory(RefCell<Vec<(String, u16, i64, Hold)>>);
 
@@ -494,23 +441,18 @@ impl ProxyMemory {
             .map(|(_, _, _, hold)| *hold)
     }
 
-    /// Whether the proxy itself could not be used a moment ago.
     fn is_down(&self, proxy: &ProxyConfig, now_ms: i64) -> bool {
         self.hold(proxy, now_ms) == Some(Hold::Failed)
     }
 
-    /// Whether the proxy is tried after the others.
     fn is_last(&self, proxy: &ProxyConfig, now_ms: i64) -> bool {
         matches!(self.hold(proxy, now_ms), Some(Hold::Failed | Hold::Demoted))
     }
 
-    /// Whether there are proxies and every one is down.
     fn all_down(&self, proxies: &[ProxyConfig], now_ms: i64) -> bool {
         !proxies.is_empty() && proxies.iter().all(|p| self.is_down(p, now_ms))
     }
 
-    /// Records what is known about `proxy` at `now_ms`; `None` = it
-    /// connected. Entries whose time is over are dropped on the way.
     fn set(&self, proxy: &ProxyConfig, hold: Option<Hold>, now_ms: i64) {
         let mut held = self.0.borrow_mut();
         held.retain(|(host, port, until, _)| {
@@ -526,48 +468,33 @@ thread_local! {
     static PROXY_MEMORY: Rc<ProxyMemory> = Rc::default();
 }
 
-/// This isolate's [`ProxyMemory`].
 fn proxy_memory() -> Rc<ProxyMemory> {
     PROXY_MEMORY.with(Rc::clone)
 }
 
-/// The time one proxy has to connect, in milliseconds.
 const PROXY_CONNECT_MS: u32 = PROXY_CONNECT_SECS * 1_000;
 
-/// How many proxies must answer that the host cannot be reached before
-/// a connect stops trying the others.
 const NAMED_REPLIES_END: u32 = 2;
 
-/// How one try of one proxy ended.
 #[derive(Clone, Copy)]
 enum End {
     Connected,
-    /// The proxy could not be used.
     Failed,
-    /// The proxy accepted the login and did not get to the host.
     Target,
 }
 
-/// One try of one proxy. When it ends the memory learns what came of
-/// it. A try that is dropped half way (the caller's own time limit, as
-/// a probe's) says little about the proxy: the limit may have been a
-/// short one. Only the time is counted then, and the proxy is held as
-/// unusable once callers waited [`PROXY_CONNECT_SECS`] for it in all.
 struct Try<'a, N: Net> {
     net: &'a N,
     memory: &'a ProxyMemory,
     proxy: &'a ProxyConfig,
-    /// The proxy's place in the configured list, for the log.
     index: usize,
     progress: Progress,
-    /// What the memory held when the try began, and the time.
     before: Option<Hold>,
     start_ms: i64,
     end: Option<End>,
 }
 
 impl<N: Net> Try<'_, N> {
-    /// The time callers waited for the proxy before this try.
     fn waited_ms(&self) -> u32 {
         match self.before {
             Some(Hold::Waited(ms)) => ms,
@@ -588,10 +515,6 @@ impl<N: Net> Drop for Try<'_, N> {
             Some(End::Connected) => None,
             Some(End::Failed) => Some(Hold::Failed),
             Some(End::Target) => Some(Hold::Demoted),
-            // Dropped from outside. A proxy that is tried last already
-            // stays so.
-            // The memory as it is now: another connect of the isolate
-            // may have learnt more while this one waited.
             None => {
                 let waited = match self.memory.hold(self.proxy, now_ms) {
                     Some(Hold::Failed | Hold::Demoted) => return,
@@ -614,19 +537,6 @@ impl<N: Net> Drop for Try<'_, N> {
     }
 }
 
-/// Opens the socket of one connect. A provider without proxies is
-/// connected directly. One with proxies is connected through them and
-/// in no other way: each in order, each within [`PROXY_CONNECT_SECS`],
-/// the first that connects wins. The proxies that `memory` holds as
-/// tried last come after the others, in order too.
-///
-/// When none connects, the failure says whose it was. If a proxy worked
-/// and did not connect to the host, it is the host's, and the next host
-/// is worth a try: the proxy reported so, or it accepted the login and
-/// the host did not answer in time. Otherwise it is the proxies'
-/// (`hosts::proxy_failure`). The direct route is not taken in either
-/// case.
-///
 /// One proxy answering that the host itself cannot be reached (RFC
 /// 1928, replies 4 and 5) does not end the connect: that proxy may be
 /// the one at fault, and the next may connect. When a second proxy
@@ -668,9 +578,6 @@ async fn open_routed<N: Net>(
         };
         let login = socks5_proxy(proxy);
         let stage = async { Ok(net.via_proxy(cfg, &login, &attempt.progress).await) };
-        // What callers waited for this proxy before counts into its time.
-        // Never less than a probe's time: a try a probe could not cut
-        // short is long enough to connect.
         let left_ms = PROXY_CONNECT_MS
             .saturating_sub(attempt.waited_ms())
             .max(PROBE_TIMEOUT_MS);
@@ -688,13 +595,10 @@ async fn open_routed<N: Net>(
                     break;
                 }
             }
-            // Out of time while the proxy was connecting to the host.
             Err(_) if attempt.progress.logged_in() => {
                 attempt.end = Some(End::Target);
                 host_refused = true;
             }
-            // The proxy failed, or did not get as far as the login in
-            // time.
             Ok(Err(_)) | Err(_) => attempt.end = Some(End::Failed),
         }
     }
@@ -705,7 +609,6 @@ async fn open_routed<N: Net>(
     })
 }
 
-/// The Workers runtime's sockets, for the provider of this id.
 struct WorkerNet<'a>(&'a str);
 
 #[cfg(target_arch = "wasm32")]
@@ -783,9 +686,6 @@ impl Net for WorkerNet<'_> {
     }
 }
 
-/// The socket of a session: the runtime's own for a direct connection
-/// (TLS by the runtime), or the one through a proxy (TLS made in the
-/// Worker, see `velmora::transports::worker_socks5`).
 #[cfg(target_arch = "wasm32")]
 mod routed {
     use std::io;
@@ -794,8 +694,6 @@ mod routed {
 
     pub enum Socket {
         Direct(WorkerTransport),
-        // Boxed: the TLS state is some hundred bytes, the direct socket
-        // a few.
         Proxied(Box<WorkerProxiedTransport>),
     }
 
@@ -821,7 +719,6 @@ mod routed {
     }
 }
 
-/// Native builds (`cargo check`, unit tests) have no Workers socket.
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::io;
@@ -861,8 +758,6 @@ mod tests {
         )
     }
 
-    /// A call that outlasts its limit ends as a timed-out transport
-    /// error; one that is done in time, or with the limit, is returned.
     #[test]
     fn a_call_is_cut_at_its_limit() {
         use futures_util::FutureExt;
@@ -874,13 +769,10 @@ mod tests {
         assert!(matches!(done.now_or_never(), Some(Ok(7))));
         let tie = within(ready(()), ready(Ok(7u8)));
         assert!(matches!(tie.now_or_never(), Some(Ok(7))));
-        // Natively nothing is cut: there is no socket to hold.
         let native = within_call(0, ready(Ok(7u8)));
         assert!(matches!(native.now_or_never(), Some(Ok(7))));
     }
 
-    /// The bounds the sessions are wired to: a read's calls are short
-    /// enough for its permit, and the goodbye is short for every class.
     #[test]
     fn the_bounds_follow_the_class_of_the_permit() {
         use velmora_bridge::{NNTP_CALL_SECS, READ_CALL_SECS};
@@ -918,33 +810,21 @@ mod tests {
         }
     }
 
-    /// What a fake proxy does with a connect.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Via {
         Connects,
-        /// The proxy cannot be reached, or refuses the bridge.
         Down,
-        /// The proxy works and did not connect to the host: its reply
-        /// to the request, with this code.
         Reply(u8),
-        /// The proxy accepts the login, and then waits for a host that
-        /// does not answer.
         HostSilent,
-        /// The proxy never answers.
         Hangs,
     }
 
-    /// A network that counts what was opened. `via` holds one entry per
-    /// proxy host.
     struct FakeNet {
         via: Vec<(&'static str, Via)>,
         direct: Cell<u32>,
         proxied: std::cell::RefCell<Vec<String>>,
-        /// Whether the bound on a proxy stage ends at once.
         cut: bool,
-        /// The bounds the proxy stages were given, in milliseconds.
         limits: std::cell::RefCell<Vec<u32>>,
-        /// What was logged: the proxy's index and the outcome.
         notes: std::cell::RefCell<Vec<(usize, &'static str)>>,
         now_ms: Cell<i64>,
         memory: ProxyMemory,
@@ -980,7 +860,6 @@ mod tests {
             progress: &Progress,
         ) -> io::Result<String> {
             self.proxied.borrow_mut().push(proxy.host.clone());
-            // The handshake itself, against a scripted proxy.
             let handshake = |replies: &'static [u8], hangs: bool| async move {
                 let mut script = Script(replies, hangs);
                 let (user, pass) = (proxy.username.as_str(), proxy.password.as_str());
@@ -995,7 +874,6 @@ mod tests {
                     socks5::ERR_IO,
                 )),
                 Via::Reply(code) => {
-                    // What the handshake returns for a refused CONNECT.
                     let replies = vec![5, 2, 1, 0, 5, *code, 0, 1, 0, 0, 0, 0, 0, 0];
                     let e = handshake(replies.leak(), false).await.unwrap_err();
                     assert!(socks5::is_target_failure(&e));
@@ -1025,8 +903,6 @@ mod tests {
         }
     }
 
-    /// A proxy's answers, and whether it then goes silent instead of
-    /// closing.
     struct Script(&'static [u8], bool);
 
     impl velmora::transport::Transport for Script {
@@ -1075,13 +951,10 @@ mod tests {
             .unwrap()
     }
 
-    /// What was opened through proxies since the last look.
     fn tried(net: &FakeNet) -> Vec<String> {
         std::mem::take(&mut *net.proxied.borrow_mut())
     }
 
-    /// A provider without proxies is connected directly, and one with
-    /// proxies through the first that connects.
     #[test]
     fn a_provider_goes_the_way_it_is_configured() {
         let (p, cfg) = proxied(&[]);
@@ -1102,9 +975,6 @@ mod tests {
         assert_eq!(net.direct.get(), 0);
     }
 
-    /// The proxies are tried in order; the next one takes over from one
-    /// that is down, hangs or did not connect to the host without
-    /// naming it (the general failure, or silence).
     #[test]
     fn the_next_proxy_takes_over() {
         for first in [
@@ -1120,7 +990,6 @@ mod tests {
                 ("a.proxy.example", first),
                 ("b.proxy.example", Via::Connects),
             ]);
-            // Only a proxy that waits runs into the bound.
             net.cut = matches!(first, Via::Hangs | Via::HostSilent);
             assert_eq!(
                 route(&net, &p, &cfg).unwrap(),
@@ -1134,9 +1003,6 @@ mod tests {
         }
     }
 
-    /// Every proxy of the provider is down, or hangs: the connect fails
-    /// as a proxy failure, and no direct socket was opened. The failure
-    /// names no proxy and no login.
     #[test]
     fn no_direct_connect_when_every_proxy_is_down() {
         for down in [Via::Down, Via::Hangs] {
@@ -1154,8 +1020,6 @@ mod tests {
                 DialError::classify(err, false),
                 DialError::Proxy(_)
             ));
-            // Again, with both proxies known as down: both are tried,
-            // and still nothing goes direct.
             let err = route(&net, &p, &cfg).unwrap_err();
             assert_eq!(net.direct.get(), 0, "a direct socket was opened");
             assert_eq!(net.proxied.borrow().len(), 4);
@@ -1166,10 +1030,6 @@ mod tests {
         }
     }
 
-    /// A proxy that works and did not connect to the host: the failure is
-    /// the host's (the next host is tried), not the proxies', and still
-    /// nothing was opened directly. The proxy said so, or it accepted
-    /// the login and the host did not answer before the bound.
     #[test]
     fn a_host_the_proxy_cannot_reach_is_a_host_failure() {
         for unreached in [Via::Reply(5), Via::Reply(1), Via::HostSilent] {
@@ -1186,9 +1046,6 @@ mod tests {
                 DialError::classify(err, false),
                 DialError::Unreachable(_)
             ));
-            // The proxy that got as far as the login is not held as
-            // down; the one that failed is. Both are logged, by their
-            // place in the list.
             assert!(net.memory.is_down(&p.proxies[0], net.now_ms()));
             assert!(!net.memory.is_down(&p.proxies[1], net.now_ms()));
             assert!(!net.memory.all_down(&p.proxies, net.now_ms()));
@@ -1199,9 +1056,6 @@ mod tests {
         }
     }
 
-    /// A proxy that accepts the login and does not get to the host is
-    /// tried after the others from then on: the connects that follow do
-    /// not wait for it again. It comes first again once it connected.
     #[test]
     fn a_proxy_that_does_not_reach_the_host_is_tried_last() {
         let (a, b) = ("a.proxy.example", "b.proxy.example");
@@ -1212,15 +1066,12 @@ mod tests {
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [a, b]);
             assert_eq!(*net.notes.borrow(), [(0, "host_unreached")]);
-            // Tried last, and not counted as down.
             assert!(net.memory.is_last(&p.proxies[0], net.now_ms()));
             assert!(!net.memory.is_down(&p.proxies[0], net.now_ms()));
             for _ in 0..3 {
                 route(&net, &p, &cfg).unwrap();
                 assert_eq!(tried(&net), [b]);
             }
-            // The other one fails: this one is tried, connects, and is
-            // first again.
             net.via = vec![(a, Via::Connects), (b, Via::Down)];
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [b, a]);
@@ -1228,7 +1079,6 @@ mod tests {
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [a]);
         }
-        // The time is over: forgotten.
         let (p, cfg) = proxied(&[a, b]);
         let mut net = FakeNet::new(&[(a, Via::HostSilent), (b, Via::Connects)]);
         net.cut = true;
@@ -1237,13 +1087,6 @@ mod tests {
         assert!(!net.memory.is_last(&p.proxies[0], net.now_ms()));
     }
 
-    /// One proxy answering that the host itself cannot be reached
-    /// (replies 4 and 5) does not end the connect: the next proxy is
-    /// tried and may connect. A second one saying the same ends it: the
-    /// third is not asked, and the failure is the host's. Both are
-    /// tried last on the next connect. The general failure (1) names
-    /// nothing, and 3 and 6 are about that proxy's way to the host:
-    /// they are not counted.
     #[test]
     fn a_second_reply_that_names_the_host_ends_the_connect() {
         let (a, b, c) = ("a.proxy.example", "b.proxy.example", "c.proxy.example");
@@ -1260,7 +1103,6 @@ mod tests {
                 "reply {code}"
             );
             assert_eq!(tried(&net), [a, b]);
-            // And that proxy is tried last from then on.
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [b]);
         }
@@ -1279,12 +1121,9 @@ mod tests {
                 *net.notes.borrow(),
                 [(0, "host_unreached"), (1, "host_unreached")]
             );
-            // Proxies that say so of every host are not in the way.
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [c]);
         }
-        // One that names the host and one that does not: the third is
-        // still tried.
         for (first, second) in [(4, 1), (3, 5), (6, 3), (1, 4)] {
             let (p, cfg) = proxied(&[a, b, c]);
             let net = FakeNet::new(&[
@@ -1301,10 +1140,6 @@ mod tests {
         assert_eq!(tried(&net), [a, b, c]);
     }
 
-    /// A proxy that could not be used is tried after the others for a
-    /// while, so that it costs its time limit once. It is still tried
-    /// when the others fail, and comes first again when the time is
-    /// over or when it connected.
     #[test]
     fn a_proxy_that_failed_is_tried_last_for_a_while() {
         let (a, b) = ("a.proxy.example", "b.proxy.example");
@@ -1315,29 +1150,22 @@ mod tests {
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [a, b]);
             assert!(!net.memory.all_down(&p.proxies, net.now_ms()));
-            // The next connects go to the one that works, at once.
             for _ in 0..3 {
                 route(&net, &p, &cfg).unwrap();
                 assert_eq!(tried(&net), [b]);
             }
-            // That one fails too: the first is tried again, not skipped.
             net.via[1].1 = Via::Down;
             assert!(route(&net, &p, &cfg).is_err());
             assert_eq!(tried(&net), [b, a]);
             assert!(net.memory.all_down(&p.proxies, net.now_ms()));
-            // The log names each by its place in the list, not by the
-            // order of the tries.
             assert_eq!(
                 net.notes.borrow()[1..],
                 [(1, "proxy_failed"), (0, "proxy_failed")]
             );
-            // Both down: the configured order.
             assert!(route(&net, &p, &cfg).is_err());
             assert_eq!(tried(&net), [a, b]);
-            // The time is over: forgotten.
             net.now_ms.set(net.now_ms() + PROXY_DOWN_MS);
             assert!(!net.memory.is_down(&p.proxies[0], net.now_ms()));
-            // A proxy that connects is not held as down any longer.
             net.via = vec![(a, Via::Down), (b, Via::Connects)];
             route(&net, &p, &cfg).unwrap();
             net.via[0].1 = Via::Connects;
@@ -1347,15 +1175,9 @@ mod tests {
             assert!(!net.memory.is_down(&p.proxies[0], net.now_ms()));
             assert!(net.memory.is_down(&p.proxies[1], net.now_ms()));
         }
-        // No proxies: nothing is "all down".
         assert!(!ProxyMemory::default().all_down(&[], 0));
     }
 
-    /// A caller that gives up on the connect half way (a probe at its
-    /// limit, which may be a short one) does not mark the proxy it was
-    /// waiting for. The time is counted: once callers waited the
-    /// proxy's whole time limit in all, it is held as unusable, and a
-    /// try in between has only what is left of the limit.
     #[test]
     fn a_connect_cut_off_from_outside_counts_the_time() {
         let (a, b) = ("a.proxy.example", "b.proxy.example");
@@ -1366,8 +1188,6 @@ mod tests {
         ] {
             let (p, cfg) = proxied(&[a, b]);
             let net = FakeNet::new(&[(a, waits), (b, Via::Connects)]);
-            // The proxy's own bound never ends; the caller drops the
-            // connect after `ms`.
             let cut_after = |ms: i64| {
                 let mut connect = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
                 assert!(connect.as_mut().now_or_never().is_none());
@@ -1378,7 +1198,6 @@ mod tests {
             cut_after(half - 1);
             assert!(!net.memory.is_last(&p.proxies[0], net.now_ms()));
             assert!(net.notes.borrow().is_empty());
-            // One more cut, and the whole limit was waited.
             cut_after(1);
             assert!(!net.memory.is_last(&p.proxies[0], net.now_ms()));
             cut_after(half - 1);
@@ -1390,9 +1209,7 @@ mod tests {
                 waits == Via::Hangs
             );
             assert_eq!(*net.notes.borrow(), [(0, outcome)]);
-            // Each try had what was left of the limit.
             let m = PROXY_CONNECT_MS;
-            // and never less than a probe's time.
             let floor = PROBE_TIMEOUT_MS;
             assert!(floor > 1 && floor <= m / 2);
             assert_eq!(
@@ -1400,14 +1217,11 @@ mod tests {
                 [m, m / 2 + 1, m / 2, floor],
                 "{waits:?}"
             );
-            // The next connect goes past it at once.
             route(&net, &p, &cfg).unwrap();
             assert_eq!(tried(&net), [b]);
         }
     }
 
-    /// A cut from outside leaves a proxy that is tried last as it is,
-    /// and a proxy that connects in between starts from nothing.
     #[test]
     fn a_cut_does_not_undo_what_is_known() {
         let (a, b) = ("a.proxy.example", "b.proxy.example");
@@ -1418,19 +1232,15 @@ mod tests {
             assert!(connect.as_mut().now_or_never().is_none());
             net.now_ms.set(net.now_ms() + ms);
         };
-        // The first is down; the caller gives up on the second.
         cut_after(&net, 10);
         assert_eq!(tried(&net), [a, b]);
         assert!(net.memory.is_down(&p.proxies[0], net.now_ms()));
-        // Now the second is down and the first hangs: tried last, cut.
         net.via = vec![(a, Via::Hangs), (b, Via::Down)];
         cut_after(&net, 10);
         assert_eq!(tried(&net), [b, a]);
         assert!(net.memory.is_down(&p.proxies[0], net.now_ms()));
         assert!(net.memory.all_down(&p.proxies, net.now_ms()));
 
-        // Two connects wait for one proxy at the same time. One learns
-        // that it is down; the other, cut after that, leaves it so.
         let (p, cfg) = proxied(&[a]);
         let net = FakeNet::new(&[(a, Via::Hangs)]);
         let mut cut = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
@@ -1449,7 +1259,6 @@ mod tests {
         net.now_ms.set(net.now_ms() + 10);
         drop(cut);
         assert!(net.memory.is_down(&p.proxies[0], net.now_ms()));
-        // Both are cut: the time of both counts.
         let net = FakeNet::new(&[(a, Via::Hangs)]);
         let mut one = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
         let mut two = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
@@ -1462,7 +1271,6 @@ mod tests {
         drop(two);
         assert!(net.memory.is_down(&p.proxies[0], net.now_ms()));
 
-        // Waited for, then connected: the time waited is forgotten.
         let (p, cfg) = proxied(&[a]);
         let mut net = FakeNet::new(&[(a, Via::Hangs)]);
         let mut connect = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
@@ -1475,18 +1283,14 @@ mod tests {
         let mut connect = Box::pin(open_routed(&net, &net.memory, &p.proxies, &cfg));
         assert!(connect.as_mut().now_or_never().is_none());
         drop(connect);
-        // The try that connected never got to its bound; the one after
-        // it has the whole limit again.
         assert_eq!(*net.limits.borrow(), [PROXY_CONNECT_MS, PROXY_CONNECT_MS]);
     }
 
-    /// Plaintext never goes through a proxy: refused before any socket.
     #[test]
     fn no_plaintext_through_a_proxy() {
         let (mut p, _) = proxied(&["a.proxy.example"]);
         (p.tls, p.host, p.port) = (false, "127.0.0.1".into(), 11119);
         assert!(nntp_config(&p, "127.0.0.1").is_err());
-        // The routing refuses it too, whatever built the config.
         let mut cfg = nntp_config(&provider("127.0.0.1", 11119, false), "127.0.0.1").unwrap();
         cfg.tls = false;
         let net = FakeNet::new(&[("a.proxy.example", Via::Connects)]);
@@ -1494,14 +1298,10 @@ mod tests {
         assert_eq!((net.direct.get(), net.proxied.borrow().len()), (0, 0));
     }
 
-    /// The real network, natively: a provider with proxies fails as a
-    /// proxy failure there as well (no socket exists), and not as the
-    /// direct route's error.
     #[test]
     fn the_worker_network_routes_through_the_proxies() {
         let (p, cfg) = proxied(&["a.proxy.example"]);
         let net = WorkerNet("p1");
-        // Natively the timer never ends, and no proxy answers: at once.
         let err = open_routed(&net, &ProxyMemory::default(), &p.proxies, &cfg)
             .now_or_never()
             .unwrap()

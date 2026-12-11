@@ -1,10 +1,3 @@
-//! The W1 hold through a proxy that forwards one request at a time, as
-//! Hyperdrive did in the E0 probe: the one-Sync-per-statement transport
-//! holds the writer lock across every request's wait, and the single-Sync
-//! transport does not. 16 writers for 10 s per case, a 1-statement write and an
-//! 11-statement batch shaped like `commit_generation`, with a 2 ms
-//! sampler of the W1 holder's wait state. Needs `VELMORA_TEST_PG_URL`.
-
 #![cfg(feature = "testkit-pg")]
 
 mod pg_support;
@@ -20,7 +13,6 @@ use velmora_bridge::{Sql, SqlValue};
 const D: Duration = Duration::from_millis(5);
 const WRITERS: usize = 16;
 const RUN: Duration = Duration::from_secs(10);
-/// Rows of the batch transaction (plus its guard and a read).
 const BATCH_ROWS: i64 = 9;
 
 const SETUP: &str = "CREATE TABLE w (tx bigint NOT NULL, i bigint NOT NULL, PRIMARY KEY (tx, i));
@@ -33,7 +25,6 @@ struct Outcome {
     held_samples: u64,
     client_read: u64,
     acked: Vec<(i64, i64)>,
-    /// Frontend Sync and Query messages the proxy saw.
     syncs: usize,
     queries: usize,
 }
@@ -145,8 +136,6 @@ async fn run(s: &Schema, write_tx: WriteTx, delay: Delay, next: Arc<AtomicI64>) 
 }
 
 async fn assert_all_or_nothing(s: &Schema, acked: &[(i64, i64)]) {
-    // Every acknowledged transaction is there in full, and no transaction
-    // is there in part.
     let rows = s
         .admin
         .query(
@@ -190,15 +179,11 @@ async fn single_sync_writes_do_not_hold_w1_across_proxy_waits() {
         run(&s, WriteTx::SingleSync, Delay::PerRequest(D), next.clone()).await;
     report("single Sync, per-request proxy", &single_sync_per_request);
 
-    // 1. The reproduction: W1 waits on the client, at most 1/(2d).
     assert!(typed_per_request.share() >= 0.5, "{typed_per_request:?}");
     let ceiling = 1.0 / (2.0 * D.as_secs_f64());
     assert!(typed_per_request.total() <= ceiling);
     assert!(Outcome::per_second(typed_per_request.singles) <= ceiling);
-    // 2. Latency alone, with requests in one flight, does not cause it.
     assert!(typed_faithful.total() >= 3.0 * typed_per_request.total());
-    // 3. One Sync per transaction removes it: exactly one Sync for each
-    // write transaction, and no simple query on the success path.
     assert!(
         single_sync_per_request.share() <= 0.05,
         "{:.3}",
@@ -208,11 +193,9 @@ async fn single_sync_writes_do_not_hold_w1_across_proxy_waits() {
     let transactions = (single_sync_per_request.singles + single_sync_per_request.batches) as usize;
     assert_eq!(single_sync_per_request.syncs, transactions);
     assert_eq!(single_sync_per_request.queries, 0);
-    // The typed transport sends a Sync per statement and two simple queries.
     assert!(
         typed_per_request.syncs > (typed_per_request.singles + typed_per_request.batches) as usize
     );
-    // 4. Nothing acknowledged is missing and nothing is half applied.
     let acked: Vec<_> = [
         &typed_per_request,
         &typed_faithful,

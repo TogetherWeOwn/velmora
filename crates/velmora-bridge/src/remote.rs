@@ -1,31 +1,3 @@
-//! The store of the recovery copy: a bucket at another S3-compatible
-//! provider, outside the account that holds everything else.
-//!
-//! This module can `PUT`, `HEAD` and list. It has no delete: a copy that
-//! could be removed from here would be lost together with its source.
-//!
-//! - Every request is signed (SigV4, signed payload hash) and sent over
-//!   the [`HttpSend`] port; the endpoint is `https` only.
-//! - A network error, a timeout, a 5xx or a 429 is tried again, four
-//!   tries in all with a growing pause. Every other status that is not
-//!   a 2xx (a 4xx, and also a redirect, which is never followed) is
-//!   [`RemoteError::Refused`] at once: a retry cannot help.
-//! - An answer is bounded: the request names the longest body that is
-//!   read ([`HttpRequest::max_answer`]).
-//! - A key is checked before it is signed: segments of letters, digits
-//!   and `-_.~`, none empty, `.` or `..`, so a request never leaves the
-//!   store's prefix. A listed key that does not pass the same check
-//!   is never taken for a copy.
-//! - A `PUT` carries `Content-MD5`, so the store refuses a body damaged
-//!   on the way, and is followed by a `HEAD` whose size and ETag must be
-//!   those of the bytes sent.
-//! - Neither key of the store nor an `Authorization` header is ever
-//!   formatted: [`RemoteConfig`]'s `Debug` shows `<redacted>` for the
-//!   access key and for the secret, and [`HttpRequest`]'s `Debug` shows
-//!   the method and the target only. [`HttpResponse`]'s `Debug` shows
-//!   the status and the length of the body, never the body or a header.
-
-// No `Send` bound is intended (see `ports`).
 #![allow(async_fn_in_trait)]
 
 use std::fmt;
@@ -33,7 +5,6 @@ use std::fmt;
 use base64::Engine;
 use quick_xml::{events::Event, Reader};
 use sha2::{Digest, Sha256};
-/// The longest list answer that is read.
 pub use velmora_s3_proto::sign::MAX_LIST_BYTES;
 use velmora_s3_proto::sign::{
     parse_list, sign_request, Listed, SigningKey, Unsigned, EMPTY_SHA256,
@@ -43,26 +14,17 @@ use crate::config::ConfigError;
 use crate::ports::Clock;
 use crate::types::Secret;
 
-/// Tries of one request, the first included.
 pub const TRIES: u32 = 4;
-/// Pause before the second try; each later pause is four times longer.
 pub const FIRST_PAUSE_MS: u64 = 200;
-/// Keys asked for in one list request.
 pub const LIST_LIMIT: u32 = 1000;
-/// The longest key a store may name. A listed key becomes the place a
-/// caller goes on from, so its length is bounded here.
 pub const MAX_KEY_BYTES: usize = 1024;
-/// The longest answer body that is read to a `HEAD` or a `PUT`: none is
-/// used, an error text is small.
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// A request for the [`HttpSend`] port. `Debug` leaves the headers out.
 pub struct HttpRequest {
     pub method: &'static str,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// The longest answer body to read, in bytes.
     pub max_answer: usize,
 }
 
@@ -72,9 +34,6 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// An answer. Header names are lowercase. `Debug` shows the status and
-/// the length of the body only: the error text of a store can name the
-/// access key.
 #[derive(Clone, Default)]
 pub struct HttpResponse {
     pub status: u16,
@@ -97,19 +56,12 @@ impl HttpResponse {
     }
 }
 
-/// No answer came: a network error or the adapter's timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportError {
     NoAnswer,
     BodyTooLong,
 }
 
-/// Outbound HTTPS. An implementation:
-/// - bounds every request by a timeout;
-/// - never follows a redirect (the request is signed for one host): it
-///   returns the 3xx as the answer;
-/// - reads at most [`HttpRequest::max_answer`] bytes of the body, and
-///   returns [`TransportError`] when the body is longer.
 pub trait HttpSend {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
     async fn pause(&self, ms: u64);
@@ -154,7 +106,6 @@ impl Operation {
     }
 }
 
-/// Cap an independent audit GET at 1 MiB.
 pub const MAX_AUDIT_BYTES: usize = 1 << 20;
 
 fn known_s3_error_code(value: &str) -> Option<&'static str> {
@@ -186,9 +137,7 @@ fn known_s3_error_code(value: &str) -> Option<&'static str> {
     .find(|code| *code == value)
 }
 
-/// A known S3 code from a header or bounded XML; never provider text.
 pub fn s3_error_code(response: &HttpResponse) -> Option<&'static str> {
-    // HEAD commonly has no body. Never retain provider-controlled text.
     response
         .header("x-amz-error-code")
         .and_then(known_s3_error_code)
@@ -202,8 +151,6 @@ pub fn s3_error_code(response: &HttpResponse) -> Option<&'static str> {
         })
 }
 
-/// Read a complete, direct `Error/Code` from an already bounded audit prefix.
-/// The enclosing error can still be streaming; no provider text escapes.
 pub fn s3_audit_error_code(prefix: &[u8]) -> Option<&'static str> {
     let mut xml = Reader::from_reader(prefix);
     xml.config_mut().trim_text(true);
@@ -230,46 +177,27 @@ pub fn s3_audit_error_code(prefix: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Why a request to the store did not do what was asked. Carries a
-/// status at most, never text from the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteError {
-    /// The request itself is refused (key, quota, permission): a 4xx,
-    /// or any other status that is neither a 2xx nor worth another try,
-    /// such as a redirect.
     Refused(u16),
-    /// No usable answer after every try.
     Unavailable,
-    /// The store answered, and what it holds is not what was sent.
     Mismatch,
-    /// The request cannot be signed: a key outside the safe alphabet, or
-    /// with an empty, `.` or `..` segment. Nothing was sent.
     Unsignable,
 }
 
-/// One page of what the store holds under the prefix, in key order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyPage {
-    /// The copies, named by their key here.
     pub objects: Vec<Listed>,
-    /// Keys that this module would not sign, so something else wrote
-    /// them (a console, another tool). None of them is a copy.
     pub foreign: Vec<String>,
-    /// There is more after this page.
     pub truncated: bool,
-    /// The last key of the page, of either kind: the next page starts
-    /// after it.
     pub last: Option<String>,
 }
 
-/// Recovery copy settings. `Debug` shows neither the access key nor the secret.
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
-    /// Host of the endpoint. A port is refused.
     pub host: String,
     pub region: String,
     pub bucket: String,
-    /// Put before every key; ends with `/`.
     pub prefix: String,
     pub access_key: Secret,
     pub secret_key: Secret,
@@ -322,9 +250,6 @@ fn key_ok(key: &str) -> bool {
 }
 
 impl RemoteConfig {
-    /// `None` = the copy is off (`RECOVERY_COPY` unset or `off`). With
-    /// `on`, the destination settings are required and checked.
-    /// `RECOVERY_COPY_PARALLEL_FRESH=on` opts in to parallel fresh plan checks.
     pub fn from_vars(
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<RemoteConfig>, ConfigError> {
@@ -391,7 +316,6 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     hex(&md5::compute(bytes).0)
 }
 
-/// The recovery store behind an [`HttpSend`].
 pub struct S3Remote<H: HttpSend> {
     cfg: RemoteConfig,
     http: H,
@@ -449,8 +373,6 @@ impl<H: HttpSend> S3Remote<H> {
         RemoteError::Refused(response.status)
     }
 
-    /// Signs and sends, with the retries of the module doc (except the
-    /// one-shot audit GET). Returns a 2xx or a 404; otherwise an error.
     #[allow(clippy::too_many_arguments)]
     async fn call<T: Clock>(
         &self,
@@ -512,7 +434,6 @@ impl<H: HttpSend> S3Remote<H> {
                 Ok(r)
                     if op == Operation::Get
                         && (400..500).contains(&r.status)
-                        // A missing object is an audit problem, not GET unavailability.
                         && r.status != 404
                         && s3_error_code(&r) == Some("SlowDown") =>
                 {
@@ -522,7 +443,6 @@ impl<H: HttpSend> S3Remote<H> {
                 Ok(r) => return Err(self.refused(op, &r)),
             };
             if attempt < tries {
-                // Up to half as long again, so that jobs do not retry in step.
                 let jitter = now.rem_euclid(1 + (pause / 2) as i64) as u64;
                 self.http.pause(pause + jitter).await;
                 pause *= 4;
@@ -535,7 +455,6 @@ impl<H: HttpSend> S3Remote<H> {
         Err(RemoteError::Unavailable)
     }
 
-    /// The path of `key` in the store, under the bucket and the prefix.
     fn path(&self, op: Operation, key: &str) -> Result<String, RemoteError> {
         if !key_ok(key) {
             self.problem(op, "unsignable", None, None);
@@ -544,7 +463,6 @@ impl<H: HttpSend> S3Remote<H> {
         Ok(format!("/{}/{}{key}", self.cfg.bucket, self.cfg.prefix))
     }
 
-    /// Size and ETag of the copy of `key`; `None` = there is none.
     pub async fn head<T: Clock>(
         &self,
         clock: &T,
@@ -588,8 +506,6 @@ impl<H: HttpSend> S3Remote<H> {
         }
     }
 
-    /// One read-only audit request. Absence is distinct from refusal or
-    /// unavailability; the response body is never read past 1 MiB.
     pub async fn get<T: Clock>(
         &self,
         clock: &T,
@@ -625,9 +541,6 @@ impl<H: HttpSend> S3Remote<H> {
         }
     }
 
-    /// Stores `bytes` as the copy of `key` and proves that the store
-    /// holds exactly them: `Ok` only after a `HEAD` showed their size
-    /// and MD5.
     pub async fn put<T: Clock>(
         &self,
         clock: &T,
@@ -647,7 +560,6 @@ impl<H: HttpSend> S3Remote<H> {
             .call(clock, op, &path, &[], &headers, bytes, MAX_ANSWER_BYTES)
             .await?;
         if r.status == 404 {
-            // The bucket is not there.
             return Err(self.refused(op, &r));
         }
         let (stored, status) = self.head_for(clock, key, Operation::Verify).await?;
@@ -662,13 +574,7 @@ impl<H: HttpSend> S3Remote<H> {
         }
     }
 
-    /// Up to [`LIST_LIMIT`] keys that start with `prefix` and sort after
-    /// `start_after`, in key order, named by their key here (without
-    /// the store's own prefix). An answer that is out of order or names
-    /// a key outside the range or longer than [`MAX_KEY_BYTES`] is an
-    /// error. A key this module would not
-    /// sign is no copy: it is given apart ([`CopyPage::foreign`]) and
-    /// the listing goes on. An object that is the store's prefix itself
+    /// An object that is the store's prefix itself
     /// (a "folder" made in a console) is left out altogether.
     pub async fn list<T: Clock>(
         &self,
@@ -720,8 +626,6 @@ impl<H: HttpSend> S3Remote<H> {
             }
             page.last = Some(last.clone());
         }
-        // The caller goes on from the last key, so a page that says
-        // "more" must name one.
         if page.truncated && page.last.is_none() {
             return Err(self.mismatch(op, r.status));
         }

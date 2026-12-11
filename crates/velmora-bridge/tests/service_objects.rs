@@ -1,6 +1,3 @@
-//! PutObject, HeadObject, DeleteObject, authentication and the mutation
-//! gates, over the SQL catalogue and in-memory blob stores.
-
 mod service_support;
 
 use base64::Engine as _;
@@ -18,7 +15,6 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Nothing a PUT would leave behind exists.
 fn assert_nothing_stored<N: NntpConnector + 'static>(rig: &Rig<N>) {
     assert_eq!(rig.bridge.safety.keys(), Vec::<String>::new());
     assert_eq!(rig.bridge.cache.keys(), Vec::<String>::new());
@@ -33,7 +29,6 @@ fn assert_nothing_stored<N: NntpConnector + 'static>(rig: &Rig<N>) {
 async fn put_then_head_reports_the_stored_object() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
-    // Whole seconds are reported; the catalogue keeps milliseconds.
     rig.bridge.clock.advance_ms(999);
     let body = pattern(3, 200_000);
 
@@ -47,6 +42,7 @@ async fn put_then_head_reports_the_stored_object() {
                 ("content-type", "application/x-test"),
                 ("cache-control", "max-age=60"),
                 ("x-amz-meta-origin", "unit test"),
+                ("x-amz-meta-note", "quoted: \"value\" \\ path"),
             ],
             &body,
         )
@@ -55,11 +51,17 @@ async fn put_then_head_reports_the_stored_object() {
     assert_eq!(put.header("etag"), Some(md5_etag(&body).as_str()));
     assert!(put.body.is_empty());
 
-    // The catalogue names one committed extent whose safety copy exists
-    // and is not the plaintext.
     let (generation, extents) = rig.live(&bucket, "dir/file.bin").await.unwrap();
     assert_eq!(generation.size, body.len() as u64);
     assert_eq!(generation.created_at, UnixMs(T0.0 + 999));
+    assert_eq!(
+        generation.content_json,
+        r#"{"cache-control":"max-age=60","content-type":"application/x-test"}"#
+    );
+    assert_eq!(
+        generation.user_meta_json,
+        r#"{"x-amz-meta-note":"quoted: \"value\" \\ path","x-amz-meta-origin":"unit test"}"#
+    );
     assert_eq!(extents.len(), 1);
     let extent = &extents[0];
     assert_eq!(extent.safety_state, SafetyState::Held);
@@ -70,7 +72,6 @@ async fn put_then_head_reports_the_stored_object() {
     assert!(!blob.bytes.windows(64).any(|w| w == &body[..64]));
     assert!(rig.bridge.cache.keys().is_empty());
 
-    // One wake-up for the posting stage of that extent.
     let sent = rig.bridge.jobs.inner.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -94,12 +95,15 @@ async fn put_then_head_reports_the_stored_object() {
         Some("Fri, 15 Jan 2027 08:00:00 GMT")
     );
     assert_eq!(head.header("content-type"), Some("application/x-test"));
-    // Served with `no-transform` appended, so the edge passes it on as is.
     assert_eq!(
         head.header("cache-control"),
         Some("max-age=60, no-transform")
     );
     assert_eq!(head.header("x-amz-meta-origin"), Some("unit test"));
+    assert_eq!(
+        head.header("x-amz-meta-note"),
+        Some("quoted: \"value\" \\ path")
+    );
     assert_eq!(head.header("accept-ranges"), Some("bytes"));
 }
 
@@ -108,7 +112,6 @@ async fn head_uses_the_catalogue_only() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "k", b"hello").await.expect(200);
-    // With every copy of the bytes gone, HEAD still answers.
     let (_, extents) = rig.live(&bucket, "k").await.unwrap();
     rig.bridge
         .safety
@@ -129,7 +132,6 @@ async fn head_uses_the_catalogue_only() {
             b"",
         )
         .await;
-    // HEAD has no ranges: the header is ignored, not applied.
     range.expect(200);
     assert_eq!(range.header("content-length"), Some("5"));
     assert_eq!(range.header("content-range"), None);
@@ -196,7 +198,6 @@ async fn put_is_not_acked_when_the_commit_fails() {
     let put = rig.put(&signer, BUCKET, "k", b"payload").await;
     put.expect_error(500, "InternalError");
     assert_eq!(put.header("etag"), None);
-    // The batch rolled back as a whole; only the orphan safety blob is left.
     assert!(rig.live(&bucket, "k").await.is_none());
     assert_eq!(rig.count("generations"), 0);
     assert_eq!(rig.count("extents"), 0);
@@ -220,10 +221,6 @@ async fn put_is_not_acked_when_the_database_is_down() {
     assert_eq!(rig.count("generations"), 0);
     assert_eq!(rig.count("outbox"), 0);
     assert!(rig.bridge.jobs.inner.sent().is_empty());
-    // The safety copy was written before the catalogue was asked: what
-    // is left is an unreferenced blob, never a row without bytes. No
-    // recovery record: the floor of the key could not be raised for it,
-    // and a record is stored only above a floor that stands.
     let mut kinds: Vec<String> = rig
         .bridge
         .safety
@@ -236,8 +233,6 @@ async fn put_is_not_acked_when_the_database_is_down() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
     rig.head(&signer, BUCKET, "k").await.expect(404);
 
-    // Only the batch fails: the record was stored before it and stays,
-    // since the batch may have applied for all the handler knows.
     rig.bridge.catalog.sql.fail_batches.set(1);
     rig.put(&signer, BUCKET, "k", b"payload")
         .await
@@ -255,13 +250,11 @@ async fn put_is_not_acked_when_the_safety_copy_fails() {
     let put = rig.put(&signer, BUCKET, "k", b"payload").await;
     put.expect_error(500, "InternalError");
     assert_eq!(put.header("etag"), None);
-    // Without a safety copy the catalogue is never told about the object.
     assert!(rig.live(&bucket, "k").await.is_none());
     assert_nothing_stored(&rig);
     assert_eq!(rig.bridge.budget.in_use(), 0);
     rig.head(&signer, BUCKET, "k").await.expect(404);
 
-    // The store recovers and the same request goes through.
     rig.bridge.safety.fail_put.set(false);
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
 }
@@ -274,15 +267,11 @@ async fn put_succeeds_when_the_wake_up_is_lost() {
     let put = rig.put(&signer, BUCKET, "k", b"payload").await;
     put.expect(200);
     assert_eq!(put.header("etag"), Some(md5_etag(b"payload").as_str()));
-    // The posting obligation is in the catalogue for the dispatcher,
-    // unmarked: its next run sends the job.
     assert!(rig.live(&bucket, "k").await.is_some());
     assert_eq!(rig.count("outbox"), 1);
     assert_eq!(rig.count("outbox WHERE sent_at IS NULL"), 1);
     assert!(rig.bridge.jobs.inner.sent().is_empty());
 
-    // A PUT whose job the queue takes leaves its row marked as sent, so
-    // the dispatcher does not send the job a second time.
     rig.bridge.jobs.fail.set(false);
     rig.put(&signer, BUCKET, "sent", b"payload")
         .await
@@ -302,8 +291,6 @@ async fn put_succeeds_when_the_wake_up_is_lost() {
 async fn refused_conditional_write_stores_nothing() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
-    // `If-Match` on a key without an object, and the conditions no
-    // write evaluates.
     for (name, value, status, code) in [
         (
             "if-match",
@@ -344,7 +331,6 @@ async fn refused_conditional_write_stores_nothing() {
         assert_nothing_stored(&rig);
     }
 
-    // A DELETE whose condition does not hold leaves the object in place.
     rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
     let resp = rig
         .call(
@@ -376,14 +362,12 @@ async fn unauthenticated_body_never_read() {
         )
     };
 
-    // No credentials at all.
     let mut req = good();
     req.headers.retain(|(n, _)| n != "authorization");
     let (resp, polled) = rig.send_watched(req).await;
     resp.expect_error(403, "AccessDenied");
     assert!(!polled);
 
-    // A signature made with another secret.
     let forged = Signer::new(AKID, &format!("{}-other", secret()));
     let req = forged.sign(
         rig.now(),
@@ -397,14 +381,12 @@ async fn unauthenticated_body_never_read() {
     resp.expect_error(403, "SignatureDoesNotMatch");
     assert!(!polled);
 
-    // A signed header changed after signing.
     let mut req = good();
     req.set_header("x-amz-date", "20270115T080001Z");
     let (resp, polled) = rig.send_watched(req).await;
     assert_eq!(resp.status, 403);
     assert!(!polled);
 
-    // A request signed outside the allowed clock skew.
     let req = signer.sign(
         UnixMs(T0.0 - 3_600_000),
         Method::Put,
@@ -417,7 +399,6 @@ async fn unauthenticated_body_never_read() {
     resp.expect_error(403, "RequestTimeTooSkewed");
     assert!(!polled);
 
-    // A request for another host.
     let mut req = good();
     req.set_header("host", "other.test");
     let (resp, polled) = rig.send_watched(req).await;
@@ -466,7 +447,6 @@ async fn edge_added_headers_are_ignored() {
     );
     rig.send(with_edge(head)).await.expect(200);
 
-    // They cannot stand in for a signature.
     let mut unsigned = signer.sign(
         rig.now(),
         Method::Put,
@@ -497,19 +477,15 @@ async fn denials_do_not_reveal_what_exists() {
         .key("AKIDUNGRANTED0000000", secret(), KeyStatus::Active)
         .await;
 
-    // A key that is unknown or disabled is refused as S3 refuses an
-    // unknown key, whatever bucket it names; a usable key is told
-    // `NoSuchBucket` the same way whether the bucket exists, is granted
-    // elsewhere or holds nothing for it. Neither answer tells what exists.
     let mut by_key = Vec::new();
     let mut by_grant = Vec::new();
     for (who, bucket) in [
-        (&unknown, BUCKET),       // unknown key
-        (&unknown, "bkt-absent"), // unknown key, bucket does not exist
-        (&disabled, "bkt-other"), // disabled key that holds a grant
-        (&ungranted, BUCKET),     // valid key, no grant on this bucket
-        (&signer, "bkt-other"),   // valid key, granted elsewhere only
-        (&signer, "bkt-absent"),  // valid key, bucket does not exist
+        (&unknown, BUCKET),
+        (&unknown, "bkt-absent"),
+        (&disabled, "bkt-other"),
+        (&ungranted, BUCKET),
+        (&signer, "bkt-other"),
+        (&signer, "bkt-absent"),
     ] {
         let key_refused = who.akid == unknown.akid || who.akid == disabled.akid;
         let (status, code, denials) = if key_refused {
@@ -592,33 +568,28 @@ async fn oversized_declared_length_rejected_unread() {
         )
     };
 
-    // One byte over the extent limit, by declaration alone.
     let mut req = sign(b"x");
     req.set_header("content-length", &(16 * MIB + 1).to_string());
     let (resp, polled) = rig.send_watched(req).await;
     resp.expect_error(400, "EntityTooLarge");
     assert!(!polled);
 
-    // No declared length.
     let mut req = sign(b"x");
     req.headers.retain(|(n, _)| n != "content-length");
     let (resp, polled) = rig.send_watched(req).await;
     resp.expect_error(411, "MissingContentLength");
     assert!(!polled);
 
-    // A length that is not a number.
     let mut req = sign(b"x");
     req.set_header("content-length", "1e3");
     let (resp, polled) = rig.send_watched(req).await;
     assert_eq!(resp.status, 400);
     assert!(!polled);
 
-    // A body longer than declared is cut off and refused.
     let mut req = sign(b"0123456789");
     req.set_header("content-length", "4");
     rig.send(req).await.expect_error(400, "EntityTooLarge");
 
-    // A body shorter than declared.
     let mut req = sign(b"0123");
     req.set_header("content-length", "10");
     rig.send(req).await.expect_error(400, "IncompleteBody");
@@ -657,7 +628,6 @@ async fn digest_mismatch_stores_nothing() {
     let (_, signer) = rig.standard(BUCKET).await;
     let body = b"payload";
 
-    // Content-MD5 of other bytes.
     rig.call(
         &signer,
         Method::Put,
@@ -669,7 +639,6 @@ async fn digest_mismatch_stores_nothing() {
     .await
     .expect_error(400, "BadDigest");
 
-    // A body that is not the one whose hash was signed.
     let mut req = signer.sign(
         rig.now(),
         Method::Put,
@@ -682,7 +651,6 @@ async fn digest_mismatch_stores_nothing() {
     let resp = rig.send(req).await;
     assert_eq!(resp.status, 400, "{}", resp.text());
 
-    // A checksum header of other bytes.
     let resp = rig
         .call(
             &signer,
@@ -696,7 +664,6 @@ async fn digest_mismatch_stores_nothing() {
     assert_eq!(resp.status, 400, "{}", resp.text());
     assert_nothing_stored(&rig);
 
-    // The matching checksum is stored and reported back on request.
     let sum = b64(&sha256(body));
     let put = rig
         .call(
@@ -731,7 +698,6 @@ async fn digest_mismatch_stores_nothing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn real_bucket_takes_writes() {
-    // This test describes the open gate; closing it must revisit it.
     const { assert!(REAL_DATA_READY) }
     let rig = rig_selected();
     let real = rig.bucket("bkt-real", false).await;
@@ -797,7 +763,6 @@ async fn delete_is_always_204() {
     assert!(rig.live(&bucket, "k").await.is_none());
     rig.head(&signer, BUCKET, "k").await.expect(404);
 
-    // Again, and for a key that never existed.
     delete().await.expect(204);
     rig.call(
         &signer,
@@ -810,7 +775,6 @@ async fn delete_is_always_204() {
     .await
     .expect(204);
 
-    // The key can be written again.
     rig.put(&signer, BUCKET, "k", b"again").await.expect(200);
     let head = rig.head(&signer, BUCKET, "k").await;
     assert_eq!(head.expect(200).header("content-length"), Some("5"));
@@ -847,7 +811,6 @@ async fn reserved_keys_are_stored_verbatim() {
     }
     assert_eq!(rig.count("objects"), keys.len() as i64);
 
-    // A raw `+` in the path is a plus, never a space.
     let head = rig
         .call(
             &signer,
@@ -861,7 +824,6 @@ async fn reserved_keys_are_stored_verbatim() {
     head.expect(200);
     rig.head(&signer, BUCKET, "plus sign key").await.expect(404);
 
-    // Each key deletes by its own name only.
     for key in keys {
         rig.call(&signer, Method::Delete, &path(BUCKET, key), &[], &[], b"")
             .await

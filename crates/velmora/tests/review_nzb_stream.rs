@@ -1,5 +1,3 @@
-//! Document limits must stop the reader, not just check after XML events.
-
 use std::io::{self, BufRead, Read};
 
 use velmora::error::Error;
@@ -9,8 +7,6 @@ const FILE_START: &str = "<file poster=\"p\" date=\"1\" subject=\"s\"><segments>
 const SEGMENT: &str = "<segment bytes=\"1\" number=\"1\">a@x</segment>";
 const FILE_END: &str = "</segments></file>";
 
-// Virtual prefix + repeated unit + suffix. Even a large single XML event
-// needs only this fixed buffer; consume() measures advancement, not read-ahead.
 struct Chunked<'a> {
     prefix: &'a [u8],
     unit: &'a [u8],
@@ -90,7 +86,6 @@ impl BufRead for Chunked<'_> {
 }
 
 fn assert_stops_in(prefix: &str, unit: &str, suffix: &str) {
-    // Prove the surrounding document is valid without the oversized region.
     let mut control = Chunked::new(prefix, unit, 1, suffix, 7);
     Parser::new(Limits::default())
         .unwrap()

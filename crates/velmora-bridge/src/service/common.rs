@@ -1,10 +1,7 @@
-//! Plumbing shared by the S3 handlers: the protocol policy, header-only
-//! authentication, error rendering, the mutation gates and the stored
-//! metadata encoding.
-
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use serde::{Serialize, Serializer};
 use velmora_s3_proto::mutation::UploadMetadata;
 use velmora_s3_proto::{
     verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, HeaderRefusal, Headers, Limits,
@@ -34,8 +31,6 @@ use crate::types::{
     UnixMs, JOB_VERSION,
 };
 
-/// Longest accepted origin-form target: a 1024-byte key with every byte
-/// percent-encoded, plus bucket and query.
 const TARGET_BYTES: usize = 8 * 1024;
 const HEADER_BYTES: usize = 32 * 1024;
 const HEADER_COUNT: usize = 128;
@@ -70,7 +65,6 @@ pub(super) fn object_too_large(max_bytes: u64) -> S3Response {
     )
 }
 
-/// The S3 XML error for a protocol error code.
 pub(super) fn s3_error(code: ErrorCode) -> S3Response {
     let message = match code {
         ErrorCode::AccessDenied => "Access Denied",
@@ -121,8 +115,6 @@ pub(super) fn internal() -> S3Response {
     s3_error(ErrorCode::InternalError)
 }
 
-/// Only a classified PostgreSQL overload asks the client to slow down.
-/// Unknown outcomes and all existing D1 errors retain their old response.
 pub(super) fn catalog_error(error: BridgeError) -> S3Response {
     if error.is_pg_overloaded() {
         s3_error(ErrorCode::SlowDown)
@@ -131,22 +123,16 @@ pub(super) fn catalog_error(error: BridgeError) -> S3Response {
     }
 }
 
-/// `500 InternalError` for a fault of this request's own code (`Rng`,
-/// `Overflow`, ...), marked on `observed`.
 pub(super) fn local_fault(observed: &mut RequestObservation, variant: &'static str) -> S3Response {
     observed.mark_fault(Stage::Other, Fault::named(variant));
     internal()
 }
 
-/// `500 InternalError` for a core error outside any port stage (a key
-/// unwrap, a seal), marked on `observed`.
 pub(super) fn local_error(observed: &mut RequestObservation, error: &BridgeError) -> S3Response {
     observed.mark_error(Stage::Other, error);
     internal()
 }
 
-/// `503 ServiceUnavailable` with `Retry-After`: the object exists but its
-/// bytes cannot be produced right now.
 pub(super) fn unavailable() -> S3Response {
     let mut resp = S3Response::error(
         503,
@@ -157,8 +143,6 @@ pub(super) fn unavailable() -> S3Response {
     resp
 }
 
-/// `503 ServiceUnavailable` with `Retry-After` for a write: nothing is
-/// published while the catalogue is being restored.
 pub(super) fn writes_refused() -> S3Response {
     let mut resp = S3Response::error(
         503,
@@ -169,7 +153,6 @@ pub(super) fn writes_refused() -> S3Response {
     resp
 }
 
-/// A protocol-crate response as a bridge response.
 pub(super) fn from_proto(r: velmora_s3_proto::Response) -> S3Response {
     S3Response {
         status: r.status,
@@ -182,10 +165,6 @@ pub(super) fn from_proto(r: velmora_s3_proto::Response) -> S3Response {
     }
 }
 
-/// The protocol policy for this deployment, for requests signed for
-/// `host` (one of the configured hosts, see [`signed_host`]). An upload
-/// is capped at the largest PutObject body; UploadPart has its own
-/// policy, capped at one extent.
 pub(crate) fn policy(cfg: &BridgeConfig, host: &str) -> Result<Policy, S3Response> {
     policy_with(cfg, host, CONTROL_XML_BYTES, cfg.max_put_bytes)
 }
@@ -203,9 +182,6 @@ pub(super) fn signed_host<'a>(cfg: &'a BridgeConfig, req: &S3Request) -> &'a str
         .map_or(cfg.s3_host.as_str(), |(name, _)| name)
 }
 
-/// [`policy`] with other caps on a control document and on a validated
-/// body (DeleteObjects takes 1000 keys of up to 1024 bytes each, whatever
-/// the limits on an object body are).
 pub(super) fn policy_with(
     cfg: &BridgeConfig,
     host: &str,
@@ -274,8 +250,6 @@ pub(super) fn host_refused(headers: &Headers, cfg: &BridgeConfig) -> Option<S3Re
     host_value_refused(headers.get("host")?, cfg)
 }
 
-/// [`host_refused`] for a `Host` value read off the raw request, as on a
-/// route that parses no headers.
 pub(super) fn host_value_refused(host: &str, cfg: &BridgeConfig) -> Option<S3Response> {
     if cfg.s3_host_for(host).is_some() {
         return None;
@@ -299,8 +273,6 @@ pub(super) fn host_value_refused(host: &str, cfg: &BridgeConfig) -> Option<S3Res
     ))
 }
 
-/// The region a credential scope names, when it is fit to be sent back
-/// in an error (ASCII letters, digits and `-`, at most 32).
 fn claimed_region(headers: &Headers, target: &Target) -> Option<String> {
     let credential = match headers.get("authorization") {
         Some(value) => value
@@ -352,14 +324,11 @@ pub(super) fn auth_refused(
     )
 }
 
-/// A request whose signature verified and whose key is granted the
-/// operation on the addressed bucket.
 pub(super) struct Authed {
     pub policy: Policy,
     pub target: Target,
     pub headers: Headers,
     pub verified: VerifiedRequest,
-    /// The addressed bucket; `None` only for the service root.
     pub bucket: Option<Bucket>,
     /// Whether a replay of the recovery records is under way, as read
     /// with the authority of a write ([`authenticate_write_observed`]).
@@ -368,7 +337,6 @@ pub(super) struct Authed {
 }
 
 impl Authed {
-    /// The addressed bucket and decoded key of an object request.
     pub(super) fn object(&self) -> Result<(&Bucket, &str), S3Response> {
         match (&self.bucket, self.target.key.as_deref()) {
             (Some(bucket), Some(key)) if !key.is_empty() => Ok((bucket, key)),
@@ -386,8 +354,6 @@ struct OneKey {
     principal: String,
     secret: Option<Zeroizing<Vec<u8>>>,
     perm: Option<Perm>,
-    /// The addressed bucket belongs to another owner than the key's
-    /// principal ([`owned_by`]).
     foreign: bool,
     /// Set when `authorize` refused a bucket this key has no grant on.
     /// The verifier asks `authorize` only once the signature has
@@ -431,9 +397,7 @@ impl Authority for OneKey {
     }
 }
 
-/// How long a key that verified stays remembered by this isolate.
 const VERIFIED_KEY_MS: i64 = 15 * 60 * 1000;
-/// Keys this isolate remembers as verified.
 const VERIFIED_KEYS: usize = 1024;
 
 /// A key whose signature this isolate verified: its wrapped secret, as
@@ -641,22 +605,12 @@ where
     authenticate_ask(bridge, req, None, true, observed).await
 }
 
-/// What a GET or HEAD reads beside its authority ([`authenticate_read_observed`]).
 pub(super) struct ReadAsk {
-    /// HEAD: no extents.
     pub head: bool,
-    /// The longest window whose extents come along.
     pub max_len: u64,
-    /// The live part of the lookup, when it was read with the
-    /// authority: not under Restore, and not for a request without a
-    /// key, a bucket, an object key or a grant.
     pub found: Option<crate::types::Result<LiveRead>>,
 }
 
-/// [`authenticate_observed`] of a GET or HEAD: with `read`, the live
-/// generation of the object and the extents its `Range` header is
-/// expected to select are read in the same catalogue statement as the
-/// authority ([`Catalog::read_lookup`]) and kept in `read.found`.
 pub(super) async fn authenticate_read_observed<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
@@ -674,7 +628,6 @@ where
     authenticate_ask(bridge, req, read, false, observed).await
 }
 
-/// Authenticates `req`, with what `read` or `write` asks beside it.
 async fn authenticate_ask<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
@@ -702,15 +655,11 @@ where
     authed
 }
 
-/// `500 InternalError` for a port error, which is kept in `fault` for
-/// the request log.
 pub(super) fn noted_internal(fault: &Cell<Option<Fault>>, error: &BridgeError) -> S3Response {
     fault.set(Some(Fault::of(error)));
     internal()
 }
 
-/// [`noted_internal`], answered as [`catalog_error`] answers a catalogue
-/// error.
 pub(super) fn noted(fault: &Cell<Option<Fault>>, error: BridgeError) -> S3Response {
     fault.set(Some(Fault::of(&error)));
     catalog_error(error)
@@ -1002,8 +951,6 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
                 .strip_prefix('"')
                 .and_then(|t| t.strip_suffix('"'))
                 .unwrap_or(tag);
-            // What is left is one opaque tag: no quote (an unbalanced
-            // one, or the `W/"…"` of a weak tag), no list.
             let opaque = !bare.is_empty()
                 && bare
                     .bytes()
@@ -1017,7 +964,6 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
     }
 }
 
-/// The answer to a write whose condition does not hold.
 pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
     s3_error(match e {
         PreconditionError::Failed => ErrorCode::PreconditionFailed,
@@ -1041,7 +987,6 @@ pub(super) async fn check_precondition<
     key: &str,
     condition: &Precondition,
 ) -> Result<(), S3Response> {
-    // The ETag is on the generation row; no extent row is read for it.
     let live = bridge
         .catalog
         .live_generation(bucket, key)
@@ -1052,8 +997,6 @@ pub(super) async fn check_precondition<
         .map_err(precondition_error)
 }
 
-/// Marks a refusal at `stage` on `observed`, with the port error kept in
-/// `fault` (by [`noted`]) when there was one.
 pub(super) fn mark_noted(
     observed: &mut RequestObservation,
     stage: Stage,
@@ -1065,8 +1008,6 @@ pub(super) fn mark_noted(
     }
 }
 
-/// [`check_precondition`] for a request that is observed: any refusal
-/// marks the lookup stage, with the catalogue error when it was one.
 pub(super) async fn check_precondition_observed<
     C: Catalog,
     B: BlobStore,
@@ -1138,9 +1079,6 @@ pub(super) async fn hold_precondition<
     check_precondition_observed(bridge, bucket, key, condition, observed).await
 }
 
-/// [`mutation_gate`] for the requests that can be conditional
-/// (PutObject, CopyObject, DeleteObject): the same gates, and the
-/// condition the request names instead of a refusal of it.
 pub(super) fn conditional_gate(
     cfg: &BridgeConfig,
     headers: &Headers,
@@ -1182,29 +1120,36 @@ fn open_gate(cfg: &BridgeConfig, bucket: &Bucket) -> Result<(), S3Response> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Stored metadata
-// ---------------------------------------------------------------------------
+pub(super) fn serialize_metadata(meta: &UploadMetadata, user: bool) -> serde_json::Result<String> {
+    struct MetadataHeaders<'a> {
+        meta: &'a UploadMetadata,
+        user: bool,
+    }
 
-fn json_map<'a>(pairs: impl Iterator<Item = (&'a String, &'a String)>) -> String {
-    let map: BTreeMap<&str, &str> = pairs.map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    // A map of strings always serializes.
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    impl Serialize for MetadataHeaders<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // The input is already sorted by name. Filter it without building
+            // a second map or changing the JSON key order.
+            serializer.collect_map(
+                self.meta
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("x-amz-meta-") == self.user),
+            )
+        }
+    }
+
+    serde_json::to_string(&MetadataHeaders { meta, user })
 }
 
 /// `(content_json, user_meta_json)` for a generation or upload row: two
 /// JSON objects of lowercase header name to value. The first holds the
 /// standard content headers, the second the `x-amz-meta-*` headers.
 pub(super) fn metadata_json(meta: &UploadMetadata) -> (String, String) {
-    let user = |k: &String| k.starts_with("x-amz-meta-");
-    (
-        json_map(meta.headers.iter().filter(|(k, _)| !user(k))),
-        json_map(meta.headers.iter().filter(|(k, _)| user(k))),
-    )
+    let json = |user| serialize_metadata(meta, user).unwrap_or_else(|_| "{}".into());
+    (json(false), json(true))
 }
 
-/// The stored headers of a generation, as the read planner wants them.
-/// `None` when a row does not parse.
 pub(super) fn stored_headers(g: &GenerationRow) -> Option<Vec<(String, String)>> {
     let mut out: BTreeMap<String, String> = serde_json::from_str(&g.content_json).ok()?;
     let user: BTreeMap<String, String> = serde_json::from_str(&g.user_meta_json).ok()?;
@@ -1212,13 +1157,11 @@ pub(super) fn stored_headers(g: &GenerationRow) -> Option<Vec<(String, String)>>
     Some(out.into_iter().collect())
 }
 
-/// `checksum_json` for a full-object checksum the client supplied.
 pub(super) fn checksum_json(algorithm: ChecksumAlgorithm, value: &str) -> String {
     serde_json::json!({ "algorithm": algorithm.name(), "type": "FULL_OBJECT", "value": value })
         .to_string()
 }
 
-/// The checksum stored with a generation.
 pub(super) fn stored_checksum(g: &GenerationRow) -> Option<StoredChecksum> {
     parse_stored_checksum(g.checksum_json.as_deref()?)
 }
@@ -1356,9 +1299,6 @@ pub(super) async fn restore_gate<
     }
 }
 
-/// [`restore_gate`] for a request that is observed: an unsuccessful
-/// restore-state read is a lookup failure, with its error; a successful
-/// read that found an ongoing restore is a write refusal instead.
 pub(super) async fn restore_gate_observed<
     C: Catalog,
     B: BlobStore,
@@ -1383,9 +1323,6 @@ pub(super) async fn restore_gate_observed<
     }
 }
 
-/// [`restore_gate_observed`] for a request authenticated by
-/// [`authenticate_write_observed`]: the flag read with its authority
-/// answers, with no catalogue read of its own.
 pub(super) async fn restore_gate_authed<
     C: Catalog,
     B: BlobStore,
@@ -1408,7 +1345,6 @@ pub(super) async fn restore_gate_authed<
     }
 }
 
-/// Queue messages of one `send_many`.
 const JOB_BATCH: usize = 100;
 
 /// Sends the post job of each of `extents`: the rows a publication of
@@ -1521,10 +1457,7 @@ pub(super) async fn store_streamed<B: BlobStore>(
         .put_stream(&blob.extent.safety_key(), cipher_size, stream, &blob)
         .await;
     let fault = match (receipt, seal.outcome()) {
-        // The body was refused: that is the answer, whatever the store
-        // made of the stream that ended in an error.
         (_, Err(Some(refused))) => {
-            // A fault of the sealing stream itself, not of the body.
             if refused == UploadReadError::Ingress(IngressError::Internal) {
                 observed.mark_fault(Stage::Other, Fault::named("SealInternal"));
             }
@@ -1536,11 +1469,8 @@ pub(super) async fn store_streamed<B: BlobStore>(
         {
             return Ok(upload);
         }
-        // The store failed.
         (Err(error), _) => Fault::of(&error),
-        // The store answered without reading the stream to its end.
         (Ok(_), Err(None)) => Fault::named("StoreStoppedReading"),
-        // The store holds other bytes than were sealed.
         (Ok(receipt), Ok(upload)) if receipt.size != upload.sealed.cipher_size => {
             Fault::named("StoredSizeMismatch")
         }

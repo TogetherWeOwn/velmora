@@ -1,5 +1,3 @@
-//! `SqlCatalog` provider permits over the selected catalogue backend.
-
 use std::collections::BTreeSet;
 
 use velmora_bridge::sql::SqlCatalog;
@@ -7,7 +5,6 @@ use velmora_bridge::testkit::TestSql;
 use velmora_bridge::*;
 
 const T0: UnixMs = UnixMs(1_762_992_000_123);
-/// How long a background job's slot lives, and a read's.
 const TTL_MS: i64 = 120_000;
 const READ_TTL_MS: i64 = 35_000;
 
@@ -31,7 +28,6 @@ async fn count(c: &SqlCatalog<TestSql>, sql: &str) -> i64 {
     }
 }
 
-/// Slots held at `now`.
 async fn held(c: &SqlCatalog<TestSql>, now: UnixMs) -> i64 {
     let sql = format!(
         "SELECT COUNT(*) FROM provider_permits WHERE lease_until >= {}",
@@ -57,12 +53,10 @@ async fn seeding_is_idempotent_and_per_provider() {
     let p1 = acquire(&c, &providers[0], PermitClass::Read, T0)
         .await
         .unwrap();
-    // Seeding again neither frees a held slot nor adds one.
     c.seed_permits(&providers).await.unwrap();
     assert_eq!(count(&c, "SELECT COUNT(*) FROM provider_permits").await, 4);
     assert_eq!(held(&c, T0).await, 1);
     assert!(c.renew_permit(&p1, T0).await.unwrap());
-    // A provider with no connections allowed never yields a permit.
     assert!(acquire(&c, &providers[2], PermitClass::Read, T0)
         .await
         .is_none());
@@ -72,9 +66,6 @@ async fn seeding_is_idempotent_and_per_provider() {
     assert_eq!(count(&c, "SELECT COUNT(*) FROM provider_permits").await, 4);
 }
 
-/// Overlapping background jobs and cold reads against one provider: the
-/// number of held permits never passes `max_conns`, and background jobs
-/// never take the slot reserved for reads.
 #[tokio::test]
 async fn permits_never_exceed_max_conns() {
     for max_conns in [1u32, 2, 3, 5] {
@@ -84,8 +75,6 @@ async fn permits_never_exceed_max_conns() {
         let background_cap = if max_conns >= 2 { max_conns - 1 } else { 1 };
         let mut live: Vec<(Permit, PermitClass)> = Vec::new();
         let mut peak = 0;
-        // A fixed, mixed schedule: acquire in bursts, release some, repeat.
-        // No seeding call: the first acquire creates the slots.
         for round in 0..40u32 {
             let now = T0.plus_ms(i64::from(round));
             let class = if round % 3 == 0 {
@@ -105,7 +94,6 @@ async fn permits_never_exceed_max_conns() {
                 match class {
                     PermitClass::Read => assert_eq!(live.len(), max_conns as usize),
                     PermitClass::Drill => unreachable!("no drill slot is asked for here"),
-                    // Refused although a slot may be free: it is the read reserve.
                     PermitClass::Background => assert!(
                         live.len() == max_conns as usize
                             || live.iter().filter(|(p, _)| p.slot < background_cap).count()
@@ -140,7 +128,6 @@ async fn permits_never_exceed_max_conns() {
             count(&c, "SELECT COUNT(*) FROM provider_permits").await,
             i64::from(max_conns)
         );
-        // Another provider's slots are its own.
         assert!(acquire(&c, &other, PermitClass::Read, T0).await.is_some());
     }
 }
@@ -155,14 +142,12 @@ async fn background_leaves_one_slot_for_reads() {
     let read = acquire(&c, &p, PermitClass::Read, T0).await.unwrap();
     assert_eq!(read.slot, 1);
     assert!(acquire(&c, &p, PermitClass::Read, T0).await.is_none());
-    // A read may also use a slot background jobs can use.
     c.release_permit(&job).await.unwrap();
     assert_eq!(
         acquire(&c, &p, PermitClass::Read, T0).await.unwrap().slot,
         0
     );
 
-    // With a single connection there is no reserve.
     let single = provider("solo", 1);
     assert!(acquire(&c, &single, PermitClass::Background, T0)
         .await
@@ -170,8 +155,6 @@ async fn background_leaves_one_slot_for_reads() {
     assert!(acquire(&c, &single, PermitClass::Read, T0).await.is_none());
 }
 
-/// A holder that crashed (or stalled past the TTL) loses its slot at
-/// expiry. Whatever it does afterwards changes nothing.
 #[tokio::test]
 async fn expired_permit_is_reclaimed_and_fenced() {
     let c = catalog();
@@ -179,40 +162,32 @@ async fn expired_permit_is_reclaimed_and_fenced() {
     let stale = acquire(&c, &p, PermitClass::Read, T0).await.unwrap();
     assert_eq!((stale.slot, stale.token), (0, 1));
 
-    // Held through the whole TTL, including its last millisecond.
     let expiry = T0.plus_ms(READ_TTL_MS);
     assert!(acquire(&c, &p, PermitClass::Read, expiry).await.is_none());
-    // A renewal extends it from the renewal time.
     assert!(c.renew_permit(&stale, T0.plus_ms(1000)).await.unwrap());
     let expiry = T0.plus_ms(1000 + READ_TTL_MS);
     assert!(acquire(&c, &p, PermitClass::Read, expiry).await.is_none());
 
-    // Expired but not yet taken over: the holder may not extend it. It
-    // must drop its connection instead.
     let after = expiry.plus_ms(1);
     assert!(!c.renew_permit(&stale, after).await.unwrap());
 
     let owner = acquire(&c, &p, PermitClass::Read, after).await.unwrap();
     assert_eq!((owner.slot, owner.token), (0, 2));
-    // The stale holder can neither renew nor free the slot it lost.
     assert!(!c.renew_permit(&stale, after).await.unwrap());
     c.release_permit(&stale).await.unwrap();
     assert_eq!(held(&c, after).await, 1);
     assert!(acquire(&c, &p, PermitClass::Read, after).await.is_none());
     assert!(c.renew_permit(&owner, after).await.unwrap());
 
-    // The owner's release frees it at once, and its permit is then spent.
     c.release_permit(&owner).await.unwrap();
     assert_eq!(held(&c, after).await, 0);
     assert!(!c.renew_permit(&owner, after).await.unwrap());
     let next = acquire(&c, &p, PermitClass::Read, after).await.unwrap();
     assert_eq!(next.token, 3);
-    // Releasing twice, or after someone else acquired, is harmless.
     c.release_permit(&owner).await.unwrap();
     assert_eq!(held(&c, after).await, 1);
 }
 
-/// A full provider stays full while another provider has free slots.
 #[tokio::test]
 async fn a_full_provider_cannot_borrow_from_another() {
     let c = catalog();
@@ -230,8 +205,6 @@ async fn a_full_provider_cannot_borrow_from_another() {
     assert_eq!(held(&c, T0).await, 2);
 }
 
-/// Lowering `max_conns` takes effect at once: surplus slots stay in the
-/// table but are never handed out.
 #[tokio::test]
 async fn lowered_max_conns_is_obeyed() {
     let c = catalog();
@@ -246,10 +219,6 @@ async fn lowered_max_conns_is_obeyed() {
     assert_eq!(got, vec![1, 0]);
 }
 
-// ---------------------------------------------------------------------------
-// Pools: accounts that share one connection limit
-// ---------------------------------------------------------------------------
-
 fn pooled(id: &str, max_conns: u32, pool: &str, pool_max_conns: u32) -> ProviderConfig {
     let mut p = provider(id, max_conns);
     p.pool = Some(pool.into());
@@ -257,9 +226,6 @@ fn pooled(id: &str, max_conns: u32, pool: &str, pool_max_conns: u32) -> Provider
     p
 }
 
-/// Three accounts of one pool under an interleaved schedule: no account
-/// passes its own `max_conns`, the accounts together never pass
-/// `pool_max_conns`, and background jobs leave the pool's read slot free.
 #[tokio::test]
 async fn pool_shared_permits_never_exceed_the_pool_limit() {
     const POOL_MAX: u32 = 4;
@@ -269,7 +235,6 @@ async fn pool_shared_permits_never_exceed_the_pool_limit() {
         pooled("b", 3, "bundle", POOL_MAX),
         pooled("c", 2, "bundle", POOL_MAX),
     ];
-    // Outside the pool: unaffected by it.
     let alone = provider("z", 2);
     let mut live: Vec<(Permit, PermitClass)> = Vec::new();
     let mut pool_peak = 0;
@@ -315,7 +280,6 @@ async fn pool_shared_permits_never_exceed_the_pool_limit() {
     assert_eq!(pool_peak, POOL_MAX);
     assert!(refused > 0);
 
-    // The pool is full; a provider outside it still gets its slots.
     while acquire(&c, &accounts[0], PermitClass::Read, T0.plus_ms(200))
         .await
         .is_some()
@@ -325,8 +289,6 @@ async fn pool_shared_permits_never_exceed_the_pool_limit() {
         .is_some());
 }
 
-/// An expired slot of one account frees room for another account of the
-/// pool, and two pools do not count against each other.
 #[tokio::test]
 async fn pool_limit_counts_live_slots_of_its_own_pool_only() {
     let c = catalog();
@@ -338,16 +300,11 @@ async fn pool_limit_counts_live_slots_of_its_own_pool_only() {
     }
     assert!(acquire(&c, &b, PermitClass::Read, T0).await.is_none());
     assert!(acquire(&c, &other, PermitClass::Read, T0).await.is_some());
-    // Both of `a`'s slots expire unreleased.
     let later = T0.plus_ms(TTL_MS + 1);
     assert!(acquire(&c, &b, PermitClass::Read, later).await.is_some());
     assert!(acquire(&c, &b, PermitClass::Read, later).await.is_some());
     assert!(acquire(&c, &a, PermitClass::Read, later).await.is_none());
 }
-
-// ---------------------------------------------------------------------------
-// Health and cooldown
-// ---------------------------------------------------------------------------
 
 async fn load_of(c: &SqlCatalog<TestSql>, id: &str, now: UnixMs) -> Option<ProviderLoad> {
     let all = c.provider_load(now).await.unwrap();
@@ -356,9 +313,6 @@ async fn load_of(c: &SqlCatalog<TestSql>, id: &str, now: UnixMs) -> Option<Provi
 
 const MINUTE_MS: i64 = 60_000;
 
-/// Three failed sessions in a row start a one-minute cooldown. Each
-/// further failure after a cooldown doubles it, up to fifteen minutes.
-/// One good session clears everything.
 #[tokio::test]
 async fn cooldown_starts_after_repeated_failures_and_doubles() {
     let c = catalog();
@@ -381,15 +335,12 @@ async fn cooldown_starts_after_repeated_failures_and_doubles() {
     assert_eq!(tripped.cooldown_until, now.plus_ms(MINUTE_MS));
     assert_eq!((tripped.failures, tripped.cooldowns), (0, 1));
 
-    // Reports that arrive while it cools change nothing: jobs that fail
-    // together do not stack cooldowns.
     c.provider_failed("p1", ProviderFault::SessionFailed, now.plus_ms(10))
         .await
         .unwrap();
     c.provider_recovered("p1", now.plus_ms(10)).await.unwrap();
     assert_eq!(load_of(&c, "p1", now).await.unwrap(), tripped);
 
-    // After a cooldown one more failure is enough, and the wait doubles.
     for minutes in [2, 4, 8, 15, 15] {
         now = load_of(&c, "p1", now).await.unwrap().cooldown_until;
         c.provider_failed("p1", ProviderFault::SessionFailed, now)
@@ -399,7 +350,6 @@ async fn cooldown_starts_after_repeated_failures_and_doubles() {
         assert_eq!(l.cooldown_until, now.plus_ms(minutes * MINUTE_MS));
     }
 
-    // Recovery: back to a clean slate, three strikes again.
     now = load_of(&c, "p1", now).await.unwrap().cooldown_until;
     c.provider_recovered("p1", now).await.unwrap();
     let clean = load_of(&c, "p1", now).await.unwrap();
@@ -414,14 +364,9 @@ async fn cooldown_starts_after_repeated_failures_and_doubles() {
         .await
         .unwrap();
     assert_eq!(load_of(&c, "p1", now).await.unwrap().cooldown_until.0, 0);
-    // Other providers are untouched.
     assert_eq!(load_of(&c, "p2", now).await, None);
 }
 
-/// A strike is stored with its reason code, the newest one wins, a
-/// report during a cooldown leaves it alone and a good session clears
-/// it. From the first strike to that good session the provider does not
-/// count as healthy, between cooldowns too.
 #[tokio::test]
 async fn a_strike_keeps_its_reason_until_a_good_session() {
     let c = catalog();
@@ -443,13 +388,11 @@ async fn a_strike_keeps_its_reason_until_a_good_session() {
     assert!(tripped.cooldown_until > now);
     assert_eq!(tripped.fault, Some(ProviderFault::LoginRefused));
 
-    // Cooling: a report changes nothing, its reason included.
     c.provider_failed("p1", ProviderFault::SessionFailed, now.plus_ms(1))
         .await
         .unwrap();
     assert_eq!(load_of(&c, "p1", now).await.unwrap(), tripped);
 
-    // The cooldown is over and nothing ran yet: still not healthy.
     now = tripped.cooldown_until;
     let waiting = load_of(&c, "p1", now).await.unwrap();
     assert_eq!((waiting.failures, waiting.cooldown_until > now), (0, false));
@@ -461,7 +404,6 @@ async fn a_strike_keeps_its_reason_until_a_good_session() {
     assert!(clean.healthy());
     assert_eq!(clean.fault, None);
 
-    // A code written by a later version reads as "no reason".
     c.provider_failed("p1", ProviderFault::LoginRefused, now)
         .await
         .unwrap();
@@ -475,8 +417,6 @@ async fn a_strike_keeps_its_reason_until_a_good_session() {
     let later = load_of(&c, "p1", now).await.unwrap();
     assert_eq!((later.failures, later.fault), (1, None));
 
-    // A version from before the reason clears the strikes and leaves
-    // the reason: a provider with no strike has none.
     c.sql
         .fixture_exec(
             "UPDATE provider_health SET failures = 0, cooldowns = 0, cooldown_until = 0, \
@@ -489,9 +429,6 @@ async fn a_strike_keeps_its_reason_until_a_good_session() {
     assert_eq!((stale.healthy(), stale.fault), (true, None));
 }
 
-/// A refused login waits longer between tries than any other fault, up
-/// to six hours: an account that is closed for days is asked a handful
-/// of times a day. The other faults stop at fifteen minutes.
 #[tokio::test]
 async fn a_refused_login_cools_down_for_up_to_six_hours() {
     for (fault, minutes) in [
@@ -515,8 +452,6 @@ async fn a_refused_login_cools_down_for_up_to_six_hours() {
         }
     }
 
-    // The cap follows the newest fault: a login refused for hours that
-    // then fails another way is back to fifteen minutes.
     let c = catalog();
     let mut now = T0;
     for _ in 0..2 {
@@ -534,7 +469,6 @@ async fn a_refused_login_cools_down_for_up_to_six_hours() {
     assert_eq!(l.cooldown_until, now.plus_ms(15 * MINUTE_MS));
 }
 
-/// The providers due for a probe at `now`, with the probe's quiet times.
 async fn due(c: &SqlCatalog<TestSql>, now: UnixMs) -> Vec<String> {
     use velmora_bridge::probe::{LOGIN_REFUSED_QUIET_MS, PROBE_QUIET_MS};
     let quiet = now.plus_ms(-PROBE_QUIET_MS);
@@ -542,18 +476,11 @@ async fn due(c: &SqlCatalog<TestSql>, now: UnixMs) -> Vec<String> {
     c.providers_to_probe(now, quiet, login).await.unwrap()
 }
 
-/// A provider is due for a probe once it has a strike or a cooldown on
-/// record, is not cooling, and has had no strike for the quiet time:
-/// after a refused login, for hours. A good session takes it off the
-/// list, and a provider that never failed is never on it.
 #[tokio::test]
 async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
     use velmora_bridge::probe::{LOGIN_REFUSED_QUIET_MS, PROBE_QUIET_MS};
     let c = catalog();
     let session = ProviderFault::SessionFailed;
-    // p1: two strikes, below the threshold. p2: three, a cooldown that
-    // ends after a minute. p3: two strikes and then a good session.
-    // p4: a refused login. p5: a slot only, never a strike.
     for _ in 0..2 {
         c.provider_failed("p1", session, T0).await.unwrap();
         c.provider_failed("p3", session, T0).await.unwrap();
@@ -565,8 +492,6 @@ async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
     c.provider_failed("p4", ProviderFault::LoginRefused, T0)
         .await
         .unwrap();
-    // p6: three refused logins, a cooldown: the long quiet time still
-    // counts from the last strike, not from the cooldown's end.
     for _ in 0..3 {
         let refused = c.provider_failed("p6", ProviderFault::LoginRefused, T0);
         refused.await.unwrap();
@@ -575,8 +500,6 @@ async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
 
     assert!(due(&c, T0).await.is_empty());
     assert!(due(&c, T0.plus_ms(PROBE_QUIET_MS - 1)).await.is_empty());
-    // Quiet long enough: the strikes below the threshold. The cooldowns
-    // in a row count from the end of the last cooldown, a minute later.
     let cooled = T0.plus_ms(MINUTE_MS);
     assert_eq!(due(&c, T0.plus_ms(PROBE_QUIET_MS)).await, ["p1"]);
     assert_eq!(due(&c, cooled.plus_ms(PROBE_QUIET_MS - 1)).await, ["p1"]);
@@ -592,9 +515,6 @@ async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
     let p6 = c.provider_recovered("p6", T0.plus_ms(LOGIN_REFUSED_QUIET_MS));
     p6.await.unwrap();
 
-    // A cooling provider is not due, however long ago its last strike,
-    // nor one whose cooldown ended within the quiet time: p2 fails at the
-    // end of each cooldown until one is longer than the quiet time.
     let mut later = cooled.plus_ms(PROBE_QUIET_MS);
     for _ in 0..4 {
         c.provider_failed("p2", session, later).await.unwrap();
@@ -608,8 +528,6 @@ async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
     assert_eq!(due(&c, cooling.plus_ms(PROBE_QUIET_MS - 1)).await, ["p1"]);
     let quiet = cooling.plus_ms(PROBE_QUIET_MS);
     assert_eq!(due(&c, quiet).await, ["p1", "p2"]);
-    // A new strike starts the quiet time again (p1's third: a cooldown
-    // of a minute, and the quiet time after it); a good session ends it.
     c.provider_failed("p1", session, quiet).await.unwrap();
     c.provider_recovered("p2", quiet).await.unwrap();
     assert!(due(&c, quiet).await.is_empty());
@@ -618,7 +536,6 @@ async fn providers_with_strikes_nothing_cleared_are_due_for_a_probe() {
     assert_eq!(due(&c, back).await, ["p1"]);
 }
 
-/// The codes are stable: they are stored and shown.
 #[test]
 fn fault_codes_are_stable() {
     for (fault, code) in [
@@ -635,7 +552,6 @@ fn fault_codes_are_stable() {
     assert_eq!(ProviderFault::parse(""), None);
 }
 
-/// The load snapshot joins held slots, hand-outs so far and health.
 #[tokio::test]
 async fn provider_load_reports_slots_and_health_per_provider() {
     let c = catalog();
@@ -653,16 +569,10 @@ async fn provider_load_reports_slots_and_health_per_provider() {
     assert_eq!((l1.held, l1.failures), (1, 0));
     let l2 = load_of(&c, "p2", T0).await.unwrap();
     assert_eq!((l2.held, l2.failures), (1, 1));
-    // `uses` grows with every hand-out, held or not.
     assert!(l1.uses > l2.uses);
-    // Expired slots are not held.
     let later = T0.plus_ms(TTL_MS + 1);
     assert_eq!(load_of(&c, "p1", later).await.unwrap().held, 0);
 }
-
-// ---------------------------------------------------------------------------
-// Source addresses (`max_ips`)
-// ---------------------------------------------------------------------------
 
 fn capped(id: &str, max_conns: u32, max_ips: u32) -> ProviderConfig {
     let mut p = provider(id, max_conns);
@@ -680,7 +590,6 @@ async fn acquire_as(
     c.acquire_permit(p, class, holder, now).await.unwrap()
 }
 
-/// The live slots of a provider at `now`: `(slot, holder, background)`.
 async fn live_slots(c: &SqlCatalog<TestSql>, id: &str, now: UnixMs) -> Vec<(u32, String, bool)> {
     let sql = format!(
         "SELECT slot, holder, background FROM provider_permits \
@@ -702,15 +611,11 @@ fn holders_of(live: &[(u32, String, bool)]) -> BTreeSet<&str> {
     live.iter().map(|(_, h, _)| h.as_str()).collect()
 }
 
-/// The holders with a slot that a background job took.
 fn jobs_of(live: &[(u32, String, bool)]) -> BTreeSet<&str> {
     let jobs = live.iter().filter(|(_, _, job)| *job);
     jobs.map(|(_, h, _)| h.as_str()).collect()
 }
 
-/// One job on an account that allows one address takes slots up to the
-/// connection limit, and nobody else gets one meanwhile, although slots
-/// are free.
 #[tokio::test]
 async fn one_holder_takes_several_slots_and_a_second_holder_none() {
     let c = catalog();
@@ -726,10 +631,6 @@ async fn one_holder_takes_several_slots_and_a_second_holder_none() {
     assert_eq!(holders_of(&live_slots(&c, "p1", T0).await).len(), 1);
 }
 
-/// The connection that background jobs leave to reads. An account with
-/// one address has none: a read cannot connect next to the job, so the
-/// job takes every connection. With two addresses or no limit, the last
-/// connection is the reads'.
 #[tokio::test]
 async fn no_connection_is_kept_back_on_an_account_with_one_address() {
     let c = catalog();
@@ -745,19 +646,12 @@ async fn no_connection_is_kept_back_on_an_account_with_one_address() {
             got += 1;
         }
         assert_eq!(got, for_jobs, "{id}");
-        // What is left is for a read.
         let read = acquire_as(&c, &p, PermitClass::Read, "job-a", T0).await;
         assert_eq!(read.is_some(), for_jobs < 6, "{id}");
     }
-    // One connection is one connection, whatever the address limit.
     assert_eq!(capped("p4", 1, 4).background_conns(), 1);
 }
 
-/// A long mixed schedule of acquires, renewals, releases and expiries by
-/// six holders. After every step the provider has no more live slots than
-/// `max_conns` and no more holders than `max_ips`, and every acquire is
-/// granted exactly when the rule says so: the caller holds a live slot
-/// there or an address is free for its class, and a slot is free.
 #[tokio::test]
 async fn addresses_and_connections_stay_under_their_limits() {
     for (max_conns, max_ips) in [(1u32, 1u32), (4, 1), (6, 2), (6, 3), (3, 5), (8, 4)] {
@@ -767,7 +661,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
         let mut permits: Vec<Permit> = Vec::new();
         let mut now = T0;
         let (mut peak_slots, mut peak_holders, mut shared) = (0, 0, false);
-        // A fixed pseudo-random schedule (an LCG), the same on every run.
         let mut seed = u64::from(max_conns * 31 + max_ips);
         let mut next = |bound: u64| {
             seed = seed
@@ -784,7 +677,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
                         _ => PermitClass::Background,
                     };
                     let job = class == PermitClass::Background;
-                    // Jobs leave a connection, except on one address.
                     let conns = match job && max_ips != 1 {
                         true => max_conns - reserve(max_conns),
                         false => max_conns,
@@ -792,7 +684,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
                     let before = live_slots(&c, "p1", now).await;
                     let known = holders_of(&before).contains(holder.as_str());
                     let room = (holders_of(&before).len() as u32) < max_ips;
-                    // Jobs leave an address too, counted over jobs only.
                     let job_room = !job
                         || jobs_of(&before).contains(holder.as_str())
                         || (jobs_of(&before).len() as u32) < max_ips - reserve(max_ips);
@@ -813,10 +704,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
                 }
                 8 if !permits.is_empty() => {
                     let at = next(permits.len() as u64) as usize;
-                    // A renewal of an expired or re-taken slot is refused.
-                    // So is one that is late: it carries a time at which
-                    // the slot was live, and comes after an acquire that
-                    // found it expired.
                     let stale = now.plus_ms(-(next(200_000) as i64));
                     let at_time = if next(2) == 0 { now } else { stale };
                     if !c.renew_permit(&permits[at], at_time).await.unwrap() {
@@ -835,7 +722,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
             peak_holders = peak_holders.max(holders);
             shared |= live.len() > holders;
         }
-        // The schedule reached both limits, and a holder had several slots.
         assert_eq!(peak_slots, max_conns as usize, "max_conns {max_conns}");
         assert_eq!(
             peak_holders,
@@ -846,9 +732,6 @@ async fn addresses_and_connections_stay_under_their_limits() {
     }
 }
 
-/// A holder that dies keeps its address until its slots expire, and not
-/// a millisecond longer. Once another holder has the address, the first
-/// one can neither renew its slots nor take new ones.
 #[tokio::test]
 async fn an_expired_holder_frees_its_address_and_cannot_come_back() {
     let c = catalog();
@@ -859,7 +742,6 @@ async fn an_expired_holder_frees_its_address_and_cannot_come_back() {
     let a1 = acquire_as(&c, &p, PermitClass::Read, "a", T0)
         .await
         .unwrap();
-    // Held up to and including the last millisecond of the permit.
     for now in [T0, T0.plus_ms(READ_TTL_MS)] {
         assert!(acquire_as(&c, &p, PermitClass::Read, "b", now)
             .await
@@ -869,9 +751,6 @@ async fn an_expired_holder_frees_its_address_and_cannot_come_back() {
     let b = acquire_as(&c, &p, PermitClass::Read, "b", later)
         .await
         .unwrap();
-    // `a` is out. `b` took one of its two slots; the other one, which
-    // nobody took, cannot be renewed either: that would make `a` a
-    // second holder.
     assert!([a0.slot, a1.slot].contains(&b.slot));
     for lost in [&a0, &a1] {
         assert!(!c.renew_permit(lost, later).await.unwrap());
@@ -880,7 +759,6 @@ async fn an_expired_holder_frees_its_address_and_cannot_come_back() {
         .await
         .is_none());
     assert_eq!(holders_of(&live_slots(&c, "p1", later).await).len(), 1);
-    // A late release by `a` frees nothing of `b`.
     for lost in [&a0, &a1] {
         c.release_permit(lost).await.unwrap();
     }
@@ -890,8 +768,6 @@ async fn an_expired_holder_frees_its_address_and_cannot_come_back() {
         .is_none());
 }
 
-/// The address is held while any one slot of the holder is live: a
-/// holder that let one slot expire still counts, and may take more.
 #[tokio::test]
 async fn a_holder_with_one_live_slot_keeps_its_address() {
     let c = catalog();
@@ -914,8 +790,6 @@ async fn a_holder_with_one_live_slot_keeps_its_address() {
         .is_some());
 }
 
-/// Giving back the last slot frees the address at once; giving back one
-/// of several does not.
 #[tokio::test]
 async fn releasing_the_last_slot_frees_the_address() {
     let c = catalog();
@@ -936,8 +810,6 @@ async fn releasing_the_last_slot_frees_the_address() {
         .is_some());
 }
 
-/// Background jobs leave one address to reads when the account allows
-/// two or more, as they leave one connection.
 #[tokio::test]
 async fn background_jobs_leave_an_address_for_reads() {
     let c = catalog();
@@ -950,7 +822,6 @@ async fn background_jobs_leave_an_address_for_reads() {
     assert!(acquire_as(&c, &p, PermitClass::Background, "job-c", T0)
         .await
         .is_none());
-    // A job that has its address takes more slots all the same.
     assert!(acquire_as(&c, &p, PermitClass::Background, "job-b", T0)
         .await
         .is_some());
@@ -961,7 +832,6 @@ async fn background_jobs_leave_an_address_for_reads() {
         .await
         .is_none());
 
-    // With one address there is nothing to set aside.
     let single = capped("p2", 8, 1);
     assert!(
         acquire_as(&c, &single, PermitClass::Background, "job-a", T0)
@@ -970,11 +840,6 @@ async fn background_jobs_leave_an_address_for_reads() {
     );
 }
 
-/// The address that jobs leave free is for reads, and a read that uses
-/// it takes nothing from the jobs: with two addresses, one read in
-/// flight and one job run side by side. A second job waits, read or no
-/// read, and a second read gets in only while no job has the other
-/// address.
 #[tokio::test]
 async fn a_read_in_flight_does_not_take_the_address_of_the_jobs() {
     let c = catalog();
@@ -987,15 +852,12 @@ async fn a_read_in_flight_does_not_take_the_address_of_the_jobs() {
         .unwrap();
     let live = live_slots(&c, "p1", T0).await;
     assert_eq!((holders_of(&live).len(), jobs_of(&live).len()), (2, 1));
-    // Both addresses are in use.
     for (class, holder) in [
         (PermitClass::Background, "job-b"),
         (PermitClass::Read, "get-b"),
     ] {
         assert!(acquire_as(&c, &p, class, holder, T0).await.is_none());
     }
-    // Without the read, the second job still waits: the free address is
-    // not the jobs'. A read takes it.
     c.release_permit(&read).await.unwrap();
     assert!(acquire_as(&c, &p, PermitClass::Background, "job-b", T0)
         .await
@@ -1003,8 +865,6 @@ async fn a_read_in_flight_does_not_take_the_address_of_the_jobs() {
     assert!(acquire_as(&c, &p, PermitClass::Read, "get-b", T0)
         .await
         .is_some());
-    // Without the job, reads may have both addresses, and then a job
-    // waits for one of them.
     c.release_permit(&job).await.unwrap();
     assert!(acquire_as(&c, &p, PermitClass::Read, "get-c", T0)
         .await
@@ -1014,9 +874,6 @@ async fn a_read_in_flight_does_not_take_the_address_of_the_jobs() {
         .is_none());
 }
 
-/// A holder counts as a job only through a slot that it took as one. A
-/// read that is on the provider cannot take a slot as a job past the
-/// jobs' limit, and a slot that a read takes over is a read's.
 #[tokio::test]
 async fn the_class_is_recorded_per_slot() {
     let c = catalog();
@@ -1027,7 +884,6 @@ async fn the_class_is_recorded_per_slot() {
     assert!(acquire_as(&c, &p, PermitClass::Read, "get-a", T0)
         .await
         .is_some());
-    // `get-a` has its address, and the jobs have all of theirs.
     assert!(acquire_as(&c, &p, PermitClass::Background, "get-a", T0)
         .await
         .is_none());
@@ -1035,7 +891,6 @@ async fn the_class_is_recorded_per_slot() {
         .await
         .is_some());
 
-    // The job's slot expires and a read takes it over: no job is left.
     let p = capped("p2", 2, 2);
     assert!(acquire_as(&c, &p, PermitClass::Background, "job-a", T0)
         .await
@@ -1051,10 +906,6 @@ async fn the_class_is_recorded_per_slot() {
     assert_eq!((holders_of(&live).len(), jobs_of(&live).len()), (2, 0));
 }
 
-/// A renewal carries the time its caller read before the round trip. If
-/// it arrives after the slot expired and another holder was let in, it
-/// must not bring the old holder back: that would be an address too
-/// many. The acquire that let the new holder in freed the expired slots.
 #[tokio::test]
 async fn a_late_renewal_cannot_revive_an_expired_holder() {
     let c = catalog();
@@ -1065,7 +916,6 @@ async fn a_late_renewal_cannot_revive_an_expired_holder() {
     let a1 = acquire_as(&c, &p, PermitClass::Read, "a", T0)
         .await
         .unwrap();
-    // It holds two more on a provider without an address limit.
     let open = provider("p2", 2);
     acquire_as(&c, &open, PermitClass::Read, "a", T0)
         .await
@@ -1073,13 +923,11 @@ async fn a_late_renewal_cannot_revive_an_expired_holder() {
     let kept = acquire_as(&c, &open, PermitClass::Read, "a", T0)
         .await
         .unwrap();
-    // `a` reads the clock while its slots are live, and stalls.
     let read_by_a = T0.plus_ms(READ_TTL_MS);
     let later = T0.plus_ms(READ_TTL_MS + 1);
     let b = acquire_as(&c, &p, PermitClass::Background, "b", later)
         .await
         .unwrap();
-    // `b` took one slot of `a`. The other is free too, not just expired.
     for lost in [&a0, &a1] {
         assert!(!c.renew_permit(lost, read_by_a).await.unwrap());
     }
@@ -1087,17 +935,12 @@ async fn a_late_renewal_cannot_revive_an_expired_holder() {
     assert_eq!(holders_of(&live), BTreeSet::from(["b"]));
     assert!(c.renew_permit(&b, later).await.unwrap());
 
-    // Without an address limit nothing depends on it, and a slot that
-    // nobody took can still be renewed late. `b` coming in on `p1` freed
-    // the expired slots of `p1` only.
     assert!(acquire_as(&c, &open, PermitClass::Read, "b", later)
         .await
         .is_some());
     assert!(c.renew_permit(&kept, read_by_a).await.unwrap());
 }
 
-/// Each provider counts its own holders: a job that is on one provider
-/// is no address on another, and the same job is one address on each.
 #[tokio::test]
 async fn addresses_are_counted_per_provider() {
     let c = catalog();
@@ -1105,8 +948,6 @@ async fn addresses_are_counted_per_provider() {
     assert!(acquire_as(&c, &p1, PermitClass::Read, "a", T0)
         .await
         .is_some());
-    // `a` has no slot on p2 yet: its slot on p1 does not let it in there
-    // past another holder, and does not keep another holder out.
     assert!(acquire_as(&c, &p2, PermitClass::Read, "b", T0)
         .await
         .is_some());
@@ -1118,7 +959,6 @@ async fn addresses_are_counted_per_provider() {
         .is_none());
 }
 
-/// Without `max_ips` nothing counts holders: as many as there are slots.
 #[tokio::test]
 async fn without_max_ips_only_connections_count() {
     let c = catalog();
@@ -1137,9 +977,6 @@ async fn without_max_ips_only_connections_count() {
     assert_eq!((load.held, load.holders), (4, 4));
 }
 
-/// A read's slot lives 35 s and a job's 120 s, from the take and from
-/// every renewal. The renewal goes by what the slot was taken for, not
-/// by who asks: a read that is cut off holds its address for 35 s.
 #[tokio::test]
 async fn a_slot_lives_as_long_as_its_class() {
     assert_eq!(
@@ -1171,7 +1008,6 @@ async fn a_slot_lives_as_long_as_its_class() {
     assert_eq!(live(T0.plus_ms(TTL_MS)).await, 1);
     assert_eq!(live(T0.plus_ms(TTL_MS + 1)).await, 0);
 
-    // Renewed, each lives its own time from the renewal.
     let t1 = T0.plus_ms(10_000);
     assert!(c.renew_permit(&read, t1).await.unwrap());
     assert!(c.renew_permit(&job, t1).await.unwrap());
@@ -1179,13 +1015,11 @@ async fn a_slot_lives_as_long_as_its_class() {
     assert_eq!(live(t1.plus_ms(READ_TTL_MS + 1)).await, 1);
     assert_eq!(live(t1.plus_ms(TTL_MS)).await, 1);
     assert_eq!(live(t1.plus_ms(TTL_MS + 1)).await, 0);
-    // The read's slot is gone by the time the job's can still be kept.
     let t2 = t1.plus_ms(READ_TTL_MS + 1);
     assert!(!c.renew_permit(&read, t2).await.unwrap());
     assert!(c.renew_permit(&job, t2).await.unwrap());
 }
 
-/// The load snapshot counts the holders of live slots, each once.
 #[tokio::test]
 async fn provider_load_counts_live_holders() {
     let c = catalog();
@@ -1204,7 +1038,6 @@ async fn provider_load_counts_live_holders() {
         .unwrap();
     let load = load_of(&c, "p1", T0).await.unwrap();
     assert_eq!((load.held, load.holders), (4, 2));
-    // `b` is one background holder, on two slots.
     assert_eq!(load.background_holders, 1);
 
     c.release_permit(&b).await.unwrap();
@@ -1212,8 +1045,6 @@ async fn provider_load_counts_live_holders() {
     assert!(c.renew_permit(&a, later).await.unwrap());
     let load = load_of(&c, "p1", later).await.unwrap();
     assert_eq!((load.held, load.holders), (3, 2));
-    // Expired slots have no holder: the read slot that was not renewed
-    // goes first, then the renewed one, then the job's.
     let load = load_of(&c, "p1", T0.plus_ms(READ_TTL_MS + 1))
         .await
         .unwrap();
@@ -1226,7 +1057,6 @@ async fn provider_load_counts_live_holders() {
     assert_eq!((load.held, load.holders), (0, 0));
 }
 
-/// A `Sql` that counts the statements it is sent.
 struct Counting {
     db: TestSql,
     queries: std::cell::Cell<u32>,
@@ -1268,7 +1098,6 @@ async fn an_acquire_under_every_limit_is_one_statement() {
     let sent = || (c.sql.queries.get(), c.sql.others.get());
     let seeded = sent();
 
-    // One statement decides. The one before it only frees expired slots.
     let granted = c.acquire_permit(&p, PermitClass::Read, "a", T0).await;
     assert!(granted.unwrap().is_some());
     assert_eq!(sent(), (seeded.0 + 1, seeded.1 + 1));
@@ -1276,8 +1105,6 @@ async fn an_acquire_under_every_limit_is_one_statement() {
         .await
         .unwrap()
         .unwrap();
-    // Refused for the address limit: one statement, and no write of the
-    // slots (nothing has expired, and the seeding insert adds none).
     let before = sent();
     let refused = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
     assert!(refused.unwrap().is_none());
@@ -1290,7 +1117,6 @@ async fn an_acquire_under_every_limit_is_one_statement() {
         .unwrap();
     assert_eq!(slots[0][0], SqlValue::Int(4));
 
-    // No address limit: the take alone.
     p.id = "p2".into();
     p.max_ips = None;
     c.seed_permits(core::slice::from_ref(&p)).await.unwrap();
@@ -1299,10 +1125,6 @@ async fn an_acquire_under_every_limit_is_one_statement() {
     assert!(granted.unwrap().is_some());
     assert_eq!(sent(), (before.0 + 1, before.1));
 }
-
-// ---------------------------------------------------------------------------
-// Drill slots (`drill_conns`)
-// ---------------------------------------------------------------------------
 
 fn with_drill(mut p: ProviderConfig, drill_conns: u32) -> ProviderConfig {
     p.drill_conns = drill_conns;
@@ -1313,7 +1135,6 @@ fn with_drill(mut p: ProviderConfig, drill_conns: u32) -> ProviderConfig {
 async fn a_drill_takes_its_own_slots_and_none_of_the_providers() {
     let c = catalog();
     let p = with_drill(provider("p1", 2), 3);
-    // A drill that holds every drill slot...
     let mut drills = Vec::new();
     for _ in 0..3 {
         let permit = c
@@ -1331,10 +1152,6 @@ async fn a_drill_takes_its_own_slots_and_none_of_the_providers() {
         .acquire_permit(&p, PermitClass::Drill, "drill:b", T0)
         .await;
     assert_eq!(fourth.unwrap(), None, "drill_conns is the limit");
-    // ...has taken nothing from a job or a read: every slot of
-    // `max_conns` is still handed out, and the load of the provider
-    // (what the pool orders by and the status shows) counts none of the
-    // drill's.
     assert_eq!(load_of(&c, "p1", T0).await.map_or(0, |l| l.held), 0);
     let job = acquire(&c, &p, PermitClass::Background, T0).await;
     let read = acquire(&c, &p, PermitClass::Read, T0).await;
@@ -1374,21 +1191,17 @@ async fn a_provider_without_drill_conns_has_no_drill_slot() {
 #[tokio::test]
 async fn a_drill_is_no_address_on_a_provider_with_an_address_limit() {
     let c = catalog();
-    // One address, and a job holds it.
     let p = with_drill(capped("p1", 4, 1), 2);
     let job = c
         .acquire_permit(&p, PermitClass::Background, "job:1", T0)
         .await;
     assert!(job.unwrap().is_some());
-    // The drill is let in (it leaves through the provider's proxies)...
     for _ in 0..2 {
         let drill = c
             .acquire_permit(&p, PermitClass::Drill, "drill:a", T0)
             .await;
         assert!(drill.unwrap().is_some());
     }
-    // ...and counts as no holder: the job's invocation takes more, and
-    // another invocation is refused for the job alone.
     let more = c
         .acquire_permit(&p, PermitClass::Background, "job:1", T0)
         .await;
@@ -1396,8 +1209,6 @@ async fn a_drill_is_no_address_on_a_provider_with_an_address_limit() {
     let other = c.acquire_permit(&p, PermitClass::Read, "get:2", T0).await;
     assert_eq!(other.unwrap(), None);
     assert_eq!(load_of(&c, "p1", T0).await.unwrap().holders, 1);
-    // With the job gone the read gets the address although the drill
-    // still holds its slots.
     let later = T0.plus_ms(TTL_MS + 1);
     for _ in 0..2 {
         let drill = c
@@ -1417,9 +1228,7 @@ async fn a_drill_slot_is_fenced_renewed_and_freed_like_a_reads() {
     let p = with_drill(provider("p1", 1), 1);
     let read = acquire(&c, &p, PermitClass::Read, T0).await.unwrap();
     let drill = acquire(&c, &p, PermitClass::Drill, T0).await.unwrap();
-    // Same provider and slot number, two slots.
     assert_eq!((read.slot, drill.slot), (0, 0));
-    // A drill's slot lives as long as a read's, from a renewal too.
     let late = T0.plus_ms(READ_TTL_MS);
     assert!(c.renew_permit(&drill, late).await.unwrap());
     assert_eq!(
@@ -1428,14 +1237,11 @@ async fn a_drill_slot_is_fenced_renewed_and_freed_like_a_reads() {
     );
     let gone = late.plus_ms(READ_TTL_MS + 1);
     assert!(!c.renew_permit(&drill, gone).await.unwrap(), "expired");
-    // Taken over: the old permit neither renews nor frees it.
     let next = acquire(&c, &p, PermitClass::Drill, gone).await.unwrap();
     assert!(next.token > drill.token);
     c.release_permit(&drill).await.unwrap();
     assert!(!c.renew_permit(&drill, gone).await.unwrap());
     assert!(c.renew_permit(&next, gone).await.unwrap());
-    // Freeing the drill's slot leaves the read's alone, and the other
-    // way round.
     let read = acquire(&c, &p, PermitClass::Read, gone).await.unwrap();
     c.release_permit(&next).await.unwrap();
     assert!(c.renew_permit(&read, gone).await.unwrap());
@@ -1452,8 +1258,6 @@ async fn lowered_drill_conns_is_obeyed() {
     for _ in 0..3 {
         assert!(acquire(&c, &wide, PermitClass::Drill, T0).await.is_some());
     }
-    // The slots were all held under the old limit: once they expired
-    // the new one hands out one.
     let narrow = with_drill(provider("p1", 1), 1);
     let later = T0.plus_ms(READ_TTL_MS + 1);
     let one = acquire(&c, &narrow, PermitClass::Drill, later)

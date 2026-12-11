@@ -65,7 +65,6 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Only this uniquely created, test-owned tree is removed.
         let _ = fs::remove_dir_all(&self.root);
     }
 }

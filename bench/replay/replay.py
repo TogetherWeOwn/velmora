@@ -43,7 +43,7 @@ from urllib.parse import urlsplit
 MIB = 1 << 20
 PART = 16 * MIB
 CHUNK = 8 * MIB
-SINGLE_MAX = 64 * MIB  # larger seeded objects are uploaded in parts
+SINGLE_MAX = 64 * MIB
 SEED_PER_BAND = 2
 SUMMARY_EVERY = 600
 ATTEMPTS = 4
@@ -80,7 +80,6 @@ def check_endpoint(endpoint):
 
 
 def payload(seed, key, size):
-    """The bytes of an object, in chunks: a pure function of seed, key and size."""
     rng = random.Random(f"{seed}:{key}")
     left = size
     while left:
@@ -96,7 +95,6 @@ def digest(seed, key, size):
     return h.hexdigest()
 
 
-# The fixed size bands of mix.py: a band is (previous bound, bound].
 BANDS = (
     4096,
     65536,
@@ -112,7 +110,6 @@ BANDS = (
 
 
 def band_lower(bound):
-    """The exclusive lower edge of the fixed band ending at `bound`."""
     lower = 0
     for b in BANDS:
         if b >= bound:
@@ -122,7 +119,6 @@ def band_lower(bound):
 
 
 def pick_size(rng, bands):
-    """A size from the weighted bands: uniform within the chosen fixed band."""
     bounds = sorted((int(b), w) for b, w in bands.items() if w > 0)
     if not bounds:
         return 0
@@ -137,7 +133,6 @@ def pick_size(rng, bands):
 
 
 def schedule(mix, hours, scale, seed):
-    """Every due request as (seconds from start, kind, n), sorted. Deterministic."""
     rng = random.Random(f"{seed}:schedule")
     rates = dict(mix["per_hour"])
     rates["mpu"] = mix["multipart"]["uploads_per_hour"]
@@ -169,7 +164,6 @@ def schedule(mix, hours, scale, seed):
 
 
 def upload_size(seed, kind, n, mix):
-    """The size of a scheduled upload: a pure function, so the main thread can reserve it."""
     rng = random.Random(f"{seed}:{kind}:{n}")
     if kind == "put":
         return pick_size(rng, mix["put_bands"])
@@ -210,14 +204,11 @@ class Ledger:
     def delete(self, key):
         with self.lock:
             self.db.execute(
-                # The first deletion time stands: a later purge must not lengthen a lifetime.
                 "UPDATE objects SET deleted=? WHERE key=? AND deleted IS NULL",
                 (time.time(), key),
             )
 
     def pick(self, rng, lo=0, hi=None, deletable=False, exclude=()):
-        """A live object, uniform, with size in (lo, hi] when one exists, else the nearest.
-        Keys in `exclude` (being read or deleted) are never picked."""
         with self.lock:
             q = "SELECT key, size, sha256 FROM objects WHERE deleted IS NULL" + (
                 " AND seed=0" if deletable else ""
@@ -270,7 +261,7 @@ class Replay:
         if torn:
             self.out.write(
                 "\n"
-            )  # a line cut off by a crash must not swallow the next row
+            )
         self.lock = threading.Lock()
         self.local = threading.local()
         self.reading, self.deleting = Counter(), set()
@@ -309,7 +300,6 @@ class Replay:
         self.ledger.db.close()
 
     def recount(self):
-        """The counters of earlier sessions of this run, so a restart keeps its totals."""
         c = Counter()
         p = self.state / "ops.jsonl"
         if p.exists():
@@ -317,7 +307,7 @@ class Replay:
                 try:
                     row = json.loads(line)
                 except ValueError:
-                    continue  # a line cut off by a crash
+                    continue
                 c[f"{row['kind']}:{row['status']}"] += 1
                 if "ev" in row:
                     self.done.add(row["ev"])
@@ -372,7 +362,6 @@ class Replay:
             self.out.write(json.dumps(row) + "\n")
 
     def call(self, fn, **kw):
-        """One S3 call, retrying 503 SlowDown and connection failures with back-off."""
         from botocore.exceptions import BotoCoreError, ClientError
 
         for attempt in range(ATTEMPTS):
@@ -399,7 +388,6 @@ class Replay:
                     continue
                 return None, type(e).__name__
 
-    # Operations.
     def put(self, key, size, kind="put", seed_obj=False):
         t0 = time.time()
         if size > SINGLE_MAX:
@@ -477,7 +465,7 @@ class Replay:
             for chunk in r["Body"].iter_chunks(CHUNK):
                 h.update(chunk)
                 got += len(chunk)
-        except Exception as e:  # a body cut off mid-stream
+        except Exception as e:
             return self.record(
                 kind, f"err:body:{type(e).__name__}", t0, size=size, got=got
             )
@@ -496,7 +484,7 @@ class Replay:
         self.local.ev = f"{kind}:{n}"
         try:
             return self.event(kind, n, mix)
-        except Exception as e:  # recorded, never lost in a worker thread
+        except Exception as e:
             self.record(kind, f"err:exception:{type(e).__name__}", time.time())
         finally:
             self.local.ev = None
@@ -577,7 +565,6 @@ class Replay:
         raise ValueError(kind)
 
     def hold(self, rng, lo=0, hi=None):
-        """Pick a live object for a read and keep deletes off it until release()."""
         with self.lock:
             obj = self.ledger.pick(rng, lo, hi, exclude=self.deleting)
             if obj is not None:
@@ -591,7 +578,6 @@ class Replay:
                 del self.reading[key]
 
     def seed_corpus(self, mix):
-        """Objects for each GET size band the uploads do not produce, so reads keep the measured sizes."""
         if (self.state / "seeded").exists():
             return
         bands = sorted(int(b) for b in mix["get_bands"])
@@ -616,7 +602,7 @@ class Replay:
         p = self.state / "summary.json"
         old = json.loads(p.read_text()) if p.exists() else {}
         s = {
-            **old,  # keeps what earlier sessions recorded (finished, skipped, verified)
+            **old,
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "run_id": self.meta["run_id"],
             "counts": c,
@@ -629,11 +615,10 @@ class Replay:
         tmp.write_text(json.dumps(s, indent=1, sort_keys=True) + "\n")
         os.replace(
             tmp, self.state / "summary.json"
-        )  # a crash never leaves half a summary
+        )
         return s
 
     def pin(self, mix, events):
-        """The schedule's inputs, fixed at the first session: a resume must replay the same schedule."""
         pinned = {
             "mix_sha256": hashlib.sha256(
                 json.dumps(mix, sort_keys=True).encode()
@@ -665,7 +650,6 @@ class Replay:
             start = time.time()
             (self.state / "started").write_text(f"{start}\n")
             elapsed = 0
-        # Due before this session started and never recorded: lost to an interruption.
         skipped = sum(
             1 for t, k, n in events if t < elapsed and f"{k}:{n}" not in self.done
         )
@@ -766,7 +750,6 @@ class Replay:
         return left
 
     def abort_uploads(self):
-        """Abort the run's unfinished multipart uploads, so no orphaned parts stay billed."""
         for _ in range(10_000):
             r, err = self.call(
                 self.s3.list_multipart_uploads, Bucket=self.a.bucket, Prefix=self.prefix
@@ -792,7 +775,6 @@ class Replay:
         sys.exit("cleanup: unfinished uploads keep reappearing")
 
     def cleanup_versions(self):
-        """A versioned bucket: delete every version and delete marker under the prefix."""
         n = 0
         seen = set()
         while True:

@@ -1,16 +1,3 @@
-//! The management plane is not reachable from the public side.
-//!
-//! The Worker hands a request to the management plane only when its
-//! headers are [`Entry::Mgmt`] (`workers/s3-bridge/src/mgmt.rs`), which
-//! only the named entrypoint `MgmtEntry` sets; the default entrypoint
-//! deletes the marker (`test/entry.test.mjs`). Every other request goes to
-//! the S3 handler. This test sends `/v1/...` and `/_admin/...` with a valid
-//! management token of each class to every public host class, from the
-//! edge and over a binding that names no entrypoint (as `SELF` or a
-//! `STORAGE`-style binding does), with and without a forged marker, and
-//! checks that each one is refused, never answered by the plane, and
-//! changes nothing. The same token through the entry point is admitted.
-
 mod service_support;
 
 use service_support::*;
@@ -88,9 +75,6 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
         "/_admin/buckets".to_string(),
         "/_admin/tenants".to_string(),
     ];
-    // Every host the S3 surface answers on, a virtual-hosted name under
-    // one, and a host it does not know (a workers.dev name or a stray
-    // route both land here).
     let hosts = [
         HOST,
         CUSTOMER,
@@ -102,9 +86,6 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
         for target in &targets {
             for method in [Method::Get, Method::Post, Method::Delete] {
                 for token in [STANDARD, CONFIRMED] {
-                    // From the edge with and without a forged marker, and
-                    // over a binding that names no entrypoint (the default
-                    // entrypoint has deleted any marker by then).
                     for (edge, forged) in [(true, false), (true, true), (false, false)] {
                         let mut headers = vec![
                             ("host".to_string(), host.to_string()),
@@ -122,7 +103,6 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
                         if forged {
                             headers.push((ENTRY_HEADER.to_string(), MGMT.to_string()));
                         }
-                        // The Worker's test: only `Entry::Mgmt` reaches the plane.
                         assert_ne!(Entry::of(&headers), Entry::Mgmt, "{host} {target}");
                         let body = if method == Method::Post {
                             br#"{"external_ref":"workspace-b"}"#.to_vec()
@@ -138,15 +118,12 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
                             })
                             .await;
                         let what = format!("{method:?} {host}{target} edge={edge} forged={forged}");
-                        // A refusal: 4xx, or `501 NotImplemented` for a
-                        // POST that names no S3 operation.
                         assert!(
                             (400..500).contains(&resp.status) || resp.status == 501,
                             "{what}: {} {}",
                             resp.status,
                             resp.text()
                         );
-                        // An S3 error document, never an answer of the plane.
                         assert!(!resp.text().contains("{\"code\""), "{what}");
                         assert!(resp.text().contains("<Error>"), "{what}: {}", resp.text());
                         sent += 1;
@@ -156,13 +133,10 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
         }
     }
     assert_eq!(sent, 4 * 8 * 3 * 2 * 3);
-    // Nothing was created or changed.
     assert_eq!(rig.count("tenants"), tenants_before);
     assert_eq!(rig.count("buckets"), buckets_before);
     assert_eq!(rig.count("access_keys"), keys_before);
 
-    // The same tokens through the management entry point are admitted:
-    // the refusals above are the public path's, not a bad token's.
     for token in [STANDARD, CONFIRMED] {
         let headers = vec![
             ("host".to_string(), "mgmt.internal".to_string()),
@@ -191,9 +165,6 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
     }
 }
 
-/// A marker that names the plane admits no access key, should a request
-/// carrying it ever reach the S3 handler: a request validly signed with
-/// the marker is refused, and nothing of the object is served.
 #[tokio::test(flavor = "current_thread")]
 async fn a_signed_s3_request_with_the_marker_admits_no_key() {
     let rig = rig_two_hosts();
@@ -224,7 +195,6 @@ async fn a_signed_s3_request_with_the_marker_admits_no_key() {
         .await;
     assert!((400..500).contains(&marked.status), "{}", marked.status);
     assert!(!marked.text().contains("hello"));
-    // From the edge too.
     let marked = rig
         .call(
             &signer,

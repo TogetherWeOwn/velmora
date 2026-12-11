@@ -1,52 +1,12 @@
-//! Pin for the two PAR2 framing literals (`crates/velmora/src/par2.rs`):
-//! `IFSC_ENTRY_SIZE` (`:54`, length validation at `:709`, chunked walk at
-//! `:728`) and `ZERO_CHUNK_SIZE` (`:84`, streaming zero-run hasher at
-//! `:822-824`, so verification never holds a slice-sized zero allocation).
-//!
-//! Both literals are private to `par2.rs`, and this card forbids
-//! production-code changes (so no `pub` re-export to import here). The value
-//! pins therefore read the declaration text via `include_str!`: any change to
-//! either literal — value, type, or name — flips the pin. The behavior pins
-//! prove the values are load-bearing rather than decorative:
-//!
-//! - IFSC entries are 16-byte MD5 + 4-byte LE CRC (20 bytes). A payload whose
-//!   parser-visible length is not a multiple of 20 is rejected with the exact
-//!   message; two well-formed entries parse, walk in stride (`e[16..20]` feeds
-//!   each block's checksum), and verify.
-//! - `verify` over a file whose last-slice padding exceeds one 8 KiB chunk
-//!   succeeds, exercising the multi-iteration zero-run path (the chunk size
-//!   itself is output-invisible by construction, so its value is pinned by
-//!   the source-text test above).
-//!
-//! Sensitivity: changing `IFSC_ENTRY_SIZE` flips both the source-text pin and
-//! the valid-fixture tests (a 20-byte entry no longer divides the new stride);
-//! changing `ZERO_CHUNK_SIZE` flips its source-text pin (verified by mutation,
-//! restored). An empty IFSC (zero entries, `0 % 20 == 0`) still parses — the
-//! control that separates the modulo arm from the short-body arm.
-//!
-//! Boundary: the precheck segment-sum overflow pin covers a different check;
-//! #397 pins packet-shape framing (different aspect); `MAX_BLOCK_SIZE` is
-//! pinned in `par2_block_size_cap.rs`. All packets are
-//! constructed byte-for-byte in this file (magic, lengths, checksums, set-ID
-//! derivation) with the `packet()` builder copied from
-//! `par2_precheck_overflow.rs`, never via the parser under test. The only
-//! imports from the crate are the parser entry point (`RecoverySet`) and the
-//! error type; hashes come from the format's own crates (`md5`,
-//! `crc32fast`).
-
 use velmora::error::Error;
 use velmora::par2::RecoverySet;
 
-/// The crate source under test. Both framing literals are private, so the
-/// value pins match their declaration lines here instead of importing them.
 const PAR2_RS: &str = include_str!("../src/par2.rs");
 
 /// Local mirror of the crate's IFSC stride, used to build fixtures below (not
 /// imported: the constant is private). Must stay 20: 16-byte MD5 + 4-byte LE
 /// CRC32 per slice checksum.
 const IFSC_ENTRY_SIZE: usize = 20;
-/// Local mirror of the crate's zero-run chunk, used by the chunked CRC mirror
-/// below. Must stay 8192.
 const ZERO_CHUNK_SIZE: usize = 8192;
 
 const FILENAME: &str = "track.flac";
@@ -65,10 +25,6 @@ fn file_bytes() -> Vec<u8> {
     out
 }
 
-/// Per-block CRC32s with the last block zero-padded to `block_size`, hashed
-/// in `ZERO_CHUNK_SIZE` pieces — the same chunked shape as the crate's
-/// `update_zero_run`, so the expected values only match if chunked hashing is
-/// correct.
 fn block_crcs(data: &[u8], block_size: u64) -> Vec<u32> {
     let bs = block_size as usize;
     data.chunks(bs)
@@ -119,10 +75,6 @@ fn derive_file_id(first16k: &[u8; 16], len: u64, name: &[u8]) -> [u8; 16] {
     md5::compute(&seed).0
 }
 
-/// A complete set (FileDesc + IFSC + Main) around `block_size` whose IFSC
-/// payload is exactly `file_id ++ entries`. Callers build `entries` from the
-/// local `IFSC_ENTRY_SIZE` stride, so a crate-stride change breaks the valid
-/// fixtures, not just the source-text pins.
 fn set_bytes(block_size: u64, entries: &[u8]) -> Vec<u8> {
     let data = file_bytes();
     let whole_md5 = md5::compute(&data).0;
@@ -153,8 +105,6 @@ fn set_bytes(block_size: u64, entries: &[u8]) -> Vec<u8> {
     set_bytes
 }
 
-/// One IFSC entry: 16-byte MD5 slot (zeroed; the parser only reads the CRC
-/// tail) followed by the LE CRC32.
 fn entry(crc: u32) -> [u8; 20] {
     let mut e = [0u8; 20];
     e[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -212,7 +162,6 @@ fn zero_chunk_size_is_8192() {
 
 #[test]
 fn twenty_byte_entries_parse_walk_in_stride_and_verify() {
-    // 100 bytes at 64-byte slices: 2 blocks, so 2 entries of 20 bytes.
     let data = file_bytes();
     let crcs = block_crcs(&data, 64);
     assert_eq!(crcs.len(), 2);
@@ -243,9 +192,6 @@ fn twenty_byte_entries_parse_walk_in_stride_and_verify() {
 
 #[test]
 fn corrupt_second_entry_crc_fails_verify_on_block_1() {
-    // Parse accepts any 20-byte entry (values are unchecked until verify),
-    // but the flipped CRC must surface as exactly block 1's mismatch — proof
-    // the walk reads `e[16..20]` of each entry, not a shifted window.
     let data = file_bytes();
     let mut entries = Vec::new();
     for &crc in &block_crcs(&data, 64) {
@@ -266,11 +212,6 @@ fn corrupt_second_entry_crc_fails_verify_on_block_1() {
 
 #[test]
 fn ifsc_tail_not_a_multiple_of_20_is_rejected() {
-    // One whole entry plus `tail` stray bytes. The parser sees the packet
-    // padded to a multiple of 4, so the parser-visible remainder is
-    // (20 + tail + pad) % 20; tails 17..=19 would pad up to a whole second
-    // entry and parse (packet-padding interaction, #397 territory), so the
-    // rejection pin uses tails that stay fractional after padding.
     for tail in [1usize, 7, 11, 15] {
         let pad = (4 - (16 + IFSC_ENTRY_SIZE + tail) % 4) % 4;
         let visible = IFSC_ENTRY_SIZE + tail + pad;
@@ -292,8 +233,6 @@ fn ifsc_tail_not_a_multiple_of_20_is_rejected() {
 
 #[test]
 fn empty_ifsc_entries_parse_with_no_checksums() {
-    // Zero entries: 0 % 20 == 0 takes the Ok path. Control separating the
-    // modulo arm (above) from the short-body arm (body < 16 bytes).
     let set = RecoverySet::parse(&set_bytes(64, &[])).expect("empty IFSC must parse");
     let data = file_bytes();
     let file_id = derive_file_id(
@@ -317,9 +256,6 @@ fn empty_ifsc_entries_parse_with_no_checksums() {
 
 #[test]
 fn verify_hashes_multi_chunk_zero_padding() {
-    // 100 bytes at 16 KiB slices: one block, 16_284 zero-pad bytes — more
-    // than one 8 KiB chunk, so the crate's zero-run loop must iterate.
-    // Success proves the chunked path hashes exactly the zero-run CRC.
     const BLOCK: u64 = 16 * 1024;
     let data = file_bytes();
     let padding = BLOCK - data.len() as u64;
