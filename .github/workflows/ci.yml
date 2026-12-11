@@ -416,12 +416,13 @@ jobs:
       - name: Check each package at its rust-version
         run: |
           set -euo pipefail
-          cargo metadata --locked --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.rust_version) | "\(.rust_version) \(.name)"' |
-            while read -r version package; do
-              rustup toolchain install "$version" --profile minimal --no-self-update < /dev/null
-              cargo "+$version" check --locked -p "$package" < /dev/null
-            done
+          packages=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.rust_version) | "\(.rust_version) \(.name)"')
+          test -n "$packages"
+          while read -r version package; do
+            rustup toolchain install "$version" --profile minimal --no-self-update < /dev/null
+            cargo "+$version" check --locked -p "$package" < /dev/null
+          done <<< "$packages"
       - name: Install Rust 1.91 (Worker SDK minimum)
         run: |
           rustup toolchain install 1.91 --profile minimal --no-self-update

@@ -19,6 +19,12 @@ test("four lines, split blocks, shebangs and other files pass", () => {
   assert.deepEqual(found(diff("run.sh", 1, ["#!/usr/bin/env bash", "# a", "# b", "# c", "# d"])), []);
   assert.deepEqual(found(diff("docs/a.md", 1, Array(9).fill("# heading"))), []);
   assert.deepEqual(found(diff("vendor/x/src/lib.rs", 1, Array(9).fill("// upstream"))), []);
+  assert.deepEqual(found(diff(".github/ISSUE_TEMPLATE/bug.yml", 1, Array(9).fill("      # Heading"))), []);
+});
+
+test("expression lines and added lines that look like headers are code", () => {
+  assert.deepEqual(found(diff("a.rs", 1, ["let x = a", ...Array(5).fill("    * b")])), []);
+  assert.deepEqual(found(diff("a.rs", 1, ["++ i;", ...Array(5).fill("// why")])), ["a.rs:2:5"]);
 });
 
 test("editing one line of an existing long block passes", () => {
