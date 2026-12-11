@@ -1,7 +1,11 @@
+// Counts the test cases a pull request adds and removes, from a zero-context diff, so PR Size can
+// say when a change grows the suite. Counting declarations keeps the number deterministic, unlike
+// CI timings, which move with runner load.
 const MARKER = "<!-- test-delta -->";
 const NET_CASES_TO_REPORT = 8;
 const NET_LINES_TO_REPORT = 150;
 const TEST_FILE = /(?:^|\/)tests?\/.*\.(?:rs|js|mjs)$|_test\.rs$|(?:^|\/)test_[^\/]*\.py$/;
+// `<` admits type arguments, as in `it.each<Row>(...)`, which may span lines.
 const TEST_CASE = /^\s*(?:#\[(?:tokio::)?test\b|test\(|def test_)/;
 const isBrowserTest = (path) => path.includes(".browser.test.");
 
@@ -11,12 +15,14 @@ function kindOf(path) {
   return "unit";
 }
 
+/** @param {string} diff output of `git diff -U0 base...head` */
 function countTestDelta(diff) {
   const kinds = { browser: 0, server: 0, unit: 0 };
   const newTestFiles = [];
   const newBrowserFiles = [];
   let netLines = 0;
   let path = null;
+  // A test or browser test file is new when added, or renamed from a file that was not one.
   let file = null;
   const flush = () => {
     if (!file) return;
@@ -50,6 +56,7 @@ function countTestDelta(diff) {
     }
     if (line.startsWith("+++ ")) {
       const target = line.slice(4).replace(/^b\//, "");
+      // A deleted file's target is /dev/null; keep its old path to count the removed cases.
       if (target !== "/dev/null") path = TEST_FILE.test(target) ? target : null;
       continue;
     }
@@ -70,6 +77,7 @@ function countTestDelta(diff) {
   };
 }
 
+/** Returns the comment body, or null when the change does not grow the suite enough to mention. */
 function render(delta) {
   if (
     delta.net < NET_CASES_TO_REPORT &&

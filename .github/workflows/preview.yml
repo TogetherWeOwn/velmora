@@ -1,12 +1,19 @@
 name: Deploy preview
 
+# Labeling a same-repository PR `preview` deploys the PR's S3 Worker bundle and
+# its console to isolated `*.workers.dev` Workers, smoke-tests them and removes
+# them again in the same run (nothing keeps running, no DNS, route or custom
+# domain is touched). This job runs the PR's own code with the staging
+# credentials, so only a same-repository PR with the label gets it.
+# Each Worker deletes itself in its job's `finally`; an interrupted run is
+# caught by the hourly test-site-sweep.
 on:
   pull_request:
     types: [labeled, synchronize, reopened]
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: read # Confirm the PR is still open and labeled.
 
 concurrency:
   group: velmora-preview-${{ github.event.pull_request.number }}
