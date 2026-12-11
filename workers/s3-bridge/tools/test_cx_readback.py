@@ -13,8 +13,8 @@ sys.path.insert(0, str(WORKER / "ops"))
 import cx_readback as cx  # noqa: E402
 
 
-def point(method, colo, ms, w=10):
-    return {"method": method, "colo": colo, "ms": ms, "w": w}
+def point(method, colo, ms, w=10, tier="", out=1000):
+    return {"method": method, "colo": colo, "ms": ms, "w": w, "tier": tier, "bytes_out": out}
 
 
 class FakeAe:
@@ -121,8 +121,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["errors"]["non503_5xx"], 5)
         self.assertEqual(rep["errors"]["5xx_by_status"], {"500": 5, "503": 5})
         self.assertAlmostEqual(rep["errors"]["non503_5xx_rate"], 5e-5)
-        self.assertEqual(rep["verdict"], {"warm_get_p95_ms_enam": "PASS", "non503_5xx_rate": "PASS",
-                                          "rate_503": "PASS"})
+        self.assertEqual(rep["verdict"], {"warm_get_p95_ms_enam": "PASS", "small_get_p95_ms_noncold": "NO TIER DATA",
+                                          "non503_5xx_rate": "PASS", "rate_503": "PASS"})
         self.assertAlmostEqual(rep["throughput"]["peak_hour_mib_s"], 1.0)
         self.assertAlmostEqual(rep["throughput"]["avg_mib_s"], 1 / 24)
         self.assertEqual(rep["runtime"]["not_success"], {"scriptThrewException": 2})
@@ -214,8 +214,8 @@ class ReportTest(unittest.TestCase):
 
     def test_no_traffic_is_no_data(self):
         rep, _ = self.report([], [], groups=[])
-        self.assertEqual(rep["verdict"], {"warm_get_p95_ms_enam": "NO DATA", "non503_5xx_rate": "NO DATA",
-                                          "rate_503": "NO DATA"})
+        self.assertEqual(rep["verdict"], {"warm_get_p95_ms_enam": "NO DATA", "small_get_p95_ms_noncold": "NO DATA",
+                                          "non503_5xx_rate": "NO DATA", "rate_503": "NO DATA"})
         cx.markdown(rep)
 
     def test_503_rate(self):

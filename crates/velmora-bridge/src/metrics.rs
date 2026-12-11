@@ -9,23 +9,56 @@ pub struct Point {
     pub colo: String,
     pub doubles: Vec<f64>,
     failure: Option<RequestObservation>,
+    tier: Option<ServeTier>,
 }
 
 impl Point {
+    // A tiered request pads blob6 and blob7 empty, so `blob6 != ''` still selects failures only.
     pub fn analytics_blobs(&self) -> impl Iterator<Item = &str> {
+        let failed = self.failure.map(|observed| {
+            [
+                observed.grant_refusal().map_or_else(
+                    || observed.stage.unwrap_or(FailureStage::Other).code(),
+                    |reason| reason.labels().1,
+                ),
+                observed.size.code(),
+            ]
+        });
+        let padded = failed.or(self.tier.map(|_| ["", ""]));
         self.blobs
             .iter()
             .copied()
             .chain(core::iter::once(self.colo.as_str()))
-            .chain(self.failure.into_iter().flat_map(|observed| {
-                [
-                    observed.grant_refusal().map_or_else(
-                        || observed.stage.unwrap_or(FailureStage::Other).code(),
-                        |reason| reason.labels().1,
-                    ),
-                    observed.size.code(),
-                ]
-            }))
+            .chain(padded.into_iter().flatten())
+            .chain(self.tier.map(ServeTier::code))
+    }
+}
+
+/// What served the first byte of a GET, or what answered a LIST. It
+/// says where the time to the response headers went: a GET sends its
+/// headers once its first piece is read, so `latency_ms` of a `req`
+/// point is the latency of this tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeTier {
+    /// The first piece came from the R2 cache copy.
+    Cache,
+    /// The first piece came from the R2 safety copy.
+    Safety,
+    /// The first piece was read from Usenet, or the cold path was
+    /// entered and ended in another copy.
+    Cold,
+    /// A listing answered from the catalogue alone.
+    List,
+}
+
+impl ServeTier {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Safety => "safety",
+            Self::Cold => "cold",
+            Self::List => "list",
+        }
     }
 }
 
@@ -339,6 +372,7 @@ pub struct RequestObservation {
     complete_multipart: bool,
     tenant: TenantScope,
     object_download: bool,
+    tier: Option<ServeTier>,
 }
 
 pub use FailureStage as GetFailureStage;
@@ -405,6 +439,14 @@ impl RequestObservation {
 
     pub fn is_object_download(&self) -> bool {
         self.object_download
+    }
+
+    pub fn mark_tier(&mut self, tier: ServeTier) {
+        self.tier = Some(tier);
+    }
+
+    pub fn tier(&self) -> Option<ServeTier> {
+        self.tier
     }
 
     pub fn record_size(&mut self, bytes: u64) {
@@ -614,6 +656,7 @@ pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
             .get
             .records_failure(r.method, r.admin, r.status)
             .then_some(r.get),
+        tier: r.get.tier,
         doubles: vec![
             f64::from(r.status),
             r.latency_ms as f64,
@@ -707,6 +750,7 @@ pub fn job_point(trace: &crate::trace::JobTrace, queue: &str, weight: u32) -> Op
         blobs: vec!["job.v1", kind, outcome, size.code(), job_queue(queue)],
         colo: "-".to_string(),
         failure: None,
+        tier: None,
         doubles,
     })
 }
@@ -717,6 +761,7 @@ pub fn cold_read_point() -> Point {
         blobs: vec!["cold"],
         colo: "-".to_string(),
         failure: None,
+        tier: None,
         doubles: vec![1.0],
     }
 }
@@ -972,6 +1017,37 @@ mod tests {
         assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
         r.method = "GET";
         r.admin = true;
+        assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
+    }
+
+    #[test]
+    fn serving_tier_is_blob8_and_keeps_blob6_empty_unless_the_request_failed() {
+        for (tier, code) in [
+            (ServeTier::Cache, "cache"),
+            (ServeTier::Safety, "safety"),
+            (ServeTier::Cold, "cold"),
+            (ServeTier::List, "list"),
+        ] {
+            let mut r = req("GET", 200, "iad");
+            r.get.mark_tier(tier);
+            let p = request_point(&r, 1);
+            assert_eq!(
+                p.analytics_blobs().collect::<Vec<_>>(),
+                ["req", "GET", "2xx", "s3", "IAD", "", "", code]
+            );
+            // The numbers do not move with the tier.
+            assert_eq!(p.doubles, [200.0, 12.0, 3.0, 4096.0, 1.0]);
+
+            r.status = 500;
+            r.get.record_size(1 << 30);
+            r.get.mark_stage(GetFailureStage::Nntp);
+            assert_eq!(
+                request_point(&r, 1).analytics_blobs().collect::<Vec<_>>(),
+                ["req", "GET", "5xx", "s3", "IAD", "nntp", "le_1gib", code]
+            );
+        }
+        // No tier known: the point keeps its earlier shape.
+        let r = req("GET", 200, "iad");
         assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
     }
 

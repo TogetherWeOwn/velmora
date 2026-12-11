@@ -10,8 +10,13 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   byte, without the client's own round trip to the colo. Only 200/206 answers
   of the public S3 route count. Points carry no S3 operation, so GET
   includes bucket listings as well as object reads.
-- Warm GET p95 as a range. Points carry no cache tier. Reads from Usenet
-  (`cold` points, never sampled, no colo) are counted over the window
+- Warm GET p95. A `req` point of a GET carries the serving tier of its
+  first byte in blob8: `cache`, `safety`, `cold` (Usenet) or `list` (a
+  catalogue listing). Where at least MIN_TIER_COVERAGE of the GET weight
+  is tiered, warm p95 is the p95 of the `cache` and `safety` GETs alone
+  and needs MIN_TIERED_POINTS points; PASS or FAIL, no range. Earlier
+  points have no tier. Without that coverage, the range below is used.
+  Reads from Usenet (`cold` points, never sampled, no colo) are counted over the window
   widened by COLD_MARGIN (6 h) on both sides, since a run is recorded when its
   read ends. A cold run can sit behind a sampled point, so each run trims
   the heaviest point weight: the low end from the slow end, the high end
@@ -19,6 +24,9 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   the warm p95 lies within the range whichever GETs were cold. It passes
   only when the high end meets the target and fails only when the low end
   misses it; anything between is INCONCLUSIVE.
+- Small GETs (<= 1 MiB of response): p50, p95 and the share slower than
+  500 ms by tier, the share of all slow small GETs each tier owns, and
+  the p95 of the non-cold tiers (`cache`, `safety`, `list`) against 500 ms.
 - 5xx and 503 rates. Analytics Engine has a point for every 5xx the Rust
   Worker answers on the public S3 route; refused fan-out children are left
   out of the denominator. A 500 the JavaScript wrapper answers after a
@@ -53,7 +61,17 @@ from urllib.parse import urlencode, urlsplit
 DATASET = "velmora_requests"
 SCRIPT = "velmora-s3"
 API = "https://api.cloudflare.com/client/v4"
-TARGETS = {"warm_get_p95_ms_enam": 60.0, "non503_5xx_rate": 0.0001, "rate_503": 0.001}
+TARGETS = {"warm_get_p95_ms_enam": 60.0, "small_get_p95_ms_noncold": 500.0,
+           "non503_5xx_rate": 0.0001, "rate_503": 0.001}
+# The serving tiers of a GET point (blob8). A point without one is "".
+TIERS = ("cache", "safety", "list", "cold")
+WARM_TIERS = frozenset(("cache", "safety"))
+NONCOLD_TIERS = frozenset(("cache", "safety", "list"))
+MIN_TIER_COVERAGE = 0.95
+MIN_TIERED_POINTS = 20
+SMALL_BYTES = 1 << 20
+TINY_BYTES = 64 << 10
+SLOW_MS = 500.0
 # Colos in eastern North America, the same region as the ENAM buckets.
 # A fixed list: Analytics Engine stores only the colo code.
 ENAM = frozenset("""
@@ -160,7 +178,8 @@ def window_sql(start, end):
 
 
 def latency_sql(start, end):
-    return (f"SELECT blob2 AS method, blob5 AS colo, double2 AS ms, _sample_interval * double5 AS w "
+    return (f"SELECT blob2 AS method, blob5 AS colo, blob8 AS tier, double2 AS ms, double4 AS bytes_out, "
+            f"_sample_interval * double5 AS w "
             f"FROM {DATASET} WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 's3' "
             f"AND ((blob2 = 'GET' AND (double1 = 200 OR double1 = 206)) OR (blob2 = 'HEAD' AND double1 = 200)) "
             f"LIMIT {MAX_ROWS}")
@@ -240,6 +259,53 @@ def latency_summary(rows, cold_runs):
     return out
 
 
+def tier_of(row):
+    tier = row.get("tier") or ""
+    return tier if tier in TIERS else ""
+
+
+def tier_stats(sel):
+    pts = [(r["ms"], r["w"]) for r in sel]
+    requests = sum(float(w) for _, w in pts)
+    slow = sum(float(w) for v, w in pts if float(v) > SLOW_MS)
+    return {"requests": round(requests), "points": len(pts), "p50_ms": quantile(pts, 0.5),
+            "p95_ms": quantile(pts, 0.95), "slow_requests": round(slow, 1),
+            "slow_share": slow / requests if requests else None}
+
+
+def tier_summary(rows):
+    """GET latency by serving tier. `coverage` is the share of GET weight
+    that has a tier; the other rows are points from before it was recorded."""
+    gets = [r for r in rows if r["method"] == "GET"]
+
+    def band(sel, limit):
+        return [r for r in sel if float(r.get("bytes_out") or 0) <= limit]
+
+    tiered = [r for r in gets if tier_of(r)]
+    # A zero-byte object is answered from its metadata alone, with no body
+    # to serve, so it never has a tier; it does not count against coverage.
+    counted = [r for r in gets if float(r.get("bytes_out") or 0) > 0 or tier_of(r)]
+    total = sum(float(r["w"]) for r in counted)
+    by = {}
+    for t in (*TIERS, ""):
+        mine = [r for r in gets if tier_of(r) == t]
+        by[t or "untiered"] = {"all": tier_stats(mine), "small": tier_stats(band(mine, SMALL_BYTES)),
+                               "tiny": tier_stats(band(mine, TINY_BYTES))}
+    small_slow = sum(v["small"]["slow_requests"] for v in by.values())
+    tiny_slow = sum(v["tiny"]["slow_requests"] for v in by.values())
+    for v in by.values():
+        v["small"]["share_of_slow"] = v["small"]["slow_requests"] / small_slow if small_slow else None
+        v["tiny"]["share_of_slow"] = v["tiny"]["slow_requests"] / tiny_slow if tiny_slow else None
+    warm = [r for r in tiered if tier_of(r) in WARM_TIERS]
+    return {
+        "coverage": sum(float(r["w"]) for r in tiered) / total if total else None,
+        "by_tier": by,
+        "warm": tier_stats(warm),
+        "warm_enam": tier_stats([r for r in warm if r["colo"] in ENAM]),
+        "small_noncold": tier_stats(band([r for r in tiered if tier_of(r) in NONCOLD_TIERS], SMALL_BYTES)),
+    }
+
+
 def error_summary(rows):
     by = {int(float(r["status"])): float(r["requests"]) for r in rows}
     total = sum(by.values())
@@ -307,12 +373,34 @@ def warm_verdict(stats, truncated, target):
     return "INCONCLUSIVE"
 
 
+def has_tiers(rep):
+    coverage = rep["tiers"]["coverage"]
+    return coverage is not None and coverage >= MIN_TIER_COVERAGE
+
+
+def tier_verdict(stats, truncated, target):
+    """PASS or FAIL on a p95 of tiered points; there is no cold run to hide."""
+    if truncated:
+        return "TRUNCATED"
+    if not stats["points"]:
+        return "NO DATA"
+    if stats["points"] < MIN_TIERED_POINTS:
+        return "INCONCLUSIVE"
+    return "PASS" if stats["p95_ms"] <= target else "FAIL"
+
+
 def judge(rep):
     err, rt = rep["errors"], rep.get("runtime") or {}
     complete = "error" not in rt
+    tiers, truncated = rep["tiers"], rep["latency_truncated"]
+    tiered = has_tiers(rep)
     return {
-        "warm_get_p95_ms_enam": warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"],
-                                             TARGETS["warm_get_p95_ms_enam"]),
+        "warm_get_p95_ms_enam": tier_verdict(tiers["warm_enam"], truncated, TARGETS["warm_get_p95_ms_enam"])
+        if tiered else warm_verdict(rep["latency"]["GET"]["enam"], truncated,
+                                    TARGETS["warm_get_p95_ms_enam"]),
+        "small_get_p95_ms_noncold": tier_verdict(tiers["small_noncold"], truncated,
+                                                 TARGETS["small_get_p95_ms_noncold"])
+        if tiered else ("NO DATA" if tiers["coverage"] is None else "NO TIER DATA"),
         "non503_5xx_rate": rate_verdict([err["non503_5xx_rate"], rt.get("non503_5xx_rate")],
                                         TARGETS["non503_5xx_rate"], complete),
         "rate_503": rate_verdict([err["rate_503"], rt.get("rate_503")], TARGETS["rate_503"], complete),
@@ -330,6 +418,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
         "cold_runs": round(cold_runs),
         "latency_truncated": len(lat) >= MAX_ROWS,
         "latency": latency_summary(lat, cold_runs),
+        "tiers": tier_summary(lat),
         "errors": error_summary(sql(tok, acct, status_sql(start, end))),
         "throughput": throughput_summary(sql(tok, acct, body_sql(start, end)), (end - start).total_seconds()),
     }
@@ -357,12 +446,28 @@ def markdown(rep, top=8):
     w, v, err, lat = rep["window"], rep["verdict"], rep["errors"], rep["latency"]
     g = lat["GET"]
     lines = [f"Velmora CX readback {w['from'][:10]}..{w['to'][:10]} (UTC, end exclusive)", ""]
-    lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
-                 f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
-                 f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
-    lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all']['warm_p95_low_ms'])}..{fmt_ms(g['all']['warm_p95_high_ms'])} ms "
-                 f"(all GETs p50 {fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms, "
-                 f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")
+    tr = rep["tiers"]
+    if has_tiers(rep):
+        lines.append(f"- warm GET p95 ENAM (cache+safety tiers only): {fmt_ms(tr['warm_enam']['p95_ms'])} ms "
+                     f"(n={tr['warm_enam']['points']} points, ~{tr['warm_enam']['requests']} GETs; "
+                     f"all GETs {fmt_ms(g['enam']['p95_ms'])} ms) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+        lines.append(f"- warm GET p95 all colos (cache+safety tiers only): {fmt_ms(tr['warm']['p95_ms'])} ms "
+                     f"(p50 {fmt_ms(tr['warm']['p50_ms'])}, n={tr['warm']['points']}; all GETs p50 "
+                     f"{fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms; GET includes listings)")
+        sn = tr["small_noncold"]
+        lines.append(f"- small GET (<= 1 MiB) p95 all colos, cache+safety+list tiers: {fmt_ms(sn['p95_ms'])} ms "
+                     f"(n={sn['points']}) vs <= 500 ms: {v['small_get_p95_ms_noncold']}")
+    else:
+        cov = tr["coverage"]
+        lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
+                     f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
+                     f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+        lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all']['warm_p95_low_ms'])}..{fmt_ms(g['all']['warm_p95_high_ms'])} ms "
+                     f"(all GETs p50 {fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms, "
+                     f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")
+        lines.append(f"- serving tier recorded on {'-' if cov is None else f'{cov * 100:.1f}%'} of GETs "
+                     f"(needs {MIN_TIER_COVERAGE * 100:.0f}%): tier verdicts: small GET p95 "
+                     f"{v['small_get_p95_ms_noncold']}")
     h = lat["HEAD"]["all"]
     lines.append(f"- HEAD p50/p95 all colos: {fmt_ms(h['p50_ms'])}/{fmt_ms(h['p95_ms'])} ms (n={h['points']})")
     lines.append(f"- non-503 5xx: {err['non503_5xx']}/{err['requests_low']:.0f} = {fmt_pct(err['non503_5xx_rate'])} "
@@ -393,6 +498,16 @@ def markdown(rep, top=8):
                              f"{tenant['covered_days']} day(s) from {tenant['covered_from']})")
     if rep["latency_truncated"]:
         lines.append(f"- WARNING: latency points capped at {MAX_ROWS}; percentiles cover a subset, no latency verdict")
+    lines += ["", "GET by serving tier (<= 1 MiB; <64 KiB share of slow in brackets): "
+              "tier n p50 p95 >500ms share-of-slow"]
+    for t, e in tr["by_tier"].items():
+        sm, tiny = e["small"], e["tiny"]
+        if not sm["points"]:
+            continue
+        share = "-" if sm["share_of_slow"] is None else f"{sm['share_of_slow'] * 100:.0f}%"
+        slow = "-" if sm["slow_share"] is None else f"{sm['slow_share'] * 100:.1f}%"
+        tshare = "-" if tiny["share_of_slow"] is None else f"{tiny['share_of_slow'] * 100:.0f}%"
+        lines.append(f"  {t} {sm['points']} {fmt_ms(sm['p50_ms'])} {fmt_ms(sm['p95_ms'])} {slow} {share} [{tshare}]")
     lines += ["", "GET by colo (top by requests): colo n p50 p95"]
     colos = sorted(g["by_colo"].items(), key=lambda kv: -kv[1]["requests"])[:top]
     for c, s in colos:
