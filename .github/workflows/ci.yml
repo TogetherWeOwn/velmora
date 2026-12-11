@@ -846,8 +846,8 @@ jobs:
           ALERTS_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test
         run: node --test test/*.test.js
 
-  migration-safety:
-    name: migration safety
+  diff-rules:
+    name: diff rules
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -862,11 +862,15 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
+      - name: Check that new comments are 1-4 lines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/check-comment-length.cjs "$BASE_SHA...HEAD"
 
   # Branch protection requires this job by its name, `Check`.
   check:
     name: Check
-    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test, migration-safety]
+    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test, diff-rules]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -893,7 +897,7 @@ jobs:
                   lint: "success",
                   "worker-e2e": (if $event == "pull_request" then "skipped" else "success" end),
                   "public-pr-security": (if $event == "pull_request" then "success" else "skipped" end),
-                  "migration-safety": (if $event == "pull_request" then "success" else "skipped" end)
+                  "diff-rules": (if $event == "pull_request" then "success" else "skipped" end)
                 };
                 reduce $group.value[] as $job (.;
                   .[$job] = (if $areas[$group.key] == "true" then "success" else "skipped" end)
