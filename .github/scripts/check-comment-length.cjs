@@ -73,7 +73,7 @@ if (require.main === module) {
   const findings = longBlocks(diff);
   for (const f of findings) {
     console.error(
-      `${f.path}:${f.line}: adds a ${f.length}-line comment block; AGENTS.md allows 1-${MAX_LINES} lines. ` +
+      `${f.path}:${f.line}: adds a ${f.length}-line comment block; the limit is ${MAX_LINES} lines. ` +
         "Delete it, put the reason in a name, a type or a test, or link the issue that explains it.",
     );
   }
