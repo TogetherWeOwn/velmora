@@ -1,9 +1,3 @@
-//! Connection teardown after the transaction outcome is known. A scripted
-//! in-memory backend answers the real driver; the client side of the pipe
-//! fails or never finishes its close. The in-memory exchange takes
-//! milliseconds; a result that waited on such a close would hit the
-//! deadline instead.
-
 use std::cell::Cell;
 use std::io;
 use std::pin::Pin;
@@ -20,17 +14,13 @@ use crate::{BridgeError, Result, Sql, SqlValue};
 
 #[derive(Clone, Copy)]
 enum Close {
-    /// `poll_shutdown` never resolves, as a socket close that hangs.
     Hang,
-    /// `poll_shutdown` fails.
     Fail,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitReply {
-    /// CommandComplete and ReadyForQuery for COMMIT.
     Confirm,
-    /// The backend goes away after COMMIT arrives and before any reply.
     Vanish,
 }
 
@@ -43,7 +33,6 @@ struct Teardown {
 
 impl Drop for Teardown {
     fn drop(&mut self) {
-        // Where the Worker transport requests the socket close.
         self.released.store(true, Ordering::SeqCst);
     }
 }
@@ -86,9 +75,6 @@ async fn send(out: &mut DuplexStream, tag: u8, body: &[u8]) -> io::Result<()> {
     out.write_all(body).await
 }
 
-/// Just enough of a backend for the adapter's statements: trust startup,
-/// simple queries, and extended Parse/Bind/Describe/Execute/Sync, one
-/// statement per Sync or several (the single-Sync transaction).
 async fn backend(mut io: DuplexStream, commit: CommitReply) {
     let _ = serve(&mut io, commit).await;
 }
@@ -143,11 +129,9 @@ async fn serve(io: &mut DuplexStream, commit: CommitReply) -> io::Result<()> {
                 };
                 send(io, b'C', tag).await?;
             }
-            // After a single-Sync COMMIT the session is idle again.
             b'S' if text.starts_with(b"COMMIT") => send(io, b'Z', b"I").await?,
             b'S' => send(io, b'Z', b"T").await?,
             b'X' => {
-                // Keep the pipe open: the client's close is what is tested.
                 std::future::pending::<()>().await;
             }
             _ => return Err(io::Error::other("unexpected frontend message")),
@@ -176,8 +160,6 @@ impl Fake {
         }
     }
 
-    /// The transport is dropped soon after the driver is stopped, without
-    /// anyone waiting for its close.
     async fn transport_released(&self) -> bool {
         for _ in 0..100 {
             if self.released.load(Ordering::SeqCst) {
@@ -231,7 +213,6 @@ fn pg(fake: &Fake, write_tx: WriteTx) -> PgSql<&Fake> {
 
 const BOTH: [WriteTx; 2] = [WriteTx::SingleSync, WriteTx::Pipeline];
 
-/// Far beyond the in-memory exchange, even on a loaded runner.
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]
@@ -273,8 +254,6 @@ async fn a_close_that_never_resolves_does_not_delay_a_confirmed_commit() {
         let fake = Fake::new(Close::Hang, CommitReply::Confirm);
         let result = insert(&fake, write_tx).await;
         assert_eq!(result.unwrap(), [1], "{write_tx:?}");
-        // Returned with the driver stopped and before the graceful close
-        // (Terminate, then the socket's shutdown) was even started.
         assert!(fake.stopped.load(Ordering::SeqCst));
         assert!(!fake.closing.load(Ordering::SeqCst));
         assert!(fake.transport_released().await);

@@ -1,8 +1,5 @@
 [package]
 name = "velmora-mgmt-types"
-# The wire contract of the management plane. A change that breaks a
-# caller bumps the major version (while below 1.0, the minor one, as
-# Cargo reads it); a caller pins a velmora commit.
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
@@ -15,7 +12,6 @@ publish = false
 name = "velmora_mgmt_types"
 path = "src/lib.rs"
 
-# Kept small on purpose: callers take this crate as a git dependency.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,8 +1,3 @@
-//! A presigned GET or HEAD with an unsigned `Range` and `If-Range`, as a
-//! browser or media player sends one to seek and resume. Runs on the
-//! selected catalogue (SQLite, or PostgreSQL when `VELMORA_TEST_PG_URL`
-//! is set).
-
 mod service_support;
 
 use std::rc::Rc;
@@ -14,7 +9,6 @@ use velmora_bridge::{ingress, BlobMeta, BlobStore, Method};
 const BUCKET: &str = "browser-media";
 const KEY: &str = "video";
 
-/// `req` through the Worker's front door and the bridge.
 async fn fetch(rig: &Rig, req: Req) -> Resp {
     Resp::collect(
         ingress::front_with_bucket_cors(req.into_request(), &rig.bridge, true, |req| {
@@ -33,8 +27,6 @@ fn presigned(rig: &Rig, signer: &Signer, method: Method, headers: &[(&str, &str)
     req
 }
 
-/// A presigned GET that signs `signed` (lower-case names, in order) as
-/// well as `host`, and sends them.
 fn presign_signing(rig: &Rig, signer: &Signer, signed: &[(&str, &str)]) -> Req {
     let raw_path = path(BUCKET, KEY);
     let (stamp, scope, key) = signer.scope(rig.now());
@@ -80,7 +72,6 @@ fn presign_signing(rig: &Rig, signer: &Signer, signed: &[(&str, &str)]) -> Req {
     }
 }
 
-/// Response headers that differ from one request to the next.
 fn stable(resp: &Resp) -> Vec<(String, String)> {
     resp.headers
         .iter()
@@ -118,7 +109,6 @@ async fn one_presigned_get_url_serves_ranges_and_the_whole_object() {
         assert_eq!(resp.body, data[start..end], "{range}");
     }
 
-    // A range the object cannot satisfy is 416, as a signed one is.
     for range in ["bytes=102400-", "bytes=999999-1000000"] {
         fetch(
             &rig,
@@ -127,7 +117,6 @@ async fn one_presigned_get_url_serves_ranges_and_the_whole_object() {
         .await
         .expect_error(416, "InvalidRange");
     }
-    // More than one range is refused, as it is under a header signature.
     for range in ["bytes=0-1,3-4", "bytes=0-1, 3-4"] {
         fetch(
             &rig,
@@ -163,13 +152,10 @@ async fn a_presigned_get_without_a_range_answers_as_before() {
     )
     .await;
     header_signed.expect(200);
-    // The same status, headers and bytes as a header-signed GET.
     assert_eq!(stable(&presigned_resp), stable(&header_signed));
     assert_eq!(presigned_resp.body, header_signed.body);
     assert_eq!(presigned_resp.stream_error, header_signed.stream_error);
 
-    // HEAD as well; a presigned HEAD takes an unsigned `Range` and, as
-    // every HEAD here does, ignores it.
     let head = fetch(&rig, presigned(&rig, &signer, Method::Head, &[])).await;
     head.expect(200);
     assert!(head.body.is_empty());
@@ -209,7 +195,6 @@ async fn presigned_get_applies_unsigned_if_range_to_the_current_generation() {
         (Some(weak.as_str()), false),
         (Some(listed.as_str()), false),
         (Some("*"), false),
-        // Only the ETag is a validator here, never a date.
         (Some(modified.as_str()), false),
         (Some("Fri, 01 Jan 2100 00:00:00 GMT"), false),
         (Some("invalid"), false),
@@ -229,7 +214,6 @@ async fn presigned_get_applies_unsigned_if_range_to_the_current_generation() {
         }
     }
 
-    // A range of another representation is not served: the whole one.
     for range in ["bytes=2-4", "bytes=50-60", "bytes=0-1,3-4"] {
         let resp = fetch(
             &rig,
@@ -244,7 +228,6 @@ async fn presigned_get_applies_unsigned_if_range_to_the_current_generation() {
         resp.expect(200);
         assert_eq!(resp.body, data, "{range}");
     }
-    // `If-Range` without a `Range` changes nothing.
     let resp = fetch(
         &rig,
         presigned(&rig, &signer, Method::Get, &[("if-range", &etag)]),
@@ -253,7 +236,6 @@ async fn presigned_get_applies_unsigned_if_range_to_the_current_generation() {
     resp.expect(200);
     assert_eq!(resp.body, data);
 
-    // A resume begun on the old generation gets all of the new one.
     let replaced = b"abcdefghijklmnop";
     rig.put(&signer, BUCKET, KEY, replaced).await.expect(200);
     let resp = fetch(
@@ -316,7 +298,6 @@ async fn every_other_unsigned_header_stays_refused() {
         }
     }
 
-    // A presigned write never takes an unsigned `Range` or `If-Range`.
     for headers in [
         &[("range", "bytes=0-1")][..],
         &[("if-range", etag.as_str())],
@@ -351,21 +332,17 @@ async fn a_presigned_url_that_signs_its_range_is_held_to_it() {
     resp.expect(206);
     assert_eq!(resp.body, &data[2..5]);
 
-    // An unsigned `If-Range` could turn the signed range into the whole
-    // object, so it must be signed as well.
     for validator in ["\"other\"", etag.as_str()] {
         let mut req = presign_signing(&rig, &signer, &[("range", "bytes=2-4")]);
         req.set_header("if-range", validator);
         fetch(&rig, req).await.expect_error(403, "AccessDenied");
     }
-    // A different range than the one signed does not verify.
     let mut req = presign_signing(&rig, &signer, &[("range", "bytes=2-4")]);
     req.set_header("range", "bytes=0-9");
     fetch(&rig, req)
         .await
         .expect_error(403, "SignatureDoesNotMatch");
 
-    // Signed together, they apply as they would unsigned.
     for (validator, status, body) in [
         (etag.as_str(), 206, &data[2..5]),
         ("\"other\"", 200, &data[..]),
@@ -380,8 +357,6 @@ async fn a_presigned_url_that_signs_its_range_is_held_to_it() {
         assert_eq!(resp.body, body, "{validator}");
     }
 
-    // A signed `If-Range` with an unsigned `Range` lets the holder pick
-    // the range, as a URL that signs neither does.
     let mut req = presign_signing(&rig, &signer, &[("if-range", etag.as_str())]);
     req.set_header("range", "bytes=7-");
     let resp = fetch(&rig, req).await;
@@ -416,7 +391,6 @@ async fn header_signed_reads_are_unchanged() {
     resp.expect(206);
     assert_eq!(resp.body, &data[2..5]);
 
-    // Under a header signature `Range` and `If-Range` must be signed.
     for (name, value) in [("range", "bytes=2-4"), ("if-range", etag.as_str())] {
         let mut req = signer.sign(rig.now(), Method::Get, &raw, &[], &[], Vec::new());
         req.set_header(name, value);
@@ -433,7 +407,6 @@ async fn header_signed_reads_are_unchanged() {
     req.set_header("if-range", "\"other\"");
     fetch(&rig, req).await.expect_error(403, "AccessDenied");
 
-    // Signed, `If-Range` applies as it does on a presigned URL.
     for (validator, status, body) in [
         (etag.as_str(), 206, &data[2..5]),
         ("\"other\"", 200, &data[..]),
@@ -462,7 +435,6 @@ async fn a_presigned_range_is_served_only_from_verified_bytes() {
     rig.put(&signer, BUCKET, KEY, &data).await.expect(200);
     let (_, extents) = rig.live(&bucket, KEY).await.unwrap();
     let extent = &extents[0];
-    // The cache holds a copy of the extent, as after a read.
     let blob = rig.bridge.safety.stored(&extent.id.safety_key()).unwrap();
     rig.bridge
         .cache
@@ -478,7 +450,6 @@ async fn a_presigned_range_is_served_only_from_verified_bytes() {
         .await
         .unwrap();
 
-    // A flipped bit in the cache copy: the verified safety copy answers.
     assert!(rig
         .bridge
         .cache
@@ -490,9 +461,6 @@ async fn a_presigned_range_is_served_only_from_verified_bytes() {
     .await;
     assert_eq!(resp.expect(206).body, data[..100]);
 
-    // Both stored copies damaged and nothing posted: an error, never the
-    // bytes, for a range over the damage. The cache copy is truncated, a
-    // damage of its own, in case the read above refilled it.
     assert!(rig
         .bridge
         .cache
@@ -507,7 +475,6 @@ async fn a_presigned_range_is_served_only_from_verified_bytes() {
     )
     .await;
     resp.expect_error(503, "ServiceUnavailable");
-    // A range that avoids the damaged chunk still authenticates.
     let resp = fetch(
         &rig,
         presigned(

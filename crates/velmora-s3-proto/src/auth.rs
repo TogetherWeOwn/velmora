@@ -1,12 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/auth.rs. License: MIT.
-// Copied verbatim except: test fixture path `../../tests/fixtures/published-crypto.json` -> `../tests/fixtures/published-crypto.json` (line 245); this header;
-// added (not from qerith): `SINGLE_VALUE_HEADERS` (with the copy-source conditions) and the
-// signed comma-value check in `verify`; a scope may name a region alias of the policy,
-// and a region outside them is `AuthorizationHeaderMalformed` (query: `AuthorizationQueryParametersError`);
-// the `STREAMING-*` (aws-chunked) payload values, the streaming seed in `VerifiedRequest`,
-// the `signing_key`/`sign` helpers, and the unsigned `Range`/`If-Range` a presigned
-// GET or HEAD may carry.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -35,8 +28,6 @@ pub const SINGLE_VALUE_HEADERS: [&str; 25] = [
     "x-amz-date",
     "x-amz-content-sha256",
     "x-amz-security-token",
-    // Ignored (`IGNORED_HEADERS`): its value is never acted on, so a
-    // comma in it carries no meaning to mistake.
     "x-amz-user-agent",
     "x-amz-copy-source",
     "x-amz-copy-source-if-modified-since",
@@ -72,10 +63,6 @@ pub struct Credential<'a> {
 /// disabled or revoked keys must return None (`verify` then answers
 /// `InvalidAccessKeyId`). Authorization must not disclose the existence of a
 /// bucket or object. Recheck it when queuing, publishing and admitting serving reads.
-///
-/// [`verify`] calls `authorize` only for a request whose signature it has
-/// verified, so an implementation may let the caller tell such a refusal
-/// apart from a failed authentication.
 pub trait Authority {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>>;
     fn authorize(&self, principal: &str, method: &str, target: &Target) -> bool;
@@ -87,8 +74,6 @@ pub struct VerifiedRequest {
     pub access_key: String,
     pub mode: AuthMode,
     payload: String,
-    /// Set for the signed `STREAMING-*` payloads: chunk signatures chain
-    /// from this request's signature.
     streaming: Option<StreamingSeed>,
 }
 
@@ -97,7 +82,6 @@ impl VerifiedRequest {
         &self.payload
     }
 
-    /// The aws-chunked variant the signed payload value selected, if any.
     pub fn streaming(&self) -> Option<Streaming> {
         Streaming::from_payload(&self.payload)
     }
@@ -121,7 +105,6 @@ impl VerifiedRequest {
 
 /// Verify against a caller-supplied clock (Unix seconds). `https` must describe
 /// trusted ingress transport, never an untrusted Forwarded/X-Forwarded-Proto.
-/// Both signed and unsigned payload modes require HTTPS in this profile.
 pub fn verify(
     method: &str,
     target: &Target,
@@ -233,7 +216,6 @@ pub fn verify(
     }
 
     let names: Vec<_> = signed.split(';').collect();
-    // Possibly merged duplicates are refused before any signature work.
     if names.iter().any(|name| {
         !SINGLE_VALUE_HEADERS.contains(name) && headers.get(name).is_some_and(|v| v.contains(','))
     }) {
@@ -294,7 +276,6 @@ pub fn verify(
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
     {
-        // Anything else (SigV4a `STREAMING-AWS4-ECDSA-*`) is not qualified.
         return Err(ErrorCode::InvalidRequest);
     }
     let canonical = canonical_request(method, target, headers, signed, payload, presigned)?;
@@ -334,7 +315,6 @@ pub fn verify(
     })
 }
 
-/// The SigV4 signing key for `s3` in `region` on `date` (`YYYYMMDD`).
 pub(crate) fn signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
     let mut prefixed = Zeroizing::new(Vec::with_capacity(4 + secret.len()));
     prefixed.extend_from_slice(b"AWS4");
@@ -347,14 +327,12 @@ pub(crate) fn signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
         .expect("HMAC-SHA256 is 32 bytes")
 }
 
-/// HMAC-SHA256 of a string to sign.
 #[cfg(test)]
 pub(crate) fn sign(key: &[u8; 32], string_to_sign: &str) -> Vec<u8> {
     hmac(key, string_to_sign.as_bytes())
 }
 
 fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
-    // HMAC accepts arbitrary key lengths, including the specified AWS4 prefix.
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(value);
     mac.finalize().into_bytes().to_vec()

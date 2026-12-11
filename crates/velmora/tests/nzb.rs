@@ -1,12 +1,5 @@
-//! NZB parser tests: golden-file parsing, cross-implementation digest check,
-//! and the resource-bound / malformation rejections ported from v1.
-
 use velmora::nzb::{digest_message_ids, normalize_message_id, parse, Limits, Parser};
 
-// NOTE: no DOCTYPE — like v1, this parser rejects ALL directives (even a
-// bare `<!DOCTYPE nzb>` with no entities) as a hard XXE/billion-laughs
-// posture. Real-world NZBs often carry one; stripping or policy-relaxing is
-// an ingest-worker decision, flagged in the PR, not done here.
 const BASIC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
 <head>
@@ -34,14 +27,12 @@ fn parses_basic_document() {
     assert_eq!(doc.files.len(), 2);
     assert!(!doc.has_password);
     assert_eq!(doc.encoded_bytes, 400);
-    // Earliest file date wins.
     assert_eq!(doc.posted_at_unix, 1699999999);
 
     let f0 = &doc.files[0];
     assert_eq!(f0.ordinal, 0);
     assert_eq!(f0.segments.len(), 2);
     assert_eq!(f0.segments[0].message_id, "seg-1@example.com");
-    // Bare segment text parses to the identical bare identity.
     assert_eq!(f0.segments[1].message_id, "seg-2@example.com");
     assert_eq!(f0.role, "content");
     assert_eq!(f0.container, "flac");
@@ -54,7 +45,6 @@ fn parses_basic_document() {
 
 #[test]
 fn segment_digest_matches_go_implementation() {
-    // Reference value produced by v1 `DigestMessageIDs` over the same IDs.
     let ids = vec![
         "seg2@example.com".to_string(),
         "seg1@example.com".to_string(),
@@ -66,7 +56,6 @@ fn segment_digest_matches_go_implementation() {
         "5d46c9b1ce0c9f4c3618b12618d2223760453c5d61555e5cf26400aab6acbf42"
     );
 
-    // And the document digest covers exactly the parsed segment set.
     let doc = parse(BASIC.as_bytes()).unwrap();
     let mut ids: Vec<String> = doc
         .files
@@ -85,7 +74,6 @@ fn segment_digest_matches_go_implementation() {
     let _ = digest_message_ids(&ids).unwrap();
     assert_eq!(doc.segment_digest, digest_message_ids(&ids).unwrap());
 
-    // Duplicates are an error, like v1.
     assert!(digest_message_ids(&["a@x".to_string(), "a@x".to_string()]).is_err());
 }
 
@@ -98,7 +86,6 @@ fn password_meta_sets_flag_and_is_kept_out_of_files() {
     let doc = parse(xml.as_bytes()).unwrap();
     assert!(doc.has_password);
 
-    // Password metadata outside <head> is rejected.
     let xml = BASIC.replace(
         "<groups><group>alt.binaries.music</group></groups>",
         "<groups><group>alt.binaries.music</group></groups><meta type=\"password\">x</meta>",
@@ -108,30 +95,21 @@ fn password_meta_sets_flag_and_is_kept_out_of_files() {
 
 #[test]
 fn rejects_malformations() {
-    // No files.
     assert!(parse(b"<nzb></nzb>").is_err());
-    // Wrong root.
     assert!(parse(b"<rss></rss>").is_err());
-    // Directives are not allowed, even a bare DOCTYPE with no entities.
     assert!(parse(b"<!DOCTYPE nzb><nzb></nzb>").is_err());
-    // Trailing data after root.
     assert!(parse(b"<nzb><file poster=\"p\" date=\"1\" subject=\"s\"><segments><segment bytes=\"1\" number=\"1\">a@b</segment></segments></file></nzb>trailing").is_err());
-    // Non-contiguous segment numbers.
     let xml = "<nzb><file poster=\"p\" date=\"1\" subject=\"s\"><segments><segment bytes=\"1\" number=\"2\">a@b</segment></segments></file></nzb>";
     assert!(parse(xml.as_bytes()).is_err());
-    // Empty subject.
     let xml = "<nzb><file poster=\"p\" date=\"1\" subject=\"\"><segments><segment bytes=\"1\" number=\"1\">a@b</segment></segments></file></nzb>";
     assert!(parse(xml.as_bytes()).is_err());
-    // Bad message-id.
     let xml = "<nzb><file poster=\"p\" date=\"1\" subject=\"s\"><segments><segment bytes=\"1\" number=\"1\">not a message id</segment></segments></file></nzb>";
     assert!(parse(xml.as_bytes()).is_err());
-    // Truncated input.
     assert!(parse(b"<nzb><file ").is_err());
 }
 
 #[test]
 fn enforces_limits() {
-    // File count.
     let limits = Limits {
         files: 1,
         ..Limits::default()
@@ -140,7 +118,6 @@ fn enforces_limits() {
         .unwrap()
         .parse(BASIC.as_bytes())
         .is_err());
-    // Segments per file.
     let limits = Limits {
         segments_per_file: 1,
         ..Limits::default()
@@ -149,7 +126,6 @@ fn enforces_limits() {
         .unwrap()
         .parse(BASIC.as_bytes())
         .is_err());
-    // Declared bytes.
     let limits = Limits {
         encoded_bytes: 100,
         ..Limits::default()
@@ -158,7 +134,6 @@ fn enforces_limits() {
         .unwrap()
         .parse(BASIC.as_bytes())
         .is_err());
-    // Document bytes.
     let limits = Limits {
         document_bytes: 64,
         ..Limits::default()
@@ -167,7 +142,6 @@ fn enforces_limits() {
         .unwrap()
         .parse(BASIC.as_bytes())
         .is_err());
-    // Invalid limits are rejected at construction.
     assert!(Parser::new(Limits {
         files: 0,
         ..Limits::default()
@@ -182,12 +156,10 @@ fn enforces_limits() {
 
 #[test]
 fn xxee_and_billion_laughs_are_rejected() {
-    // External entities are directives/doctypes -> rejected, never fetched.
     let xml = "<?xml version=\"1.0\"?><!DOCTYPE nzb [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><nzb><file poster=\"p\" date=\"1\" subject=\"s\"><segments><segment bytes=\"1\" number=\"1\">&xxe;</segment></segments></file></nzb>";
     let err = parse(xml.as_bytes()).unwrap_err();
     assert!(err.to_string().contains("directives"), "got: {err}");
 
-    // Deep metadata nesting is bounded.
     let mut xml = String::from("<nzb><head>");
     for i in 0..200 {
         xml.push_str(&format!("<a{i}>"));
@@ -202,8 +174,6 @@ fn xxee_and_billion_laughs_are_rejected() {
 
 #[test]
 fn normalize_message_id_rules() {
-    // Strict: only already-bare ids pass; brackets and padding are refused,
-    // never trimmed or stripped into acceptance.
     assert_eq!(normalize_message_id("a@b").unwrap(), "a@b");
     assert!(normalize_message_id("<a@b>").is_err());
     assert!(normalize_message_id("  a@b  ").is_err());

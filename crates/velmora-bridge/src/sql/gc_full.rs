@@ -107,8 +107,6 @@ pub(super) async fn save_cursor<S: Sql>(
     previous: Option<&str>,
     next: &str,
 ) -> Result<bool> {
-    // Duplicate deliveries can finish out of order. An older delivery
-    // must not move the cursor back over the newer one's progress.
     let updated = match previous {
         Some(prev) => {
             c.sql
@@ -184,8 +182,6 @@ const EXTENT: &str = concat!(
     " FROM extents WHERE id = ?1"
 );
 
-// Limit the number of extent references before joining generations, so
-// a heavily copied extent never turns a report page into an open scan.
 macro_rules! reference_rows {
     ($tombstone:literal) => {
         concat!(

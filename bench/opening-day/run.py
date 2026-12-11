@@ -227,8 +227,6 @@ class Run:
 
         response = attempt()
         if response is None and required:
-            # An acknowledged write must be readable even if the first check
-            # encountered transient backpressure.
             for delay in (1, 3):
                 if self.stop.wait(delay):
                     break
@@ -549,8 +547,6 @@ def execute(args, accounts, prefix):
         print(f"Verified empty run prefix in {len(accounts)} fixture buckets")
         return 0
 
-    # Interleave plans throughout the ramp. Seed traffic and the drain are
-    # recorded separately from the two measurement periods.
     founding_accounts = [a for a in accounts if a.plan == "founding"]
     payg_accounts = [a for a in accounts if a.plan == "payg"]
     ranks = {a.index: rank for rank, a in enumerate(founding_accounts[::5])}

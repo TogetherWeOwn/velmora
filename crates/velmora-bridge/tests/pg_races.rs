@@ -1,6 +1,3 @@
-//! Contended catalogue outcomes through the production adapter on PostgreSQL.
-//! These are not SQL reimplementations of the paths under test.
-
 #![cfg(feature = "testkit-pg")]
 
 mod pg_commit_fault;
@@ -173,7 +170,6 @@ async fn s1_stale_etag_refuses_a_higher_generation() {
     assert!(publish(&c, &initial, None).await);
     let condition = Precondition::Etag(initial.generation.etag.clone());
     assert!(publish(&c, &winner, Some(&condition)).await);
-    // The generation ID is newer, so only the stale condition can refuse it.
     assert!(
         !publish(&c, &later, Some(&condition)).await,
         "higher generation bypassed the stale ETag guard"
@@ -199,8 +195,6 @@ async fn s1_conditional_put_has_no_wrong_outcomes_at_eight_contenders() {
         };
         let writes: Vec<_> = (1..=C)
             .map(|i| {
-                // Only the mixed case needs a highest-ID first contender:
-                // that unconditional request must also work if a match wins first.
                 let offset = if key == "mixed" { C + 1 - i } else { i };
                 put(&b, key, base + offset)
             })
@@ -223,8 +217,6 @@ async fn s1_conditional_put_has_no_wrong_outcomes_at_eight_contenders() {
         if key == "missing" {
             assert!(successes.is_empty() && current.is_none());
         } else if key == "mixed" {
-            // An ETag match may commit before an unconditional write. When
-            // the unconditional write runs first, every match must lose.
             assert!(matches!(successes.len(), 1 | 2), "{key}: {successes:?}");
             assert_eq!(successes[0], &writes[0].generation.id);
             assert_eq!(current.unwrap().0.id, writes[0].generation.id);
@@ -364,8 +356,6 @@ async fn s2_eight_takeover_contenders_leave_one_owner_and_fence_stale_writes() {
         result: VerifyResult::Ok,
         kind: VerifyKind::Body,
     };
-    // The old holder records a full pass immediately before the takeover,
-    // in the same millisecond. It is still fresh even after updated_at moves.
     assert!(matches!(
         c.record_verification(&stale_verify, &pass(t2, "bb")).await,
         Ok(VerifyRecord::Stored)
@@ -556,7 +546,6 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
                 assert_eq!(upload.state, UploadState::Aborted);
                 assert!(upload.completed_generation_id.is_none());
                 assert_eq!(aborted.unwrap(), Guard::Applied(()));
-                // A replacement can win before Abort, but none may return a SQL error.
                 for result in replaced {
                     let _ = result.unwrap();
                 }
@@ -651,8 +640,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
         let now = NOW.plus_ms(32 * 86_400_000);
         let cutoff = NOW.plus_ms(1);
         let started_at = if started_before_cutoff { NOW } else { now };
-        // An older, still-running restore must block GC even when the
-        // separate guard for restores since the cutoff doesn't apply.
         let mark = c
             .restore_begin(NOW, started_at)
             .await
@@ -669,8 +656,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
         let gc = [gc];
         let claim = || c.gc_orphan_claim(&gc, now, cutoff);
         let replay = || c.replay_publish(&gen, &placements, now);
-        // The writer lock serializes these transactions. Exercise both
-        // serial orders explicitly, rather than relying on wake order.
         let ((claimed, status), published) = if replay_first {
             let published = replay().await;
             (claim().await, published)
@@ -691,8 +676,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
     }
 }
 
-/// When there is no earlier generation, replay can publish a damaged
-/// object. This is why restore must set the marker before replay starts.
 #[tokio::test]
 async fn without_the_replay_marker_an_earlier_claim_can_leave_a_damaged_object() {
     use velmora_bridge::replay::ReplayPublish;
@@ -814,8 +797,6 @@ async fn catalogue_reads_report_live_heads_and_health_and_clean_stale_selftests(
         ["fixture-provider"]
     );
 
-    // A marker from an earlier broken run is detected and removed, even
-    // though the current self-test's batch rolls back normally.
     c.sql
         .fixture_exec(
             "INSERT INTO meta(k,v) VALUES ('guard_selftest_marker',1)",

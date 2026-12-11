@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Sets up a fresh worktree of Velmora.
-# T3 runs setup in the background, so agents can start before it ends.
-# `setup-running` holds this PID until setup ends with `setup-done` or
-# `setup-failed`, so agents wait instead of racing it with their own install.
 set -euo pipefail
 
 worktree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -12,7 +8,6 @@ mkdir -p "$marker_dir"
 rm -f "$marker_dir/setup-done" "$marker_dir/setup-failed"
 echo "$$" >"$marker_dir/setup-running"
 
-# A cancelled or crashed setup must still leave a marker, or agents would wait forever.
 finish() {
   local code=$?
   trap - EXIT
@@ -34,13 +29,10 @@ if [ -z "${T3CODE_PROJECT_ROOT:-}" ]; then
   exit 1
 fi
 
-# Install exactly what the lockfile says; a stale lockfile must fail, not be rewritten.
 cd "$worktree"
 git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
-# Worktrees link main-checkout env files; replace only symlinks so real files always survive.
-# The list starts with one file and grows with the project.
 # shellcheck disable=SC2043
 for file in workers/s3-bridge/.dev.vars; do
   source_file="$T3CODE_PROJECT_ROOT/$file"

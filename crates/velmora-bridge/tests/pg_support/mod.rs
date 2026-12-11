@@ -1,7 +1,4 @@
-//! A disposable schema on `VELMORA_TEST_PG_URL` and an in-process proxy
-//! that frames PostgreSQL frontend and backend messages, for the write
-//! transport tests. Nothing here prints a URL, SQL text with values, or a
-//! server message.
+//! Nothing here prints a URL, SQL text with values, or a server message.
 
 #![allow(dead_code)]
 
@@ -34,8 +31,6 @@ pub fn unique(prefix: &str) -> String {
     format!("{prefix}_{:x}_{nanos:x}_{n:x}", std::process::id())
 }
 
-/// The test server, which must be a cleartext loopback server: these tests
-/// and their proxy speak PostgreSQL without TLS.
 pub fn base_config() -> Option<Config> {
     let url = std::env::var(URL_VAR).ok()?;
     let config: Config = url.parse().expect("a valid PostgreSQL test configuration");
@@ -59,7 +54,6 @@ pub async fn connect(config: &Config) -> Client {
     client
 }
 
-/// A schema of its own with the setup SQL applied, dropped on drop.
 pub struct Schema {
     pub base: Config,
     pub name: String,
@@ -89,7 +83,6 @@ impl Schema {
         })
     }
 
-    /// Connection settings scoped to this schema.
     pub fn config(&self) -> Config {
         let mut c = self.base.clone();
         c.options(format!("-c search_path={},pg_temp", self.name));
@@ -139,7 +132,6 @@ impl Drop for Schema {
     }
 }
 
-/// Connects straight to the server.
 #[derive(Clone)]
 pub struct Direct(pub Config);
 
@@ -155,13 +147,9 @@ impl PgConnect for Direct {
     }
 }
 
-/// How the proxy forwards requests (a request is one Query, or the
-/// extended messages through Sync).
 #[derive(Clone, Copy, Debug)]
 pub enum Delay {
     None,
-    /// Every frame is delayed by `d` in each direction; requests still
-    /// flow in one flight.
     Faithful(Duration),
     /// The next request is forwarded only after the previous request's
     /// ReadyForQuery was relayed, plus `d`. This is what Hyperdrive did in
@@ -169,66 +157,37 @@ pub enum Delay {
     PerRequest(Duration),
 }
 
-/// A fault applied to the first single-Sync write transaction (a request
-/// that starts with `BEGIN READ WRITE` and ends with COMMIT and one Sync).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
     None,
-    /// Reply 58000 without forwarding the request.
     Refuse58000,
-    /// Forward it, swallow every reply, then send 08006 and close: the
-    /// server committed and the client saw no reply.
     LostAfterForward,
-    /// Forward it and close the client connection at once.
     CutAfterForward,
-    /// Drop the first CommandComplete of the reply.
     DropOneComplete,
-    /// Replace COMMIT's CommandComplete with an error 57014.
     RejectCommit,
-    /// Relay the server's first ErrorResponse, then close the connection
-    /// without its ReadyForQuery.
     ErrorThenClose,
-    /// Relay the server's first ErrorResponse, then a ReadyForQuery that
-    /// says idle instead of the server's E.
     ErrorThenIdle,
-    /// Replace the first DataRow with one that has no fields, which no row
-    /// description of the tests matches.
     BadDataRow,
-    /// Relay every reply, but with ReadyForQuery status T (in a
-    /// transaction) instead of the server's.
     StatusInTransaction,
-    /// Put a NoticeResponse, a ParameterStatus and a NotificationResponse
-    /// before every reply message, and after the last one.
     InjectAsync,
-    /// Answer the Describe of the statement after BEGIN with an error, then
-    /// discard the server's replies up to its ReadyForQuery (status E).
     DescribeError,
 }
 
 #[derive(Default)]
 pub struct Trace {
-    /// Frontend message tags, in order, after startup.
     pub frontend: Vec<u8>,
-    /// Query strings that were exactly ROLLBACK.
     pub rollbacks: usize,
-    /// ROLLBACK replies (CommandComplete) relayed back.
     pub rollbacks_done: usize,
-    /// Requests that were single-Sync write transactions.
     pub single_syncs: usize,
-    /// Sync messages.
     pub syncs: usize,
-    /// Query (simple protocol) messages.
     pub queries: usize,
-    /// Parse messages with a statement name.
     pub named_parses: usize,
-    /// Bytes of the last single-Sync write transaction request.
     pub last_request_bytes: usize,
 }
 
 pub struct Proxy {
     pub port: u16,
     pub trace: Arc<Mutex<Trace>>,
-    /// Set to hold every ROLLBACK at the proxy until `release` is notified.
     pub hold_rollback: Arc<Mutex<bool>>,
     pub held: Arc<Notify>,
     pub release: Arc<Notify>,
@@ -287,7 +246,6 @@ impl Proxy {
         }
     }
 
-    /// `config` with its host and port replaced by this proxy.
     pub fn config(&self, config: &Config) -> Config {
         let mut c = Config::new();
         c.host("127.0.0.1").port(self.port);
@@ -341,7 +299,6 @@ fn frame_of(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A NoticeResponse, a ParameterStatus and a NotificationResponse.
 fn async_frames() -> Vec<u8> {
     let mut out = frame_of(b'N', b"SNOTICE\0C00000\0Mtest proxy notice\0\0");
     out.extend(frame_of(b'S', b"application_name\0proxy\0"));
@@ -361,7 +318,6 @@ fn error_frame(code: &str) -> Vec<u8> {
 
 const READY_IDLE: &[u8] = b"Z\0\0\0\x05I";
 
-/// The query text of an unnamed Parse frame.
 fn parse_text(packet: &[u8]) -> Option<&[u8]> {
     (packet[0] == b'P' && packet[5] == 0).then(|| {
         let text = &packet[6..];
@@ -369,8 +325,6 @@ fn parse_text(packet: &[u8]) -> Option<&[u8]> {
     })
 }
 
-/// A write transaction sent as one request: it begins with BEGIN READ
-/// WRITE and ends with COMMIT before its only Sync.
 fn is_single_sync_tx(request: &[Vec<u8>]) -> bool {
     let texts: Vec<&[u8]> = request.iter().filter_map(|p| parse_text(p)).collect();
     request.last().is_some_and(|p| p[0] == b'S')
@@ -380,7 +334,6 @@ fn is_single_sync_tx(request: &[Vec<u8>]) -> bool {
         && texts.last() == Some(&&b"COMMIT"[..])
 }
 
-/// Writes frames in order, each no earlier than its due time.
 async fn delayed_writer(
     mut out: impl AsyncWrite + Unpin,
     mut rx: mpsc::UnboundedReceiver<(Instant, Vec<u8>)>,
@@ -438,19 +391,15 @@ impl Ctx {
                 .map_err(|_| io::Error::other("closed"))
         };
         send_server(first)?;
-        // One permit: the next request may go (PerRequest only).
         let turn = Arc::new(Semaphore::new(0));
         let per_request = match self.delay {
             Delay::PerRequest(d) => Some(d),
             _ => None,
         };
-        // Faults on the reply side, armed by the frontend side.
         let reply_fault = Arc::new(Mutex::new(VecDeque::<Fault>::new()));
         let close = Arc::new(Notify::new());
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let front = async {
-            // A request is one Query, or the extended messages through Sync;
-            // the proxy decides on and forwards whole requests.
             let mut request: Vec<Vec<u8>> = Vec::new();
             loop {
                 let packet = frame(&mut client_read).await?;
@@ -536,8 +485,6 @@ impl Ctx {
                         completes = 0;
                     }
                 }
-                // What goes to the client for this server message. Every
-                // ReadyForQuery relayed, real or not, ends a request.
                 let out: Option<Vec<u8>> = match active {
                     Fault::StatusInTransaction if tag == b'Z' => Some(b"Z\0\0\0\x05T".to_vec()),
                     Fault::ErrorThenClose if tag == b'Z' && dropped => {
@@ -562,10 +509,6 @@ impl Ctx {
                         Some(out)
                     }
                     Fault::DescribeError => {
-                        // Fail the Describe of the statement after BEGIN
-                        // (the first ParameterDescription after a
-                        // CommandComplete), then end the request as the
-                        // server would after an error: ReadyForQuery E.
                         if tag == b'C' && !dropped {
                             completes += 1;
                         }
@@ -618,7 +561,6 @@ impl Ctx {
             r = back => r,
             _ = close.notified() => Ok(()),
         };
-        // Let queued frames go out before the sockets close.
         drop(to_server);
         drop(to_client);
         if tokio::time::timeout(Duration::from_secs(5), &mut writers)

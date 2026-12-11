@@ -1,30 +1,3 @@
-//! DeleteObject and DeleteObjects: retire the live generation of a key.
-//! Idempotent, so a key that does not exist is deleted too (`204`, or a
-//! `Deleted` entry).
-//!
-//! There is one delete of a key: the gate against a replay, the ids of
-//! the key, the tombstone record, then the guarded catalogue batch.
-//! DeleteObject runs it for the key in the path ([`delete_key`]).
-//! DeleteObjects runs the same steps for the keys of its body, a chunk
-//! of keys at a time ([`delete_chunk`]): each step is one catalogue call
-//! for the whole chunk instead of one per key, and the tombstone of
-//! every key is on record before the batch that deletes it. A key whose
-//! turn in the chunk did not settle it (another request is at work on
-//! it) goes on alone, on the path of a DeleteObject. A DeleteObjects
-//! request of N keys leaves what N DeleteObject requests leave.
-//!
-//! A DeleteObject with `If-Match` takes [`delete_key_if`]: it deletes
-//! only the object the condition names, which the batch that deletes
-//! checks itself, and answers `412` or `404` otherwise. DeleteObjects
-//! takes no condition, in a header or per key: `501`.
-//!
-//! On a bucket with versioning configured (PostgreSQL catalogue only),
-//! a delete without `versionId` puts a delete marker on top of the key
-//! ([`delete_marker`]) and one with `versionId` removes that version for
-//! good ([`delete_version`]). Neither takes a condition: `501`. A bucket
-//! that never configured versioning deletes as above; `versionId=null`
-//! names its object, and any other version id names nothing.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -52,32 +25,15 @@ use crate::types::{
 /// Most keys one DeleteObjects request may name (the S3 limit).
 pub const MAX_DELETE_KEYS: usize = 1000;
 pub use crate::ingress::MAX_DELETE_BODY_BYTES;
-/// Most keys of one DeleteObjects request that share their catalogue
-/// calls: about seven statements a key in the batch that deletes.
 const DELETE_CHUNK_KEYS: usize = 50;
-/// Most bytes of key text in such a chunk, whatever the number of keys.
-/// A key is bound several times in a batch; this keeps one batch of the
-/// longest keys in the low hundreds of kilobytes.
 const DELETE_CHUNK_KEY_BYTES: usize = 32 * 1024;
-/// Chunks of one DeleteObjects request that are at work at the same
-/// time. Their keys are different ones, so they do not wait for each
-/// other; while one waits for the catalogue, the tombstones of the
-/// others are on their way to the store.
 const DELETE_CHUNKS: usize = 4;
-/// Keys of one chunk that go on alone at the same time, when the batch
-/// of the chunk deleted nothing. Each is a handful of catalogue and
-/// store calls in sequence.
 const DELETE_CONCURRENCY: usize = 6;
 
-/// Why one key was not deleted.
 #[derive(Clone, Copy)]
 enum DeleteError {
-    /// Catalogue, store or RNG failure.
     Internal,
-    /// A replay of the recovery records is under way, or started while
-    /// the delete ran: nothing was deleted.
     Refused,
-    /// The key kept taking newer ids, or the PostgreSQL catalogue is busy.
     Busy,
 }
 
@@ -100,7 +56,6 @@ impl DeleteError {
         }
     }
 
-    /// The same two answers as an entry of a `DeleteResult`.
     fn outcome(&self) -> DeleteOutcome {
         match self {
             DeleteError::Internal => DeleteOutcome::Failed {
@@ -188,7 +143,6 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         None => delete_key(bridge, bucket, key)
             .await
             .map_err(|e| e.response())?,
-        // A delete is conditional on the object it deletes only.
         Some(Precondition::Absent) => return Err(S3Response::not_implemented()),
         Some(condition) => delete_key_if(bridge, bucket, key, &condition).await?,
     }
@@ -199,13 +153,9 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     })
 }
 
-/// What a delete on the versioning path did: the fields of a `Deleted`
-/// entry, and of the headers of a DeleteObject.
 struct Removed {
-    /// The version named by the request.
     version_id: Option<String>,
     delete_marker: bool,
-    /// The marker this delete wrote.
     delete_marker_version_id: Option<String>,
 }
 
@@ -219,8 +169,6 @@ impl Removed {
     }
 }
 
-/// A delete with `versionId`, or of a bucket with versioning configured
-/// (`status`). Only where the catalogue has versioning.
 async fn delete_versioned<
     C: Catalog,
     B: BlobStore,
@@ -236,10 +184,6 @@ async fn delete_versioned<
     version: Option<&VersionRef>,
 ) -> Result<Removed, DeleteError> {
     match (version, status) {
-        // A DeleteObjects entry without a version id, in a request that
-        // names one for another key, on a bucket that never had
-        // versioning: a plain delete. A marker attempt there could not
-        // apply, yet would leave its tombstone above the live object.
         (None, None) => {
             delete_key(bridge, bucket, key).await?;
             Ok(Removed {
@@ -256,8 +200,6 @@ async fn delete_versioned<
                 delete_marker_version_id: stamp.header().map(str::to_owned),
             })
         }
-        // A bucket that never had versioning: its one object is the
-        // `null` version, and it is deleted as without a version id.
         (Some(VersionRef::Null), None) => {
             delete_key(bridge, bucket, key).await?;
             Ok(Removed {
@@ -275,12 +217,6 @@ async fn delete_versioned<
     }
 }
 
-/// A delete without `versionId` on a bucket with versioning configured:
-/// a delete marker on top of the key, under an id after everything on
-/// it. Its tombstone is on record first, as for any delete: a replay
-/// puts the marker again where the catalogue it replays into has the
-/// bucket's versioning, and deletes the key where not. An attempt whose
-/// batch is refused leaves its record, as every delete does.
 async fn delete_marker<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -321,16 +257,12 @@ async fn delete_marker<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
             .map_err(failed)?
         {
             Guard::Applied(stamp) => return Ok(stamp),
-            // A replay, or a newer id on the key: the next turn says
-            // which, and sorts after it.
             Guard::Lost => {}
         }
     }
     Err(DeleteError::Busy)
 }
 
-/// A delete with `versionId` on a bucket with versioning configured:
-/// that version goes for good. One that is not there is deleted too.
 async fn delete_version<
     C: Catalog,
     B: BlobStore,
@@ -367,17 +299,6 @@ async fn delete_version<
     }
 }
 
-/// Deletes `key` of `bucket` for a request that is authorized to write
-/// the bucket and passed [`mutation_gate`]. `Ok` = the delete is the
-/// newest thing that happened to the key: nothing is live on it, and
-/// every write that comes takes an id after the tombstone.
-///
-/// A delete that finds a newer id on the key than its tombstone (a
-/// write that began, or was published, after the tombstone was chosen)
-/// changes nothing and starts again above that id. Its tombstone would
-/// not cover that write in a replay, and a write that is held to the
-/// object this delete removes (`If-Match`) must not be published beside
-/// it: neither here nor by a replay of its record.
 async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -386,7 +307,6 @@ async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS).await
 }
 
-/// [`delete_key`] with `attempts` attempts left.
 async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -401,8 +321,6 @@ async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     Err(DeleteError::Busy)
 }
 
-/// One attempt of [`delete_key`]. `false` = the key took a newer id
-/// than the tombstone of this attempt, and nothing was changed.
 async fn delete_key_once<
     C: Catalog,
     B: BlobStore,
@@ -419,8 +337,6 @@ async fn delete_key_once<
     if bridge.catalog.restore_pending().await.map_err(failed)? {
         return Err(DeleteError::Refused);
     }
-    // The generation row alone: a delete needs the id, and the extents
-    // of a large object are many rows.
     let live = bridge
         .catalog
         .live_generation(&bucket.id, key)
@@ -428,12 +344,6 @@ async fn delete_key_once<
         .map_err(failed)?;
     let seen = match live {
         Some(live) => live.id,
-        // Nothing live. A write that was not published may still have
-        // its record (its batch failed, or the record could not be
-        // removed): a replay would publish it, over this delete. The
-        // floor of the key says so, and then the delete leaves a
-        // tombstone as if the object were live. Otherwise there is
-        // nothing to delete and nothing to record.
         None => match bridge
             .catalog
             .unpublished_floor(&bucket.id, key)
@@ -444,10 +354,6 @@ async fn delete_key_once<
             None => return Ok(true),
         },
     };
-    // The newest id on the key: the live generation, or a floor above
-    // it, left by the record of a write or a delete that did not commit.
-    // The tombstone sorts after that record too, so a replay cannot
-    // apply it over this delete.
     let newest = bridge
         .catalog
         .newest_id(&bucket.id, key)
@@ -459,12 +365,6 @@ async fn delete_key_once<
     SystemRng
         .fill_bytes(&mut rand)
         .map_err(|_| DeleteError::Internal)?;
-    // The tombstone is durable before the catalogue batch, so an
-    // acknowledged delete stays deleted in a restored catalogue. It
-    // covers every generation older than itself. The floor of the key
-    // is raised to the tombstone before the record is stored: when the
-    // batch below finds nothing left to delete (another delete was
-    // faster), the record stays, and every later write sorts after it.
     let tombstone = tombstone_id(now, &newest, rand);
     write_tombstone(
         &bridge.catalog,
@@ -481,9 +381,6 @@ async fn delete_key_once<
     commit_delete(bridge, bucket, key, &tombstone, now).await
 }
 
-/// The end of one attempt: the batch that deletes `key` under its
-/// `tombstone`, which is on record, and what it means when the batch
-/// changed nothing. `false` as [`delete_key_once`].
 async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -500,14 +397,9 @@ async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     if deleted {
         return Ok(true);
     }
-    // Nothing was changed. A replay started after this request passed
-    // the gate: the delete was not done.
     if bridge.catalog.restore_pending().await.map_err(failed)? {
         return Err(DeleteError::Refused);
     }
-    // Or the bucket has had versioning configured since the request read
-    // its status: a delete there leaves a marker, which the client's
-    // retry does.
     if bridge
         .catalog
         .bucket_versioning(&bucket.id)
@@ -517,8 +409,6 @@ async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     {
         return Err(DeleteError::Busy);
     }
-    // Or the key has an id above the tombstone, of a write that is
-    // published or on its way: the next attempt sorts after it.
     let newest = bridge
         .catalog
         .newest_id(&bucket.id, key)
@@ -527,8 +417,6 @@ async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     if newest.is_some_and(|n| n > *tombstone) {
         return Ok(false);
     }
-    // Or nothing older than the tombstone was live any more (another
-    // delete was faster), and the delete holds.
     let live = bridge
         .catalog
         .live_generation(&bucket.id, key)
@@ -540,22 +428,6 @@ async fn commit_delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
     }
 }
 
-/// The first attempt of [`delete_key`] for every key of `keys` (each
-/// key once), with one catalogue call a step for all of them, and the
-/// later attempts of the keys that need one. The answers are in the
-/// order of `keys`.
-///
-/// Every key goes through the steps of [`delete_key_once`] in their
-/// order: the gate, its ids, its floor, its tombstone record, the mark
-/// on the floor, the batch. A step before the batch that is one call
-/// here fails for all keys that take it, as it fails for the key of a
-/// DeleteObject: they answer `InternalError` and nothing further is done
-/// for them. The batch deletes all keys that have a live object, or
-/// none. When it deletes none (one of them is held up by a newer id,
-/// another delete or a replay), each key takes the rest of its attempt
-/// alone, under the tombstone it has, and its later attempts. When the
-/// batch is not answered, each key takes the rest of its attempt alone
-/// and no later one ([`after_unanswered`]).
 async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -574,20 +446,14 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     if heads.len() != keys.len() {
         return all(DeleteError::Internal);
     }
-    // `Ok` until a step says otherwise.
     let mut done: Vec<Result<(), DeleteError>> = vec![Ok(()); keys.len()];
-    // The keys that need a tombstone: the place of each in `keys`,
-    // whether it has a live object, and its tombstone.
     let mut places = Vec::new();
     let mut tombstones = Vec::new();
     for (place, (key, head)) in keys.iter().zip(heads).enumerate() {
-        // Nothing live and no record a replay would publish: nothing to
-        // delete and nothing to record (see `delete_key_once`).
         if head.live.is_none() && !head.unpublished {
             continue;
         }
         let live = head.live.is_some();
-        // The live generation, or a floor above it.
         let Some(newest) = head.live.max(head.floor) else {
             done[place] = Err(DeleteError::Internal);
             continue;
@@ -605,7 +471,6 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
             now,
         });
     }
-    // Every tombstone is durable before the batch below.
     let stored = match write_tombstones(
         &bridge.catalog,
         &bridge.safety,
@@ -628,11 +493,6 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
             return done;
         }
     };
-    // The keys whose tombstone is on record. Those with a live object
-    // share the batch that deletes. A key without one has a tombstone
-    // for the record of a write that was not published: its own batch
-    // finds nothing to delete, which would undo the batch of all, so it
-    // takes the end of its attempt alone.
     let mut batch = Vec::new();
     let mut alone = Vec::new();
     for (((place, live), tombstone), stored) in places.into_iter().zip(&tombstones).zip(stored) {
@@ -643,9 +503,6 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
         }
     }
     if !batch.is_empty() {
-        // Each key under the clock reading of its tombstone, as in
-        // `delete_key_once`: the floor the delete leaves stays in the
-        // millisecond of the tombstone.
         let deletes: Vec<(&str, &GenerationId, UnixMs)> =
             batch.iter().map(|(_, t)| (t.key, &t.id, t.now)).collect();
         match bridge
@@ -654,18 +511,12 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
             .await
         {
             Ok(true) => {}
-            // Nothing was deleted: one key is held up (a newer id,
-            // another delete, a replay). Each on its own from here.
             Ok(false) => alone.extend(batch.into_iter().map(|(p, t)| (p, t, false))),
             Err(error) if error.is_pg_overloaded() => {
                 for (place, _) in batch {
                     done[place] = Err(DeleteError::Busy);
                 }
             }
-            // No answer: the batch failed, or it was applied. The
-            // tombstones are on record, so each key still gets its own
-            // try under the tombstone it has, but no later attempt (see
-            // below).
             Err(_) => alone.extend(batch.into_iter().map(|(p, t)| (p, t, true))),
         }
     }
@@ -690,19 +541,6 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     done
 }
 
-/// The answer for a key whose chunk batch was not answered, when its
-/// own batch under the same tombstone changed nothing and the key has an
-/// id above the tombstone.
-///
-/// That id is the floor the chunk batch left when it was applied, or a
-/// write that came after. A later attempt would store a tombstone above
-/// it, and where the chunk batch was applied that deletes an object
-/// that was written after this delete was done: a write that held
-/// `If-None-Match: *` and was told so would be gone. So there is no
-/// later attempt. The key is answered as deleted when nothing is live
-/// on it and no record of an unpublished write is left for a replay;
-/// otherwise the outcome is not known, as for a DeleteObject whose
-/// batch was not answered.
 async fn after_unanswered<
     C: Catalog,
     B: BlobStore,
@@ -726,7 +564,6 @@ async fn after_unanswered<
     }
 }
 
-/// Cuts `keys` into the chunks [`delete_chunk`] takes, in order.
 fn delete_chunks<'k, 'a>(keys: &'k [&'a str]) -> Vec<&'k [&'a str]> {
     let mut chunks = Vec::new();
     let (mut start, mut bytes) = (0, 0);
@@ -745,30 +582,10 @@ fn delete_chunks<'k, 'a>(keys: &'k [&'a str]) -> Vec<&'k [&'a str]> {
     chunks
 }
 
-/// How often a delete is tried before it answers `SlowDown`.
 const DELETE_ATTEMPTS: usize = 4;
 
-/// How often a conditional delete is tried before it answers
-/// `SlowDown`: again whenever the key changed between the look at its
-/// live object and the batch, each time judged against what is live then.
 const CONDITIONAL_ATTEMPTS: u32 = 4;
 
-/// Deletes `key` if its live object meets `condition` (`If-Match`), for
-/// a request that is authorized to write the bucket and passed the gate.
-/// `Ok` = this request deleted the object the condition names.
-///
-/// Unlike [`delete_key`] it is not idempotent: without a live object
-/// the answer is `404 NoSuchKey`, with another one `412`.
-///
-/// The tombstone is a record a replay applies whatever became of the
-/// request, and it is never removed. So it is stored only once the floor
-/// of the key stands at its id and the condition held after that: from
-/// then on nothing is published on the key under an id the tombstone
-/// covers, and all it can delete in a replay is the object the condition
-/// named, or one that was gone before it. A request that answers `412`
-/// or `404` stored no tombstone under the id it judged with; one from an
-/// earlier turn covers only what a later write or delete had already
-/// taken the place of.
 async fn delete_key_if<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -777,8 +594,6 @@ async fn delete_key_if<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
 ) -> Result<(), S3Response> {
     for _ in 0..CONDITIONAL_ATTEMPTS {
         restore_gate(bridge).await?;
-        // Without any id on the key there is no object, and no floor to
-        // raise: the condition fails on that alone.
         check_precondition(bridge, &bucket.id, key, condition).await?;
         let Some(newest) = bridge
             .catalog
@@ -818,8 +633,6 @@ async fn delete_key_if<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         {
             return Ok(());
         }
-        // Versioning configured since the status was read: a conditional
-        // delete is not served there.
         if bridge
             .catalog
             .bucket_versioning(&bucket.id)
@@ -829,15 +642,9 @@ async fn delete_key_if<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         {
             return Err(S3Response::not_implemented());
         }
-        // Nothing was deleted: the key changed after the look above, or
-        // a replay began. The next turn says which.
     }
     Err(s3_error(ErrorCode::SlowDown))
 }
-
-// ---------------------------------------------------------------------------
-// DeleteObjects
-// ---------------------------------------------------------------------------
 
 pub(super) async fn delete_objects<
     C: Catalog + 'static,
@@ -868,9 +675,6 @@ fn names_integrity_check(headers: &velmora_s3_proto::Headers) -> bool {
             .any(|a| headers.get(a.header()).is_some())
 }
 
-/// Everything that can fail the request with a status code comes before
-/// the answer: authentication, the gates, the body and its document.
-/// The deletes are the work of the [`Deferred`] body that answers.
 async fn delete_many<
     C: Catalog + 'static,
     B: BlobStore + 'static,
@@ -883,7 +687,6 @@ async fn delete_many<
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    // POST: `authenticate` requires a read-write grant on the bucket.
     let authed = authenticate_observed(bridge, &req, observed).await?;
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
@@ -898,7 +701,6 @@ async fn delete_many<
         ));
     }
 
-    // The limits of this document, not those of an object body.
     let xml_policy = policy_with(
         &bridge.cfg,
         signed_host(&bridge.cfg, &req),
@@ -927,8 +729,6 @@ async fn delete_many<
     let request = parse_delete(&body, &xml_policy, MAX_DELETE_KEYS).map_err(s3_error)?;
     drop(body);
     let versions = bridge.catalog.bucket_versioning_enabled();
-    // Without versioning in the catalogue a version id is refused, as
-    // before there was any.
     if !versions && request.version_ids.iter().any(Option::is_some) {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
@@ -941,19 +741,11 @@ async fn delete_many<
     } else {
         None
     };
-    // Only the list of keys outlives the charge: the document and the
-    // tree read from it are gone.
     drop(charge);
 
-    // Nothing from here on fails the request: every failure is the
-    // answer for a key. So the answer is a `200` whose document may be
-    // sent after its headers (see `crate::keepalive`).
     let keys = Rc::new(request.keys);
     let quiet = request.quiet;
     let version_ids = Rc::new(request.version_ids);
-    // Known limit: one version id sends every entry through the per-key
-    // versioned path, also on a bucket that never had versioning, so its
-    // ordinary deletes are not batched by chunk there.
     let versioned = status.is_some() || version_ids.iter().any(Option::is_some);
     let work = {
         let (bridge, bucket, keys) = (Rc::clone(bridge), bucket.clone(), Rc::clone(&keys));
@@ -967,9 +759,6 @@ async fn delete_many<
             delete_document(&keys, &version_ids, &outcomes, quiet)
         }
     };
-    // Work that ends without its document (it was dropped) is answered
-    // as if every key had failed: a delete is idempotent, and a client
-    // tries the keys again.
     let fallback = move || {
         let outcomes = vec![DeleteError::Internal.outcome(); keys.len()];
         delete_document(&keys, &version_ids, &outcomes, quiet)
@@ -981,17 +770,11 @@ async fn delete_many<
     })
 }
 
-/// The answer for every key of `keys`, in their order.
 async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     keys: &[String],
 ) -> Vec<DeleteOutcome> {
-    // Every key is deleted as a DeleteObject deletes it, once: a key
-    // that is named again gets the answer of its first mention, so the
-    // request leaves the records of one delete per key, and no two
-    // deletes of this request are at work on one key. The answers come
-    // back in request order.
     let mut first: HashMap<&str, usize> = HashMap::new();
     let mut distinct: Vec<&str> = Vec::new();
     let slots: Vec<usize> = keys
@@ -1003,7 +786,6 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
             })
         })
         .collect();
-    // No request can have stored a key that is not storable.
     let mut done: Vec<DeleteOutcome> = vec![
         DeleteOutcome::Failed {
             code: "InvalidArgument",
@@ -1031,9 +813,6 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
     slots.into_iter().map(|i| done[i].clone()).collect()
 }
 
-/// [`delete_keys`] where a key names a version or the bucket has
-/// versioning configured: each distinct key and version once, as a
-/// DeleteObject with that `versionId` deletes it, some at the same time.
 async fn delete_versions<
     C: Catalog,
     B: BlobStore,
@@ -1094,9 +873,6 @@ async fn delete_versions<
     slots.into_iter().map(|i| done[i].clone()).collect()
 }
 
-/// The `DeleteResult` document. It cannot fail any more: when the
-/// answers do not match the keys, every key is answered `InternalError`.
-/// An error for an entry that names a version carries that version id.
 fn delete_document(
     keys: &[String],
     version_ids: &[Option<String>],

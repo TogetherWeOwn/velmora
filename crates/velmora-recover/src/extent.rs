@@ -1,5 +1,3 @@
-//! Assemble only hash-verified articles, and release only digest-verified plaintext.
-
 use sha2::{Digest, Sha256};
 use velmora::{media, rs, yenc};
 use velmora_bridge::{
@@ -10,7 +8,6 @@ use velmora_bridge::{
 };
 use zeroize::Zeroizing;
 
-/// Bounds even a worst-case escaped yEnc body, including framing.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -37,7 +34,6 @@ pub struct Extent {
     pub plain_md5: [u8; 16],
     pub plain_sha256: [u8; 32],
     pub cipher_sha256: [u8; 32],
-    /// Empty if and only if the authenticated kit has no usable plan.
     pub articles: Vec<Article>,
     pub parity: Option<Parity>,
 }
@@ -82,8 +78,6 @@ pub struct Placement {
 }
 
 pub trait BodySource {
-    /// Upper bound on attempts to retrieve and verify an article. Sources may
-    /// visit multiple providers, but never count an unverified body as a hit.
     fn attempts(&self) -> usize {
         2
     }
@@ -93,7 +87,6 @@ pub trait BodySource {
         message_id: &str,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, FetchError>>;
 
-    /// Called after a failed retrieval or a rejected candidate.
     fn rejected(&mut self) {}
 
     fn candidate(
@@ -123,7 +116,6 @@ fn decode_candidate(
             && decoded.offset == place.offset
             && decoded.part_number == Some(place.number)
     } else {
-        // Legacy rows may omit the filename even for a standalone post.
         decoded.file_size == place.len as u64 && decoded.offset == 0
     };
     if !geometry_ok || decoded.written != place.len {
@@ -295,8 +287,6 @@ pub async fn open_extent(
 
     let mut plaintext = Zeroizing::new(vec![0; extent.plain_size as usize]);
     if plaintext.is_empty() {
-        // read_at does not open chunks for empty ranges. The final empty tag
-        // must still authenticate before an empty object can be recovered.
         reader
             .verify_all(cipher.as_slice())
             .map_err(|_| ExtentError::AuthenticationFailed)?;

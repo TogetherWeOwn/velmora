@@ -1,18 +1,3 @@
-//! Verify failure modes and native repair-binary wiring.
-//!
-//! A synthetic recovery set (Main + FileDesc + IFSC, built in-test) guards a
-//! small data file. Two verify failures are pinned by their exact error
-//! detail: a flipped data byte fails the whole-file MD5 check, and a wrong
-//! IFSC block CRC (with the data untouched, so the MD5 still matches) fails
-//! the per-block CRC32 check. A third case runs [`repair_with_binary`] —
-//! the same native subprocess path the container batch job uses — against a
-//! fake provider binary that copies staged pristine bytes over the target
-//! and prints the real binary's terminal summary line.
-//!
-//! That fake is a `cp`, so the byte-identical assertions after it pin only
-//! the wiring (verify rejects, the subprocess runs contained in the scratch
-//! dir, its output bytes verify) — never Reed-Solomon repair correctness,
-//! which needs the real provider binary. No network, no real binary.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -84,8 +69,6 @@ impl Drop for JobDir {
     }
 }
 
-// --- Synthetic recovery set (same packet rules as the par2 unit tests) ------
-
 fn pristine_bytes() -> Vec<u8> {
     let mut x = 0x51ab_3c7d_29e1_04f5u64;
     let mut out = vec![0u8; FILE_LEN];
@@ -139,9 +122,6 @@ fn recovery_set_bytes(data: &[u8]) -> Vec<u8> {
     recovery_set_bytes_with_bad_crc(data, None)
 }
 
-/// Builds the synthetic set; with `bad_crc_block = Some(n)` the IFSC entry
-/// for block `n` carries a wrong CRC32 while the FileDesc whole-file MD5
-/// stays correct for `data`, so verification reaches the per-block loop.
 fn recovery_set_bytes_with_bad_crc(data: &[u8], bad_crc_block: Option<usize>) -> Vec<u8> {
     let whole_md5 = md5::compute(data).0;
     let first16k = md5::compute(&data[..data.len().min(16 * 1024)]).0;
@@ -186,9 +166,6 @@ fn recovery_set_bytes_with_bad_crc(data: &[u8], bad_crc_block: Option<usize>) ->
     set_bytes
 }
 
-/// Pins a verify failure to the exact check that fired, so disabling any
-/// single compare in `verify_file` (whole-file MD5 or per-block CRC32)
-/// fails the case that names it instead of passing on the other check.
 fn assert_unhealthy(err: Error, want_detail: &str) {
     match err {
         Error::Par2Unhealthy { filename, detail } => {
@@ -202,8 +179,6 @@ fn assert_unhealthy(err: Error, want_detail: &str) {
 #[test]
 fn wrong_block_crc_fails_per_block_check_with_whole_file_md5_intact() {
     let pristine = pristine_bytes();
-    // The data is untouched, so the whole-file MD5 check passes; only the
-    // IFSC CRC for block 4 is wrong, which must fail the per-block loop.
     let set_bytes = recovery_set_bytes_with_bad_crc(&pristine, Some(4));
     let set = RecoverySet::parse(&set_bytes).expect("synthetic set parses");
     assert_unhealthy(
@@ -221,18 +196,10 @@ fn damaged_fixture_fails_whole_file_md5_and_repair_wiring_restores_bytes() {
     set.verify(FILENAME, &pristine)
         .expect("pristine fixture verifies");
 
-    // The fake provider binary emulates `par2 repair` at `-q` verbosity: it
-    // restores the staged pristine bytes over the damaged target and prints
-    // the real binary's terminal summary line. It runs with the scratch dir
-    // as its working directory, exactly like the container batch job.
     let job = JobDir::new("cp pristine.bin track.bin\nprintf 'Repair complete.\\n'");
     fs::write(job.scratch.join("pristine.bin"), &pristine).unwrap();
     fs::write(job.scratch.join("set.par2"), &set_bytes).unwrap();
 
-    // Corrupt one byte in the middle block: the segment-level damage the
-    // ingest pipeline would hand to repair. The whole-file MD5 check runs
-    // before the per-block CRC32 loop, so this case pins the MD5 detail;
-    // the per-block detail is pinned separately above.
     let mut damaged = pristine.clone();
     damaged[FILE_LEN / 2] ^= 0x01;
     fs::write(job.scratch.join("track.bin"), &damaged).unwrap();
@@ -246,15 +213,9 @@ fn damaged_fixture_fails_whole_file_md5_and_repair_wiring_restores_bytes() {
         .expect("native repair path runs");
     assert!(report.success, "repair failed: {report:?}");
     assert_eq!(report.exit_code, Some(0));
-    // At `-q` the real binary prints no block count: a repaired set reports
-    // unknown (-1), never a spoofable zero.
     assert_eq!(report.repaired_blocks, -1);
     assert!(report.tail.contains("Repair complete."));
 
-    // Wiring assertions only: the fake binary is a `cp` of the staged
-    // pristine bytes, so equality here proves the subprocess ran in the
-    // scratch dir and its output round-trips through verify — not that a
-    // real binary could reconstruct the block.
     let repaired = fs::read(job.scratch.join("track.bin")).unwrap();
     assert_eq!(
         repaired, pristine,

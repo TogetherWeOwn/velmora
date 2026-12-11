@@ -1,28 +1,3 @@
-//! Pinned, cancellable NNTP transport proof for NZB fetch.
-//!
-//! Fail-closed policy consumed by the NZB intake wiring (separate intake
-//! card, untouched here) and the stream pool dial sites: TLS-on unless the
-//! plaintext acknowledgment is set, NNTP port allowlist, cooperative
-//! cancellation, names-only diagnostics.
-//!
-//! - **Allowlist:** [`ALLOWED_NNTP_PORTS`] (`119`, `563` — the NNTP
-//!   conventions; the policy additionally requires TLS-on unless the
-//!   plaintext acknowledgment is set, so `119` is only valid as a TLS
-//!   port here for unacknowledged configs, never as unacknowledged
-//!   plaintext).
-//! - **TLS-first order:** [`validate_nntp_endpoint`] checks `tls` BEFORE the
-//!   port allowlist. A TLS-off config without the plaintext acknowledgment
-//!   ([`NntpConfig::allow_insecure_plaintext`]) is
-//!   [`TransportRejection::TlsRequired`] whatever the port — port policy
-//!   never launders a plaintext config into a port error. An
-//!   acknowledged-plaintext config (the vault's explicit opt-in, mirrored
-//!   onto the dial config by the pool's vault-read slice) skips only the
-//!   TLS check; the port allowlist still applies.
-//! - **Cancel bound:** [`CANCEL_BOUND_MS`] (`1_000` ms). [`with_cancel`]
-//!   resolves the fetch unless the cancel future resolves first; a cancelled
-//!   session has unknown wire state, so the caller must discard the client
-//!   and reconnect, never reuse it. The fetch future is dropped at cancel
-//!   (no partial-output contract).
 //! - **Stable codes:** [`TransportRejection::code`] returns
 //!   `transport_tls_required`, `transport_port_not_allowed`
 //!   (port payload never changes the code), `transport_cancelled`. The
@@ -38,12 +13,6 @@
 //!   must use the pinned entry point for its target (native or Workers).
 //!   This is an NNTP dial policy for NZB fetch, not the HTTPS pinned-443
 //!   contract.
-//! - **Diagnostics are names-only:** `Display`/`Debug` render host, port and
-//!   code material only — never the configured username or password.
-//!
-//! The shared path is `std`-only (no `tokio`, no sockets, no new crates) so
-//! `cargo check -p velmora --target wasm32-unknown-unknown` keeps
-//! passing; cancellation is implemented with [`std::future::poll_fn`].
 
 use std::fmt;
 use std::future::Future;
@@ -55,24 +24,15 @@ use crate::nntp::NntpConfig;
 /// unacknowledged plaintext here).
 pub const ALLOWED_NNTP_PORTS: [u16; 2] = [119, 563];
 
-/// Bound (ms) within which [`with_cancel`] must surface a fired cancel.
-/// Mirrored by the acceptance verdicts; the combinator itself resolves as
-/// soon as either side resolves.
 pub const CANCEL_BOUND_MS: u64 = 1_000;
 
-/// Fail-closed transport rejection with a stable machine code.
-///
-/// Carries addressing only (at most the offending port): never credentials,
-/// so `Display` and `Debug` are safe for logs by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportRejection {
     /// TLS-off config without the plaintext acknowledgment
     /// (`tls == false`, `allow_insecure_plaintext == false`): rejected
     /// before connect on any port.
     TlsRequired,
-    /// TLS-on config with an off-allowlist port; carries the offending port.
     PortNotAllowed(u16),
-    /// The cancel future resolved before the fetch completed.
     Cancelled,
 }
 
@@ -108,14 +68,9 @@ impl fmt::Display for TransportRejection {
 
 impl std::error::Error for TransportRejection {}
 
-/// Validated NNTP endpoint: addressing only (host preserved verbatim for TLS
-/// SNI + dial; port always one of [`ALLOWED_NNTP_PORTS`]). Carries no
-/// secrets: `Debug` renders the host/port only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedEndpoint {
-    /// Server hostname, preserved verbatim for TLS SNI + dial.
     pub host: String,
-    /// Validated port: always one of [`ALLOWED_NNTP_PORTS`].
     pub port: u16,
 }
 
@@ -144,15 +99,6 @@ pub fn validate_nntp_endpoint(
     })
 }
 
-/// Shared rejection renderer for the pinned entry points.
-///
-/// Returns the names-only rejection message when `config` fails
-/// [`validate_nntp_endpoint`], `None` when it passes. Both the native
-/// `connect_pinned` (`io::Error`, `InvalidInput`) and the wasm32
-/// `WorkerTransport::connect_pinned` (`worker::Error::RustError`) delegate to
-/// this, so the two entries embed the same stable codes by construction.
-/// `std`-only: natively unit-tested (the Workers socket open itself stays
-/// wasm32 compile-checked — CI has no wasm test runner).
 pub fn pinned_rejection_message(config: &NntpConfig) -> Option<String> {
     validate_nntp_endpoint(config)
         .err()
@@ -209,9 +155,6 @@ mod tests {
         }
     }
 
-    /// An acknowledged-plaintext config: `tls: false` with the vault's
-    /// explicit opt-in mirrored on, as the pool's vault-read slice must
-    /// produce for providers saved with the cleartext acknowledgment.
     fn config_ack(host: &str, port: u16) -> NntpConfig {
         NntpConfig {
             allow_insecure_plaintext: true,
@@ -230,9 +173,6 @@ mod tests {
         );
     }
 
-    /// The shared helper rejects unacknowledged TLS-off configs on any port
-    /// (kills a mutant that weakens the helper: the mutant would return
-    /// `None` and the pinned entries would dial plaintext).
     #[test]
     fn pinned_helper_rejects_unacknowledged_tls_off_on_any_port() {
         for port in [80, 119, 563] {
@@ -242,11 +182,6 @@ mod tests {
         }
     }
 
-    /// Acknowledged-plaintext configs (the vault's explicit opt-in mirrored
-    /// on the dial config) pass the TLS check on allowlisted ports, so the
-    /// pool can dial providers the vault accepted with the cleartext
-    /// acknowledgment. Kills a mutant that drops the acknowledgment read:
-    /// the mutant would reject this cohort with `transport_tls_required`.
     #[test]
     fn pinned_helper_allows_acknowledged_plaintext_on_allowlisted_ports() {
         for port in ALLOWED_NNTP_PORTS {
@@ -260,10 +195,6 @@ mod tests {
         }
     }
 
-    /// The port allowlist still applies to the acknowledged cohort: an
-    /// acknowledged-plaintext config on an off-allowlist port is a port
-    /// rejection, never a dial (kills a mutant that lets the acknowledgment
-    /// bypass port policy).
     #[test]
     fn pinned_helper_still_enforces_port_allowlist_for_acknowledged_plaintext() {
         let msg = pinned_rejection_message(&config_ack("127.0.0.1", 80))
@@ -271,8 +202,6 @@ mod tests {
         assert_names_only(&msg, "transport_port_not_allowed");
     }
 
-    /// The shared helper rejects TLS-on configs on off-allowlist ports and
-    /// accepts the allowlist (kills a mutant that weakens port policy).
     #[test]
     fn pinned_helper_enforces_port_allowlist() {
         let msg = pinned_rejection_message(&config("127.0.0.1", 80, true))
@@ -287,8 +216,6 @@ mod tests {
         }
     }
 
-    /// TLS-first order through the shared helper: a TLS-off config on an
-    /// off-allowlist port is a TLS rejection, never a port rejection.
     #[test]
     fn pinned_helper_checks_tls_before_ports() {
         let msg = pinned_rejection_message(&config("127.0.0.1", 80, false))
@@ -296,10 +223,6 @@ mod tests {
         assert_names_only(&msg, "transport_tls_required");
     }
 
-    /// Wiring guard: fails if a pinned entry point stops funnelling through
-    /// the shared helper before its dial. Kills the bypass mutant (validation
-    /// dropped or reordered after the dial) on targets CI cannot execute
-    /// (the Workers entry is wasm32-only; CI compile-checks it).
     fn assert_pinned_entry_wires_through_helper(source: &str, file: &str, dial: &str) {
         let fn_start = source.find("fn connect_pinned").unwrap_or_else(|| {
             panic!("{file} must define connect_pinned");

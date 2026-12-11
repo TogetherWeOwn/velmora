@@ -1,8 +1,3 @@
-//! What a client is told when a request is refused, and what it is not
-//! refused for: harmless `x-amz-*` headers, the region of the credential
-//! scope, the host, a bucket that is not there, and the request id every
-//! answer carries.
-
 mod service_support;
 
 use service_support::*;
@@ -44,14 +39,11 @@ async fn harmless_headers_are_accepted_signed_and_change_nothing() {
             &[(name, value)],
             b"payload".to_vec(),
         );
-        // The header is part of what the client signed.
         let auth = &req.headers.iter().find(|(n, _)| n == "authorization");
         assert!(auth.unwrap().1.contains(name), "{name}");
         let put = rig.send(req).await;
         assert_eq!(put.status, 200, "{name}: {value}: {}", put.text());
 
-        // Stored like any object, and reported as what it is: STANDARD,
-        // with none of the ignored headers echoed back.
         let head = rig.head(&signer, BUCKET, &key).await;
         head.expect(200);
         assert_eq!(head.header("x-amz-storage-class"), Some("STANDARD"));
@@ -68,10 +60,6 @@ async fn harmless_headers_are_accepted_signed_and_change_nothing() {
     }
     assert_eq!(rig.count("objects"), 12);
 
-    // `x-amz-sdk-checksum-algorithm` announces the checksum the request
-    // carries, and is held to it: with the checksum it names it is
-    // accepted, alone or naming another it is refused (an integrity
-    // declaration is never ignored).
     let crc = crc32c_b64(b"payload");
     rig.call(
         &signer,
@@ -112,8 +100,6 @@ async fn harmless_headers_are_accepted_signed_and_change_nothing() {
 async fn an_ignored_header_still_has_to_be_signed() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // Added after signing: an `x-amz-*` header outside the signature is
-    // refused whether or not its value would be acted on.
     let mut req = signer.sign(
         rig.now(),
         Method::Put,
@@ -124,7 +110,6 @@ async fn an_ignored_header_still_has_to_be_signed() {
     );
     req.set_header("x-amz-user-agent", "aws-sdk-js/3.600.0");
     assert_eq!(rig.send(req).await.status, 403);
-    // Signed with one value and sent with another.
     let mut req = signer.sign(
         rig.now(),
         Method::Put,
@@ -167,7 +152,6 @@ async fn a_header_that_is_not_served_is_refused_by_name() {
             "NotImplemented",
             "Header",
         ),
-        // A guard the service cannot check is refused, never ignored.
         (
             "x-amz-expected-bucket-owner",
             "123456789012",
@@ -274,7 +258,6 @@ async fn the_region_aliases_sign_as_well_as_the_configured_region() {
         rig.put(&signer, BUCKET, &key, b"payload").await.expect(200);
         rig.head(&signer, BUCKET, &key).await.expect(200);
     }
-    // The alias is a name for the scope, not a way around the signature.
     let wrong = Signer {
         region: "us-east-1".to_string(),
         secret: signer.secret.chars().rev().collect(),
@@ -293,8 +276,6 @@ async fn a_wrong_region_is_told_the_region_to_use() {
     let unknown = Signer::new("AKIDUNKNOWN000000000", secret());
 
     let mut answers = Vec::new();
-    // Whoever asks and whatever it names: the scope is read before any
-    // key or bucket is looked up, so the answer tells nothing of either.
     for (who, bucket) in [
         (&signer, BUCKET),
         (&signer, "bkt-absent"),
@@ -319,7 +300,6 @@ async fn a_wrong_region_is_told_the_region_to_use() {
     answers.dedup();
     assert_eq!(answers.len(), 1);
 
-    // A presigned URL names its scope in the query.
     let good = presign(&signer, rig.now(), &path(BUCKET, "k"));
     rig.send(good).await.expect(200);
     let east = Signer {
@@ -344,7 +324,6 @@ async fn a_wrong_region_is_told_the_region_to_use() {
          expecting 'auto'"
     );
 
-    // A region that is not fit to be echoed is not echoed.
     let odd = Signer {
         region: "eu<west>".to_string(),
         ..signer.clone()
@@ -376,12 +355,8 @@ async fn a_wrong_host_is_told_so() {
     let resp = rig.send(req).await;
     resp.expect_error(400, "InvalidRequest");
     assert!(resp.message().starts_with("The Host header does not name"));
-    // Neither answer names the endpoint a caller should have used.
     assert!(!resp.text().contains(HOST));
 
-    // On a virtual-hosted request the first path segment is a key. One
-    // that could not be a bucket name still gets the answer about the
-    // host, for a multipart call as well.
     for query in [&[][..], &[("uploads", "")][..]] {
         let method = if query.is_empty() {
             Method::Get
@@ -394,8 +369,6 @@ async fn a_wrong_host_is_told_so() {
         resp.expect_error(400, "InvalidRequest");
         assert!(resp.message().starts_with("Virtual-hosted-style requests"));
     }
-    // A one-segment key or the root, which route to no operation, gets
-    // the same answer about the host rather than a bare 501.
     type Call<'a> = (Method, &'a str, &'a [(&'a str, &'a str)]);
     let calls: &[Call<'_>] = &[
         (Method::Post, "/big.bin", &[("uploads", "")]),
@@ -408,11 +381,9 @@ async fn a_wrong_host_is_told_so() {
         let resp = rig.send(req).await;
         resp.expect_error(400, "InvalidRequest");
         assert!(resp.message().starts_with("Virtual-hosted-style requests"));
-        // With the right host the same call is an operation not offered.
         let req = signer.sign(rig.now(), method.clone(), target, query, &[], vec![]);
         rig.send(req).await.expect_error(501, "NotImplemented");
     }
-    // With the right host the path is what is refused.
     let req = signer.sign(
         rig.now(),
         Method::Get,
@@ -426,7 +397,6 @@ async fn a_wrong_host_is_told_so() {
     assert!(!plain.message().contains("Host"));
     assert!(!plain.message().contains("hosted"));
 
-    // The answer is the same for a request that names nothing real.
     let ghost = Signer::new("AKIDUNKNOWN000000000", secret());
     let mut req = ghost.sign(
         rig.now(),
@@ -451,18 +421,15 @@ async fn only_a_verified_caller_learns_that_a_bucket_is_missing() {
         .await;
     rig.grant("AKIDREADONLY00000000", &bucket, Perm::Ro).await;
 
-    // Verified: no bucket by that name for this key, existing or not.
     for name in ["bkt-absent", "bkt-other"] {
         let resp = rig.put(&signer, name, "k", b"payload").await;
         resp.expect_error(404, "NoSuchBucket");
         assert_eq!(resp.message(), "The specified bucket does not exist.");
     }
-    // A grant that does not cover the operation is still a denial.
     rig.put(&reader, BUCKET, "k", b"payload")
         .await
         .expect_error(403, "AccessDenied");
 
-    // Not verified: the same answer whatever bucket is named.
     let forged = Signer {
         secret: signer.secret.chars().rev().collect(),
         ..signer.clone()
@@ -483,7 +450,6 @@ async fn only_a_verified_caller_learns_that_a_bucket_is_missing() {
         answers.dedup();
         assert_eq!(answers.len(), 1, "{code}");
     }
-    // No signature at all.
     let mut answers = Vec::new();
     for name in [BUCKET, "bkt-absent", "bkt-other"] {
         let mut req = signer.sign(rig.now(), Method::Get, &path(name, "k"), &[], &[], vec![]);
@@ -512,7 +478,6 @@ async fn every_answer_carries_the_request_id() {
             .map(|(_, v)| v.clone())
     };
 
-    // An error names the id in its headers and in its body.
     let (status, headers, text) = body_of(
         S3Response::error(404, "NoSuchKey", "The specified key does not exist.")
             .with_request_id("8a1b2c3d4e5f6071-AMS"),
@@ -535,8 +500,6 @@ async fn every_answer_carries_the_request_id() {
          </Error>"
     );
 
-    // A success carries it in the headers; its body is never touched,
-    // even one that looks like an error document.
     let lookalike = S3Response::error(400, "X", "y");
     let RespBody::Bytes(bytes) = lookalike.body else {
         panic!("an error has a body")
@@ -551,7 +514,6 @@ async fn every_answer_carries_the_request_id() {
     assert_eq!(get(&headers, "x-amz-request-id").as_deref(), Some("abc"));
     assert_eq!(text.as_bytes(), bytes);
 
-    // An error body that is not the service's own document is left alone.
     let foreign = S3Response {
         status: 500,
         headers: vec![("content-type".into(), "text/plain".into())],
@@ -561,7 +523,6 @@ async fn every_answer_carries_the_request_id() {
     assert_eq!(get(&headers, "x-amz-request-id").as_deref(), Some("abc"));
     assert_eq!(text, "<Error></Error>");
 
-    // An id that is not plainly an id is not put anywhere.
     for bad in ["", "a b", "a<b", "a\r\nx-evil: 1", &"a".repeat(65), "é"] {
         assert_eq!(safe_request_id(bad), None, "{bad:?}");
         let (_, headers, text) =
@@ -571,8 +532,6 @@ async fn every_answer_carries_the_request_id() {
         assert!(!text.contains("RequestId"), "{bad:?}");
     }
     assert_eq!(safe_request_id("Ab0._-"), Some("Ab0._-"));
-    // The ID a request without a ray ID is given is always one that is
-    // kept, at the extremes of its inputs as well.
     for (now, random) in [
         (0, 0),
         (1_763_500_000_000, 0xdead_beef),
@@ -582,7 +541,6 @@ async fn every_answer_carries_the_request_id() {
         assert_eq!(safe_request_id(&id), Some(id.as_str()), "{id}");
     }
 
-    // The same holds for an answer of the service itself.
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let req = signer.sign(
@@ -602,8 +560,6 @@ async fn every_answer_carries_the_request_id() {
     assert!(text.ends_with("<RequestId>ray-1</RequestId><HostId>ray-1</HostId></Error>"));
 }
 
-/// The multipart calls authenticate on a path of their own; a client
-/// gets the same answers there.
 #[tokio::test(flavor = "current_thread")]
 async fn multipart_calls_answer_the_same_way() {
     let rig = rig_selected();
@@ -615,7 +571,6 @@ async fn multipart_calls_answer_the_same_way() {
     };
     let object = path(BUCKET, "big");
 
-    // Signed for the alias region, with the headers SDKs add.
     let created = rig
         .call(
             &east,
@@ -649,9 +604,6 @@ async fn multipart_calls_answer_the_same_way() {
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>\
          </CompleteMultipartUpload>"
     );
-    // A declared size that is not the size of the listed parts is the
-    // client's sign that a part is missing: nothing is published, and the
-    // upload stays open.
     let wrong = rig
         .call(
             &east,

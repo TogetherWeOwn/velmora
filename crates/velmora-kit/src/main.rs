@@ -1,6 +1,3 @@
-//! Offline, explicitly invoked record staging adapter. Network and escrow
-//! locations are the caller's concern; the key ring is read on stdin only.
-
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
@@ -238,7 +235,6 @@ fn run() -> Result<(), Error> {
     }
     drop(plans);
     drop(entries);
-    // Read our own sealed output before handing it to the packager.
     let verified = read_index(index.reopen()?, kit_id, &kek)?;
     if counts.get("record_refs").copied().unwrap_or(0)
         != verified

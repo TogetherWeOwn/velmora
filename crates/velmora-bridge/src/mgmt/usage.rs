@@ -1,6 +1,3 @@
-//! Billing reads the tenant's daily traffic totals. Empty calendar days
-//! are filled on read, so an idle tenant needs no writes or scheduled job.
-
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use velmora_mgmt_types::{
@@ -16,7 +13,6 @@ use velmora_s3_proto::{civil_from_days, days_from_civil};
 use crate::{Tenant, UnixMs};
 
 pub const DAY_MS: i64 = 86_400_000;
-/// An isolate can still be flushing traffic observed just before midnight.
 pub const SETTLE_MS: i64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -30,16 +26,13 @@ pub struct TrafficDay {
 
 #[derive(Deserialize, Serialize)]
 pub struct TrafficRead {
-    /// UTC day index. Earlier days have settled according to the ledger.
     pub closed_before: i64,
     pub rows: Vec<TrafficDay>,
 }
 
 pub trait Meter {
     fn storage_limit_bytes(&self) -> Option<u64>;
-    /// First UTC day intended to have full metering coverage.
     fn coverage_start(&self) -> LocalBoxFuture<'_, Result<i64, Code>>;
-    /// Sparse, ascending traffic rows within the inclusive range.
     fn read(
         &self,
         tenant: &str,

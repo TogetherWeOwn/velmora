@@ -1,5 +1,3 @@
-//! Issues short-lived, path-style S3 download URLs for an owned bucket.
-
 use velmora_mgmt_types::{wire, Code};
 use velmora_s3_proto::{
     sign::{object_path, presign_get, valid_presign_host, SigningKey},

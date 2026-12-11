@@ -1,5 +1,3 @@
-//! Private CLI staging: publish completed files without clobbering paths.
-
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

@@ -1,11 +1,3 @@
-// velmora console: a small file manager in front of velmora's S3 API.
-//
-// Every request passes the Cloudflare Access JWT check first; without a
-// valid token the answer is 403, whatever the path. The browser talks to
-// `/api/*` on this origin only. This Worker signs the S3 requests and
-// calls the admin API itself, through the service binding `S3`; the S3
-// secret and the admin token never leave it.
-
 import { AccessDenied, createAccessVerifier, parseEmails } from "./access.js";
 import { UpstreamError, createClient } from "./s3.js";
 import { observeConsole } from "./telemetry.js";
@@ -67,9 +59,7 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
   if (typeof v !== "string" || v.length === 0 || !v.isWellFormed()) throw new BadRequest("key");
   if (new TextEncoder().encode(v).length > 1024) throw new BadRequest("key");
   // A `.` or `..` segment would be resolved away by the URL parser.
-  // (Keys sent in an XML body, as for DeleteObjects, are not parsed as a path.)
   if (inPath && v.split("/").some((seg) => seg === "." || seg === "..")) throw new BadRequest("key");
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(v)) throw new BadRequest("key");
   if (!allowSlashEnd && v.endsWith("/")) throw new BadRequest("key");
   return v;
@@ -77,7 +67,6 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
 
 function prefixOf(v) {
   if (v === undefined || v === null || v === "") return "";
-  // A prefix travels in the query, never in the path.
   objectKey(v, { inPath: false });
   return v;
 }
@@ -121,17 +110,10 @@ async function readJson(request) {
   }
 }
 
-/**
- * Mutations must come from this origin: `Origin` must be present and
- * equal, and `Sec-Fetch-Site`, when sent, must be `same-origin`. Reads
- * refuse only an explicit cross-site fetch.
- */
 export function sameOrigin(request) {
   const url = new URL(request.url);
   const site = request.headers.get("sec-fetch-site");
   if (request.method === "GET" || request.method === "HEAD") {
-    // The page itself may be reached from elsewhere (the Access login
-    // redirect is cross-site); it holds no data. API reads may not.
     if (!url.pathname.startsWith("/api")) return true;
     return site === null || site === "same-origin" || site === "none";
   }
@@ -153,7 +135,6 @@ async function download(s3, url, request) {
   const bucket = bucketName(url.searchParams.get("bucket"));
   const key = objectKey(url.searchParams.get("key"));
   if (request.method === "HEAD") {
-    // A HEAD never starts a read of the object's bytes.
     const head = await s3.head(bucket, key);
     const h = secure(new Headers({ "cache-control": "private, no-store", "content-type": "application/octet-stream" }), "default-src 'none'; sandbox");
     h.set("content-length", String(head.size));
@@ -162,7 +143,6 @@ async function download(s3, url, request) {
     return new Response(null, { status: 200, headers: h });
   }
   const range = request.headers.get("range");
-  // A multi-range or odd value is not forwarded: the whole object comes.
   const upstream = await s3.get(bucket, key, range && RANGE_RE.test(range) ? range : undefined);
   if (!upstream.ok && upstream.status !== 206) {
     if (upstream.status === 416) {
@@ -182,7 +162,6 @@ async function download(s3, url, request) {
   h.set("content-type", "application/octet-stream");
   h.set("content-disposition", contentDisposition(key));
   h.set("cache-control", "private, no-store");
-  // Object bytes are never a document of this origin.
   secure(h, "default-src 'none'; sandbox");
   return new Response(upstream.body, { status: upstream.status, headers: h });
 }
@@ -193,8 +172,6 @@ async function api(request, env, s3, claims, url, observation) {
   const m = request.method;
   const q = (n) => url.searchParams.get(n);
 
-  // `adopt`: whether this deploy lets the console take over any existing
-  // bucket at all (the server still checks each name).
   if (path === "/session" && m === "GET") {
     observation?.route("session");
     return json(200, { email: claims.email, adopt: adoptEnabled(env) });
@@ -209,15 +186,11 @@ async function api(request, env, s3, claims, url, observation) {
     observation?.route("create-bucket");
     const body = await readJson(request);
     const name = bucketName(body.name);
-    // `adopt`: grant the console key on a bucket that already exists (made
-    // elsewhere, or a create whose grant failed). Off unless the deploy
-    // allows it: grants are never narrowed, so this cannot be undone.
     if (body.adopt === true) {
       if (!adoptAllowed(env, name)) return error(403, "AdoptDisabled", "This console may not take over existing buckets.");
     } else {
       await s3.createBucket(name);
     }
-    // The console's key is scoped to named buckets: it grants itself the bucket.
     await s3.grant(env.S3_ACCESS_KEY_ID, name, "rw");
     return json(200, { name });
   }
@@ -238,7 +211,6 @@ async function api(request, env, s3, claims, url, observation) {
     return download(s3, url, request);
   }
 
-  // Existence only (no velmora state lookup): used before large uploads.
   if (path === "/head" && m === "GET") {
     observation?.route("head");
     const bucket = bucketName(q("bucket"));
@@ -272,7 +244,6 @@ async function api(request, env, s3, claims, url, observation) {
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"), { allowSlashEnd: false });
     const len = declaredLength(request, PART_BYTES);
-    // Nothing is replaced unless the caller says so: velmora keeps no versions.
     const extra = q("overwrite") === "1" ? {} : { "if-none-match": "*" };
     try {
       const out = await s3.put(bucket, key, request.body ?? new Uint8Array(0), len, contentType(q("type")), extra);
@@ -289,7 +260,6 @@ async function api(request, env, s3, claims, url, observation) {
     const bucket = bucketName(body.bucket);
     let prefix = objectKey(body.prefix);
     if (!prefix.endsWith("/")) prefix += "/";
-    // An empty marker object; If-None-Match keeps an existing one as it is.
     try {
       await s3.put(bucket, prefix, new Uint8Array(0), 0, "application/x-directory", { "if-none-match": "*" });
     } catch (e) {
@@ -338,7 +308,6 @@ async function api(request, env, s3, claims, url, observation) {
     try {
       return json(200, await s3.completeUpload(bucket, key, uploadId(body.uploadId), parts, body.overwrite === true));
     } catch (e) {
-      // A refused complete leaves the upload open with its parts.
       if (e instanceof UpstreamError && e.status === 412) return exists();
       throw e;
     }
@@ -363,10 +332,7 @@ async function api(request, env, s3, claims, url, observation) {
     const from = objectKey(body.from);
     const to = objectKey(body.to);
     if (from === to) throw new BadRequest("same");
-    // An object moved onto `dir/` would become that folder's marker.
     if (to.endsWith("/") && !from.endsWith("/")) throw new BadRequest("destination-is-folder");
-    // The move is of this version of the source: the copy takes only it,
-    // and the delete removes only it, so a concurrent replacement is kept.
     const { etag } = await s3.head(bucket, from);
     if (!etag) return error(502, "UpstreamError", "The source has no ETag; nothing was moved.");
     try {
@@ -383,7 +349,6 @@ async function api(request, env, s3, claims, url, observation) {
       if (e instanceof UpstreamError && e.status === 412) {
         return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
       }
-      // Deleted by someone else in between: the copy stands, so it moved.
       if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
       throw e;
     }
@@ -401,7 +366,6 @@ async function api(request, env, s3, claims, url, observation) {
     return json(200, await s3.deleteObjects(bucket, keys));
   }
 
-  // Not polled by the UI: velmora's status reads the outbox.
   if (path === "/status" && m === "GET") {
     observation?.route("status");
     return json(200, await s3.status());
@@ -410,7 +374,6 @@ async function api(request, env, s3, claims, url, observation) {
   return error(404, "NotFound", "No such route.");
 }
 
-/** `ALLOW_ADOPT=1`, or the exact name in the comma-separated `ADOPT_BUCKETS`. */
 export function adoptAllowed(env, name) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -419,7 +382,6 @@ export function adoptAllowed(env, name) {
     .includes(name);
 }
 
-/** Whether adopt is on for some bucket (the UI only offers it then). */
 export function adoptEnabled(env) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -467,7 +429,6 @@ async function serveAsset(request, env) {
   const token = env.VELMORA_WEB_ANALYTICS_TOKEN;
   const analytics = typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
   if (analytics && request.method === "GET" && asset.status === 304) {
-    // The browser may have cached the original HTML and sent its asset ETag.
     const fresh = new Request(request);
     fresh.headers.delete("if-none-match");
     fresh.headers.delete("if-modified-since");
@@ -482,7 +443,6 @@ async function serveAsset(request, env) {
     headers.delete("etag");
     headers.delete("content-length");
     if (body) {
-      // The console serves a small, bundled HTML shell. Folder changes use fragments.
       const beacon = `<script type="module" src="${BEACON_SCRIPT}" data-cf-beacon='{"token":"${token}","spa":false}'></script>`;
       body = (await asset.text()).replace("</head>", `${beacon}</head>`);
     }
@@ -490,7 +450,6 @@ async function serveAsset(request, env) {
   return new Response(body, { status: asset.status, headers });
 }
 
-/** The whole request path; `deps` lets tests swap the clock and certs. */
 export async function handle(request, env, deps = {}, observation) {
   let claims;
   try {
@@ -528,7 +487,6 @@ export async function handle(request, env, deps = {}, observation) {
         const status = e.status >= 400 && e.status < 500 ? e.status : 502;
         return error(status, e.code, e.message);
       }
-      // An upstream exception can carry request data in any of its fields.
       console.log(JSON.stringify({ event: "api-error" }));
       return error(500, "InternalError", "The request failed.");
     }
@@ -540,10 +498,8 @@ export async function handle(request, env, deps = {}, observation) {
   return serveAsset(request, env);
 }
 
-/** Keeps a declared length on a stream body (Workers runtime only). */
 function defaultFixedLength(len, body) {
   if (typeof FixedLengthStream === "undefined" || !(body instanceof ReadableStream)) return body;
-  // eslint-disable-next-line no-undef
   const fixed = new FixedLengthStream(len);
   body.pipeTo(fixed.writable).catch(() => {});
   return fixed.readable;

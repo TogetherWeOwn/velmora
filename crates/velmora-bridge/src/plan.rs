@@ -1,33 +1,3 @@
-//! The packed article plan: one value on the extent's row instead of one
-//! `articles` row per article.
-//!
-//! A plan says where the extent's ciphertext is on Usenet: per article a
-//! message-id, a newsgroup, the headers it is posted under, its yEnc name
-//! and the SHA-256 of its payload. The cuts are not stored: they are the
-//! engine's fixed boundaries ([`article_spans`]).
-//!
-//! Two forms, told apart by the first byte:
-//!
-//! - **Seeded** ([`TAG_SEEDED`]): a 16-byte random seed, the posting clock
-//!   and the newsgroup list the plan was made from, plus the payload
-//!   hashes. Every identifier is derived from the seed by the same
-//!   obfuscation code that draws them at random ([`obfuscate_article`]),
-//!   fed from a keyed stream ([`SeedRng`]).
-//! - **Explicit** ([`TAG_EXPLICIT`]): the identifiers themselves, for a
-//!   plan that was drawn at random before plans were seeded. The headers
-//!   are stored as their three variable fields when the stored bytes are
-//!   exactly what those fields render to, and as they are otherwise.
-//!
-//! Either form carries a digest of the plan it expands to and of the id
-//! of the extent it was made for. A value that expands to anything else
-//! (a derivation that came out different, a changed byte, the plan of
-//! another extent) is an error, never a different plan.
-//!
-//! Both expand to the same [`ArticleRow`]s the catalogue used to store,
-//! byte for byte, so every reader of a plan is unchanged. The sealed
-//! recovery record of a plan (`m/art/<extent_id>`) keeps the explicit
-//! rows whatever the form in the catalogue.
-
 use sha2::{Digest, Sha256};
 use velmora::article::{obfuscate_article, render_obfuscated_headers, ArticleHeaders};
 use velmora::rng::FillRandom;
@@ -38,25 +8,16 @@ use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ByteSpan, ExtentId, Result, UnixMs,
 };
 
-/// First byte of a seeded plan.
 pub const TAG_SEEDED: u8 = 1;
-/// First byte of an explicit plan.
 pub const TAG_EXPLICIT: u8 = 2;
 
-/// Bytes of the seed of a seeded plan.
 pub const SEED_LEN: usize = 16;
 pub(crate) const CHECK_LEN: usize = 16;
 
-/// `extents.posted_at` of a plan that is posted at a time nobody knows
-/// (a catalogue replayed for an extent whose pinned copy is gone).
 pub const POSTED_AT_UNKNOWN: i64 = 0;
 
 const ERR_PLAN: BridgeError = BridgeError::Invalid("packed article plan");
 
-/// The keyed stream a seeded plan draws from: block `n` of article `idx`
-/// is `HMAC-SHA256(seed, "velmora article plan v1" || idx || n)`. One
-/// stream per article, so an article's identifiers do not depend on how
-/// many bytes the articles before it drew.
 pub(crate) struct SeedRng {
     label: &'static [u8; 23],
     seed: [u8; SEED_LEN],
@@ -73,8 +34,6 @@ impl SeedRng {
         Self::labelled(STREAM_LABEL, seed, idx)
     }
 
-    /// A stream under another label than the data plan's: whatever the
-    /// seed and `idx`, it is not a stream of [`SeedRng::new`].
     pub(crate) fn labelled(label: &'static [u8; 23], seed: &[u8; SEED_LEN], idx: u32) -> Self {
         SeedRng {
             label,
@@ -107,7 +66,6 @@ fn labelled_block(label: &[u8; 23], seed: &[u8; SEED_LEN], idx: u32, block: u32)
     sha256(&outer)
 }
 
-/// A block of the data plan's stream.
 #[cfg(test)]
 fn stream_block(seed: &[u8; SEED_LEN], idx: u32, block: u32) -> [u8; 32] {
     labelled_block(STREAM_LABEL, seed, idx, block)
@@ -130,40 +88,21 @@ impl FillRandom for SeedRng {
     }
 }
 
-/// What one call of [`crate::ports::Catalog::pack_plans`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PackReport {
-    /// Extents with article rows that the call looked at.
     pub looked: u32,
-    /// Of those, the ones whose plan is packed now, their rows deleted.
     pub packed: u32,
-    /// The call reached the last extent with article rows: the next one
-    /// starts over. A call that ends with nothing looked at found no
-    /// article row at all.
     pub end: bool,
 }
 
-/// The plan of an extent as the catalogue holds it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredPlan {
-    /// The articles, in `idx` order. Empty = the extent has no plan.
     pub rows: Vec<ArticleRow>,
-    /// The packed form, when the plan is stored packed.
     pub packed: Option<Vec<u8>>,
-    /// The parity addendum beside a packed plan ([`crate::parity`]), as
-    /// it is stored: not checked. `None` = the extent has no parity.
     pub parity: Option<Vec<u8>>,
 }
 
 impl StoredPlan {
-    /// The parity articles the plan's addendum gives for `extent`
-    /// (`cipher_size` bytes of ciphertext), after the data articles in
-    /// `idx` order, with the posting state and the stamps of the plan.
-    /// `None` = the plan has no addendum.
-    ///
-    /// An addendum that is not exactly one of this plan is an error. A
-    /// read looks at it only when an article is lost, and then rebuilds
-    /// nothing; a job that posts, verifies or releases fails on it.
     pub fn parity_plan(
         &self,
         extent: &ExtentId,
@@ -185,19 +124,13 @@ impl StoredPlan {
     }
 }
 
-/// What a seeded plan is derived from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanSeed<'a> {
     pub seed: [u8; SEED_LEN],
-    /// The posting clock the `Date` headers are spread around, in seconds.
     pub planned_secs: i64,
-    /// The newsgroup list each article picks its group from.
     pub groups: Vec<&'a str>,
 }
 
-/// The identifiers of every article of a `cipher_size`-byte extent as the
-/// seed gives them, with the payload hashes `hashes` (32 bytes each, one
-/// after the other).
 fn derive(
     seed: &PlanSeed,
     extent: &ExtentId,
@@ -234,12 +167,6 @@ fn derive(
     Ok(rows)
 }
 
-/// Digest of the plan `rows` of extent `extent`: the extent's id and
-/// everything its articles are posted and read back with, the bytes of
-/// the extent each one holds included. It is stored with the packed
-/// plan, so that a derivation that ever changed, a changed byte, a plan
-/// that is on another extent's row or one read with another size than
-/// it was made for is noticed.
 fn check_of(extent: &ExtentId, rows: &[ArticleRow]) -> [u8; CHECK_LEN] {
     let mut h = Sha256::new();
     h.update(b"velmora article plan v1 check");
@@ -281,12 +208,6 @@ pub(crate) fn put_groups(out: &mut Vec<u8>, groups: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A new plan for a `cipher_size`-byte extent, drawn from a fresh seed:
-/// the seed and the rows it gives (all `planned`). `hash_of` gives the
-/// SHA-256 of the ciphertext of one article.
-///
-/// Every new plan is drawn this way, whether it is then stored packed
-/// ([`pack_seeded`]) or as rows.
 pub fn draw<'a, R: FillRandom>(
     rng: &mut R,
     now_secs: i64,
@@ -311,11 +232,6 @@ pub fn draw<'a, R: FillRandom>(
     Ok((seed, rows))
 }
 
-/// The packed form of the plan `rows` that [`draw`] made from `seed`.
-///
-/// The packed form is expanded again before it is returned, so what is
-/// handed out is what a reader will get. Fails for a newsgroup list the
-/// form does not hold; such a plan is stored as rows.
 pub fn pack_seeded(
     seed: &PlanSeed,
     extent: &ExtentId,
@@ -343,7 +259,6 @@ pub fn pack_seeded(
     Ok(out)
 }
 
-/// [`draw`] and [`pack_seeded`] in one: the packed form and its rows.
 pub fn plan_seeded<R: FillRandom>(
     rng: &mut R,
     now_secs: i64,
@@ -357,8 +272,6 @@ pub fn plan_seeded<R: FillRandom>(
     Ok((packed, rows))
 }
 
-/// The three header fields a stored header block renders from, when it
-/// is exactly their rendering.
 fn header_fields(a: &ArticleRow) -> Option<[&str; 3]> {
     let text = core::str::from_utf8(&a.headers).ok()?;
     let mut lines = text.split("\r\n");
@@ -383,10 +296,6 @@ fn render_fields(
 const HEADERS_FIELDS: u8 = 0;
 const HEADERS_RAW: u8 = 1;
 
-/// The explicit packed form of `rows`, the stored plan of a
-/// `cipher_size`-byte extent. Fails when the rows are not that plan, or
-/// when the packed form would not expand to the same rows; nothing is
-/// ever packed with a loss.
 pub fn pack_explicit(extent: &ExtentId, cipher_size: u64, rows: &[ArticleRow]) -> Result<Vec<u8>> {
     let mut groups: Vec<&str> = Vec::new();
     for a in rows {
@@ -443,8 +352,6 @@ pub fn pack_explicit(extent: &ExtentId, cipher_size: u64, rows: &[ArticleRow]) -
     Ok(out)
 }
 
-/// Whether two plans are the same articles: everything that is posted
-/// and read back, not the posting state.
 pub fn same_plan(a: &[ArticleRow], b: &[ArticleRow]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
@@ -460,11 +367,6 @@ pub fn same_plan(a: &[ArticleRow], b: &[ArticleRow]) -> bool {
         })
 }
 
-/// The packed form of `rows` for a catalogue that is given them again
-/// (a replay, or rows that are packed where they are). `seeded` is the
-/// seeded form their record carries: it is used when it expands to
-/// these very rows, and the explicit form otherwise. `None` = the rows
-/// cannot be packed, and stay rows.
 pub fn repack(
     extent: &ExtentId,
     cipher_size: u64,
@@ -533,20 +435,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The rows of the packed plan `blob` of extent `extent` (`cipher_size`
-/// bytes of ciphertext), in `idx` order.
-///
-/// `posted_at` and `reposted_at` are the extent's own columns: a plan is
-/// posted as a whole. With `posted_at` unset every article is `planned`;
-/// otherwise every one is `posted` at that time
-/// ([`POSTED_AT_UNKNOWN`] = at a time nobody knows) and was last posted
-/// again at `reposted_at`.
-///
-/// Anything that is not exactly a plan of this extent is an error: a
-/// truncated or overlong value, an article count that does not match the
-/// extent's cuts, a plan that does not match its digest (a seed whose
-/// derivation came out different, a changed byte, the plan of another
-/// extent).
 pub fn expand(
     extent: &ExtentId,
     cipher_size: u64,
@@ -562,7 +450,6 @@ pub fn expand(
             let check = r.array()?;
             let groups = r.groups()?;
             let n = r.u32()? as usize;
-            // Bounded by what is there, before anything is allocated.
             let hashes = r.take(n.checked_mul(32).ok_or(ERR_PLAN)?)?;
             let seed = PlanSeed {
                 seed,
@@ -637,10 +524,6 @@ pub fn expand(
     Ok(rows)
 }
 
-/// The digest a packed plan carries of the plan it expands to
-/// ([`check_of`]): the same for either form of the same plan. `None` =
-/// not a packed plan. Nothing is checked: a caller that needs the plan
-/// to be good expands it.
 pub(crate) fn check_digest(blob: &[u8]) -> Option<[u8; CHECK_LEN]> {
     let at = match *blob.first()? {
         TAG_SEEDED => 1 + SEED_LEN + 8,
@@ -650,8 +533,6 @@ pub(crate) fn check_digest(blob: &[u8]) -> Option<[u8; CHECK_LEN]> {
     blob.get(at..at + CHECK_LEN)?.try_into().ok()
 }
 
-/// The seed of a seeded plan, for a test or a report. `None` = the plan
-/// is explicit or not a plan.
 pub fn seed_of(blob: &[u8]) -> Option<[u8; SEED_LEN]> {
     match blob.split_first() {
         Some((&TAG_SEEDED, rest)) => rest.get(..SEED_LEN)?.try_into().ok(),
@@ -667,7 +548,6 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const NOW: i64 = 1_800_000_000;
 
-    /// A byte source that counts up: the same seed every time.
     struct Counting(u8);
 
     impl FillRandom for Counting {
@@ -692,7 +572,6 @@ mod tests {
         ExtentId::new("0123456789abcdef0123456789abcdef")
     }
 
-    /// A plan drawn at random, as plans were before they were seeded.
     fn random_plan(cipher: u64, groups: &[&str]) -> Vec<ArticleRow> {
         (0u32..)
             .zip(article_spans(cipher))
@@ -732,12 +611,10 @@ mod tests {
         assert_eq!(rows.len(), article_spans(cipher).len());
         let again = expand(&extent(), cipher, &blob, None, None).unwrap();
         assert_eq!(again, rows);
-        // Every identifier is its own.
         let mut ids: Vec<&str> = rows.iter().map(|a| a.message_id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), rows.len());
-        // 16 MiB: under 1 KiB in the catalogue.
         assert!(blob.len() < 1024, "{} bytes", blob.len());
         assert_eq!(seed_of(&blob).map(|s| s.len()), Some(SEED_LEN));
     }
@@ -782,9 +659,6 @@ mod tests {
         }
     }
 
-    /// The derivation is part of the stored format: this plan must expand
-    /// to these identifiers for as long as a catalogue holds a version-1
-    /// seed. A change here means stored plans no longer open.
     #[test]
     fn the_derivation_of_a_seed_is_pinned() {
         let cipher = cipher_size(MIB);
@@ -807,7 +681,6 @@ mod tests {
         assert_eq!(pinned, PINNED, "the derivation of a version-1 seed changed");
         let last = rows.last().unwrap();
         assert_eq!(last.message_id, PINNED_LAST);
-        // The stored bytes of both forms, digest included.
         let explicit = pack_explicit(&extent(), cipher, &rows).unwrap();
         let hex = |bytes: &[u8]| -> String {
             Sha256::digest(bytes)
@@ -829,7 +702,6 @@ mod tests {
          Subject: uKGS0KanwsgKO9TdKeGplHWabxuHXHB7\r\nDate: Fri, 15 Jan 2027 13:45:56 +0000\r\n\
          Message-ID: <q9yy2r3oct0dqhkvsazqmeefn0ulktk5@nzij7j50.gq2>\r\n",
     );
-    /// SHA-256 of the seeded and of the explicit form of the pinned plan.
     const PINNED_SEEDED: &str = "1f2911a80cc0136d9d8b66795ec87b909890cee233a2df04cb026e92efe9ac01";
     const PINNED_EXPLICIT: &str =
         "1a05f4835dc89253750c7a38326f00ea01d68b242056d0535e46099f4a2d8e80";
@@ -859,15 +731,11 @@ mod tests {
         let cipher = cipher_size(16 * MIB);
         let groups = ["alt.binaries.test", "alt.binaries.misc"];
         let mut rows = random_plan(cipher, &groups);
-        // A row from before articles had their own yEnc name.
         rows[1].yenc_name = None;
-        // Headers that are not the rendering of their fields stay as
-        // they are.
         rows[2].headers.extend_from_slice(b"X-Extra: 1\r\n");
         let blob = pack_explicit(&extent(), cipher, &rows).unwrap();
         assert_eq!(expand(&extent(), cipher, &blob, None, None).unwrap(), rows);
         assert_eq!(seed_of(&blob), None);
-        // Under 200 bytes an article, against more than 320 as rows.
         assert!(blob.len() < rows.len() * 200, "{} bytes", blob.len());
     }
 
@@ -875,18 +743,15 @@ mod tests {
     fn a_plan_of_another_extent_is_refused() {
         let cipher = cipher_size(16 * MIB);
         let rows = random_plan(cipher, &["a.b"]);
-        // Not the cuts of this size.
         assert!(pack_explicit(&extent(), cipher_size(8 * MIB), &rows).is_err());
         let blob = pack_explicit(&extent(), cipher, &rows).unwrap();
         assert!(expand(&extent(), cipher_size(8 * MIB), &blob, None, None).is_err());
         let (seeded, _) =
             plan_seeded(&mut SystemRng, NOW, &["a.b"], &extent(), cipher, hash_of).unwrap();
         assert!(expand(&extent(), cipher_size(8 * MIB), &seeded, None, None).is_err());
-        // Rows out of order are not a plan.
         let mut swapped = rows.clone();
         swapped.swap(0, 1);
         assert!(pack_explicit(&extent(), cipher, &swapped).is_err());
-        // The plan of an extent of the same size is not this extent's.
         let other = ExtentId::new("fedcba9876543210fedcba9876543210");
         assert!(expand(&extent(), cipher, &blob, None, None).is_ok());
         assert!(expand(&other, cipher, &blob, None, None).is_err());
@@ -894,8 +759,6 @@ mod tests {
         assert!(expand(&other, cipher, &seeded, None, None).is_err());
     }
 
-    /// The cuts are a part of the plan: the same number of articles on
-    /// an extent of another size is another plan.
     #[test]
     fn a_plan_of_another_size_with_as_many_articles_is_refused() {
         let cipher = cipher_size(2 * MIB);
@@ -920,15 +783,12 @@ mod tests {
         let explicit = pack_explicit(&extent(), cipher, &random_plan(cipher, &["a.b"])).unwrap();
         for blob in [&seeded, &explicit] {
             assert!(expand(&extent(), cipher, blob, None, None).is_ok());
-            // Cut short anywhere, or with a byte too many.
             for len in 0..blob.len() {
                 assert!(expand(&extent(), cipher, &blob[..len], None, None).is_err());
             }
             let mut longer = blob.to_vec();
             longer.push(0);
             assert!(expand(&extent(), cipher, &longer, None, None).is_err());
-            // A changed byte anywhere: a seed that no longer derives what
-            // its digest says, another identifier, another payload hash.
             for at in 0..blob.len() {
                 let mut flipped = blob.to_vec();
                 flipped[at] ^= 1;
@@ -939,7 +799,6 @@ mod tests {
                 );
             }
         }
-        // An unknown form.
         let mut other = seeded.clone();
         other[0] = 9;
         assert!(expand(&extent(), cipher, &other, None, None).is_err());

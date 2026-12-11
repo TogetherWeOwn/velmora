@@ -5,23 +5,6 @@
 //! one. A proxy with a fixed address in between gives the provider one
 //! address to count.
 //!
-//! The order is fixed, and nothing of NNTP is sent before the last step:
-//!
-//! 1. `connect()` to the proxy in plain TCP.
-//! 2. The [`crate::socks5`] handshake: login, `CONNECT host:port` with
-//!    the provider's host name.
-//! 3. A TLS handshake with the provider on that connection, made in the
-//!    Worker ([`super::proxy_tls`]): the certificate is checked against
-//!    the provider's name and the public roots.
-//!
-//! Step 3 is not the runtime's TLS. The runtime checks a certificate
-//! against the name it dialled, here the proxy's, and the option that
-//! names another host for the check (`startTls` with
-//! `expectedServerHostname`) is not applied by the deployed runtime: a
-//! connection upgraded that way ends before the server's first byte. A
-//! direct connection keeps the runtime's TLS
-//! ([`super::worker_socket`]).
-//!
 //! The proxy relays ciphertext: it sees the provider's host name and
 //! port, and never the NNTP login or an article. There is no path from
 //! here to plaintext NNTP: a configuration without TLS is refused before
@@ -46,8 +29,6 @@ use crate::nntp::NntpConfig;
 use crate::socks5::{self, Progress, Socks5Proxy};
 use crate::transport::Transport;
 
-/// The runtime would not open the socket to the proxy. Class-only: the
-/// runtime's own message may name a host.
 fn open_failed() -> io::Error {
     socks5::proxy_failure(io::ErrorKind::ConnectionRefused, socks5::ERR_IO)
 }
@@ -65,10 +46,6 @@ fn set(object: &Object, key: &str, value: JsValue) -> io::Result<()> {
 /// An NNTP connection to a provider through a SOCKS5 proxy, under TLS
 /// made in the Worker. There is no plain stream to reach.
 pub struct WorkerProxiedTransport {
-    // Dropping the stream asks the runtime to close the connection: with
-    // the transport, or with a connect that failed, ran out of time or was
-    // dropped by its caller (`worker_stream`; a stalled write may keep the
-    // socket until the invocation ends, as for a direct socket).
     tls: TlsStream<WorkerStream>,
     timeout: Duration,
 }
@@ -112,8 +89,6 @@ impl WorkerProxiedTransport {
         set(&address, "port", JsValue::from_f64(f64::from(proxy.port)))?;
         let options = Object::new();
         set(&options, "allowHalfOpen", JsValue::FALSE)?;
-        // The runtime's socket carries the SOCKS5 handshake and then
-        // TLS records only.
         set(&options, "secureTransport", JsValue::from_str("off"))?;
         let raw = worker_sys::connect(address.into(), options.into()).map_err(|_| open_failed())?;
         let stream = WorkerStream::new(raw).map_err(|_| open_failed())?;

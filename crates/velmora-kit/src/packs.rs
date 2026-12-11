@@ -6,10 +6,6 @@ use std::io::{self, Read, Write};
 const MAX_RECORD: u64 = 64 * 1024 * 1024;
 const MAX_UNPACKED_PACK: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Verify exact names and stored bytes of all packs against an index that
-/// has already passed [`crate::read_index`]. Nothing is extracted, and
-/// auxiliary records remain opaque. Use the manifest to check outer file
-/// sizes and hashes separately.
 pub fn verify_packs<R: Read>(
     packs: impl IntoIterator<Item = R>,
     entries: &[Entry],

@@ -1,7 +1,3 @@
-//! Verify and release stages for an extent with parity articles: they
-//! are checked, counted, posted again and waited for like its data
-//! articles, and nothing is released without them.
-
 mod nntp_support;
 
 use nntp_support::*;
@@ -11,15 +7,11 @@ use velmora_bridge::parity::{self, ParityPlan};
 use velmora_bridge::verify::MISSING_BACKOFF_SECS;
 use velmora_bridge::*;
 
-/// Ten data articles, and so two parity articles.
 const TEN: usize = 6_500_000;
 const DATA: u32 = 10;
 const PARITY: u32 = 2;
 const ALL: u32 = DATA + PARITY;
-/// A propagation grace longer than all the waits for a missing article
-/// together: nothing is ever posted again.
 const LONG_GRACE_SECS: u32 = 86_400;
-/// `Lease::cursor` of the second backbone after a repost.
 const SECOND_REPOSTED: u32 = 15;
 
 fn retry_delay(outcome: &JobOutcome) -> u32 {
@@ -29,8 +21,6 @@ fn retry_delay(outcome: &JobOutcome) -> u32 {
     }
 }
 
-/// Two backbones that count, both needed for a release. The first one
-/// takes the posts; the second posts too when `second_posts`.
 async fn parity_rig(second_posts: bool) -> Rig {
     let spec = |backbone, post| Spec {
         backbone,
@@ -46,8 +36,6 @@ async fn parity_rig(second_posts: bool) -> Rig {
 }
 
 impl Rig {
-    /// Posts a ten-article extent with its parity: all of it is on the
-    /// first backbone, none of it on the second.
     async fn posted(&self, n: u8) -> (Seeded, ParityPlan) {
         let s = self.seed(n, &marked_plaintext(TEN)).await;
         let plan = self.post(&s).await;
@@ -59,7 +47,6 @@ impl Rig {
         (s, parity)
     }
 
-    /// What the stored addendum of the extent expands to.
     async fn parity_of(&self, s: &Seeded) -> ParityPlan {
         let stored = self.bridge.catalog.stored_plan(&s.extent).await.unwrap();
         stored
@@ -68,7 +55,6 @@ impl Rig {
             .expect("the extent has parity")
     }
 
-    /// Copies one article from the first server to the second.
     async fn propagate_one(&self, row: &ArticleRow) {
         let mut src = self.raw_client(0).await;
         let mut dst = self.raw_client(1).await;
@@ -79,8 +65,6 @@ impl Rig {
         dst.quit().await;
     }
 
-    /// Posts, copies every article to the second backbone, and verifies
-    /// both: the extent is at the release stage.
     async fn verified_on_two(&self, n: u8) -> (Seeded, ParityPlan) {
         let (s, parity) = self.posted(n).await;
         self.propagate(&s, 0, 1).await;
@@ -114,7 +98,6 @@ impl Rig {
     }
 }
 
-/// What a pass recorded: backbone, kind, result, articles found, total.
 fn summary(v: &VerificationRow) -> (&str, VerifyKind, VerifyResult, u32, u32) {
     (
         v.backbone.as_str(),
@@ -125,23 +108,15 @@ fn summary(v: &VerificationRow) -> (&str, VerifyKind, VerifyResult, u32, u32) {
     )
 }
 
-/// A backbone holds the extent only with every parity article: while the
-/// second one lacks one, verify does not pass it and a release goes back
-/// to verify. With the article there the extent is released, and the
-/// evidence counts the parity articles.
 #[tokio::test]
 async fn release_waits_for_every_parity_article_on_the_second_backbone() {
     let mut rig = parity_rig(false).await;
     rig.bridge.cfg.propagation_grace_secs = LONG_GRACE_SECS;
     let (s, parity) = rig.posted(1).await;
-    // Every data article and one parity article reach the second
-    // backbone.
     rig.propagate(&s, 0, 1).await;
     rig.propagate_one(&parity.articles[0]).await;
     let late = &parity.articles[1];
 
-    // The first backbone is read in full, parity included. The second
-    // lacks an article: no result yet, and no release.
     let wait = retry_delay(&rig.run(&s, OutboxStage::Verify).await);
     assert_eq!(wait, MISSING_BACKOFF_SECS[0]);
     assert_eq!(rig.outbox(&s).stage, OutboxStage::Verify);
@@ -159,8 +134,6 @@ async fn release_waits_for_every_parity_article_on_the_second_backbone() {
     assert_eq!(rows.len(), 2);
     assert_eq!(summary(&rows[1]), ("bb1", VerifyKind::Stat, ok, ALL, ALL));
 
-    // The article is gone from the second backbone again when the
-    // release asks: nothing is released and nothing recorded.
     rig.servers[1].hide(&late.message_id).await;
     rig.bridge.clock.advance_secs(1);
     assert_eq!(rig.run(&s, OutboxStage::Release).await, JobOutcome::Ack);
@@ -228,10 +201,6 @@ async fn verify_release_records_presence_of_every_parity_article() {
         .all(|entry| entry["total"] == ALL && entry["parity"] == PARITY));
 }
 
-/// A verify job that resumes at the second backbone asks the first one,
-/// read in full by an earlier job, with `STAT` before it releases. That
-/// question covers the parity articles: one gone since releases nothing,
-/// records nothing for that backbone, and starts verify again.
 #[tokio::test]
 async fn a_resumed_release_asks_the_earlier_backbone_for_its_parity() {
     let mut rig = parity_rig(false).await;
@@ -240,18 +209,13 @@ async fn a_resumed_release_asks_the_earlier_backbone_for_its_parity() {
     let (s, parity) = rig.posted(9).await;
     rig.propagate(&s, 0, 1).await;
     rig.propagate_one(&parity.articles[0]).await;
-    // The first job reads the first backbone in full and waits for the
-    // second, which lacks a parity article.
     let wait = retry_delay(&rig.run(&s, OutboxStage::Verify).await);
     assert_eq!(rig.rows(&s).len(), 1);
-    // The article reaches the second backbone; another parity article
-    // leaves the first.
     rig.propagate_one(&parity.articles[1]).await;
     rig.servers[0].hide(&parity.articles[0].message_id).await;
     rig.bridge.clock.advance_secs(wait);
     rig.bridge.nntp.slow(&rig.bridge.clock, 0);
     assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
-    // Presence only: the resumed job reads no article in full.
     let calls = rig.bridge.nntp.calls();
     assert!(calls.iter().any(|c| c.0 == "stat") && !calls.iter().any(|c| c.0 == "body"));
 
@@ -265,8 +229,6 @@ async fn a_resumed_release_asks_the_earlier_backbone_for_its_parity() {
     assert_eq!((outbox.stage, outbox.cursor), (OutboxStage::Verify, 0));
 }
 
-/// The evidence of an extent without parity is what it was: no entry
-/// has a parity count.
 #[tokio::test]
 async fn evidence_without_parity_has_no_parity_count() {
     let mut rig = parity_rig(false).await;
@@ -287,7 +249,6 @@ async fn evidence_without_parity_has_no_parity_count() {
     let evidence = evidence.as_array().unwrap();
     assert_eq!(evidence.len(), 3);
     for entry in evidence {
-        // The fields of an entry, as before (in the order of the map).
         let fields: Vec<&str> = entry
             .as_object()
             .unwrap()
@@ -309,10 +270,6 @@ async fn evidence_without_parity_has_no_parity_count() {
     }
 }
 
-/// Passes over the data articles alone, as a version from before parity
-/// records them, release nothing: the release finds no full check of the
-/// whole plan on record and sends the extent back to verify, which reads
-/// every article.
 #[tokio::test]
 async fn passes_without_the_parity_articles_release_nothing() {
     let rig = parity_rig(false).await;
@@ -341,10 +298,6 @@ async fn passes_without_the_parity_articles_release_nothing() {
     assert!(rig.released(&s));
 }
 
-/// The second backbone still lacks a parity article when the propagation
-/// grace is over: it is posted straight to that backbone's provider from
-/// the safety copy, under its stored message-id, and the next read
-/// passes. The minimum age counts from that post.
 #[tokio::test]
 async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
     let mut rig = parity_rig(true).await;
@@ -360,7 +313,6 @@ async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
         .unwrap()
         .plus_secs(rig.bridge.cfg.propagation_grace_secs);
 
-    // Until the grace is over the backbone is only read again.
     while rig.bridge.clock.now() < grace_ends {
         let wait = retry_delay(&rig.run(&s, OutboxStage::Verify).await);
         rig.bridge.clock.advance_secs(wait);
@@ -377,7 +329,6 @@ async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
         (outbox.stage, outbox.cursor),
         (OutboxStage::Verify, SECOND_REPOSTED)
     );
-    // Exactly the one article, with the shard the addendum describes.
     assert_eq!(rig.servers[1].posted_count().await, ALL as usize);
     assert_eq!(rig.servers[0].posted_count().await, ALL as usize);
     let mut client = rig.raw_client(1).await;
@@ -392,11 +343,9 @@ async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
     assert_eq!(sha256(&payload), lost.payload_sha256);
     {
         let entries = rig.bridge.catalog.entries.borrow();
-        // Stamped before the POST and again when it was accepted.
         let stamped = &entries[&s.extent].parity_reposted;
         assert!(!stamped.is_empty() && stamped.iter().all(|idx| *idx == lost.idx));
     }
-    // The addendum is the one that was stored: nothing was drawn again.
     assert_eq!(rig.parity_of(&s).await.rows, parity.rows);
     assert_eq!(rig.bridge.nntp.live(), 0);
 
@@ -412,7 +361,6 @@ async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
         (OutboxStage::Release, ready)
     );
 
-    // Not released before the minimum age after the repost is over.
     rig.bridge.clock.set(UnixMs(ready.0 - 1));
     rig.bridge
         .catalog
@@ -424,9 +372,6 @@ async fn a_missing_parity_article_is_posted_to_the_backbone_that_lacks_it() {
     assert!(rig.released(&s));
 }
 
-/// Parity articles that were never posted (a version from before parity
-/// posted the plan, data only) are found missing at verify and posted
-/// then, while the safety copy is held.
 #[tokio::test]
 async fn parity_that_was_never_posted_is_posted_at_verify() {
     let mut rig = parity_rig(true).await;
@@ -454,17 +399,12 @@ async fn parity_that_was_never_posted_is_posted_at_verify() {
     assert_eq!(summary(&rows[0]), ("bb0", VerifyKind::Body, ok, ALL, ALL));
 }
 
-/// A parity article whose payload is not the one the addendum describes
-/// is corrupt, like a data article: the backbone does not hold the
-/// extent.
 #[tokio::test]
 async fn a_corrupt_parity_article_is_recorded_as_corrupt() {
     let mut rig = parity_rig(false).await;
     rig.bridge.cfg.required_backbones = 1;
     rig.bridge.cfg.providers.truncate(1);
     let s = rig.seed(7, &marked_plaintext(TEN)).await;
-    // The provider holds another payload under the id of a parity
-    // article: the addendum is stored by a first job that cannot post.
     rig.server().set_posting_allowed(false).await;
     assert_ne!(rig.run_post(&s).await, JobOutcome::Ack);
     rig.server().set_posting_allowed(true).await;
@@ -495,9 +435,6 @@ async fn a_corrupt_parity_article_is_recorded_as_corrupt() {
     assert!(rig.safety_held(&s));
 }
 
-/// An addendum that cannot be read fails the verify job and the release
-/// job: no article is asked for, nothing is recorded, nothing released.
-/// So does a plan that has lost the addendum its row counts.
 #[tokio::test]
 async fn an_unreadable_addendum_fails_verify_and_release() {
     let damage: [fn(&mut Entry); 3] = [
@@ -508,7 +445,6 @@ async fn an_unreadable_addendum_fails_verify_and_release() {
     for (n, damage) in damage.into_iter().enumerate() {
         let rig = parity_rig(false).await;
 
-        // At verify.
         let (s, _) = rig.posted(10 + n as u8).await;
         rig.bridge.catalog.edit(&s.extent, damage);
         let connects = rig.bridge.nntp.connects();
@@ -520,7 +456,6 @@ async fn an_unreadable_addendum_fails_verify_and_release() {
         assert_eq!(rig.bridge.nntp.connects(), connects);
         assert!(rig.safety_held(&s));
 
-        // At release, with every pass on record.
         let rig = parity_rig(false).await;
         let (s, _) = rig.verified_on_two(20 + n as u8).await;
         rig.bridge.catalog.edit(&s.extent, damage);
@@ -535,7 +470,6 @@ async fn an_unreadable_addendum_fails_verify_and_release() {
     }
 }
 
-/// One provider: it posts, reads, and is all a release needs. No grace.
 async fn one_provider_rig() -> Rig {
     let mut rig = parity_rig(true).await;
     rig.bridge.cfg.propagation_grace_secs = 0;
@@ -544,8 +478,6 @@ async fn one_provider_rig() -> Rig {
     rig
 }
 
-/// A data article and a parity article are missing in the same pass:
-/// one repost sends both.
 #[tokio::test]
 async fn data_and_parity_missing_together_are_posted_together() {
     let rig = one_provider_rig().await;
@@ -571,10 +503,6 @@ async fn data_and_parity_missing_together_are_posted_together() {
     assert_eq!(summary(&rows[0]), ("bb0", VerifyKind::Body, ok, ALL, ALL));
 }
 
-/// The stored addendum describes other shards than the safety copy
-/// gives: no parity article is posted and the job fails as corrupt, but
-/// the data article that was missing in the same pass is posted first.
-/// Nothing is recorded and nothing released.
 #[tokio::test]
 async fn data_is_posted_again_before_an_addendum_of_other_shards_fails_the_job() {
     let rig = one_provider_rig().await;
@@ -587,8 +515,6 @@ async fn data_is_posted_again_before_an_addendum_of_other_shards_fails_the_job()
         .map(|(row, a)| (*row, a.payload_sha256))
         .collect();
     hashes[0].1[5] ^= 0x10;
-    // A new addendum has its own identifiers: the provider has none of
-    // its articles.
     rig.bridge.catalog.edit(&s.extent, |e| {
         let packed = e.packed.clone().unwrap();
         let other = parity::build(
@@ -609,7 +535,6 @@ async fn data_is_posted_again_before_an_addendum_of_other_shards_fails_the_job()
         let outbox = rig.outbox(&s);
         assert_eq!(outbox.stage, OutboxStage::Verify);
         assert_eq!(outbox.last_error, Some(FailClass::Corrupt));
-        // The data article is back, and no article was added.
         assert!(!rig.servers[0].is_hidden(&plan[3].message_id).await);
         assert_eq!(rig.servers[0].posted_count().await, ALL as usize);
         assert!(rig.rows(&s).is_empty());
@@ -618,9 +543,6 @@ async fn data_is_posted_again_before_an_addendum_of_other_shards_fails_the_job()
     }
 }
 
-/// A full read from before parity read the data articles only. It is
-/// not a full read of this plan: the backbone is read in full again,
-/// not asked with `STAT`.
 #[tokio::test]
 async fn a_full_read_of_the_data_alone_is_read_in_full_again() {
     let rig = parity_rig(false).await;
@@ -652,8 +574,6 @@ async fn a_full_read_of_the_data_alone_is_read_in_full_again() {
 }
 
 impl Rig {
-    /// The extent as a job left it that died between the release
-    /// decision and its last step.
     fn left_releasing(&self, s: &Seeded) {
         self.bridge.catalog.edit(&s.extent, |e| {
             e.job.extent.safety_state = SafetyState::Releasing;
@@ -662,12 +582,6 @@ impl Rig {
     }
 }
 
-/// A release left half-done by a version from before parity was decided
-/// on the data articles alone. The job that finds it does not finish
-/// it: the decision is withdrawn and taken again, on every article. The
-/// passes on record are of the data alone, so the extent goes back to
-/// verify with its safety copy held, and is released once every article
-/// was read.
 #[tokio::test]
 async fn a_release_left_half_done_without_the_parity_checks_is_not_finished() {
     let rig = parity_rig(false).await;
@@ -692,9 +606,6 @@ async fn a_release_left_half_done_without_the_parity_checks_is_not_finished() {
     assert!(rig.released(&s));
 }
 
-/// A release left half-done whose passes are gone (a replay put another
-/// addendum on the extent and dropped them): nothing on record speaks
-/// for the plan as it is, so nothing is released.
 #[tokio::test]
 async fn a_release_left_half_done_without_its_passes_is_not_finished() {
     let rig = parity_rig(false).await;
@@ -710,9 +621,6 @@ async fn a_release_left_half_done_without_its_passes_is_not_finished() {
     assert!(rig.safety_held(&s));
 }
 
-/// A release left half-done, and a parity article has gone from the
-/// second backbone since: the job asks for every article again, finds
-/// it missing and releases nothing.
 #[tokio::test]
 async fn a_release_left_half_done_asks_for_the_parity_articles_again() {
     let mut rig = parity_rig(false).await;
@@ -727,9 +635,6 @@ async fn a_release_left_half_done_asks_for_the_parity_articles_again() {
     assert!(rig.safety_held(&s));
 }
 
-/// A release left half-done on a sound decision is taken again and goes
-/// through: every backbone is asked for every article once more, and
-/// the evidence is that of the job that finished it.
 #[tokio::test]
 async fn a_release_left_half_done_is_decided_again_and_finished() {
     let rig = parity_rig(false).await;

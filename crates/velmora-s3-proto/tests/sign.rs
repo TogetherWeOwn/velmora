@@ -1,17 +1,10 @@
-//! The client-side signer against the published AWS examples and against
-//! this crate's own verifier.
-
 use sha2::{Digest, Sha256};
 use velmora_s3_proto::sign::{sign_request, SignedRequest, SigningKey, Unsigned, EMPTY_SHA256};
 use velmora_s3_proto::{verify, Authority, Credential, ErrorCode, Headers, Limits, Policy, Target};
 
-/// 2013-05-24T00:00:00Z, the time of the published examples.
 const NOW: i64 = 1_369_353_600;
 const HOST: &str = "store.example";
 
-/// The example credentials of the AWS SigV4 documentation ("Signature
-/// Calculations for the Authorization Header"): published test values,
-/// not credentials.
 const DOC_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const DOC_SECRET: &[u8] = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const DOC_HOST: &str = "examplebucket.s3.amazonaws.com";
@@ -71,7 +64,6 @@ fn sigv4_get_matches_aws_test_vector() {
 
 #[test]
 fn sigv4_list_query_is_canonical_and_sorted() {
-    // Given out of order: the signer sorts.
     let signed = sign_request(
         &doc_key(),
         DOC_HOST,
@@ -127,7 +119,6 @@ impl Authority for Auth {
     }
 }
 
-/// Runs a signed request through the server-side verifier.
 fn check(method: &str, signed: &SignedRequest) -> Result<(), ErrorCode> {
     let mut fields: Vec<(&str, &str)> = vec![("host", HOST)];
     fields.extend(signed.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -184,7 +175,6 @@ fn sigv4_signed_request_passes_own_verifier() {
     });
     assert_eq!(check("HEAD", &head), Ok(()));
 
-    // Query values with `/` are escaped the way the verifier reads them.
     let list = sign(&Unsigned {
         method: "GET",
         path: "/bucket",
@@ -201,8 +191,6 @@ fn sigv4_signed_request_passes_own_verifier() {
     assert_eq!(check("GET", &list), Ok(()));
 }
 
-/// The published "GET Bucket Lifecycle" example: a query key without a
-/// value is signed as `lifecycle=`.
 #[test]
 fn sigv4_empty_query_value_matches_aws_test_vector() {
     let signed = sign_request(
@@ -225,8 +213,6 @@ fn sigv4_empty_query_value_matches_aws_test_vector() {
     );
 }
 
-/// Unreserved characters are sent as they are, everything else escaped
-/// in upper-case hex.
 #[test]
 fn sigv4_query_escapes_all_but_unreserved() {
     let signed = sign(&Unsigned {
@@ -243,8 +229,6 @@ fn sigv4_query_escapes_all_but_unreserved() {
     assert_eq!(check("GET", &signed), Ok(()));
 }
 
-/// Every signed part is covered by the signature: a request changed
-/// after signing fails the verifier.
 #[test]
 fn a_changed_request_fails_the_verifier() {
     let mismatch = Err(ErrorCode::SignatureDoesNotMatch);
@@ -313,8 +297,6 @@ fn signs(request: &Unsigned<'_>) -> bool {
     sign_request(&test_key(&secret()), HOST, NOW, request).is_ok()
 }
 
-/// The signed path is the sent path: a path a URL parser would rewrite,
-/// or that needs an escape, is refused.
 #[test]
 fn a_path_that_a_client_would_rewrite_is_refused() {
     for path in [
@@ -357,8 +339,6 @@ fn a_path_that_a_client_would_rewrite_is_refused() {
     }
 }
 
-/// Only headers of the allow-list are signed, with values that are
-/// their own canonical form.
 #[test]
 fn only_allowed_headers_are_signed() {
     for name in [
@@ -406,7 +386,6 @@ fn only_allowed_headers_are_signed() {
             "{name:?}"
         );
     }
-    // The same header twice.
     let twice = [("content-md5", "a"), ("content-md5", "b")];
     assert!(!signs(&Unsigned {
         headers: &twice,
@@ -455,7 +434,6 @@ fn what_cannot_be_signed_unambiguously_is_refused() {
         assert!(!signs(&Unsigned { method, ..BASE }), "{method:?}");
     }
 
-    // The payload hash: 64 lower-case hex digits, nothing else.
     let upper = EMPTY_SHA256.to_uppercase();
     let not_hex = "g".repeat(64);
     let short = &EMPTY_SHA256[..63];
@@ -475,7 +453,6 @@ fn what_cannot_be_signed_unambiguously_is_refused() {
         );
     }
 
-    // A query key once, not empty, and no signing parameter.
     for query in [
         &[("prefix", "a/"), ("prefix", "b/")][..],
         &[("", "v")],
@@ -489,14 +466,12 @@ fn what_cannot_be_signed_unambiguously_is_refused() {
         ..BASE
     }));
 
-    // The host: a lower-case name, no port, nothing a URL parser changes.
     let secret = secret();
     let host_signs = |host: &str| sign_request(&test_key(&secret), host, NOW, &BASE).is_ok();
     for host in ["store.example", "a-1.b2.example", "localhost", "1.a2"] {
         assert!(host_signs(host), "{host}");
     }
     for host in [
-        // A last label that a URL parser reads as a number.
         "127.0.0.1",
         "127.1",
         "0x7f.1",
@@ -524,7 +499,6 @@ fn what_cannot_be_signed_unambiguously_is_refused() {
         assert!(!host_signs(host), "{host:?}");
     }
 
-    // The key and the region.
     let with = |access_key: &str, region: &str| {
         let key = SigningKey {
             access_key,
@@ -555,7 +529,6 @@ fn what_cannot_be_signed_unambiguously_is_refused() {
         assert!(!with("AKIDEXAMPLE", region), "{region:?}");
     }
 
-    // The time: seconds, of a year of four digits.
     let at = |unix_secs: i64| sign_request(&test_key(&secret), HOST, unix_secs, &BASE).is_ok();
     for ok in [0, NOW, 253_402_300_799] {
         assert!(at(ok), "{ok}");
@@ -617,14 +590,12 @@ fn e2_list_parses_keys_sizes_etags_and_truncation() {
 #[test]
 fn e2_list_reads_references_and_the_continuation_token() {
     use velmora_s3_proto::sign::parse_list;
-    // Character references, decimal and hex, and the five named ones.
     let page = parse_list(&list_of(&format!(
         "<Contents><Key>&#65;&#x42;&#x63;&amp;&lt;&gt;&quot;&apos;&#233;</Key><ETag>e</ETag><Size>1</Size></Contents>{END}"
     )))
     .unwrap();
     assert_eq!(page.objects[0].key, "ABc&<>\"'\u{e9}");
 
-    // A truncated page says where to go on: an object or the token.
     let token =
         "<IsTruncated>true</IsTruncated><NextContinuationToken>t&amp;1</NextContinuationToken>";
     let page = parse_list(&list_of(&format!(
@@ -637,12 +608,10 @@ fn e2_list_reads_references_and_the_continuation_token() {
     assert!(page.truncated && page.next_token.is_none());
     assert!(parse_list(&list_of("<IsTruncated>true</IsTruncated>")).is_err());
 
-    // Only an entry right under the root is an entry.
     let nested = format!("<Other>{ENTRY}<IsTruncated>true</IsTruncated></Other>{END}");
     let page = parse_list(&list_of(&nested)).unwrap();
     assert!(page.objects.is_empty() && !page.truncated);
 
-    // Eight levels are read, nine are not.
     let deep = |levels: usize| {
         list_of(&format!(
             "{}{}{END}",
@@ -653,7 +622,6 @@ fn e2_list_reads_references_and_the_continuation_token() {
     assert!(parse_list(&deep(8)).is_ok());
     assert!(parse_list(&deep(9)).is_err());
 
-    // The size bound: a body of the limit is read, one byte more is not.
     let mut body = list_of(&format!("{ENTRY}{END}"));
     let pad = velmora_s3_proto::sign::MAX_LIST_BYTES - body.len();
     body.extend(std::iter::repeat_n(b' ', pad));
@@ -662,8 +630,6 @@ fn e2_list_reads_references_and_the_continuation_token() {
     assert_eq!(parse_list(&body), Err(ErrorCode::InvalidRequest));
 }
 
-/// Never a shorter or another list: what a lenient parser would skip or
-/// guess is an error.
 #[test]
 fn e2_list_refuses_what_it_cannot_read_exactly() {
     use velmora_s3_proto::sign::parse_list;
@@ -671,12 +637,10 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
     assert!(parse_list(&list_of(&good)).is_ok());
     let entry = |fields: &str| format!("<Contents>{fields}</Contents>{END}");
     for inner in [
-        // An entry without one of its fields.
         entry("<ETag>e</ETag><Size>1</Size>"),
         entry("<Key>k</Key><Size>1</Size>"),
         entry("<Key>k</Key><ETag>e</ETag>"),
         "<Contents/>".to_owned() + END,
-        // An empty field, as text or as an empty element.
         entry("<Key></Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key/><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>k</Key><ETag></ETag><Size>1</Size>"),
@@ -684,28 +648,23 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
         entry("<Key>k</Key><ETag/><Size>1</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size></Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size/>"),
-        // A field given twice.
         entry("<Key>k</Key><Key>l</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><ETag>f</ETag><Size>1</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size>1</Size><Size>2</Size>"),
         format!("{ENTRY}{END}<IsTruncated>true</IsTruncated>"),
         format!("{ENTRY}<IsTruncated>true</IsTruncated>{END}"),
         format!("{ENTRY}{END}<NextContinuationToken>a</NextContinuationToken><NextContinuationToken>b</NextContinuationToken>"),
-        // Keys that the store says it encoded: none was asked for.
         format!("{ENTRY}{END}<EncodingType>url</EncodingType>"),
         format!("<EncodingType>url</EncodingType>{ENTRY}{END}"),
         format!("{ENTRY}{END}<EncodingType/>"),
-        // An element inside a field.
         entry("<Key>a<x>b</x>c</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>a<x/>c</Key><ETag>e</ETag><Size>1</Size>"),
         format!("{ENTRY}<IsTruncated>false<x/></IsTruncated>"),
-        // A size that is not digits only.
         entry("<Key>k</Key><ETag>e</ETag><Size>-1</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size>+5</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size> 5</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size>1e3</Size>"),
         entry("<Key>k</Key><ETag>e</ETag><Size>99999999999999999999</Size>"),
-        // References: a sign, a control character, an unknown name, a surrogate.
         entry("<Key>&#+65;</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>&#x+41;</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>a&#0;</Key><ETag>e</ETag><Size>1</Size>"),
@@ -714,20 +673,17 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
         entry("<Key>a&nbsp;b</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>a&#xD800;b</Key><ETag>e</ETag><Size>1</Size>"),
         entry("<Key>a&#;b</Key><ETag>e</ETag><Size>1</Size>"),
-        // No IsTruncated, or one that is not true or false.
         ENTRY.to_owned(),
         format!("{ENTRY}<IsTruncated>TRUE</IsTruncated>"),
         format!("{ENTRY}<IsTruncated></IsTruncated>"),
         format!("{ENTRY}<IsTruncated/>"),
         format!("{ENTRY}{END}<NextContinuationToken></NextContinuationToken>"),
         format!("{ENTRY}{END}<NextContinuationToken/>"),
-        // CDATA and a processing instruction.
         entry("<Key><![CDATA[k]]></Key><ETag>e</ETag><Size>1</Size>"),
         format!("<?pi x?>{good}"),
     ] {
         assert!(parse_list(&list_of(&inner)).is_err(), "{inner}");
     }
-    // Around the root: another root, a second root, text, a cut body, a DTD.
     let whole = String::from_utf8(list_of(&good)).unwrap();
     for body in [
         "<Error><Code>AccessDenied</Code></Error>".to_owned(),
@@ -750,19 +706,15 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
     ] {
         assert!(parse_list(body.as_bytes()).is_err(), "{body}");
     }
-    // White space and a declaration around the root are fine.
     assert!(parse_list(format!("<?xml version=\"1.0\"?>\n{whole}\n").as_bytes()).is_ok());
 }
 
-/// The set of characters that are neither refused in a path nor escaped
-/// in a query is exactly the unreserved set of SigV4.
 #[test]
 fn the_unreserved_set_is_exact() {
     for c in 0u8..=0x7f {
         let ch = c as char;
         let plain = ch.is_ascii_alphanumeric() || "-_.~".contains(ch);
         let path = format!("/bucket/a{ch}b");
-        // `/` only starts another segment.
         assert_eq!(
             signs(&Unsigned {
                 path: &path,
@@ -785,11 +737,9 @@ fn the_unreserved_set_is_exact() {
         };
         assert_eq!(signed.target, want, "query {c:#04x}");
     }
-    // Without a query the target is the path alone.
     assert_eq!(sign(&BASE).target, "/bucket/a");
 }
 
-/// A value this crate's own verifier would read as two merged values.
 #[test]
 fn a_comma_in_metadata_is_refused() {
     for (name, value, ok) in [
@@ -810,11 +760,9 @@ fn a_comma_in_metadata_is_refused() {
     }
 }
 
-/// A field is read at its own place only, whatever else an answer holds.
 #[test]
 fn e2_list_reads_a_field_only_at_its_place() {
     use velmora_s3_proto::sign::parse_list;
-    // The same names elsewhere are not the fields.
     let page = parse_list(&list_of(&format!(
         "<Other><NextContinuationToken>t</NextContinuationToken>\
          <EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>\
@@ -829,7 +777,6 @@ fn e2_list_reads_a_field_only_at_its_place() {
     assert_eq!((o.key.as_str(), o.size, o.etag.as_str()), ("k", 1, "e"));
     assert!(!page.truncated && page.next_token.is_none());
 
-    // Names with a prefix, a comment and a declaration where XML has them.
     let body = "<?xml version=\"1.0\"?><!-- a --><s:ListBucketResult xmlns:s=\"u\">\
          <!-- b --><s:Contents><s:Key>k&#32;1</s:Key><!-- c --><s:ETag>e</s:ETag>\
          <s:Size>1</s:Size></s:Contents><s:IsTruncated>false</s:IsTruncated>\
@@ -844,10 +791,8 @@ fn e2_list_reads_a_field_only_at_its_place() {
     };
     assert!(parse_list(&entry("a b")).is_ok());
     for key in [
-        // A comment or a declaration inside a field.
         "a<!-- x -->b",
         "a<?xml version=\"1.0\"?>b",
-        // A control character written as it is.
         "a\u{1}b",
         "a\tb",
         "a\nb",
@@ -857,7 +802,6 @@ fn e2_list_reads_a_field_only_at_its_place() {
         assert!(parse_list(&entry(key)).is_err(), "{key:?}");
     }
     for body in [
-        // A declaration after the root has opened, or after it.
         format!("<ListBucketResult><?xml version=\"1.0\"?>{ENTRY}{END}</ListBucketResult>"),
         format!("<ListBucketResult>{ENTRY}{END}</ListBucketResult><?xml version=\"1.0\"?>"),
         format!(

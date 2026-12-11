@@ -1,52 +1,16 @@
-//! Pin for the NZB prolog bound and the metadata-depth bound
-//! (`crates/velmora/src/nzb.rs`): `MAX_PROLOG_BYTES` (4096) and
-//! `MAX_METADATA_DEPTH` (64), including empty and skipped password elements.
-//!
-//! Contract under test:
-//!
-//! - The root element must end at or before byte 4096 of the stream. A
-//!   comment-padded prolog whose root opener ends exactly at 4096 parses;
-//!   one byte more is `Error::Bounds { bound: "XML prolog bytes",
-//!   limit: 4096 }`.
-//! - Metadata nesting of 64 elements inside `<head>` parses; 65 nested
-//!   elements are `Error::Bounds { bound: "metadata nesting depth",
-//!   limit: 64 }`.
-//! - A `DOCTYPE` is `Error::Malformed` containing
-//!   `"directives are not allowed"` (directives posture, never fetched).
-//!
-//! Sensitivity (what flips each test): raising `MAX_PROLOG_BYTES` turns the
-//! over-bound rejection into a parse success; lowering it turns the at-bound
-//! parse into a `Bounds` rejection. Raising `MAX_METADATA_DEPTH` turns the
-//! 65-deep rejection into a parse success; lowering it turns the 64-deep
-//! parse into a `Bounds` rejection. Relaxing the directive rejection turns
-//! the DOCTYPE test into a parse result instead of `Malformed`.
-//!
-//! All fixtures are built byte-for-byte in this file and parsed only through
-//! the public `nzb::{parse, MAX_PROLOG_BYTES, MAX_METADATA_DEPTH}` seam
-//! plus `Error` for variant matching.
-
 use velmora::error::Error;
 use velmora::nzb::{parse, MAX_METADATA_DEPTH, MAX_PROLOG_BYTES};
 
-/// Local literals: the bounds under test. Fixtures below are built from
-/// these, not from the crate constants, so a bound-value change fails the
-/// `bounds_are_pinned` assertion instead of silently following the code.
 const PROLOG_CAP: u64 = 4096;
 const DEPTH_CAP: usize = 64;
 
-/// Minimal valid file body appended after `<head>` / prolog fixtures.
 const FILE_BODY: &str = "<file poster=\"p\" date=\"1\" subject=\"s\"><segments>\
      <segment bytes=\"1\" number=\"1\">a@b</segment>\
      </segments></file>";
 
-/// Root opener used in the prolog fixtures; its length is part of the
-/// exact-bound arithmetic (`buffer_position` is measured at the end of it).
 const ROOT_OPEN: &str = "<nzb>";
 const ROOT_CLOSE: &str = "</nzb>";
 
-/// Builds `<comment><nzb>{FILE_BODY}</nzb>` where the comment is
-/// `<!--` + `fill` x `'X'` + `-->`. The root opener therefore ends at
-/// `fill + 12` (`fill + 7` comment bytes + 5 root bytes).
 fn doc_with_comment_fill(fill: usize) -> Vec<u8> {
     let mut doc = String::with_capacity(fill + 256);
     doc.push_str("<!--");
@@ -58,7 +22,6 @@ fn doc_with_comment_fill(fill: usize) -> Vec<u8> {
     doc.into_bytes()
 }
 
-/// `depth` nested `<m{i}>` elements around `x`, closed in reverse.
 fn nesting(depth: usize) -> String {
     let mut s = String::new();
     for i in 0..depth {
@@ -104,7 +67,6 @@ fn bounds_are_pinned() {
 
 #[test]
 fn prolog_over_bound_is_rejected_with_bounds() {
-    // fill + 12 = 4097: the root opener ends one byte past the cap.
     let fill = PROLOG_CAP as usize - 12 + 1;
     assert_eq!(fill + 12, 4097);
     let err = parse(&doc_with_comment_fill(fill)).unwrap_err();
@@ -113,8 +75,6 @@ fn prolog_over_bound_is_rejected_with_bounds() {
 
 #[test]
 fn prolog_at_bound_parses() {
-    // fill + 12 = 4096: the root opener ends exactly on the cap (`>` check,
-    // so equality passes) and the document parses.
     let fill = PROLOG_CAP as usize - 12;
     assert_eq!(fill + 12, 4096);
     let doc = parse(&doc_with_comment_fill(fill)).expect("at-bound prolog must parse");
@@ -138,8 +98,6 @@ fn metadata_64_deep_passes() {
 
 #[test]
 fn metadata_leaf_depth_is_independent_of_empty_spelling() {
-    // Put the leaf at depth 64 or 65, in ordinary metadata, at the
-    // password boundary, and inside a skipped password subtree.
     for password_depth in [None, Some(1), Some(2), Some(DEPTH_CAP), Some(DEPTH_CAP + 1)] {
         for leaf_depth in [DEPTH_CAP, DEPTH_CAP + 1] {
             for empty in [false, true] {

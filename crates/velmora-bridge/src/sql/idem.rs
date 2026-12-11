@@ -1,12 +1,3 @@
-//! Idempotency rows of capped opening calls ([`crate::idem`]).
-//!
-//! Every statement is a point lookup or write on the primary key, or a
-//! bounded range on `mgmt_idempotency_expires`.
-//!
-//! **One clock.** Every time this module writes or compares is the
-//! database's, read in the statement that uses it: the stamp of an apply,
-//! the expiry a lookup, a lost batch's re-read and a replacement test
-//! against, and the sweep's cutoff. The caller's clock decides nothing.
 //! On PostgreSQL it is `clock_timestamp()`, read when the statement runs,
 //! which is after the batch's W1 lock wait (taken before any statement).
 //! A comparison reads it in a scalar subquery: evaluated once, before the
@@ -47,7 +38,6 @@ const RESERVE: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, r
                        expires_at_ms = excluded.expires_at_ms \
                        WHERE mgmt_idempotency.expires_at_ms <= excluded.applied_at_ms";
 
-/// [`RESERVE`] on PostgreSQL.
 const RESERVE_PG: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, rid, \
                           answer_status, answer_body, applied_at_ms, expires_at_ms) \
                           SELECT ?1, ?2, ?3, ?4, ?5, n.at, n.at + ?6 FROM \
@@ -67,10 +57,6 @@ const RESERVE_PG: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint
 const GUARD_MINE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
                           (SELECT 1 FROM mgmt_idempotency WHERE scope_sha256 = ?1 AND rid = ?2)";
 
-/// Refuses the batch while a replay of the recovery records is under way
-/// (the condition of `guard_no_replay`), through its own constraint: the
-/// batch then fails as `CatalogueClosed`, which carries the reason past
-/// the rollback, so no later read can see the replay already ended.
 pub(super) const GUARD_OPEN: &str = "INSERT INTO tx_closed(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
            OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
@@ -93,10 +79,6 @@ const SWEEP: &str = "DELETE FROM mgmt_idempotency WHERE scope_sha256 IN \
                       WHERE expires_at_ms <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) \
                       ORDER BY expires_at_ms LIMIT ?1)";
 
-/// [`SWEEP`] that skips rows another transaction holds with a row lock,
-/// so it never waits on an apply or another sweep for a row. Like every
-/// catalogue write it still takes the W1 advisory lock first, so it can
-/// queue behind another write batch.
 const SWEEP_PG: &str = "DELETE FROM mgmt_idempotency WHERE scope_sha256 IN \
                         (SELECT scope_sha256 FROM mgmt_idempotency \
                          WHERE expires_at_ms <= (SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS bigint)) \
@@ -142,8 +124,6 @@ pub(super) async fn create_once<S: Sql>(
     let scope = once.scope.hex();
     let rid = once.rid.hex();
     let mut stmts = Vec::with_capacity(3 + effect.0.len());
-    // Every create, whatever its effect, is refused while a replay of the
-    // recovery records is under way.
     stmts.push((GUARD_OPEN, Vec::new()));
     stmts.push((
         c.sql.dialect().pick(RESERVE, RESERVE_PG),
@@ -158,10 +138,6 @@ pub(super) async fn create_once<S: Sql>(
     ));
     stmts.push((GUARD_MINE, vec![text(&scope), text(&rid)]));
     stmts.extend(effect.0);
-    // A lost batch that finds no row was refused by its effect, unless the
-    // row that beat it expired (or was swept) in between. Running the same
-    // batch once more tells the two apart: it applies over the expired row,
-    // or its effect refuses it again. At most one more run, never a loop.
     if let Some(outcome) = run_once(c, once, stmts.clone()).await? {
         return Ok(outcome);
     }
@@ -170,16 +146,12 @@ pub(super) async fn create_once<S: Sql>(
         .unwrap_or(OnceOutcome::Refused))
 }
 
-/// One run of the batch: its outcome, or `None` when it lost a guard and
-/// the re-read finds no live row.
 async fn run_once<S: Sql>(
     c: &SqlCatalog<S>,
     once: &Once,
     stmts: Vec<(&'static str, Vec<SqlValue>)>,
 ) -> Result<Option<OnceOutcome>> {
     match c.sql.batch(stmts).await {
-        // The answer goes out at the commit. The sweep is the caller's,
-        // after the answer (`Catalog::idem_sweep`).
         Ok(_) => Ok(Some(OnceOutcome::Applied)),
         Err(BridgeError::CatalogueClosed) => Ok(Some(OnceOutcome::Closed)),
         Err(BridgeError::GuardFailed) => Ok(match find_with(c, &once.scope, true).await? {
@@ -193,9 +165,6 @@ async fn run_once<S: Sql>(
     }
 }
 
-/// The statements of [`crate::Catalog::create_bucket`], guarded so that a
-/// taken name refuses the batch instead of changing nothing: the insert
-/// must have inserted this very row.
 pub(super) fn bucket_effect<S: Sql>(c: &SqlCatalog<S>, b: &Bucket) -> Effect {
     let inserted = match c.sql.dialect() {
         crate::ports::Dialect::Sqlite => (GUARD_INSERTED, Vec::new()),
@@ -239,8 +208,6 @@ mod tests {
     use crate::types::{BucketId, UnixMs};
 
     fn two_buckets(seed: u8) -> Effect {
-        // A generic effect of several statements, none of them the
-        // replay guard: two buckets, each with its own guard.
         let mut stmts = Vec::new();
         for i in 0..2u8 {
             let b = Bucket {
@@ -305,7 +272,6 @@ mod tests {
         assert_eq!(generic_buckets(&c).await, 0);
         assert_eq!(idem_find(&c, &once(1).scope).await.unwrap(), None);
 
-        // The replay ends: the same effect applies, whole.
         c.sql
             .fixture_exec(
                 "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1",
@@ -321,7 +287,6 @@ mod tests {
         assert!(c.idem_find(&once(1).scope).await.unwrap().is_some());
     }
 
-    /// Rows enough that a sequential scan is not simply cheaper.
     async fn filled(db: &TestSql) {
         for i in 0..200i64 {
             db.fixture_exec(
@@ -385,7 +350,6 @@ mod tests {
                 plan.iter().any(|l| l.contains("mgmt_idempotency_expires")),
                 "{plan:?}"
             );
-            // A range the index bounds, not a filter over the whole index.
             assert!(
                 plan.iter()
                     .any(|l| l.contains("Index Cond: (expires_at_ms <=")),

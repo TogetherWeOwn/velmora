@@ -1,6 +1,3 @@
-//! NNTP client tests over a scripted in-memory transport, plus a live
-//! loopback test of the native TCP transport.
-
 use std::collections::VecDeque;
 use std::io;
 
@@ -8,8 +5,6 @@ use velmora::error::Error;
 use velmora::nntp::{NntpClient, NntpConfig};
 use velmora::transport::Transport;
 
-/// Scripted transport: reads come from `to_client`, writes are asserted
-/// against `expect_writes` in order.
 struct Script {
     to_client: VecDeque<u8>,
     expect_writes: VecDeque<Vec<u8>>,
@@ -104,8 +99,6 @@ async fn auth_failure_surfaces_481() {
 
 #[tokio::test]
 async fn auth_exchange_replies_never_retain_server_text() {
-    // Unmodelled AUTHINFO PASS replies (here 504) must drop their text at
-    // construction: neither Display nor Debug may echo it.
     let script = Script::new(
         "200 ready\r\n500 no\r\n381 more\r\n504 weird s3cret-provider-password\r\n",
         &[
@@ -135,9 +128,6 @@ async fn auth_exchange_replies_never_retain_server_text() {
 
 #[tokio::test]
 async fn article_480_is_auth_failed_482_is_not() {
-    // 480 on a non-auth command = session no longer authenticated (the
-    // stale-credential signal); 482 there is out-of-sequence and must
-    // stay a generic protocol error.
     let script = Script::new(
         "200 ready\r\n500 no\r\n281 ok\r\n480 authentication required\r\n",
         &[
@@ -183,7 +173,6 @@ async fn greeting_502_is_no_permission() {
 
 #[tokio::test]
 async fn article_stat_body_and_group() {
-    // Server answers 281 to AUTHINFO USER directly (no password round-trip).
     let script = Script::new(
         "200 ready\r\n500 no\r\n281 ok\r\n\
          223 42 <a@x> article follows\r\n\
@@ -209,7 +198,6 @@ async fn article_stat_body_and_group() {
 
     let mut article = Vec::new();
     client.article_to("a@x", &mut article).await.unwrap();
-    // Dot-unstuffing: "..stuffed" arrives as ".stuffed".
     assert_eq!(
         article,
         b"From: p@example.com\r\nSubject: t\r\n\r\nbody line 1\r\n.stuffed dots\r\n"
@@ -225,7 +213,6 @@ async fn article_stat_body_and_group() {
 }
 
 fn config_auth_user_only() -> NntpConfig {
-    // Server answers 281 to AUTHINFO USER directly (no password needed).
     NntpConfig {
         host: "nntp.example.com".into(),
         tls: false,
@@ -256,9 +243,6 @@ async fn article_430_is_not_found() {
 
 #[tokio::test]
 async fn auth_required_480_surfaces_auth_failed() {
-    // RFC 4643 s2.3.1: 480 means authentication is required. The client
-    // must surface it as an auth error (same class as 481/482), so the
-    // synthetic harness can exercise the 480 path real providers send.
     let script = Script::new(
         "200 ready\r\n500 no\r\n281 ok\r\n480 authentication required\r\n",
         &[
@@ -308,10 +292,6 @@ async fn max_pipelined_zero_is_rejected() {
     assert!(err.to_string().contains("max_pipelined"));
 }
 
-/// Live loopback: the native TCP transport against a scripted fake server.
-/// TLS-integration proof: requires the `native-tls` transport, so it runs
-/// only in the default-feature lane. The transport-free lane
-/// (`--no-default-features`) still runs every scripted test above.
 #[cfg(all(feature = "native-tls", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn native_transport_against_loopback_server() {
@@ -322,15 +302,12 @@ async fn native_transport_against_loopback_server() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         sock.write_all(b"200 fake ready\r\n").await.unwrap();
         let mut buf = [0u8; 1024];
-        // MODE READER
         let n = sock.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"MODE READER\r\n");
         sock.write_all(b"500 unknown\r\n").await.unwrap();
-        // AUTHINFO USER
         let n = sock.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"AUTHINFO USER user\r\n");
         sock.write_all(b"281 ok\r\n").await.unwrap();
-        // STAT
         let n = sock.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"STAT <a@x>\r\n");
         sock.write_all(b"223 7 <a@x>\r\n").await.unwrap();

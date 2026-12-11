@@ -25,10 +25,6 @@ pub(super) fn before_catalogue(error: tokio_postgres::Error) -> BridgeError {
 /// `statement failed`, not a refusal.
 pub(super) const SINGLE_SYNC_58000_BEFORE_FORWARD: bool = false;
 
-/// SQLSTATEs a catalogue or prelude statement itself raises, by the C1
-/// classification table. Any other code inside a single-Sync transaction
-/// (a connection class, an internal error, a proxy's code) is `statement
-/// failed`, whatever `classify` would say.
 pub(super) fn server_statement_code(code: &str) -> bool {
     code.starts_with("23")
         || code.starts_with("22")
@@ -43,8 +39,6 @@ pub(super) fn shape() -> BridgeError {
     BridgeError::Sql("pg: unexpected result shape".into())
 }
 
-/// Ignore server message, detail, hint, SQL and bound values. They can
-/// contain credentials or catalogue data.
 pub(super) fn from_driver(error: tokio_postgres::Error) -> BridgeError {
     error.as_db_error().map_or_else(statement_failed, |db| {
         classify(db.code().code(), db.constraint())
@@ -62,8 +56,6 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
     }
 }
 
-/// A guard is only a refusal if observed in the ordered write transaction,
-/// not at startup, while finishing, or on a lock-free query.
 pub(super) fn without_guard(error: BridgeError) -> BridgeError {
     match error {
         BridgeError::GuardFailed | BridgeError::CatalogueClosed => statement_failed(),

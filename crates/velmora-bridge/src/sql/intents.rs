@@ -1,19 +1,3 @@
-//! Write intents: the slices of a multi-extent write, recorded before
-//! they are stored (migration 0011).
-//!
-//! All rows of one `write_id` change state together, in one statement:
-//!
-//! ```text
-//! open ──publish──▶ (deleted with the batch that publishes)
-//! open ──request gave up──▶ abandoned
-//! open (old) / abandoned ──fence──▶ sweeping ──▶ (deleted) | kept
-//! ```
-//!
-//! The publish batch commits only while every row is still `open`, and
-//! the fence commits only while the write has no generation and no
-//! extent row. So exactly one of the two wins: a fenced write is never
-//! published, and a published write is never fenced.
-
 use super::objects::{ms, text, Cols};
 use super::replay::guard_no_replay;
 use super::SqlCatalog;
@@ -30,8 +14,6 @@ fn count(n: usize) -> Result<SqlValue> {
         .map_err(|_| BridgeError::Invalid("slice count exceeds the catalogue range"))
 }
 
-/// Fails the batch unless the write has exactly `slices` rows, all of
-/// them `open`, and (with `generation`) all under that generation id.
 fn guard_open(
     dialect: Dialect,
     write: &WriteId,
@@ -48,17 +30,10 @@ fn guard_open(
     ))
 }
 
-/// Fails the batch when the write has a generation row or an extent row:
-/// it was published.
 fn guard_unpublished(write: &WriteId) -> Stmt {
     (GUARD_UNPUBLISHED, vec![text(write.as_str())])
 }
 
-/// Fails the batch when the stamp counter is below `seen`, the value
-/// the caller found level with the stamp objects in `SAFETY`: the
-/// catalogue was restored to an earlier point since that check. `None`
-/// = the check found no stamp object at all, and there is nothing to
-/// be behind.
 pub(super) fn guard_stamp(dialect: Dialect, seen: Option<u64>) -> Result<Stmt> {
     let seen = match seen {
         None => SqlValue::Null,
@@ -79,9 +54,6 @@ pub(super) async fn open_intents<S: Sql>(
     if extents.is_empty() {
         return Err(BridgeError::Invalid("a write has at least one slice"));
     }
-    // No intent is created under a replay: the replay removed the rows
-    // when it started (all but `kept` rows of records it does not read)
-    // and must find no other row when it ends.
     let mut stmts: Vec<Stmt> = Vec::with_capacity(1 + extents.len());
     stmts.push(guard_no_replay());
     for e in extents {
@@ -118,10 +90,6 @@ pub(super) async fn intents_generation<S: Sql>(
     }
 }
 
-/// The statements a publish batch of the write carries, after its
-/// extent inserts: every intent is still `open` under the generation
-/// being published and names an extent this batch inserted; then the
-/// intents go. An extent row and its intent never exist together.
 pub(super) fn publish_intents(
     dialect: Dialect,
     write: &WriteId,
@@ -142,10 +110,6 @@ pub(super) fn publish_intents(
     ])
 }
 
-/// The guard a batch that stores a sliced part carries before its
-/// extent inserts: the write has exactly `slices` rows, all `open` and
-/// none under a generation. A part is not a generation: its extents are
-/// staged, and no recovery record names them before Complete.
 pub(super) fn part_intents_open(
     dialect: Dialect,
     write: &WriteId,
@@ -157,9 +121,6 @@ pub(super) fn part_intents_open(
     ])
 }
 
-/// The statements that batch carries after its extent inserts: every
-/// intent names a staged extent the batch inserted; then the intents go.
-/// An extent row and its intent never exist together.
 pub(super) fn part_intents_close(write: &WriteId, slices: usize) -> Result<[Stmt; 2]> {
     Ok([
         (
@@ -192,7 +153,6 @@ pub(super) async fn due_intents<S: Sql>(
         .collect()
 }
 
-/// The rows of a fenced write.
 async fn fenced<S: Sql>(
     c: &SqlCatalog<S>,
     write: &WriteId,
@@ -236,10 +196,6 @@ pub(super) async fn fence_intents<S: Sql>(
     }
 }
 
-/// After a refused fence: when the write has catalogue rows it was
-/// published, and only its intents are in the way. They are deleted and
-/// counted in a batch that decides the condition again and fails when
-/// it does not hold.
 async fn published_intents<S: Sql>(c: &SqlCatalog<S>, write: &WriteId) -> Result<IntentFence> {
     let stmts = vec![
         guard_no_replay(),
@@ -279,7 +235,6 @@ pub(super) async fn hold_intent_fence<S: Sql>(
 }
 
 pub(super) async fn keep_intents<S: Sql>(c: &SqlCatalog<S>, write: &WriteId) -> Result<()> {
-    // Counted once: a second call finds no `sweeping` row.
     let stmts = vec![
         (
             c.sql

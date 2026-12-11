@@ -1,107 +1,3 @@
-//! Provider connection permits held in memory by a gate.
-//!
-//! The catalogue's permits ([`crate::sql`], table `provider_permits`) cost
-//! database rows for every connection a job opens. A gate hands out the
-//! same permits from memory: a long-lived object (a Durable Object on
-//! Workers), asked over a request, with nothing written when a permit is
-//! taken, renewed or given back.
-//!
-//! There is a gate per provider account, or per pool of accounts that
-//! share a limit: what a limit covers is the smallest unit one gate can
-//! keep it for. One object answers its requests in turn, so an account
-//! busier than one object can serve is divided over several gates
-//! ([`GateProvider::part`]): each takes the slots `n` with
-//! `n % shards == shard` and the matching part of every limit, and the
-//! parts add up to the account. A gate is named
-//! `permits:<unit>:<shard>` ([`gate_name`]).
-//!
-//! A permit is a limit on connections and source addresses, not a
-//! correctness fence. What a job may write is still decided by the lease
-//! token of its outbox row and by nothing in here.
-//!
-//! # The same rules as the catalogue
-//!
-//! [`Core`] keeps numbered slots per provider and applies the rules of
-//! the SQL statements one for one: `max_conns`, the slot kept back for
-//! reads, the limit a pool of accounts shares, `max_ips` and the address
-//! kept back for reads, a lifetime per class, a token per acquisition
-//! that renew and release must name.
-//!
-//! # Sessions
-//!
-//! A holder talks to a gate over a **session**: a connection the object
-//! keeps open without staying in memory (a hibernatable WebSocket on
-//! Workers). The first request opens it, what follows are messages on
-//! it, and its end, however it comes, frees its slots at once. The
-//! slots of a session are kept with its connection ([`SessionState`]),
-//! not in storage: the host hands them back when the object comes into
-//! memory again ([`Gate::resume`]), so a pause between two messages
-//! costs nothing and loses nothing.
-//!
-//! # Losing the memory
-//!
-//! What a pause does not lose, a deploy may: new code can cut every
-//! session, and the object then starts with no slots while holders of
-//! the old ones may still have connections open. Three things make that
-//! safe:
-//!
-//! - **Tokens never repeat.** They start from the time of the start, so
-//!   a holder from before cannot renew or free a slot handed out after.
-//!   Its next renewal is refused and it drops its socket.
-//! - **A horizon is stored before any slot is promised**: one small
-//!   record ([`GateRecord`]) with the latest time a job's slot and a
-//!   read's slot may still be held. It moves in steps of
-//!   [`HORIZON_STEP_MS`], so it is written once per step under load and
-//!   never otherwise.
-//! - **The first start of new code inside the horizon waits it out.**
-//!   The record names the code that last ran (`boot`). A start under
-//!   another name that finds no session, inside the horizon, counts the
-//!   places of each class as taken for one lifetime of the class (no
-//!   old slot was renewed since), and stores that wait with the new
-//!   name. Reads have short slots: after their wait, a read may use
-//!   what jobs could never hold (the slot and the address kept back
-//!   for reads) while the jobs' wait still runs. Every first start of
-//!   new code also forgets which slot rows the gate had seized and
-//!   asks the catalogue again: two writes per deploy, and one more
-//!   for every further account or pool the gate serves.
-//!
-//! A start of the same code waits for nothing: its sessions are its
-//! slots. What that leaves open is a reset that cuts sessions without a
-//! deploy (the object crashed, its machine was lost) while their
-//! holders live on: until such a holder's next renewal is refused (one
-//! renewal interval) the gate may hand its place out again, and the
-//! provider refuses a connection over its limit. Closing that needs a
-//! write at the start and at the end of every busy period, which is
-//! the cost this design removes.
-//!
-//! # Old and new side by side
-//!
-//! During a rollout some Workers still take permits from the catalogue
-//! while others ask the gate. Both together must stay under the limits,
-//! so the catalogue's slot rows stay the one arbiter of who owns a
-//! connection:
-//!
-//! - The gate **seizes** the free slot rows of a provider: it takes them
-//!   as an ordinary holder named after itself ([`gate_holder`]) with an
-//!   expiry far in the future. A catalogue caller cannot take a seized
-//!   row, and the gate cannot seize a row a catalogue caller holds.
-//! - The gate hands out nothing on a provider until it owns **every**
-//!   row of it and of every account that shares its pool. Until then the
-//!   catalogue callers drain: they finish or expire, and find fewer and
-//!   fewer free rows.
-//! - Going back, the catalogue side asks the gate to **retire**. The
-//!   gate stops handing out, waits for its own slots to end, and only
-//!   then frees the rows.
-//!
-//! So at every moment each connection of an account is owned by exactly
-//! one side. The seizure is written once, not per permit.
-//!
-//! The same holds between gates. A gate seizes only the rows of its own
-//! part and hands out a slot only while its row is its own, so Workers
-//! that divide an account differently (a rollout that changes the
-//! number of gates) still cannot hold one connection twice. The shares
-//! of `max_ips` and of a pool are tied to slots for the same reason.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -113,51 +9,33 @@ use serde::{Deserialize, Serialize};
 use crate::ports::{Permit, PermitClass, Sql, SqlValue, PERMIT_SECS, READ_PERMIT_SECS};
 use crate::types::{BridgeError, ProviderConfig, Result, UnixMs};
 
-/// Prefix of the holder a gate writes on the slot rows it seizes.
 pub const GATE_HOLDER_PREFIX: &str = "do-gate:";
 
-/// The holder name of the gate `name` on seized slot rows.
 pub fn gate_holder(name: &str) -> String {
     format!("{GATE_HOLDER_PREFIX}{name}")
 }
 
-/// Prefix of the holder name of a retired gate on the rows it no longer
-/// hands out but that are not free yet: the gates of one account (or
-/// pool) free their rows together, once every one of them is done.
 pub const GATE_IDLE_PREFIX: &str = "do-gate-idle:";
 
-/// The holder name of the retired gate `name` on its slot rows.
 pub fn gate_idle_holder(name: &str) -> String {
     format!("{GATE_IDLE_PREFIX}{name}")
 }
 
-/// `name` without its shard: what the gates of one account or pool
-/// have in common, with the colon that ends it.
 fn unit_prefix(name: &str) -> &str {
     name.rfind(':').map_or(name, |at| &name[..=at])
 }
 
-/// Expiry of a seized slot row: 2100-01-01. Only the gate frees it.
 pub const SEIZED_UNTIL_MS: i64 = 4_102_444_800_000;
 
-/// How far past the expiry it needs the stored horizon is moved. One
-/// write per step while slots of a class are in use.
 pub const HORIZON_STEP_MS: i64 = 600_000;
 
-/// The most a session's slots may take once written down for the host
-/// ([`SessionState`]). A Durable Object keeps 16,384 bytes per socket.
+/// A Durable Object keeps 16,384 bytes per socket.
 pub const SESSION_STATE_MAX: usize = 12_000;
 
-/// A session without a live slot that has not asked for this long is
-/// closed by the host: when it next opens a session or is swept. Its
-/// holder would have closed it at its next question.
 pub const SESSION_IDLE_MS: i64 = 30_000;
 
-/// Margin for the difference between the clocks of two machines the
-/// object ran on, added to every wait after a start.
 pub const SKEW_MS: i64 = 5_000;
 
-/// The least time between two attempts to seize one provider's rows.
 pub const SEIZE_EVERY_MS: i64 = 2_000;
 
 const fn ttl_ms(background: bool) -> i64 {
@@ -171,12 +49,6 @@ fn reserve(max: u32) -> u32 {
     u32::from(max >= 2)
 }
 
-// ---------------------------------------------------------------------------
-// Wire types
-// ---------------------------------------------------------------------------
-
-/// The limits of one provider account, as the caller's configuration
-/// has them. No host and no credentials cross to the gate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateProvider {
     pub id: String,
@@ -187,8 +59,6 @@ pub struct GateProvider {
     pub pool: Option<String>,
     #[serde(default)]
     pub pool_max_conns: Option<u32>,
-    /// The gate asked serves the slots `n` of this account with
-    /// `n % shards == shard`, and that part of every limit.
     #[serde(default)]
     pub shard: u32,
     #[serde(default = "one_shard")]
@@ -214,18 +84,15 @@ impl From<&ProviderConfig> for GateProvider {
 }
 
 impl GateProvider {
-    /// As [`ProviderConfig::background_conns`].
     pub fn background_conns(&self) -> u32 {
         let reserve = self.max_conns >= 2 && self.max_ips != Some(1);
         self.max_conns - u32::from(reserve)
     }
 
-    /// As [`ProviderConfig::background_ips`].
     pub fn background_ips(&self) -> Option<u32> {
         self.max_ips.map(|max| max - u32::from(max >= 2))
     }
 
-    /// The pool whose limit applies, and that limit.
     fn pool_limit(&self) -> Option<(&str, u32)> {
         match (&self.pool, self.pool_max_conns) {
             (Some(pool), Some(max)) => Some((pool.as_str(), max)),
@@ -233,7 +100,6 @@ impl GateProvider {
         }
     }
 
-    /// This account as the gate of `shard` out of `shards` serves it.
     pub fn part(&self, shard: u32, shards: u32) -> GateProvider {
         GateProvider {
             shard,
@@ -246,12 +112,10 @@ impl GateProvider {
         self.shards <= 1
     }
 
-    /// Whether slot `n` belongs to this part.
     fn has(&self, n: u32) -> bool {
         self.whole() || n % self.shards == self.shard
     }
 
-    /// The slots of this part, lowest first.
     fn slots(&self) -> impl DoubleEndedIterator<Item = u32> + '_ {
         (0..self.max_conns).filter(|n| self.has(*n))
     }
@@ -261,8 +125,6 @@ impl GateProvider {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
-    /// The name of this part in a gate's record: the id of the account
-    /// when the gate serves all of it.
     fn part_name(&self) -> String {
         match self.whole() {
             true => self.id.clone(),
@@ -270,15 +132,6 @@ impl GateProvider {
         }
     }
 
-    /// The addresses of this part: all it may use, and those of them
-    /// jobs may use.
-    ///
-    /// A gate that serves the whole account has `max_ips` and
-    /// [`Self::background_ips`]. Between parts, each of the account's
-    /// top `max_ips` slots carries one address and the highest of them
-    /// carries the one kept back for reads, so the parts of an account
-    /// add up to its limit however the slots are divided: a slot is in
-    /// one part only.
     fn ip_limits(&self) -> Option<(u32, u32)> {
         let max = self.max_ips?;
         let jobs = self.background_ips().unwrap_or(max);
@@ -291,9 +144,6 @@ impl GateProvider {
         Some((self.count(low..self.max_conns), self.count(low..low + jobs)))
     }
 
-    /// The pool's connections of this part: all, and those for jobs.
-    /// Between parts they are carried by the top slots of the pool's
-    /// accounts in the order of their ids, as in [`Self::ip_limits`].
     fn pool_limits(&self, peers: &[GateProvider]) -> Option<(&str, u32, u32)> {
         let (pool, max) = self.pool_limit()?;
         let jobs = max - reserve(max);
@@ -325,7 +175,6 @@ impl GateProvider {
     }
 }
 
-/// A held slot as it crosses the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatePermit {
     pub provider: String,
@@ -343,11 +192,8 @@ impl From<&Permit> for GatePermit {
     }
 }
 
-/// One question to a gate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateOp {
-    /// One slot on `provider` for `holder`. `peers`: the other accounts
-    /// of its pool.
     Acquire {
         provider: GateProvider,
         peers: Vec<GateProvider>,
@@ -360,39 +206,27 @@ pub enum GateOp {
     Release {
         permits: Vec<GatePermit>,
     },
-    /// What is held, per provider.
     Load,
-    /// The gate is in charge of `providers`: seize what is free.
     Activate {
         providers: Vec<GateProvider>,
     },
-    /// The catalogue is in charge again: hand out nothing more and free
-    /// the seized rows once nothing is held.
     Retire,
 }
 
-/// The answer to the [`GateOp`] at the same place of the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateAnswer {
     Acquired(Option<GatePermit>),
     Renewed(Vec<bool>),
     Released,
     Load(Vec<GateLoad>),
-    /// `true`: every listed provider is the gate's.
     Activated(bool),
-    /// `true`: the seized rows are free again.
     Retired(bool),
 }
 
-/// Several questions to one gate in one request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateRequest {
-    /// Chosen by the caller and repeated in the reply: on a session a
-    /// caller that gave up on a request tells its late reply from the
-    /// reply to the next one.
     #[serde(default)]
     pub id: u64,
-    /// The gate's name. The object learns it from its callers.
     pub gate: String,
     pub ops: Vec<GateOp>,
 }
@@ -402,26 +236,15 @@ pub struct GateReply {
     #[serde(default)]
     pub id: u64,
     pub answers: Vec<GateAnswer>,
-    /// What the gate holds after this request: callers order providers
-    /// by it without a request of its own.
     #[serde(default)]
     pub load: Vec<GateLoad>,
-    /// A slot was refused because the gate is not in charge of the
-    /// account (the slot rows are not all its own, or it is retired):
-    /// the rollout step is due ([`PermitGate::sweep`]).
     #[serde(default)]
     pub unowned: bool,
-    /// The gate could not answer this request (its storage or the
-    /// catalogue failed). No slot it asked for was handed out; what
-    /// it gave back before the failure is given back, and a renewal
-    /// before it stands. The session is open and nothing else that is
-    /// held on it has changed: the caller may ask again.
     #[serde(default)]
     pub failed: bool,
 }
 
 impl GateReply {
-    /// The reply to a request the gate could not answer.
     pub fn failed(id: u64) -> Self {
         GateReply {
             id,
@@ -433,22 +256,15 @@ impl GateReply {
     }
 }
 
-/// What a gate holds on one provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateLoad {
     pub provider: String,
     pub held: u32,
     pub holders: u32,
     pub background_holders: u32,
-    /// Slots handed out since the object started.
     pub uses: u64,
 }
 
-// ---------------------------------------------------------------------------
-// The slots in memory
-// ---------------------------------------------------------------------------
-
-/// One slot in use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
     provider: String,
@@ -458,12 +274,10 @@ pub struct Held {
     background: bool,
     pool: Option<String>,
     until: i64,
-    /// The session it was taken on.
     session: u64,
 }
 
 impl Held {
-    /// This is the slot of `p`, taken on `session`.
     fn is(&self, p: &GatePermit, session: u64) -> bool {
         self.session == session
             && self.provider == p.provider
@@ -472,38 +286,26 @@ impl Held {
     }
 }
 
-/// A session and the slots taken on it: what the host keeps with the
-/// session's connection, so that the slots outlive the object's memory
-/// for as long as the connection does.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub id: u64,
-    /// When the session last asked.
     pub seen: i64,
     pub held: Vec<Held>,
 }
 
 impl SessionState {
-    /// Whether the host should close the session: nothing live on it
-    /// and no question for [`SESSION_IDLE_MS`].
     pub fn stale(&self, now: UnixMs) -> bool {
         self.held.iter().all(|h| h.until < now.0) && now.0 - self.seen >= SESSION_IDLE_MS
     }
 }
 
-/// Which places are counted as taken by holders from before a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warm {
-    /// None: every slot in memory is every slot there is.
     Done,
-    /// Jobs from before may still hold what jobs can hold.
     Jobs,
-    /// Jobs and reads from before may hold anything.
     All,
 }
 
-/// The slots of every provider this gate serves. No I/O and no clock:
-/// the caller passes the time.
 #[derive(Debug)]
 pub struct Core {
     held: Vec<Held>,
@@ -512,14 +314,10 @@ pub struct Core {
 }
 
 impl Core {
-    /// `started`: the time of the start. Tokens count up from it, so
-    /// they are above every token of an earlier start.
     pub fn new(started: UnixMs) -> Self {
         Core::restored(started, Vec::new())
     }
 
-    /// As [`Self::new`], with the slots of the sessions that outlived
-    /// the memory. Tokens go on above theirs too.
     pub fn restored(started: UnixMs, sessions: Vec<SessionState>) -> Self {
         let ids = sessions.iter().map(|s| s.id);
         let held: Vec<Held> = sessions
@@ -535,20 +333,17 @@ impl Core {
         }
     }
 
-    /// A number no token and no session of this gate has had.
     fn next(&mut self) -> u64 {
         self.next_token += 1;
         self.next_token
     }
 
-    /// The slots taken on `session` that are live at `now`.
     fn of_session(&mut self, session: u64, now: i64) -> Vec<Held> {
         self.prune(now);
         let mine = self.held.iter().filter(|h| h.session == session);
         mine.cloned().collect()
     }
 
-    /// Frees every slot taken on `session`.
     pub fn close(&mut self, session: u64) {
         self.held.retain(|h| h.session != session);
     }
@@ -557,14 +352,11 @@ impl Core {
         self.held.retain(|h| h.until >= now);
     }
 
-    /// Live slots at `now`.
     pub fn live(&mut self, now: UnixMs) -> usize {
         self.prune(now.0);
         self.held.len()
     }
 
-    /// Takes a slot under every limit, or none. `by`: the holder and
-    /// the session it asks on.
     pub fn acquire(
         &mut self,
         p: &GateProvider,
@@ -595,8 +387,6 @@ impl Core {
         })
     }
 
-    /// The slot [`Self::acquire`] would take for `holder`, or none.
-    /// Nothing is taken.
     pub fn free(
         &mut self,
         p: &GateProvider,
@@ -607,7 +397,6 @@ impl Core {
         warm: Warm,
     ) -> Option<u32> {
         self.prune(now.0);
-        // Places of holders this object does not know.
         let old_jobs = match (warm, background) {
             (Warm::All, _) | (Warm::Jobs, true) => return None,
             (Warm::Jobs, false) => true,
@@ -637,8 +426,6 @@ impl Core {
                 .collect();
             let known = u32::try_from(holders.len()).unwrap_or(u32::MAX);
             let old = if old_jobs { job_ips } else { 0 };
-            // A holder with a live slot here adds no address. It was
-            // let in beside the old jobs, if any are still counted.
             if !(mine || known.saturating_add(old) < max_ips) {
                 return None;
             }
@@ -661,8 +448,6 @@ impl Core {
             }
         }
         let taken: BTreeSet<u32> = self.held.iter().filter(here).map(|h| h.slot).collect();
-        // Jobs fill from the bottom and stay below the slot kept back;
-        // reads fill from the top, and above the old jobs' slots.
         match background {
             true => p
                 .slots()
@@ -678,7 +463,6 @@ impl Core {
         }
     }
 
-    /// The class of a slot that `p` still holds on `session` at `now`.
     fn class_of(&self, p: &GatePermit, session: u64, now: i64) -> Option<bool> {
         self.held
             .iter()
@@ -687,17 +471,10 @@ impl Core {
             .map(|h| h.background)
     }
 
-    /// Extends a slot that is still held under this token, on the
-    /// session it was taken on, by the lifetime of its class. `false`:
-    /// the caller owns nothing. A slot lives and ends with its session,
-    /// and what the host keeps for a session is written when that
-    /// session asks: a permit shown on another session is not held.
     pub fn renew(&mut self, p: &GatePermit, session: u64, now: UnixMs) -> bool {
         self.prune(now.0);
         match self.held.iter_mut().find(|h| h.is(p, session)) {
             Some(h) => {
-                // Never earlier: a renewal that was held up does not
-                // undo one that came after it.
                 h.until = h.until.max(now.0 + ttl_ms(h.background));
                 true
             }
@@ -705,7 +482,6 @@ impl Core {
         }
     }
 
-    /// Frees the slot if this token still owns it on `session`.
     pub fn release(&mut self, p: &GatePermit, session: u64) {
         self.held.retain(|h| !h.is(p, session));
     }
@@ -734,75 +510,46 @@ impl Core {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The object: memory, its one stored record, and the slot rows it seizes
-// ---------------------------------------------------------------------------
-
-/// Who hands out permits, as the gate last heard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateMode {
-    /// Never asked.
     #[default]
     Unset,
     Active,
     Retired,
 }
 
-/// All a gate stores. Written when the horizon moves, when a provider's
-/// rows are seized or freed, when the mode changes and at the first
-/// start under new code: never per permit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GateRecord {
-    /// No job's slot handed out so far is held after this time.
     pub jobs_until: i64,
-    /// The same for the slots of reads.
     pub reads_until: i64,
     pub mode: GateMode,
-    /// The accounts, or parts of accounts ([`GateProvider::part`]),
-    /// whose slot rows are all this gate's, with their count. A start
-    /// goes by it; the rollout step ([`GateOp::Activate`]) asks the
-    /// catalogue again.
     pub seized: BTreeMap<String, u32>,
-    /// The code the object last started under ([`Gate::new`]).
     pub boot: String,
-    /// Until when jobs, and reads, from before a start that lost its
-    /// sessions are counted as present.
     pub warm_jobs: i64,
     pub warm_reads: i64,
 }
 
-/// The gate's own durable storage: one record.
 #[allow(async_fn_in_trait)]
 pub trait GateStore {
     async fn load(&self) -> Result<Option<GateRecord>>;
-    /// Returns once the record is durable.
     async fn save(&self, record: &GateRecord) -> Result<()>;
 }
 
 struct Inner {
     name: Option<String>,
     core: Core,
-    /// The record as it should be stored.
     record: GateRecord,
-    /// The record as the last finished save left it.
     saved: GateRecord,
     seize_tried: BTreeMap<String, i64>,
 }
 
-/// One gate: [`Core`] plus what makes a restart and a rollout safe.
-/// Single-threaded; several requests may be in flight and interleave
-/// where one of them waits for storage or for the catalogue.
 pub struct Gate<S: Sql, D: GateStore> {
     sql: S,
     store: D,
-    /// What names the code this object runs: it changes with a deploy.
     boot: String,
     inner: RefCell<Option<Inner>>,
-    /// One save at a time, each of the record as it is when it starts.
     saving: AsyncMutex<()>,
-    /// One change of who owns slot rows at a time: a seizure and the
-    /// freeing of a retirement never overlap.
     owning: AsyncMutex<()>,
 }
 
@@ -810,23 +557,12 @@ const SEED: &str = "INSERT OR IGNORE INTO provider_permits(provider_id, slot) \
      WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
      SELECT ?1, n FROM s WHERE n < ?2";
 
-// Free and expired rows only: a row a catalogue caller holds stays its
-// own until it is released or expires. The token moves, so a late
-// renewal or release of the row's last holder changes nothing.
 const SEIZE: &str = "UPDATE provider_permits \
      SET token = token + 1, holder = ?2, lease_until = ?3, pool = ?5, background = 0 \
      WHERE provider_id = ?1 AND lease_until < ?4 AND slot % ?6 = ?7";
 
-// A retired gate's own rows, taken back into use (`?1` its name as a
-// retired holder, `?2` as an active one).
 const WAKE: &str = "UPDATE provider_permits SET holder = ?2 WHERE holder = ?1";
 
-// Of the account `?1`: the rows of this part (`slot % ?4 = ?5`), those
-// of them this gate holds, all rows, and those of all rows that a gate
-// of the same account or pool holds, active (`?6`) or retired (`?7`).
-// A part hands out only when the last two are equal: while a catalogue
-// caller holds, or can take, any row of the account, its address and
-// pool counts are not the gates' to share out.
 const OWNED: &str = "SELECT \
        COALESCE(SUM(CASE WHEN slot % ?4 = ?5 THEN 1 ELSE 0 END), 0), \
        COALESCE(SUM(CASE WHEN slot % ?4 = ?5 AND holder = ?2 AND lease_until >= ?3 \
@@ -836,13 +572,8 @@ const OWNED: &str = "SELECT \
                            OR substr(holder, 1, length(?7)) = ?7) THEN 1 ELSE 0 END), 0) \
      FROM provider_permits WHERE provider_id = ?1";
 
-// A retired gate with nothing live keeps its rows, under its retired
-// name (`?2`): a catalogue caller still sees them held.
 const IDLE: &str = "UPDATE provider_permits SET holder = ?2 WHERE holder = ?1";
 
-// The rows of the retired gates of one account or pool (`?1`, a holder
-// prefix) become free in one statement, and only when no gate of it is
-// active (`?2`): a gate that still hands out has the whole account.
 const HAND_BACK: &str = "UPDATE provider_permits \
      SET lease_until = 0, holder = NULL, pool = NULL \
      WHERE substr(holder, 1, length(?1)) = ?1 \
@@ -861,9 +592,6 @@ fn int(row: &[SqlValue], i: usize) -> Result<i64> {
 }
 
 impl<S: Sql, D: GateStore> Gate<S, D> {
-    /// `boot` names the code the object runs (on Workers the id of the
-    /// deployed version): a start under another `boot` than the stored
-    /// one is the first after a deploy.
     pub fn new(sql: S, store: D, boot: impl Into<String>) -> Self {
         Gate {
             sql,
@@ -880,26 +608,13 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         f(inner.as_mut().expect("gate started"))
     }
 
-    /// Whether the object has started: `false` = the host has the
-    /// sessions that outlived the memory to hand to [`Self::resume`].
     pub fn started(&self) -> bool {
         self.inner.borrow().is_some()
     }
 
-    /// The start: once per time the object comes into memory, before
-    /// the first [`Self::handle`], with the sessions whose connections
-    /// are still open. Later calls change nothing.
-    ///
-    /// The slots of those sessions are in memory again. Whether slots
-    /// may be held that are in no session is decided by how the memory
-    /// was lost. An object that was only put to sleep, or that took up
-    /// new code after it slept, keeps every connection: `sessions` is
-    /// all there is. A deploy that could not wait for the object to
-    /// sleep cuts every connection, and so do other resets. The first
-    /// start under new code that finds no session inside the horizon
-    /// therefore waits the old slots out, and stores that wait with
-    /// the new `boot`, so that a later start keeps to it. Under new
-    /// code the gate also forgets which slot rows it had seized.
+    /// An object that was only put to sleep, or that took up new code after
+    /// it slept, keeps every connection. A deploy that could not wait for
+    /// the object to sleep cuts every connection, and so do other resets.
     pub async fn resume(&self, sessions: Vec<SessionState>, now: UnixMs) -> Result<()> {
         if self.started() {
             return Ok(());
@@ -907,24 +622,13 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         let mut record = self.store.load().await?.unwrap_or_default();
         let saved = record.clone();
         if record.boot != self.boot {
-            // Slots from before cannot be renewed, so each class is
-            // gone one lifetime after the start at the latest, and at
-            // its horizon if that is sooner.
-            // Sessions that are still listed do not show that nothing
-            // else was held: an attachment the host could not read, or
-            // a session that is ending, is not among them.
             let wait = |until: i64, background: bool| match until + SKEW_MS > now.0 {
                 true => until.min(now.0 + ttl_ms(background)) + SKEW_MS,
                 false => 0,
             };
-            // Never sooner than a wait an earlier start began.
             record.warm_jobs = record.warm_jobs.max(wait(record.jobs_until, true));
             record.warm_reads = record.warm_reads.max(wait(record.reads_until, false));
             record.boot.clone_from(&self.boot);
-            // What was stored about the slot rows is from before: a
-            // deploy is how `PERMITS` changes, and the rows may have
-            // been cleared by hand in between. The first acquire asks
-            // the catalogue again.
             record.seized.clear();
         }
         {
@@ -940,19 +644,14 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
                 seize_tried: BTreeMap::new(),
             });
         }
-        // Before anything is promised under the new code.
         self.persist().await
     }
 
-    /// A new session: slots are taken on one ([`Self::handle`]) and
-    /// freed together when it ends ([`Self::close`]).
     pub async fn open(&self, now: UnixMs) -> Result<u64> {
         self.resume(Vec::new(), now).await?;
         Ok(self.with(|i| i.core.next()))
     }
 
-    /// The session as the host keeps it with the connection. Written
-    /// after every request on the session, before its reply leaves.
     pub fn session(&self, id: u64, now: UnixMs) -> SessionState {
         let held = match self.started() {
             true => self.with(|i| i.core.of_session(id, now.0)),
@@ -965,16 +664,12 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         }
     }
 
-    /// The session's connection has ended: its slots are free. The
-    /// holder's own connections ended with its invocation, or it learns
-    /// at its next renewal that it holds nothing.
     pub fn close(&self, id: u64) {
         if self.started() {
             self.with(|i| i.core.close(id));
         }
     }
 
-    /// Stores the record as it should be now.
     async fn persist(&self) -> Result<()> {
         let _one = self.saving.lock().await;
         let record = self.with(|i| i.record.clone());
@@ -986,14 +681,11 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(())
     }
 
-    /// Makes the stored horizon of a class cover an expiry before a
-    /// slot with that expiry is promised.
     async fn cover(&self, background: bool, expiry: i64) -> Result<()> {
         let of = |r: &GateRecord| match background {
             true => r.jobs_until,
             false => r.reads_until,
         };
-        // Until a save that covers it has come back.
         while self.with(|i| of(&i.saved) < expiry || of(&i.record) < expiry) {
             self.with(|i| {
                 let until = match background {
@@ -1022,9 +714,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         self.with(|i| i.owned(p))
     }
 
-    /// Seizes the free slot rows of `p` and records whether every row
-    /// of it is this gate's now. At most one attempt per provider every
-    /// [`SEIZE_EVERY_MS`], and never two at once.
     async fn seize(&self, p: &GateProvider, now: UnixMs) -> Result<()> {
         let due = self.with(|i| {
             let due = i
@@ -1092,7 +781,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             && part >= i64::from(p.count(0..p.max_conns))
             && all == gates
             && all >= i64::from(p.max_conns);
-        // Under the lock still: a retirement has not come between.
         self.with(|i| match whole && i.record.mode == GateMode::Active {
             true => {
                 let n = u32::try_from(part).unwrap_or(u32::MAX);
@@ -1105,8 +793,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(())
     }
 
-    /// Whether `p` and every account of its pool are this gate's,
-    /// after one attempt to seize those that are not.
     async fn own(&self, p: &GateProvider, peers: &[GateProvider], now: UnixMs) -> Result<bool> {
         let mut all = true;
         for q in core::iter::once(p).chain(peers) {
@@ -1116,8 +802,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             }
         }
         self.persist().await?;
-        // Checked again as one step: a retirement may have come in
-        // while the catalogue was asked.
         Ok(all && core::iter::once(p).chain(peers).all(|q| self.owned(q)))
     }
 
@@ -1145,17 +829,12 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             return Ok(Err(Unowned));
         }
         let warm = self.warm(now);
-        // Nothing free: nothing is promised, and the horizon stays. A
-        // class that only ever asked has no slot to wait out after a
-        // deploy.
         let free = self.with(|i| i.core.free(p, peers, background, holder, now, warm));
         if free.is_none() {
             return Ok(Ok(None));
         }
         self.cover(background, now.0 + ttl_ms(background)).await?;
         let warm = self.warm(now);
-        // One step, with nothing awaited: the mode, the ownership and
-        // the horizon are those of this moment.
         Ok(self.with(|i| {
             let horizon = match background {
                 true => i.saved.jobs_until.min(i.record.jobs_until),
@@ -1174,8 +853,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             let Some(permit) = taken else {
                 return Ok(None);
             };
-            // What the host cannot keep with the session is not handed
-            // out on it.
             let state = SessionState {
                 id: session,
                 seen: now.0,
@@ -1228,7 +905,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
     }
 
     async fn activate(&self, providers: &[GateProvider], now: UnixMs) -> Result<bool> {
-        // Back in charge: what it owned before is asked again, at once.
         self.with(|i| {
             if i.record.mode != GateMode::Active {
                 i.record.mode = GateMode::Active;
@@ -1236,9 +912,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
                 i.seize_tried.clear();
             }
         });
-        // Asked of the catalogue again, owned or not: a start goes by
-        // the stored record, and this step is where a change made to
-        // the rows behind the gate's back comes to light.
         for p in providers {
             self.seize(p, now).await?;
         }
@@ -1246,17 +919,11 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(providers.iter().all(|p| self.owned(p)))
     }
 
-    /// Stops handing out. Once nothing is held and nothing from before
-    /// a restart can be, the seized rows are freed. Slots still held
-    /// may be renewed until their holders are done.
     async fn retire(&self, now: UnixMs) -> Result<bool> {
         self.with(|i| i.record.mode = GateMode::Retired);
         self.persist().await?;
         let _one = self.owning.lock().await;
         let warm = self.warm(now);
-        // One step: nothing is held, nothing from before a restart can
-        // be, and from here on nothing is owned, so nothing is handed
-        // out until the rows have been seized again.
         let idle = self.with(|i| {
             let idle =
                 i.record.mode == GateMode::Retired && i.core.live(now) == 0 && warm == Warm::Done;
@@ -1269,10 +936,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             return Ok(false);
         };
         self.persist().await?;
-        // Its rows stay held, under the retired name, until every gate
-        // of the account or pool is done: then all of them are freed in
-        // one statement. A gate of it that still hands out counts on
-        // no catalogue caller being on the account.
         let unit = unit_prefix(&name);
         self.sql
             .batch(vec![
@@ -1289,9 +952,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(true)
     }
 
-    /// Answers one request at `now`, the object's own clock. `session`:
-    /// the session it came on ([`Self::open`]), or `None` for a request
-    /// on its own, which can take no slot.
     pub async fn handle(
         &self,
         session: Option<u64>,
@@ -1310,7 +970,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             .answer(session, &request.ops, now, &mut taken, &mut unowned)
             .await;
         if let (Err(_), Some(session)) = (&answers, session) {
-            // The caller learns of none of them.
             self.with(|i| taken.iter().for_each(|p| i.core.release(p, session)));
         }
         Ok(GateReply {
@@ -1351,7 +1010,6 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
                     taken.extend(permit.clone());
                     GateAnswer::Acquired(permit)
                 }
-                // Nothing is held on no session.
                 GateOp::Renew { permits } => GateAnswer::Renewed(match session {
                     Some(session) => self.renew(permits, session, now).await?,
                     None => vec![false; permits.len()],
@@ -1372,17 +1030,14 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         Ok(answers)
     }
 
-    /// The record as it should be stored (for tests and status).
     pub fn record(&self) -> Option<GateRecord> {
         self.inner.borrow().as_ref().map(|i| i.record.clone())
     }
 }
 
-/// The gate is not in charge of the account asked for.
 struct Unowned;
 
 impl Inner {
-    /// Every slot row of this part of `p` is the gate's.
     fn owned(&self, p: &GateProvider) -> bool {
         self.record
             .seized
@@ -1391,21 +1046,13 @@ impl Inner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The caller's side
-// ---------------------------------------------------------------------------
-
-/// Which permits a deployment uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermitMode {
-    /// The catalogue's slot rows.
     Catalog,
-    /// The gates.
     Gate,
 }
 
 impl PermitMode {
-    /// `PERMITS`: `d1` (also when unset) or `do`.
     pub fn from_var(raw: Option<&str>) -> core::result::Result<Self, String> {
         match raw.map(str::trim) {
             None | Some("") | Some("d1") => Ok(PermitMode::Catalog),
@@ -1415,25 +1062,14 @@ impl PermitMode {
     }
 }
 
-/// How providers are spread over gates.
-///
-/// A limit can only be kept by the one gate that sees everything under
-/// it, so the unit is what a limit covers: an account, or the pool of
-/// accounts that share `pool_max_conns`. A unit that needs more than
-/// one object can answer is divided further ([`MAX_GATE_SHARDS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateSharding {
-    /// Gates per account, and per pool of accounts that share a limit.
     Account,
-    /// The same gates for every provider: the fewest objects.
     One,
 }
 
-/// The most gates one account or pool can be divided over.
 pub const MAX_GATE_SHARDS: u32 = 64;
 
-/// `PERMIT_SHARDS`: how many gates share one account or pool, 1 (also
-/// when unset) to [`MAX_GATE_SHARDS`].
 pub fn shards_from_var(raw: Option<&str>) -> core::result::Result<u32, String> {
     match raw.map(str::trim) {
         None | Some("") => Ok(1),
@@ -1445,7 +1081,6 @@ pub fn shards_from_var(raw: Option<&str>) -> core::result::Result<u32, String> {
 }
 
 impl GateSharding {
-    /// `PERMIT_GATES`: `account` (also when unset) or `one`.
     pub fn from_var(raw: Option<&str>) -> core::result::Result<Self, String> {
         match raw.map(str::trim) {
             None | Some("") | Some("account") => Ok(GateSharding::Account),
@@ -1454,8 +1089,6 @@ impl GateSharding {
         }
     }
 
-    /// What `p` shares its gates with: every provider of the same unit
-    /// has the same answer.
     pub fn unit_of(self, p: &GateProvider) -> String {
         match (self, p.pool_limit()) {
             (GateSharding::One, _) => "all".to_string(),
@@ -1465,14 +1098,10 @@ impl GateSharding {
     }
 }
 
-/// The name of the gate that serves part `shard` of `unit`.
 pub fn gate_name(unit: &str, shard: u32) -> String {
     format!("permits:{unit}:{shard}")
 }
 
-/// Where a holder starts to ask among the gates of a unit (FNV-1a).
-/// The connections of one invocation then meet in one gate, where they
-/// count as one address.
 fn first_shard(holder: &str, shards: u32) -> u32 {
     let hash = holder.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -1480,42 +1109,26 @@ fn first_shard(holder: &str, shards: u32) -> u32 {
     (hash % u64::from(shards.max(1))) as u32
 }
 
-/// How long a caller goes by what a gate last told it of its load.
 pub const HINT_MS: i64 = 30_000;
 
-/// A session this caller has not used for this long belongs to an
-/// invocation that has ended, and is forgotten: no slot outlives its
-/// last renewal by more than the lifetime of its class.
 pub const LINK_IDLE_MS: i64 = PERMIT_SECS as i64 * 1000 + 30_000;
 
-/// An open session with one gate: the slots a holder takes there are
-/// taken, renewed and given back on it, and the gate frees them all
-/// when it ends. On Workers it is a WebSocket to the object, which
-/// costs a request to open and a twentieth of one per message after.
+/// On Workers it is a WebSocket to the object, which costs a request to
+/// open and a twentieth of one per message after.
 #[allow(async_fn_in_trait)]
 pub trait GateSession {
-    /// One request and its reply. An error ends the session.
     async fn call(&self, request: GateRequest) -> Result<GateReply>;
-    /// Ends the session. Nothing is awaited.
     fn close(&self);
 }
 
-/// The way to the gates.
 #[allow(async_fn_in_trait)]
 pub trait GateTransport {
     type Session: GateSession;
-    /// Opens a session with the gate named in `request`. The request
-    /// travels with the opening: one round trip for both.
     async fn open(&self, request: GateRequest) -> Result<(Self::Session, GateReply)>;
-    /// One request outside any session. It can take no slot.
     async fn call(&self, request: GateRequest) -> Result<GateReply>;
 }
 
-/// The permit calls of the catalogue, answered by gates. Object-safe,
-/// so the catalogue can hold one whatever the transport is.
 pub trait PermitGate {
-    /// `false`: the catalogue's own slot rows are used, and this gate
-    /// is only told to retire ([`Self::sweep`]).
     fn active(&self) -> bool;
     fn acquire<'a>(
         &'a self,
@@ -1525,42 +1138,23 @@ pub trait PermitGate {
     ) -> LocalBoxFuture<'a, Result<Option<Permit>>>;
     fn renew<'a>(&'a self, permits: &'a [Permit]) -> LocalBoxFuture<'a, Result<Vec<bool>>>;
     fn release<'a>(&'a self, permit: &'a Permit) -> LocalBoxFuture<'a, Result<()>>;
-    /// The holder of `permit` is gone without having released it (its
-    /// job was abandoned). Nothing is awaited: the session is closed
-    /// if this was the last slot on it, and the gate frees what was
-    /// held on a session that closes; otherwise the slot expires.
     fn forget(&self, permit: &Permit);
-    /// What every gate holds, asked now: a request per gate.
     fn load(&self) -> LocalBoxFuture<'_, Result<Vec<GateLoad>>>;
-    /// What the gates last said they hold, in replies to this caller no
-    /// older than [`HINT_MS`]. Nothing is asked.
     fn hint(&self, now: UnixMs) -> Vec<GateLoad>;
-    /// Whether a gate has said, since this was last asked, that it is
-    /// not in charge of an account it was asked for a slot on.
     fn unowned(&self) -> bool;
-    /// The periodic step of a rollout. `seized_by`: the gates that hold
-    /// slot rows in the catalogue. In gate mode every gate in use is
-    /// told it is in charge and every other gate that holds rows is
-    /// retired; in catalogue mode all of them are retired.
     fn sweep<'a>(&'a self, seized_by: &'a [String]) -> LocalBoxFuture<'a, Result<()>>;
 }
 
-/// Where the answer to one queued question arrives.
 #[derive(Default)]
 struct Slot {
     answer: Option<Result<GateAnswer>>,
-    /// The call that carried the question was dropped before its
-    /// answer came.
     lost: bool,
-    /// The caller that asked was dropped.
     gone: bool,
     waker: Option<core::task::Waker>,
 }
 
 type Waiting = (GateOp, Rc<RefCell<Slot>>);
 
-/// The questions one request carries. Dropped without their answers,
-/// they are marked lost, so that their callers ask again.
 struct Carried(Vec<Rc<RefCell<Slot>>>);
 
 impl Carried {
@@ -1584,28 +1178,17 @@ impl Drop for Carried {
     }
 }
 
-/// The gate a question goes to and, for a question that is asked on a
-/// session, the holder whose session it is.
 type Channel = (String, Option<String>);
 
-/// This caller's session with one gate for one holder.
 struct Link<S> {
-    /// `None` until the first slot is asked for, and after the session
-    /// has ended.
     session: Option<Rc<S>>,
-    /// The tokens of the slots held on it.
     tokens: BTreeSet<u64>,
     used: i64,
-    /// One request at a time: replies come back in order.
     turn: Rc<AsyncMutex<()>>,
 }
 
-/// The sessions of a caller, by gate and holder.
 type Links<S> = BTreeMap<(String, String), Link<S>>;
 
-/// Talks to the gates. Calls made together (the permits of a job's
-/// sockets, taken, renewed or given back at once) travel as one request
-/// per gate, and all of a holder's requests to one gate on one session.
 pub struct GateClient<T: GateTransport> {
     transport: T,
     clock: Box<dyn Fn() -> UnixMs>,
@@ -1615,15 +1198,11 @@ pub struct GateClient<T: GateTransport> {
     providers: Vec<GateProvider>,
     queue: RefCell<BTreeMap<Channel, Vec<Waiting>>>,
     links: RefCell<Links<T::Session>>,
-    /// What each gate last said it holds, and when.
     hints: RefCell<BTreeMap<String, (i64, Vec<GateLoad>)>>,
     unowned: core::cell::Cell<bool>,
     next_id: core::cell::Cell<u64>,
 }
 
-/// Returns `Pending` once, so that calls started together are all in
-/// the queue before the first of them sends it.
-/// Marks its slot when the caller that asked is dropped.
 struct Asking(Rc<RefCell<Slot>>);
 
 impl Drop for Asking {
@@ -1652,8 +1231,6 @@ impl core::future::Future for YieldOnce {
     }
 }
 
-/// One line per provider: the sum over the gates that serve parts of
-/// it.
 fn sum_load(parts: Vec<GateLoad>) -> Vec<GateLoad> {
     let mut load: BTreeMap<String, GateLoad> = BTreeMap::new();
     for part in parts {
@@ -1711,10 +1288,6 @@ impl<T: GateTransport> GateClient<T> {
         Rc::new(self)
     }
 
-    /// How many gates serve the unit of `p`: `PERMIT_SHARDS`, and no
-    /// more than the smallest limit in the unit less its read reserve,
-    /// so that every gate has a connection and an address to hand out
-    /// to a job. Every provider of a unit has the same answer.
     fn shards_of(&self, p: &GateProvider) -> u32 {
         let unit = self.sharding.unit_of(p);
         self.providers
@@ -1727,7 +1300,6 @@ impl<T: GateTransport> GateClient<T> {
             .max(1)
     }
 
-    /// The gate that handed out `slot` of `provider`.
     fn gate_of_slot(&self, provider: &str, slot: u32) -> Result<String> {
         self.providers
             .iter()
@@ -1736,7 +1308,6 @@ impl<T: GateTransport> GateClient<T> {
             .ok_or(BridgeError::Invalid("permit of an unknown provider"))
     }
 
-    /// The gates in use, each with the parts of the providers it serves.
     fn gates(&self) -> BTreeMap<String, Vec<GateProvider>> {
         let mut gates: BTreeMap<String, Vec<GateProvider>> = BTreeMap::new();
         for p in &self.providers {
@@ -1760,7 +1331,6 @@ impl<T: GateTransport> GateClient<T> {
         }
     }
 
-    /// Notes what a reply says besides its answers.
     fn heard(&self, gate: &str, reply: &GateReply) {
         let now = (self.clock)().0;
         let mut hints = self.hints.borrow_mut();
@@ -1770,14 +1340,12 @@ impl<T: GateTransport> GateClient<T> {
         }
     }
 
-    /// `session` is still the session of the link `key`.
     fn is_open(&self, key: &(String, String), session: &Rc<T::Session>) -> bool {
         let links = self.links.borrow();
         let now = links.get(key).and_then(|link| link.session.as_ref());
         now.is_some_and(|now| Rc::ptr_eq(now, session))
     }
 
-    /// The session that holds `permit`, if this caller knows one.
     fn link_of(&self, permit: &Permit) -> Option<(String, String)> {
         let gate = self.gate_of_slot(&permit.provider, permit.slot).ok()?;
         let links = self.links.borrow();
@@ -1802,13 +1370,6 @@ impl<T: GateTransport> GateClient<T> {
         }
     }
 
-    /// Sends `ops` on the session of `holder` with `gate`.
-    ///
-    /// Without a session, one is opened if a slot is asked for; nothing
-    /// is held on a session that is not there, so a renewal is answered
-    /// "not held" and a release is done, with no request. A session
-    /// that fails has ended: the gate has freed what was held on it,
-    /// and the request is answered as without one.
     async fn converse(
         &self,
         gate: &str,
@@ -1827,8 +1388,6 @@ impl<T: GateTransport> GateClient<T> {
             let mut links = self.links.borrow_mut();
             // Not closed: a session of an invocation that has ended is
             // not this one's to touch, and ended with it.
-            // A session another invocation used a moment "after" this
-            // one's clock is in use: see `UnixMs::within`.
             links
                 .retain(|k, link| *k == key || UnixMs(now).within(UnixMs(link.used), LINK_IDLE_MS));
             let link = links.entry(key.clone()).or_insert_with(fresh);
@@ -1844,13 +1403,7 @@ impl<T: GateTransport> GateClient<T> {
         let mut answers = None;
         if let Some(session) = open {
             match session.call(self.request(gate, ops.clone())).await {
-                // The gate answered none of it and changed nothing:
-                // the session and its slots stand, and the caller
-                // asks again when it next would.
                 Ok(reply) if reply.failed => return Err(refused()),
-                // Not if the session was ended meanwhile (its last
-                // permit was forgotten): the gate has freed what was
-                // on it, this answer's slots too.
                 Ok(reply) if reply.answers.len() == ops.len() && self.is_open(&key, &session) => {
                     self.heard(gate, &reply);
                     answers = Some(reply.answers);
@@ -1916,19 +1469,12 @@ impl<T: GateTransport> GateClient<T> {
                     _ => {}
                 }
             }
-            // A session is open only while it holds a slot: it ends
-            // with its last one, and one that was refused its first
-            // ends at once. An open socket can keep the invocation that
-            // opened it from ending, so none is left for the gate to
-            // close.
+            // An open socket can keep the invocation that opened it from
+            // ending, so none is left for the gate to close.
             if link.tokens.is_empty() {
                 if let Some(session) = link.session.take() {
                     session.close();
                 }
-                // Not while another call waits for its turn on it: a
-                // call that came after would find no link, make one
-                // with a turn of its own and run beside the waiter.
-                // The last of them removes it.
                 if Rc::strong_count(&link.turn) <= 2 {
                     links.remove(&key);
                 }
@@ -1937,8 +1483,6 @@ impl<T: GateTransport> GateClient<T> {
         Ok(answers)
     }
 
-    /// Queues `op` for `gate` and sends the queue once every call that
-    /// started with this one has joined it.
     async fn ask(&self, gate: &Channel, op: GateOp) -> Result<GateAnswer> {
         let slot = Rc::new(RefCell::new(Slot::default()));
         self.queue
@@ -1949,8 +1493,6 @@ impl<T: GateTransport> GateClient<T> {
         let _asking = Asking(slot.clone());
         YieldOnce(false).await;
         let mut batch = self.queue.borrow_mut().remove(gate).unwrap_or_default();
-        // Nobody is left to use a slot asked for by a caller that has
-        // gone. What a gone caller gives back is still given back.
         batch.retain(|(op, slot)| !(slot.borrow().gone && matches!(op, GateOp::Acquire { .. })));
         if !batch.is_empty() {
             let (ops, slots): (Vec<GateOp>, Vec<_>) = batch.into_iter().unzip();
@@ -1980,9 +1522,6 @@ impl<T: GateTransport> GateClient<T> {
         .await;
         match answer {
             Some(answer) => answer,
-            // The call that carried this one was dropped before its
-            // answer came (a renewal that took too long). Asked again
-            // alone. A slot the dropped request took expires unused.
             None => self
                 .send(gate, vec![op])
                 .await?
@@ -2016,10 +1555,6 @@ impl<T: GateTransport> PermitGate for GateClient<T> {
                     .collect(),
                 None => Vec::new(),
             };
-            // The holder's own gate first, then the others in turn: a
-            // gate that has nothing left is no reason to wait while
-            // another has. Asked twice, a holder counts as an address
-            // in both gates, which is never the looser count.
             let first = first_shard(holder, shards);
             for step in 0..shards {
                 let shard = (first + step) % shards;
@@ -2049,8 +1584,6 @@ impl<T: GateTransport> PermitGate for GateClient<T> {
 
     fn renew<'a>(&'a self, permits: &'a [Permit]) -> LocalBoxFuture<'a, Result<Vec<bool>>> {
         Box::pin(async move {
-            // One question per session, asked together. A slot of no
-            // session this caller has is not held: nothing is asked.
             let mut by_link: BTreeMap<Channel, Vec<usize>> = BTreeMap::new();
             for (i, p) in permits.iter().enumerate() {
                 if let Some((gate, holder)) = self.link_of(p) {
@@ -2079,7 +1612,6 @@ impl<T: GateTransport> PermitGate for GateClient<T> {
 
     fn release<'a>(&'a self, permit: &'a Permit) -> LocalBoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // Its session has ended, and the slot with it.
             let Some((gate, holder)) = self.link_of(permit) else {
                 return Ok(());
             };
@@ -2105,8 +1637,6 @@ impl<T: GateTransport> PermitGate for GateClient<T> {
         };
         link.tokens.remove(&permit.token);
         if link.tokens.is_empty() {
-            // A call still under way on it fails and is answered as
-            // on no session; the link is that call's to remove.
             if let Some(session) = link.session.take() {
                 session.close();
             }
@@ -2150,7 +1680,6 @@ impl<T: GateTransport> PermitGate for GateClient<T> {
                 PermitMode::Gate => self.gates(),
                 PermitMode::Catalog => BTreeMap::new(),
             };
-            // The others first: what they free, the gates in use seize.
             let mut first_error = Ok(());
             for gate in seized_by.iter().filter(|g| !mine.contains_key(*g)) {
                 let alone = (gate.clone(), None);
@@ -2174,7 +1703,6 @@ const SEED_PG: &str = "INSERT INTO provider_permits(provider_id, slot) \
      WITH RECURSIVE s(n) AS (SELECT 0::bigint UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
      SELECT ?1, n FROM s WHERE n < ?2 ON CONFLICT DO NOTHING";
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(crate) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

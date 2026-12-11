@@ -20,7 +20,6 @@ async function call(up, path, { method = "GET", headers = {}, body, origin = ORI
   return handle(req, env(up, extraEnv), { fetchCerts: issuer.fetchCerts, now: () => NOW });
 }
 
-/** Recomputes the signature of a request velmora received. */
 async function assertSigned(c, payloadHash) {
   const auth = c.headers.authorization;
   const m = auth.match(/^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/auto\/s3\/aws4_request, SignedHeaders=([^,]+), Signature=([0-9a-f]{64})$/);
@@ -49,7 +48,6 @@ async function assertSigned(c, payloadHash) {
     now: NOW,
   });
   assert.equal(again.signature, m[4]);
-  // The secret itself is never sent.
   assert.ok(!JSON.stringify(c.headers).includes(SECRET));
 }
 
@@ -66,7 +64,6 @@ test("ListBuckets is signed with the console key and parsed", async () => {
   const c = up.calls[0];
   assert.equal(c.url.href, "https://s3.example.test/");
   assert.equal(c.headers["x-amz-date"], "20261116T120000Z");
-  // Over a service binding the callee sees only the Request's headers.
   assert.equal(c.headers.host, "s3.example.test");
   await assertSigned(c, EMPTY_SHA256);
 });
@@ -149,7 +146,6 @@ test("download body is the upstream stream, not a buffered copy", async () => {
   });
   const upstream = { calls: [], fetch: async () => new Response(stream) };
   const res = await call(upstream, "/api/download?bucket=files&key=k");
-  // Nothing beyond the first chunk was read before the client reads.
   assert.ok(pulled <= 2, `pulled ${pulled}`);
   assert.equal((await res.arrayBuffer()).byteLength, 12);
 });
@@ -302,8 +298,6 @@ test("session answers the verified email", async () => {
   assert.deepEqual(await res.json(), { email: EMAIL, adopt: false });
 });
 
-// Same-origin rules.
-
 test("a mutation without Origin is refused", async () => {
   const up = fakeUpstream(() => Response.json({}));
   const res = await call(up, "/api/delete", { method: "POST", body: { bucket: "files", keys: ["a"] }, origin: null });
@@ -391,14 +385,11 @@ test("analytics instruments authenticated HTML, including a conditional navigati
   assert.doesNotMatch(invalid.headers.get("content-security-policy"), /cloudflareinsights/);
 });
 
-// Review fixes.
-
 test("a query value with ( ) ! * is sent encoded exactly as it was signed", async () => {
   const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
   await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("Photos (2019)!*/"));
   const raw = up.calls[0].url.search;
   assert.match(raw, /prefix=Photos%20%282019%29%21%2A%2F/);
-  // velmora canonicalises the raw query: the signature must be over these bytes.
   const pairs = raw.slice(1).split("&").map((p) => p.split("="));
   const { canonicalQuery, uriEncode } = await import("../src/sigv4.js");
   const decoded = pairs.map(([k, v]) => [decodeURIComponent(k), decodeURIComponent(v)]);

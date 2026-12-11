@@ -1,10 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/read.rs. License: MIT.
-// Copied verbatim except: this header; for S3 STANDARD semantics `plan_read` loses its
-// `available` parameter and the `!available -> InvalidObjectState` branch, emits
-// `x-amz-storage-class: STANDARD`, and two doc comments drop cold-archive wording;
-// `StoredChecksum::algorithm()` is added for the commit renderers, and
-// `ObjectMetadata::matches_if_range` for `If-Range`.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -24,9 +19,6 @@ impl StoredChecksum {
         Self::full_with_parts(algorithm, value, Vec::new())
     }
 
-    /// FULL_OBJECT may retain ordered multipart evidence without becoming a
-    /// composite checksum. Full-C verification belongs to the commit boundary;
-    /// part digests alone cannot reconstruct the SHA256 of the complete body.
     pub fn full_with_parts(
         algorithm: ChecksumAlgorithm,
         value: String,
@@ -67,7 +59,6 @@ impl StoredChecksum {
         })
     }
 
-    /// Load the aggregate from a committed generation or completion receipt.
     pub fn composite_sha256_from_value(value: String) -> Result<Self> {
         let (digest, part_count) = value.split_once('-').ok_or(ErrorCode::InvalidDigest)?;
         digest_value(digest, ChecksumAlgorithm::Sha256.size())?;
@@ -101,8 +92,6 @@ impl StoredChecksum {
     }
 }
 
-/// Persist verbatim with G. Reads must not regenerate ETags or last-modified.
-/// This is a reference value type, not a durable catalogue implementation.
 #[derive(Clone, Debug)]
 pub struct ObjectMetadata {
     generation: String,
@@ -163,11 +152,6 @@ impl ObjectMetadata {
         &self.etag
     }
 
-    /// Whether an `If-Range` validator names this representation, so
-    /// its `Range` applies: only the exact strong ETag does. A date is
-    /// never taken as a match: two generations written in the same
-    /// second share a Last-Modified, and a range of the new one would be
-    /// joined to a download begun on the old.
     pub fn matches_if_range(&self, validator: &str) -> bool {
         validator == self.etag
     }
@@ -191,7 +175,6 @@ impl Conditions {
         }
     }
 
-    /// The `x-amz-copy-source-if-*` conditions of a copy request.
     pub fn from_copy_source(headers: &Headers) -> Self {
         let get = |name| headers.get(name).map(str::to_owned);
         Self {
@@ -356,13 +339,10 @@ impl ByteRange {
 pub struct ReadPlan {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    /// None for HEAD and 304. Adapter reads exactly this slice from pinned G.
     pub body: Option<ByteRange>,
 }
 
 /// Call only after authentication/authorization and resolving the exact G.
-/// Preconditions and range validation precede any body fetch. HEAD never
-/// downloads.
 pub fn plan_read(
     metadata: &ObjectMetadata,
     head: bool,

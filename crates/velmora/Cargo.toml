@@ -12,31 +12,22 @@ default = ["native-tls"]
 archive-provider = []
 native-tls = ["dep:tokio", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:ml-kem", "dep:rustls-pki-types", "dep:velmora-ssrf-guard"]
 worker-transport = ["dep:worker", "dep:futures-util", "dep:tokio"]
-# A Workers socket through a SOCKS5 proxy, with TLS to the provider made
-# in the Worker (rustls) on the proxied connection.
 worker-socks5-tls = ["worker-transport", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:ml-kem", "dep:rustls-pki-types", "dep:velmora-ssrf-guard"]
-# Qualification-only; no runtime call site is enabled by this feature.
 worker-pinned-tls = ["worker-transport", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:ring", "dep:ml-kem", "dep:rustls-pki-types", "dep:velmora-ssrf-guard"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crc32fast = "1"
-# Line and dot scans on the article hot paths (already in the tree).
 memchr = "2"
 quick-xml = "0.42"
 sha2 = "0.11"
 md5 = "0.8"
-# velmora.media.v1 (format decision §1.6): stable releases only, matching
-# the sha2 0.11 / digest 0.11 generation. No getrandom: keys and nonces come
-# in through `rng::FillRandom`.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 hkdf = "0.13"
-# `zeroize`: wipes the HKDF PRK and HMAC state on drop.
 hmac = { version = "0.13", features = ["zeroize"] }
 subtle = { version = "2", default-features = false }
 zeroize = "1"
-# Posting obfuscation mints randomness in this crate (`rng::SystemRng`).
 # The `js` feature is the wasm32-unknown-unknown backend (Workers posting
 # path); on native targets it selects the OS backend as usual.
 getrandom = { version = "0.2", features = ["js"] }
@@ -45,13 +36,7 @@ tokio-rustls = { version = "0.26", optional = true, default-features = false, fe
 # the X25519MLKEM768 group implements.
 rustls = { version = "0.23.20", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
-# ring backs rustls on every target; the hybrid key exchange group draws its
-# ML-KEM randomness from ring's SystemRandom too (wasm32 enables the js RNG
-# below).
 ring = { version = "0.17", optional = true }
-# ML-KEM-768 (FIPS 203) for the hybrid X25519MLKEM768 TLS group; pure Rust,
-# so it builds for wasm32 where aws-lc-rs cannot. `hazmat` exposes
-# encapsulation with caller randomness (ring's SystemRandom).
 ml-kem = { version = "0.3.4", optional = true, features = ["hazmat", "zeroize"] }
 worker = { version = "0.8", optional = true }
 futures-util = { version = "0.3", optional = true }
@@ -68,16 +53,10 @@ tokio = { version = "1", features = ["io-util"], optional = true }
 ring = { version = "0.17", optional = true, features = ["wasm32_unknown_unknown_js"] }
 rustls-pki-types = { version = "1", optional = true, features = ["web"] }
 
-# Native only: tokio's `full` and criterion do not build for wasm32, where
-# the one test target is `tests/pq_kx_wasm.rs` (wasm-bindgen-test).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 criterion = "0.8"
-# Inflates the zlib-compressed C2SP CCTV age vectors (`cctv_age_stream_vectors`
-# in src/media.rs).
 miniz_oxide = "0.8"
-# Raw ChaCha20 block 0 (the Poly1305 key) for the two-key chunk fixture.
-# Already in the tree through chacha20poly1305.
 chacha20 = "=0.10.2"
 
 # Pinned to the locked wasm-bindgen 0.2.129 (the Worker build's), so the test

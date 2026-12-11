@@ -1,9 +1,3 @@
-//! The scrub's catalogue ([`crate::scrub`]).
-//!
-//! One run at a time owns the scrub lease. Enrollment, due-time changes
-//! and repairs are fenced by its token. Each list uses an indexed range
-//! with a hard page size; extent rows are joined by primary key.
-
 use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
@@ -19,11 +13,6 @@ use crate::types::{
 
 const ENROLL_PAGE: i64 = 128;
 
-/// The newest post of extent `e`'s articles, for its copies' age order:
-/// a packed plan's post time, else the latest of its article rows. 0 (a
-/// time nobody knows, never sampled) when any article has none. The same
-/// definition in both layouts, so packing does not move an extent. Set
-/// once, at enrollment.
 macro_rules! newest_post {
     () => {
         "COALESCE(CASE WHEN e.plan IS NOT NULL THEN NULLIF(e.posted_at, 0) ELSE \
@@ -32,8 +21,6 @@ macro_rules! newest_post {
     };
 }
 
-/// [`crate::scrub::NEVER_MS`] as SQL text: the deadline of a check that
-/// has none (a full read-back with `SCRUB_FULL_INTERVAL_DAYS=off`).
 macro_rules! never {
     () => {
         "9007199254740991"
@@ -66,7 +53,6 @@ macro_rules! backfill_sql {
 const BACKFILL: &str = backfill_sql!("NULL", " INDEXED BY extents_scrub_enrolled");
 const BACKFILL_PG: &str = backfill_sql!("CAST(NULL AS bigint)", "");
 
-/// The run that holds the lease is the one with token `?2`.
 macro_rules! run_holds {
     () => {
         "EXISTS (SELECT 1 FROM scrub_state WHERE id = 1 AND lease_token = ?2)"
@@ -88,11 +74,6 @@ macro_rules! enroll_copies {
              SELECT e.id, ?1, ", $projection, ", ", newest_post!(), " FROM ", $items, " JOIN extents e ON e.id = ", $extent,
             " WHERE e.safety_state <> 'deleted' AND (e.safety_state = 'released' OR e.scrub_enrolled = 1) AND ",
             run_holds!(),
-            // A copy already enrolled keeps its clocks, except a full
-            // read-back schedule of the other kind: one with a deadline
-            // when the full read-back is off now, or none when it is on.
-            // A pending loss keeps its confirming read either way, and so
-            // does a legacy recheck asked for once (its phase 0).
             " ON CONFLICT(extent_id, backbone) DO UPDATE SET full_at = excluded.full_at, \
               full_phase_at = excluded.full_phase_at WHERE scrub_copies.full_loss_at IS NULL \
               AND scrub_copies.full_phase_at <> 0 \
@@ -178,9 +159,6 @@ fn json(value: &impl serde::Serialize) -> Result<SqlValue> {
         .map_err(|_| BridgeError::Invalid("scrub schedule"))
 }
 
-/// Spread extents across the intervals, but group one extent's copies
-/// so a run can check them with one plan load. When full is a multiple
-/// of STAT, choose one of its STAT slots within the full interval.
 fn phase(id: &str, [stat, full]: [i64; 2]) -> [i64; 2] {
     let bytes = Sha256::digest(id.as_bytes());
     let stat_seed = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
@@ -194,11 +172,6 @@ fn phase(id: &str, [stat, full]: [i64; 2]) -> [i64; 2] {
     [a, b]
 }
 
-/// `intervals`: the STAT and full read-back cadences in ms. A full cadence
-/// of 0 is none: every copy's full deadline is [`crate::scrub::NEVER_MS`].
-/// A change between the two kinds walks the enrolled extents again, as a
-/// change of the backbones does, and moves each copy's full deadline to
-/// the new kind (a copy with a loss on record keeps its confirming read).
 pub(super) async fn enroll<S: Sql>(
     c: &SqlCatalog<S>,
     token: u64,
@@ -217,8 +190,6 @@ pub(super) async fn enroll<S: Sql>(
     let mut labels = backbones.to_vec();
     labels.sort_unstable();
     labels.dedup();
-    // The backbones as before when a full cadence is on, so a catalogue
-    // enrolled before the switch is not walked again for nothing.
     let labels_json = match full_off {
         false => json(&labels)?,
         true => json(&serde_json::json!({ "backbones": labels, "full": "off" }))?,
@@ -237,8 +208,6 @@ pub(super) async fn enroll<S: Sql>(
     let mut after = state.opt_text()?;
     let mut epoch = state.opt_ms()?.unwrap_or(now);
     if changed {
-        // Anchor the whole first pass, not each page, to the same epoch.
-        // On first enable the pending index holds the whole inventory.
         epoch = now;
         after = previous.map(|_| String::new());
     }
@@ -277,8 +246,6 @@ pub(super) async fn enroll<S: Sql>(
     }
     let mut stmts = Vec::<Stmt>::new();
     if !work.is_empty() {
-        // One small statement per backbone, with the same bounded extent page.
-        // Conflict means a prior enrollment already established the clocks.
         let entries: Vec<_> = work
             .iter()
             .map(|(id, (released, legacy_retry))| {
@@ -293,12 +260,7 @@ pub(super) async fn enroll<S: Sql>(
                         UnixMs(crate::scrub::NEVER_MS),
                     ),
                 };
-                // A legacy result does not identify a backbone. Recheck
-                // every copy in full without marking any loss confirmed.
                 let first_full = legacy_retry.map_or(full, |retry| retry.min(full));
-                // The recheck is marked as asked for once, whatever the
-                // cadence: a switch of the cadence keeps it, and no run
-                // moves it to never unread.
                 let phase = match legacy_retry {
                     Some(_) => UnixMs(crate::scrub::RETRY_PHASE_MS),
                     None => full,
@@ -347,8 +309,6 @@ const DUE: &str = concat!(
      WHERE s.backbone = ?1 AND MIN(stat_at, full_at) <= ?2 \
      ORDER BY MIN(stat_at, full_at), s.extent_id LIMIT ?3"
 );
-// LIMIT the schedule before joining to extents. The cascading FK ensures
-// that this cannot drop a schedule that the SQLite join would have skipped.
 const DUE_PG: &str = concat!(
     "SELECT ", extent_cols!(), ", scrub_result, last_scrubbed_at, scrub_next_at, stat_at, full_at, \
        stat_loss_at, full_loss_at, stat_phase_at, full_phase_at \
@@ -374,15 +334,10 @@ macro_rules! watch_sql {
 const WATCH: &str = watch_sql!(" INDEXED BY extents_scrub_watch");
 const WATCH_PG: &str = watch_sql!("");
 
-// The age sample: one backbone's copies by the newest post of their
-// extent (`scrub_copies_age`), the same order for article-row and packed
-// plans, joined to their extents by key. Each page is at most `?4` index
-// entries; an extent that is no longer released is passed over by the
-// caller, and whether a live object holds one is a point read of its own
-// (`LIVE`). SQLite seeks on the cursor tuple: its index predicate and
-// this one are written `(posted_at > 0) IS TRUE`, which is no range bound
-// SQLite could prefer to the cursor (a tie of many copies is skipped by
-// the seek, not walked).
+// SQLite seeks on the cursor tuple: its index predicate and this one are
+// written `(posted_at > 0) IS TRUE`, which is no range bound SQLite could
+// prefer to the cursor (a tie of many copies is skipped by the seek, not
+// walked).
 const SAMPLE: &str = concat!(
     "SELECT ",
     extent_cols!(),
@@ -394,7 +349,6 @@ const SAMPLE: &str = concat!(
      ORDER BY s.posted_at, s.extent_id LIMIT ?4"
 );
 
-// A copy of `?1` with no age key: one enrolled before stage 0010.
 macro_rules! unkeyed_sql {
     ($index:literal) => {
         concat!(
@@ -406,7 +360,6 @@ macro_rules! unkeyed_sql {
 }
 const UNKEYED: &str = unkeyed_sql!(" INDEXED BY scrub_copies_unkeyed");
 const UNKEYED_PG: &str = unkeyed_sql!("");
-// LIMIT the index range before joining to extents.
 const SAMPLE_PG: &str = concat!(
     "SELECT ",
     extent_cols!(),
@@ -430,8 +383,6 @@ pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 6] {
     ]
 }
 
-/// Whether `backbone` has a copy with no age key (enrolled before stage
-/// 0010): the sample refuses that backbone, as its order would skip it.
 pub(super) async fn sample_unkeyed<S: Sql>(c: &SqlCatalog<S>, backbone: &str) -> Result<bool> {
     let rows = c
         .sql
@@ -440,9 +391,6 @@ pub(super) async fn sample_unkeyed<S: Sql>(c: &SqlCatalog<S>, backbone: &str) ->
     Ok(!rows.is_empty())
 }
 
-/// One page of the age sample on `backbone`: `(newest post, a STAT loss
-/// on record, candidate)`,
-/// oldest first, after `after`.
 pub(super) async fn sample_page<S: Sql>(
     c: &SqlCatalog<S>,
     backbone: &str,
@@ -450,7 +398,6 @@ pub(super) async fn sample_page<S: Sql>(
     limit: u32,
 ) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
     let limit = limit.min(crate::scrub::SCRUB_PAGE);
-    // Before every known post time (`posted_at > 0`).
     let (at, id) = after.map_or((0, ""), |(at, id)| (*at, id.as_str()));
     let sql = c.sql.dialect().pick(SAMPLE, SAMPLE_PG);
     let rows = c
@@ -473,7 +420,6 @@ pub(super) async fn sample_page<S: Sql>(
         let full_loss_at = extra.opt_ms()?;
         let key = extra.num::<i64>()?;
         let stat_loss = extra.opt_ms()?.is_some();
-        // The sample is a copy check: no repair watch rides along.
         candidate.watch_at = None;
         if let (Some(due_at), Some(phase_at)) = (full_at, full_phase_at) {
             candidate.checks.push(ScrubCheck {
@@ -511,7 +457,6 @@ pub(super) async fn sample_state<S: Sql>(
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    // A row this version cannot read starts the week's sample afresh.
     Ok(serde_json::from_str(&Cols::new(row).text()?).ok())
 }
 
@@ -623,8 +568,6 @@ const ADVANCE_STAT: &str =
     "UPDATE scrub_copies SET stat_at = ?4, stat_loss_at = ?5, stat_phase_at = ?6 \
              WHERE extent_id = ?1 AND backbone = ?2 AND stat_at = ?3";
 
-// H6: a scheduled BODY check that passed is a full read-back of the plan
-// `?3`, as verify's body pass is (`STAMP_LAST_BODY_VERIFY`). Forward only.
 const STAMP_VERIFIED: &str = "UPDATE extents SET last_verified_at = ?2 \
     WHERE id = ?1 AND plan_rev = ?3 AND (last_verified_at IS NULL OR last_verified_at < ?2)";
 
@@ -804,7 +747,6 @@ pub(super) async fn defer<S: Sql>(
     Ok(changed == 1)
 }
 
-// A repair cannot resurrect a deleted or overwritten generation.
 const REPIN_GUARD: &str = concat!(
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT ",
     run_holds!(),
@@ -820,12 +762,6 @@ const REPIN_OUTBOX: &str =
     last_error = NULL, updated_at = ?2, lease_token = lease_token + 1, lease_owner = NULL, \
     lease_until = NULL WHERE extent_id = ?1 AND stage = 'done'";
 
-// Write-ahead intents of the scrub's safety PUTs: one row of
-// `scan_cursors` per PUT, keyed `scrub-put:<until>:<extent>` with `until`
-// (the time after which the PUT can no longer land) zero-padded, so the
-// key order is the order of expiry. Written before the PUT; a later run
-// reconciles the expired ones, oldest first, with the guarded GC enqueue,
-// then removes them. A newer intent can never hold up an expired one.
 const PUT_INTENT: &str = "INSERT OR REPLACE INTO scan_cursors(k, v) VALUES (?1, ?2)";
 const PUT_INTENT_PG: &str = "INSERT INTO scan_cursors(k, v) VALUES (?1, ?2) \
     ON CONFLICT (k) DO UPDATE SET v = excluded.v";
@@ -858,8 +794,6 @@ pub(super) async fn put_intent<S: Sql>(
     Ok(())
 }
 
-/// The intents whose PUT can no longer land at `now`, oldest expiry first,
-/// at most `limit`: `(key, extent)`.
 pub(super) async fn put_intents_due<S: Sql>(
     c: &SqlCatalog<S>,
     now: UnixMs,
@@ -889,8 +823,6 @@ pub(super) async fn drop_put_intent<S: Sql>(c: &SqlCatalog<S>, key: &str) -> Res
     Ok(())
 }
 
-// The re-pin of `?2` (its `now`) is the one on the row: a point read
-// after a batch whose reply was lost.
 const REPIN_LANDED: &str = "SELECT COUNT(*) FROM extents WHERE id = ?1 \
     AND safety_state = 'held' AND scrub_result = 'repairing' AND last_scrubbed_at = ?2";
 
@@ -949,30 +881,19 @@ pub(super) async fn repin<S: Sql>(
     let dialect = c.sql.dialect();
     let mut stmts: Vec<Stmt> = vec![
         (REPIN_GUARD, vec![text(extent.as_str()), uint(token)?]),
-        // Pinned again: no eviction listing from before can begin on it
-        // (`evict_seq`), and the copy it holds is counted.
         (
             REPIN_EXTENT,
             vec![text(extent.as_str()), ms(now), ms(next_at)],
         ),
-        // Back to verify, at once, from the first backbone, with its
-        // attempts counted afresh. Any lease on the row is dead.
         (REPIN_OUTBOX, vec![text(extent.as_str()), ms(now)]),
     ];
     if !unread.is_empty() {
-        // No provider served the bytes: a failed full read of the current
-        // plan on each of these backbones, so verify reads them in full
-        // and no release counts them until that read passes (whatever
-        // `STAT` says, under either VERIFY_MODE).
         let labels =
             serde_json::to_string(unread).map_err(|_| BridgeError::Invalid("backbone labels"))?;
         stmts.push((
             dialect.pick(REPIN_VERIFICATIONS, REPIN_VERIFICATIONS_PG),
             vec![text(extent.as_str()), text(&labels), ms(now)],
         ));
-        // The existing verify job now owns these failures. If the repair
-        // releases, require a fresh finding before another re-pin, and
-        // still give the repaired copy its own scheduled BODY pass.
         stmts.push((
             dialect.pick(REPIN_COPIES, REPIN_COPIES_PG),
             vec![text(extent.as_str()), text(&labels), ms(next_at)],
@@ -1037,11 +958,6 @@ const END: &str = "UPDATE scrub_state SET lease_until = NULL, runs = runs + 1, \
     last_incident = ?12, incident_clean = ?13, incident_clean_by = ?14, incident_body_by = ?15 \
     WHERE id = 1 AND lease_token = ?2";
 
-/// Adds a run's totals and frees the lease, and stores the backbones no
-/// loss is repaired on (`last_incident`, a JSON array; NULL = none), as
-/// the run worked them out ([`ScrubRun::blocked`]). One run at a time
-/// holds the lease, so the read at its start and this write are not
-/// raced.
 pub(super) async fn end<S: Sql>(
     c: &SqlCatalog<S>,
     token: u64,

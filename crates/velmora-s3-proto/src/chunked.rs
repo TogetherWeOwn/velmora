@@ -14,13 +14,6 @@
 //!   trailing checksum signed by `x-amz-trailer-signature`.
 //! - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: no chunk signatures; the
 //!   trailing checksum is the integrity check (TLS protects it in transit).
-//!
-//! [`ChunkedDecoder`] is incremental: it takes the encoded body in pieces
-//! of any size and hands decoded bytes to a sink as they arrive, keeping
-//! only one bounded header or trailer line. A chunk's bytes reach the sink
-//! before that chunk's signature is checked, so callers must not publish
-//! anything until [`ChunkedDecoder::finish`] (via
-//! [`crate::UploadValidator::finish`]) succeeds.
 
 use std::fmt;
 
@@ -36,16 +29,12 @@ pub(crate) const UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// Longest chunk-header or trailer line, CRLF excluded. A signed header is
-/// at most 16 hex digits + `;chunk-signature=` + 64 hex digits = 97 bytes.
 pub const MAX_LINE_BYTES: usize = 256;
-/// Most trailer lines: one checksum and one trailer signature.
 const MAX_TRAILER_LINES: usize = 2;
 /// Smallest non-final chunk of the signed variants (AWS: 8 KiB). It bounds
 /// the HMAC work per decoded byte.
 pub const MIN_SIGNED_CHUNK_BYTES: u64 = 8192;
 
-/// Which `aws-chunked` variant the signed `x-amz-content-sha256` selected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Streaming {
     Signed,
@@ -70,9 +59,6 @@ impl Streaming {
     }
 }
 
-/// What a signed stream chains from: the verified request's signing key,
-/// timestamp, scope and seed signature. Deliberately not Debug-printing
-/// the key.
 #[derive(Clone)]
 pub struct StreamingSeed {
     pub(crate) key: [u8; 32],
@@ -109,7 +95,6 @@ impl StreamingSeed {
     }
 }
 
-/// The trailing checksum a stream carried, base64 as sent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Trailer {
     pub algorithm: ChecksumAlgorithm,
@@ -117,46 +102,33 @@ pub struct Trailer {
 }
 
 enum State {
-    /// Reading a chunk header line.
     Header,
-    /// Inside chunk data; this many bytes remain.
     Data(u64),
-    /// After chunk data; this many bytes of its CRLF have been read.
     DataEnd(u8),
-    /// Reading trailer lines.
     Trailer,
     Done,
 }
 
-/// Incremental `aws-chunked` decoder. See the module documentation.
 pub struct ChunkedDecoder {
     mode: Streaming,
     seed: Option<StreamingSeed>,
-    /// The previous signature in the chain (hex).
     previous: String,
-    /// Declared trailer, from the signed `x-amz-trailer`.
     declared: Option<ChecksumAlgorithm>,
     expected: u64,
     decoded: u64,
     state: State,
     line: Vec<u8>,
-    /// Signature claimed by the current chunk's header.
     claimed: Option<[u8; 32]>,
     chunk: Sha256,
-    /// Length of the previous data chunk, for the signed minimum.
     last_len: Option<u64>,
     trailer: Option<Trailer>,
     trailer_signature: Option<[u8; 32]>,
     trailer_lines: usize,
-    /// The last trailer line ended in a bare LF; a CRLF right after it is
-    /// that line's terminator, not the blank line that ends the trailer.
     bare_lf: bool,
     failed: bool,
 }
 
 impl ChunkedDecoder {
-    /// `seed` is required for the signed variants and ignored otherwise.
-    /// `declared` is the algorithm named by `x-amz-trailer`.
     pub fn new(
         mode: Streaming,
         seed: Option<StreamingSeed>,
@@ -193,8 +165,6 @@ impl ChunkedDecoder {
         })
     }
 
-    /// Decodes the next piece of the encoded body, handing decoded bytes to
-    /// `sink`. The first error is sticky.
     pub fn push(
         &mut self,
         mut input: &[u8],
@@ -215,8 +185,6 @@ impl ChunkedDecoder {
         result
     }
 
-    /// The stream is complete: the final chunk and the trailer section were
-    /// read and every signature matched. Returns the trailing checksum.
     pub fn finish(self) -> Result<Option<Trailer>> {
         if self.failed {
             return Err(ErrorCode::InvalidRequest);
@@ -274,7 +242,6 @@ impl ChunkedDecoder {
                 if seen == 0 {
                     self.state = State::DataEnd(1);
                 } else {
-                    // Only the signed variants hash chunks.
                     if self.seed.is_some() {
                         let digest = hex(&std::mem::take(&mut self.chunk).finalize());
                         self.check_chunk(&digest)?;
@@ -287,9 +254,6 @@ impl ChunkedDecoder {
         }
     }
 
-    /// Accumulates one CRLF-terminated line; `None` while incomplete.
-    /// One line. Chunk headers must end in CRLF; a trailer line may also end
-    /// in a bare LF (`bare` = true), which some clients send before the CRLF.
     fn take_line<'a>(
         &mut self,
         input: &'a [u8],
@@ -341,7 +305,6 @@ impl ChunkedDecoder {
             (true, None) | (false, Some(_)) => return Err(ErrorCode::InvalidRequest),
             (false, None) => None,
         };
-        // Only the last data chunk may be shorter than the signed minimum.
         if size > 0
             && self.mode.signed()
             && self.last_len.is_some_and(|n| n < MIN_SIGNED_CHUNK_BYTES)
@@ -362,8 +325,6 @@ impl ChunkedDecoder {
         Ok(())
     }
 
-    /// Checks the current chunk's claimed signature against its data
-    /// digest and advances the chain.
     fn check_chunk(&mut self, digest: &str) -> Result<()> {
         let Some(seed) = &self.seed else {
             return Ok(());
@@ -648,7 +609,6 @@ mod tests {
         let mut bad = CHUNK_SIGS;
         bad[0] = "zz";
         assert_eq!(signed(bad, false), ErrorCode::SignatureDoesNotMatch);
-        // A chain seeded from another request does not verify.
         let encoded = body(TRAILER_CHUNK_SIGS, TRAILER);
         assert_eq!(
             decode(
@@ -662,7 +622,6 @@ mod tests {
             .unwrap_err(),
             ErrorCode::SignatureDoesNotMatch
         );
-        // Trailer value changed under a valid trailer signature.
         let encoded = body(TRAILER_CHUNK_SIGS, &TRAILER.replace("sOO8/Q==", "AAAAAA=="));
         assert_eq!(
             decode(
@@ -676,7 +635,6 @@ mod tests {
             .unwrap_err(),
             ErrorCode::SignatureDoesNotMatch
         );
-        // The trailer signature is required.
         let unsigned_trailer = TRAILER.split_inclusive("\r\n").next().unwrap();
         let encoded = body(TRAILER_CHUNK_SIGS, unsigned_trailer);
         assert_eq!(
@@ -735,12 +693,9 @@ mod tests {
 
     #[test]
     fn trailer_line_may_end_in_lf_before_crlf() {
-        // `name:value\n\r\n\r\n`, the documented trailing-LF variant.
         let wire = b"3\r\nabc\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\n\r\n\r\n";
         let (_, trailer) = unsigned(wire, 3).unwrap();
         assert_eq!(trailer.unwrap().value, "AAAAAAAAAAA=");
-        // A bare LF on its own is still not a blank line, and chunk headers
-        // stay strict CRLF.
         for bad in [
             &b"3\r\nabc\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\n\n"[..],
             &b"3\nabc\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n"[..],
@@ -754,13 +709,10 @@ mod tests {
         let ok = b"3\r\nabc\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n";
         assert!(unsigned(ok, 3).is_ok());
         for (bad, code) in [
-            // Missing final 0-chunk / truncated anywhere.
             (&b"3\r\nabc\r\n"[..], ErrorCode::IncompleteBody),
             (b"3\r\nabc\r\n0\r\n", ErrorCode::IncompleteBody),
             (b"3\r\nab", ErrorCode::IncompleteBody),
-            // Trailer missing although declared.
             (b"3\r\nabc\r\n0\r\n\r\n", ErrorCode::IncompleteBody),
-            // Bad CRLFs, sizes and extensions.
             (b"3\nabc\r\n0\r\n\r\n", ErrorCode::InvalidRequest),
             (b"3\r\nabcX\n0\r\n\r\n", ErrorCode::InvalidRequest),
             (b"x\r\nabc\r\n", ErrorCode::InvalidRequest),
@@ -769,9 +721,7 @@ mod tests {
             (b"3;chunk-signature=00\r\nabc\r\n", ErrorCode::InvalidRequest),
             (b"3;foo=bar\r\nabc\r\n", ErrorCode::InvalidRequest),
             (b"00000000000000003\r\nabc\r\n", ErrorCode::InvalidRequest),
-            // More data than declared.
             (b"4\r\nabcd\r\n", ErrorCode::IncompleteBody),
-            // Unknown or repeated trailers, bytes after the end.
             (
                 b"3\r\nabc\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n",
                 ErrorCode::InvalidRequest,
@@ -800,22 +750,18 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
-        // An oversize header line fails before the line ends.
         let long = vec![b'0'; MAX_LINE_BYTES + 3];
         let mut d = ChunkedDecoder::new(Streaming::UnsignedTrailer, None, None, 3).unwrap();
         assert_eq!(
             d.push(&long, &mut |_| Ok(())).unwrap_err(),
             ErrorCode::InvalidRequest
         );
-        // Errors are sticky.
         assert!(d.push(b"0\r\n\r\n", &mut |_| Ok(())).is_err());
         assert!(d.finish().is_err());
     }
 
     #[test]
     fn signed_chunks_below_the_minimum_are_refused() {
-        // Two 1-byte data chunks: the first is non-final and too small. Its
-        // signature is checked first, so sign it properly.
         let seed = signed_seed();
         let first = seed.sign(
             "AWS4-HMAC-SHA256-PAYLOAD",
@@ -855,7 +801,6 @@ mod tests {
         assert!(
             ChunkedDecoder::new(Streaming::SignedTrailer, Some(seed.clone()), None, 1).is_err()
         );
-        // Debug output never carries the signing key.
         let shown = format!("{seed:?}");
         assert!(shown.contains("StreamingSeed") && !shown.contains("key"));
     }

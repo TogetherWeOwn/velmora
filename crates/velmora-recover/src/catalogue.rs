@@ -1,6 +1,3 @@
-//! The restore view of an authenticated index. Ciphertext pack selection
-//! and decoding stay in the kit reader, not in the restore path.
-
 use crate::{
     extent::{open_extent, BodySource, Extent, ExtentError},
     object_hash::ObjectHashes,
@@ -27,10 +24,8 @@ pub struct Object {
     pub key: String,
     pub generation: String,
     pub size: u64,
-    /// Keep authenticated metadata raw until the object is selected.
     pub etag: String,
     pub checksum: Option<String>,
-    /// Annotation from an external source inventory; not bound to this generation.
     pub source_md5: Option<Vec<u8>>,
     pub extents: Vec<Reference>,
 }
@@ -267,8 +262,6 @@ impl SelectedChecksums {
     }
 }
 
-// Composite checksums describe ordered parts. Recovery verifies the bytes
-// with the authenticated extent hashes instead of comparing a full digest.
 fn stored_checksum(input: &str) -> Option<StoredChecksum> {
     #[derive(serde::Deserialize)]
     struct Checksum {

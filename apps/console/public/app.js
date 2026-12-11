@@ -8,8 +8,7 @@ const PART_CONCURRENCY = 2;
 const RETRIES = 4;
 
 const $ = (id) => document.getElementById(id);
-// What the server says about this session (see /api/session).
-const session = { email: "", adopt: null }; // null: not known yet
+const session = { email: "", adopt: null };
 const state = { bucket: "", prefix: "", ...emptyListing(), selected: new Set(), filter: "", listing: "ok" };
 
 function el(tag, props = {}, ...children) {
@@ -52,7 +51,6 @@ async function api(path, { method = "GET", body, query } = {}) {
   try {
     data = await res.json();
   } catch {
-    /* not JSON (an Access redirect or a 403 page) */
   }
   if (!res.ok) throw new ApiError(res.status, data?.error, data?.message || data?.error);
   return data;
@@ -78,9 +76,6 @@ function fmtDate(s) {
 
 const baseName = (k) => k.replace(/\/$/, "").split("/").pop();
 
-// ---------------------------------------------------------------------------
-// Navigation (hash: #/<bucket>/<prefix>)
-
 function go(bucket, prefix = "") {
   location.hash = "#/" + encodeURIComponent(bucket) + (prefix ? "/" + encodeURIComponent(prefix) : "");
 }
@@ -99,9 +94,6 @@ window.addEventListener("hashchange", () => {
   const { bucket, prefix } = readHash();
   open(bucket, prefix);
 });
-
-// ---------------------------------------------------------------------------
-// Buckets
 
 async function loadBuckets() {
   const ul = $("buckets");
@@ -129,12 +121,8 @@ $("new-bucket").addEventListener("submit", async (ev) => {
       await api("/buckets", { method: "POST", body: { name } });
       toast(`Bucket ${name} created`);
     } catch (e) {
-      // Exists already (made elsewhere, or a create whose grant failed):
-      // the console gets access to it only if the user says so.
       if (e.code !== "BucketAlreadyExists") throw e;
       const operatorMust = `${name} already exists; an operator must list it in ADOPT_BUCKETS to use it here.`;
-      // Offered only where the deploy allows adopting at all.
-      // Unknown (session not loaded) still offers it: the server decides.
       if (session.adopt === false) return toast(operatorMust);
       const answer = await dialog("Bucket exists", el("p", {}, `${name} already exists. Give this console read-write access to it? This cannot be undone from the console.`), [
         ["Cancel", "cancel", "ghost"],
@@ -157,9 +145,6 @@ $("new-bucket").addEventListener("submit", async (ev) => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// Listing
-
 async function open(bucket, prefix) {
   state.bucket = bucket;
   state.prefix = prefix;
@@ -168,10 +153,7 @@ async function open(bucket, prefix) {
   $("search").value = "";
   for (const b of $("buckets").querySelectorAll("button")) b.setAttribute("aria-current", String(b.textContent === bucket));
   renderCrumbs();
-  // No row of the previous folder stays clickable while this one loads.
   Object.assign(state, emptyListing());
-  // A "Load more" still running for the folder left must not block this
-  // one; its late answer is dropped by the sequence check.
   moreInFlight = false;
   $("more").disabled = false;
   render();
@@ -186,17 +168,13 @@ async function loadPage(more) {
   const { bucket, prefix } = state;
   let token = null;
   if (more) {
-    // One "Load more" at a time, each token once, and never page 1 again.
     if (moreInFlight) return;
     token = takeMoreToken(state);
     if (!token) return render();
     moreInFlight = true;
   }
-  // Only the newest listing may change the view: a slow answer for a
-  // folder or bucket left meanwhile is dropped, success or failure.
   const seq = ++listSeq;
   if (!more) {
-    // A fresh listing supersedes any "Load more" still running.
     moreInFlight = false;
     $("more").disabled = false;
     state.listing = "loading";
@@ -211,7 +189,6 @@ async function loadPage(more) {
   } catch (e) {
     failure = e;
   } finally {
-    // Only the newest request may release the button.
     if (more && seq === listSeq) {
       moreInFlight = false;
       $("more").disabled = false;
@@ -224,9 +201,7 @@ async function loadPage(more) {
       Object.assign(state, emptyListing());
       state.listing = `Could not list this folder: ${failure.message}`;
     } else {
-      // The page was not loaded: its token may be tried again.
       releaseToken(state, token);
-      // A failed "Load more" keeps the rows; it must not leave "Loading…" behind.
       if (state.listing === "loading") state.listing = "ok";
     }
   } else {
@@ -297,7 +272,6 @@ function render() {
     );
   }
   $("rows").replaceChildren(...rows);
-  // "Empty" only after a listing that succeeded; otherwise say what is going on.
   const listing = state.listing || "ok";
   $("empty").textContent =
     listing === "loading" ? "Loading…" : listing === "ok" ? "Empty folder. Drop files or folders here." : listing;
@@ -343,15 +317,8 @@ function downloadUrl(key) {
   return "/api/download?" + new URLSearchParams({ bucket: state.bucket, key });
 }
 
-// ---------------------------------------------------------------------------
-// Dialogs
-
-// One shared <dialog>: dialogs (some opened by background uploads) wait
-// their turn, so an answer never belongs to another question.
 let dialogChain = Promise.resolve();
 
-// A click that lands in the first 300 ms of a dialog was meant for what
-// was under the pointer before (a double click, a queued dialog).
 $("dialog-buttons").addEventListener(
   "click",
   (e) => {
@@ -403,15 +370,10 @@ function kv(pairs) {
   return el("dl", { class: "kv" }, ...pairs.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v ?? "")]));
 }
 
-// ---------------------------------------------------------------------------
-// Info
-
-/** A one-word summary of velmora's per-extent state. */
 function lifecycle(st) {
   if (!st || st.unavailable || !Array.isArray(st.extents)) return ["unknown", ""];
   const xs = st.extents;
   if (!xs.length) return ["empty", "good"];
-  // Stages: post → verify → release → done (or dead / cancelled).
   if (xs.some((x) => x.stage === "dead")) return ["failed: a job is dead", "warn"];
   if (xs.every((x) => x.safety_state === "released" || x.safety_state === "deleted")) {
     return ["stored (archived + cached)", "good"];
@@ -479,9 +441,6 @@ async function info(key) {
   await dialog(baseName(key), content, [["Close", "close"]]);
 }
 
-// ---------------------------------------------------------------------------
-// Rename, move, folders, delete
-
 async function listAll(bucket, prefix) {
   const keys = [];
   let token;
@@ -509,7 +468,6 @@ async function renameFile(key) {
 }
 
 async function renameFolder(prefix) {
-  // The bucket is fixed when the operation starts, whatever is browsed meanwhile.
   const bucket = state.bucket;
   let to = await ask("Rename or move folder", "New folder path in this bucket", prefix);
   if (to === null || !to) return;
@@ -589,9 +547,6 @@ $("delete-selected").addEventListener("click", () => {
     sel.filter((k) => k.endsWith("/") && state.folders.includes(k)),
   );
 });
-
-// ---------------------------------------------------------------------------
-// Transfers
 
 function transfer(name, total) {
   $("transfers").hidden = false;
@@ -682,14 +637,12 @@ async function uploadFile(bucket, key, file) {
     }
     const count = Math.ceil(file.size / PART);
     if (count > 10000) throw new ApiError(400, "TooLarge", "larger than 10000 parts of 16 MiB");
-    // Ask before sending gigabytes; the conditional complete still guards a race.
     let overwrite = false;
     const { exists } = await api("/head", { query: { bucket, key } });
     if (exists) {
       if (!(await replaceOk(key))) throw new ApiError(0, "Aborted", "kept the existing object");
       overwrite = true;
     }
-    // Multipart, resumable: the upload id is kept until the upload ends.
     const rk = resumeKey(bucket, key, file);
     let uploadId = localStorage.getItem(rk);
     const done = new Map();
@@ -699,7 +652,6 @@ async function uploadFile(bucket, key, file) {
         for (const p of parts) done.set(p.partNumber, p);
         t.progress(0, `resuming (${done.size} parts already there)`);
       } catch (e) {
-        // Only a gone upload starts over; anything else keeps the id for next time.
         if (e.status !== 404) throw e;
         uploadId = null;
       }
@@ -714,7 +666,6 @@ async function uploadFile(bucket, key, file) {
       try {
         await api("/mpu/abort", { method: "POST", body: { bucket, key, uploadId } });
       } catch {
-        /* listed under unfinished uploads */
       }
     };
     const sent = new Map();
@@ -755,8 +706,6 @@ async function uploadFile(bucket, key, file) {
     try {
       await Promise.all(Array.from({ length: PART_CONCURRENCY }, worker));
     } catch (e) {
-      // One part failed for good: stop the other uploader too. The upload
-      // stays open, so dropping the file again resumes it.
       ctl.abort();
       throw e;
     }
@@ -769,7 +718,6 @@ async function uploadFile(bucket, key, file) {
     try {
       await complete(overwrite);
     } catch (e) {
-      // A refused complete leaves the upload open: it can still be finished.
       if (e.code !== "DestinationExists" || !(await replaceOk(key))) throw e;
       await complete(true);
     }
@@ -790,11 +738,8 @@ async function replaceOk(key) {
   return answer === "ok";
 }
 
-// Batches run one after another, so two drops never race each other.
 let uploadChain = Promise.resolve();
 function uploadAll(items, bucket = state.bucket, base = state.prefix) {
-  // The destination is where the files were dropped, not where the user
-  // is by the time an earlier batch has finished.
   if (!bucket) return toast("Pick a bucket first");
   const run = uploadChain.then(() => uploadBatch(items, bucket, base));
   uploadChain = run.catch(() => {});
@@ -810,7 +755,6 @@ async function uploadBatch(items, bucket, base) {
   if (state.bucket === bucket) loadPage(false);
 }
 
-// Keyboard-reachable buttons open the (hidden) file inputs.
 $("upload-files").addEventListener("click", () => $("pick-files").click());
 $("upload-folder").addEventListener("click", () => $("pick-folder").click());
 $("pick-files").addEventListener("change", (e) => {
@@ -845,7 +789,6 @@ drop.addEventListener("dragleave", () => drop.classList.remove("over"));
 drop.addEventListener("drop", async (e) => {
   e.preventDefault();
   drop.classList.remove("over");
-  // Pinned before the (possibly long) walk of a dropped folder tree.
   const { bucket, prefix } = state;
   if (!bucket) return toast("Pick a bucket first");
   const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
@@ -854,9 +797,6 @@ drop.addEventListener("drop", async (e) => {
   else for (const f of e.dataTransfer.files) out.push({ file: f, path: f.name });
   uploadAll(out, bucket, prefix);
 });
-
-// ---------------------------------------------------------------------------
-// Unfinished uploads and status
 
 $("pending-btn").addEventListener("click", async () => {
   if (!state.bucket) return toast("Pick a bucket first");
@@ -940,15 +880,12 @@ $("status-btn").addEventListener("click", async () => {
   await dialog("velmora status (refreshed on demand)", content, [["Close", "close"]]);
 });
 
-// ---------------------------------------------------------------------------
-
 (async () => {
   try {
     Object.assign(session, await api("/session"));
     const { email } = session;
     $("who").textContent = email;
   } catch {
-    /* shown by the failing calls below */
   }
   const buckets = await loadBuckets();
   const h = readHash();

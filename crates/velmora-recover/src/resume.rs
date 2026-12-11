@@ -1,5 +1,3 @@
-//! Recover into a caller-controlled directory with one writer and no clobber.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -95,8 +93,6 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// No symlinks, devices or pipes. As with any local restore, the caller
-/// must control the output root and not let another program mutate it.
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
@@ -191,8 +187,6 @@ fn open_part(path: &Path) -> io::Result<File> {
     if single_link(&file)? {
         return Ok(file);
     }
-    // A previous process can die after publication links the inode, but
-    // before it unlinks the stage name. Never write through that inode.
     drop(file);
     fs::remove_file(path)?;
     create_state_file(path)
@@ -217,8 +211,6 @@ fn check_stage(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Replay only newline-terminated records. A SIGKILL can leave the final
-/// record torn; truncate that incomplete tail under the writer lock.
 fn read_lines(
     file: &mut File,
     max_line: u64,
@@ -409,7 +401,7 @@ impl OutputRoot {
         // the report retains the original key for lookup in either direction.
         let escaped = escaped(check.key);
         if escaped.is_empty() {
-            dest.push("%"); // not a complete escape sequence
+            dest.push("%");
         } else if escaped.len() <= MAX_COMPONENT_BYTES {
             dest.push(escaped);
         } else {

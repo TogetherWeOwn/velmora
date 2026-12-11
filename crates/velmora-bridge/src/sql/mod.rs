@@ -1,32 +1,3 @@
-//! `SqlCatalog<S: Sql>`: the one `Catalog` implementation (DESIGN §A.11).
-//!
-//! A trait impl cannot be split across files, so this module holds the
-//! whole `impl Catalog` and forwards each method to a free function in the
-//! submodule that owns it. Each submodule belongs to one lane:
-//!
-//! | module | methods |
-//! |---|---|
-//! | `auth` | buckets, access keys, grants |
-//! | `objects` | live object, commit, copy, delete, list, admin status, safety CAS |
-//! | `uploads` | multipart (guarded batches, receipt) |
-//! | `outbox` | leases, article plan, verification, release, dispatcher reads |
-//! | `gc` | due rows, begin, done |
-//! | `permits` | provider connection slots, pool-shared limits |
-//! | `health` | provider load, failures and cooldown |
-//! | `intents` | slices of a multi-extent write: record, publish guard, fence, sweep |
-//! | `recovery` | tombstone-ordered delete, upload extent rows |
-//! | `replay` | recovery replay: extents, article plans, publication |
-//!
-//! An extent is in service while a live generation references it through
-//! `generation_extents`, or a part of an open upload names it. A copy adds
-//! such a reference, so every statement that retires a generation, queues
-//! or runs garbage collection, or decides a release asks that question
-//! (`live_ref!`, `part_ref!`) instead of looking at the one generation the
-//! extent was first written for.
-
-/// True while a live generation references the extent `$x` (an SQL
-/// expression). With `except`, references from that generation do not
-/// count: it is the one being retired.
 macro_rules! live_ref {
     ($x:literal) => {
         concat!(
@@ -50,7 +21,6 @@ macro_rules! live_ref {
     };
 }
 
-/// True while a part of an open upload references the extent `$x`.
 macro_rules! part_ref {
     ($x:literal) => {
         concat!(
@@ -98,9 +68,6 @@ pub mod usage;
 mod versioning;
 
 pub(crate) use health::LOGIN_REFUSED_COOLDOWN_MAX_MS;
-/// Hot-tier statements that must use covering partial indexes.
-/// The eviction job's bounded windows (from the head, after a cursor),
-/// with the scrub's loss check, for SQLite and PostgreSQL: plan tests.
 pub const HOT_EVICT_WINDOWS: [&str; 4] = [
     hot::EVICT_WINDOW_SCRUB,
     hot::EVICT_WINDOW_SCRUB_AFTER,
@@ -114,7 +81,6 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
     (hotctl::HOT_SHAPE, "extents_evictable"),
 ];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
-/// The one-statement read lookup for SQLite and PostgreSQL: plan tests.
 #[doc(hidden)]
 pub const READ_LOOKUP_STATEMENTS: [&str; 4] = [
     read::READ_LOOKUP,
@@ -154,40 +120,25 @@ use crate::types::{
 };
 use crate::types::{R2Copies, Resend, UploadState};
 
-/// `meta` key the guard self-test writes inside its failing batch.
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
-/// Says that a publication batch failed its guard and wrote nothing.
-/// The field is private to this module: only the catalogue code in it
-/// can make one, and [`Recorded::refused`] asks for it, so no other code
-/// in the crate can turn the proof of a record into the one that
-/// deletes it.
 pub(crate) struct GuardRefused(());
 
-/// The scrub's due query, word for word as it runs (for a test of its
-/// query plan).
 #[doc(hidden)]
 pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
     scrub::range_queries(dialect)
 }
 
-/// The catalogue over any [`Sql`] backend.
 pub struct SqlCatalog<S: Sql> {
     pub sql: S,
-    /// Hands out provider permits from memory instead of slot rows
-    /// while it is active ([`crate::gate`]).
     gate: Option<Rc<dyn PermitGate>>,
-    /// When this catalogue last ran the rollout step after an acquire
-    /// that found nothing.
     nudged: Cell<i64>,
     cors_enabled: bool,
     cors_cache: cors::Cache,
-    /// PutBucketVersioning is served ([`Self::enable_bucket_versioning`]).
     versioning_puts: bool,
 }
 
 impl<S: Sql> SqlCatalog<S> {
-    /// Enable bucket CORS after the PostgreSQL or local SQLite migration is present.
     pub fn enable_bucket_cors(&mut self) -> Result<()> {
         if !self.sql.supports_bucket_cors() {
             return Err(BridgeError::Sql(
@@ -198,11 +149,6 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
-    /// Serve PutBucketVersioning (`BUCKET_VERSIONING=on`). Everything else
-    /// about versioning follows the catalogue's `bucket_versioning` rows
-    /// whether or not this is on: a Worker with it off still keeps the
-    /// versions of a bucket configured by another, so the first row can
-    /// only appear once a release that understands versioning serves.
     pub fn enable_bucket_versioning(&mut self) -> Result<()> {
         if !self.sql.supports_bucket_versioning() {
             return Err(BridgeError::Sql(
@@ -224,8 +170,6 @@ impl<S: Sql> SqlCatalog<S> {
         }
     }
 
-    /// The catalogue with a permit gate. Whether permits come from it
-    /// or from the slot rows is the gate's [`PermitGate::active`].
     pub fn with_gate(sql: S, gate: Rc<dyn PermitGate>) -> Self {
         SqlCatalog {
             sql,
@@ -237,16 +181,10 @@ impl<S: Sql> SqlCatalog<S> {
         }
     }
 
-    /// The gate, while permits come from it.
     fn active_gate(&self) -> Option<&dyn PermitGate> {
         self.gate.as_deref().filter(|g| g.active())
     }
 
-    /// The gate a permit of `class` is the business of. A drill's slots
-    /// (`drill_conns`) are never a gate's: they are rows under a name of
-    /// their own that no gate seizes, and a gate asked for one would
-    /// hand out a slot of the provider's `max_conns`, which a drill
-    /// must not take from reads and jobs.
     fn gate_of(&self, class: PermitClass) -> Option<&dyn PermitGate> {
         self.active_gate().filter(|_| class != PermitClass::Drill)
     }
@@ -402,7 +340,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         idem::idem_sweep(self, limit).await
     }
 
-    // admin + auth
     async fn create_bucket(&self, b: &Bucket) -> Result<Guard<()>> {
         let result = auth::create_bucket(self, b).await;
         if self.cors_enabled {
@@ -506,7 +443,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         auth::delete_access_keys(self, akids, now).await
     }
 
-    // reassignment
     async fn access_key_owner(&self, akid: &str) -> Result<Option<crate::ports::KeyOwnership>> {
         reassign::access_key_owner(self, akid).await
     }
@@ -557,7 +493,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         reassign::replay_owner_change(self, change).await
     }
 
-    // objects
     async fn live_object(
         &self,
         bucket: &BucketId,
@@ -691,8 +626,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         id: &GenerationId,
         generation: bool,
     ) -> Result<()> {
-        // A record writer asks. Without the bucket there is no floor to
-        // hold the record's id, and no record may be stored.
         match objects::raise_floor(self, bucket, key, id, generation).await? {
             0 => Err(BridgeError::Invalid("the bucket of the key does not exist")),
             _ => Ok(()),
@@ -750,7 +683,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         objects::key_heads(self, bucket, keys).await
     }
     async fn raise_floors(&self, bucket: &BucketId, ids: &[(&str, &GenerationId)]) -> Result<()> {
-        // As `raise_floor`: without the bucket no record may be stored.
         match objects::raise_floors(self, bucket, ids).await? {
             true => Ok(()),
             false => Err(BridgeError::Invalid("the bucket of the key does not exist")),
@@ -775,8 +707,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         objects::raise_floor(self, bucket, key, id, false).await?;
         objects::settle_floor(self, bucket, key, id).await?;
-        // On a bucket with versioning configured (a restored branch) the
-        // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
             return versioning::replay_marker(self, bucket, key, id, now).await;
         }
@@ -800,7 +730,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         objects::set_safety_state(self, extent, from, to).await
     }
 
-    // uploads
     async fn create_upload(&self, u: &UploadRow) -> Result<()> {
         uploads::create_upload(self, u).await
     }
@@ -910,7 +839,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         uploads::abort_upload(self, t, now).await
     }
 
-    // outbox
     async fn claim(
         &self,
         extent: &ExtentId,
@@ -1000,12 +928,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         permits: &[Permit],
         now: UnixMs,
     ) -> Result<(bool, Vec<bool>)> {
-        // A job's permits, never a drill's: those are renewed one by
-        // one as slot rows (`renew_permit`), and a gate knows none.
         debug_assert!(permits.iter().all(|p| p.class != PermitClass::Drill));
         match self.active_gate() {
-            // The lease stays a fenced row; the permits are renewed at
-            // their gate in the same round.
             Some(gate) => {
                 let (lease, held) =
                     futures_util::future::join(outbox::renew(self, l, now), gate.renew(permits))
@@ -1105,8 +1029,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::outbox_stats(self).await
     }
 
-    /// Writes a marker, then fires the guard, in one batch. Rolled back
-    /// means: the batch reported `GuardFailed` and the marker is absent.
     async fn guard_selftest(&self) -> Result<bool> {
         let key = || vec![SqlValue::Text(GUARD_SELFTEST_KEY.to_string())];
         let outcome = self
@@ -1126,13 +1048,11 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         };
         let marker = self.sql.query(SELFTEST_READ, &key()).await?;
         if !marker.is_empty() {
-            // Atomicity is broken; leave no residue for the next run.
             self.sql.exec(SELFTEST_CLEAN, &key()).await?;
         }
         Ok(guard_fired && marker.is_empty())
     }
 
-    // gc
     async fn gc_enqueue_scrub_safety(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
         gc::gc_enqueue_scrub_safety(self, extent, now).await
     }
@@ -1209,7 +1129,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         gc::gc_orphan_done(self, id, now).await
     }
 
-    // recovery replay
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe> {
         replay::replay_probe(self, g).await
     }
@@ -1295,11 +1214,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         replay::replay_twin(self, g, placements).await
     }
 
-    // provider permits
     async fn seed_permits(&self, providers: &[ProviderConfig]) -> Result<()> {
         permits::seed_permits(self, providers).await?;
-        // A gate that cannot be reached is told again by the next call:
-        // the rest of the caller's work does not wait for it.
         let _ = permits::sweep_gates(self, self.gate.as_deref()).await;
         Ok(())
     }
@@ -1314,12 +1230,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             Some(gate) => gate.acquire(p, class, holder).await?,
             None => permits::acquire_permit(self, p, class, holder, now).await?,
         };
-        // After a change of `PERMITS` the other side may still own the
-        // slots: the rollout step runs now, not at the next sweep. A
-        // gate says so itself when it is not in charge; the slot rows
-        // cannot, so there nothing free is taken for it. At most once
-        // per [`NUDGE_EVERY_MS`], and a failure of it is not a failure
-        // of the acquire.
         let gate = self.gate.as_deref().filter(|_| class != PermitClass::Drill);
         if let (None, Some(gate)) = (&permit, gate) {
             let due = match gate.active() {
@@ -1356,13 +1266,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         }
     }
 
-    // provider pool
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
         let Some(gate) = self.active_gate() else {
             return health::provider_load(self, now).await;
         };
-        // The order of providers is a preference, not worth a request
-        // to every gate. An absent provider counts as zero load in Pool.
         let load = health::provider_health(self).await?;
         Ok(health::merge_gate_load(load, gate.hint(now)))
     }
@@ -1408,7 +1315,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::pack_plans(self, limit).await
     }
 
-    // usage counters
     async fn usage_counters(&self) -> Result<UsageCounters> {
         usage::counters(self).await
     }
@@ -1437,7 +1343,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         usage::off(self).await
     }
 
-    // scrub
     async fn scrub_take(&self, now: UnixMs, until: UnixMs) -> Result<Option<u64>> {
         scrub::take(self, now, until).await
     }
@@ -1560,7 +1465,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         scrub::end(self, token, run, now).await
     }
 
-    // hot tier
     async fn hot_stats(&self) -> Result<HotStats> {
         hot::hot_stats(self).await
     }
@@ -1733,7 +1637,6 @@ fn pg_manifest(statements: &[(&'static str, &str)]) -> Vec<(&'static str, Vec<Sq
         .collect()
 }
 
-/// Test inventory of the complete data-path statement texts and their bind types.
 #[doc(hidden)]
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
@@ -1796,9 +1699,6 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        // Count every generated replay and hot-controller lookup arity,
-        // both wire signatures for the nullable hot-controller guard, and
-        // all 14 full-GC statements.
         assert_eq!(statements.len(), 412, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());

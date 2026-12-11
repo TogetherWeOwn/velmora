@@ -133,8 +133,6 @@ fn frozen_d1_comment_handling_matches_sqlite() {
 
     let mut mismatches = Vec::new();
     for (sql, expected) in cases {
-        // Batch follows sqlite3_prepare's tail instead of silently ignoring it.
-        // The freeze allows exactly one statement, and only if it is read-only.
         let mut batch = Batch::new(&db, sql);
         let sqlite = matches!(batch.next(), Ok(Some(stmt)) if stmt.readonly())
             && matches!(batch.next(), Ok(None));

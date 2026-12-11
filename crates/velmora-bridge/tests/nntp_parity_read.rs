@@ -1,8 +1,3 @@
-//! Cold reads of extents with parity over two providers: parity is read
-//! only for articles that are lost where they were asked for, a reader
-//! that could not be asked is never taken for one that lost them, and a
-//! rebuild holds its room in the byte budget or does not start.
-
 mod nntp_support;
 mod service_support;
 
@@ -24,12 +19,9 @@ use velmora_bridge::parity;
 use velmora_bridge::service::PIECE_WAIT_MS;
 use velmora_bridge::*;
 
-/// Three data articles and one parity article.
 const THREE: usize = 1_500_000;
-/// Ten data articles and two parity articles.
 const TEN: usize = 6_500_000;
 
-/// An extent that is only on Usenet, with what the rig reads it from.
 struct Stripe {
     rig: Rig,
     s: Seeded,
@@ -37,9 +29,6 @@ struct Stripe {
     parity: Vec<ArticleRow>,
 }
 
-/// `p0` posts an extent of `len` plaintext bytes with its parity, every
-/// provider after it has all of it by peering, and the safety copy is
-/// gone. Every call to a provider is noted from here on.
 async fn posted(n: u8, len: usize, providers: usize) -> Stripe {
     let specs: Vec<Spec> = ["bb0", "bb1", "bb2"][..providers]
         .iter()
@@ -88,21 +77,17 @@ async fn posted(n: u8, len: usize, providers: usize) -> Stripe {
 }
 
 impl Stripe {
-    /// One read of the extent by a reader of its own: how it ended and
-    /// what the reader counted.
     async fn read(&self) -> (ColdFetch, ColdStats) {
         let extent = self.rig.bridge.catalog.extent(&self.s.extent);
         let (mut read, stats) = self.rig.bridge.fetch_cold_run(&[extent]).await.unwrap();
         (read.remove(0), stats)
     }
 
-    /// Calls of one kind to the providers so far.
     fn calls(&self, what: &str) -> usize {
         let calls = self.rig.bridge.nntp.calls();
         calls.iter().filter(|call| call.0 == what).count()
     }
 
-    /// Articles the providers hold, all of them together.
     async fn held(&self) -> usize {
         let mut held = 0;
         for server in &self.rig.servers {
@@ -111,7 +96,6 @@ impl Stripe {
         held
     }
 
-    /// Takes every connection slot of provider `i`: a read gets none.
     async fn occupy(&self, i: usize) {
         let provider = self.rig.bridge.cfg.providers[i].clone();
         let now = self.rig.bridge.clock.now();
@@ -126,7 +110,6 @@ impl Stripe {
         }
     }
 
-    /// Provider `i` failed often enough to be left alone for a while.
     async fn cool(&self, i: usize) {
         let id = format!("p{i}");
         let catalog = &self.rig.bridge.catalog;
@@ -336,9 +319,6 @@ async fn posted_for_get_on(
     }
 }
 
-/// Exercise the S3 GET with one permit shared by two same-tier read
-/// providers. The second provider has either one required parity article
-/// or one required data article.
 async fn shared_pool_cold_get(with_parity: bool) {
     let body = marked_plaintext(if with_parity { TEN } else { THREE });
     let cold = posted_for_get(&body, with_parity, true, None, |_| {}).await;
@@ -365,8 +345,6 @@ async fn shared_pool_cold_get(with_parity: bool) {
             }
         }
     } else {
-        // Both providers are needed, regardless of which one is first
-        // in the catalogue's order after the post.
         nntp.servers[0].hide(&stored.rows[0].message_id).await;
         nntp.servers[1].hide(&stored.rows[1].message_id).await;
     }
@@ -393,9 +371,6 @@ async fn cold_get_reads_data_from_the_waiting_provider_of_a_shared_pool() {
     shared_pool_cold_get(false).await;
 }
 
-/// A competitor takes the rebuild's room during the retry's cache
-/// check. The extent alone fits, but the retry must wait for both rather
-/// than download without enough room again.
 #[tokio::test]
 async fn cold_get_downloads_only_once_more_when_retry_rebuild_room_is_taken() {
     cold_get_with_retry_rebuild_room_taken(false).await;
@@ -475,8 +450,6 @@ async fn cold_get_with_retry_rebuild_room_taken(expired: bool) {
     assert_eq!(budget.in_use(), 0);
 }
 
-/// A delayed cache write gates the first extent. Once it completes the
-/// second extent's rebuild fits into the remaining request budget.
 #[tokio::test]
 async fn cold_get_rebuilds_after_a_confirmed_cache_write() {
     cold_get_with_held_cache_write(WriteFinish::WriteFirst).await;
@@ -586,8 +559,6 @@ async fn cold_get_with_held_cache_write(finish: WriteFinish) {
     response.expect(200);
     assert!(response.body == body);
     assert_eq!(response.stream_error, None);
-    // This handler drives its stream on demand, so the second extent
-    // will also open a socket after the first piece is pulled.
     assert_eq!(bridge.nntp.connects() - connects, 2);
     assert_eq!(
         body_requests(&bridge.nntp),
@@ -664,14 +635,12 @@ async fn cold_get_after_a_client_stall(has_unstarted_piece: bool) {
         let RespBody::Stream(mut stream) = response.body else {
             panic!("a GET body is a stream");
         };
-        // Allow the second piece to prefetch, then let it expire unread.
         let prefetched = FIRST + if has_unstarted_piece { FIRST } else { THREE };
         while !bridge.cache.contains(&key) || bridge.budget.in_use() != prefetched as u64 {
             tokio::task::yield_now().await;
         }
         let first_dials = bridge.nntp.connects_to("p1");
         if !has_unstarted_piece {
-            // The rebuild was cached, then an eviction removed its copy.
             assert!(bridge.cache.lose(&key));
             assert!(first_dials > 0, "the prefetch must ask the parity holder");
             bridge.clock.advance_ms(1);
@@ -689,8 +658,6 @@ async fn cold_get_after_a_client_stall(has_unstarted_piece: bool) {
             for _ in 0..2 {
                 bytes.extend(stream.next().await.unwrap().unwrap());
             }
-            // Wait past the eager-mode window. Only then advance the
-            // clock, while the relay is waiting before the third piece.
             expire.set(true);
             while expired.get() < 2 {
                 tokio::task::yield_now().await;
@@ -793,14 +760,9 @@ async fn cold_get_with_failed_fallback(failure: FallbackFailure) {
     let broken = matches!(failure, FallbackFailure::Broken);
     let (len, gaps, refusals, expected_bodies, stage) = match failure {
         FallbackFailure::BusyInFallbackToo => (THREE, 1, 2, 0, GetFailureStage::SlotWait),
-        // Two gaps and two slots would let staffing give p1 another
-        // session unless the Pending allowance is spent after one.
         FallbackFailure::Broken => (4_500_000, 2, 2, 3, GetFailureStage::Nntp),
     };
     let body = marked_plaintext(len);
-    // No sleeper: expose the outcome of the first attempt without
-    // obscuring it with an outer retry. This extent is first in the GET
-    // so its failure is visible in both the status and the observation.
     let cold = posted_for_get(&body, true, true, None, |cfg| {
         cfg.cold_sockets = if broken { 2 } else { 1 };
         if broken {
@@ -830,8 +792,6 @@ async fn cold_get_with_failed_fallback(failure: FallbackFailure) {
     for row in &parity.articles {
         cold.nntp.server().hide(&row.message_id).await;
     }
-    // p0 is the last reader in retention. The gaps become orphans
-    // during the parity pass; only the newly eligible p1 holds them.
     let cutoff = missing[0].posted_at.unwrap().plus_secs(2 * 86_400);
     bridge.clock.set(cutoff);
     refuse_p1_slots(bridge, refusals);
@@ -860,8 +820,6 @@ async fn cold_get_with_failed_fallback(failure: FallbackFailure) {
         }
     });
     if broken {
-        // Break the original connection and both reconnects under its
-        // one permit. A newly staffed session would issue a fourth BODY.
         cold.nntp.servers[1].drop_next_bodies(3).await;
     }
     let held = || async {
@@ -897,15 +855,11 @@ async fn cold_get_combines_newly_eligible_data_with_parity_after_the_data_pass()
 
 #[tokio::test]
 async fn cold_get_retries_newly_eligible_data_without_a_prior_cache_write() {
-    // One millisecond for the dial and one per BODY: the first data
-    // pass starts at the cutoff and crosses it on its first answer.
     cold_get_across_cutoff_without_a_prior_cache_write(1, Some(4 + 1), 0).await;
 }
 
 #[tokio::test]
 async fn cold_get_retries_newly_eligible_data_after_the_cutoff_crosses_during_parity() {
-    // The dial and four data BODY requests take 5 ms. The two missing
-    // parity BODY answers then take the clock past the cutoff.
     cold_get_across_cutoff_without_a_prior_cache_write(6, Some(4 + 4 + 1), 0).await;
 }
 
@@ -949,8 +903,6 @@ async fn newly_eligible_work_goes_to_the_higher_priority_reader() {
 
     let (result, _) = st.read().await;
     assert_eq!(result, ColdFetch::Filled(st.s.cipher.clone()));
-    // Both p1 and p2 hold the newly orphaned article and have room. The
-    // lower-priority p2 socket is already reading the older article.
     assert_eq!(&*asked.borrow(), &["p1"]);
 }
 
@@ -992,9 +944,6 @@ async fn cold_get_retries_when_final_parity_check_finds_an_unasked_reader() {
         cold.nntp.servers[0].hide(&row.message_id).await;
     }
 
-    // Neither provider has the missing data. The first shard has already
-    // been tried and its seat reused when the second shard's BODY crosses
-    // the cutoff. Only the final parity check can send this GET around again.
     let cutoff = first.posted_at.unwrap().plus_secs(2 * 86_400);
     bridge.clock.set(cutoff);
     let recovered_with_parity = Rc::new(Cell::new(false));
@@ -1193,8 +1142,6 @@ enum Cutoff {
     Mixed,
 }
 
-/// A reader crosses its retention cutoff at the end of the data pass,
-/// before the parity pass of a multi-extent cold GET.
 async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     let short_reader_lapses = matches!(cutoff, Cutoff::PreviousParity | Cutoff::PreviousParityBusy);
     let refusals = match cutoff {
@@ -1208,7 +1155,7 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     ));
     let mixed = cutoff == Cutoff::Mixed;
     let (second_len, expected_len) = if mixed {
-        (4_500_000, 9_100_000) // Seven data articles and two parity articles.
+        (4_500_000, 9_100_000)
     } else {
         (THREE, 3_100_000)
     };
@@ -1275,7 +1222,6 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     let shard = &parity.articles[0];
     assert_eq!(parity.articles.len(), gaps);
     let first_plan = bridge.catalog.stored_plan(&first.id).await.unwrap();
-    // Each lost article needs two missing answers from each eligible reader.
     let missing_retries = if short_reader_lapses { 3 } else { gaps };
     data_requests.set(first_plan.rows.len() + stored.rows.len() + missing_retries);
     let days = if short_reader_lapses { 1 } else { 2 };
@@ -1300,13 +1246,10 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     for row in missing {
         cold.nntp.servers[0].hide(&row.message_id).await;
     }
-    // For mixed recovery only one of the two parity articles survives.
     let lost_parity = if mixed { &parity.articles[1] } else { shard };
     cold.nntp.servers[0].hide(&lost_parity.message_id).await;
 
     if refusals > 0 {
-        // Refuse p1 only after the cache write crosses the cutoff. It
-        // had a slot in the first data pass when it was still retained.
         let lease_at_cutoff = at_cutoff.plus_secs(READ_PERMIT_SECS).0;
         bridge.catalog.sql.with_conn(|c| {
             c.execute_batch(&format!(
@@ -1376,9 +1319,6 @@ async fn cold_get_across_retention_cutoff(cutoff: Cutoff) {
     assert_eq!(bridge.budget.in_use(), 0);
 }
 
-/// A first data pass finds that the rebuild is short of room. The next
-/// try gets no slot, and the one after that must still wait for the
-/// rebuild's room rather than downloading data without it.
 #[tokio::test]
 async fn cold_get_keeps_the_rebuild_shortfall_after_a_busy_slot_retry() {
     retry_keeps_the_rebuild_shortfall(ShortfallRetry::Get).await;
@@ -1477,8 +1417,6 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
             bridge.catalog.release_permit(&permit).await.unwrap();
         }
         if !drill {
-            // Hold the rebuild's last byte through the final attempt. A
-            // preceding slot refusal cannot discard the known shortfall.
             *get_shortfall.borrow_mut() = Some(bridge.budget.try_charge(1).unwrap());
             if charge_at_deadline {
                 bridge.clock.advance_ms(2_000);
@@ -1488,8 +1426,6 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
         }
         let trip = &bridge.cache.trip;
         if charge_at_deadline {
-            // Let the retry's room probe succeed, then take room during
-            // the cache recheck so the retained rebuild charge must wait.
             trip.arm(0, service_support::Trip::Stall);
             released.set(2);
             while !trip.tripped() {
@@ -1499,8 +1435,6 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
         let short_after_busy = bridge.budget.try_charge(1).unwrap();
         trip.release();
         released.set(2);
-        // The correct path waits for budget. With the old code, a data
-        // pass has already taken place when the third backoff starts.
         while !budget_wait.get() && backoffs.get() < 3 {
             tokio::task::yield_now().await;
         }
@@ -1576,9 +1510,6 @@ fn verified(stats: &ColdStats) -> u32 {
     stats.share.iter().map(|share| share.1).sum()
 }
 
-/// An article that one provider lost and the other has is read from the
-/// other: no parity article is asked for, and nothing is rebuilt. Each
-/// provider lost one here, so whichever is asked first lacks one.
 #[tokio::test]
 async fn an_article_another_provider_has_costs_no_parity_read() {
     let st = posted(1, TEN, 2).await;
@@ -1589,18 +1520,10 @@ async fn an_article_another_provider_has_costs_no_parity_read() {
 
     assert_eq!(read, ColdFetch::Filled(st.s.cipher.clone()));
     assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 0));
-    // Both providers have every parity article: one that was asked for
-    // would have been verified and counted. Ten were, the data articles.
     assert_eq!(verified(&stats), 10);
-    // A `BODY` for each, and two more for the one the first provider
-    // lacks: it is asked twice before the article counts as missing
-    // there.
     assert_eq!(st.calls("body"), 12);
 }
 
-/// More articles are lost on the provider that answered than the parity
-/// rebuilds, and the other provider has no free slot: the read is worth
-/// another try, and is not called unrecoverable.
 #[tokio::test]
 async fn a_loss_beyond_parity_is_not_final_while_a_provider_is_busy() {
     let st = posted(2, THREE, 2).await;
@@ -1612,11 +1535,9 @@ async fn a_loss_beyond_parity_is_not_final_while_a_provider_is_busy() {
 
     assert_eq!(read, ColdFetch::Busy);
     assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 0));
-    // Two are lost and there is one parity article: none was asked for.
     assert_eq!(verified(&stats), 1);
 }
 
-/// The same while the other provider is left alone after failures.
 #[tokio::test]
 async fn a_loss_beyond_parity_is_not_final_while_a_provider_is_cooling() {
     let st = posted(3, THREE, 2).await;
@@ -1678,9 +1599,6 @@ async fn review_orphan_parity_loss_is_not_final_while_a_provider_is_cooling() {
     st.rig.bridge.cfg.providers[0].retention_days = Some(3);
     st.rig.bridge.cfg.providers[1].retention_days = Some(1);
     st.rig.bridge.clock.advance_secs(2 * 86_400);
-    // The parity rows inherit the first data row's stamp. Age only that
-    // row (which both readers still have), so the missing data row is
-    // within p0's retention and only the missing parity needs the orphan pass.
     st.rig.bridge.catalog.edit(&st.s.extent, |e| {
         e.articles[0].posted_at = Some(UnixMs(T0.0 - 2 * 86_400_000));
     });
@@ -1699,7 +1617,6 @@ async fn review_orphan_parity_loss_is_not_final_while_a_provider_is_cooling() {
     assert_eq!(stats.unrecoverable, 1);
 }
 
-/// With both providers answering, the same loss on both is final.
 #[tokio::test]
 async fn a_loss_beyond_parity_on_every_provider_is_unrecoverable() {
     let st = posted(4, THREE, 2).await;
@@ -1715,9 +1632,6 @@ async fn a_loss_beyond_parity_on_every_provider_is_unrecoverable() {
     assert_eq!(stats.extents, 0);
 }
 
-/// A loss within the parity is rebuilt from the provider that answered
-/// while the other has no free slot. The rebuild posts nothing and
-/// leaves the catalogue as it was.
 #[tokio::test]
 async fn a_loss_within_parity_is_rebuilt_while_a_provider_is_busy() {
     let st = posted(5, THREE, 2).await;
@@ -1736,7 +1650,6 @@ async fn a_loss_within_parity_is_rebuilt_while_a_provider_is_busy() {
     assert_eq!(read, ColdFetch::Filled(st.s.cipher.clone()));
     assert_eq!((stats.rebuilt, stats.unrecoverable), (1, 0));
     assert_eq!(stats.extents, 1);
-    // Two data articles and the parity article.
     assert_eq!(verified(&stats), 3);
     assert_eq!(st.calls("post"), 0);
     assert_eq!(st.held().await, held);
@@ -1748,7 +1661,6 @@ async fn a_loss_within_parity_is_rebuilt_while_a_provider_is_busy() {
     assert!(before == after, "the read changed the catalogue");
 }
 
-/// The same while the other provider is left alone after failures.
 #[tokio::test]
 async fn a_loss_within_parity_is_rebuilt_while_a_provider_is_cooling() {
     let st = posted(6, THREE, 2).await;
@@ -1761,9 +1673,6 @@ async fn a_loss_within_parity_is_rebuilt_while_a_provider_is_cooling() {
     assert_eq!((stats.rebuilt, stats.unrecoverable), (1, 0));
 }
 
-/// A provider with no free slot may have the parity article too: a
-/// rebuild that could not get it leaves the read as it was, to be tried
-/// again.
 #[tokio::test]
 async fn a_rebuild_short_of_parity_is_not_final_while_a_provider_is_busy() {
     let st = posted(7, THREE, 2).await;
@@ -1777,8 +1686,6 @@ async fn a_rebuild_short_of_parity_is_not_final_while_a_provider_is_busy() {
     assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 0));
 }
 
-/// An extent that no provider can be asked for is not counted as
-/// unrecoverable: nothing is known to be lost.
 #[tokio::test]
 async fn an_extent_nobody_answered_for_is_not_counted_unrecoverable() {
     let mut st = posted(8, THREE, 1).await;
@@ -1791,15 +1698,11 @@ async fn an_extent_nobody_answered_for_is_not_counted_unrecoverable() {
     assert_eq!(st.calls("body"), 0);
 }
 
-/// A rebuild that finds no room in the byte budget does not start: the
-/// read is busy, holds nothing, and succeeds once there is room. Only as
-/// many parity articles are charged as articles are lost.
 #[tokio::test]
 async fn a_rebuild_without_room_is_busy_and_holds_nothing() {
     let st = posted(9, TEN, 1).await;
     st.rig.servers[0].hide(&st.data[3].message_id).await;
     let shard = st.parity[0].cipher_len;
-    // One lost of ten, with two parity articles: one is read.
     let need = cold_rebuild_bytes(shard, 1);
     assert_eq!(need, 5 * shard + 4);
     let budget = &st.rig.bridge.budget;
@@ -1810,10 +1713,8 @@ async fn a_rebuild_without_room_is_busy_and_holds_nothing() {
     assert_eq!(read, ColdFetch::Busy);
     assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 0));
     assert_eq!(budget.in_use(), taken.bytes());
-    // No parity article was read without the room for the rebuild.
     assert_eq!(verified(&stats), 9);
 
-    // With exactly the room for it.
     drop(taken);
     let taken = budget.try_charge(budget.capacity() - need).unwrap();
     let (read, stats) = st.read().await;
@@ -1823,8 +1724,6 @@ async fn a_rebuild_without_room_is_busy_and_holds_nothing() {
     assert_eq!(budget.peak(), budget.capacity());
 }
 
-/// A parity article that no provider has intact leaves its place to the
-/// next: the rebuild holds no more than as many as articles are lost.
 #[tokio::test]
 async fn a_parity_article_that_is_lost_leaves_its_place_to_the_next() {
     let st = posted(10, TEN, 1).await;
@@ -1841,9 +1740,6 @@ async fn a_parity_article_that_is_lost_leaves_its_place_to_the_next() {
     assert_eq!(budget.in_use(), taken.bytes());
 }
 
-/// The parity articles are what the addendum says, byte for byte, but
-/// were made with another row of the code than it names: what the codec
-/// rebuilds is not the lost article. Nothing of it is used.
 #[tokio::test]
 async fn a_rebuilt_article_that_is_not_the_planned_one_is_not_used() {
     read_with_inconsistent_parity(false).await;
@@ -1862,7 +1758,6 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
     }
     let rig = &st.rig;
     let old = &st.parity[0];
-    // The shard as it was posted, for row 0.
     let mut client = rig.raw_client(0).await;
     let mut article = Vec::new();
     client
@@ -1872,7 +1767,6 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
     let mut shard = vec![0u8; old.cipher_len as usize];
     let part = decode_part_to(&old.message_id, &article, &mut shard).unwrap();
     assert_eq!(part.written as u64, old.cipher_len);
-    // An addendum that names it as row 5.
     rig.bridge.catalog.edit(&st.s.extent, |e| {
         let packed = e.packed.clone().unwrap();
         let other = parity::build(
@@ -1903,7 +1797,6 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
         .unwrap();
     client.quit().await;
 
-    // Nothing is lost: the parity is not looked at.
     let (read, _) = st.read().await;
     assert_eq!(read, ColdFetch::Filled(st.s.cipher.clone()));
 
@@ -1923,8 +1816,6 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
     let (read, stats) = st.read().await;
 
     if late_reader {
-        // p1 has the original article but did not qualify in the data
-        // pass. Reject the rebuilt bytes and let the existing retry ask p1.
         assert_eq!(read, ColdFetch::Interrupted);
         assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 0));
         let (retried, _) = st.read().await;
@@ -1933,20 +1824,13 @@ async fn read_with_inconsistent_parity(late_reader: bool) {
         assert_eq!(read, ColdFetch::Unrecoverable);
         assert_eq!((stats.rebuilt, stats.unrecoverable), (0, 1));
     }
-    // The parity article was read and passed its own SHA-256.
     assert_eq!(verified(&stats), 3);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// The preferred provider gives fewer connections than the reader asks
-/// for, and lacks a data article; the provider of the next tier is asked
-/// for it and lacks it too, and has no parity for it. The connections
-/// of the preferred provider were ended for that, so its slots are free:
-/// the parity article is read from it and the article rebuilt.
 #[tokio::test]
 async fn parity_is_read_from_a_provider_whose_slots_a_tier_switch_freed() {
     let mut st = posted(12, THREE, 2).await;
-    // More sockets than `p0` has slots, and `p1` only asked after it.
     st.rig.bridge.cfg.cold_sockets = 4;
     st.rig.bridge.cfg.providers[1].priority = 1;
     st.rig.servers[0].hide(&st.data[1].message_id).await;
@@ -1967,8 +1851,6 @@ async fn a_broken_session_frees_the_shared_slot_for_a_waiting_provider() {
         p.pool = Some("shared".into());
         p.pool_max_conns = Some(1);
     }
-    // p1 has used fewer slots (p0 posted the extent), so gets the
-    // shared slot first. Its session keeps breaking off.
     st.rig.servers[1].drop_next_bodies(100).await;
 
     let (read, stats) = st.read().await;

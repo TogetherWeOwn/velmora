@@ -1,20 +1,10 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/wire.rs. License: MIT.
-// Copied verbatim except: this header; the `restore` subresource is removed from the
-// accepted query keys (S3 STANDARD semantics); object keys over 1024 bytes or with C0
-// controls / U+FFFE / U+FFFF (not representable in XML 1.0) are rejected; the
-// CRC32C/CRC64NVME/SHA1 checksum headers and the aws-chunked headers are accepted;
-// the SDK's `x-id` operation hint is accepted as a query parameter;
-// `x-amz-bucket-object-lock-enabled: false` is accepted (Object Lock is not offered);
-// the ListObjects V1 `marker` and the V2 `fetch-owner` query keys are accepted;
-// `Headers::validate_features` is replaced by `Headers::check_features`, which names
-// the header it refuses and accepts the no-op headers listed there.
 
 use super::{ErrorCode, Policy, Result};
 
 pub const MAX_KEY_BYTES: usize = 1024;
 
-/// Parsed once from the raw HTTP origin-form target, never through a URL parser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
     raw_path: String,
@@ -24,10 +14,6 @@ pub struct Target {
     encoded_query: Vec<(String, String)>,
 }
 
-/// The rule an object key is held to wherever a request names one, in
-/// the path or in a DeleteObjects body: at most [`MAX_KEY_BYTES`] and no
-/// character XML 1.0 cannot carry. The empty string passes: a path may
-/// end in `/`, and the caller refuses a key it needs and did not get.
 pub fn storable_key(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
         && !key
@@ -58,15 +44,12 @@ impl Target {
         let (bucket, key) = path[1..]
             .split_once('/')
             .map_or((&path[1..], None), |(b, k)| (b, Some(k)));
-        // Explicit path-style addressing; a bucket cannot be percent-aliased.
         if (!bucket.is_empty() || key.is_some()) && !valid_bucket(bucket) {
             return Err(ErrorCode::InvalidRequest);
         }
         let key = key
             .map(|k| String::from_utf8(decode(k)?).map_err(|_| ErrorCode::InvalidRequest))
             .transpose()?;
-        // S3's key limit; also keeps every listing token under its size cap.
-        // Keys XML 1.0 cannot carry are refused so they are never stored.
         if key.as_ref().is_some_and(|k| !storable_key(k)) {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -133,7 +116,6 @@ impl Target {
     pub(crate) fn validate_features(&self) -> Result<()> {
         for (key, _) in &self.query {
             let key = std::str::from_utf8(key).map_err(|_| ErrorCode::InvalidRequest)?;
-            // No STS/session, policy/ACL/object-lock/encryption or unknown knobs.
             if !matches!(
                 key,
                 "X-Amz-Algorithm"
@@ -162,8 +144,6 @@ impl Target {
                     | "part-number-marker"
                     | "max-parts"
                     | "max-uploads"
-                    // Bucket versioning; the router answers `NotImplemented`
-                    // where the catalogue has none.
                     | "versioning"
                     | "versions"
                     | "versionId"
@@ -176,8 +156,6 @@ impl Target {
             ) {
                 return Err(ErrorCode::InvalidRequest);
             }
-            // Repetition remains represented by the parser/canonicalizer, but
-            // ambiguous operation/feature selectors are not accepted by adapters.
             self.one(key)?;
         }
         Ok(())
@@ -200,13 +178,11 @@ fn decode(value: &str) -> Result<Vec<u8>> {
             out.push((a * 16 + b) as u8);
         } else {
             out.push(b);
-        } // '+' is a literal plus, never form-url-encoded space.
+        }
     }
     Ok(out)
 }
 
-/// Header names are case insensitive; repeated ordinary fields retain value
-/// order. Ambiguous singleton fields are rejected before signing or framing.
 #[derive(Clone, Debug)]
 pub struct Headers {
     fields: Vec<(String, String)>,
@@ -308,20 +284,6 @@ impl Headers {
         self.check_features().map_err(|refusal| refusal.code)
     }
 
-    /// The header policy, with the header a refusal is about. Three
-    /// classes of `x-amz-*` header:
-    ///
-    /// * understood and acted on (dates, checksums, copy source, ...);
-    /// * accepted and ignored, because the service already does what the
-    ///   header asks or the header asks for nothing
-    ///   ([`IGNORED_HEADERS`] and the values named below);
-    /// * everything else, refused by name: `NotImplemented` for a header
-    ///   that is not offered, a specific code for a value that is not.
-    ///
-    /// Nothing here reads a secret, so the answer may be given before the
-    /// signature is checked. An ignored header is still canonical-request
-    /// input when the client signed it, and like every `x-amz-*` header
-    /// it must be signed (`verify`).
     pub fn check_features(&self) -> std::result::Result<(), HeaderRefusal> {
         let refuse = |code, header: &str| {
             Err(HeaderRefusal {
@@ -402,10 +364,6 @@ impl Headers {
                 _ if k.starts_with("x-amz-grant-") => {
                     return refuse(ErrorCode::AccessControlListNotSupported, k);
                 }
-                // Object lock, tagging, session tokens, customer keys,
-                // redirects, bucket-owner checks, and whatever comes next:
-                // each means something to the client that this service
-                // would not do.
                 _ => return refuse(ErrorCode::NotImplemented, k),
             }
         }
@@ -413,8 +371,6 @@ impl Headers {
     }
 }
 
-/// `x-amz-*` headers some handler or the verifier acts on, beyond those
-/// [`Headers::check_features`] holds to a value.
 const UNDERSTOOD_HEADERS: [&str; 17] = [
     "x-amz-date",
     "x-amz-content-sha256",
@@ -435,17 +391,12 @@ const UNDERSTOOD_HEADERS: [&str; 17] = [
     "x-amz-copy-source-if-unmodified-since",
 ];
 
-/// `x-amz-*` headers accepted whatever their value, and ignored: they
-/// describe the client and ask the service for nothing.
 pub const IGNORED_HEADERS: [&str; 1] = [
     // The browser builds of the AWS SDK for JavaScript send (and sign)
     // their user agent here, where `User-Agent` cannot be set.
     "x-amz-user-agent",
 ];
 
-/// A request header the service will not act on: the S3 error code and
-/// the lowercase name of the header, so the answer can name it. The
-/// name is request data: escape it before it is rendered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeaderRefusal {
     pub code: ErrorCode,

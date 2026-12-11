@@ -1,34 +1,3 @@
-//! The service tokens of the management plane.
-//!
-//! `kofra-api` is the plane's only caller. It reaches the plane through a
-//! service binding to the named entrypoint and sends one of two service
-//! tokens, `Authorization: Bearer <token>`. The class of the token fixes
-//! what it may do ([`allows`]); nothing a request sends can widen it.
-//!
-//! | Class | Used for |
-//! |---|---|
-//! | standard | every call whose scope is not confirmed-only |
-//! | confirmed | every call; the only class for the confirmed-only scopes ([`Scope::confirmed_only`]) |
-//!
-//! **Velmora holds no token.** It holds the SHA-256 of each, as Worker
-//! secrets: [`STANDARD_HASHES`] and [`CONFIRMED_HASHES`], each one or two
-//! digests in lowercase hex separated by a comma (two during a rotation).
-//! A presented token is hashed once ([`Presented`]) and its digest is
-//! compared with every configured digest in constant time, whichever
-//! matched ([`TokenHashes::identify`]). The digests compared are always
-//! 32 bytes, so neither the length nor a matching prefix of a presented
-//! token changes the time of the comparison.
-//!
-//! **Disable wins.** A token whose digest is in the catalogue's
-//! `mgmt_tokens_disabled` table is refused like an unknown one, checked on
-//! every call by a point lookup on the table's primary key
-//! (`crate::mgmt::gate`). Removing a digest from the secret at a rotation
-//! is the other way a token stops working.
-//!
-//! Nothing here prints a token or a digest: `Debug` of [`TokenHashes`]
-//! shows counts and `Debug` of [`Presented`] shows nothing, and a refused
-//! configuration names the variable, never its value.
-
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -37,22 +6,15 @@ use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 pub use velmora_mgmt_types::TokenClass;
 
-/// Worker secret: the SHA-256 digests of the standard token.
 pub const STANDARD_HASHES: &str = "MGMT_TOKEN_SHA256_STANDARD";
-/// Worker secret: the SHA-256 digests of the confirmed token.
 pub const CONFIRMED_HASHES: &str = "MGMT_TOKEN_SHA256_CONFIRMED";
 
-/// Digests per class: the current one and, during a rotation, the next.
 pub const MAX_HASHES_PER_CLASS: usize = 2;
 
-/// Bytes of a presented token, at least and at most. A value outside is
-/// refused before it is hashed.
 pub const TOKEN_LEN: RangeInclusive<usize> = 32..=512;
 
-/// Both classes, in a fixed order.
 pub const CLASSES: [TokenClass; 2] = [TokenClass::Standard, TokenClass::Confirmed];
 
-/// The secret that holds the digests of `class`.
 pub fn hashes_var(class: TokenClass) -> &'static str {
     match class {
         TokenClass::Standard => STANDARD_HASHES,
@@ -60,35 +22,20 @@ pub fn hashes_var(class: TokenClass) -> &'static str {
     }
 }
 
-/// A scope of the plane: what a call needs of the token's class. The
-/// contract's table (`velmora_mgmt_types::paths`) names the scope of each
-/// call and which calls take the confirmed token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Scope {
-    /// Read a tenant, its buckets and its keys (never a secret).
     TenantsRead,
-    /// Create a tenant.
     TenantsCreate,
-    /// Ask for a tenant's deletion, or undo one.
     TenantsDelete,
-    /// Create a bucket.
     BucketsWrite,
-    /// Delete an empty bucket.
     BucketsDelete,
-    /// Create a key whose grants are all `ro`; rename, narrow or revoke a
-    /// key.
     KeysWrite,
-    /// Create a key that can write.
     KeysWriteRw,
-    /// Create a principal; widen a key's grants.
     PrincipalsWrite,
     UsageRead,
     EventsRead,
-    /// `objects/list`.
     ObjectsList,
-    /// A presigned GET.
     ObjectsPresignRead,
-    /// A presigned PUT.
     ObjectsPresignWrite,
 }
 
@@ -109,7 +56,6 @@ impl Scope {
         Scope::ObjectsPresignWrite,
     ];
 
-    /// The scope's name in the contract.
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::TenantsRead => "tenants:read",
@@ -128,8 +74,6 @@ impl Scope {
         }
     }
 
-    /// Whether only the confirmed token carries this scope: the calls
-    /// behind an action a signed-in person confirmed.
     pub fn confirmed_only(self) -> bool {
         matches!(
             self,
@@ -143,20 +87,15 @@ impl Scope {
     }
 }
 
-/// Whether a token of `class` carries `scope`. Fixed here; no
-/// configuration or request changes it. The confirmed token carries
-/// every scope the standard one does.
 pub fn allows(class: TokenClass, scope: Scope) -> bool {
     class == TokenClass::Confirmed || !scope.confirmed_only()
 }
 
-/// A presented token, kept as its SHA-256 digest only.
 pub struct Presented {
     digest: [u8; 32],
 }
 
 impl fmt::Debug for Presented {
-    /// Nothing of the token or its digest.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Presented(..)")
     }
@@ -188,14 +127,12 @@ impl Presented {
     }
 }
 
-/// The digests of the service tokens, read from the Worker secrets.
 #[derive(Clone, Default)]
 pub struct TokenHashes {
     hashes: Vec<(TokenClass, [u8; 32])>,
 }
 
 impl fmt::Debug for TokenHashes {
-    /// Counts only: a digest is not printed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = |c| self.hashes.iter().filter(|(k, _)| *k == c).count();
         f.debug_struct("TokenHashes")
@@ -206,12 +143,6 @@ impl fmt::Debug for TokenHashes {
 }
 
 impl TokenHashes {
-    /// From the value of each class's secret (`None` or empty: that class
-    /// has no token and refuses every one). Refused, with the name of the
-    /// variable and never its value: a digest that is not 64 lowercase
-    /// hex characters, more than [`MAX_HASHES_PER_CLASS`] in one class,
-    /// and the same digest twice anywhere (one token would have two
-    /// classes).
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<TokenHashes, &'static str> {
         let mut hashes: Vec<(TokenClass, [u8; 32])> = Vec::new();
         for class in CLASSES {
@@ -238,15 +169,10 @@ impl TokenHashes {
         Ok(TokenHashes { hashes })
     }
 
-    /// Whether neither class has a token.
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
     }
 
-    /// The class of the presented token, or `None`. Every configured
-    /// digest is compared, in constant time, and the result is selected
-    /// without a branch on any comparison: the time does not depend on
-    /// which digest matched, or whether one did.
     pub fn identify(&self, presented: &Presented) -> Option<TokenClass> {
         let mut found = NO_CLASS;
         for (class, digest) in &self.hashes {
@@ -271,7 +197,6 @@ fn class_code(class: TokenClass) -> u8 {
     }
 }
 
-/// One constant-time comparison of two digests.
 fn compare(a: &[u8; 32], b: &[u8; 32]) -> Choice {
     #[cfg(test)]
     tests::COMPARES.with(|n| n.set(n.get() + 1));
@@ -306,7 +231,6 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// Digest comparisons made on this thread.
         pub(super) static COMPARES: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -332,7 +256,6 @@ mod tests {
         Presented::from_authorization(Some(&format!("Bearer {token}"))).unwrap()
     }
 
-    /// Comparisons made by one `identify`, and its result.
     fn counted(hashes: &TokenHashes, presented: &Presented) -> (usize, Option<TokenClass>) {
         COMPARES.with(|n| n.set(0));
         let class = hashes.identify(presented);
@@ -344,14 +267,11 @@ mod tests {
         let hashes = hashes();
         assert_eq!(hashes.hashes.len(), 4);
         for (token, class) in [
-            // The first configured digest, the last, one in between, none.
             (STANDARD, Some(TokenClass::Standard)),
             (STANDARD_NEXT, Some(TokenClass::Standard)),
             (CONFIRMED, Some(TokenClass::Confirmed)),
             (CONFIRMED_NEXT, Some(TokenClass::Confirmed)),
             ("no-such-token-0123456789abcdef0123456789", None),
-            // A long common prefix with a real token: still 4 comparisons
-            // of 32-byte digests, never of the token text.
             ("standard-token-0123456789abcdef012345678X", None),
         ] {
             assert_eq!(counted(&hashes, &bearer(token)), (4, class), "{token}");
@@ -369,7 +289,6 @@ mod tests {
             hashes.identify(&bearer(CONFIRMED)),
             Some(TokenClass::Confirmed)
         );
-        // A class with no secret has no token.
         let standard_only =
             TokenHashes::from_vars(|name| (name == STANDARD_HASHES).then(|| digest(STANDARD)))
                 .unwrap();
@@ -392,7 +311,6 @@ mod tests {
                 scope.as_str()
             );
         }
-        // The contract's confirmed calls.
         for scope in [
             Scope::TenantsCreate,
             Scope::TenantsDelete,
@@ -411,7 +329,6 @@ mod tests {
     fn a_token_is_bearer_and_printable_within_its_length() {
         let ok = "a".repeat(*TOKEN_LEN.start());
         assert!(Presented::from_authorization(Some(&format!("Bearer {ok}"))).is_some());
-        // The scheme in any case; the token as sent.
         for scheme in ["bearer", "BEARER", "BeArEr"] {
             let lower = Presented::from_authorization(Some(&format!("{scheme} {ok}"))).unwrap();
             assert_eq!(lower.digest_hex(), hex(&Sha256::digest(ok.as_bytes())));
@@ -458,7 +375,6 @@ mod tests {
                 STANDARD_HASHES,
             ),
             (format!("{good},{good}"), None, STANDARD_HASHES),
-            // One token in both classes.
             (good.clone(), Some(good.clone()), CONFIRMED_HASHES),
             (good.clone(), Some("nothex".into()), CONFIRMED_HASHES),
         ] {

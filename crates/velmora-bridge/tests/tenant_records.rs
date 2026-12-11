@@ -1,8 +1,3 @@
-//! Recovery records of tenant state (`velmora_bridge::tenancy`): the
-//! record is stored before the row, a replay brings back the tenants
-//! and the disables a restored catalogue lacks, and a disabled digest
-//! is never served again, whatever the catalogue holds.
-
 mod service_support;
 
 use std::future::Future;
@@ -71,15 +66,11 @@ async fn disable_record(rig: &Rig, sha256: &str) -> Option<TokenDisabled> {
         .unwrap()
 }
 
-/// What the tenant-state phases of a replay did, run as the restore
-/// route runs them: one step after the other, from the start of a
-/// replay, until the replay of objects begins.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct StateReplay {
     disables: u32,
     tenants: u32,
     conflicts: Vec<String>,
-    /// Steps taken, and the most records one of them read.
     steps: u32,
     most_reads: u64,
 }
@@ -127,8 +118,6 @@ async fn fixture_exec(rig: &Rig, sql: &str, params: &[SqlValue]) {
         .unwrap();
 }
 
-/// What a point-in-time restore to before these writes leaves: the
-/// rows are gone, the records stay.
 async fn roll_back_tenant(rig: &Rig, id: &str) {
     fixture_exec(
         rig,
@@ -178,8 +167,6 @@ async fn restore_call(rig: &Rig, body: Value) -> Resp {
     .await
 }
 
-/// Runs a whole restore as `ops/catalog-replay.sh` does: the first call
-/// with the restore point, then `next` until it is null.
 async fn full_restore(rig: &Rig, since_ms: i64) {
     full_restore_from(rig, json!({ "since_ms": since_ms, "margin_ms": 0 })).await;
 }
@@ -197,10 +184,6 @@ async fn full_restore_from(rig: &Rig, first: Value) {
     }
     panic!("the replay did not end");
 }
-
-// ---------------------------------------------------------------------------
-// Tenant create
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_tenant_id_is_derived_from_its_reference() {
@@ -221,7 +204,6 @@ async fn a_tenant_is_recorded_before_its_row() {
     let rig = rig_selected();
     let id = tenant_id_for(REF_A).unwrap();
 
-    // The record cannot be stored: nothing reaches the catalogue.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some(TENANT_CREATED_PREFIX.to_string());
     assert!(create(&rig, REF_A, Some("Alpha"), rig.now()).await.is_err());
     assert_eq!(rig.count("tenants"), 0);
@@ -290,8 +272,6 @@ async fn concurrent_creates_leave_one_tenant_and_a_record_that_matches_it() {
     assert_eq!(tenant_record(&rig, &a.id).await, Some(record_of(&a)));
 }
 
-// The contract answers 201 for `Created` and 200 for `Existing`.
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_new_tenant_is_created_and_a_retry_is_existing() {
     let rig = rig_selected();
@@ -319,10 +299,6 @@ async fn of_concurrent_creates_exactly_one_is_created() {
     assert_eq!(rig.count("tenants"), 1);
 }
 
-/// The race itself: A has passed its lookup and stored the record, and
-/// is held just before its insert; B runs the whole create meanwhile.
-/// B's insert wrote the row, so B is `Created` and A, whose insert then
-/// changes nothing, is `Existing`, although both name the same id.
 #[tokio::test(flavor = "current_thread")]
 async fn the_create_whose_insert_lost_the_race_is_existing() {
     let rig = rig_selected();
@@ -353,16 +329,12 @@ async fn the_create_whose_insert_lost_the_race_is_existing() {
     sql.selected_exec.release();
     let a = a.await.unwrap();
     assert_eq!(a, TenantCreate::Existing(b.tenant().clone()));
-    // A stored its record before B; it now says what B's row says.
     assert_eq!(
         tenant_record(&rig, &b.tenant().id).await,
         Some(record_of(b.tenant()))
     );
 }
 
-/// The record was stored and the insert never ran (the call failed in
-/// between): the next call inserts the row, so it is the one that
-/// created the tenant.
 #[tokio::test(flavor = "current_thread")]
 async fn the_call_after_a_crash_between_record_and_insert_is_created() {
     let rig = rig_selected();
@@ -423,10 +395,6 @@ async fn invalid_inputs_write_nothing() {
     assert!(rig.bridge.safety.inner.keys().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Token disable
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_disable_is_recorded_before_its_row() {
     let rig = rig_selected();
@@ -439,8 +407,6 @@ async fn a_disable_is_recorded_before_its_row() {
     assert_eq!(rig.count("mgmt_tokens_disabled"), 0);
     assert!(!refused(&rig, &d).await);
 
-    // The record is stored and the row is not: the digest is refused
-    // all the same, and the retry stores the row.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() =
         Some(("INSERT INTO mgmt_tokens_disabled", 0));
@@ -511,7 +477,6 @@ async fn a_catalogue_restored_to_before_a_disable_still_refuses_the_token() {
         .unwrap();
     roll_back_disable(&rig, &d).await;
     assert!(!rig.bridge.catalog.mgmt_token_row_exists(&d).await.unwrap());
-    // Before any replay: the record alone refuses it.
     assert!(refused(&rig, &d).await);
 }
 
@@ -530,14 +495,6 @@ async fn the_refusal_check_fails_closed() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// Races on the record
-// ---------------------------------------------------------------------------
-
-/// A second disable of the digest runs to its end between the first
-/// one's start and its record write: the second one's record and row
-/// are the first durable ones, and stay. The first call stores and
-/// inserts nothing of its own.
 #[tokio::test(flavor = "current_thread")]
 async fn a_disable_that_loses_the_record_race_keeps_the_winners_record() {
     let rig = rig_selected();
@@ -595,7 +552,6 @@ async fn a_disable_that_loses_the_record_race_keeps_the_winners_record() {
         ]]
     );
 
-    // After a restore to before both, the replay gives the first one.
     roll_back_disable(&rig, &d).await;
     replay(&rig, 50).await;
     let again = rig
@@ -612,10 +568,6 @@ async fn a_disable_that_loses_the_record_race_keeps_the_winners_record() {
     assert_eq!(again, vec![vec![SqlValue::Text("revoked".into())]]);
 }
 
-/// A second create of the reference runs to its end between the first
-/// one's lookup and its record write: the first call finds the second
-/// one's record, inserts nothing new and answers its row as `Existing`;
-/// the record is the second one's, and so is what a replay restores.
 #[tokio::test(flavor = "current_thread")]
 async fn a_create_that_loses_the_record_race_answers_the_winners_tenant() {
     let rig = rig_selected();
@@ -652,10 +604,6 @@ async fn a_create_that_loses_the_record_race_answers_the_winners_tenant() {
     assert_eq!(rig.bridge.catalog.tenant_get(&t.id).await.unwrap(), Some(t));
 }
 
-// ---------------------------------------------------------------------------
-// Retired references
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_reference_whose_tenant_is_being_deleted_is_retired() {
     let rig = rig_selected();
@@ -672,10 +620,6 @@ async fn a_reference_whose_tenant_is_being_deleted_is_retired() {
     assert_eq!(rig.count("tenants"), 1);
 }
 
-// ---------------------------------------------------------------------------
-// Replay
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
     let rig = rig_selected();
@@ -691,7 +635,6 @@ async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
         .await
         .unwrap();
 
-    // Nothing is missing: nothing is written.
     let r = replay(&rig, 50).await;
     assert_eq!((r.disables, r.tenants, r.conflicts.len()), (0, 0, 0));
 
@@ -704,14 +647,11 @@ async fn a_replay_restores_tenants_and_disables_and_leaves_present_rows() {
     assert!(rig.bridge.catalog.mgmt_token_row_exists(&d1).await.unwrap());
     assert!(rig.bridge.catalog.mgmt_token_row_exists(&d2).await.unwrap());
 
-    // The replay did not need to know who created the row; a create
-    // of the reference now finds it.
     assert!(!create_outcome(&rig, REF_B, None, rig.now())
         .await
         .unwrap()
         .created());
 
-    // A second replay changes nothing.
     assert_eq!(replay(&rig, 50).await.tenants, 0);
     assert_eq!(rig.count("tenants"), 2);
     assert_eq!(rig.count("mgmt_tokens_disabled"), 2);
@@ -725,7 +665,6 @@ async fn a_replay_never_changes_a_present_row() {
     disable(&rig, &d, "standard", "rotated", rig.now())
         .await
         .unwrap();
-    // A later state change of the tenant (made outside these records).
     fixture_exec(
         &rig,
         "UPDATE tenants SET state = 'suspended', suspension_mode = 'blocked' WHERE id = ?1",
@@ -738,11 +677,6 @@ async fn a_replay_never_changes_a_present_row() {
     assert!(rig.bridge.catalog.mgmt_token_row_exists(&d).await.unwrap());
 }
 
-/// Every name a step lists counts toward its records, present rows
-/// too, across both phases, and each step goes on from where the last
-/// one stopped. Every listed name here is read once (each disable is
-/// missing, and every tenant record is read), so the reads of a step
-/// are the names it took: never more than `records`.
 #[tokio::test(flavor = "current_thread")]
 async fn each_replay_step_takes_a_bounded_page_and_goes_on_from_its_place() {
     let rig = rig_selected();
@@ -764,18 +698,12 @@ async fn each_replay_step_takes_a_bounded_page_and_goes_on_from_its_place() {
     let r = replay(&rig, 2).await;
     assert_eq!((r.disables, r.tenants, r.conflicts.len()), (5, 4, 0));
     assert!(r.most_reads <= 2, "{r:?}");
-    // 12 names in steps of at most 2, and one more that finds the
-    // tenants listed to their end.
     assert_eq!(r.steps, 7, "{r:?}");
     assert_eq!(rig.bridge.safety.inner.gets() - gets, 12);
     assert_eq!(rig.count("tenants"), 7);
     assert_eq!(rig.count("mgmt_tokens_disabled"), 5);
 }
 
-/// A phase that ends within a call hands what is left of the call's
-/// names to the next phase, and the objects never share a call with
-/// tenant names: 49 disables and 49 tenants against a limit of 50 take
-/// 49 + 1 names, then 48, then the objects.
 #[tokio::test(flavor = "current_thread")]
 async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
     let rig = rig_selected();
@@ -808,7 +736,6 @@ async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
     let second = rig.bridge.replay_step_within(next, limits).await.unwrap();
     assert_eq!((second.disables, second.tenants), (0, 48));
     assert_eq!(rig.bridge.safety.inner.gets() - before, 48);
-    // The tenants are done, and the objects start in a call of their own.
     let objects = second.next.unwrap();
     assert_eq!(objects.phase, ReplayPhase::Manifests);
     assert_eq!(second.manifests, 0);
@@ -816,7 +743,6 @@ async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
     assert_eq!(rig.count("mgmt_tokens_disabled"), 49);
 }
 
-/// The presence of a page's rows is one lookup, not one per record.
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_of_present_rows_is_looked_up_in_one_query() {
     let rig = rig_selected();
@@ -830,7 +756,6 @@ async fn a_page_of_present_rows_is_looked_up_in_one_query() {
             .await
             .unwrap();
     }
-    // Two pages of disables and one of tenants: one lookup each.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM mgmt_tokens_disabled", 2));
     let r = replay(&rig, 500).await;
     assert_eq!((r.disables, r.tenants, r.conflicts.len()), (0, 0, 0));
@@ -838,8 +763,6 @@ async fn a_page_of_present_rows_is_looked_up_in_one_query() {
     replay(&rig, 500).await;
 }
 
-/// The catalogue holds the record's id under another reference: a
-/// conflict, not a skip.
 #[tokio::test(flavor = "current_thread")]
 async fn a_present_tenant_under_another_reference_is_a_conflict() {
     let rig = rig_selected();
@@ -865,8 +788,6 @@ async fn a_present_tenant_under_another_reference_is_a_conflict() {
     );
 }
 
-/// The catalogue holds the record's reference under another id: a
-/// conflict, not an overwrite.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
     let rig = rig_selected();
@@ -893,8 +814,6 @@ async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
         other
     );
 
-    // Through the restore route: the call is refused with the ids, and
-    // the replay stays unfinished, so the entrypoint stays closed.
     let rig = restore_rig();
     let t = create(&rig, REF_A, None, rig.now()).await.unwrap();
     roll_back_tenant(&rig, &t.id).await;
@@ -930,10 +849,6 @@ async fn the_management_entrypoint_is_closed_until_the_replay_has_ended() {
     assert!(management_open(c, Maintenance::Off).await.is_err());
 }
 
-/// The first call of a restore takes one page of the tenant state and
-/// answers 200 with the place to go on from. The replay is on record
-/// as unfinished from that call on, so the entrypoint is closed even
-/// with maintenance off, until the last call.
 #[tokio::test(flavor = "current_thread")]
 async fn after_a_partial_tenant_replay_the_entrypoint_stays_closed() {
     let rig = restore_rig();
@@ -957,10 +872,6 @@ async fn after_a_partial_tenant_replay_the_entrypoint_stays_closed() {
     assert!(management_open(cat, Maintenance::Off).await.unwrap());
 }
 
-/// A row of another reference holds the id the request derives (a
-/// collision, or a row made without a record): the create is refused
-/// before any record is sealed, and the row's own tenant then gets the
-/// record of its own reference.
 #[tokio::test(flavor = "current_thread")]
 async fn a_create_whose_id_another_reference_holds_seals_no_record() {
     let rig = rig_selected();
@@ -986,8 +897,6 @@ async fn a_create_whose_id_another_reference_holds_seals_no_record() {
     );
 }
 
-/// The record stored under a present row's id names another reference:
-/// a create of the row's reference is a conflict, never an answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_present_row_whose_record_names_another_reference_is_refused() {
     let rig = rig_selected();
@@ -1023,10 +932,6 @@ fn reached_phase(rig: &Rig) -> SqlValue {
         .clone()
 }
 
-/// A page with a conflict and two tenants that are fine: the two are
-/// inserted, the conflicting one is not, the replay's saved place does
-/// not move and the fence stays up. Sent again, the call changes
-/// nothing more; once the catalogue is put right, the replay ends.
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
     let rig = restore_rig();
@@ -1036,8 +941,6 @@ async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
         roll_back_tenant(&rig, &t.id).await;
         tenants.push((t.id, r));
     }
-    // In the page's order (by id): the conflict comes first, so a page
-    // that stopped at its first conflict would leave the others out.
     tenants.sort();
     let ids: Vec<String> = tenants.iter().map(|(id, _)| id.clone()).collect();
     let other = "t_00000000000000aa";
@@ -1079,9 +982,6 @@ async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
     assert!(!cat.restore_pending().await.unwrap());
 }
 
-/// Another call writes a tenant's row between a replay page's presence
-/// lookup and the page's insert: it is the record's row, so no
-/// conflict, and the page counts no insert of its own.
 #[tokio::test(flavor = "current_thread")]
 async fn a_row_another_call_writes_meanwhile_is_not_counted_as_replayed() {
     let rig = rig_selected();
@@ -1131,13 +1031,9 @@ async fn a_row_another_call_writes_meanwhile_is_not_counted_as_replayed() {
     assert_eq!(rig.bridge.catalog.tenant_get(&t.id).await.unwrap(), Some(t));
 }
 
-/// The drill: a catalogue restored to a point before a tenant create
-/// and before a token disable, then the restore runbook's replay. After
-/// it the tenant is back under its id and the token is refused.
 #[tokio::test(flavor = "current_thread")]
 async fn drill_restore_to_before_a_create_and_a_disable_then_replay() {
     let rig = restore_rig();
-    // Before the restore point.
     let kept = create(&rig, REF_A, Some("Kept"), rig.now()).await.unwrap();
     let old_token = digest('3');
     disable(&rig, &old_token, "standard", "rotated", rig.now())
@@ -1145,7 +1041,6 @@ async fn drill_restore_to_before_a_create_and_a_disable_then_replay() {
         .unwrap();
     let restore_point = rig.now().0 + 1;
 
-    // After it.
     let created = create(
         &rig,
         REF_B,
@@ -1165,15 +1060,11 @@ async fn drill_restore_to_before_a_create_and_a_disable_then_replay() {
     .await
     .unwrap();
 
-    // The point-in-time restore: the two rows written after the point
-    // are gone.
     roll_back_tenant(&rig, &created.id).await;
     roll_back_disable(&rig, &token).await;
     let cat = &rig.bridge.catalog;
     assert_eq!(cat.tenant_get(&created.id).await.unwrap(), None);
     assert!(!cat.mgmt_token_row_exists(&token).await.unwrap());
-    // The management entrypoint is closed, and the token is refused
-    // even now.
     assert!(!management_open(cat, rig.bridge.cfg.maintenance)
         .await
         .unwrap());

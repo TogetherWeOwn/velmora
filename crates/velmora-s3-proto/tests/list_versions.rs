@@ -1,15 +1,10 @@
-//! ListObjectVersions pages: what is parsed, how rows fold, and what the
-//! XML says.
-
 use velmora_s3_proto::versions::{ListObjectVersions, VersionRow};
 use velmora_s3_proto::*;
 
-/// 2026-11-13T00:00:00Z.
 const T0: i64 = 1_794_528_000_000;
 const HEAD: &str = "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">";
 
 fn policy() -> Policy {
-    // Fixture values only.
     Policy::new(
         "s3.example.test".into(),
         "auto".into(),
@@ -57,7 +52,6 @@ fn text(resp: &Response) -> String {
     String::from_utf8(resp.body.clone()).unwrap()
 }
 
-/// The text of every `<tag>…</tag>` in `xml`, in order.
 fn values(xml: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     xml.split(&open)
@@ -91,7 +85,6 @@ fn parameters_are_validated() {
     assert_eq!(p.wanted(), 6);
     assert!(p.wants_more());
 
-    // A version marker needs a key marker; an empty one is absent.
     assert_eq!(
         page("&version-id-marker=v1").unwrap_err(),
         ErrorCode::InvalidArgument
@@ -109,7 +102,6 @@ fn parameters_are_validated() {
         ErrorCode::InvalidArgument
     );
     assert!(page("&max-keys=x").is_err());
-    // Capped at 1000, as S3 does.
     assert_eq!(page("&max-keys=5000").unwrap().wanted(), 1001);
     assert_eq!(page("").unwrap().wanted(), 1001);
 }
@@ -155,7 +147,6 @@ fn a_full_page_names_the_next_version_to_list() {
     assert_eq!(values(&xml, "NextKeyMarker"), ["a"]);
     assert_eq!(values(&xml, "NextVersionIdMarker"), ["v2"]);
 
-    // The next page resumes there.
     let xml = run(
         "&max-keys=2&key-marker=a&version-id-marker=v2",
         vec![version("a", "v1", false)],
@@ -165,11 +156,9 @@ fn a_full_page_names_the_next_version_to_list() {
     assert_eq!(values(&xml, "IsTruncated"), ["false"]);
     assert!(!xml.contains("NextKeyMarker"));
 
-    // A page cut short by the caller's budget ends on the last row scanned.
     let xml = run("", vec![version("a", "v3", true)], false);
     assert_eq!(values(&xml, "IsTruncated"), ["true"]);
     assert_eq!(values(&xml, "NextVersionIdMarker"), ["v3"]);
-    // ... but one that scanned nothing would loop the client.
     assert_eq!(
         page("").unwrap().finish(false).unwrap_err(),
         ErrorCode::InternalError
@@ -190,7 +179,6 @@ fn a_delimiter_folds_every_version_of_a_group() {
     assert_eq!(values(&xml, "Key"), ["b"]);
     assert_eq!(values(&xml, "Delimiter"), ["/"]);
 
-    // A group counts once; after one the next marker is the group itself.
     let mut p = page("&delimiter=%2F&max-keys=1").unwrap();
     p.push(rows[0].clone()).unwrap();
     assert_eq!(p.skip_prefix(), Some("a/"));
@@ -201,7 +189,6 @@ fn a_delimiter_folds_every_version_of_a_group() {
     assert!(!xml.contains("NextVersionIdMarker"));
     assert_eq!(values(&xml, "Prefix"), ["", "a/"]);
 
-    // A budget-cut page that ended inside a group resumes after it.
     let mut p = page("&delimiter=%2F").unwrap();
     p.push(rows[0].clone()).unwrap();
     p.push(rows[1].clone()).unwrap();
@@ -214,27 +201,22 @@ fn a_delimiter_folds_every_version_of_a_group() {
 fn a_key_marker_that_is_a_group_skips_it() {
     let mut p = page("&delimiter=%2F&key-marker=a%2F").unwrap();
     assert_eq!(p.skip_prefix(), Some("a/"));
-    // Rows of the group are ignored but scanned.
     p.push(version("a/1", "v1", true)).unwrap();
     p.push(version("b/1", "v1", true)).unwrap();
     let xml = text(&p.finish(true).unwrap());
     assert_eq!(values(&xml, "Prefix"), ["", "b/"]);
 
-    // A key marker that is not a group skips nothing.
     assert_eq!(
         page("&delimiter=%2F&key-marker=a").unwrap().skip_prefix(),
         None
     );
     assert_eq!(page("&key-marker=a%2F").unwrap().skip_prefix(), None);
 
-    // A page that would name its own marker is the caller's bug.
     let mut p = page("&delimiter=%2F&key-marker=a%2F").unwrap();
     p.push(version("a/1", "v1", true)).unwrap();
     assert_eq!(p.finish(false).unwrap_err(), ErrorCode::InternalError);
 }
 
-/// A key-marker inside a group: the group sorts before the marker and was
-/// listed on an earlier page, so S3 does not list it again.
 #[test]
 fn a_group_before_the_key_marker_is_not_listed() {
     let xml = run(
@@ -249,12 +231,10 @@ fn a_group_before_the_key_marker_is_not_listed() {
     assert_eq!(values(&xml, "Prefix"), ["", "b/"]);
     assert!(values(&xml, "Key").is_empty(), "{xml}");
 
-    // The group is skipped, so the caller may seek past it.
     let mut p = page("&delimiter=%2F&key-marker=a%2F1").unwrap();
     p.push(version("a/2", "v2", true)).unwrap();
     assert_eq!(p.skip_prefix(), Some("a/"));
 
-    // A group after the key-marker is listed.
     let xml = run(
         "&delimiter=%2F&key-marker=a",
         vec![version("a/2", "v2", true)],
@@ -290,7 +270,6 @@ fn url_encoding_covers_keys_prefixes_and_markers() {
     assert_eq!(values(&xml, "Delimiter"), ["%2F"]);
     assert_eq!(values(&xml, "EncodingType"), ["url"]);
 
-    // Without it, a key XML cannot carry is refused.
     let mut p = page("").unwrap();
     p.push(version("a\u{1}", "v1", true)).unwrap();
     assert_eq!(p.finish(true).unwrap_err(), ErrorCode::InvalidArgument);

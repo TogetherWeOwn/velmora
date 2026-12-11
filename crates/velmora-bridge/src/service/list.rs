@@ -1,11 +1,3 @@
-//! ListObjectsV2, ListObjects (V1) and ListBuckets.
-//!
-//! The catalogue returns rows in key order, one per group when the
-//! listing has a delimiter; the protocol crate folds common prefixes and
-//! renders the page. Continuation tokens are tagged
-//! with a key derived from the active KEK, so a token is only good for
-//! the listing that issued it.
-
 use std::rc::Rc;
 
 use velmora_s3_proto::listing::{list_buckets_response, BucketEntry, ListObjectsV2, ObjectEntry};
@@ -19,10 +11,7 @@ use crate::metrics::{FailureStage, Fault, RequestObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{ListQuery, S3Request, S3Response};
 
-/// Catalogue queries one page may spend. One is the rule; a listing
-/// that needs more than these ends as a valid truncated page.
 const QUERY_BUDGET: u32 = 200;
-/// Domain label of the token-tag key handed to the protocol crate.
 const TOKEN_LABEL: &[u8] = b"velmora/list-objects-v2/token-key/v1";
 
 pub(super) async fn list_buckets<
@@ -103,8 +92,6 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
-    // `list-type=2` is V2; no `list-type` is V1 (marker paging). Any
-    // other value is not a listing this service knows.
     let token_key = Zeroizing::new(list_token_key(bridge.kek.active().1).mac(TOKEN_LABEL));
     let mut list_type = authed
         .target
@@ -130,9 +117,6 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let mut queries = 0;
     while page.wants_more() && queries < QUERY_BUDGET {
         queries += 1;
-        // Only what the page still takes is asked for: with a delimiter
-        // the catalogue returns one row per group, so this is one query
-        // per page but for the rare row the page ignores.
         let wanted = page.wanted();
         let rows = bridge
             .catalog

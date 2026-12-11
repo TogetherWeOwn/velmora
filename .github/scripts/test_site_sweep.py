@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
-
-Test sites live on *.workers.dev only and are cleaned up automatically.
-
-Owner tag = name prefix. Every test-site resource is named
-    ts-<project>-<key>[-<role>]
-where <key> is `pr<N>` for a pull request or a row slug of lower-case
-letters and digits only (no hyphens: the first hyphen after the key starts
-the role). The Worker
-and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
-share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
-(Worker secrets go with the Worker).
-
-A key is deleted when ANY of:
-  * its PR is merged or closed;
-  * nothing under it changed for --idle-hours (default 24);
-  * it is older than --max-hours (default 72), counted from first creation;
-    a longer-lived site is deleted and recreated, never kept.
-A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
-is detached, the site deleted, and the run exits 2 so it shows red.
-
-Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
-first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
-"""
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 CF = "https://api.cloudflare.com/client/v4"
@@ -68,7 +43,7 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code}")
             res = body.get("result") or []
-            if isinstance(res, dict):  # R2 buckets
+            if isinstance(res, dict):
                 res = res.get(key or "buckets", [])
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging
@@ -91,9 +66,9 @@ class Cloudflare:
             try:
                 return ts(body["seen"])
             except Exception:
-                pass  # unreadable marker: rewrite it below
+                pass
         elif code != 404:
-            return None  # cannot read: age unknown, keep it this run
+            return None
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
         return now if c == 200 else None
     def delete(self, path):
@@ -101,7 +76,6 @@ class Cloudflare:
         return code in (200, 204, 404), code, body
 
 def inventory(cf, prefix, now=None, *, workers_only=False):
-    """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
         if w["id"].startswith(prefix):
@@ -139,7 +113,6 @@ def pr_state(repo, number, token, http=http):
     return "merged" if body.get("merged_at") else body.get("state")
 
 def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
-    """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
         if only and key != only and not any(i["name"] == only for i in items):

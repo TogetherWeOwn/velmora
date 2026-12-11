@@ -1,7 +1,3 @@
-//! A test-only client transport that suppresses the real server COMMIT
-//! response. TLS traffic is inspected after the client's verified handshake;
-//! the origin's credentials and channel binding are unchanged.
-
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -51,7 +47,6 @@ impl DropCommitAck {
                 config.get_ports().first().copied().unwrap_or(5432),
             ))
         } else {
-            // The TLS stream wrapper must never be silently bypassed.
             config.ssl_mode(SslMode::Require);
             None
         };

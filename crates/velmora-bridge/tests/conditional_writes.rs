@@ -1,15 +1,3 @@
-//! Conditional writes: `If-None-Match: *` and `If-Match` on PutObject,
-//! CopyObject, CompleteMultipartUpload and DeleteObject.
-//!
-//! - what each header answers on each operation, and what it leaves;
-//! - a condition that is not understood is `501`, never ignored;
-//! - two writers on one key, their store and database calls interleaved
-//!   by a seed: one wins, the other is told so and leaves nothing;
-//! - a key that changes between the look at it and the batch: the batch
-//!   refuses;
-//! - a replay of the recovery records gives the catalogue the requests
-//!   left, also where a refused write could not remove its record.
-
 mod intent_support;
 mod service_support;
 
@@ -19,11 +7,6 @@ use service_support::*;
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
 use velmora_bridge::*;
 
-// ---------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------
-
-/// A body of one extent, and one that is stored in three slices.
 fn small(seed: u8) -> Vec<u8> {
     pattern(seed, 700)
 }
@@ -82,7 +65,6 @@ fn copy_req(rig: &Rig, signer: &Signer, from: &str, to: &str, extra: &[(&str, &s
     )
 }
 
-/// An open upload of one part under `key`: its id and the ETag of the part.
 async fn upload(rig: &Rig, signer: &Signer, key: &str, part: &[u8]) -> (String, String) {
     let r = rig
         .call(
@@ -166,17 +148,11 @@ fn tick(rig: &Rig) {
     rig.bridge.clock.advance_ms(1000);
 }
 
-// ---------------------------------------------------------------------------
-// What the stores hold
-// ---------------------------------------------------------------------------
-
-/// Tombstone records.
 fn tombstones(rig: &Rig) -> usize {
     let keys = rig.bridge.safety.keys();
     keys.iter().filter(|k| k.starts_with("m/del/")).count()
 }
 
-/// The ids of the tombstones, in the shape of [`records`].
 fn tombstone_ids(rig: &Rig) -> Vec<String> {
     let keys = rig.bridge.safety.keys();
     keys.iter()
@@ -185,8 +161,6 @@ fn tombstone_ids(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// Everything a request can leave: every catalogue row that says
-/// something about an object, and every key of the safety store.
 fn footprint(rig: &Rig) -> (Vec<i64>, Vec<String>) {
     let tables = [
         "generations",
@@ -202,7 +176,6 @@ fn footprint(rig: &Rig) -> (Vec<i64>, Vec<String>) {
     (tables.iter().map(|t| rig.count(t)).collect(), keys)
 }
 
-/// The live generation of every key.
 fn live_ids(rig: &Rig) -> Vec<String> {
     column(
         rig,
@@ -210,7 +183,6 @@ fn live_ids(rig: &Rig) -> Vec<String> {
     )
 }
 
-/// The tables a replay rebuilds, children first.
 const TABLES: [&str; 14] = [
     "generation_extents",
     "outbox",
@@ -228,8 +200,6 @@ const TABLES: [&str; 14] = [
     "buckets",
 ];
 
-/// Loses the catalogue and rebuilds it from the recovery records. The
-/// access key is not in them: it is issued again.
 async fn lose_and_replay(rig: &Rig) -> Signer {
     for t in TABLES {
         sql(rig, &format!("DELETE FROM {t};"));
@@ -263,20 +233,12 @@ async fn lose_and_replay(rig: &Rig) -> Signer {
     signer
 }
 
-/// A replay of the records publishes the generations that are live now,
-/// under the ids they have, and nothing else: no write that was refused.
 async fn replay_gives_the_same(rig: &Rig, what: &str) {
     let before = live_ids(rig);
     lose_and_replay(rig).await;
     assert_eq!(live_ids(rig), before, "{what}: after the replay");
 }
 
-// ---------------------------------------------------------------------------
-// The headers
-// ---------------------------------------------------------------------------
-
-/// Conditions no write evaluates. The last ones are `If-Match` and
-/// `If-None-Match` in shapes that are not one strong ETag or `*`.
 const NOT_UNDERSTOOD: [&[(&str, &str)]; 9] = [
     &[("if-modified-since", "Fri, 15 Jan 2027 08:00:00 GMT")],
     &[("if-unmodified-since", "Fri, 15 Jan 2027 08:00:00 GMT")],
@@ -304,7 +266,6 @@ async fn a_condition_that_is_not_understood_is_501_on_every_write() {
     let before = footprint(&rig);
 
     for headers in NOT_UNDERSTOOD {
-        // PutObject, of one extent and sliced: refused before the body.
         for body in [small(4), sliced(4)] {
             for key in ["k", "new"] {
                 let (resp, polled) = rig
@@ -327,7 +288,6 @@ async fn a_condition_that_is_not_understood_is_501_on_every_write() {
             .expect_error(501, "NotImplemented");
         assert_eq!(footprint(&rig), before, "{headers:?}");
     }
-    // A delete can only be held to the object it deletes.
     delete_if(&rig, &signer, "k", &[("if-none-match", "*")])
         .await
         .expect_error(501, "NotImplemented");
@@ -364,7 +324,6 @@ async fn the_other_multipart_calls_and_delete_objects_take_no_condition() {
     };
 
     for (name, value) in [("if-none-match", "*"), ("if-match", etag.as_str())] {
-        // CreateMultipartUpload, UploadPart, AbortMultipartUpload.
         rig.call(
             &signer,
             Method::Post,
@@ -395,13 +354,11 @@ async fn the_other_multipart_calls_and_delete_objects_take_no_condition() {
         )
         .await
         .expect_error(501, "NotImplemented");
-        // DeleteObjects with a conditional header.
         let plain = "<Delete><Object><Key>k</Key></Object></Delete>".to_string();
         delete_objects(plain, vec![(name, value.to_string())])
             .await
             .expect_error(501, "NotImplemented");
     }
-    // DeleteObjects with a condition on one of its keys.
     for condition in [
         format!("<ETag>{}</ETag>", etag.replace('"', "&quot;")),
         "<LastModifiedTime>Fri, 15 Jan 2027 08:00:00 GMT</LastModifiedTime>".to_string(),
@@ -418,15 +375,10 @@ async fn the_other_multipart_calls_and_delete_objects_take_no_condition() {
     assert_eq!(footprint(&rig), before);
     assert_eq!(upload_state(&rig, &open.0), "open");
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, small(1));
-    // Without one, the same document deletes.
     let plain = "<Delete><Object><Key>k</Key></Object></Delete>".to_string();
     delete_objects(plain, Vec::new()).await.expect(200);
     get(&rig, &signer, "k").await.expect(404);
 }
-
-// ---------------------------------------------------------------------------
-// PutObject
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn put_if_none_match_creates_a_key_once() {
@@ -438,8 +390,6 @@ async fn put_if_none_match_creates_a_key_once() {
         assert_eq!(first.header("etag"), Some(md5_etag(&body(1)).as_str()));
         tick(&rig);
 
-        // The second is refused before its body is read, and leaves
-        // nothing: no blob, no row, no record.
         let before = footprint(&rig);
         let floors = rig.count("key_floors");
         for again in [body(2), body(1)] {
@@ -454,7 +404,6 @@ async fn put_if_none_match_creates_a_key_once() {
         assert_eq!(rig.bridge.budget.in_use(), 0);
         assert_eq!(get(&rig, &signer, "k").await.expect(200).body, body(1));
 
-        // Another key is free, and so is this one once it is deleted.
         put_if(&rig, &signer, "k2", &body(3), &[("if-none-match", "*")])
             .await
             .expect(200);
@@ -475,7 +424,6 @@ async fn put_if_match_replaces_the_object_it_names() {
         let (_, signer) = rig.standard(BUCKET).await;
         let etag = |seed: u8| md5_etag(&body(seed));
 
-        // No object: `404 NoSuchKey`, whatever is named.
         let before = footprint(&rig);
         for value in [etag(1), "*".to_string()] {
             let req = put_req(&rig, &signer, "k", &body(1), &[("if-match", &value)]);
@@ -488,7 +436,6 @@ async fn put_if_match_replaces_the_object_it_names() {
 
         put_if(&rig, &signer, "k", &body(1), &[]).await.expect(200);
         tick(&rig);
-        // Another ETag: `412`, and the object stays.
         let before = footprint(&rig);
         for wrong in [etag(2), "\"0123456789abcdef0123456789abcdef\"".to_string()] {
             let req = put_req(&rig, &signer, "k", &body(2), &[("if-match", &wrong)]);
@@ -499,23 +446,19 @@ async fn put_if_match_replaces_the_object_it_names() {
         assert_eq!(footprint(&rig), before);
         assert_eq!(get(&rig, &signer, "k").await.expect(200).body, body(1));
 
-        // The ETag of the live object, as the service gave it (quoted)...
         let quoted = etag(1);
         let r = put_if(&rig, &signer, "k", &body(2), &[("if-match", &quoted)]).await;
         r.expect(200);
         assert_eq!(r.header("etag"), Some(etag(2).as_str()));
         tick(&rig);
-        // ...which now names nothing live...
         put_if(&rig, &signer, "k", &body(3), &[("if-match", &quoted)])
             .await
             .expect_error(412, "PreconditionFailed");
-        // ...bare...
         let bare = etag(2).trim_matches('"').to_string();
         put_if(&rig, &signer, "k", &body(3), &[("if-match", &bare)])
             .await
             .expect(200);
         tick(&rig);
-        // ...and `*`: whatever is live.
         put_if(&rig, &signer, "k", &body(4), &[("if-match", "*")])
             .await
             .expect(200);
@@ -524,10 +467,6 @@ async fn put_if_match_replaces_the_object_it_names() {
         replay_gives_the_same(&rig, "if-match").await;
     }
 }
-
-// ---------------------------------------------------------------------------
-// CopyObject
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_copy_is_held_to_the_condition_on_its_destination() {
@@ -544,14 +483,11 @@ async fn a_copy_is_held_to_the_condition_on_its_destination() {
 
     let before = footprint(&rig);
     let floors = rig.count("key_floors");
-    // A live destination is not absent, and the ETag of the source is
-    // not the ETag of the destination.
     for headers in [("if-none-match", "*"), ("if-match", src_etag.as_str())] {
         rig.send(copy_req(&rig, &signer, "src", "dst", &[headers]))
             .await
             .expect_error(412, "PreconditionFailed");
     }
-    // No destination: nothing to match.
     for headers in [("if-match", "*"), ("if-match", src_etag.as_str())] {
         rig.send(copy_req(&rig, &signer, "src", "new", &[headers]))
             .await
@@ -559,8 +495,6 @@ async fn a_copy_is_held_to_the_condition_on_its_destination() {
     }
     assert_eq!(footprint(&rig), before);
     assert_eq!(get(&rig, &signer, "dst").await.expect(200).body, small(2));
-    // Refused before anything was written: no floor on the key either,
-    // which would keep an otherwise empty bucket in use.
     assert_eq!(rig.count("key_floors"), floors);
 
     rig.send(copy_req(
@@ -584,7 +518,6 @@ async fn a_copy_is_held_to_the_condition_on_its_destination() {
     for key in ["dst", "new"] {
         assert_eq!(get(&rig, &signer, key).await.expect(200).body, small(1));
     }
-    // A condition on the source is another header, and still judged.
     rig.send(copy_req(
         &rig,
         &signer,
@@ -601,18 +534,12 @@ async fn a_copy_is_held_to_the_condition_on_its_destination() {
     replay_gives_the_same(&rig, "copy").await;
 }
 
-// ---------------------------------------------------------------------------
-// CompleteMultipartUpload
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_complete_leaves_the_upload_open() {
     let rig = small_rig();
     let (_, signer) = rig.standard(BUCKET).await;
     let part = small(7);
 
-    // `If-Match` without an object: `404`. The upload can be completed
-    // all the same, here on the condition that the key is still free.
     let open = upload(&rig, &signer, "k", &part).await;
     let before = footprint(&rig);
     for value in ["*", "\"0123456789abcdef0123456789abcdef\""] {
@@ -641,12 +568,9 @@ async fn a_refused_complete_leaves_the_upload_open() {
     done.expect(200);
     let got = get(&rig, &signer, "k").await;
     assert_eq!(got.expect(200).body, part);
-    // The ETag of a multipart object, as a GET gives it.
     let etag = got.header("etag").unwrap().to_string();
     assert!(etag.ends_with("-1\""), "{etag}");
     assert!(done.values("ETag")[0].contains(etag.trim_matches('"')));
-    // The same Complete again is answered from its receipt: it is the
-    // request that created the object, not a second one.
     rig.send(complete_req(
         &rig,
         &signer,
@@ -658,8 +582,6 @@ async fn a_refused_complete_leaves_the_upload_open() {
     .expect(200);
     tick(&rig);
 
-    // An object under the key: `412` for `If-None-Match: *` and for
-    // another ETag. Refused, the upload is open, with its part.
     let second = upload(&rig, &signer, "k", &small(8)).await;
     let before = footprint(&rig);
     for headers in [
@@ -681,7 +603,6 @@ async fn a_refused_complete_leaves_the_upload_open() {
     );
     assert_eq!(parts, 1, "the part of the open upload");
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, part);
-    // It completes against the ETag that is live...
     rig.send(complete_req(
         &rig,
         &signer,
@@ -694,7 +615,6 @@ async fn a_refused_complete_leaves_the_upload_open() {
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, small(8));
     tick(&rig);
 
-    // ...and one that was refused can be aborted instead.
     let third = upload(&rig, &signer, "k", &small(9)).await;
     rig.send(complete_req(
         &rig,
@@ -711,10 +631,6 @@ async fn a_refused_complete_leaves_the_upload_open() {
     replay_gives_the_same(&rig, "complete").await;
 }
 
-// ---------------------------------------------------------------------------
-// DeleteObject
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn delete_if_match_deletes_the_object_it_names() {
     let rig = small_rig();
@@ -728,15 +644,12 @@ async fn delete_if_match_deletes_the_object_it_names() {
     tick(&rig);
     let (old, live) = (md5_etag(&small(1)), md5_etag(&small(2)));
 
-    // Another ETag (the one the key had before): `412`, the object
-    // stays, and no tombstone is written that a replay would apply.
     let before = footprint(&rig);
     for wrong in [old.as_str(), "\"0123456789abcdef0123456789abcdef\""] {
         delete_if(&rig, &signer, "k", &[("if-match", wrong)])
             .await
             .expect_error(412, "PreconditionFailed");
     }
-    // No object: `404`, unlike a delete without a condition.
     for value in ["*", live.as_str()] {
         delete_if(&rig, &signer, "none", &[("if-match", value)])
             .await
@@ -747,20 +660,17 @@ async fn delete_if_match_deletes_the_object_it_names() {
     assert_eq!(get(&rig, &signer, "k").await.expect(200).body, small(2));
     delete_if(&rig, &signer, "none", &[]).await.expect(204);
 
-    // The live ETag: deleted, as by any delete.
     delete_if(&rig, &signer, "k", &[("if-match", &live)])
         .await
         .expect(204);
     assert!(rig.live(&bucket, "k").await.is_none());
     get(&rig, &signer, "k").await.expect(404);
     assert_eq!(tombstones(&rig), 1);
-    // Again: there is nothing to match any more.
     delete_if(&rig, &signer, "k", &[("if-match", &live)])
         .await
         .expect_error(404, "NoSuchKey");
     assert_eq!(tombstones(&rig), 1);
 
-    // `If-Match: *` deletes whatever is live.
     delete_if(&rig, &signer, "star", &[("if-match", "*")])
         .await
         .expect(204);
@@ -797,12 +707,6 @@ async fn a_conditional_write_is_refused_while_a_replay_is_under_way() {
     assert_eq!(tombstones(&rig), 0);
 }
 
-// ---------------------------------------------------------------------------
-// A key that changes between the look at it and the batch
-// ---------------------------------------------------------------------------
-
-/// The conditional writes of the tests below, each `If-Match` on the
-/// object `seed 1` under `k`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Writer {
     Put,
@@ -821,11 +725,9 @@ const WRITERS: [Writer; 4] = [
 struct Scene {
     rig: Rig,
     signer: Signer,
-    /// The open upload of [`Writer::Complete`].
     open: (String, String),
 }
 
-/// `k` and `src` live, an open upload for `k`.
 async fn scene() -> Scene {
     let rig = small_rig();
     let (_, signer) = rig.standard(BUCKET).await;
@@ -849,7 +751,6 @@ impl Scene {
         }
     }
 
-    /// What `k` reads as once `writer` has written it.
     fn written(&self, writer: Writer) -> Vec<u8> {
         match writer {
             Writer::Put => small(2),
@@ -860,13 +761,6 @@ impl Scene {
     }
 }
 
-/// A delete that chose its tombstone before the conditional write raised
-/// the floor of the key deletes the object without leaving a newer id
-/// on the key. The floor then lets the write pass; the condition in its
-/// batch does not. The delete is stopped at every one of its calls in
-/// turn, the write is taken to the point where its record is stored
-/// (its look at the key lies behind it), the delete ends, and the write
-/// goes on into its batch.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_under_a_conditional_write_is_seen_by_its_batch() {
     for writer in WRITERS {
@@ -879,12 +773,10 @@ async fn a_delete_under_a_conditional_write_is_seen_by_its_batch() {
 
             let delete = start(rig, delete_req(rig, &s.signer, "k", &[]));
             let Ran::Stalled(delete) = run_until(rig, delete, n, Trip::Stall).await else {
-                // The delete made fewer than `n` calls.
                 rig.trip().disarm();
                 break;
             };
             stops += 1;
-            // The write comes later: its id sorts after the tombstone.
             tick(rig);
             let write = start(rig, s.write(writer, &[("if-match", &etag)]));
             let write = step_to(rig, write, |rig| records(rig).len() > kept.len())
@@ -898,7 +790,6 @@ async fn a_delete_under_a_conditional_write_is_seen_by_its_batch() {
             assert_eq!(answer.status, 404, "{what}: {}", answer.text());
             assert_eq!(answer.code(), "NoSuchKey", "{what}");
             get(rig, &s.signer, "k").await.expect(404);
-            // Refused, the write left no record of itself.
             assert_eq!(records(rig), kept, "{what}");
             assert!(orphaned_rows(rig).is_empty(), "{what}");
             assert_eq!(upload_state(rig, &s.open.0), "open", "{what}");
@@ -908,14 +799,6 @@ async fn a_delete_under_a_conditional_write_is_seen_by_its_batch() {
     }
 }
 
-/// The same schedule, and the write cannot remove its record once it
-/// is refused: the record stays in the store, with an id above the
-/// tombstone the delete chose first. A tombstone covers what is older
-/// than itself, so that one would leave the record to a replay, which
-/// would publish the write over the delete that was answered `204`. The
-/// delete therefore does not finish under a newer id on the key: it
-/// starts again with a tombstone above it. The delete is plain or held
-/// to the object itself.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_is_not_undone_by_the_record_of_a_write_it_refused() {
     for writer in WRITERS {
@@ -947,8 +830,6 @@ async fn a_delete_is_not_undone_by_the_record_of_a_write_it_refused() {
                 rig.bridge.safety.fail_record_deletes.set(0);
 
                 let what = format!("{writer:?}, held {held}, delete stopped at call {n}");
-                // The write was not done, and could not say that
-                // nothing of it is left.
                 assert_eq!(answer.status, 500, "{what}: {}", answer.text());
                 get(rig, &s.signer, "k").await.expect(404);
                 assert_eq!(upload_state(rig, &s.open.0), "open", "{what}");
@@ -971,13 +852,6 @@ async fn a_delete_is_not_undone_by_the_record_of_a_write_it_refused() {
     }
 }
 
-/// The other order: the write is done and answered while the delete
-/// waits. It was held to the object the delete came for, so it ran
-/// before the delete, and the delete, answered `204` after it, removes
-/// what it wrote. A delete that kept the tombstone it chose before the
-/// write would delete nothing and still say `204`. Stopped before it
-/// has read the key, the delete has not begun; stopped after its batch,
-/// it is done and the write finds no object.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_answered_after_a_write_deletes_what_it_wrote() {
     for writer in WRITERS {
@@ -1016,23 +890,10 @@ async fn a_delete_answered_after_a_write_deletes_what_it_wrote() {
     }
 }
 
-/// Both wait. The delete is stopped at every one of its calls in turn
-/// (or has not begun), the write, which comes later, at every one of
-/// its own; then the delete runs to its end and is answered, and the
-/// write goes on, unable to remove a record. Wherever the two stood,
-/// the write was held to the object the delete removed and cannot be
-/// published after it: the key is empty, and stays empty when the
-/// catalogue is rebuilt from the records.
-///
-/// This holds the order of [`hold_precondition`]'s two steps: the id of
-/// the write is on the key before the write looks at it. A write that
-/// looked first could pass, lose the object to a delete that saw no id
-/// above its tombstone, and then store a record above that tombstone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_write_stopped_anywhere_is_not_published_over_a_delete() {
     for writer in WRITERS {
         let (mut most, mut refused) = (0, 0);
-        // `None`: the delete begins when the write has been stopped.
         let mut at = None;
         loop {
             let mut stops = 0;
@@ -1071,8 +932,6 @@ async fn a_write_stopped_anywhere_is_not_published_over_a_delete() {
                     "{writer:?} stopped at call {n}, delete at {at:?}: {}",
                     answer.status
                 );
-                // Published before the delete (and deleted by it), or
-                // not at all.
                 assert!(
                     matches!(answer.status, 200 | 404 | 500),
                     "{what}: {}",
@@ -1097,7 +956,6 @@ async fn a_write_stopped_anywhere_is_not_published_over_a_delete() {
     }
 }
 
-/// Extent rows of a generation that was never published.
 fn orphaned_rows(rig: &Rig) -> Vec<String> {
     column(
         rig,
@@ -1106,10 +964,6 @@ fn orphaned_rows(rig: &Rig) -> Vec<String> {
     )
 }
 
-/// One Complete sent twice at once (a client that retries early), on the
-/// condition that the key is free. One of the two creates the object.
-/// The other meets that object, of its own upload: it is answered from
-/// the receipt like any retry of a Complete that won, not with `412`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_complete_sent_twice_at_once_is_answered_twice() {
     let mut overlapped = 0;
@@ -1145,9 +999,6 @@ async fn a_complete_sent_twice_at_once_is_answered_twice() {
     assert!(overlapped as u64 > SEEDS / 2, "{overlapped} of {SEEDS}");
 }
 
-/// A refused write whose record a replay has published in the meantime
-/// (a row exists under its id): the write does not say `412`, and does
-/// not publish a second time. It says `500`, and the record stays.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_write_that_is_published_after_all_does_not_answer_412() {
     use std::rc::Rc;
@@ -1180,7 +1031,6 @@ async fn a_refused_write_that_is_published_after_all_does_not_answer_412() {
         put_if(rig, &s.signer, "k", &small(9), &[])
             .await
             .expect(200);
-        // What a replay of the record leaves under its id.
         sql(
             rig,
             &format!(
@@ -1220,8 +1070,6 @@ async fn a_refused_write_that_is_published_after_all_does_not_answer_412() {
     }
 }
 
-/// The other way round: the key is written while a conditional write
-/// stands between its look at the key and its batch.
 #[tokio::test(flavor = "current_thread")]
 async fn an_overwrite_under_a_conditional_write_is_seen_by_its_batch() {
     for writer in WRITERS {
@@ -1258,7 +1106,6 @@ async fn an_overwrite_under_a_conditional_write_is_seen_by_its_batch() {
     }
 }
 
-/// A conditional delete whose object is replaced after its look at it.
 #[tokio::test(flavor = "current_thread")]
 async fn an_overwrite_under_a_conditional_delete_is_seen_by_its_batch() {
     let mut stops = 0;
@@ -1279,7 +1126,6 @@ async fn an_overwrite_under_a_conditional_delete_is_seen_by_its_batch() {
             .expect(200);
         let answer = delete.await;
 
-        // Wherever the delete stood, it does not delete the new object.
         assert_eq!(answer.status, 412, "call {n}: {}", answer.text());
         assert_eq!(get(rig, &s.signer, "k").await.expect(200).body, small(9));
         replay_gives_the_same(rig, &format!("delete stopped at call {n}")).await;
@@ -1287,15 +1133,6 @@ async fn an_overwrite_under_a_conditional_delete_is_seen_by_its_batch() {
     assert!(stops > 5, "the delete made {stops} calls");
 }
 
-// ---------------------------------------------------------------------------
-// A refused write whose record cannot be removed
-// ---------------------------------------------------------------------------
-
-/// The record of a refused write is removed before the write is tried
-/// again or answered. When the store refuses that, the write does not
-/// say `412`: with its record left, what a replay makes of it is not
-/// known to be nothing. It says `500`. And the record that stays sorts
-/// under the write that took the key, so the replay keeps that one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_write_that_keeps_its_record_does_not_answer_412() {
     for writer in WRITERS {
@@ -1327,8 +1164,6 @@ async fn a_refused_write_that_keeps_its_record_does_not_answer_412() {
             assert_eq!(records(rig).len(), kept.len() + 2, "{what}: both records");
             assert_eq!(get(rig, &s.signer, "k").await.expect(200).body, small(9));
             assert_eq!(upload_state(rig, &s.open.0), "open", "{what}");
-            // The replay reads the record of the refused write, and
-            // leaves the key to the write that sorts after it.
             let live = live_ids(rig);
             let signer = lose_and_replay(rig).await;
             assert_eq!(live_ids(rig), live, "{what}: after the replay");
@@ -1337,23 +1172,14 @@ async fn a_refused_write_that_keeps_its_record_does_not_answer_412() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Two writers, one key
-// ---------------------------------------------------------------------------
-
 const SEEDS: u64 = 150;
 
-/// What two requests on `k` answered, and what `k` is afterwards.
 struct Raced {
     s: Scene,
     answers: [Resp; 2],
     seed: u64,
 }
 
-/// Runs the two requests of `pair` together, their store and database
-/// calls interleaved as `seed` decides, then checks what holds for any
-/// two writers: nothing is half-written, and a replay of the records
-/// gives the same catalogue.
 async fn race(seed: u64, absent: bool, pair: impl FnOnce(&Scene) -> [Req; 2]) -> Raced {
     let s = scene().await;
     if absent {
@@ -1371,9 +1197,6 @@ async fn race(seed: u64, absent: bool, pair: impl FnOnce(&Scene) -> [Req; 2]) ->
 }
 
 impl Raced {
-    /// Exactly one of the two won; the other was refused with `refusal`
-    /// (or, having lost the key too often, told to come back). Returns
-    /// the index of the winner.
     async fn one_won(&self, what: &str, refusal: [(u16, &str); 2]) -> usize {
         let what = format!("{what}, seed {}", self.seed);
         let won = |r: &Resp| matches!(r.status, 200 | 204);
@@ -1404,7 +1227,6 @@ impl Raced {
     }
 
     async fn body(&self) -> Option<Vec<u8>> {
-        // The replay issued the same access key again.
         let got = get(&self.s.rig, &self.s.signer, "k").await;
         match got.status {
             200 => Some(got.body),
@@ -1414,8 +1236,6 @@ impl Raced {
     }
 }
 
-/// Two creations of one key (`If-None-Match: *`), by every pair of
-/// writers: one creates it, the other is told it exists.
 #[tokio::test(flavor = "current_thread")]
 async fn two_creations_of_one_key_have_one_winner() {
     let mut refused = 0;
@@ -1424,7 +1244,6 @@ async fn two_creations_of_one_key_have_one_winner() {
             WRITERS[(seed % 4) as usize],
             WRITERS[((seed / 4) % 4) as usize],
         );
-        // An upload completes once, so two Completes are not two writers.
         let second = match (first, second) {
             (Writer::Complete, Writer::Complete) => Writer::Put,
             _ => second,
@@ -1440,14 +1259,11 @@ async fn two_creations_of_one_key_have_one_winner() {
         let winner = ran.one_won(&what, [(412, "PreconditionFailed"); 2]).await;
         refused += usize::from(ran.answers[1 - winner].status == 412);
         let by = [first, second][winner];
-        // Two PUTs of the same bytes cannot be told apart by them.
         if first != second {
             assert_eq!(ran.body().await, Some(ran.s.written(by)), "{what}");
         } else {
             assert!(ran.body().await.is_some(), "{what}");
         }
-        // One generation was published under the key, and one record
-        // says so: the loser's is gone.
         let rig = &ran.s.rig;
         let published = number(
             rig,
@@ -1458,14 +1274,9 @@ async fn two_creations_of_one_key_have_one_winner() {
         let live = column(rig, "SELECT generation_id FROM objects WHERE key = 'k'");
         assert!(on_record.contains(&live[0]), "{what}, seed {seed}");
     }
-    // Losing the key five times in a row to one other writer is not what
-    // these runs are about: nearly every loser is told `412`.
     assert!(refused as u64 > SEEDS * 9 / 10, "{refused} of {SEEDS}");
 }
 
-/// Two replacements of the same object (`If-Match` on its ETag): one
-/// replaces it, and the other, which named an object that is no longer
-/// there, is refused. No update is lost.
 #[tokio::test(flavor = "current_thread")]
 async fn two_replacements_of_one_object_have_one_winner() {
     for seed in 0..SEEDS {
@@ -1494,8 +1305,6 @@ async fn two_replacements_of_one_object_have_one_winner() {
     }
 }
 
-/// A replacement and a delete of the same object, both `If-Match` on
-/// its ETag: the object is replaced or deleted, never both.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replacement_and_a_delete_of_one_object_have_one_winner() {
     let mut deleted = 0;
@@ -1510,8 +1319,6 @@ async fn a_replacement_and_a_delete_of_one_object_have_one_winner() {
         })
         .await;
         let what = format!("{writer:?} and a delete");
-        // The write lost to the delete: no object. The delete lost to
-        // the write: another object.
         let winner = ran
             .one_won(&what, [(404, "NoSuchKey"), (412, "PreconditionFailed")])
             .await;
@@ -1525,9 +1332,6 @@ async fn a_replacement_and_a_delete_of_one_object_have_one_winner() {
     );
 }
 
-/// A creation against a write without a condition. The write always
-/// goes through. The creation does only if it came first, and then the
-/// other write is what the key holds.
 #[tokio::test(flavor = "current_thread")]
 async fn a_creation_never_lands_on_a_key_another_write_took() {
     let mut created = 0;

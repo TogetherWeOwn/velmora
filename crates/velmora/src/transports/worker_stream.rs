@@ -7,25 +7,9 @@
 //! hundreds of calls into the runtime for each MiB, and they cost about
 //! as much processor time as hashing the bytes.
 //!
-//! [`WorkerStream`] takes one reader and one writer when the connection
-//! opens and keeps them for its life. Where the runtime's stream takes
-//! reads into a caller's buffer (a "bring your own buffer" reader) it
-//! asks for up to [`READ_BUFFER_BYTES`] in one read, into one buffer that
-//! is used again for the next; otherwise it reads chunks as the runtime
-//! hands them over. Either way the bytes are the same bytes in the same
-//! order ([`super::chunk_reader`], tested natively), and a chunk is
-//! copied once, into the caller's buffer.
-//!
-//! What does not change:
-//! - A read or write in flight belongs to the stream, not to the future
-//!   that started it. A caller that gives up (a timeout) loses nothing
-//!   the runtime handed over; the next read picks the same read up.
-//! - A write is done when the runtime's write promise settles, and a
-//!   shutdown first waits for the write in flight, then closes the
-//!   writable side.
-//! - Dropping the stream asks the runtime to close the socket. The
-//!   runtime closes a socket whose streams are held by a reader and a
-//!   writer; the end-to-end run counts connections at the server.
+//! Dropping the stream asks the runtime to close the socket. The
+//! runtime closes a socket whose streams are held by a reader and a
+//! writer; the end-to-end run counts connections at the server.
 
 #![cfg(all(feature = "worker-transport", target_arch = "wasm32"))]
 
@@ -43,15 +27,10 @@ use worker::worker_sys;
 
 use super::chunk_reader::{ChunkPort, ChunkReader};
 
-/// The most one read asks the runtime for, and the size of the buffer
-/// that is used again from read to read. It is the size of the client's
-/// own read buffer (`transport::READ_CHUNK_BYTES`), so one read here
-/// fills one read there.
 pub(super) const READ_BUFFER_BYTES: u32 = 64 * 1024;
 
 #[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
 extern "C" {
-    /// A `ReadableStream` or a `WritableStream` of the socket.
     type RawStream;
 
     #[wasm_bindgen(method, catch, js_name = getReader)]
@@ -63,7 +42,6 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = getWriter)]
     fn get_writer(this: &RawStream) -> Result<RawWriter, JsValue>;
 
-    /// A default reader or a "bring your own buffer" reader.
     type RawReader;
 
     #[wasm_bindgen(method, catch, js_name = read)]
@@ -72,7 +50,6 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = read)]
     fn read_into(this: &RawReader, view: &Uint8Array) -> Result<Promise, JsValue>;
 
-    /// What a read resolves to: `{ done, value }`.
     type ReadResult;
 
     #[wasm_bindgen(method, getter)]
@@ -90,8 +67,6 @@ extern "C" {
     fn close(this: &RawWriter) -> Result<Promise, JsValue>;
 }
 
-/// The runtime's error as an [`io::Error`], with the text `worker::Socket`
-/// gives the same error.
 fn js_error(value: JsValue) -> io::Error {
     let text = if let Some(text) = value.as_string() {
         text
@@ -103,13 +78,9 @@ fn js_error(value: JsValue) -> io::Error {
     io::Error::other(text)
 }
 
-/// The socket's readable side, behind one reader held for its life.
 struct SocketChunks {
     reader: RawReader,
-    /// Reads go into a buffer of ours (`reader` is a "bring your own
-    /// buffer" reader).
     into_buffer: bool,
-    /// The buffer for the next read, back from the chunk read before.
     spare: Option<ArrayBuffer>,
     in_flight: Option<JsFuture>,
 }
@@ -173,7 +144,6 @@ impl ChunkPort for SocketChunks {
         if at == 0 && dst.len() == chunk.length() as usize {
             chunk.copy_to(dst);
         } else {
-            // Offsets fit: a chunk is no longer than `u32::MAX`.
             chunk
                 .subarray(at as u32, (at + dst.len()) as u32)
                 .copy_to(dst);
@@ -190,18 +160,15 @@ impl ChunkPort for SocketChunks {
     }
 }
 
-/// A `connect()` socket as a byte stream (see the module text).
 pub(super) struct WorkerStream {
     socket: worker_sys::Socket,
     reader: ChunkReader<SocketChunks>,
     writer: RawWriter,
-    /// The write in flight and the length it reports when it settles.
     write: Option<(JsFuture, usize)>,
     close: Option<JsFuture>,
 }
 
 impl WorkerStream {
-    /// Opens `hostname:port`; under the runtime's TLS when `tls`.
     pub(super) fn open(hostname: &str, port: u16, tls: bool) -> Result<Self, JsValue> {
         let address = Object::new();
         Reflect::set(&address, &"hostname".into(), &JsValue::from_str(hostname))?;
@@ -221,8 +188,6 @@ impl WorkerStream {
         Self::new(worker_sys::connect(address.into(), options.into())?)
     }
 
-    /// Takes the reader and the writer of `socket`. On an error the
-    /// socket is asked to close.
     pub(super) fn new(socket: worker_sys::Socket) -> Result<Self, JsValue> {
         let taken = Self::take_streams(&socket);
         match taken {
@@ -259,7 +224,6 @@ impl WorkerStream {
         Ok((reader, into_buffer, writable.get_writer()?))
     }
 
-    /// Polls the write in flight to its end.
     fn poll_write_in_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let Some((mut write, len)) = self.write.take() else {
             return Poll::Ready(Ok(0));
@@ -275,7 +239,6 @@ impl WorkerStream {
     }
 }
 
-/// See the module text; `close()` is called and its promise let go.
 impl Drop for WorkerStream {
     fn drop(&mut self) {
         let _ = self.socket.close();
@@ -307,8 +270,6 @@ impl AsyncWrite for WorkerStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write.is_none() {
-            // The bytes are copied out before the call returns: the
-            // caller's buffer is free while the write is in flight.
             let write = self
                 .writer
                 .write(&Uint8Array::from(buf))
@@ -323,7 +284,6 @@ impl AsyncWrite for WorkerStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // The write in flight ends before the writable side is closed.
         match self.poll_write_in_flight(cx) {
             Poll::Ready(Ok(_)) => {}
             Poll::Pending => return Poll::Pending,

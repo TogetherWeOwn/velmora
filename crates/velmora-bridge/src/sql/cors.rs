@@ -1,5 +1,3 @@
-//! Bucket CORS catalogue rows and isolate-local, bounded lookup cache.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -14,7 +12,6 @@ use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::{BridgeError, Bucket, Guard, Result, Sql, SqlValue, UnixMs};
 
-// One round trip whether the name is unknown, has no config, or has a rule.
 const CORS_BY_NAME: &str = "SELECT c.doc, c.doc_sha256, c.rules FROM buckets b \
     LEFT JOIN bucket_cors c ON c.bucket_id = b.id WHERE b.name = ?1";
 const BUCKET_CORS: &str = "SELECT doc, doc_sha256, rules FROM bucket_cors WHERE bucket_id = ?1";
@@ -26,8 +23,6 @@ const PUT_BUCKET_CORS: &str =
 pub(super) const DELETE_BUCKET_CORS: &str = "DELETE FROM bucket_cors WHERE bucket_id = ?1";
 
 const TTL_MS: i64 = 60_000;
-// At most 64 documents of at most 64 KiB, even when many unauthenticated
-// requests name different buckets.
 const CAPACITY: usize = 64;
 
 struct Entry {
@@ -44,7 +39,6 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct Cache {
     entries: RefCell<BTreeMap<String, Entry>>,
-    // A read started before a write must not repopulate its invalidated cache.
     epoch: Cell<u64>,
 }
 

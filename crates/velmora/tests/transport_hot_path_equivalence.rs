@@ -1,9 +1,3 @@
-//! The line reader and the dot-block writer against plain models.
-//!
-//! `BufferedTransport` scans with vector searches and reads in large
-//! chunks. These tests hold it to byte-at-a-time models of the wire rules:
-//! same bytes out, same refusals, whatever way the bytes arrive.
-
 use std::future::Future;
 use std::io;
 use std::pin::pin;
@@ -37,8 +31,6 @@ impl XorShift {
     }
 }
 
-/// Hands `input` out in pieces of the given sizes (cycled) and records
-/// every write.
 struct Script {
     input: Vec<u8>,
     at: usize,
@@ -79,12 +71,6 @@ impl Transport for Script {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Writing: framing check and dot-stuffing
-// ---------------------------------------------------------------------------
-
-/// The dot-block writer one byte at a time: the stuffed bytes, or the
-/// refusal text.
 fn model_stuff(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut stuffed = Vec::new();
     let mut at_line_start = true;
@@ -139,7 +125,6 @@ fn assert_write_matches(data: &[u8]) {
 
 #[test]
 fn dot_block_writer_matches_the_model_on_every_short_block() {
-    // Every block of up to 8 bytes over the four bytes that matter.
     let alphabet = *b"\r\n.a";
     for len in 0..=8u32 {
         for code in 0..4u32.pow(len) {
@@ -171,8 +156,6 @@ fn dot_block_writer_matches_the_model_on_article_sized_blocks() {
             }
             data.extend_from_slice(b"\r\n");
         }
-        // A few rounds without the final CRLF, and a few with a stray
-        // CR or LF somewhere.
         if round % 5 == 0 && !data.is_empty() {
             data.truncate(data.len() - 2);
         }
@@ -184,18 +167,12 @@ fn dot_block_writer_matches_the_model_on_article_sized_blocks() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reading: lines and dot-blocks
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, PartialEq)]
 enum ReadEnd {
-    /// The block, and the line that follows it on the wire.
     Block(Vec<u8>, Result<Vec<u8>, (io::ErrorKind, String)>),
     Refused(io::ErrorKind, String),
 }
 
-/// One line off the front of `rest`, by the reader's rules.
 fn model_line<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], (io::ErrorKind, String)> {
     let too_long = || {
         (
@@ -262,7 +239,6 @@ fn real_read(stream: &[u8], limit: usize, pieces: Vec<usize>) -> ReadEnd {
         }
         Err(err) => {
             assert_eq!(out, b"kept", "a refused block must roll back");
-            // And the connection is unusable from here on.
             let again = now(transport.read_line()).unwrap_err();
             assert_eq!(again.kind(), io::ErrorKind::BrokenPipe);
             ReadEnd::Refused(err.kind(), err.to_string())

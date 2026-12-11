@@ -1,47 +1,12 @@
-//! PAR2 Main-packet `MAX_BLOCK_SIZE` boundary pin.
-//!
-//! Contract under test (`crates/velmora/src/par2.rs`, `parse_main_body`):
-//!
-//! - `MAX_BLOCK_SIZE` is `256 << 20` (256 MiB). A Main packet declaring
-//!   exactly that slice size parses and its file verifies.
-//! - The next representable slice size above the cap (the smallest multiple
-//!   of 4 over the cap) and the largest multiple of 4 are rejected at parse
-//!   with `exceeds the supported bound` — without allocating or hashing.
-//! - The literal `cap + 1` and `u64::MAX` values are NOT multiples of 4, so
-//!   the pre-existing non-zero-multiple-of-4 guard fires first (source order:
-//!   alignment, then bound). They are still safely rejected at parse; this
-//!   file pins that ordering explicitly so a future guard reorder shows up
-//!   as a test failure rather than a silent message change.
-//!
-//! All packets are constructed byte-for-byte in this file (magic, lengths,
-//! checksums, set-ID derivation) and never via the parser under test. The
-//! only imports from the crate are the parser entry point (`RecoverySet`),
-//! the public cap constant (asserted equal to the local literal), and the
-//! hash crates the format itself requires (`md5`, `crc32fast`).
-
 use velmora::par2::{RecoverySet, MAX_BLOCK_SIZE};
 
-/// Local literal: the cap value under test. Packets below are built from
-/// this, not from the crate constant, so a cap-value change fails the
-/// `cap_value_is_pinned` assertion instead of silently following the code.
 const CAP: u64 = 256 << 20;
 const FILENAME: &str = "cap-bound.flac";
-/// Smallest multiple of 4 above the cap: the first slice size that can reach
-/// the exceeds-bound branch (cap + 1 itself is 1 mod 4 and hits the
-/// alignment guard first).
 const CAP_NEXT_ALIGNED: u64 = (256 << 20) + 4;
-/// Largest multiple of 4: the aligned equivalent of `u64::MAX` (which is
-/// 3 mod 4 and likewise hits the alignment guard first).
 const ALIGNED_U64_MAX: u64 = u64::MAX - 3;
-/// 8 KiB zero chunks, mirroring the crate's streaming hasher so verification
-/// never holds a slice-sized zero allocation in the test either.
 const ZERO_CHUNK: usize = 8192;
 
 fn file_bytes() -> Vec<u8> {
-    // Deterministic 100-byte payload; small enough that MD5/CRC setup is
-    // trivial. Verification still hashes CAP - len zero padding (~256 MiB
-    // through crc32fast, well under a second), which is the point: the cap
-    // keeps that padding bounded.
     let mut x = 0x51ab_3c7d_29e1_04f5u64;
     let mut out = vec![0u8; 100];
     for b in out.iter_mut() {
@@ -53,7 +18,6 @@ fn file_bytes() -> Vec<u8> {
     out
 }
 
-/// CRC32 of `data` zero-padded to `block_size`, hashed in fixed chunks.
 fn padded_block_crc(data: &[u8], block_size: u64) -> u32 {
     let mut h = crc32fast::Hasher::new();
     h.update(data);
@@ -75,7 +39,7 @@ fn packet(set_id: &[u8; 16], kind: &[u8; 16], body: &[u8]) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(b"PAR2\0PKT");
     p.extend_from_slice(&((64 + aligned.len()) as u64).to_le_bytes());
-    p.extend_from_slice(&[0u8; 16]); // md5 placeholder
+    p.extend_from_slice(&[0u8; 16]);
     p.extend_from_slice(set_id);
     p.extend_from_slice(kind);
     p.extend_from_slice(&aligned);
@@ -99,10 +63,6 @@ fn derive_file_id(first16k: &[u8; 16], len: u64, name: &[u8]) -> [u8; 16] {
     md5::compute(&seed).0
 }
 
-/// A complete minimal set (FileDesc + IFSC + Main) around `block_size`.
-/// `block_crc` is the caller-supplied single-block checksum (exactly one
-/// block for every small file at these sizes:
-/// `ceil(len / block_size) == 1`).
 fn set_bytes_for(block_size: u64, block_crc: u32) -> Vec<u8> {
     let data = file_bytes();
     let whole_md5 = md5::compute(&data).0;
@@ -134,8 +94,6 @@ fn set_bytes_for(block_size: u64, block_crc: u32) -> Vec<u8> {
     set_bytes
 }
 
-/// A lone Main packet declaring `block_size` for `file_id`, with a
-/// self-consistent set ID so only the slice-size guards can fire.
 fn main_only_bytes(block_size: u64, file_id: &[u8; 16]) -> Vec<u8> {
     let mut main_body = Vec::new();
     main_body.extend_from_slice(&block_size.to_le_bytes());
@@ -189,9 +147,6 @@ fn just_over_cap_is_rejected_with_bound_message() {
 
 #[test]
 fn unaligned_over_cap_values_hit_the_alignment_guard_first() {
-    // CAP + 1 (1 mod 4) and u64::MAX (3 mod 4) never reach the bound
-    // branch: the multiple-of-4 guard runs first in source order. Both are
-    // still bounded parse-time rejections — no allocation, no hashing.
     let file_id = fixture_file_id();
     assert_eq!((CAP + 1) % 4, 1);
     assert_eq!(u64::MAX % 4, 3);

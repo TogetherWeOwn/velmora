@@ -17,12 +17,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write # the stale action saves its progress in the actions cache
-      issues: write # comment on and close stale issues
+      issues: write
     steps:
       - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9.1.0
         with:
           only-issue-labels: "needs more info"
-          # The label is applied by the triage flow, so never auto-mark; close 7 days after it was added.
           days-before-issue-stale: -1
           days-before-issue-close: 7
           days-before-pr-stale: -1

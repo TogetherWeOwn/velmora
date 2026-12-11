@@ -1,12 +1,3 @@
-//! `velmora.media.v1` rejection and behaviour tests (format decision §4).
-//!
-//! Every rejection asserts the error and that no plaintext of the affected
-//! chunk reaches the caller's buffer (the destination is pre-filled with a
-//! sentinel and must keep it for every byte of a failed chunk).
-//!
-//! The zero-AEAD-call and released-nothing checks that need the private
-//! STREAM layer, and the C2SP CCTV age vectors, live in `src/media.rs`.
-
 use std::cell::RefCell;
 use std::io;
 
@@ -44,7 +35,6 @@ fn digest(pt: &[u8]) -> [u8; 32] {
     Sha256::digest(pt).into()
 }
 
-/// One Random-mode object under the NNTune profile.
 struct Obj {
     key: FileKey,
     header: Header,
@@ -71,8 +61,6 @@ fn verify(obj: &Obj) -> VerifiedHeader {
     VerifiedHeader::verify(&Profile::nntune(), KeyMode::Random, &obj.key, &obj.header).unwrap()
 }
 
-/// Full verify must fail, and a full ranged read must fail without writing
-/// a single plaintext byte past the last good chunk before `bad_chunk`.
 fn assert_rejected(verified: &VerifiedHeader, p: u64, ct: &[u8], bad_chunk: u64, what: &str) {
     let reader = verified.reader(p).unwrap();
     assert!(
@@ -88,10 +76,6 @@ fn assert_rejected(verified: &VerifiedHeader, p: u64, ct: &[u8], bad_chunk: u64,
         "{what}: plaintext of the failing chunk was released"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Geometry
-// ---------------------------------------------------------------------------
 
 #[test]
 fn geometry_matches_decision() {
@@ -114,10 +98,6 @@ fn geometry_matches_decision() {
     assert_eq!(ciphertext_size(u64::MAX), None);
 }
 
-// ---------------------------------------------------------------------------
-// Truncation, extension, reorder, splice
-// ---------------------------------------------------------------------------
-
 #[test]
 fn truncation_is_rejected_with_true_and_shortened_lengths() {
     let p = 3 * CHUNK + 100;
@@ -134,7 +114,6 @@ fn truncation_is_rejected_with_true_and_shortened_lengths() {
         let ct = &obj.ct[..len];
         assert_rejected(&v, p64, ct, bad, what);
     }
-    // Attacker-shortened record lengths over the intact object.
     for short in [p64 - PLAIN_CHUNK_SIZE, p64 - 1, 3 * PLAIN_CHUNK_SIZE] {
         let reader = v.reader(short).unwrap();
         assert!(reader.verify_all(&obj.ct).is_err(), "P' = {short}");
@@ -162,8 +141,6 @@ fn extension_is_rejected() {
     trailing.push(0);
     assert!(reader.verify_all(&trailing).is_err(), "trailing byte");
 
-    // An extra chunk appended: with the true P it is trailing data; with
-    // P grown to cover it, the formerly final chunk no longer opens.
     let mut extended = obj.ct.clone();
     extended.extend_from_slice(&obj.ct[HDR..HDR + SEALED]);
     assert!(reader.verify_all(&extended).is_err(), "appended chunk");
@@ -175,10 +152,6 @@ fn extension_is_rejected() {
         "appended chunk, grown P",
     );
 
-    // An empty final chunk when P > 0 (exact multiple): sealing refuses it.
-    // A hand-built, AEAD-valid one needs the private STREAM layer, so the
-    // reader side is `empty_final_chunk_after_full_chunk_is_rejected` in
-    // src/media.rs.
     let profile = Profile::nntune();
     let mut s = Sealer::random(&profile, &obj.key, &mut Counter(9)).unwrap();
     s.seal_chunk(&vec![1; CHUNK], false).unwrap();
@@ -207,7 +180,6 @@ fn reorder_and_duplicate_are_rejected() {
 
 #[test]
 fn article_chunks_moved_between_articles_are_rejected() {
-    // Two articles of 11 chunks: move article 1's first chunk into article 0.
     let k = velmora::article::ARTICLE_CIPHER_BLOCKS;
     let p = (k + 2) * CHUNK;
     let obj = random_obj(p, 5);
@@ -225,7 +197,6 @@ fn cross_file_splice_is_rejected() {
     let p = 2 * CHUNK;
     let profile = Profile::drive();
     let pt = plaintext(p, 6);
-    // Same K, different N.
     let key = FileKey::from_bytes([0x11; 32]);
     let a = Sealer::random(&profile, &key, &mut Counter(1)).unwrap();
     let b = Sealer::random(&profile, &key, &mut Counter(50)).unwrap();
@@ -237,7 +208,6 @@ fn cross_file_splice_is_rejected() {
     spliced[HDR + SEALED..].copy_from_slice(&cb[HDR + SEALED..]);
     assert_rejected(&va, p as u64, &spliced, 1, "same K, different N");
 
-    // Different K, same plaintext.
     let other = FileKey::from_bytes([0x22; 32]);
     let c = Sealer::random(&profile, &other, &mut Counter(1)).unwrap();
     let cc = c.seal_to_vec(&pt).unwrap();
@@ -245,7 +215,6 @@ fn cross_file_splice_is_rejected() {
     spliced[HDR..HDR + SEALED].copy_from_slice(&cc[HDR..HDR + SEALED]);
     assert_rejected(&va, p as u64, &spliced, 0, "different K, same plaintext");
 
-    // Every pair of modes over the same content.
     let objs = all_modes(&pt);
     for (i, (mi, ki, hi, ci)) in objs.iter().enumerate() {
         let vi = VerifiedHeader::verify(&profile, *mi, ki, hi).unwrap();
@@ -257,10 +226,8 @@ fn cross_file_splice_is_rejected() {
             let mut spliced = ci.clone();
             spliced[HDR..].copy_from_slice(&cj[HDR..]);
             assert_rejected(&vi, p as u64, &spliced, 0, "cross-mode splice");
-            // The other mode's header under this key and mode: commitment.
             assert!(VerifiedHeader::verify(&profile, *mi, ki, hj).is_err());
         }
-        // Same K and N presented under every other mode.
         for other in [
             KeyMode::Random,
             KeyMode::VaultConvergent,
@@ -304,10 +271,6 @@ fn all_modes(pt: &[u8]) -> Vec<(KeyMode, FileKey, Header, Vec<u8>)> {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// Header: wrong key, ctx, mode, profile; bit flips
-// ---------------------------------------------------------------------------
-
 #[test]
 fn wrong_key_ctx_mode_and_profile_fail_at_the_header() {
     let obj = random_obj(100, 8);
@@ -326,7 +289,6 @@ fn wrong_key_ctx_mode_and_profile_fail_at_the_header() {
     );
     assert_eq!(e1, e2, "one generic error, no hint which input was wrong");
 
-    // NNTune allows Random only; unknown mode bytes never parse.
     for mode in [KeyMode::VaultConvergent, KeyMode::PublicConvergent] {
         assert!(VerifiedHeader::verify(&nntune, mode, &obj.key, &obj.header).is_err());
         assert!(!nntune.allows(mode));
@@ -336,7 +298,6 @@ fn wrong_key_ctx_mode_and_profile_fail_at_the_header() {
         assert!(VerifiedHeader::verify_record(&nntune, byte, &obj.key, &obj.header).is_err());
     }
     assert!(VerifiedHeader::verify_record(&nntune, 1, &obj.key, &obj.header).is_ok());
-    // NNTune may not write convergent objects either.
     let ck = ConvergentKey::vault(&[1; 32], "nntune/media", ContentIdentity::of(&[])).unwrap();
     assert!(Sealer::convergent(&nntune, &ck).is_err());
 }
@@ -386,10 +347,6 @@ fn every_byte_bit_flip_is_rejected() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Convergent modes
-// ---------------------------------------------------------------------------
-
 #[test]
 fn convergent_modes_are_deterministic_and_scoped() {
     let profile = Profile::drive();
@@ -418,7 +375,6 @@ fn convergent_modes_are_deterministic_and_scoped() {
     assert_eq!(seal(&public([3; 64])), seal(&public([3; 64])));
     assert_ne!(seal(&public([3; 64])), seal(&vault([3; 32])));
 
-    // Another ctx gives another K and another N.
     let other_profile = Profile::new("other/media", &[KeyMode::VaultConvergent]).unwrap();
     let other = ConvergentKey::vault(&[1; 32], "other/media", ContentIdentity::of(&pt)).unwrap();
     let other_ct = Sealer::convergent(&other_profile, &other)
@@ -426,7 +382,6 @@ fn convergent_modes_are_deterministic_and_scoped() {
         .seal_to_vec(&pt)
         .unwrap();
     assert_ne!(other_ct, seal(&vault([1; 32])));
-    // A convergent key may not be sealed under a different profile ctx.
     assert!(Sealer::convergent(&profile, &other).is_err());
 }
 
@@ -436,8 +391,6 @@ fn convergent_non_derived_nonce_is_rejected() {
     let pt = plaintext(500, 13);
     let ck = ConvergentKey::vault(&[7; 32], "drive/media", ContentIdentity::of(&pt)).unwrap();
     let key = FileKey::from_bytes(*ck.file_key().expose_secret());
-    // A Random-mode encoding under the convergent K: valid commitment for
-    // mode Random, but presented as VaultConvergent its N is not derived.
     let rogue = Sealer::random(
         &Profile::new("drive/media", &[KeyMode::Random]).unwrap(),
         &key,
@@ -446,14 +399,10 @@ fn convergent_non_derived_nonce_is_rejected() {
     .unwrap();
     let rh = rogue.header();
     assert!(VerifiedHeader::verify(&profile, KeyMode::VaultConvergent, &key, &rh).is_err());
-    // The canonical encoding verifies.
     let good = Sealer::convergent(&profile, &ck).unwrap().header();
     VerifiedHeader::verify(&profile, KeyMode::VaultConvergent, &key, &good).unwrap();
 }
 
-/// Decision §2.4.3 (rev 3): a changed **non-final** chunk must be refused
-/// before it is sealed, so no chunk of the changed content is ever released
-/// under the canonical keystream.
 #[test]
 fn toctou_non_final_chunk_change_releases_nothing() {
     let profile = Profile::drive();
@@ -472,18 +421,14 @@ fn toctou_non_final_chunk_change_releases_nothing() {
         s.seal_chunk(&changed[2 * CHUNK..3 * CHUNK], false).is_err(),
         "nothing further released"
     );
-    // Changed first chunk: refused at chunk 0.
     let mut head = first.clone();
     head[0] ^= 1;
     let mut s = Sealer::convergent(&profile, &ck).unwrap();
     assert!(s.seal_chunk(&head[..CHUNK], false).is_err());
-    // Whole-buffer sealing stops at the changed chunk too.
     assert!(Sealer::convergent(&profile, &ck)
         .unwrap()
         .seal_to_vec(&changed)
         .is_err());
-    // Chunks out of order, or the final flag at the wrong index, are refused
-    // even when each chunk's bytes are genuine.
     let mut s = Sealer::convergent(&profile, &ck).unwrap();
     assert!(s.seal_chunk(&first[CHUNK..2 * CHUNK], false).is_err());
     let mut s = Sealer::convergent(&profile, &ck).unwrap();
@@ -498,8 +443,6 @@ fn content_hasher_matches_one_shot_identity() {
         let one_shot = ContentIdentity::of(&pt);
         assert_eq!(one_shot.plaintext_len(), size as u64);
         assert_eq!(one_shot.digest(), &digest(&pt));
-        // Odd piece sizes across chunk boundaries give the same identity,
-        // so the per-chunk list seals the same bytes.
         let mut h = velmora::media::ContentHasher::new();
         for piece in pt.chunks(4099) {
             h.update(piece);
@@ -526,7 +469,6 @@ fn toctou_content_change_withholds_the_final_chunk() {
     let profile = Profile::drive();
     let first = plaintext(CHUNK + 10, 14);
     let ck = ConvergentKey::vault(&[9; 32], "drive/media", ContentIdentity::of(&first)).unwrap();
-    // Same length, one byte changed between the hashing pass and sealing.
     let mut changed = first.clone();
     changed[CHUNK + 5] ^= 1;
     let mut s = Sealer::convergent(&profile, &ck).unwrap();
@@ -540,14 +482,12 @@ fn toctou_content_change_withholds_the_final_chunk() {
         s.seal_chunk(&changed[CHUNK..], true).is_err(),
         "no retry after failure"
     );
-    // Longer and shorter content.
     let s = Sealer::convergent(&profile, &ck).unwrap();
     assert!(s.seal_to_vec(&first[..CHUNK + 9]).is_err());
     let mut longer = first.clone();
     longer.push(0);
     let s = Sealer::convergent(&profile, &ck).unwrap();
     assert!(s.seal_to_vec(&longer).is_err());
-    // Unchanged content seals.
     Sealer::convergent(&profile, &ck)
         .unwrap()
         .seal_to_vec(&first)
@@ -586,10 +526,6 @@ fn context_validation_and_k_helpers_reject_bad_ctx() {
     assert!(Profile::new("x", &[]).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// Writer contract
-// ---------------------------------------------------------------------------
-
 #[test]
 fn sealer_enforces_chunk_shape_and_order() {
     let profile = Profile::nntune();
@@ -625,10 +561,6 @@ fn random_mode_never_repeats_header() {
     assert_ne!(a.commitment, b.commitment);
 }
 
-// ---------------------------------------------------------------------------
-// Ranged reads and coordinates
-// ---------------------------------------------------------------------------
-
 #[test]
 fn ranged_reads_across_chunks_and_articles() {
     let k = velmora::article::ARTICLE_CIPHER_BLOCKS;
@@ -653,13 +585,11 @@ fn ranged_reads_across_chunks_and_articles() {
             assert_eq!(n, len, "P {p} off {off}");
             assert_eq!(dst, obj.pt[off..off + len], "P {p} off {off}");
         }
-        // Clamped at P, zero at P, error past P.
         let mut big = vec![0u8; 10];
         assert_eq!(reader.read_at(&obj.ct, &mut big, p as u64 - 1).unwrap(), 1);
         assert_eq!(reader.read_at(&obj.ct, &mut big, p as u64).unwrap(), 0);
         assert!(reader.read_at(&obj.ct, &mut big, p as u64 + 1).is_err());
     }
-    // P = 0 reads nothing and verifies.
     let empty = random_obj(0, 16);
     let v = verify(&empty);
     let reader = v.reader(0).unwrap();
@@ -667,8 +597,6 @@ fn ranged_reads_across_chunks_and_articles() {
     assert_eq!(reader.verify_all(&empty.ct).unwrap(), digest(&[]));
 }
 
-/// Article-window source: only the chunks of one article are present, at
-/// their object offsets (the stream path fetches one article per range).
 struct Window<'a> {
     ct: &'a [u8],
     from: u64,
@@ -694,7 +622,6 @@ fn each_article_decrypts_on_its_own_without_article_zero() {
     let obj = random_obj(p, 17);
     let v = verify(&obj);
     let reader = v.reader(p as u64).unwrap();
-    // Article 1 = chunks k..2k, read without touching the header bytes.
     let window = Window {
         ct: &obj.ct,
         from: chunk_offset(k).unwrap(),
@@ -707,7 +634,6 @@ fn each_article_decrypts_on_its_own_without_article_zero() {
     assert_eq!(dst, obj.pt[off as usize..off as usize + len]);
 }
 
-/// Records every requested offset; serves zeros forever.
 struct Recording(RefCell<Vec<u64>>);
 
 impl ReadAt for Recording {
@@ -722,11 +648,8 @@ impl ReadAt for Recording {
 fn huge_plaintext_sizes_are_bounded_and_never_wrap() {
     let obj = random_obj(10, 18);
     let v = verify(&obj);
-    // P whose object size is not representable is refused up front.
     assert!(v.reader(u64::MAX).is_err());
     assert!(v.reader(u64::MAX - 100).is_err());
-    // The largest representable P: reads near the top address the right
-    // chunk, never a wrapped low offset, and fail on the forged bytes.
     let (mut lo, mut hi) = (0u64, u64::MAX);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
@@ -750,7 +673,6 @@ fn huge_plaintext_sizes_are_bounded_and_never_wrap() {
     assert!(offs.iter().all(|&o| o >= first_chunk), "no wrapped request");
 }
 
-/// Short reads (one byte at a time) still decrypt.
 struct Trickle<'a>(&'a [u8]);
 
 impl ReadAt for Trickle<'_> {

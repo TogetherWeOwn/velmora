@@ -1,18 +1,3 @@
-//! What a read needs from the catalogue, as one statement.
-//!
-//! A GET read the authority of its key ([`super::auth`]), then the live
-//! generation of its object, then the extents of its range: three round
-//! trips to the database. [`read_lookup`] asks all three as one
-//! statement: the row of the authority, joined with the live generation
-//! and, one row each, the extents of the window the request names. The
-//! generation and its extents are joined only for an active key with a
-//! grant on the bucket. A fan-out sub-request reads its pinned generation
-//! and extents the same way ([`pinned_read`]).
-//!
-//! The parts are the statements of the single reads (`AUTHORITY`,
-//! `LIVE_GENERATION`, `GENERATION_BY_ID`, `EXTENTS_IN`), and each part of
-//! a row is decoded as those decode it.
-
 use super::auth::{authority_cols, authority_from, authority_row, AUTHORITY_WIDTH};
 use super::objects::{
     bisect, generation_cols, generation_row, placed_extent, placed_extent_cols, text, Cols,
@@ -23,32 +8,17 @@ use crate::types::{
     BridgeError, Bucket, BucketId, GenerationId, GenerationRow, KeyStatus, Result, VersioningStatus,
 };
 
-/// Columns of a generation row.
 const GENERATION_WIDTH: usize = 12;
-/// Columns of a bucket row.
 const BUCKET_WIDTH: usize = 7;
-/// Columns after a generation: its `versioned` flag and the bucket's
-/// versioning status.
 const VERSIONING_WIDTH: usize = 2;
-/// Columns of an extent of a read: the placed extent, its two hot-tier
-/// counts and its read stamp.
 const EXTENT_WIDTH: usize = 21 + 3;
 
-/// The largest offset a statement is given: the largest integer a
-/// database driver that counts in doubles (D1) takes as a parameter.
-/// No object is that long.
 const MAX_OFFSET: u64 = (1 << 53) - 1;
 
 fn bad(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("read lookup: {what}"))
 }
 
-/// The live generation of `?3` in the bucket named `?2`, for an active
-/// key `?1` with a grant on it and the same owner (the isolation rule,
-/// `service::common::owned_by`), with the window `[ws, we)` the extents
-/// are read for: `?4` its start (the length of a tail when `?6` is 1),
-/// `?5` its end, both cut at the size of the object. `$versioned` is
-/// the generation's `versioned` column where the catalogue has one.
 macro_rules! live {
     ($greatest:literal, $least:literal, $versioned:literal) => {
         concat!(
@@ -78,8 +48,6 @@ macro_rules! live {
     };
 }
 
-/// The extents of generation `$gen` between the two bisections, as
-/// `EXTENTS_IN` selects them.
 macro_rules! extents_join {
     ($greatest:literal, $gen:literal) => {
         concat!(
@@ -103,14 +71,6 @@ macro_rules! extent_cols_of_read {
     };
 }
 
-/// `?1` key id, `?2` bucket name, `?3` object key, `?4`..`?6` the window
-/// (see `live!`), `?7` the longest window that brings extents, `?8` 1
-/// to ask for them. Both bisections and the extent join run on `xid`,
-/// which is NULL unless extents are asked for and the window is within
-/// `?7`: a window past the fan-out size reads no extent reference.
-/// After the generation: its `versioned` flag and the bucket's
-/// versioning status (`$status`), both constant where the catalogue has
-/// no versioning.
 macro_rules! lookup_sql {
     ($greatest:literal, $least:literal, $seed:literal, $versioned:literal, $status:expr) => {
         concat!(
@@ -149,7 +109,6 @@ macro_rules! lookup_sql {
     };
 }
 
-/// `?1` generation id, `?2` bucket id, `?3` start, `?4` end.
 macro_rules! pinned_sql {
     ($greatest:literal, $seed:literal) => {
         concat!(
@@ -169,10 +128,6 @@ macro_rules! pinned_sql {
     };
 }
 
-/// The versioning status of the bucket named `?2`, read only under the
-/// conditions `live!` joins the object under: an active key `?1` with a
-/// grant on a bucket of its own principal. Nothing of a bucket the key
-/// may not read is read.
 macro_rules! versioning_status {
     () => {
         "(SELECT v.status FROM access_keys vk \
@@ -202,13 +157,10 @@ fn int(v: u64) -> SqlValue {
     SqlValue::Int(v.min(MAX_OFFSET) as i64)
 }
 
-/// Whether the joined row in `cols` is there: its NOT NULL column `at`
-/// is not NULL.
 fn present(cols: &[SqlValue], at: usize) -> bool {
     !matches!(cols.get(at), None | Some(SqlValue::Null))
 }
 
-/// One extent of a read from its columns.
 fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     let last_read_at = Cols::new(vec![cols.pop().ok_or_else(|| bad("stamp"))?]).opt_ms()?;
     let (row, copies) = placed_extent(cols)?;
@@ -219,8 +171,6 @@ fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     })
 }
 
-/// The extents of `rows`, each from the columns from `at` on; none for
-/// a row whose extent is NULL (no extent was joined).
 fn extents(rows: Vec<Row>, at: usize) -> Result<Vec<ReadExtent>> {
     let mut out = Vec::new();
     let mut seen_none = false;
@@ -232,14 +182,12 @@ fn extents(rows: Vec<Row>, at: usize) -> Result<Vec<ReadExtent>> {
         }
         out.push(read_extent(cols)?);
     }
-    // A LEFT JOIN without a match is one row; with matches, none is NULL.
     if seen_none && !out.is_empty() {
         return Err(bad("rows"));
     }
     Ok(out)
 }
 
-/// See [`crate::ports::Catalog::read_lookup`].
 pub(super) async fn read_lookup<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -282,13 +230,9 @@ pub(super) async fn read_lookup<S: Sql>(
     if rows.iter().any(|row| row.len() != width) {
         return Err(bad("width"));
     }
-    // The authority is the same in every row: it is the one row the
-    // others are joined to.
     let mut first = rows[0].clone();
     let rest = first.split_off(AUTHORITY_WIDTH);
     let authority = authority_row(first)?;
-    // As the statement joins the object: an active key with a grant on a
-    // bucket of its own principal.
     let granted = match (&authority.key, &authority.bucket) {
         (Some(key), Some(bucket)) => {
             key.status == KeyStatus::Active
@@ -301,8 +245,6 @@ pub(super) async fn read_lookup<S: Sql>(
     let (versioned, status) = (&rest[GENERATION_WIDTH], rest[GENERATION_WIDTH + 1].clone());
     let extent_at = GENERATION_WIDTH + VERSIONING_WIDTH;
     if !granted {
-        // Nothing of the object is joined otherwise; anything
-        // else is a statement that does not do what it says.
         if rows.len() != 1 || present(&generation, 0) || present(&rest, extent_at) {
             return Err(bad("rows"));
         }
@@ -311,8 +253,6 @@ pub(super) async fn read_lookup<S: Sql>(
             live: None,
         });
     }
-    // What is wrong with the object is answered after the request was
-    // judged, never in place of it.
     let live = (|| {
         let status = match status {
             SqlValue::Null => None,
@@ -333,9 +273,6 @@ pub(super) async fn read_lookup<S: Sql>(
         for row in &mut rows {
             row.drain(..AUTHORITY_WIDTH + extent_at);
         }
-        // The extents are a guess at what the body needs: one that does
-        // not decode is read again by the plan, after the conditions and
-        // the range were judged, so it never answers in their place.
         Ok(LiveRead {
             generation: Some(generation),
             versioned,
@@ -349,7 +286,6 @@ pub(super) async fn read_lookup<S: Sql>(
     })
 }
 
-/// See [`crate::ports::Catalog::pinned_read`].
 pub(super) async fn pinned_read<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -390,7 +326,6 @@ pub(super) async fn pinned_read<S: Sql>(
     Ok(Some((bucket, generation, extents(rows, 0)?)))
 }
 
-/// The statements of this module with parameters of their wire types.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     let t = || text("x");

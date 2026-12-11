@@ -1,21 +1,9 @@
-//! UTC calendar arithmetic (proleptic Gregorian, no leap-second table) and
-//! the few fixed date formats this crate renders and parses.
-//!
-//! Hand-written so the crate needs no date library. The behaviour is that of
-//! the `chrono` 0.4.45 code it replaced, byte for byte: the same range of
-//! representable times (years -262143 to 262142), the same rendering of years
-//! outside 0000-9999 (`+10000`, `-0001`), and the same accepted and rejected
-//! inputs. Day arithmetic is Howard Hinnant's `days_from_civil` and
-//! `civil_from_days` (<https://howardhinnant.github.io/date_algorithms.html>).
-
 use std::fmt::Write;
 
 const SECS_PER_DAY: i64 = 86_400;
 const MIN_YEAR: i64 = -262_143;
 const MAX_YEAR: i64 = 262_142;
-/// -262143-01-01T00:00:00Z, the earliest representable second.
 const MIN_SECS: i64 = days_from_civil(MIN_YEAR, 1, 1) * SECS_PER_DAY;
-/// +262142-12-31T23:59:59Z, the latest representable second.
 const MAX_SECS: i64 = days_from_civil(MAX_YEAR, 12, 31) * SECS_PER_DAY + SECS_PER_DAY - 1;
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -23,25 +11,23 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// Days since 1970-01-01 of a validated date in years -262143 through 262142.
 pub const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
-    let mp = (month as i64 + 9) % 12; // March = 0
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
 
-/// The year, month and day for a UTC day index in years -262143 through 262142.
 pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // March = 0
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
@@ -61,15 +47,12 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-// Render a validated two-digit field directly into the response timestamp.
 fn push_two_digits(out: &mut String, value: u32) {
     debug_assert!(value < 100);
     out.push(char::from(b'0' + (value / 10) as u8));
     out.push(char::from(b'0' + (value % 10) as u8));
 }
 
-/// A broken-down UTC time. `second` is 60 only for a parsed leap second,
-/// which counts as second 59 of its minute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Civil {
     year: i64,
@@ -81,7 +64,6 @@ struct Civil {
 }
 
 impl Civil {
-    /// `None` outside the representable range.
     fn from_unix(secs: i64) -> Option<Self> {
         if !in_range(secs) {
             return None;
@@ -98,7 +80,6 @@ impl Civil {
         })
     }
 
-    /// Validates the fields; a leap second (60) is allowed in any minute.
     fn new(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Option<Self> {
         ((MIN_YEAR..=MAX_YEAR).contains(&year)
             && (1..=12).contains(&month)
@@ -120,7 +101,6 @@ impl Civil {
         days_from_civil(self.year, self.month, self.day)
     }
 
-    /// Unix seconds; a leap second maps to second 59 of its minute.
     fn unix(&self) -> i64 {
         self.days() * SECS_PER_DAY
             + i64::from(self.hour * 3600 + self.minute * 60 + self.second.min(59))
@@ -135,8 +115,6 @@ impl Civil {
         MONTHS[self.month as usize - 1]
     }
 
-    /// Four digits for years 0000-9999, otherwise signed and zero-padded to
-    /// five characters (`+10000`, `-0001`).
     fn write_year(&self, out: &mut String) {
         let _ = if (0..10_000).contains(&self.year) {
             write!(out, "{:04}", self.year)
@@ -145,7 +123,6 @@ impl Civil {
         };
     }
 
-    /// `%Y%m%dT%H%M%SZ`.
     fn compact(&self) -> String {
         let mut out = String::with_capacity(16);
         self.write_year(&mut out);
@@ -157,7 +134,6 @@ impl Civil {
         out
     }
 
-    /// `%a, %d %b %Y %H:%M:%S GMT` (RFC 9110 IMF-fixdate).
     fn imf_fixdate(&self) -> String {
         let mut out = String::with_capacity(29);
         out.push_str(self.weekday());
@@ -181,7 +157,6 @@ impl Civil {
         push_two_digits(out, self.second);
     }
 
-    /// `%a %b %e %H:%M:%S %Y` (C asctime; the day is space-padded).
     fn asctime(&self) -> String {
         let mut out = String::with_capacity(24);
         let _ = write!(
@@ -199,13 +174,10 @@ impl Civil {
     }
 }
 
-/// Whether `secs` is a representable Unix time in seconds.
 pub(crate) fn in_range(secs: i64) -> bool {
     (MIN_SECS..=MAX_SECS).contains(&secs)
 }
 
-/// `%Y-%m-%dT%H:%M:%S%.3fZ` for a Unix time in milliseconds, as S3 renders
-/// `LastModified`; `None` outside the representable range.
 pub(crate) fn iso_ms(unix_ms: i64) -> Option<String> {
     let t = Civil::from_unix(unix_ms.div_euclid(1000))?;
     let mut out = String::with_capacity(24);
@@ -224,8 +196,6 @@ pub(crate) fn iso_ms(unix_ms: i64) -> Option<String> {
     Some(out)
 }
 
-/// `YYYYMMDDTHHMMSSZ` (SigV4 `X-Amz-Date`) for a Unix time in seconds from
-/// 1970 through year 9999; `None` otherwise.
 pub(crate) fn amz_date(unix_secs: i64) -> Option<String> {
     if unix_secs < 0 {
         return None;
@@ -233,10 +203,6 @@ pub(crate) fn amz_date(unix_secs: i64) -> Option<String> {
     Some(Civil::from_unix(unix_secs)?.compact()).filter(|date| date.len() == 16)
 }
 
-/// Parses a SigV4 `X-Amz-Date` in its canonical `YYYYMMDDTHHMMSSZ` form to
-/// Unix seconds. Years 0000-9999; second 60 is accepted in any minute and
-/// counts as second 59. Anything that does not render back to the same
-/// bytes is rejected.
 pub(crate) fn parse_amz_date(value: &str) -> Option<i64> {
     let b = value.as_bytes();
     if b.len() != 16 {
@@ -253,15 +219,10 @@ pub(crate) fn parse_amz_date(value: &str) -> Option<i64> {
     (t.compact() == value).then(|| t.unix())
 }
 
-/// The pre-1970 HTTP dates `httpdate` cannot produce: a trimmed
-/// IMF-fixdate or asctime date with a four-digit year, no leap second and a
-/// time before the Unix epoch, rendering back to the same bytes (so the
-/// weekday must be right and every field canonical).
 pub(crate) fn parse_pre_epoch_http_date(value: &str) -> Option<i64> {
     let value = value.trim();
     let b = value.as_bytes();
     let (t, rendered) = match b.len() {
-        // Sun, 06 Nov 1994 08:49:37 GMT
         29 => {
             let t = Civil::new(
                 digits(&b[12..16])?.into(),
@@ -273,7 +234,6 @@ pub(crate) fn parse_pre_epoch_http_date(value: &str) -> Option<i64> {
             )?;
             (t, t.imf_fixdate())
         }
-        // Sun Nov  6 08:49:37 1994
         24 => {
             let day = match b[8] {
                 b' ' => digits(&b[9..10])?,
@@ -308,8 +268,6 @@ fn month(name: &[u8]) -> Option<u32> {
         .map(|i| i as u32 + 1)
 }
 
-/// HTTP date of a representable Unix time in seconds; years outside
-/// 0000-9999 are rendered signed (see [`Civil::write_year`]).
 pub fn http_date(unix_secs: i64) -> Option<String> {
     Civil::from_unix(unix_secs).map(|t| t.imf_fixdate())
 }
@@ -319,7 +277,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
-    /// A small deterministic generator (SplitMix64) for property tests.
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -343,8 +300,6 @@ mod tests {
         assert!(!in_range(i64::MIN) && !in_range(i64::MAX));
     }
 
-    /// Walking day by day from the epoch, in both directions, through
-    /// several 400-year cycles, matches a naive month/day counter.
     #[test]
     fn day_conversion_matches_a_naive_calendar_walk() {
         for direction in [1i64, -1] {
@@ -495,7 +450,6 @@ mod tests {
             ("19691231T235959Z", Some(-1)),
             ("00000101T000000Z", Some(-62_167_219_200)),
             ("99991231T235959Z", Some(253_402_300_799)),
-            // A leap second is accepted in any minute, as second 59.
             ("20161231T235960Z", Some(1_483_228_799)),
             ("20140101T000060Z", Some(1_388_534_459)),
             ("20140230T000000Z", None),
@@ -534,10 +488,8 @@ mod tests {
             ("Sat, 01 Jan 0000 00:00:00 GMT", Some(-62_167_219_200)),
             ("Sat Jan  1 00:00:00 0000", Some(-62_167_219_200)),
             ("Thu, 29 Feb 1968 12:00:00 GMT", Some(-58_017_600)),
-            // The epoch itself and later are httpdate's, not this path's.
             ("Thu, 01 Jan 1970 00:00:00 GMT", None),
             ("Thu Jan  1 00:00:00 1970", None),
-            // Wrong weekday, invalid dates, leap second, non-canonical.
             ("Thu, 31 Dec 1969 23:59:59 GMT", None),
             ("Sun, 30 Feb 1969 00:00:00 GMT", None),
             ("Thu, 29 Feb 1900 00:00:00 GMT", None),
@@ -559,8 +511,6 @@ mod tests {
         }
     }
 
-    /// Independent oracle for 1970-9999: `httpdate` (a different
-    /// implementation) renders and parses the same IMF-fixdate strings.
     #[test]
     fn imf_fixdate_matches_httpdate_from_1970_to_9999() {
         let mut rng = Rng(0x5eed);
@@ -582,8 +532,6 @@ mod tests {
         }
     }
 
-    /// Render then parse is the identity over the whole supported span of
-    /// each parser, and every rendering has its fixed width.
     #[test]
     fn render_parse_round_trips() {
         let mut rng = Rng(0xc0ffee);

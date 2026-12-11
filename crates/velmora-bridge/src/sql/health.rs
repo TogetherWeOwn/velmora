@@ -1,46 +1,23 @@
-//! Provider load and health.
-//!
-//! A session that ends in a connect, auth or protocol failure is one
-//! strike. [`FAILURE_THRESHOLD`] strikes in a row start a cooldown; so
-//! does a single strike right after a cooldown, and each cooldown in a row
-//! doubles the next up to [`COOLDOWN_MAX_MS`], or up to
-//! [`LOGIN_REFUSED_COOLDOWN_MAX_MS`] when the strike is a refused login.
-//! One good session clears it all; a provider that nothing picks gets
-//! such a session from the cron run's probe ([`crate::probe`]), so its
-//! strikes do not stay for good. Each strike is stored with why it was one, as a code
-//! ([`ProviderFault`]); the good session clears that too. A row changes
-//! on a change of state only, and each write is a single statement
-//! guarded by the state it expects: a report that arrives while the
-//! provider is cooling changes nothing, so parallel jobs that fail
-//! together cannot stack cooldowns.
-
 use super::uploads::{ms, text, Cols};
 use super::SqlCatalog;
 use crate::gate::GateLoad;
 use crate::ports::{Sql, SqlValue};
 use crate::types::{ProviderFault, ProviderLoad, Result, UnixMs};
 
-/// Failed sessions in a row that start the first cooldown.
 pub const FAILURE_THRESHOLD: u32 = 3;
-/// The first cooldown; every further one in a row doubles.
 pub const COOLDOWN_BASE_MS: i64 = 60_000;
-/// The longest cooldown.
 pub const COOLDOWN_MAX_MS: i64 = 900_000;
-/// Doublings after which the cooldown no longer grows.
 const COOLDOWN_MAX_STEPS: i64 = 4;
 /// The longest cooldown after a refused login
 /// ([`ProviderFault::LoginRefused`]). An account that is suspended or out
 /// of quota stays so for hours or for good, and every probe of it is one
 /// more refused login on the provider's record: a handful a day.
 pub const LOGIN_REFUSED_COOLDOWN_MAX_MS: i64 = 6 * 3_600_000;
-/// Doublings after which that cooldown no longer grows.
 const LOGIN_REFUSED_COOLDOWN_MAX_STEPS: i64 = 9;
 const _: () = assert!(COOLDOWN_BASE_MS << COOLDOWN_MAX_STEPS >= COOLDOWN_MAX_MS);
 const _: () =
     assert!(COOLDOWN_BASE_MS << LOGIN_REFUSED_COOLDOWN_MAX_STEPS >= LOGIN_REFUSED_COOLDOWN_MAX_MS);
 
-/// The longest cooldown a strike for `fault` can start, and the
-/// doublings it takes to get there.
 pub(crate) fn cooldown_cap(fault: ProviderFault) -> (i64, i64) {
     match fault {
         ProviderFault::LoginRefused => (
@@ -83,7 +60,6 @@ pub(super) async fn provider_load<S: Sql>(
     Ok(out)
 }
 
-/// Only health comes from SQL when the permit gate supplies the load.
 pub(super) async fn provider_health<S: Sql>(c: &SqlCatalog<S>) -> Result<Vec<ProviderLoad>> {
     c.sql
         .query(
@@ -108,8 +84,6 @@ pub(super) async fn provider_health<S: Sql>(c: &SqlCatalog<S>) -> Result<Vec<Pro
 
 fn with_fault(mut load: ProviderLoad, r: &mut Cols) -> Result<ProviderLoad> {
     let reason = r.opt_text()?;
-    // A version from before the column can clear the strikes but leave
-    // the reason behind. Unknown reason codes also read as no reason.
     if !load.healthy() {
         load.fault = reason.as_deref().and_then(ProviderFault::parse);
     }
@@ -205,13 +179,6 @@ pub(super) async fn providers_to_probe<S: Sql>(
     quiet_since: UnixMs,
     login_quiet_since: UnixMs,
 ) -> Result<Vec<String>> {
-    // One row per provider that ever failed, read whole: a handful.
-    // Quiet counts from the later of the last strike and the end of the
-    // last cooldown: a probe never answers for real work right after a
-    // cooldown, and so never clears a ladder of cooldowns real work built.
-    // After a refused login it counts from the strike: the login is what
-    // a probe tries, and that quiet time is never shorter than the
-    // cooldown the strike started.
     let rows = c
         .sql
         .query(
@@ -329,7 +296,6 @@ const STRIKE_PG: &str = concat!(
          WHERE provider_id = ?1 AND cooldown_until <= ?2"
 );
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

@@ -1,6 +1,3 @@
-//! Native-only codecs for the Velmora recovery kit. No network access or
-//! key discovery; callers supply the key ring and a destination explicitly.
-
 mod builder;
 mod index;
 mod packs;
@@ -17,7 +14,6 @@ use std::collections::BTreeMap;
 
 pub use index::{read_index, write_index};
 
-/// Deliberately excludes backend errors which might quote sealed metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Io,
@@ -52,7 +48,6 @@ pub enum Entry {
     RecordRef(RecordRef),
 }
 
-// The index contains customer metadata. Debug never exposes entry content.
 impl std::fmt::Debug for Entry {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
@@ -122,7 +117,6 @@ pub struct Extent {
     pub verified: Option<Vec<Verified>>,
 }
 
-// Treat absence differently from an explicit null on the wire.
 fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,

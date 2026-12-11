@@ -1,5 +1,3 @@
-//! Native adapter contracts. The same fixture creates a private catalogue for each test.
-
 #![cfg(feature = "testkit-pg")]
 
 use velmora_bridge::testkit::TestSql;

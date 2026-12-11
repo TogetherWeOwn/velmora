@@ -1,6 +1,3 @@
-//! Candidate planning for full R2 garbage collection. The admin report
-//! and the collector both use the same read-only planner.
-
 use serde::Serialize;
 
 use crate::config::{Maintenance, FULL_GC_GRACE_MS};
@@ -17,12 +14,9 @@ const MAX_TOMBSTONES_PER_PREFIX: u32 = 4;
 const REST_MS: i64 = 24 * 60 * 60 * 1000;
 const PAGE_DELAY_SECS: u32 = 15;
 
-/// A position in the open GC queue, ordered by due time and row id.
 pub type Position = (i64, i64);
 pub(crate) const START: Position = (0, 0);
 
-/// The scan moves past a page even when every row on it is held. A
-/// later pass revisits holds and rows that were inserted behind it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scan {
     After(Position),
@@ -56,7 +50,6 @@ impl Scan {
     }
 }
 
-/// A generation referencing the extent, including retired copy aliases.
 #[derive(Debug)]
 pub struct Reference {
     pub generation: GenerationId,
@@ -68,7 +61,6 @@ pub struct Reference {
     pub deleted_by: Option<GenerationId>,
 }
 
-/// Catalogue evidence for a GC row's extent.
 #[derive(Debug)]
 pub struct ExtentEvidence {
     pub origin: Option<GenerationId>,
@@ -76,7 +68,6 @@ pub struct ExtentEvidence {
     pub references: Vec<Reference>,
 }
 
-/// A planned deletion and the catalogue references its proof covered.
 pub struct Claim {
     pub row: GcRow,
     pub references: Vec<(GenerationId, UnixMs)>,
@@ -149,8 +140,6 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         let Some(after) = scan(&saved)?.position(now) else {
             return Ok(false);
         };
-        // A full final window has a continuation even when the next
-        // window is empty. Run it once to put the pass to rest.
         if after != START {
             return Ok(true);
         }
@@ -170,8 +159,6 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         };
         let plan = self.gc_full_plan(after, now).await?;
         match plan.report.blocked {
-            // These are normal hold states. Leave the cursor in place
-            // so the next dispatcher pass can try again without DLQs.
             Some(
                 Block::RestoreOrRollback
                 | Block::VersioningConfigured
@@ -183,9 +170,6 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             None => {}
         }
         if !plan.claims.is_empty() {
-            // Validate the entire page on the write path before the
-            // first DELETE. The claim never uses the legacy collector's
-            // rules or performs a catalogue-only action.
             let cutoff = UnixMs(plan.report.cutoff_ms);
             let Some(stamp) = self.stamp_read_checked().await? else {
                 return Err(BridgeError::GuardFailed);
@@ -279,17 +263,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 }
             };
             if !recovery_checked {
-                // Replay interprets a tombstone as a delete marker in a
-                // versioned bucket. A copy record on a different bucket
-                // could then retain a version despite a settled floor.
                 if self.catalog.gc_full_versioning().await? {
                     plan.report.blocked = Some(Block::VersioningConfigured);
                     break;
                 }
-                // A failed CopyObject can leave a recovery record on
-                // another key whose generation has no catalogue row.
-                // Until its floor is settled we cannot rule out a replay
-                // publishing a reference to any of these extents.
                 if self.catalog.gc_full_unpublished().await? {
                     plan.report.blocked = Some(Block::UnsettledRecoveryRecords);
                     break;
@@ -362,11 +339,6 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         Ok(Ok(proofs))
     }
 
-    /// The retirement time stored by a client delete is also the time
-    /// inside its tombstone. Look at that mint-time prefix (advanced
-    /// past the generation clock if needed), in both deployed layouts.
-    /// A legacy/replayed retirement for which this bounded lookup cannot
-    /// prove an exact tombstone stays held.
     async fn gc_full_tombstone(
         &self,
         reference: &Reference,

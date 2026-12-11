@@ -1,15 +1,3 @@
-//! Reed-Solomon erasure code over article-sized shards: the repair-parity
-//! codec. Pure computation: no format, no I/O, no storage.
-//!
-//! One stripe is one extent. Data shard `i` is the payload of the extent's
-//! article `i`; each parity shard is one more article. Any `t` lost data
-//! shards can be rebuilt from the surviving data shards and any `t` parity
-//! shards.
-//!
-//! Nothing here depends on that reading. The shard count, the parity rows
-//! and the shard lengths are arguments, so a stripe can as well be a group
-//! of extents with one extent per shard.
-//!
 //! # The code
 //!
 //! - **Field:** GF(2^16) with the polynomial `0x1100B`, through the kernel
@@ -51,70 +39,62 @@
 //! losses are not used as a cross-check. If a rebuilt shard fails its
 //! digest, one of the shards passed in is wrong: the caller finds it by
 //! its own digests, or tries again with other parity shards.
-//!
-//! # Cost
-//!
-//! Encoding `m` rows over `k` data shards is `k * m` multiply-accumulate
-//! passes over `L / 2` words. Rebuilding `t` shards is `t * (k - t)` passes
-//! for the syndromes plus `t * t` for the solve. All data shards of the
-//! stripe are passed in at once. On top of them and of the shards returned,
-//! working memory peaks at one shard of scratch plus `m + 1` shards
-//! (encode: the `m` rows as words, and one row being copied out as bytes)
-//! or `t + 2` shards (decode: `t` syndromes, the scratch, and one shard
-//! being copied out), plus two `t * t` matrices of 2-byte entries for the
-//! solve (16 KiB at the limit). One call takes at most
-//! [`MAX_PARITY_SHARDS`] parity shards.
 
 use std::fmt;
 
 use crate::par2::gf16;
 
-/// Most data shards in one stripe: data shard indexes are the Cauchy `y`
-/// values `0..0x8000`.
 pub const MAX_DATA_SHARDS: usize = 0x8000;
 
-/// Highest parity row number: parity rows are the Cauchy `x` values
-/// `0x8000 | row`.
 pub const MAX_PARITY_ROW: u16 = 0x7FFF;
 
-/// Most parity shards in one call: rows asked of [`encode`], or parity
-/// shards handed to [`reconstruct`] (so also the most lost data shards one
-/// call rebuilds). Far above any configured stripe; it bounds the decode
-/// matrix (`t * t` entries, solved in `t^3` steps) and the working memory.
 pub const MAX_PARITY_SHARDS: usize = 64;
 
-/// Why an encode or a reconstruction was refused. No variant carries shard
-/// bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RsError {
-    /// The stripe has no data shards.
     NoDataShards,
-    /// The stripe has more than [`MAX_DATA_SHARDS`] data shards.
-    TooManyDataShards { count: usize },
-    /// More than [`MAX_PARITY_SHARDS`] parity rows or parity shards in one
-    /// call.
-    TooManyParityShards { count: usize },
-    /// A parity row number is above [`MAX_PARITY_ROW`].
-    RowOutOfRange { row: u16 },
-    /// The same parity row number was given twice.
-    DuplicateRow { row: u16 },
+    TooManyDataShards {
+        count: usize,
+    },
+    TooManyParityShards {
+        count: usize,
+    },
+    RowOutOfRange {
+        row: u16,
+    },
+    DuplicateRow {
+        row: u16,
+    },
     /// Data shard `index` has no bytes (present) or a stated length of zero
     /// (lost).
-    EmptyDataShard { index: usize },
+    EmptyDataShard {
+        index: usize,
+    },
     /// A parity shard's length is zero or odd, or differs from the other
     /// parity shards' length.
-    ParityLength { row: u16, len: usize },
+    ParityLength {
+        row: u16,
+        len: usize,
+    },
     /// The data shard lengths do not give the stripe's shard length: the
     /// longest of them, rounded up to even, must equal the parity shards'
     /// length.
-    ShardLengthMismatch { expected: usize, parity: usize },
+    ShardLengthMismatch {
+        expected: usize,
+        parity: usize,
+    },
     /// More data shards are lost than parity shards were supplied. Nothing
     /// was rebuilt.
-    TooManyLosses { lost: usize, parity: usize },
+    TooManyLosses {
+        lost: usize,
+        parity: usize,
+    },
     /// The rebuilt data shard `index` has a non-zero byte past its stated
     /// length: the shards supplied do not belong to one consistent stripe.
     /// Nothing is returned.
-    PaddingNotZero { index: usize },
+    PaddingNotZero {
+        index: usize,
+    },
     /// The decode matrix was singular. A Cauchy matrix never is; this is a
     /// defect, reported instead of returning bytes.
     SingularMatrix,
@@ -163,7 +143,6 @@ impl fmt::Display for RsError {
 
 impl std::error::Error for RsError {}
 
-/// One data shard handed to [`reconstruct`].
 #[derive(Debug, Clone, Copy)]
 pub enum DataShard<'a> {
     /// The shard's bytes (the article payload, unpadded).
@@ -177,9 +156,7 @@ pub enum DataShard<'a> {
 /// bytes (exactly the stripe's shard length).
 #[derive(Debug, Clone, Copy)]
 pub struct ParityShard<'a> {
-    /// Parity row number, as given to [`encode`].
     pub row: u16,
-    /// The parity shard, as returned by [`encode`].
     pub bytes: &'a [u8],
 }
 
@@ -191,8 +168,6 @@ pub fn shard_len<I: IntoIterator<Item = usize>>(data_lens: I) -> Option<usize> {
     if longest == 0 {
         return None;
     }
-    // A slice is at most `isize::MAX` bytes, so this cannot overflow for
-    // real shards; fail closed for any other input.
     longest.checked_add(longest & 1)
 }
 
@@ -207,8 +182,6 @@ pub fn coefficient(row: u16, data_index: usize) -> Result<u16, RsError> {
             count: data_index.saturating_add(1),
         });
     }
-    // `data_index < 0x8000` and bit 15 is set by the row term, so the
-    // denominator has bit 15 set and is not zero.
     let denominator = (0x8000 | row) ^ (data_index as u16);
     gf16::inv(denominator).ok_or(RsError::SingularMatrix)
 }
@@ -247,10 +220,6 @@ fn check_rows<I: IntoIterator<Item = u16>>(rows: I) -> Result<(), RsError> {
     Ok(())
 }
 
-/// Reads `bytes` into `words` as little-endian `u16`s, zero-padding the
-/// rest. `bytes` must fit: `bytes.len() <= 2 * words.len()` (checked by
-/// every caller before the call; a longer input panics here instead of
-/// being cut silently).
 fn load_words(words: &mut [u16], bytes: &[u8]) {
     assert!(bytes.len() <= words.len() * 2);
     let whole = bytes.len() / 2;
@@ -301,15 +270,12 @@ pub fn encode(data: &[&[u8]], rows: &[u16]) -> Result<Vec<Vec<u8>>, RsError> {
             gf16::madd(acc, &scratch, coefficient(*row, index)?);
         }
     }
-    // Each row's words are freed as soon as its bytes exist.
     Ok(parity
         .into_iter()
         .map(|words| words_to_bytes(&words))
         .collect())
 }
 
-/// Inverts the square matrix `a` (row-major, `n * n` entries) over
-/// GF(2^16) by Gauss-Jordan elimination. `None` if it is singular.
 fn invert(mut a: Vec<u16>, n: usize) -> Option<Vec<u16>> {
     debug_assert_eq!(a.len(), n * n);
     let mut inverse = vec![0u16; n * n];
@@ -396,7 +362,6 @@ pub fn reconstruct(
         });
     }
 
-    // Every parity shard supplied must be well formed, used or not.
     check_rows(parity.iter().map(|p| p.row))?;
     let len = parity[0].bytes.len();
     for p in parity {
@@ -407,14 +372,10 @@ pub fn reconstruct(
             });
         }
     }
-    // Every data length is known (lost shards state theirs), so the
-    // stripe's shard length is known exactly and must be the parity length.
     let expected = shard_len(data.iter().map(|shard| match *shard {
         DataShard::Present(bytes) => bytes.len(),
         DataShard::Lost { len } => len,
     }))
-    // `None` only for a stated length that cannot be rounded up: no real
-    // shard is that long.
     .ok_or(RsError::ShardLengthMismatch {
         expected: usize::MAX,
         parity: len,
@@ -428,9 +389,6 @@ pub fn reconstruct(
     let words = len / 2;
     let used = &parity[..t];
 
-    // Syndromes: parity row minus the surviving data's share of it. What
-    // is left is the lost shards' share: S = A * X, with
-    // A[a][b] = coefficient(row_a, lost_b).
     let mut syndromes: Vec<Vec<u16>> = Vec::with_capacity(t);
     for p in used {
         let mut s = vec![0u16; words];
@@ -456,8 +414,6 @@ pub fn reconstruct(
     }
     let inverse = invert(matrix, t).ok_or(RsError::SingularMatrix)?;
 
-    // X = A^-1 * S. All shards are rebuilt and checked before any is
-    // returned.
     let mut rebuilt: Vec<Vec<u8>> = Vec::with_capacity(t);
     for (b, &(index, shard_bytes)) in lost.iter().enumerate() {
         let mut x = vec![0u16; words];
@@ -478,8 +434,6 @@ pub fn reconstruct(
 mod tests {
     use super::*;
 
-    /// Field inverse without the log tables: a^(2^16 - 2) by repeated
-    /// multiplication with the double-and-add [`gf16::mul`].
     fn slow_inv(a: u16) -> u16 {
         let mut result = 1u16;
         let mut base = a;
@@ -494,7 +448,6 @@ mod tests {
         result
     }
 
-    /// Parity by the definition, a word at a time, without `madd`.
     fn slow_encode(data: &[&[u8]], rows: &[u16]) -> Vec<Vec<u8>> {
         let len = shard_len(data.iter().map(|d| d.len())).unwrap();
         let word = |shard: &[u8], w: usize| {
@@ -562,7 +515,6 @@ mod tests {
 
     #[test]
     fn encode_matches_the_definition() {
-        // Lengths cross the 8-word vector chunk and include odd ones.
         for lens in [
             vec![1usize],
             vec![2, 1],
@@ -589,7 +541,6 @@ mod tests {
         for (at, row) in [0u16, 1, 2, 3].iter().enumerate() {
             assert_eq!(encode(&refs, &[*row]).unwrap()[0], all[at]);
         }
-        // Order of the request is the order of the answer.
         let swapped = encode(&refs, &[3, 0]).unwrap();
         assert_eq!(swapped[0], all[3]);
         assert_eq!(swapped[1], all[0]);
@@ -626,10 +577,8 @@ mod tests {
                 }
             }
         }
-        // A singular matrix is refused.
         assert_eq!(invert(vec![1, 2, 1, 2], 2), None);
         assert_eq!(invert(vec![0], 1), None);
-        // A zero on the diagonal needs the row swap.
         assert_eq!(invert(vec![0, 1, 1, 0], 2), Some(vec![0, 1, 1, 0]));
     }
 
@@ -668,7 +617,6 @@ mod tests {
 
     #[test]
     fn the_last_data_index_and_row_work() {
-        // Index 0x7FFF with row 0x7FFF: denominator 0x8000 ^ 0x7FFF ^ 0x7FFF.
         let a = [9u8, 8, 7, 6];
         let many: Vec<&[u8]> = vec![&a; MAX_DATA_SHARDS];
         let parity = encode(&many, &[MAX_PARITY_ROW]).unwrap();

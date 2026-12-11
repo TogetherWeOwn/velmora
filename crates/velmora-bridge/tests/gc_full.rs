@@ -128,8 +128,6 @@ async fn full_collects_only_proven_ciphertext_and_does_not_shred() {
         )
         .unwrap();
     assert_eq!(wraps.len(), 1);
-    // After the resting cursor expires, this exercises an existing
-    // cursor update as well as insertion on the first pass.
     rig.bridge.clock.advance_ms(86_400_000);
     assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
 }
@@ -206,8 +204,6 @@ async fn every_copy_alias_needs_its_own_aged_tombstone() {
     ages.sort_unstable();
     assert_eq!(ages, [source_at.0, alias_at.0]);
 
-    // Change the age after the read-only plan, before its write-side
-    // guard. A single younger row aborts the page before any R2 delete.
     let db = &rig.bridge.catalog.sql;
     db.before_matching.replace(Some((
         "SELECT counter, rolled_back_at",
@@ -315,8 +311,6 @@ async fn bulk_delete_keeps_the_exact_postgres_tombstone_ids() {
             .fixture_script("UPDATE generations SET deleted_by = NULL")
             .unwrap();
     }
-    // Older rows can still prove retirement when their prefix yields a
-    // bounded verdict. This congested prefix leaves them held.
     let historical = report(&rig, REPORT, 200).await;
     assert!(historical["candidates"].as_array().unwrap().is_empty());
     assert_eq!(historical["held"].as_array().unwrap().len(), 12);

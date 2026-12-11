@@ -1,4 +1,3 @@
-# Stable options only, so the formatter result does not depend on a nightly compiler.
 edition = "2021"
 max_width = 100
 newline_style = "Unix"

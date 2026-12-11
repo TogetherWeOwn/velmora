@@ -43,13 +43,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::transport::Transport;
 use zeroize::Zeroizing;
 
-/// Longest name, user name or password the protocol carries, in bytes.
 pub const MAX_FIELD_BYTES: usize = 255;
 
-/// Room for one reply. The longest valid reply (a bound host name of 255
-/// bytes) is 262 bytes; the rest is there so that bytes sent after a
-/// reply land in the buffer and are seen, instead of staying unread in
-/// the transport.
 const REPLY_BUF_BYTES: usize = 512;
 
 const VERSION: u8 = 0x05;
@@ -60,28 +55,17 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_NAME: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
-/// The proxy asked for, or agreed to, something other than a
-/// username/password login.
 pub const ERR_METHOD: &str = "socks5: proxy did not accept username/password authentication";
-/// The proxy refused the login.
 pub const ERR_AUTH: &str = "socks5: proxy refused the login";
-/// The proxy could not, or would not, connect to the target.
 pub const ERR_CONNECT: &str = "socks5: proxy did not connect to the target";
 /// The proxy refused the request itself (its rules, or a command or
 /// address type it does not support): no target was tried.
 pub const ERR_REQUEST: &str = "socks5: proxy refused the request";
-/// A reply was not a SOCKS5 reply.
 pub const ERR_MALFORMED: &str = "socks5: malformed reply";
-/// A reply was followed by bytes that were not asked for.
 pub const ERR_TRAILING: &str = "socks5: unexpected bytes after a reply";
-/// The proxy closed the connection inside the handshake.
 pub const ERR_CLOSED: &str = "socks5: proxy closed the connection";
-/// A name, login or port the protocol cannot carry.
 pub const ERR_ARGUMENT: &str = "socks5: name, login or port not valid";
-/// A read or write on the connection to the proxy failed.
 pub const ERR_IO: &str = "socks5: connection to the proxy failed";
-/// A read or write on the connection to the proxy ran out of time, or
-/// the whole handshake did.
 pub const ERR_TIMEOUT: &str = "socks5: proxy did not answer in time";
 /// TLS with the target, on the connection the proxy opened, failed: the
 /// handshake, the certificate chain, or the name in the certificate.
@@ -94,8 +78,6 @@ pub const ERR_TLS: &str = "socks5: TLS with the target failed";
 pub struct StageError {
     message: &'static str,
     target: bool,
-    /// The proxy answered the request with a reply that names the
-    /// target itself (RFC 1928, codes 4 and 5).
     named: bool,
 }
 
@@ -148,7 +130,6 @@ pub fn proxy_failure(kind: io::ErrorKind, message: &'static str) -> io::Error {
     )
 }
 
-/// A failed read or write, without the transport's own message.
 fn io_failure(e: io::Error) -> io::Error {
     match e.kind() {
         io::ErrorKind::TimedOut => proxy_failure(io::ErrorKind::TimedOut, ERR_TIMEOUT),
@@ -173,10 +154,6 @@ impl Progress {
     }
 }
 
-/// A read that failed while the proxy was connecting to the target: the
-/// login was accepted, so the proxy works. Silence, a closed connection
-/// or a failed read is then the target's; a reply out of protocol stays
-/// the proxy's.
 fn while_connecting(e: io::Error) -> io::Error {
     match stage(&e) {
         Some(s) if [ERR_CLOSED, ERR_IO, ERR_TIMEOUT].contains(&s.message) => io::Error::new(
@@ -205,7 +182,6 @@ pub fn target_failure(kind: io::ErrorKind, message: &'static str) -> io::Error {
     )
 }
 
-/// A SOCKS5 proxy and the login for it. `Debug` shows no field.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Socks5Proxy {
     pub host: String,
@@ -232,10 +208,6 @@ fn field_ok(s: &str) -> bool {
     (1..=MAX_FIELD_BYTES).contains(&s.len())
 }
 
-/// Reads one reply. `total_len` is given what has arrived and answers the
-/// reply's full length once the bytes that decide it are there (`None` =
-/// read on). More bytes than that length is an error, as is a closed
-/// connection before it.
 async fn read_reply<T: Transport>(
     transport: &mut T,
     buf: &mut [u8; REPLY_BUF_BYTES],
@@ -243,8 +215,6 @@ async fn read_reply<T: Transport>(
 ) -> io::Result<usize> {
     let mut have = 0usize;
     loop {
-        // The whole free part of the buffer is offered every time, so
-        // nothing the proxy sent early stays behind in the transport.
         let n = transport.read(&mut buf[have..]).await.map_err(io_failure)?;
         if n == 0 {
             return Err(error(io::ErrorKind::UnexpectedEof, ERR_CLOSED));
@@ -258,8 +228,6 @@ async fn read_reply<T: Transport>(
             Some(total) if have > total => {
                 return Err(error(io::ErrorKind::InvalidData, ERR_TRAILING));
             }
-            // A full buffer with no end in sight: no valid reply is
-            // that long.
             _ if have == buf.len() => {
                 return Err(error(io::ErrorKind::InvalidData, ERR_TRAILING));
             }
@@ -268,7 +236,6 @@ async fn read_reply<T: Transport>(
     }
 }
 
-/// The length of a two-byte reply, once its first byte is `first`.
 fn two_bytes(first: u8) -> impl Fn(&[u8]) -> io::Result<Option<usize>> {
     move |got: &[u8]| match got.first() {
         Some(b) if *b != first => Err(malformed()),
@@ -276,7 +243,6 @@ fn two_bytes(first: u8) -> impl Fn(&[u8]) -> io::Result<Option<usize>> {
     }
 }
 
-/// The length of a CONNECT reply: `VER REP RSV ATYP BND.ADDR BND.PORT`.
 fn connect_reply_len(got: &[u8]) -> io::Result<Option<usize>> {
     if got.first().is_some_and(|ver| *ver != VERSION) {
         return Err(malformed());
@@ -306,11 +272,6 @@ fn target_reply(rep: u8) -> bool {
     matches!(rep, 1 | 3..=6)
 }
 
-/// The reply codes that name the target itself (4 = host unreachable,
-/// 5 = connection refused). The others say nothing of the target that
-/// holds for another proxy: the general failure (1) names nothing, and
-/// 3 (network unreachable) and 6 (TTL expired) are about the way from
-/// this proxy.
 fn named_reply(rep: u8) -> bool {
     matches!(rep, 4 | 5)
 }
@@ -330,7 +291,6 @@ pub async fn connect<T: Transport>(
     connect_tracked(transport, username, password, host, port, &Progress::new()).await
 }
 
-/// [`connect`], which also records in `progress` how far it got.
 pub async fn connect_tracked<T: Transport>(
     transport: &mut T,
     username: &str,
@@ -344,7 +304,6 @@ pub async fn connect_tracked<T: Transport>(
     }
     let mut buf = [0u8; REPLY_BUF_BYTES];
 
-    // Greeting: one method, username/password.
     transport
         .write_all(&[VERSION, 1, METHOD_USER_PASS])
         .await
@@ -354,7 +313,6 @@ pub async fn connect_tracked<T: Transport>(
         return Err(error(io::ErrorKind::PermissionDenied, ERR_METHOD));
     }
 
-    // Login (RFC 1929). The lengths fit a byte: checked above.
     // Wiped when it goes out of scope, on every path. The capacity is
     // exact, so the bytes are never moved to a second buffer.
     let mut login = Zeroizing::new(Vec::with_capacity(3 + username.len() + password.len()));
@@ -372,7 +330,6 @@ pub async fn connect_tracked<T: Transport>(
     }
     progress.0.store(true, Ordering::Relaxed);
 
-    // CONNECT to the host name; the proxy resolves it.
     let mut request = Vec::with_capacity(7 + host.len());
     request.extend_from_slice(&[VERSION, CMD_CONNECT, 0, ATYP_NAME, host.len() as u8]);
     request.extend_from_slice(host.as_bytes());
@@ -403,7 +360,6 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    /// A transport that hands back scripted reads and records writes.
     #[derive(Default)]
     struct Script {
         reads: VecDeque<Vec<u8>>,
@@ -447,8 +403,6 @@ mod tests {
     const AUTH_OK: &[u8] = &[1, 0];
     const BOUND_V4: &[u8] = &[5, 0, 0, 1, 10, 0, 0, 1, 0x1f, 0x90];
 
-    /// A proxy login for one test run: made at run time, so no login is
-    /// written down here, and no test passes by matching a known one.
     fn login() -> (String, String) {
         let run = std::process::id();
         (format!("user-{run}"), format!("word-{run}"))
@@ -461,8 +415,6 @@ mod tests {
         (out, t)
     }
 
-    /// The handshake only awaits the scripted transport, which is always
-    /// ready.
     fn futures_now<T>(fut: impl std::future::Future<Output = T>) -> T {
         use std::task::{Context, Poll, Waker};
         let mut fut = std::pin::pin!(fut);
@@ -473,8 +425,6 @@ mod tests {
     }
 
     fn fails(reads: &[&[u8]], kind: io::ErrorKind, msg: &str) {
-        // Only the proxy's own "did not connect" is the target's, unless
-        // a test says otherwise.
         fails_as(reads, kind, msg, msg == ERR_CONNECT);
     }
 
@@ -510,7 +460,6 @@ mod tests {
         let empty_name: &[u8] = &[5, 0, 0, 3, 0, 0, 80];
         for bound in [BOUND_V4, &v6, &name, empty_name] {
             run(&[METHOD_OK, AUTH_OK, bound]).0.unwrap();
-            // The same reply, one byte per read.
             let bytes: Vec<&[u8]> = bound.chunks(1).collect();
             let mut reads: Vec<&[u8]> = vec![&[5], &[2], &[1], &[0]];
             reads.extend(bytes);
@@ -520,10 +469,8 @@ mod tests {
 
     #[test]
     fn a_proxy_that_wants_no_login_is_refused() {
-        // "No authentication" was not offered: an open relay.
         fails(&[&[5, 0]], io::ErrorKind::PermissionDenied, ERR_METHOD);
         fails(&[&[5, 0xff]], io::ErrorKind::PermissionDenied, ERR_METHOD);
-        // Nothing is sent after the refusal: no login, no request.
         let (_, t) = run(&[&[5, 0]]);
         assert_eq!(t.written, [5, 1, 2]);
     }
@@ -546,9 +493,6 @@ mod tests {
 
     #[test]
     fn a_refused_connect_is_an_error_for_every_reply_code() {
-        // A target the proxy could not connect to is the target's
-        // failure; the proxy's own refusal, and any code without a
-        // meaning, is the proxy's.
         for rep in 1..=255u8 {
             let reply = [5, rep, 0, 1, 0, 0, 0, 0, 0, 0];
             let msg = match rep {
@@ -563,10 +507,6 @@ mod tests {
         }
     }
 
-    /// Only the replies that name the target itself (4 and 5) are a
-    /// target reply. The general failure, the replies about the proxy's
-    /// way to the target (3 and 6), a failure the client infers and a
-    /// failure of the proxy are not.
     #[test]
     fn only_replies_four_and_five_name_the_target() {
         for rep in 1..=255u8 {
@@ -585,7 +525,6 @@ mod tests {
             ERR_IO
         )));
         assert!(!is_target_reply(&io::Error::other("elsewhere")));
-        // The proxy closed after the login: inferred, not named.
         let (out, _) = run(&[METHOD_OK, AUTH_OK]);
         assert!(!is_target_reply(&out.expect_err("closed")));
     }
@@ -593,7 +532,6 @@ mod tests {
     #[test]
     fn malformed_replies_are_refused() {
         let bad = io::ErrorKind::InvalidData;
-        // Wrong version in each of the three replies.
         fails(&[&[4, 2]], bad, ERR_MALFORMED);
         fails(&[b"HT"], bad, ERR_MALFORMED);
         fails(&[METHOD_OK, &[5, 0]], bad, ERR_MALFORMED);
@@ -603,10 +541,8 @@ mod tests {
             bad,
             ERR_MALFORMED,
         );
-        // A wrong version is refused on its first byte.
         fails(&[&[4]], bad, ERR_MALFORMED);
         fails(&[METHOD_OK, AUTH_OK, &[4]], bad, ERR_MALFORMED);
-        // Unknown address type, non-zero reserved byte.
         for atyp in [0u8, 2, 5, 0xff] {
             fails(
                 &[METHOD_OK, AUTH_OK, &[5, 0, 0, atyp, 0, 0, 0, 0, 0, 0]],
@@ -628,8 +564,6 @@ mod tests {
         fails(&[&[5]], eof, ERR_CLOSED);
         fails(&[METHOD_OK], eof, ERR_CLOSED);
         fails(&[METHOD_OK, &[1]], eof, ERR_CLOSED);
-        // After the login was accepted the proxy is connecting to the
-        // target: a connection that ends there is the target's.
         fails_as(&[METHOD_OK, AUTH_OK], eof, ERR_CLOSED, true);
         for cut in 1..BOUND_V4.len() {
             fails_as(
@@ -641,8 +575,6 @@ mod tests {
         }
     }
 
-    /// `Progress` says whether the login was accepted: what a caller
-    /// that cuts the handshake off needs to know.
     #[test]
     fn progress_is_the_accepted_login() {
         let cases: [(&[&[u8]], bool); 6] = [
@@ -673,20 +605,15 @@ mod tests {
     #[test]
     fn a_reply_bigger_than_expected_is_refused() {
         let bad = io::ErrorKind::InvalidData;
-        // One byte too many after each reply, in the same read.
         fails(&[&[5, 2, 1]], bad, ERR_TRAILING);
         fails(&[METHOD_OK, &[1, 0, 5]], bad, ERR_TRAILING);
         let mut long = BOUND_V4.to_vec();
         long.push(b'2');
         fails(&[METHOD_OK, AUTH_OK, &long], bad, ERR_TRAILING);
-        // The target's first bytes glued to the reply (a proxy that does
-        // not wait for the client) are not taken for the reply's tail.
         let mut glued = BOUND_V4.to_vec();
         glued.extend_from_slice(b"200 news.example ready\r\n");
         fails(&[METHOD_OK, AUTH_OK, &glued], bad, ERR_TRAILING);
-        // Two replies in one read.
         fails(&[&[5, 2, 1, 0]], bad, ERR_TRAILING);
-        // A flood: more than the buffer holds, with no valid end.
         let flood = vec![5u8; 4096];
         fails(&[&flood], bad, ERR_TRAILING);
         let mut name_flood = vec![5, 0, 0, 3, 255];
@@ -711,7 +638,6 @@ mod tests {
     #[test]
     fn arguments_the_protocol_cannot_carry_send_nothing() {
         let (u, pw) = login();
-        // Fields of 256 and 255 bytes, made of the run's own login.
         let mut long = String::new();
         for c in u.chars().cycle() {
             if long.len() == 256 {
@@ -743,9 +669,6 @@ mod tests {
         assert_eq!(t.written.len(), 3 + (3 + 255 + 255) + (7 + 255));
     }
 
-    /// Fails the read or the write numbered `fail_at` (writes and reads
-    /// counted together, from 0) with `kind` and a message that names
-    /// a host, as a runtime's may.
     struct Broken {
         inner: Script,
         fail_at: usize,
@@ -780,7 +703,6 @@ mod tests {
     #[test]
     fn a_transport_error_is_a_proxy_failure_without_its_text() {
         let (u, pw) = login();
-        // Six steps: write, read, write, read, write, read.
         for fail_at in 0..6 {
             for (kind, msg) in [
                 (io::ErrorKind::TimedOut, ERR_TIMEOUT),
@@ -795,8 +717,6 @@ mod tests {
                 };
                 let e = futures_now(connect(&mut t, &u, &pw, "h.example", 563)).unwrap_err();
                 assert_eq!((e.kind(), e.to_string().as_str()), (kind, msg));
-                // The last read waits for the proxy's connect to the
-                // target; every step before it is the proxy's own.
                 assert_eq!(is_target_failure(&e), fail_at == 5);
                 assert_eq!(is_proxy_failure(&e), fail_at != 5);
                 assert!(!format!("{e:?}").contains("proxy.example"));
@@ -829,7 +749,6 @@ mod tests {
             &[],
         ];
         let (user, pass) = login();
-        // A proxy that sends the host and the login back as its answer.
         let echo = format!("news.example {user} {pass}");
         for reads in scripts.iter().copied().chain([&[echo.as_bytes()][..]]) {
             let mut t = Script::new(reads);

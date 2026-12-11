@@ -1,7 +1,3 @@
-// S3 and admin calls to velmora through the service binding. The S3
-// secret and the admin token stay in this module's closure: nothing here
-// returns them or puts them in a response.
-
 import { blocks, decodeEntities, escapeXml, strip, text } from "./xml.js";
 import { EMPTY_SHA256, UNSIGNED_PAYLOAD, encodeKey, sha256Base64, sha256Hex, sign, uriEncode } from "./sigv4.js";
 
@@ -18,7 +14,6 @@ async function failure(res) {
   try {
     body = await res.text();
   } catch {
-    /* ignore */
   }
   let code = text(body, "Code");
   let message = text(body, "Message");
@@ -28,7 +23,6 @@ async function failure(res) {
       code = j.error;
       message = j.message;
     } catch {
-      /* not JSON */
     }
   }
   return new UpstreamError(res.status, code || `HTTP${res.status}`, message || "");
@@ -43,26 +37,10 @@ function urlDecode(s, encoded) {
   }
 }
 
-/**
- * Second guard behind key validation: the URL parser must not have
- * changed the path (dot segments, for one), or the request would go
- * somewhere other than what was checked and signed.
- */
 function assertPath(url, path) {
   if (new URL(url).pathname !== path) throw new UpstreamError(400, "InvalidKey", "The key does not map to a path.");
 }
 
-/**
- * @param {object} cfg
- * @param {{fetch: (req: Request) => Promise<Response>}} cfg.upstream service binding
- * @param {string} cfg.host       the S3 host velmora answers to
- * @param {string} cfg.region
- * @param {string} cfg.accessKeyId
- * @param {string} cfg.secretAccessKey
- * @param {string} cfg.adminToken
- * @param {() => number} [cfg.now]
- * @param {(len: number, body: ReadableStream) => ReadableStream} [cfg.fixedLength]
- */
 export function createClient(cfg) {
   const now = cfg.now ?? (() => Date.now());
 
@@ -125,7 +103,6 @@ export function createClient(cfg) {
     return res.status === 204 ? null : res.json();
   }
 
-  /** A stream body with a declared length, so velmora gets Content-Length. */
   function sized(stream, len) {
     return cfg.fixedLength ? cfg.fixedLength(len, stream) : stream;
   }
@@ -177,7 +154,6 @@ export function createClient(cfg) {
       };
     },
 
-    /** The raw upstream response, streamed; the caller maps it. */
     get(bucket, key, range) {
       const headers = range ? { range } : {};
       return send({ operation: "get", method: "GET", bucket, key, headers });
@@ -273,10 +249,6 @@ export function createClient(cfg) {
       await ok(await send({ operation: "abort-upload", method: "DELETE", bucket, key, query: [["uploadId", uploadId]] }));
     },
 
-    /**
-     * Same-bucket copy that never overwrites an existing destination,
-     * and copies only the source version with `sourceEtag`.
-     */
     async copy(bucket, from, to, sourceEtag) {
       const headers = { "x-amz-copy-source": `/${bucket}/${encodeKey(from)}`, "if-none-match": "*" };
       if (sourceEtag) headers["x-amz-copy-source-if-match"] = sourceEtag;
@@ -285,7 +257,6 @@ export function createClient(cfg) {
       if (blocks(out, "Error").length) throw new UpstreamError(500, text(out, "Code") || "InternalError", text(out, "Message"));
     },
 
-    /** With `ifMatch`, only that version is deleted (else 412). */
     async deleteObject(bucket, key, ifMatch) {
       await ok(await send({ operation: "delete-object", method: "DELETE", bucket, key, headers: ifMatch ? { "if-match": ifMatch } : {} }));
     },

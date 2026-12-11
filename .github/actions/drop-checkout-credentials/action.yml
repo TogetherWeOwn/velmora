@@ -1,16 +1,12 @@
 name: Drop checkout credentials
 description: Removes the token actions/checkout leaves behind, so later steps can run dependency and build scripts.
 
-# checkout keeps the token in a file under RUNNER_TEMP that .git/config includes, so
-# both go. `persist-credentials: false` fails in this repo: its cleanup runs `git
-# submodule foreach`, which stops at the vendored gitlinks under .repos (no .gitmodules).
 runs:
   using: composite
   steps:
     - name: Drop checkout credentials
       shell: bash
       run: |
-        # Status 1 means no match; any other failure stops the step.
         lookup() {
           local status=0
           git -C "$dir" config --local "$@" || status=$?

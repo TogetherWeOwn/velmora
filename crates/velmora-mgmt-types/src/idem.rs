@@ -61,7 +61,6 @@
 
 use sha2::{Digest, Sha256};
 
-/// The class of the service token a request came with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenClass {
     Standard,
@@ -114,7 +113,6 @@ pub fn fingerprint(
     h.finalize().into()
 }
 
-/// Lowercase hex of a hash, for a log line or a test.
 pub fn hex(hash: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
@@ -135,8 +133,6 @@ mod tests {
 
     #[test]
     fn the_fingerprint_is_fixed() {
-        // A change to this value breaks every stored reservation row: it
-        // is a breaking change of the crate.
         let f = fingerprint(
             TokenClass::Standard,
             "POST",
@@ -152,9 +148,6 @@ mod tests {
 
     #[test]
     fn the_fingerprint_of_a_fixed_request_is_unchanged() {
-        // Pinned when the reservation text took its transactional form:
-        // the wording changed, the bytes did not. Computed independently
-        // over the length-prefixed fields.
         let f = fingerprint(
             TokenClass::Confirmed,
             "POST",
@@ -185,7 +178,6 @@ mod tests {
         for o in others {
             assert_ne!(o, base);
         }
-        // An absent header is the empty value.
         assert_eq!(
             fingerprint(TokenClass::Standard, "POST", PATH, None, b"{}"),
             fingerprint(TokenClass::Standard, "POST", PATH, Some(""), b"{}")
@@ -194,7 +186,6 @@ mod tests {
 
     #[test]
     fn the_length_prefix_keeps_fields_apart() {
-        // Without the prefix both would hash the bytes "POST/v1/x".
         assert_ne!(
             fingerprint(TokenClass::Standard, "POST", "/v1/x", None, b""),
             fingerprint(TokenClass::Standard, "POS", "T/v1/x", None, b"")

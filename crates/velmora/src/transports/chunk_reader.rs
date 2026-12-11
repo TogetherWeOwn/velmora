@@ -1,47 +1,20 @@
-//! Hands the chunks of a stream out as plain reads.
-//!
-//! A runtime stream delivers whole chunks. [`ChunkReader`] keeps the one
-//! chunk it is reading from and copies out of it, so a caller with a small
-//! buffer gets the rest on its next read without another call into the
-//! runtime, and a chunk is copied exactly once, into the caller's buffer.
-//!
-//! The source of the chunks is a [`ChunkPort`]. On Workers it is a held
-//! stream reader (`worker_stream`); the tests script one. Nothing here
-//! depends on the runtime, so the order and completeness of the bytes is
-//! tested natively.
-
 use std::io;
 use std::task::{Context, Poll};
 
-/// Where chunks come from.
 pub(crate) trait ChunkPort {
-    /// One received chunk.
     type Chunk;
 
-    /// Polls the read in flight; starts one when there is none. `Ok(None)`
-    /// is the end of the stream.
-    ///
-    /// A started read belongs to the port, not to the caller's future: it
-    /// stays in flight when the caller stops polling and the next call
-    /// picks it up, so no byte the stream handed over is ever dropped.
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Self::Chunk>>>;
 
-    /// Bytes in `chunk`.
     fn chunk_len(chunk: &Self::Chunk) -> usize;
 
-    /// Copies `dst.len()` bytes of `chunk`, from offset `at`, into `dst`.
-    /// The caller keeps `at + dst.len() <= chunk_len(chunk)`.
     fn copy_out(chunk: &Self::Chunk, at: usize, dst: &mut [u8]);
 
-    /// Takes back a chunk that has been read to its end (its buffer may be
-    /// used for the next read).
     fn recycle(&mut self, chunk: Self::Chunk);
 }
 
-/// Reads bytes out of the chunks of a [`ChunkPort`], in order.
 pub(crate) struct ChunkReader<P: ChunkPort> {
     port: P,
-    /// The chunk being read and how much of it is already handed out.
     held: Option<(P::Chunk, usize)>,
 }
 
@@ -50,9 +23,6 @@ impl<P: ChunkPort> ChunkReader<P> {
         ChunkReader { port, held: None }
     }
 
-    /// Reads up to `dst.len()` bytes. `Ok(0)` is the end of the stream
-    /// (or an empty `dst`). An empty chunk that is not the end is skipped,
-    /// never reported as the end.
     pub(crate) fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -95,11 +65,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::task::Waker;
 
-    /// What the scripted stream does next.
     #[derive(Clone, Debug)]
     enum Step {
         Chunk(Vec<u8>),
-        /// The read in flight is not ready on this poll.
         Wait,
         Fail(&'static str),
         End,
@@ -108,7 +76,6 @@ mod tests {
     #[derive(Default)]
     struct Script {
         steps: VecDeque<Step>,
-        /// Reads started, and whether one is in flight.
         started: usize,
         in_flight: bool,
         recycled: usize,
@@ -161,8 +128,6 @@ mod tests {
         })
     }
 
-    /// Reads to the end with buffers of the sizes `sizes` (cycled); a
-    /// pending poll is simply polled again, as a woken task would.
     fn drain(r: &mut ChunkReader<Script>, sizes: &[usize]) -> io::Result<Vec<u8>> {
         let mut cx = Context::from_waker(Waker::noop());
         let mut out = Vec::new();
@@ -179,7 +144,6 @@ mod tests {
         }
     }
 
-    /// A small deterministic generator (the tests need no randomness crate).
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self, below: usize) -> usize {
@@ -220,7 +184,6 @@ mod tests {
             let mut r = reader(steps);
             let got = drain(&mut r, &sizes).expect("no failure scripted");
             assert_eq!(got, bytes, "round {round}");
-            // Every chunk came back to the port once it was read out.
             assert_eq!(r.port.recycled, chunks + empties, "round {round}");
             assert!(r.held.is_none());
         }
@@ -280,9 +243,6 @@ mod tests {
 
     #[test]
     fn a_read_given_up_while_pending_loses_nothing() {
-        // The caller's future is dropped after a pending poll (a timeout);
-        // the read stays in flight in the port and the next read gets its
-        // bytes, into whatever buffer that read brings.
         let mut r = reader(vec![
             Step::Wait,
             Step::Wait,

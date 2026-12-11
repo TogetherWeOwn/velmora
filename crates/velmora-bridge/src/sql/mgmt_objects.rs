@@ -1,6 +1,3 @@
-//! One statement for the bucket identity and its object page. The recursive
-//! walk seeks one indexed key per returned object or common prefix.
-
 use super::objects::{before_nul, skip_prefix_bound, successor, text, Cols};
 use super::SqlCatalog;
 use crate::ports::{Sql, SqlValue};
@@ -52,8 +49,6 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         }
         if q.skip_prefix.is_none() {
             if let Some(after) = &q.after {
-                // Every non-NUL extension of a key starts at least at U+0001.
-                // This transforms a strict lower bound into an indexed >=.
                 lower = lower.max(format!("{}\u{1}", before_nul(after)));
             }
         }
@@ -114,12 +109,6 @@ pub(super) async fn list<S: Sql>(
     Ok(Some(page))
 }
 
-// The walk only starts from the authorized bucket. Null in the final left
-// join distinguishes an owned empty range from a foreign or absent bucket.
-// For a folded group, seek to the successor of the group rather than reading
-// its descendants. Usually this is the original head plus the delimiter's
-// successor. If the delimiter is all U+10FFFF, trim those same trailing
-// characters from the head and increment its last remaining code point.
 macro_rules! object_page {
     ($position:literal, $chars:literal, $codepoint:literal, $character:literal, $walk_start:literal, $walk_end:literal, $metadata:literal) => {
         object_page!(@sql

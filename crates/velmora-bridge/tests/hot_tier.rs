@@ -1,13 +1,3 @@
-//! The hot tier: R2 as a bounded cache in front of Usenet, on the SQL
-//! catalogue (SQLite with the production schema) and the in-process NNTP
-//! server.
-//!
-//! - A release keeps the safety copy and makes it evictable.
-//! - Over the cap, the eviction job drops least recently read evictable
-//!   extents down to the low watermark, and nothing else.
-//! - A pinned extent (unverified or too young) is never evicted.
-//! - An evicted extent is still readable: a cold read refills the cache.
-
 mod nntp_support;
 mod service_support;
 
@@ -27,17 +17,14 @@ use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
 const BUCKET: &str = "bkt-hot";
-/// Plaintext size of every test object, so that all extents weigh the same.
 const LEN: usize = 40_000;
 const WEEK_SECS: u32 = 604_800;
 
-/// Starts a drain: the job totals the tier itself.
 const EVICT: Job = Job::Evict {
     v: JOB_VERSION,
     remaining: 0,
 };
 
-/// A later step of a drain that still has `remaining` bytes to evict.
 fn resume(remaining: u64) -> Job {
     Job::Evict {
         v: JOB_VERSION,
@@ -47,15 +34,12 @@ fn resume(remaining: u64) -> Job {
 
 struct Hot {
     rig: Rig<TcpConnector>,
-    #[allow(dead_code)] // keeps the server alive
+    #[allow(dead_code)]
     server: TestNntpServer,
     bucket: Bucket,
     signer: Signer,
 }
 
-/// A rig with one backbone, no minimum age, garbage collection off and a
-/// cap of zero (everything evictable is over the cap) unless `tune` says
-/// otherwise.
 async fn hot_with(tune: impl FnOnce(&mut BridgeConfig)) -> Hot {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
@@ -100,8 +84,6 @@ async fn hot_with(tune: impl FnOnce(&mut BridgeConfig)) -> Hot {
         .seed_permits(&rig.bridge.cfg.providers)
         .await
         .unwrap();
-    // A catalogue whose first sweep of the eviction order has run: these
-    // tests are about drains, not the sweep after a new rule.
     rig.bridge
         .catalog
         .set_evict_rule_seen(&rig.bridge.rule_fingerprint())
@@ -125,9 +107,6 @@ impl Hot {
         &self.rig.bridge
     }
 
-    /// Match the Worker's bounded wait for a cold miss observation. Without
-    /// a timer the GET only polls that write once, which works for inline
-    /// SQLite but cannot wait for PostgreSQL I/O before starting the fill.
     fn enable_cold_wait(&mut self) {
         let bridge = Rc::get_mut(&mut self.rig.bridge).expect("no request in flight");
         bridge.budget = velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
@@ -148,7 +127,6 @@ impl Hot {
         self.cfg_mut().hot_cap_bytes = bytes;
     }
 
-    /// Makes the dispatcher's hot-tier check due on its next run.
     fn check_due(&self) {
         self.bridge()
             .catalog
@@ -158,7 +136,6 @@ impl Hot {
             .unwrap();
     }
 
-    /// As a release leaves an extent, without posting it.
     fn mark_released(&self, extent: &ExtentRow) {
         self.sql(
             "UPDATE extents SET safety_state = 'released', hot_safety_bytes = cipher_size, \
@@ -169,8 +146,6 @@ impl Hot {
         );
     }
 
-    /// Writes a cache fill behind the catalogue's back: a blob that is
-    /// not counted.
     async fn uncounted_fill(&self, extent: &ExtentRow) {
         let bridge = self.bridge();
         let from = bridge.safety.stored(&extent.id.safety_key());
@@ -184,7 +159,6 @@ impl Hot {
         bridge.cache.inner.put(&key, bytes, &meta).await.unwrap();
     }
 
-    /// The eviction jobs now in the queue, which they leave.
     fn sent_evictions(&self) -> Vec<Job> {
         let sent = self.bridge().jobs.inner.take();
         let jobs = sent.into_iter().map(|s| s.job);
@@ -196,8 +170,6 @@ impl Hot {
         pattern(key.len() as u8 ^ key.as_bytes()[key.len() - 1], LEN)
     }
 
-    /// PUTs an object and returns its extent. The posting job the PUT sent
-    /// stays in the queue.
     async fn put(&self, key: &str) -> ExtentRow {
         self.rig
             .put(&self.signer, BUCKET, key, &Self::body(key))
@@ -208,14 +180,10 @@ impl Hot {
         extents.into_iter().next().unwrap()
     }
 
-    /// Drops every queued job: the extents they name stay where they are.
     fn discard_jobs(&self) {
         self.bridge().jobs.inner.take();
     }
 
-    /// Runs queued jobs that `wanted` accepts, in due order, moving the
-    /// clock to each due time, until none is left. Others are dropped.
-    /// Returns the number of deliveries.
     async fn pump_if(&self, wanted: impl Fn(&Job) -> bool) -> u32 {
         let clock = &self.bridge().clock;
         let mut queue: Vec<(UnixMs, Job)> = Vec::new();
@@ -247,14 +215,10 @@ impl Hot {
         self.pump_if(|_| true).await
     }
 
-    /// Runs the queue up to the wait for the minimum age: the wake-up
-    /// that would release the extent once it is old enough is dropped,
-    /// so the clock stays put and the extent stays held.
     async fn pump_until_held(&self) -> u32 {
         self.pump_if(|job| !matches!(job, Job::Wake { .. })).await
     }
 
-    /// PUT, post, verify and release: the extent ends evictable.
     async fn released(&self, key: &str) -> ExtentRow {
         let extent = self.put(key).await;
         self.pump().await;
@@ -262,23 +226,17 @@ impl Hot {
         extent
     }
 
-    /// Runs one job and expects it to be acknowledged.
     async fn run(&self, job: &Job) {
         assert_eq!(self.bridge().run_job(job).await, JobOutcome::Ack);
     }
 
-    /// Runs a later step of a drain as the step before it would have
-    /// left it: recorded in the catalogue, then sent.
     async fn run_resumed(&self, remaining: u64) {
         let catalog = &self.bridge().catalog;
         catalog.hot_drain_set(remaining).await.unwrap();
         self.run(&resume(remaining)).await;
-        // The step took the record with it.
         assert!(!catalog.hot_drain_claim(remaining).await.unwrap());
     }
 
-    /// The dispatcher's report, with its hot-tier check due; only the
-    /// eviction job it sent is run.
     async fn dispatch_and_evict(&self) -> (DispatchReport, u32) {
         self.check_due();
         let report = self.bridge().dispatch().await.unwrap();
@@ -361,8 +319,6 @@ impl Hot {
         self.bridge().catalog.hot_stats().await.unwrap()
     }
 
-    /// The extent as the eviction job would list it right now, whether or
-    /// not it is evictable.
     fn as_candidate(&self, extent: &ExtentRow, safety_bytes: u64) -> EvictCandidate {
         let state = self.text(extent, "safety_state");
         EvictCandidate {
@@ -374,9 +330,6 @@ impl Hot {
         }
     }
 
-    /// Whether the catalogue grants an eviction that claims the safety
-    /// copy, to a job that lists the extent truthfully or to one that
-    /// wrongly believes it is not pinned.
     async fn grants_safety(&self, extent: &ExtentRow) -> bool {
         let catalog = &self.bridge().catalog;
         let safety_bytes = extent.cipher_size;
@@ -408,10 +361,6 @@ impl Hot {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Release
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn release_keeps_the_copy_and_makes_it_evictable() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -431,11 +380,9 @@ async fn release_keeps_the_copy_and_makes_it_evictable() {
     hot.bridge().clock.advance_secs(60);
     let x = hot.released("released").await;
 
-    // Nothing was deleted, and the copy still serves reads without Usenet.
     assert!(hot.has_safety(&x));
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
-    // A never-read extent takes its place in the order by upload time.
     assert_eq!(hot.num(&x, "last_read_at"), Some(x.created_at.0));
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("released").await;
@@ -453,18 +400,12 @@ async fn release_keeps_the_copy_and_makes_it_evictable() {
     assert_eq!(hot.num(&held, "hot_safety_bytes"), Some(0));
 }
 
-// ---------------------------------------------------------------------------
-// Eviction
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
-    // Garbage collection is off in this rig: eviction does not depend on it.
     let mut hot = hot().await;
     assert_eq!(hot.bridge().cfg.gc_mode, GcMode::Off);
     let clock = |secs| hot.bridge().clock.advance_secs(secs);
 
-    // The oldest extent of all is pinned: its job never runs.
     let pinned = hot.put("pinned").await;
     hot.discard_jobs();
     let cipher = pinned.cipher_size;
@@ -474,13 +415,11 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
         clock(60);
         xs.push(hot.released(key).await);
     }
-    // The two oldest are read two hours later: they become the newest.
     clock(7200);
     hot.get_ok("k0").await;
     hot.get_ok("k1").await;
     assert_eq!(hot.num(&xs[0], "last_read_at"), Some(hot.rig.now().0));
 
-    // A recovery manifest shares the safety store. Eviction must not see it.
     let manifest = BlobMeta {
         bucket: &hot.bucket.id,
         extent: &pinned.id,
@@ -495,8 +434,6 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
             .unwrap();
     }
 
-    // Six evictable extents against a cap of five: two must go to get
-    // under the low watermark of four and a half.
     assert_eq!(hot.evictable().await, 6 * cipher);
     hot.set_cap(5 * cipher);
     let low = low_watermark(5 * cipher);
@@ -512,7 +449,6 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
     assert_eq!(hot.evictable().await, 4 * cipher);
     for x in &xs[2..4] {
         assert_eq!(hot.num(x, "hot_safety_bytes"), Some(0));
-        // Only R2 bytes went: the catalogue still describes the extent.
         assert_eq!(hot.text(x, "safety_state"), "released");
     }
     assert_eq!(hot.rig.count("extents"), extents);
@@ -529,13 +465,11 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
     assert_eq!(status["hot"]["cap_bytes"], 5 * cipher);
     assert_eq!(status["hot"]["low_watermark_bytes"], low);
 
-    // Under the cap again: the next run sends nothing.
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(!report.evict_enqueued);
     assert_eq!(runs, 0);
     assert_eq!(hot.evictable().await, 4 * cipher);
 
-    // The evicted objects are still there for a reader.
     hot.get_ok("k2").await;
     hot.get_ok("k4").await;
 }
@@ -549,21 +483,16 @@ async fn nothing_is_evicted_at_or_under_the_cap() {
         xs.push(hot.released(key).await);
     }
     let cipher = xs[0].cipher_size;
-    // Exactly at the cap is not over it.
     hot.set_cap(3 * cipher);
 
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(!report.evict_enqueued);
     assert_eq!(runs, 0);
-    // An eviction job that arrives anyway (a duplicate, a late one) finds
-    // nothing to do.
     hot.run(&EVICT).await;
     assert!(xs.iter().all(|x| hot.has_safety(x)));
     assert_eq!(hot.evictable().await, 3 * cipher);
     assert!(hot.bridge().jobs.inner.take().is_empty());
 
-    // A drain that is already under way does not total the tier again:
-    // it evicts what the step before it left, oldest first, and stops.
     hot.set_cap(100 * cipher);
     hot.run_resumed(1).await;
     let kept: Vec<bool> = xs.iter().map(|x| hot.has_safety(x)).collect();
@@ -572,9 +501,6 @@ async fn nothing_is_evicted_at_or_under_the_cap() {
     assert!(hot.sent_evictions().is_empty());
 }
 
-/// A queue may deliver a job twice. The second delivery of a later step
-/// carries a stale amount to evict; it must not act on it, or it would
-/// start a whole drain of its own.
 #[tokio::test(flavor = "current_thread")]
 async fn a_step_delivered_twice_evicts_once() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -590,13 +516,11 @@ async fn a_step_delivered_twice_evicts_once() {
     let batch = u64::from(EVICT_BATCH);
     let left = |hot: &Hot| xs.iter().filter(|x| hot.has_safety(x)).count() as u64;
 
-    // A step that was never recorded does nothing at all.
     let step = resume((batch + 2) * cipher);
     hot.run(&step).await;
     assert_eq!(left(&hot), n as u64);
     assert!(hot.sent_evictions().is_empty());
 
-    // Recorded, it evicts one batch and hands on the rest.
     let catalog = &hot.bridge().catalog;
     catalog.hot_drain_set((batch + 2) * cipher).await.unwrap();
     hot.run(&step).await;
@@ -604,7 +528,6 @@ async fn a_step_delivered_twice_evicts_once() {
     let next = hot.sent_evictions();
     assert_eq!(next, [resume(2 * cipher)]);
 
-    // Delivered again, before or after the step it sent: nothing.
     hot.run(&step).await;
     assert_eq!(left(&hot), n as u64 - batch);
     hot.run(&next[0]).await;
@@ -619,13 +542,10 @@ async fn a_step_delivered_twice_evicts_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
-    // Cap zero: anything evictable would go at once.
     let hot = hot_with(|cfg| cfg.safety_min_age_secs = WEEK_SECS).await;
 
-    // Never posted, so not verified anywhere.
     let unverified = hot.put("unverified").await;
     hot.discard_jobs();
-    // Posted and verified, but younger than the minimum age.
     let young = hot.put("young").await;
     hot.pump_until_held().await;
     assert_eq!(hot.text(&young, "safety_state"), "held");
@@ -645,8 +565,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
     hot.run_resumed(10 * cipher).await;
     untouched(&hot);
 
-    // Even with a byte count that claims otherwise, in either pinned
-    // state, the catalogue neither lists nor grants a pinned safety copy.
     for state in ["held", "releasing"] {
         for x in [&unverified, &young] {
             hot.sql(
@@ -669,8 +587,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         hot.run_resumed(10 * cipher).await;
         untouched(&hot);
 
-        // With a cache fill beside it, the fill is evictable and goes;
-        // the pinned safety copy does not, and stays pinned.
         hot.uncounted_fill(&young).await;
         hot.sql(
             "UPDATE extents SET hot_cache_bytes = cipher_size WHERE id = ?1",
@@ -685,8 +601,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         hot.run(&EVICT).await;
         assert!(!hot.has_cache(&young));
         assert_eq!(hot.num(&young, "hot_cache_bytes"), Some(0));
-        // The forged safety count of a pinned extent is not the job's to
-        // clear, and is never summed.
         assert_eq!(hot.num(&young, "hot_safety_bytes"), Some(cipher as i64));
         assert_eq!(hot.evictable().await, 0);
         untouched(&hot);
@@ -699,10 +613,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         );
     }
 
-    // A week later the verified one is released, after a fresh read-back,
-    // and only then can it go. The unverified one stays.
-    // (The release's own wake-up went with the jobs dropped above, so
-    // the dispatcher sends it once its mark has aged.)
     hot.bridge()
         .clock
         .advance_secs(WEEK_SECS + velmora_bridge::jobs::RESEND_SECS);
@@ -772,7 +682,6 @@ fn adaptive_wiring_does_not_change_eviction_candidates_fences_or_watermark() {
             "\n}\n",
             "c85022163c692ed8e95707f86c4246d8247f0f791149ac1037d2462e39452d79",
         ),
-        // The dialect port moved the unchanged fence SQL out of these bodies.
         (
             sql,
             "const BEGIN_EVICT_PINNED: &str =",
@@ -1222,8 +1131,6 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
         )
         .await
         .unwrap();
-    // The first decision observes a 96% hit rate, between the floor and
-    // shrink margin. Stop its hold before the batch reaches SQLite.
     cat.sql.stall_batch_key.set(Some("hot_ctl_at"));
     let mut old = pin!(bridge.dispatch());
     tokio::time::timeout(
@@ -1244,8 +1151,6 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
         vec![Some(-1)]
     );
 
-    // The next tick sees the new eligible misses and grows. Its decision
-    // commits first even though both ticks loaded the same state version.
     cat.sql
         .inner
         .fixture_exec(
@@ -1282,8 +1187,6 @@ async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nn
     let x = hot.released("p3-roundtrip").await;
     hot.get_ok("p3-roundtrip").await;
     let pinned = hot.put("p3-pinned").await;
-    // Fake the tier's occupancy, not the payload. The original bytes and
-    // the subsequent cold fill still go through the in-process NNTP server.
     hot.sql(
         "UPDATE extents SET hot_safety_bytes = 12884901888 WHERE id = ?1",
         &x,
@@ -1336,7 +1239,6 @@ async fn an_evicted_extent_is_read_cold_and_the_cache_refill_is_evictable() {
     assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
 
-    // The GET goes to Usenet, returns the right bytes and refills the cache.
     hot.bridge().clock.advance_secs(120);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("cold").await;
@@ -1346,11 +1248,9 @@ async fn an_evicted_extent_is_read_cold_and_the_cache_refill_is_evictable() {
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.evictable().await, cipher);
-    // The refill serves the next read.
     hot.get_ok("cold").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 1);
 
-    // The refill is evictable at once, and the cycle repeats.
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
@@ -1368,7 +1268,6 @@ async fn hot_shape_counts_only_evictable_bytes_and_separates_never_read() {
     let never_read = hot.released("never-read").await;
     let pinned = hot.put("hold").await;
     assert!(hot.has_safety(&pinned));
-    // Even a stale safety count must not include a held copy in the shape.
     hot.sql(
         "UPDATE extents SET hot_safety_bytes = cipher_size WHERE id = ?1",
         &pinned,
@@ -1387,9 +1286,6 @@ async fn hot_shape_counts_only_evictable_bytes_and_separates_never_read() {
     );
 }
 
-/// Count meta-row writes on either backend. SQLite uses its committed-write
-/// meter. The PostgreSQL fixture's row trigger advances a sequence, so a
-/// subsequent rollback cannot hide that a statement wrote a row.
 struct MetaWrites<'a>(&'a TestSql);
 
 impl<'a> MetaWrites<'a> {
@@ -1451,7 +1347,6 @@ async fn meta_write_meter_preserves_postgres_rollback_counts() {
         .await
         .unwrap()
         .is_empty());
-    // The shared SQLite meter intentionally discards rolled-back writes.
     let expected = u64::from(db.dialect() == Dialect::Postgres);
     assert_eq!(writes.count().await, expected, "rollback write count");
 }
@@ -1481,7 +1376,6 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
 
     hot.bridge().evict_batch(0).await.unwrap();
     let before = writes.count().await;
-    // Internal cold fetch uses the same cache fill, but is not a customer GET.
     assert!(matches!(
         hot.bridge().fetch_cold(&x).await.unwrap(),
         velmora_bridge::fetch::ColdFetch::Filled(_)
@@ -1584,7 +1478,6 @@ async fn stalled_ghost_write(time_out: bool) {
         assert_eq!(hot.bridge().nntp.live(), 0);
     } else {
         cat.sql.selected_exec.release();
-        // A caller can abandon the body as soon as its first piece has arrived.
         assert_eq!(handle.await.status, 200);
         assert_eq!(
             cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
@@ -1629,7 +1522,6 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
                 .await
         }
     };
-    // Merely building the response (including opening its first piece) is not a read.
     drop(get("warm").await);
     assert!(tasks.borrow().is_empty());
     Resp::collect(get("warm").await).await.expect(200);
@@ -1651,7 +1543,6 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
     );
 }
 
-/// One job handles a bounded number of extents and hands the rest on.
 #[tokio::test(flavor = "current_thread")]
 async fn a_large_drain_runs_in_bounded_steps() {
     let hot = hot().await;
@@ -1659,7 +1550,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     let mut xs = Vec::new();
     for i in 0..n {
         let x = hot.put(&format!("bulk-{i:03}")).await;
-        // The release itself is tested above.
         hot.mark_released(&x);
         xs.push(x);
     }
@@ -1671,8 +1561,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     let left = xs.iter().filter(|x| hot.has_safety(x)).count();
     assert_eq!(left, 10);
     assert_eq!(hot.evictable().await, 10 * cipher);
-    // The step hands on what is left to evict, so the next one does not
-    // have to total the tier: it runs even when the total cannot be had.
     let sent = hot.sent_evictions();
     assert_eq!(sent, [resume(10 * cipher)]);
     hot.bridge()
@@ -1692,10 +1580,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     assert_eq!(hot.rig.count("extents"), n as i64);
 }
 
-// ---------------------------------------------------------------------------
-// Races
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn two_eviction_jobs_cannot_both_take_an_extent() {
     let hot = hot().await;
@@ -1703,21 +1587,16 @@ async fn two_eviction_jobs_cannot_both_take_an_extent() {
     let cipher = x.cipher_size;
     let catalog = &hot.bridge().catalog;
 
-    // Both jobs list the extent; only one may begin.
     let listed = catalog.evict_candidates(10).await.unwrap();
     assert_eq!(listed, [hot.as_candidate(&x, cipher)]);
     assert!(catalog.begin_evict(&listed[0]).await.unwrap());
     assert!(!catalog.begin_evict(&listed[0]).await.unwrap());
 
-    // The loser stops without deleting. A job that crashed after its
-    // begin leaves the extent listed and counted, so a later job takes it.
     assert_eq!(hot.evictable().await, cipher);
     let again = catalog.evict_candidates(10).await.unwrap();
     assert_eq!(again[0].seq, listed[0].seq + 1);
 
     assert!(catalog.finish_evict(&listed[0]).await.unwrap());
-    // Finishing twice, or beginning again from the old listing, changes
-    // nothing: the count cannot go below zero.
     assert!(!catalog.finish_evict(&listed[0]).await.unwrap());
     assert!(!catalog.begin_evict(&listed[0]).await.unwrap());
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
@@ -1738,8 +1617,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
         stage,
     };
 
-    // Before every step of the pipeline an eviction job runs, and an
-    // eviction that believes the extent is evictable asks to begin.
     let attempt = || hot.grants_safety(&x);
     hot.discard_jobs();
     for stage in [OutboxStage::Post, OutboxStage::Verify] {
@@ -1753,7 +1630,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     hot.run(&EVICT).await;
     assert!(!attempt().await);
 
-    // The release has decided but not finished.
     hot.sql(
         "UPDATE extents SET safety_state = 'releasing' WHERE id = ?1",
         &x,
@@ -1763,12 +1639,8 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     assert!(hot.has_safety(&x));
     hot.sql("UPDATE extents SET safety_state = 'held' WHERE id = ?1", &x);
 
-    // A listing taken before the release is stale after it, whatever it
-    // claimed about the extent.
     let stale = hot.as_candidate(&x, cipher);
     hot.discard_jobs();
-    // After the instant of verify's checks, so the release job's own
-    // `STAT` answers are on record beside them.
     hot.bridge().clock.advance_secs(1);
     hot.run(&job(OutboxStage::Release)).await;
     assert_eq!(hot.text(&x, "safety_state"), "released");
@@ -1782,7 +1654,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     }
     assert!(hot.has_safety(&x));
 
-    // Released and listed afresh, it goes.
     hot.run(&EVICT).await;
     assert!(!hot.has_safety(&x));
     hot.get_ok("racing").await;
@@ -1802,26 +1673,18 @@ async fn a_cache_fill_during_an_eviction_stays_counted() {
         .delete(&x.id.safety_key())
         .await
         .unwrap();
-    // A reader misses, reads from Usenet and fills the cache before the
-    // eviction finishes.
     hot.get_ok("refilled").await;
     assert!(hot.has_cache(&x));
 
-    // The eviction must not zero the count of a copy that exists.
     assert!(!catalog.finish_evict(&listed[0]).await.unwrap());
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
     assert!(hot.evictable().await >= cipher);
 
-    // The next eviction takes what is left and the count is exact again.
     hot.run(&EVICT).await;
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
 }
-
-// ---------------------------------------------------------------------------
-// Last read
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn last_read_is_written_at_most_once_an_hour() {
@@ -1831,7 +1694,6 @@ async fn last_read_is_written_at_most_once_an_hour() {
     let stamp = |hot: &Hot| hot.num(&x, "last_read_at").unwrap();
     let minutes = |n: u32| clock.advance_secs(n * 60);
 
-    // The release starts the stamp at the upload time.
     let uploaded = x.created_at.0;
     assert_eq!(stamp(&hot), uploaded);
     clock.set(UnixMs(uploaded));
@@ -1861,8 +1723,6 @@ async fn last_read_is_written_at_most_once_an_hour() {
     hot.get_ok("read").await;
     assert_eq!(stamp(&hot), first + READ_STAMP_MS);
 
-    // The catalogue holds the gap on its own, for a second isolate that
-    // has not seen the stamp: it answers with the stamp it keeps.
     let catalog = &hot.bridge().catalog;
     let now = hot.rig.now().plus_secs(1800);
     let kept = catalog
@@ -1877,10 +1737,6 @@ async fn last_read_is_written_at_most_once_an_hour() {
     assert_eq!(stamp(&hot), later.0);
 }
 
-// ---------------------------------------------------------------------------
-// Other deletes keep the count right
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn garbage_collection_and_admin_evict_end_the_count() {
     let hot = hot_with(|cfg| {
@@ -1890,7 +1746,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     .await;
     let token = hot.bridge().cfg.admin_token.expose().to_string();
 
-    // Admin evict deletes both copies of a released extent.
     let a = hot.released("admin").await;
     assert_eq!(hot.evictable().await, a.cipher_size);
     let resp = hot
@@ -1906,8 +1761,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert!(!hot.has_safety(&a));
     assert_eq!(hot.evictable().await, 0);
 
-    // A cold read that fills the cache while an admin evict is between
-    // its deletes and its bookkeeping stays counted.
     let catalog = &hot.bridge().catalog;
     let seq = catalog.hot_seq(&a.id).await.unwrap();
     hot.get_ok("admin").await;
@@ -1920,7 +1773,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert!(!catalog.hot_forget(&a.id, seq, false, true).await.unwrap());
     assert_eq!(hot.evictable().await, 0);
 
-    // A deleted object's copies leave through garbage collection.
     let b = hot.released("deleted").await;
     assert_eq!(hot.evictable().await, b.cipher_size);
     hot.rig
@@ -1942,19 +1794,10 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert_eq!(hot.stats().await, HotStats::default());
 }
 
-// ---------------------------------------------------------------------------
-// Cost
-// ---------------------------------------------------------------------------
-
-/// The statements the dispatcher and the eviction job run every time are
-/// answered from a partial covering index: no table scan, no sort. Held
-/// on the schema as it is and as it will be once the next release has
-/// dropped the indexes that `extents_safety` replaces; until then the
-/// pinned total may be read from the older, narrower one.
 #[tokio::test(flavor = "current_thread")]
 async fn periodic_statements_read_only_their_index() {
     if velmora_bridge::testkit::TestSql::postgres_selected() {
-        return; // sqlite_only: asserts SQLite EXPLAIN QUERY PLAN before and after an index migration.
+        return;
     }
     let hot = hot().await;
     let plans = || -> Vec<(&str, &str, String)> {
@@ -1992,15 +1835,8 @@ async fn periodic_statements_read_only_their_index() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cache fills and their count
-// ---------------------------------------------------------------------------
-
 const COUNT_FILL: &str = "SET hot_cache_bytes = cipher_size, last_read_at";
 
-/// A fill is counted before it is written and again after. Whichever of
-/// the two counts is lost, no cache blob is left that the catalogue does
-/// not count.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cache_fill_is_never_written_uncounted() {
     let hot = hot().await;
@@ -2014,7 +1850,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     };
     evict().await;
 
-    // The count before the write fails: nothing is written or served.
     sql.fail_matching.replace(Some((COUNT_FILL, 0)));
     hot.get("filled")
         .await
@@ -2022,9 +1857,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
-    // The write happens and the count after it never runs (the request
-    // was cancelled, or the catalogue failed): the copy is counted. The
-    // store confirmed the write, so the read is served from R2 anyway.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
     hot.get_ok("filled").await;
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
@@ -2032,8 +1864,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
     evict().await;
 
-    // An eviction runs between the first count and the write, and ends
-    // the count. The count after the write restores it.
     let bridge = hot.rig.bridge.clone();
     let cache = &hot.bridge().cache;
     cache.before_put_async.replace(Some(Box::new(move |_| {
@@ -2048,8 +1878,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
     evict().await;
 
-    // The write itself fails after the first count: the count stands for
-    // a copy that does not exist, and the next eviction corrects it.
     hot.bridge().cache.fail_put.set(true);
     hot.get("filled")
         .await
@@ -2062,15 +1890,11 @@ async fn a_cache_fill_is_never_written_uncounted() {
     hot.get_ok("filled").await;
 }
 
-/// A cache blob the catalogue does not count (written before the counts
-/// existed, or by an older Worker) does not stay outside the cap.
 #[tokio::test(flavor = "current_thread")]
 async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     let hot = hot().await;
     let clock = &hot.bridge().clock;
 
-    // Beside a counted safety copy: the eviction deletes both keys,
-    // whatever the counts say.
     let both = hot.released("both").await;
     let cipher = both.cipher_size;
     hot.uncounted_fill(&both).await;
@@ -2079,8 +1903,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&both) && !hot.has_safety(&both));
 
-    // The other way round: a safety copy that is not counted, beside a
-    // counted cache fill. It goes too.
     let stray = hot.released("stray").await;
     hot.uncounted_fill(&stray).await;
     let catalog = &hot.bridge().catalog;
@@ -2095,7 +1917,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&stray) && !hot.has_safety(&stray));
 
-    // Alone, with nothing counted: no eviction lists the extent.
     let alone = hot.released("alone").await;
     hot.uncounted_fill(&alone).await;
     let safety = &hot.bridge().safety;
@@ -2108,9 +1929,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     hot.run(&EVICT).await;
     assert!(hot.has_cache(&alone));
 
-    // With nothing counted, a read goes to Usenet without probing R2.
-    // Its verified fill rewrites the blob and counts it, before and after
-    // the write, with the read stamp.
     let seq = hot.num(&alone, "evict_seq").unwrap();
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
@@ -2118,10 +1936,8 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert!(hot.bridge().nntp.connects() > connects);
     assert_eq!(hot.num(&alone, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&alone, "last_read_at"), Some(hot.rig.now().0));
-    // A listing from before does not survive the new count.
     assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
     assert_eq!(hot.evictable().await, cipher);
-    // A read from an already counted fill is a stamp and nothing more.
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
@@ -2132,16 +1948,12 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert!(!hot.has_cache(&alone));
     assert_eq!(hot.evictable().await, 0);
 
-    // A read served from the safety copy counts no cache fill.
     let warm = hot.released("warm").await;
     clock.advance_ms(READ_STAMP_MS);
     hot.get_ok("warm").await;
     assert_eq!(hot.num(&warm, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.num(&warm, "hot_cache_bytes"), Some(0));
 
-    // An uncounted fill is counted by the first isolate that reads from
-    // it, even when the stamp is fresh (as it is right after the fill's
-    // own first count).
     hot.uncounted_fill(&warm).await;
     let catalog = &hot.bridge().catalog;
     let now = hot.rig.now().plus_secs(60);
@@ -2154,11 +1966,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.evictable().await, 2 * cipher);
 }
 
-// ---------------------------------------------------------------------------
-// The job when things go wrong
-// ---------------------------------------------------------------------------
-
-/// Three released extents, oldest first.
 async fn three(hot: &Hot) -> Vec<ExtentRow> {
     let mut xs = Vec::new();
     for key in ["e0", "e1", "e2"] {
@@ -2178,15 +1985,12 @@ async fn a_failed_delete_is_retried_and_does_not_hold_up_the_rest() {
     safety.fail_delete.replace(Some(xs[0].id.safety_key()));
     let outcome = hot.bridge().run_job(&EVICT).await;
     assert!(matches!(outcome, JobOutcome::Retry { .. }), "{outcome:?}");
-    // The extent whose delete failed is intact and still counted; the
-    // ones behind it went.
     assert!(hot.has_safety(&xs[0]));
     assert_eq!(hot.num(&xs[0], "hot_safety_bytes"), Some(cipher as i64));
     assert!(!hot.has_safety(&xs[1]) && !hot.has_safety(&xs[2]));
     assert_eq!(hot.evictable().await, cipher);
     assert!(hot.sent_evictions().is_empty());
 
-    // The retry finishes the job.
     safety.fail_delete.replace(None);
     hot.run(&EVICT).await;
     assert!(!hot.has_safety(&xs[0]));
@@ -2196,9 +2000,6 @@ async fn a_failed_delete_is_retried_and_does_not_hold_up_the_rest() {
     }
 }
 
-/// A read refills the extent between the job's deletes and its
-/// bookkeeping. The job no longer knows how much is left to evict, so it
-/// stops: it evicts nothing more and hands nothing on.
 #[tokio::test(flavor = "current_thread")]
 async fn a_drain_stops_when_an_extent_changes_under_it() {
     let hot = hot().await;
@@ -2224,14 +2025,11 @@ async fn a_drain_stops_when_an_extent_changes_under_it() {
     hot.uncounted_fill(&xs[0]).await;
     hot.run(&EVICT).await;
 
-    // The fill that raced the eviction is still counted.
     assert_eq!(hot.num(&xs[0], "hot_cache_bytes"), Some(cipher as i64));
     assert!(hot.has_safety(&xs[1]) && hot.has_safety(&xs[2]));
     assert!(hot.sent_evictions().is_empty());
     assert_eq!(hot.evictable().await, 4 * cipher);
 
-    // The count is above what R2 holds until the next drain, which the
-    // dispatcher starts because the tier is still over the cap.
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(report.evict_enqueued);
     assert_eq!(runs, 1);
@@ -2239,8 +2037,6 @@ async fn a_drain_stops_when_an_extent_changes_under_it() {
     assert!(xs.iter().all(|x| !hot.has_safety(x) && !hot.has_cache(x)));
 }
 
-/// Two drains at once, the second one running in full in the middle of
-/// the first: together they evict what one would have, and no more.
 #[tokio::test(flavor = "current_thread")]
 async fn two_drains_at_once_do_not_evict_past_the_low_watermark() {
     let mut hot = hot().await;
@@ -2248,7 +2044,6 @@ async fn two_drains_at_once_do_not_evict_past_the_low_watermark() {
     hot.bridge().clock.advance_secs(60);
     xs.push(hot.released("e3").await);
     let cipher = xs[0].cipher_size;
-    // Four extents against a cap of three: two go.
     hot.set_cap(3 * cipher);
     assert!(low_watermark(3 * cipher) < 3 * cipher);
     assert!(low_watermark(3 * cipher) >= 2 * cipher);
@@ -2293,17 +2088,12 @@ async fn nothing_is_evicted_during_a_restore() {
         assert_eq!(hot.evictable().await, 3 * cipher);
         assert!(hot.sent_evictions().is_empty());
     }
-    // The step was put aside whole: its record is still there.
     assert!(catalog.hot_drain_claim(3 * cipher).await.unwrap());
 
     hot.cfg_mut().maintenance = Maintenance::Off;
     hot.run(&EVICT).await;
     assert_eq!(hot.evictable().await, 0);
 }
-
-// ---------------------------------------------------------------------------
-// The dispatcher's check
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
@@ -2315,11 +2105,7 @@ async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
     let mut hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
     three(&hot).await;
 
-    // The first run checks: under the cap, nothing to do.
     assert_eq!(dispatch(&hot).await, (false, vec![]));
-    // From now the tier is over the cap, but the next check is not due:
-    // the runs in between do not total it (they work even when the total
-    // cannot be had).
     hot.set_cap(0);
     let clock = |secs| hot.bridge().clock.advance_secs(secs);
     let sql = &hot.bridge().catalog.sql;
@@ -2330,16 +2116,12 @@ async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
     }
     sql.fail_matching.replace(None);
 
-    // Half an hour after the last check the next one runs and starts a
-    // drain; the run after that does not check again.
     clock(3);
     assert_eq!(dispatch(&hot).await, (true, vec![EVICT]));
     clock(60);
     assert_eq!(dispatch(&hot).await, (false, vec![]));
 }
 
-/// A hot-tier check that fails is reported and does not stop the rest of
-/// the dispatcher's run; it is due again on the next run.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_check_does_not_abort_the_dispatcher() {
     let hot = hot().await;
@@ -2350,7 +2132,6 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
         stats.last_dispatch_at
     };
 
-    // The total cannot be had.
     hot.bridge().clock.advance_secs(60);
     sql.fail_matching.replace(Some(("SUM(", 0)));
     let report = hot.bridge().dispatch().await.unwrap();
@@ -2359,7 +2140,6 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
     assert_eq!(last_dispatch().await, Some(hot.rig.now()));
     assert!(hot.sent_evictions().is_empty());
 
-    // The queue refuses the eviction job.
     hot.bridge().clock.advance_secs(60);
     hot.bridge().jobs.fail.set(true);
     let report = hot.bridge().dispatch().await.unwrap();
@@ -2367,16 +2147,11 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
     assert!(report.evict_failed && !report.evict_enqueued);
     assert_eq!(last_dispatch().await, Some(hot.rig.now()));
 
-    // Neither failure used up the half hour: the very next run checks.
     hot.bridge().clock.advance_secs(60);
     let report = hot.bridge().dispatch().await.unwrap();
     assert!(!report.evict_failed && report.evict_enqueued);
     assert_eq!(hot.sent_evictions(), [EVICT]);
 }
-
-// ---------------------------------------------------------------------------
-// Garbage collection racing a fill
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
@@ -2390,7 +2165,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     let bridge = hot.bridge();
     let catalog = &bridge.catalog;
 
-    // The extent has a counted cache fill, and its object is deleted.
     hot.uncounted_fill(&x).await;
     catalog
         .record_cache_fill(&x.id, hot.rig.now())
@@ -2408,14 +2182,11 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     let row = row.expect("a cache delete is due");
     assert_eq!(row.extent_id, x.id);
 
-    // Collection stops counting the fill before it deletes the blob.
     let step = catalog.gc_begin(row, now).await.unwrap();
     assert!(matches!(step, GcStep::DeleteBlob { .. }), "{step:?}");
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
     assert!(hot.has_cache(&x));
 
-    // A reader that still held the object fills the cache right then,
-    // on either side of the delete: its copy is counted.
     let seq = hot.num(&x, "evict_seq");
     catalog.record_cache_fill(&x.id, now).await.unwrap();
     assert_ne!(hot.num(&x, "evict_seq"), seq);
@@ -2425,8 +2196,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
 
-    // The rest of the collection ends the safety copy's count and leaves
-    // the cache count to the eviction job, which takes the stray fill.
     hot.run(&Job::Gc { v: JOB_VERSION }).await;
     assert!(!hot.has_safety(&x));
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
@@ -2436,10 +2205,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.stats().await, HotStats::default());
 }
-
-// ---------------------------------------------------------------------------
-// The fence
-// ---------------------------------------------------------------------------
 
 fn sets_safety_state(clause: &str) -> bool {
     clause.match_indices("safety_state").any(|(at, column)| {
@@ -2468,10 +2233,6 @@ fn safety_state_scanner_recognizes_assignment_with_or_without_whitespace() {
     ));
 }
 
-/// Every statement that sets an extent's `safety_state` must bump
-/// `evict_seq` in the same statement. Without that, an eviction that
-/// listed an extent as released could begin after the extent went back
-/// to `held` or `releasing` and delete a pinned copy.
 #[test]
 fn every_safety_state_change_bumps_the_fence() {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -2492,7 +2253,6 @@ fn every_safety_state_change_bumps_the_fence() {
     let mut checked = 0;
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        // Line continuations and layout must not hide a clause.
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let flat = flat.replace("\\ ", "").replace("\", \"", "");
         for (at, _) in flat.match_indices("UPDATE extents") {
@@ -2508,19 +2268,14 @@ fn every_safety_state_change_bumps_the_fence() {
                 file.display()
             );
         }
-        // Extents are created pinned, never as evictable.
         for (at, _) in flat.match_indices("INSERT INTO extents") {
             let rest = &flat[at..(at + 900).min(flat.len())];
             assert!(!rest.contains("'released'"), "{}", file.display());
         }
     }
-    // The release (begin and finish), the generic state change and
-    // garbage collection.
     assert!(checked >= 4, "only {checked} statements found");
 }
 
-/// The same, observed: after any state change, a listing taken before it
-/// is refused, in particular one taken while the extent was evictable.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listing_does_not_survive_a_state_change() {
     use SafetyState::*;
@@ -2548,19 +2303,12 @@ async fn a_listing_does_not_survive_a_state_change() {
     }
     assert!(hot.has_safety(&x));
 
-    // Back in `held`, the copy is pinned whatever was counted before.
     assert_eq!(hot.evictable().await, 0);
     hot.run(&EVICT).await;
     hot.run_resumed(cipher).await;
     assert!(hot.has_safety(&x));
 }
 
-// ---------------------------------------------------------------------------
-// Migration
-// ---------------------------------------------------------------------------
-
-/// The migration runs on a catalogue that already has extents, and leaves
-/// them as they are in R2: held copies pinned, nothing evictable.
 #[tokio::test(flavor = "current_thread")]
 async fn the_migration_applies_to_a_catalogue_with_extents() {
     use velmora_bridge::testkit::*;
@@ -2588,8 +2336,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
         }
     });
     db.apply(MIGRATION_0004).unwrap();
-    // The usage counters arrive unarmed: the figures below are still read
-    // from the tables.
     db.apply(MIGRATION_0020).unwrap();
 
     let new_columns: Vec<(i64, i64, Option<i64>, i64)> = db.with_conn(|c| {
@@ -2616,7 +2362,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
     );
     assert!(catalog.evict_candidates(10).await.unwrap().is_empty());
 
-    // An old extent takes part from its first cache fill on.
     let old = ExtentId::new("x_2".to_string());
     catalog.record_cache_fill(&old, UnixMs(9000)).await.unwrap();
     let listed = catalog.evict_candidates(10).await.unwrap();
@@ -2627,8 +2372,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
     assert_eq!(catalog.evictable_bytes().await.unwrap(), 0);
 }
 
-/// Admin evict of a held extent changes its state, which bumps the
-/// fence; the counts of what it deleted must end all the same.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_evict_of_a_held_extent_ends_its_counts() {
     let hot = hot_with(|cfg| {
@@ -2636,7 +2379,6 @@ async fn admin_evict_of_a_held_extent_ends_its_counts() {
         cfg.hot_cap_bytes = u64::MAX / 4;
     })
     .await;
-    // Posted and verified, but too young to release.
     let x = hot.put("young").await;
     hot.pump_until_held().await;
     assert_eq!(hot.text(&x, "safety_state"), "held");
@@ -2666,9 +2408,6 @@ async fn admin_evict_of_a_held_extent_ends_its_counts() {
     hot.get_ok("young").await;
 }
 
-/// A job that lists a pinned extent as not pinned is refused even when
-/// it claims the cache fill alone: granted, it would go on to delete the
-/// safety copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_extent_is_never_granted_as_unpinned() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -2686,7 +2425,6 @@ async fn a_pinned_extent_is_never_granted_as_unpinned() {
     let seq = hot.num(&x, "evict_seq");
     assert!(!catalog.begin_evict(&wrong).await.unwrap());
     assert_eq!(hot.num(&x, "evict_seq"), seq);
-    // Listed truthfully, the cache fill alone is granted.
     let right = hot.as_candidate(&x, 0);
     assert!(right.pinned);
     assert!(catalog.begin_evict(&right).await.unwrap());
@@ -2700,8 +2438,6 @@ async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_rerea
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
 
-    // Last read outside the window: Usenet serves the verified bytes and
-    // nothing is written to R2, but the read is stamped.
     hot.bridge().clock.advance_secs(
         u32::try_from(velmora_bridge::config::COLD_FILL_REREAD_MS / 1000).unwrap() + 60,
     );
@@ -2713,14 +2449,12 @@ async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_rerea
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.evictable().await, 0);
 
-    // A read within the window fills the cache as before.
     hot.bridge().clock.advance_secs(120);
     hot.get_ok("once").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 2);
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.evictable().await, cipher);
-    // And the cached copy serves the next one.
     hot.get_ok("once").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 2);
 }
@@ -2760,9 +2494,6 @@ async fn a_small_cold_extent_needs_a_real_read_before_promotion() {
     assert_eq!(hot.bridge().nntp.connects(), connects + 2);
 }
 
-/// Under `COLD_FILL=reread`, a released extent last read long ago is read
-/// cold while the catalogue statement matching `stalled` hangs. The GET
-/// must not wait on it past the admission wait.
 async fn stalled_admission(stalled: &'static str, exec: bool) -> (Hot, ExtentRow) {
     use std::time::Duration;
     use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
@@ -2858,7 +2589,6 @@ async fn a_stalled_admission_lookup_fills_as_before() {
 async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
     let hot = hot_with(|cfg| cfg.cold_fill = ColdFill::Reread).await;
-    // Several 64 KiB chunks in one extent.
     let body: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
     hot.rig
         .put(&hot.signer, BUCKET, "slice", &body)
@@ -2874,7 +2604,6 @@ async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     hot.bridge()
         .clock
         .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
-    // Starts in the second chunk and ends in the third.
     let (from, to) = (70_001usize, 150_000usize);
     let resp = hot
         .rig
@@ -2893,8 +2622,6 @@ async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     assert!(!hot.has_cache(x) && !hot.has_safety(x));
 }
 
-/// A Usenet read served without a fill is a miss to the controller, not
-/// an R2 hit: it records its ghost and queues no hit flush.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     use std::cell::RefCell;
@@ -2936,7 +2663,6 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     assert!(resp.body == Hot::body("miss"));
     assert!(!hot.has_cache(&x));
     assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
-    // The miss is recorded by reuse age, as before a fill.
     assert_eq!(
         hot.bridge()
             .catalog

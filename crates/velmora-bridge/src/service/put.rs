@@ -1,28 +1,3 @@
-//! PutObject: one request body sealed as one extent, or, above
-//! `max_extent_bytes`, as slices that are each an extent.
-//!
-//! Order: authenticate from headers, refuse what the slice cannot honour,
-//! check the declared length, charge the byte budget, then read. The body
-//! is acknowledged only after the safety copy is stored and the catalogue
-//! batch that publishes the generation has committed.
-//!
-//! A body of at most one extent is sealed and handed to the safety store
-//! while it arrives (`store_streamed`), so only a window of it is in
-//! memory. Its final sealed chunk is withheld until the validator
-//! accepted the whole body: a refused body never becomes a whole blob.
-//! The digests in the catalogue are the validator's, of the plaintext,
-//! and the sealer's, of the ciphertext, and the store's own account of
-//! what it holds is compared with the sealer's before a row names the
-//! blob.
-//!
-//! A sliced body is stored while it arrives, so its slices exist before
-//! the body is known to be valid. Each has a `write_intents` row from
-//! before its blob is stored, nothing is published before the validator
-//! accepted the whole body, and the batch that publishes deletes the
-//! rows. A request that fails or dies leaves rows that name every blob
-//! it wrote, for the sweep ([`crate::intents`]). This handler never
-//! deletes a slice.
-
 use std::rc::Rc;
 
 use velmora::rng::{FillRandom, SystemRng};
@@ -50,12 +25,8 @@ use crate::types::{
     GenerationState, Precondition, S3Request, S3Response, SafetyState, WriteId,
 };
 
-/// How often a PUT is published before it answers `SlowDown`: once
-/// under the id it minted, then under ids minted after whatever was
-/// newer on the key.
 const COMMIT_ATTEMPTS: u32 = 4;
 
-/// Key mode of a per-extent random file key.
 const KEY_MODE_RANDOM: u8 = 1;
 
 fn hex(bytes: &[u8]) -> String {
@@ -86,24 +57,17 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
 ) -> Result<S3Response, S3Response> {
     let authed = authenticate_write_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
-    // `If-None-Match: *` or `If-Match`, held to by the batch that
-    // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
-    // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
         return super::copy::copy_object(bridge, &authed, declared, req.body, condition, observed)
             .await;
     }
-    // A condition that does not hold now is answered before the body is
-    // read. One that holds now proves nothing yet: it is judged again
-    // where the write is published.
     if let Some(condition) = &condition {
         check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
     }
     let metadata = UploadMetadata::from_headers(&authed.headers).map_err(s3_error)?;
-    // For aws-chunked bodies every length below is the decoded one.
     let lengths =
         upload_lengths(&req.headers, bridge.cfg.max_put_bytes).map_err(|e| e.response())?;
     let len = lengths.decoded;
@@ -136,11 +100,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     )
     .map_err(|e| local_error(observed, &e))?;
 
-    // Nothing of the body is read before this charge is held. The body
-    // is sealed and stored while it arrives: the safety copy is whole
-    // only if the validator accepted the body, and it is durable before
-    // the catalogue names it. If the commit below fails, the blob is an
-    // unreferenced orphan, never a catalogue row without bytes.
     let charge = bridge
         .budget
         .charge_stream(len)
@@ -165,7 +124,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         UploadReadError::Ingress(e) => e.response(),
         UploadReadError::Proto(e) => s3_error(e),
     })?;
-    // Nothing of the body is held any more.
     drop(charge);
 
     let now = bridge.clock.now();
@@ -215,9 +173,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         retired_at: None,
     };
 
-    // The recovery record is durable before the catalogue batch: an
-    // acknowledged PUT can be replayed into a restored catalogue. If this
-    // write fails, nothing is published.
     let mut commit = CommitGeneration {
         generation,
         extents: vec![extent],
@@ -225,11 +180,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     };
     let mut attempts = 0;
     let (generation_id, version) = loop {
-        // A conditional PUT that lost the key to another write, or to a
-        // delete, ends here with `412` or `404`: before a record exists
-        // under this id, and after the record of an earlier attempt was
-        // removed. The safety copy stays behind unreferenced, as it does
-        // for any PUT that is not published.
         hold_precondition(
             bridge,
             &bucket.id,
@@ -267,13 +217,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
                 return Err(s3_error(ErrorCode::SlowDown));
             }
         };
-        // The key already carries a newer id: a commit that landed after
-        // this id was minted, or one minted by a clock ahead of this
-        // one. Publishing under the older id would let a replay of the
-        // records put the other one on top. Or the condition of the PUT
-        // no longer held. Nothing was published, so the record goes, and
-        // the PUT is tried again under an id that sorts after everything
-        // on the key; its condition is judged again first.
         discard_before_retry(
             bridge,
             &commit.generation,
@@ -282,8 +225,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             observed,
         )
         .await?;
-        // Refused as well when a replay started after this request
-        // passed the gate.
         restore_gate_observed(bridge, observed).await?;
         attempts += 1;
         if attempts == COMMIT_ATTEMPTS {
@@ -328,7 +269,6 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     Ok(response)
 }
 
-/// A body above one extent, after authentication and the length check.
 struct SlicedUpload<'a> {
     bucket: &'a Bucket,
     key: &'a str,
@@ -338,9 +278,6 @@ struct SlicedUpload<'a> {
     condition: Option<Precondition>,
 }
 
-/// The request gave up at a point where no recovery record of the write
-/// exists: its rows are marked so that the sweep need not wait for them.
-/// Best effort; rows left `open` are swept after the grace period.
 async fn give_up<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     write: &WriteId,
@@ -367,8 +304,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     let count = usize::try_from(len.div_ceil(slice_bytes))
         .map_err(|_| local_fault(observed, "Overflow"))?;
 
-    // One slice of plaintext and one of ciphertext are held at a time,
-    // whatever the length of the body. Nothing is read before this.
     let charge = bridge
         .budget
         .charge_body(slice_bytes)
@@ -397,11 +332,8 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     )
     .map_err(|e| local_error(observed, &e))?;
 
-    // Every slice has its row before its blob exists: whatever happens
-    // to this request from here on, the catalogue names what it stored.
     match bridge.catalog.open_intents(&write, &ids, started).await {
         Ok(Guard::Applied(())) => {}
-        // A replay started after this request passed the gate.
         Ok(Guard::Lost) => {
             restore_gate_observed(bridge, observed).await?;
             return Err(writes_refused());
@@ -435,9 +367,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             });
         }
     };
-    // The signature of the last chunk, the trailer, the digests and the
-    // length are only known here: until this passes the slices are those
-    // of a body nobody vouched for.
     let (md5, checksum) = match validator.finish_metadata() {
         Ok(metadata) => metadata,
         Err(e) => {
@@ -512,24 +441,16 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     };
     let mut attempts = 0;
     let version = loop {
-        // A write this old stops before it writes a record. The sweep
-        // takes `open` rows only long after this age, so a writer that
-        // passed here still has its rows when it publishes.
         if bridge.clock.now().0.saturating_sub(started.0) > WRITER_MAX_AGE_MS {
             give_up(bridge, &write).await;
             return Err(s3_error(ErrorCode::SlowDown));
         }
-        // The id of the record goes on the rows before the record is
-        // written: a record of this write is always found from them.
         match bridge
             .catalog
             .intents_generation(&write, &commit.generation.id, count)
             .await
         {
             Ok(Guard::Applied(())) => {}
-            // The rows are no longer this request's to publish: the
-            // sweep took them, or a replay began. No record was written
-            // under this id, and none is left of an earlier one.
             Ok(Guard::Lost) => {
                 give_up(bridge, &write).await;
                 restore_gate_observed(bridge, observed).await?;
@@ -542,22 +463,12 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
                 return Err(catalog_error(error));
             }
         }
-        // The stamp is raised with the id on the rows and before the
-        // record exists. A catalogue restored to any point before this
-        // raise is then behind its stamp, and the sweep refuses; one
-        // restored to a later point names the record on its rows, and
-        // the sweep keeps the slices. A raise after the commit alone
-        // would leave the restore into the upload of a write whose raise
-        // failed: rows without an id, and no stamp that says so.
         if let Err(error) = bridge.raise_stamp().await {
             give_up(bridge, &write).await;
             restore_gate_observed(bridge, observed).await?;
             observed.mark_error(Stage::stamp(&error), &error);
             return Err(s3_error(ErrorCode::SlowDown));
         }
-        // A conditional PUT whose condition does not hold ends here. No
-        // record exists: none was written under this id, and the one of
-        // an earlier attempt was removed.
         if let Err(resp) = hold_precondition(
             bridge,
             &bucket.id,
@@ -571,11 +482,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             give_up(bridge, &write).await;
             return Err(resp);
         }
-        // From the record on, a failure without an answer leaves the
-        // rows `open`: the record may exist, and only the sweep's look
-        // at `SAFETY` after the grace period decides what the slices
-        // are. They are marked abandoned only where the record is known
-        // to be gone.
         let record = write_generation(
             &bridge.catalog,
             &bridge.safety,
@@ -604,10 +510,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
                 return Err(s3_error(ErrorCode::SlowDown));
             }
         };
-        // A newer id on the key, a condition that no longer holds, a
-        // replay, or rows the sweep took.
-        // Nothing was published, so the record goes.
-        // The slices are not given up where the record may be left.
         discard_before_retry(
             bridge,
             &commit.generation,
@@ -626,7 +528,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
             return Err(s3_error(ErrorCode::SlowDown));
         }
-        // No record exists here, so a failure below gives the slices up.
         let next = async {
             let newest = bridge
                 .catalog
@@ -654,9 +555,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         }
         commit.generation.id = id;
     };
-    // Once more with the commit confirmed, before the answer: a restore
-    // to a point before this commit is then found as such, and closes
-    // the write gate. A raise that fails does not undo the commit.
     let _ = bridge.raise_stamp().await;
     drop(charge);
 

@@ -1,8 +1,3 @@
-//! Failure semantics of the single-Sync write transport on a real server
-//! (`VELMORA_TEST_PG_URL`), some through a framing proxy that injects the
-//! faults a pooler can cause. Each case names the outcome the caller sees
-//! and what is left in the database.
-
 #![cfg(feature = "testkit-pg")]
 
 mod pg_support;
@@ -67,7 +62,6 @@ async fn a_write_transaction_is_one_request_with_one_sync() {
     assert_eq!(trace.single_syncs, 1);
     assert_eq!(trace.syncs, 1, "one Sync for the whole transaction");
     assert_eq!(trace.queries, 0, "no simple query on the success path");
-    // Prelude (6), four statements, COMMIT: one unnamed Parse each.
     let parses = trace.frontend.iter().filter(|t| **t == b'P').count();
     assert_eq!(parses, 6 + 4 + 1);
     assert_eq!(trace.named_parses, 0);
@@ -78,8 +72,6 @@ async fn a_write_transaction_is_one_request_with_one_sync() {
 async fn a_guard_at_statement_k_is_a_refusal_and_leaves_no_rows() {
     let Some(s) = schema().await else { return };
     let pg = s.pg(Direct(s.config()), WriteTx::SingleSync);
-    // Every position, the last catalogue statement (just before COMMIT)
-    // included.
     for k in 0..=3 {
         let mut stmts = vec![insert(10), insert(11), insert(12)];
         stmts.insert(k, (GUARD, vec![int(0)]));
@@ -87,7 +79,6 @@ async fn a_guard_at_statement_k_is_a_refusal_and_leaves_no_rows() {
         assert!(matches!(r, Err(BridgeError::GuardFailed)), "k={k}: {r:?}");
         assert_eq!(s.count("m").await, 0, "k={k}");
     }
-    // The same guard passing commits everything.
     assert_eq!(
         pg.batch(vec![insert(10), (GUARD, vec![int(1)])])
             .await
@@ -151,8 +142,6 @@ async fn a_deferred_constraint_failure_at_commit_is_statement_failed() {
         let r = pg
             .batch(vec![(dup, vec![int(1)]), (dup, vec![int(1)]), insert(1)])
             .await;
-        // Not "constraint violation": the COMMIT position is unknown, as
-        // a COMMIT failure always was.
         assert!(is(&r, FAILED), "{write_tx:?}: {r:?}");
         assert_eq!(s.count("d").await, 0);
         assert_eq!(s.count("m").await, 0);
@@ -162,8 +151,6 @@ async fn a_deferred_constraint_failure_at_commit_is_statement_failed() {
 #[tokio::test]
 async fn an_error_the_proxy_makes_up_after_forwarding_is_statement_failed() {
     let Some(s) = schema().await else { return };
-    // The proxy forwards the message, swallows the server's replies (it
-    // committed) and answers 08006 with no CommandComplete.
     let (proxy, pg) = proxied(&s, Fault::LostAfterForward).await;
     let r = pg.batch(vec![insert(1)]).await;
     assert!(is(&r, FAILED), "{r:?}");
@@ -181,7 +168,6 @@ async fn a_cut_after_forwarding_is_statement_failed() {
     let (_proxy, pg) = proxied(&s, Fault::CutAfterForward).await;
     let r = pg.batch(vec![insert(1)]).await;
     assert!(is(&r, FAILED), "{r:?}");
-    // Either outcome is possible; wait for the server to settle it.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(s.count("m").await <= 1);
 }
@@ -203,18 +189,13 @@ async fn a_missing_command_complete_is_an_unknown_outcome() {
     let Some(s) = schema().await else { return };
     let (_proxy, pg) = proxied(&s, Fault::DropOneComplete).await;
     let r = pg.batch(vec![insert(1), insert(2)]).await;
-    // The replies no longer match the statements: a protocol error, so the
-    // outcome is unknown, never a refusal.
     assert!(is(&r, FAILED), "{r:?}");
-    // The server committed.
     assert_eq!(s.count("m").await, 2);
 }
 
 #[tokio::test]
 async fn a_commit_without_an_idle_session_is_an_unexpected_shape() {
     let Some(s) = schema().await else { return };
-    // Every reply arrives, COMMIT's included, but the ReadyForQuery says
-    // the session is still in a transaction: not a confirmed commit.
     let (_proxy, pg) = proxied(&s, Fault::StatusInTransaction).await;
     let r = pg.batch(vec![insert(1)]).await;
     assert!(is(&r, "pg: unexpected result shape"), "{r:?}");
@@ -223,8 +204,6 @@ async fn a_commit_without_an_idle_session_is_an_unexpected_shape() {
 #[tokio::test]
 async fn a_reply_the_driver_cannot_parse_after_sending_still_ends_the_transaction() {
     let Some(s) = schema().await else { return };
-    // The request was sent (and here committed); a malformed row in the
-    // reply is an unknown outcome, and the adapter still sends ROLLBACK.
     let (proxy, pg) = proxied(&s, Fault::BadDataRow).await;
     let r = pg
         .query("INSERT INTO m(n) VALUES (?1) RETURNING n", &[int(1)])
@@ -238,22 +217,17 @@ async fn a_reply_the_driver_cannot_parse_after_sending_still_ends_the_transactio
         assert_eq!(trace.rollbacks, 1, "ROLLBACK sent");
         assert_eq!(trace.rollbacks_done, 1, "and answered before the result");
     }
-    // The malformed reply hid a committed write.
     assert_eq!(s.count("m").await, 1);
 }
 
 #[tokio::test]
 async fn a_refusal_without_the_servers_failed_status_is_statement_failed() {
     let Some(s) = schema().await else { return };
-    // A guard refusal is a known rollback only with the server's
-    // ReadyForQuery E after it. Cut before it, or said idle, the write
-    // may have committed: unknown, not a refusal.
     for fault in [Fault::ErrorThenClose, Fault::ErrorThenIdle] {
         let (_proxy, pg) = proxied(&s, fault).await;
         let r = pg.batch(vec![insert(1), (GUARD, vec![int(0)])]).await;
         assert!(is(&r, FAILED), "{fault:?}: {r:?}");
     }
-    // The same refusal through an honest connection.
     let (_proxy, pg) = proxied(&s, Fault::None).await;
     let r = pg.batch(vec![insert(1), (GUARD, vec![int(0)])]).await;
     assert!(matches!(r, Err(BridgeError::GuardFailed)), "{r:?}");
@@ -272,8 +246,6 @@ async fn an_error_in_place_of_commit_is_statement_failed() {
 #[tokio::test]
 async fn the_prelude_settings_hold_and_statement_timeout_is_per_statement() {
     let Some(s) = schema().await else { return };
-    // A session whose default would log bind values on error: the prelude
-    // must override it for the transaction.
     let mut config = s.config();
     let options = config.get_options().unwrap_or_default().to_owned();
     config.options(format!("{options} -c log_parameter_max_length_on_error=-1"));
@@ -318,7 +290,6 @@ async fn w1_is_released_at_the_error_before_rollback() {
     let key = s.lock_key;
     let probe = async {
         held.notified().await;
-        // The failed transaction's ROLLBACK is held at the proxy.
         let row = other
             .query_one("SELECT pg_try_advisory_lock($1::bigint)", &[&key])
             .await
@@ -331,7 +302,6 @@ async fn w1_is_released_at_the_error_before_rollback() {
         release.notify_one();
         acquired
     };
-    // A missing ROLLBACK must fail the test, not hang it.
     let (r, acquired) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(pg.batch(vec![insert(1), ("SELECT 1/0", vec![])]), probe)
     })
@@ -354,8 +324,6 @@ async fn w1_is_released_at_the_error_before_rollback() {
 async fn a_write_without_the_prelude_is_refused_by_the_read_only_default() {
     let Some(s) = schema().await else { return };
     let role = unique("velmora_a1_ro");
-    // A throwaway password, so the role also logs in where the test server
-    // asks for one.
     let password = {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -436,7 +404,6 @@ async fn large_values_round_trip_in_one_request() {
     let Some(s) = schema().await else { return };
     let proxy = Proxy::start(&s.base, Delay::None, Fault::None).await;
     let pg = s.pg(Direct(proxy.config(&s.config())), WriteTx::SingleSync);
-    // A 2 MB placement-sized JSON text and a 2 MB blob.
     let json: String = (0..)
         .map(|i| format!("{{\"p\":{i},\"e\":\"x_{i:08}\"}},"))
         .take_while({
@@ -467,7 +434,6 @@ async fn large_values_round_trip_in_one_request() {
         .unwrap();
     assert_eq!(row.get::<_, String>(0), json);
     assert_eq!(row.get::<_, Vec<u8>>(1), blob);
-    // Five 2 MB blobs (10 MB of binds) are still one request.
     let stmts: Vec<(&'static str, Vec<SqlValue>)> = (10..15)
         .map(|n| {
             (
@@ -482,13 +448,10 @@ async fn large_values_round_trip_in_one_request() {
     {
         let trace = proxy.trace.lock().unwrap();
         assert_eq!((trace.single_syncs, trace.syncs, trace.queries), (2, 2, 0));
-        // The size bound is computed exactly, before anything is sent.
         let expected = single_sync_request_bytes(Some(s.lock_key), &sized).unwrap();
         assert_eq!(trace.last_request_bytes, expected);
     }
     assert_eq!(oversize_fallbacks(), before);
-    // Nine 2 MB blobs (18 MB) are over the bound: the transaction uses the
-    // one-Sync-per-statement transport and still commits.
     let stmts: Vec<(&'static str, Vec<SqlValue>)> = (20..29)
         .map(|n| {
             (
@@ -535,8 +498,6 @@ async fn write_query_rows_keep_their_binary_types() {
             SqlValue::Null,
         ]]
     );
-    // A type the driver's built-in table does not know: no lookup, and the
-    // decoder refuses it as today, after the write committed.
     s.admin
         .batch_execute(&format!("CREATE TYPE {}.mood AS ENUM ('ok')", s.name))
         .await
@@ -553,7 +514,6 @@ async fn write_query_rows_keep_their_binary_types() {
         matches!(&r, Err(BridgeError::Sql(e)) if e == "pg: unexpected result shape"),
         "{r:?}"
     );
-    // exec takes no rows: the same statement succeeds.
     let n = pg
         .exec(
             "INSERT INTO m(n) VALUES (?1) RETURNING 'ok'::mood",
@@ -577,7 +537,6 @@ async fn the_unlocked_negative_control_has_five_prelude_statements() {
     let pg = s
         .pg(Direct(s.config()), WriteTx::SingleSync)
         .without_write_lock_for_test();
-    // A wrong prelude count would be an unexpected result shape.
     assert_eq!(pg.batch(vec![insert(1), insert(2)]).await.unwrap(), [1, 1]);
     assert_eq!(s.count("m").await, 2);
 }

@@ -1,13 +1,7 @@
-//! Pure helpers for the provider-discovery routes: message-id validation,
-//! header selection and redaction. No I/O, so they are unit-tested natively.
-
-/// Headers the `HEAD` route may return. Everything else is dropped.
 pub const SELECTED_HEADERS: [&str; 4] = ["Path", "Xref", "Injection-Info", "NNTP-Posting-Host"];
 
-/// Upper bound on a returned header value or reply line, after redaction.
 pub const MAX_VALUE_CHARS: usize = 512;
 
-/// Placeholder for a redacted token.
 pub const REDACTED: &str = "<redacted>";
 
 /// A message-id safe to splice into one NNTP command line: `<...>`, printable
@@ -22,8 +16,6 @@ pub fn valid_message_id(mid: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
 }
 
-/// Accepts a message-id with or without angle brackets (the engine stores
-/// and takes them bare) and returns the bracketed form if it is valid.
 pub fn normalize_message_id(mid: &str) -> Option<String> {
     let bracketed = if mid.starts_with('<') {
         mid.to_string()
@@ -33,7 +25,6 @@ pub fn normalize_message_id(mid: &str) -> Option<String> {
     valid_message_id(&bracketed).then_some(bracketed)
 }
 
-/// Entry `k` (0-based) of a comma-separated `host:port` list.
 pub fn alt_endpoint(list: &str, k: usize) -> Option<(String, u16)> {
     let entry = list
         .split(',')
@@ -45,10 +36,6 @@ pub fn alt_endpoint(list: &str, k: usize) -> Option<(String, u16)> {
     (!host.is_empty() && !host.contains(char::is_whitespace)).then(|| (host.to_string(), port))
 }
 
-/// Parses a raw header block (dot-unstuffed lines, no terminator) into
-/// `(name, unfolded value)` pairs, keeping only [`SELECTED_HEADERS`]
-/// (matched case-insensitively). Continuation lines are unfolded with one
-/// space.
 pub fn select_headers(lines: &[Vec<u8>]) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = Vec::new();
     for raw in lines {
@@ -75,8 +62,6 @@ pub fn select_headers(lines: &[Vec<u8>]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Length of a dotted-quad IPv4 run (`d{1,3}(.d{1,3}){3}`) starting at
-/// `i`, if one starts there and is not followed by another digit.
 fn ipv4_run_at(b: &[u8], i: usize) -> Option<usize> {
     let mut j = i;
     for part in 0..4 {
@@ -100,8 +85,6 @@ fn ipv4_run_at(b: &[u8], i: usize) -> Option<usize> {
     Some(j - i)
 }
 
-/// Replaces every IPv4 run anywhere in `s` (inside Path diagnostics such as
-/// `.POSTED.203.0.113.9`, in brackets, after `@`, before a full stop).
 fn redact_ipv4_runs(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -110,7 +93,6 @@ fn redact_ipv4_runs(s: &str) -> String {
     while i < b.len() {
         let starts_run = b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_digit());
         if let Some(len) = starts_run.then(|| ipv4_run_at(b, i)).flatten() {
-            // Runs are ASCII, so these are char boundaries.
             out.push_str(&s[copied..i]);
             out.push_str(REDACTED);
             i += len;
@@ -123,8 +105,6 @@ fn redact_ipv4_runs(s: &str) -> String {
     out
 }
 
-/// True for something shaped like an IPv6 address: hex digits and at least
-/// two colons, nothing else (embedded IPv4 tails are caught separately).
 fn looks_like_ipv6(tok: &str) -> bool {
     let t = tok.trim_end_matches('.');
     t.matches(':').count() >= 2
@@ -133,7 +113,6 @@ fn looks_like_ipv6(tok: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
 }
 
-/// Separators that split a value into tokens for IPv6 detection.
 fn is_sep(c: char) -> bool {
     c.is_whitespace()
         || matches!(
@@ -155,7 +134,6 @@ fn is_sep(c: char) -> bool {
         )
 }
 
-/// Replaces every IP-shaped substring with [`REDACTED`].
 pub fn redact_ips(s: &str) -> String {
     let s = redact_ipv4_runs(s);
     let mut out = String::with_capacity(s.len());
@@ -183,10 +161,6 @@ pub fn redact_ips(s: &str) -> String {
     out
 }
 
-/// Replaces each non-empty secret value (ASCII case-insensitively) with its
-/// label in one left-to-right pass over the original string, so a short
-/// value can never match inside a label inserted for another. `values`
-/// should be sorted longest first; at each position the first match wins.
 pub fn redact_values(s: &str, values: &[(String, String)]) -> String {
     let lower = s.to_ascii_lowercase();
     let needles: Vec<(String, &str)> = values
@@ -212,7 +186,6 @@ pub fn redact_values(s: &str, values: &[(String, String)]) -> String {
     out
 }
 
-/// Splits on `;` outside double quotes.
 fn split_params(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
@@ -231,10 +204,6 @@ fn split_params(value: &str) -> Vec<&str> {
     parts
 }
 
-/// `Injection-Info: <server> [comment]; key="value"; ...` keeps only the
-/// injecting server name (first token) and well-formed parameter names;
-/// every parameter value is redacted (they carry posting hosts, account
-/// ids and logging data).
 pub fn redact_injection_info(value: &str) -> String {
     let parts = split_params(value);
     let mut out = parts[0].split_whitespace().next().unwrap_or("").to_string();
@@ -256,10 +225,8 @@ pub fn redact_injection_info(value: &str) -> String {
     out
 }
 
-/// Full redaction for one selected header value.
 pub fn redact_header(name: &str, value: &str, values: &[(String, String)]) -> String {
     let v = match name {
-        // The posting host is the client address or its reverse name.
         "NNTP-Posting-Host" => REDACTED.to_string(),
         "Injection-Info" => redact_injection_info(value),
         _ => value.to_string(),
@@ -267,13 +234,10 @@ pub fn redact_header(name: &str, value: &str, values: &[(String, String)]) -> St
     truncate(&redact_ips(&redact_values(&v, values)))
 }
 
-/// Redaction for a free-text reply line (greeting, capability lines).
 pub fn redact_line(line: &str, values: &[(String, String)]) -> String {
     truncate(&redact_ips(&redact_values(line, values)))
 }
 
-/// The first `n` `!`-separated Path elements: the reading server's own
-/// identity and its nearest peers.
 pub fn path_head(path: &str, n: usize) -> Vec<String> {
     path.split('!')
         .map(str::trim)
@@ -283,7 +247,6 @@ pub fn path_head(path: &str, n: usize) -> Vec<String> {
         .collect()
 }
 
-/// The server name of an `Xref` value (its first token).
 pub fn xref_server(xref: &str) -> Option<String> {
     xref.split_whitespace().next().map(str::to_string)
 }
@@ -318,9 +281,9 @@ mod tests {
         let list = "a.example:563, b.example:443,,c.example:0,d.example";
         assert_eq!(alt_endpoint(list, 0), Some(("a.example".into(), 563)));
         assert_eq!(alt_endpoint(list, 1), Some(("b.example".into(), 443)));
-        assert_eq!(alt_endpoint(list, 2), None); // port 0
-        assert_eq!(alt_endpoint(list, 3), None); // no port
-        assert_eq!(alt_endpoint(list, 4), None); // out of range
+        assert_eq!(alt_endpoint(list, 2), None);
+        assert_eq!(alt_endpoint(list, 3), None);
+        assert_eq!(alt_endpoint(list, 4), None);
     }
 
     #[test]
@@ -382,7 +345,6 @@ mod tests {
             redact_line("200 Welcome ACCT-USER from 192.0.2.1", &values),
             "200 Welcome <user> from <redacted>"
         );
-        // IPv4 anywhere: Path diagnostics, brackets, after @, before a full stop.
         for (input, want) in [
             (
                 "fx1.iad.POSTED.203.0.113.9!x",
@@ -399,7 +361,6 @@ mod tests {
         ] {
             assert_eq!(redact_ips(input), want, "{input}");
         }
-        // Hostnames with digits are not IPs; version strings are not either.
         assert_eq!(redact_ips("news4.example v2.1.3"), "news4.example v2.1.3");
     }
 
@@ -415,7 +376,6 @@ mod tests {
 
     #[test]
     fn value_redaction_is_single_pass() {
-        // A short value must not match inside a label inserted earlier.
         let values = vec![
             (
                 "news.example".to_string(),

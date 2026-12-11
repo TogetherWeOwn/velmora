@@ -37,11 +37,9 @@ runs:
           echo "::error::The commit to tag is not a full SHA."
           exit 1
         fi
-        # GitHub occasionally fails ref writes server-side ("fatal error in commit_refs").
         for attempt in 1 2 3; do
           if { [ -z "$COMMIT" ] || git fetch --quiet "$remote" "$GITHUB_REF"; } &&
             refs="$(git ls-remote "$remote" "refs/tags/$TAG")"; then
-            # A named commit is tagged only when it is on the ref this workflow runs for.
             if [ -n "$COMMIT" ] && ! git merge-base --is-ancestor "$COMMIT" FETCH_HEAD 2>/dev/null; then
               echo "::error::$COMMIT is not on $GITHUB_REF."
               exit 1
@@ -58,7 +56,6 @@ runs:
             else
               git tag -f "$TAG" ${COMMIT:+"$COMMIT"}
             fi
-            # An empty lease means the tag must not exist yet.
             if git push --force-with-lease="refs/tags/$TAG:$old" "$remote" "refs/tags/$TAG"; then
               exit 0
             fi

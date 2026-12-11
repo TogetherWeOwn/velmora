@@ -19,19 +19,15 @@ use crate::ids::valid_bucket_name;
 use crate::position::{Day, InvalidPosition};
 use crate::wire::KeyKind;
 
-/// The `limit` of a list.
 pub const LIMITS: RangeInclusive<u32> = 1..=1000;
 
-/// The `limit` of a list that names none.
 pub const DEFAULT_LIMIT: u32 = 100;
 
 /// The most names of one bucket name lookup.
 pub const MAX_NAMES: usize = 64;
 
-/// The shortest hold of a tenant delete, in days.
 pub const MIN_HOLD_DAYS: u32 = 7;
 
-/// The longest hold of a tenant delete, in days.
 pub const MAX_HOLD_DAYS: u32 = 3650;
 
 /// Percent-encodes `v`: every byte but `A-Z a-z 0-9 - . _ ~`.
@@ -70,8 +66,6 @@ pub fn decode(v: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The pairs of a query (the part after `?`, without it), decoded, each
-/// name one of `allowed`, and each but `name` at most once.
 fn pairs(query: &str, allowed: &[&str]) -> Result<Vec<(String, String)>, Code> {
     let mut out: Vec<(String, String)> = Vec::new();
     if query.is_empty() {
@@ -105,7 +99,6 @@ fn join(parts: &[(&str, String)]) -> String {
         .join("&")
 }
 
-/// `after` and `limit` of a list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
     pub after: Option<String>,

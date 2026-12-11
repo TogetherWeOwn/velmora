@@ -1,15 +1,3 @@
-//! Posting obfuscation, header building, and article-scale yEnc round trips.
-//!
-//! Covers the re-post pipeline contract: cipher-block payload sizing,
-//! per-article obfuscation shapes (lengths, charsets, segment-identity
-//! message-IDs, ±6h date jitter, allow-list group picks), header render and
-//! parse-back (order, folding, brackets), fail-closed framing validation,
-//! single-part encode→decode at the full article payload size, a two-part
-//! multipart round trip, and a loopback POST against an inline fake server
-//! (post → STAT → fetch → decode, re-post duplicate, 440 toggle).
-//! All IDs, subjects, groups, and dates are synthetic placeholders. No real
-//! provider is contacted.
-
 use std::collections::HashSet;
 
 use velmora::article::{
@@ -25,7 +13,6 @@ use velmora::segment_identity::valid_segment_id;
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Result;
 
-/// Deterministic xorshift64* byte source (test-only stand-in for `SystemRng`).
 struct TestRng(u64);
 
 impl TestRng {
@@ -42,7 +29,6 @@ impl FillRandom for TestRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
         let mut i = 0;
         while i < dest.len() {
-            // xorshift64*: nonzero state, full-period for any nonzero seed.
             let mut x = self.0;
             x ^= x >> 12;
             x ^= x << 25;
@@ -66,11 +52,7 @@ const ALLOW: &[&str] = &[
     "example.test.beta",
     "example.test.gamma",
 ];
-const NOW: i64 = 1793707200; // Tue, 03 Nov 2026 12:00:00 UTC.
-
-// ---------------------------------------------------------------------------
-// Payload sizing
-// ---------------------------------------------------------------------------
+const NOW: i64 = 1793707200;
 
 #[test]
 fn payload_consts_match_media_chunk_layout() {
@@ -80,10 +62,6 @@ fn payload_consts_match_media_chunk_layout() {
     assert_eq!(ARTICLE_PLAINTEXT_BYTES, 11 * PLAIN_CHUNK_SIZE);
     assert_eq!(ARTICLE_PLAINTEXT_BYTES, 720_896);
 }
-
-// ---------------------------------------------------------------------------
-// Obfuscation shapes
-// ---------------------------------------------------------------------------
 
 fn is_lower_alnum(s: &str) -> bool {
     !s.is_empty()
@@ -118,7 +96,6 @@ fn obfuscated_fields_have_shapes_and_valid_id() {
     assert_eq!(dl.len(), MSGID_DOMAIN_LEFT_LEN);
     assert_eq!(dr.len(), MSGID_DOMAIN_RIGHT_LEN);
 
-    // {rand32}@{rand8}.{rand3}: 32 + 1 + 8 + 1 + 3 = 45 bytes.
     assert_eq!(
         ob.message_id.len(),
         MSGID_LOCAL_LEN + 1 + MSGID_DOMAIN_LEFT_LEN + 1 + MSGID_DOMAIN_RIGHT_LEN
@@ -134,7 +111,6 @@ fn obfuscated_fields_have_shapes_and_valid_id() {
     assert!(valid_segment_id(&ob.message_id), "{}", ob.message_id);
     assert!(ALLOW.contains(&ob.newsgroup.as_str()), "{}", ob.newsgroup);
 
-    // Jittered date parses back inside ±6h of `now`.
     let jittered = parse_nntp_date(&ob.date);
     assert!(
         (jittered - NOW).abs() <= DATE_JITTER_SECS,
@@ -153,7 +129,6 @@ fn obfuscation_draws_are_unique() {
     assert_ne!(a.subject, b.subject);
     assert_ne!(a.yenc_name, b.yenc_name);
 
-    // The production CSPRNG path mints distinct metadata too.
     let mut sys = SystemRng;
     let x = obfuscate_article(&mut sys, NOW, ALLOW).expect("system rng");
     let y = obfuscate_article(&mut sys, NOW, ALLOW).expect("system rng");
@@ -165,8 +140,6 @@ fn obfuscation_draws_are_unique() {
 
 #[test]
 fn jitter_covers_the_window() {
-    // 400 deterministic draws: every date inside ±6h, and both extremes of
-    // the window observed (span > 11h proves the jitter is not pinned).
     let mut rng = TestRng::new(7);
     let mut min = i64::MAX;
     let mut max = i64::MIN;
@@ -193,10 +166,6 @@ fn clock_before_jitter_window_fails_closed() {
     let err = obfuscate_article(&mut rng, i64::MIN, ALLOW).expect_err("underflow must fail");
     assert!(matches!(err, Error::Malformed(_)), "got {err}");
 }
-
-// ---------------------------------------------------------------------------
-// Allow-list selection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn allow_list_empty_fails_closed() {
@@ -235,8 +204,6 @@ fn single_group_allow_list_always_picks_it() {
 
 #[test]
 fn group_picks_cover_the_list() {
-    // Deterministic draws over three groups must visit every group: the
-    // pick is uniform over the list, not stuck on one entry.
     let mut rng = TestRng::new(11);
     let mut seen = HashSet::new();
     for _ in 0..300 {
@@ -249,17 +216,12 @@ fn group_picks_cover_the_list() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Header render + parse-back
-// ---------------------------------------------------------------------------
-
-/// Splits a rendered header block into (name, unfolded value) pairs.
 fn parse_headers(block: &[u8]) -> Vec<(String, String)> {
     let text = std::str::from_utf8(block).expect("headers are ASCII");
     let mut out = Vec::new();
     for line in text.split("\r\n") {
         if line.is_empty() {
-            continue; // trailing CRLF leaves a final empty split
+            continue;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
             // Unfolding removes the CRLF only: the continuation's leading
@@ -302,7 +264,6 @@ fn headers_render_in_order_and_parse_back() {
             "<post-id-001@example.invalid>",
         ]
     );
-    // Short values stay on single physical lines.
     for line in std::str::from_utf8(&block).unwrap().split("\r\n") {
         assert!(line.len() <= 78, "unfolded line too long: {line:?}");
     }
@@ -340,9 +301,6 @@ fn long_subject_folds_and_unfolds_losslessly() {
 
 #[test]
 fn folded_repeated_spaces_unfold_losslessly() {
-    // A fold consumes exactly one separator space (the continuation's
-    // leading space replaces it); the rest of a space run must stay
-    // literal, so unfolding restores every space.
     for subject in [
         format!("{}  b", "a".repeat(70)),
         "  leading spaces stay literal".to_string(),
@@ -364,8 +322,6 @@ fn folded_repeated_spaces_unfold_losslessly() {
             .skip_while(|l| !l.starts_with("Subject:"))
             .take_while(|l| *l != "Date: Tue, 03 Nov 2026 12:00:00 +0000")
             .collect();
-        // An overlong first word cannot fold: only that first line may
-        // exceed 78 (the 998-byte ceiling is enforced at render).
         for (i, line) in subject_lines.iter().enumerate() {
             assert!(line.len() <= 998, "folded line too long: {line:?}");
             if i > 0 || subject.split(' ').next().is_some_and(|w| w.len() <= 69) {
@@ -383,10 +339,6 @@ fn folded_repeated_spaces_unfold_losslessly() {
 
 #[test]
 fn folded_trailing_space_at_boundary_unfolds_losslessly() {
-    // A trailing space that lands exactly on the 78-byte fold boundary must
-    // survive the round trip byte-for-byte: the continuation's leading space
-    // IS the trailing space after unfolding (CRLF is removed, the space
-    // stays), so folding must not add another one.
     for subject in [
         format!("{} ", "a".repeat(69)),
         format!("{}  ", "a".repeat(69)),
@@ -412,8 +364,6 @@ fn folded_trailing_space_at_boundary_unfolds_losslessly() {
 
 #[test]
 fn unfittable_single_token_fails_closed() {
-    // No spaces to fold at and over 998 bytes: refuse rather than emit an
-    // over-long line.
     let subject = "x".repeat(1000);
     let headers = ArticleHeaders::new(
         "poster@example.invalid",
@@ -526,22 +476,10 @@ fn assemble_article_is_headers_blank_body() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// yEnc round trips at article scale
-// ---------------------------------------------------------------------------
-
-/// Deterministic payload covering every byte value (step 7 is coprime to 256).
 fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u64 * 7 + 13) as u8).collect()
 }
 
-/// Deterministic payload whose yEnc encoding stays pure printable ASCII:
-/// inputs are uppercase hex digits, so every encoded byte lands in
-/// `0x5A..=0x70` (never `=`, never a control, never a high byte). The
-/// loopback test uses this because the synthetic server reads the POST
-/// block with UTF-8 line I/O, which rejects arbitrary binary yEnc bodies;
-/// the full-binary path is covered by the round-trip tests above, which
-/// never touch the server.
 fn ascii_payload(len: usize) -> Vec<u8> {
     const HEX: &[u8] = b"0123456789ABCDEF";
     (0..len).map(|i| HEX[i % HEX.len()]).collect()
@@ -614,12 +552,6 @@ fn two_part_multipart_round_trip() {
     assert_eq!([dst1.as_slice(), dst2.as_slice()].concat(), file);
 }
 
-// ---------------------------------------------------------------------------
-// Loopback POST against the synthetic NNTP server
-// ---------------------------------------------------------------------------
-
-/// Minimal RFC 5322 date parser (test-side; the core owns `format_nntp_date`).
-/// Returns Unix seconds for a `Tue, 03 Nov 2026 12:00:00 +0000` GMT date.
 fn parse_nntp_date(s: &str) -> i64 {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -650,8 +582,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 #[test]
 fn date_parser_agrees_with_known_weekday() {
-    // Cross-checks the test-side parser against the anchored module test
-    // value (Tue 2026-11-03 12:00 UTC).
     assert_eq!(parse_nntp_date("Tue, 03 Nov 2026 12:00:00 +0000"), NOW);
     assert_eq!(
         parse_nntp_date("Thu, 29 Feb 2024 00:00:00 +0000"),
@@ -659,16 +589,6 @@ fn date_parser_agrees_with_known_weekday() {
     );
 }
 
-/// Minimal inline `POST`-capable fake NNTP server for the loopback test.
-///
-/// Kept inside this test file so the suite compiles and runs standalone:
-/// the shared `velmora-test-nntp` fake server answers retrieval commands
-/// only, so posting tests script their own transport (see `tests/post.rs`)
-/// or serve a loopback here. Speaks just enough NNTP — greeting,
-/// `MODE READER`, `AUTHINFO USER`, `POST` (`340`/`240`, `435` duplicate,
-/// `440` while disabled), `STAT` (`223`/`430`), `ARTICLE` (`220` + the
-/// dot-stuffed stored bytes, `430` when missing), `QUIT`. Received articles
-/// are dot-unstuffed on store, so fetching returns the posted bytes.
 #[cfg(all(feature = "native-tls", not(target_arch = "wasm32")))]
 mod loopback {
     use std::net::SocketAddr;
@@ -679,7 +599,6 @@ mod loopback {
     use tokio::sync::Mutex;
 
     struct State {
-        /// `(bracketed message-ID, unstuffed article bytes)` in arrival order.
         posted: Vec<(String, Vec<u8>)>,
         posting_allowed: bool,
     }
@@ -820,7 +739,6 @@ mod loopback {
                         if line == b"." {
                             break;
                         }
-                        // Dot-unstuff: strip one dot from any dotted line.
                         let start = usize::from(line.first() == Some(&b'.'));
                         raw.extend_from_slice(&line[start..]);
                         raw.extend_from_slice(b"\r\n");
@@ -878,8 +796,6 @@ mod loopback {
                                 .write_all(format!("220 {n} {id}\r\n").as_bytes())
                                 .await
                                 .ok();
-                            // Dot-stuff on serve so the client's
-                            // dot-unstuffing restores the stored bytes.
                             let mut segs: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
                             if segs.last() == Some(&b"".as_slice()) {
                                 segs.pop();
@@ -954,7 +870,6 @@ async fn loopback_post_stat_fetch_and_duplicate() {
     let article = assemble_article(&render_obfuscated_headers(&ob).expect("headers"), &body)
         .expect("assemble");
 
-    // Post → the spool holds the bracketed ID.
     let outcome = client
         .post_article(&ob.message_id, &article)
         .await
@@ -963,7 +878,6 @@ async fn loopback_post_stat_fetch_and_duplicate() {
     assert!(server.is_stored(&ob.message_id).await);
     assert_eq!(server.posted_ids().await, [format!("<{}>", ob.message_id)]);
 
-    // STAT, then fetch the spooled article and decode it back to the payload.
     let number = client.stat(&ob.message_id).await.expect("stat");
     assert!(number >= 1, "server assigns an article number");
     let mut fetched = Vec::new();
@@ -977,14 +891,12 @@ async fn loopback_post_stat_fetch_and_duplicate() {
     assert_eq!(n, data.len());
     assert_eq!(dst, data);
 
-    // Re-posting the same ID is a confirmed duplicate, not an error.
     let outcome = client
         .post_article(&ob.message_id, &article)
         .await
         .expect("re-post");
     assert_eq!(outcome, PostOutcome::Duplicate);
 
-    // Posting disabled mid-session: a fresh ID gets a typed 440 refusal.
     server.set_posting_allowed(false).await;
     let ob2 = obfuscate_article(&mut rng, now, &["example.test.loopback"]).expect("obfuscate");
     let mut body2 = Vec::new();

@@ -1,7 +1,3 @@
-//! Stage the extents of an UploadPart with a single bounded body window.
-//! The caller opens all intents first and commits only after every R2
-//! receipt and the whole part's signature and checksums have passed.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -33,8 +29,6 @@ pub(super) struct StoredPartSlices {
     pub(super) checksum_sha256: Option<String>,
 }
 
-/// Input, including any bytes beyond this slice's boundary. Move it
-/// from one R2 write to the next so decoding never restarts mid-part.
 struct PartBody {
     body: Option<ByteStream>,
     validator: PartUploadValidator,
@@ -44,15 +38,10 @@ struct PartBody {
     taken: usize,
     item: Charge,
     plain: Vec<u8>,
-    // The adapter can still hold the streaming body if a put fails or
-    // its caller is dropped. Keep its window charged for that lifetime.
     _charge: Charge,
 }
 
 impl PartBody {
-    /// Decode at most `wanted` bytes. Each step offers the decoder at
-    /// most the missing number of encoded bytes, so it never needs to
-    /// buffer plaintext for the next chunk or slice.
     async fn read(&mut self, wanted: usize) -> Result<(), SliceError> {
         self.plain.clear();
         while self.plain.len() < wanted {
@@ -104,8 +93,6 @@ struct SliceStream {
 }
 
 impl SliceStream {
-    /// Join a few sealed chunks per R2 write so each media chunk does
-    /// not require a separate transfer through the Worker stream adapter.
     async fn next_batch(&mut self) -> Result<Vec<u8>, SliceError> {
         let chunks = self
             .sealer
@@ -198,9 +185,6 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
             plain_sha256: UploadSha256::new().map_err(|_| SliceError::Internal)?,
         };
 
-        // Move the input back to the handler once the final piece is
-        // sealed. R2 must still acknowledge that piece before we read
-        // any further input or let a catalogue row refer to this blob.
         let outcome = Rc::new(RefCell::new(None));
         let finished = Rc::clone(&outcome);
         let stream = stream::unfold(Some(slice), move |slice| {
@@ -252,9 +236,6 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
         remaining -= plain_size;
     }
 
-    // The part is not valid until the wire stream ends exactly and the
-    // whole-part digest, chunk signature chain and trailers are checked.
-    // Any staged slices of a refused part are left to the intent sweep.
     input.read(1).await?;
     if !input.plain.is_empty() {
         return Err(SliceError::Internal);

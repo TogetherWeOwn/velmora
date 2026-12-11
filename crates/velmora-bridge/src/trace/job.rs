@@ -1,5 +1,3 @@
-//! Observation local to a sampled queue attempt, not to its extent or lease.
-
 use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 
@@ -26,8 +24,6 @@ pub(crate) enum JobResult {
     Failed,
 }
 
-/// Only fixed dimensions, times and counts. The queue adapter supplies the
-/// sample weight and sanitized lane separately.
 #[derive(Default)]
 pub struct JobTrace {
     pub(crate) kind: Option<JobKind>,
@@ -52,7 +48,6 @@ pub struct JobTrace {
     commands: Activity,
 }
 
-/// Wall-clock union of concurrent operations of the same kind.
 #[derive(Default)]
 struct Activity {
     since: Option<UnixMs>,
@@ -110,8 +105,6 @@ impl JobTrace {
             .map_or(0, |(a, b)| elapsed(a, b))
     }
 
-    /// Integrate the union of dial intervals: a parallel batch, its
-    /// failover dials and its reconnects all contribute wall time once.
     pub(crate) fn connecting(&mut self, now: UnixMs) {
         self.dials.start(now);
     }
@@ -120,8 +113,6 @@ impl JobTrace {
         self.connect_ms += self.dials.finish(now);
     }
 
-    /// Integrate the union of slot waits: reads of one round that wait
-    /// at the same time count the wall time once.
     pub(crate) fn slot_waiting(&mut self, now: UnixMs) {
         self.waits.start(now);
     }
@@ -146,8 +137,6 @@ pub(crate) fn job_note<R>(f: impl FnOnce(&mut JobTrace) -> R) -> Option<R> {
     JOB.with(|slot| slot.borrow_mut().as_mut().map(f))
 }
 
-/// Measure the wire command itself, excluding the dial and permit renewal
-/// before it. Concurrent POST commands contribute wall time only once.
 pub(crate) async fn observe_wire<T>(clock: &impl Clock, command: impl Future<Output = T>) -> T {
     job_note(|t| t.commands.start(clock.now()));
     let outcome = command.await;
@@ -155,9 +144,6 @@ pub(crate) async fn observe_wire<T>(clock: &impl Clock, command: impl Future<Out
     outcome
 }
 
-/// Install the attempt only while its future is on the stack. Another job
-/// interleaving at an await (even one for the same extent) cannot see it.
-/// This does not retain a trace on cancellation or in an isolate-wide map.
 pub async fn observe_job<T>(clock: &impl Clock, job: impl Future<Output = T>) -> (T, JobTrace) {
     struct Scope<'a> {
         saved: Option<JobTrace>,
@@ -246,7 +232,6 @@ mod tests {
         t.connecting(UnixMs(6));
         t.connect_finished(UnixMs(8));
         t.connect_finished(UnixMs(9));
-        // A failover dial followed by a reconnect after the initial batch.
         t.connecting(UnixMs(12));
         t.connect_finished(UnixMs(14));
         t.connecting(UnixMs(18));
@@ -257,7 +242,6 @@ mod tests {
     #[test]
     fn slot_waits_of_one_round_count_their_overlap_once() {
         let mut t = JobTrace::default();
-        // Two backbones of an overlapped round wait for a slot together.
         t.slot_waiting(UnixMs(0));
         t.slot_waiting(UnixMs(1));
         t.slot_wait_finished(UnixMs(2000));

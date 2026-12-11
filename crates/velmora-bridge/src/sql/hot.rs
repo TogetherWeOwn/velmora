@@ -1,59 +1,3 @@
-//! Hot-tier accounting and eviction (catalogue lane B).
-//!
-//! R2 holds two kinds of copy of an extent:
-//! - the safety copy (`x/`). While the extent is `held` or `releasing` it
-//!   is *pinned*: not yet proven on enough backbones, or too young. Once
-//!   released it is evictable, and `hot_safety_bytes` counts it.
-//! - the cache fill (`c/`), counted by `hot_cache_bytes`. It only ever
-//!   comes from a verified read from Usenet, so it is evictable whatever
-//!   the state of the safety copy.
-//!
-//! The totals are recomputed from the rows, never kept as a counter, so
-//! they cannot drift from what the rows say and cannot go negative. The
-//! sums run over partial covering indexes.
-//!
-//! An eviction is fenced by `extents.evict_seq`:
-//! - `begin_evict` is one statement that re-checks the extent (pinned or
-//!   not, byte counts, sequence) against the listing and bumps the
-//!   sequence. Two jobs cannot both begin, and the safety copy of a
-//!   pinned extent is never part of an eviction.
-//! - The job deletes the blobs.
-//! - `finish_evict` zeroes the byte counts only if the sequence is still
-//!   the one `begin_evict` left. A cache fill in between bumps it, so the
-//!   fill stays counted.
-//!
-//! Every statement that changes `safety_state` bumps the sequence too, so
-//! a listing never survives a state change.
-//!
-//! The job asks once more right before it deletes the safety copy
-//! (`evict_safety_still_ok`): a moved sequence (a re-pin, a refill) or a
-//! scrub loss recorded after the listing deletes nothing.
-//!
-//! The job lists bounded windows of the eviction order (`evict_window`):
-//! a row that would delete an extent's last R2 copy may go only while the
-//! extent is releasable under the backbones that count now and, with
-//! `SCRUB` on, has no loss on record there.
-//!
-//! The counts are not exact, and they are not a bound in either
-//! direction. Each error is limited to one extent's bytes and repairs
-//! itself:
-//! - counted but already gone (a delete raced a fill, the bucket's
-//!   lifecycle rule expired the blob, or a read that was served from the
-//!   cache blob counted it with `touch_read` after an eviction of the
-//!   same extent had finished and deleted it): the next eviction of the
-//!   extent zeroes the count;
-//! - a cache blob that exists but is not counted (written before these
-//!   columns existed, or by a request that was cancelled between its
-//!   write and its second count while an eviction or a garbage
-//!   collection of the same extent ran): a GET reads the counted copies
-//!   only, so a read of a released extent with neither counted fills it
-//!   from Usenet again, which rewrites the blob and counts it. A read
-//!   served from it otherwise (beside a counted copy, or when Usenet
-//!   cannot serve) counts it again (`touch_read`; an isolate asks at most
-//!   once an hour per extent), and an eviction of the extent deletes
-//!   both keys whatever the counts say. One that is never read again and
-//!   never evicted is left to the cache bucket's lifecycle rule.
-
 use super::uploads::{int, ms, text, Cols};
 use super::SqlCatalog;
 use crate::ports::{Sql, SqlValue};
@@ -61,16 +5,12 @@ use crate::types::{
     EvictCandidate, EvictCursor, EvictRule, EvictWindow, ExtentId, HotStats, Result, UnixMs,
 };
 
-/// True for an extent whose safety copy is pinned. The text matches the
-/// `extents_safety` index.
 macro_rules! pinned {
     () => {
         "safety_state IN ('held', 'releasing')"
     };
 }
 
-/// True for an extent with bytes that may be evicted. The text matches
-/// the `extents_evictable` index.
 macro_rules! evictable {
     () => {
         "(hot_cache_bytes > 0 \
@@ -78,8 +18,6 @@ macro_rules! evictable {
     };
 }
 
-/// The evictable bytes of one row: the cache fill, and the safety copy
-/// unless it is pinned.
 macro_rules! evictable_bytes {
     () => {
         "hot_cache_bytes + CASE WHEN safety_state IN ('held', 'releasing') \
@@ -116,13 +54,6 @@ const CANDIDATES: &str = concat!(
     " ORDER BY last_read_at, id LIMIT ?1"
 );
 
-/// True while the scrub has a loss of the extent `extents.id` on record:
-/// one key lookup in `scrub_copies` per row.
-/// True while the scrub has a loss of the extent `$x` on record on one of
-/// the backbones that count now (`$labels`, a JSON array, as the scrub's
-/// own `HAS_LOSS` reads it): key lookups in `scrub_copies`. A loss on a
-/// backbone that no longer counts is never checked again, so it must not
-/// keep the extent's copies.
 // A scalar subquery with LIMIT 1, not EXISTS: PostgreSQL may turn an
 // EXISTS into one hashed pass over all of `scrub_copies`; this stays one
 // key lookup per row on both engines.
@@ -138,13 +69,6 @@ macro_rules! scrub_loss_on_record {
     };
 }
 
-/// One bounded window of the eviction order: `?1` rows of the
-/// `extents_evictable` index after the keyset, read before anything is
-/// decided about them, so a long run of rows that may not go costs one
-/// window per step, not a scan. Each row carries what the job needs to
-/// decide in one place (`crate::verify::evidence_releasable`, the
-/// release rule itself): its release evidence and plan, and, with the
-/// scrub on, whether a loss of it is on record on a counting backbone.
 macro_rules! evict_window {
     ($loss:expr, $keyset:literal, $order:literal) => {
         concat!(
@@ -203,46 +127,27 @@ pub const EVICT_WINDOW_SCRUB_AFTER_PG: &str = evict_window!(
     "last_read_at ASC NULLS FIRST, id"
 );
 
-// With the scrub on, an extent eviction keeps for want of a release under
-// the backbones that count now is looked at by the scrub soon (its own
-// deadline, unless it has one): the re-verify writes a safety copy, which
-// no lifecycle rule expires, rather than leaving the extent to a cache
-// fill that the cache bucket's lifecycle rule may expire.
 const WATCH_SOON: &str = "UPDATE extents SET scrub_next_at = ?2 \
     WHERE id = ?1 AND scrub_next_at IS NULL AND safety_state = 'released'";
 
-// The extent's ciphertext as recorded: what a blob must be to be its copy.
 const EXTENT_CIPHER: &str =
     "SELECT bucket_id, cipher_size, cipher_sha256, safety_state FROM extents WHERE id = ?1";
 
-// Eviction wrote a released extent's verified cache fill to the safety
-// store (kept for want of a release): it is counted, if the row is as
-// listed.
-// A stale count (the copy it counts is gone: a finish that lost its
-// compare-and-set after the deletes) is taken as no copy.
 const EVICT_PROMOTED: &str = "UPDATE extents SET hot_safety_bytes = cipher_size, \
     evict_seq = evict_seq + 1 \
     WHERE id = ?1 AND evict_seq = ?2 AND safety_state = 'released' \
       AND hot_safety_bytes IN (0, cipher_size)";
 
-// A released extent's checked bytes were written to the safety store
-// outside eviction (the scrub on a loss, a cold fill of an extent that is
-// not releasable): counted, whatever the sequence.
 const SAFETY_WRITTEN: &str = "UPDATE extents SET hot_safety_bytes = cipher_size, \
     evict_seq = evict_seq + 1 \
     WHERE id = ?1 AND safety_state = 'released' AND hot_safety_bytes IN (0, cipher_size)";
 
-// The fingerprint of the rule a promote-only sweep last covered the whole
-// eviction index under.
 const EVICT_RULE_SEEN: &str = "SELECT v FROM scan_cursors WHERE k = 'evict-rule'";
 const SET_EVICT_RULE_SEEN: &str =
     "INSERT OR REPLACE INTO scan_cursors(k, v) VALUES ('evict-rule', ?1)";
 const SET_EVICT_RULE_SEEN_PG: &str = "INSERT INTO scan_cursors(k, v) VALUES ('evict-rule', ?1) \
     ON CONFLICT (k) DO UPDATE SET v = excluded.v";
 
-// One extent, as the window reads it, right before `/_admin/evict` deletes
-// its copies: its sequence, whether its last R2 copy may go now, and its
-// ciphertext.
 macro_rules! evict_point {
     ($loss:expr) => {
         concat!(
@@ -264,15 +169,12 @@ const SET_EVICT_CURSOR: &str = "INSERT OR REPLACE INTO scan_cursors(k, v) VALUES
 const SET_EVICT_CURSOR_PG: &str =
     "INSERT INTO scan_cursors(k, v) VALUES ('evict', ?1) ON CONFLICT (k) DO UPDATE SET v = excluded.v";
 
-/// The periodic statements with the index each must be answered from
-/// alone, without touching the table or sorting. Tests hold them to it.
 pub const INDEX_ONLY: [(&str, &str); 3] = [
     (EVICTABLE_TOTAL, "extents_evictable"),
     (CANDIDATES, "extents_evictable"),
     (PINNED_TOTAL, "extents_safety"),
 ];
 
-/// Evictable bytes and the extents that hold them.
 async fn evictable<S: Sql>(c: &SqlCatalog<S>) -> Result<(u64, u64)> {
     total(c, EVICTABLE_TOTAL).await
 }
@@ -281,13 +183,7 @@ pub(super) async fn evictable_bytes<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
     Ok(evictable(c).await?.0)
 }
 
-/// Pinned and evictable totals. Pinned bytes are safety copies only: a
-/// cache fill is evictable even while the extent's safety copy is pinned.
 pub(super) async fn hot_stats<S: Sql>(c: &SqlCatalog<S>) -> Result<HotStats> {
-    // Pinned totals from the usage counters once they are switched on:
-    // one row read instead of every pinned extent. The evictable total
-    // stays a read of its partial index, which holds only what the hot
-    // tier holds and is bounded by the tier's cap, not by the catalogue.
     let usage = super::usage::counters(c).await?;
     let (pinned_bytes, pinned_extents) = if usage.seeded {
         (
@@ -306,7 +202,6 @@ pub(super) async fn hot_stats<S: Sql>(c: &SqlCatalog<S>) -> Result<HotStats> {
     })
 }
 
-/// Extents with evictable bytes, least recently read first.
 pub(super) async fn evict_candidates<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
@@ -332,19 +227,6 @@ pub(super) async fn evict_candidates<S: Sql>(
     Ok(out)
 }
 
-/// One bounded window of the eviction order after `cursor`, and of it at
-/// most `take` rows that may go under `rule`:
-/// - a pinned extent's cache fill (the job checks that its safety copy is
-///   in place before it deletes the fill);
-/// - any other row deletes the extent's last R2 copy, so only while the
-///   extent is releasable under the backbones that count now, by the
-///   release rule itself over its stored evidence
-///   ([`crate::verify::evidence_releasable`]), and, with the scrub on,
-///   has no loss on record there.
-///
-/// The cursor that comes back is past the last row looked at, whether or
-/// not any could go; `more` is false once the window reached the end.
-/// `unproven` names the rows kept for want of a release.
 pub(super) async fn evict_window<S: Sql>(
     c: &SqlCatalog<S>,
     cursor: &EvictCursor,
@@ -395,14 +277,10 @@ pub(super) async fn evict_window<S: Sql>(
         let plan_rev: u32 = r.num()?;
         let state = r.text()?;
         let loss = r.num::<i64>()? != 0;
-        // Where a later step reads this row again: past the row before
-        // it, or from the head for a row without a read stamp.
         let resume = match read {
             None => EvictCursor::Start,
             Some(_) => last.clone().unwrap_or_else(|| cursor.clone()),
         };
-        // A row without a read stamp sorts first; the next window starts
-        // at the stamped rows (only a legacy row has none).
         last = Some(EvictCursor::After(
             read.unwrap_or(i64::MIN),
             match read {
@@ -412,9 +290,6 @@ pub(super) async fn evict_window<S: Sql>(
         ));
         let may = candidate.pinned || releasable_now(evidence.as_deref(), plan_rev, loss, rule);
         if !may {
-            // Only a released extent's fill is promoted: `deleted` names a
-            // safety copy given up (a restore without one, a drill), not
-            // an extent out of service, so its fill is kept, unwritten.
             if !candidate.pinned && !loss {
                 out.unproven.push(crate::types::EvictKept {
                     row: candidate.clone(),
@@ -426,7 +301,6 @@ pub(super) async fn evict_window<S: Sql>(
         }
         out.rows.push(candidate);
         if out.rows.len() as u64 >= u64::from(take) {
-            // Stopped inside the window: the rest of it is next.
             out.more = true;
             break;
         }
@@ -437,10 +311,6 @@ pub(super) async fn evict_window<S: Sql>(
     Ok(out)
 }
 
-/// The last-copy rule: an extent's last R2 copy may go only while it is
-/// releasable under the backbones that count now, by the release rule
-/// over its stored evidence, and, with the scrub on, has no loss on
-/// record there.
 fn releasable_now(evidence: Option<&str>, plan_rev: u32, loss: bool, rule: &EvictRule) -> bool {
     !loss
         && crate::verify::evidence_releasable(
@@ -452,9 +322,6 @@ fn releasable_now(evidence: Option<&str>, plan_rev: u32, loss: bool, rule: &Evic
         )
 }
 
-/// The extent right before `/_admin/evict` deletes its copies: its
-/// sequence, whether its last R2 copy may go now under `rule` (never while
-/// pinned), and its ciphertext. `None` when it is not there.
 pub(super) async fn evict_point<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -496,7 +363,6 @@ fn cipher_cols(r: &mut Cols) -> Result<crate::types::ExtentCipher> {
     })
 }
 
-/// The extent's ciphertext as recorded ([`EXTENT_CIPHER`]).
 pub(super) async fn extent_cipher<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -516,8 +382,6 @@ pub(super) async fn extent_cipher<S: Sql>(
     Ok(Some(cipher))
 }
 
-/// Eviction wrote the verified cache fill of a kept extent to the safety
-/// store: counted if the row is as listed ([`EVICT_PROMOTED`]).
 pub(super) async fn evict_promoted<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate) -> Result<bool> {
     let changed = c
         .sql
@@ -526,8 +390,6 @@ pub(super) async fn evict_promoted<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate
     Ok(changed == 1)
 }
 
-/// Gives each of `extents` (released, kept by eviction for want of a
-/// release) a scrub deadline of `at` unless it has one ([`WATCH_SOON`]).
 pub(super) async fn scrub_watch_soon<S: Sql>(
     c: &SqlCatalog<S>,
     extents: &[ExtentId],
@@ -549,8 +411,6 @@ pub(super) async fn evict_cursor<S: Sql>(c: &SqlCatalog<S>) -> Result<EvictCurso
     })
 }
 
-/// The scrub wrote a released extent's cache fill to the safety store
-/// ([`SAFETY_WRITTEN`]).
 pub(super) async fn safety_copy_written<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -559,7 +419,6 @@ pub(super) async fn safety_copy_written<S: Sql>(
     Ok(())
 }
 
-/// The rule fingerprint the last full sweep covered ([`EVICT_RULE_SEEN`]).
 pub(super) async fn evict_rule_seen<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<String>> {
     let rows = c.sql.query(EVICT_RULE_SEEN, &[]).await?;
     match rows.into_iter().next() {
@@ -596,14 +455,6 @@ pub(super) async fn set_evict_cursor<S: Sql>(
     Ok(())
 }
 
-/// Starts an eviction: `true` only if the extent is exactly as `x`
-/// describes it. One statement, so the check and the claim cannot be
-/// separated.
-///
-/// - `x.pinned == false` claims both copies and requires that the safety
-///   copy is not pinned now.
-/// - `x.pinned == true` claims the cache fill only and requires a counted
-///   one. The caller must not touch the safety copy.
 pub(super) async fn begin_evict<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate) -> Result<bool> {
     let sql = if x.pinned {
         BEGIN_EVICT_PINNED
@@ -625,17 +476,11 @@ pub(super) async fn begin_evict<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate) -
     Ok(changed == 1)
 }
 
-/// No row: the sequence moved. `0`: pinned (or, with `SCRUB` on, a loss
-/// on record), so nothing goes. `1`: the copies go.
 const EVICT_SAFETY_STILL_OK: &str = concat!(
     "SELECT CASE WHEN ",
     pinned!(),
     " THEN 0 ELSE 1 END FROM extents WHERE id = ?1 AND evict_seq = ?2"
 );
-/// With `SCRUB` on: and no loss of the extent on a counting backbone is
-/// on the scrub's record (`?3`, as for `CANDIDATES_SCRUB`). Only with it
-/// on, so that eviction does not need the scrub's tables before they are
-/// applied.
 const EVICT_SAFETY_STILL_OK_SCRUB: &str = concat!(
     "SELECT CASE WHEN ",
     pinned!(),
@@ -657,18 +502,6 @@ fn labels(backbones: &[String]) -> Result<SqlValue> {
         .map_err(|_| crate::types::BridgeError::Invalid("backbone labels"))
 }
 
-/// Whether the safety copy of an eviction that `begin_evict` started may
-/// still go: the extent is not pinned, nothing moved its sequence since
-/// the begin (a re-pin by the scrub moves it), and, with `scrub` (the
-/// backbones that count now), the scrub has no loss of it on record
-/// there.
-///
-/// The last condition is the fence against a re-pin made after this
-/// check: the scrub re-pins only a loss whose record is older than two
-/// queue invocations (`scrub::REPIN_MIN_LOSS_AGE_MS`), so an eviction
-/// that passed this check without seeing that record deleted within its
-/// invocation, before the re-pin, and the re-pin then finds the copy
-/// gone and writes it again. One that sees the record keeps the copy.
 pub(super) async fn evict_safety_still_ok<S: Sql>(
     c: &SqlCatalog<S>,
     x: &EvictCandidate,
@@ -695,9 +528,6 @@ pub(super) async fn evict_safety_still_ok<S: Sql>(
     }
 }
 
-/// Ends an eviction after the blobs are deleted: the claimed copies are
-/// no longer counted. `false` when a hot copy was recorded since
-/// `begin_evict`; the counts then stand.
 pub(super) async fn finish_evict<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate) -> Result<bool> {
     let sql = if x.pinned {
         FINISH_EVICT_PINNED
@@ -714,10 +544,6 @@ pub(super) async fn finish_evict<S: Sql>(c: &SqlCatalog<S>, x: &EvictCandidate) 
     Ok(changed == 1)
 }
 
-/// Counts the extent's cache fill and stamps the read that caused it.
-/// Called before the write (so that a request cancelled right after the
-/// write leaves a counted blob) and again after it (so that an eviction
-/// that ran in between does not leave it uncounted).
 pub(super) async fn record_cache_fill<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -729,13 +555,6 @@ pub(super) async fn record_cache_fill<S: Sql>(
     Ok(())
 }
 
-/// Stamps a read, unless the last stamp is less than `min_gap_ms` old.
-/// Returns the stamp the extent has afterwards, so the caller knows when
-/// the next write is due without asking again.
-///
-/// With `from_cache` the read was served from the cache fill, so one
-/// exists: the same write counts it if it was not counted, and an
-/// uncounted one is counted whatever the age of the stamp.
 pub(super) async fn touch_read<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -761,7 +580,6 @@ pub(super) async fn touch_read<S: Sql>(
     Ok(last_read_at(c, extent).await?.unwrap_or(now))
 }
 
-/// The extent's read stamp, `None` if it has none or no row.
 pub(super) async fn last_read_at<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -773,8 +591,6 @@ pub(super) async fn last_read_at<S: Sql>(
     }
 }
 
-/// Whether the dispatcher's periodic total is due: none was taken in the
-/// last `every_ms`.
 pub(super) async fn hot_check_due<S: Sql>(
     c: &SqlCatalog<S>,
     now: UnixMs,
@@ -790,7 +606,6 @@ pub(super) async fn hot_check_due<S: Sql>(
     Ok(rows.is_empty())
 }
 
-/// Records that the periodic total was taken at `now`.
 pub(super) async fn hot_checked<S: Sql>(c: &SqlCatalog<S>, now: UnixMs) -> Result<()> {
     c.sql
         .exec(
@@ -801,7 +616,6 @@ pub(super) async fn hot_checked<S: Sql>(c: &SqlCatalog<S>, now: UnixMs) -> Resul
     Ok(())
 }
 
-/// Records what a drain step leaves for the next one.
 pub(super) async fn hot_drain_set<S: Sql>(c: &SqlCatalog<S>, left: u64) -> Result<()> {
     c.sql
         .exec(
@@ -812,8 +626,6 @@ pub(super) async fn hot_drain_set<S: Sql>(c: &SqlCatalog<S>, left: u64) -> Resul
     Ok(())
 }
 
-/// Takes up the drain where the last step left it. One statement, so
-/// only one delivery of the job that carries `left` gets `true`.
 pub(super) async fn hot_drain_claim<S: Sql>(c: &SqlCatalog<S>, left: u64) -> Result<bool> {
     if left == 0 {
         return Ok(false);
@@ -822,8 +634,6 @@ pub(super) async fn hot_drain_claim<S: Sql>(c: &SqlCatalog<S>, left: u64) -> Res
     Ok(changed == 1)
 }
 
-/// The extent's fencing token now (0 for an unknown extent). Read it
-/// before deleting blobs outside an eviction, then pass it to `hot_forget`.
 pub(super) async fn hot_seq<S: Sql>(c: &SqlCatalog<S>, extent: &ExtentId) -> Result<u64> {
     let rows = c.sql.query(EVICTION_SEQ, &[text(extent.as_str())]).await?;
     match rows.into_iter().next() {
@@ -832,11 +642,6 @@ pub(super) async fn hot_seq<S: Sql>(c: &SqlCatalog<S>, extent: &ExtentId) -> Res
     }
 }
 
-/// Blobs were deleted outside an eviction (admin evict): stop counting
-/// them, and fence any eviction in flight. `seq` is `hot_seq` from before
-/// the deletes: if a cold read recorded a fill (or an eviction ran) since
-/// then, the counts stand, because the copy they count may exist. `false`
-/// then.
 pub(super) async fn hot_forget<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -928,7 +733,6 @@ const SET_HOT_DRAIN: &str = "INSERT OR REPLACE INTO meta(k, v) VALUES ('hot_drai
 
 const SET_HOT_DRAIN_PG: &str = "INSERT INTO meta(k, v) VALUES ('hot_drain_left', ?1) ON CONFLICT (k) DO UPDATE SET v = excluded.v";
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

@@ -1,12 +1,3 @@
-//! A request body stored as slices: each slice is sealed as its own
-//! extent and put into `SAFETY` while the rest of the body is still on
-//! the wire. Only one slice of plaintext and one of ciphertext are held
-//! at a time, whatever the length of the body.
-//!
-//! Nothing here publishes: the caller recorded the extent ids before the
-//! first put and decides after `validator.finish()` what becomes of the
-//! slices.
-
 use futures_util::StreamExt;
 use velmora::rng::FillRandom;
 use velmora_s3_proto::{ErrorCode, UploadValidator};
@@ -18,22 +9,13 @@ use crate::metrics::Fault;
 use crate::ports::{BlobMeta, BlobStore};
 use crate::types::{Body, BucketId, ExtentId};
 
-/// Most encoded bytes handed to the validator at once. What it decodes
-/// from them is at most as long, so the buffer below never holds more
-/// than one slice and one piece.
 const PIECE_BYTES: usize = 64 * 1024;
 
-/// Why a body could not be stored as slices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliceError {
-    /// A transport or length refusal.
     Ingress(IngressError),
-    /// The validator refused the body (framing, signature, digest).
     Proto(ErrorCode),
-    /// The blob store failed, the last attempt with this fault. Slices
-    /// stored so far stay.
     Store(Fault),
-    /// A seal or local invariant failed.
     Internal,
 }
 
@@ -49,46 +31,27 @@ impl From<ErrorCode> for SliceError {
     }
 }
 
-/// One stored slice: what its extent row needs. The ciphertext is in
-/// `SAFETY` under the extent's key.
 pub(super) struct StoredSlice {
     pub(super) plain_size: u64,
     pub(super) cipher_size: u64,
     pub(super) sealed: SealedExtent,
 }
 
-/// Where the slices go and how they are sealed.
 pub(super) struct SliceSink<'a, B: BlobStore, R: FillRandom> {
     pub(super) safety: &'a B,
     pub(super) bdk: &'a DataKey,
     pub(super) bucket: &'a BucketId,
-    /// One id per slice, in body order; each has its intent row.
     pub(super) ids: &'a [ExtentId],
-    /// Plaintext bytes of every slice but the last.
     pub(super) slice_bytes: u64,
     pub(super) rng: &'a mut R,
 }
 
-/// Puts of one slice before the write fails. A put is safe to send
-/// again: the key is the slice's own, and every attempt carries the same
-/// bytes.
 const PUT_ATTEMPTS: usize = 3;
 
-/// Most bytes one seal may draw. A seal draws a file key, a stream
-/// nonce and a wrap nonce, 72 bytes in all.
 const REPLAY_CAP: usize = 128;
 
-/// Randomness that can be drawn a second time. `put` takes the
-/// ciphertext, so a put that is sent again needs the slice sealed
-/// again, and it must come out byte for byte the same: an earlier
-/// attempt whose answer was lost may still land, before or after the
-/// later one, and the extent row must describe whichever is stored.
 struct Replay<'a, R: FillRandom> {
     rng: &'a mut R,
-    /// What the first seal drew: a file key among it. It is allocated
-    /// once with room for `REPLAY_CAP` bytes and never grows: a buffer
-    /// that grows is copied to a new place, and the old place is freed
-    /// with the key still in it.
     drawn: Vec<u8>,
     at: usize,
 }
@@ -110,8 +73,6 @@ impl<R: FillRandom> FillRandom for Replay<'_, R> {
         let (old, new) = dest.split_at_mut(n);
         old.copy_from_slice(&have[..n]);
         if !new.is_empty() {
-            // Refused before a byte is drawn: the buffer stays where
-            // it is.
             if self.drawn.len() + new.len() > REPLAY_CAP {
                 return Err(velmora::Error::Bounds {
                     bound: "randomness of one seal",
@@ -135,7 +96,6 @@ impl<R: FillRandom> Drop for Replay<'_, R> {
 }
 
 impl<B: BlobStore, R: FillRandom> SliceSink<'_, B, R> {
-    /// Seals `plain` as slice `stored.len()` and stores it.
     async fn store(
         &mut self,
         plain: &[u8],
@@ -178,13 +138,6 @@ impl<B: BlobStore, R: FillRandom> SliceSink<'_, B, R> {
     }
 }
 
-/// Reads the body through `validator` and stores it as `sink.ids.len()`
-/// slices. The lengths are checked as in [`crate::ingress::read_upload`]:
-/// with `Content-Length` the stream carries exactly that many bytes. The
-/// caller still calls `validator.finish()`, and must treat every stored
-/// slice as unpublished until it has.
-///
-/// `charge` covers one slice of plaintext and one of ciphertext.
 pub(super) async fn store_slices<B: BlobStore, R: FillRandom>(
     mut sink: SliceSink<'_, B, R>,
     body: Body,
@@ -234,7 +187,6 @@ pub(super) async fn store_slices<B: BlobStore, R: FillRandom>(
 mod tests {
     use super::*;
 
-    /// Counts up from zero: the next byte is the number of bytes drawn.
     struct Count(u8);
 
     impl FillRandom for Count {
@@ -247,13 +199,10 @@ mod tests {
         }
     }
 
-    /// Where the buffer is and how much it holds.
     fn place<R: FillRandom>(rng: &Replay<'_, R>) -> (*const u8, usize) {
         (rng.drawn.as_ptr(), rng.drawn.capacity())
     }
 
-    /// The buffer holds a file key. It must stay in the one place it
-    /// was allocated at, so that the wipe on drop reaches every copy.
     #[test]
     fn replayed_randomness_stays_in_one_buffer() {
         let bdk = DataKey::from_bytes([7; 32]);
@@ -264,11 +213,9 @@ mod tests {
         assert!(at_first.1 >= REPLAY_CAP);
 
         let first = seal_extent(&bdk, &bucket, &id, b"slice", &mut rng).unwrap();
-        // A file key, a stream nonce and a wrap nonce.
         assert_eq!(rng.drawn.len(), 32 + 16 + 24);
         assert_eq!(place(&rng), at_first);
 
-        // The second seal draws the same bytes and nothing new.
         rng.at = 0;
         let second = seal_extent(&bdk, &bucket, &id, b"slice", &mut rng).unwrap();
         assert!(first.ciphertext == second.ciphertext);
@@ -285,7 +232,6 @@ mod tests {
         let mut rng = Replay::new(&mut inner);
         let at_first = place(&rng);
 
-        // The buffer takes exactly what it was allocated for.
         let mut all = [0u8; REPLAY_CAP];
         rng.fill_bytes(&mut all).unwrap();
         assert_eq!(rng.drawn.len(), REPLAY_CAP);
@@ -293,7 +239,6 @@ mod tests {
         assert!(rng.fill_bytes(&mut one).is_err());
         assert_eq!(one, [0xaa]);
 
-        // A draw that is partly a replay is refused as a whole.
         rng.at = REPLAY_CAP - 8;
         let mut both = [0xaa; 16];
         assert!(rng.fill_bytes(&mut both).is_err());

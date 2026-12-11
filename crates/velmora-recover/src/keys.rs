@@ -1,5 +1,3 @@
-//! Bounds secret input and keeps the read and decode buffers zeroizing.
-
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -32,8 +30,6 @@ impl RecoveryKeys {
         if !keys.contains_key(&active) {
             return Err(INVALID);
         }
-        // The bridge ring uses the production active key as an upper bound.
-        // Recovery exposes every held version, even if the caller prefers an older one.
         let newest = *keys.last_key_value().ok_or(INVALID)?.0;
         let inner = KekRing::from_keys(newest, keys).map_err(|_| INVALID)?;
         Ok(Self { inner, active })
@@ -54,8 +50,6 @@ impl Kek for RecoveryKeys {
     }
 }
 
-/// Single-key input defaults to version 1. A ring defaults to its declared
-/// active version or, if absent, its highest present version.
 pub fn read_keyring(
     reader: impl Read,
     requested: Option<u32>,

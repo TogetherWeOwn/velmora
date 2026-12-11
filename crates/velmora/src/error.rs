@@ -1,32 +1,17 @@
-//! Crate-wide error type.
-
 use std::{fmt, io};
 
-/// Documented worker/API error code for stale provider credentials (S7).
-/// Every NNTP path that observes `480`/`481` maps
-/// to this code; the web app renders an inline re-auth prompt
-/// on it instead of a generic error page. The code is safe to log and to
-/// return in error bodies: it carries no credential material.
 pub const PROVIDER_AUTH_EXPIRED_CODE: &str = "provider_auth_expired";
 
-/// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Every failure this crate can report. Transport I/O surfaces as
-/// [`Error::Io`]; NNTP protocol failures carry their numeric reply code.
-///
-/// `Debug` is manual, not derived: the [`Error::AuthFailed`] and
-/// [`Error::NoPermission`] payloads are attacker-influenced server reply
-/// text from the auth exchange that may carry reflected
-/// credential material, so `{:?}` must redact it exactly like `Display`
-/// does (threat-model §3/§6; precedent: redacted `Debug` for credential
-/// configs in `workers/api/src/vault.rs`).
 pub enum Error {
     /// Underlying transport I/O failure (includes timeouts, which each
     /// transport implementation enforces and reports as [`io::ErrorKind::TimedOut`]).
     Io(io::Error),
-    /// Unexpected NNTP reply: (numeric code, human-readable text).
-    NntpReply { code: u16, text: String },
+    NntpReply {
+        code: u16,
+        text: String,
+    },
     /// Server rejected our credentials (`480`/`481`) or demands auth
     /// first.
     AuthFailed(String),
@@ -40,16 +25,16 @@ pub enum Error {
     /// account). Permanent: retrying the same account cannot succeed, so
     /// this never feeds the stale-connection retry budget.
     PostProhibited(String),
-    /// Malformed yEnc article, NZB document, PAR2 set, or ciphertext.
     Malformed(String),
-    /// yEnc CRC32 mismatch after a successful structural decode.
     CrcMismatch {
         message_id: String,
         want: u32,
         got: u32,
     },
-    /// An NZB/PAR2 resource bound from [`crate::nzb::Limits`] was exceeded.
-    Bounds { bound: &'static str, limit: i64 },
+    Bounds {
+        bound: &'static str,
+        limit: i64,
+    },
     /// Encryption-format failure: header verification (wrong key, mode,
     /// context or commitment), chunk authentication, writer contract, or a
     /// range outside the plaintext. Messages never carry key material.
@@ -58,8 +43,10 @@ pub enum Error {
     /// repair): wrong length, a whole-file MD5 mismatch, or a per-block CRC32
     /// mismatch against valid set metadata. Invalid metadata itself is
     /// [`Error::Malformed`] (dead-letter), never this variant.
-    Par2Unhealthy { filename: String, detail: String },
-    /// Operation needs a native target (e.g. spawning the `par2` repair binary).
+    Par2Unhealthy {
+        filename: String,
+        detail: String,
+    },
     UnsupportedOnWasm(&'static str),
 }
 
@@ -72,14 +59,9 @@ impl fmt::Debug for Error {
                 .field("code", code)
                 .field("text", text)
                 .finish(),
-            // Redacted: never print the server reply text (see enum docs).
             Error::AuthFailed(_) => f.debug_tuple("AuthFailed").field(&"<redacted>").finish(),
-            // Redacted like AuthFailed: 502 replies inside the auth
-            // exchange are the same attacker-influenced reply text.
             Error::NoPermission(_) => f.debug_tuple("NoPermission").field(&"<redacted>").finish(),
             Error::ArticleNotFound(id) => f.debug_tuple("ArticleNotFound").field(id).finish(),
-            // Redacted like AuthFailed: the 440 reply text is
-            // attacker-influenced server prose from the post exchange.
             Error::PostProhibited(_) => f
                 .debug_tuple("PostProhibited")
                 .field(&"<redacted>")
@@ -135,18 +117,12 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "transport I/O: {e}"),
             Error::NntpReply { code, text } => write!(f, "NNTP reply {code}: {text}"),
-            // Generic by construction (threat-model §3/§6: no credential
-            // material in logs or error bodies). The server reply text is
-            // deliberately not echoed: it is attacker-influenced and could
-            // carry reflected credential material. Log/return `code()` instead.
             Error::AuthFailed(_) => write!(
                 f,
                 "NNTP authentication failed: {PROVIDER_AUTH_EXPIRED_CODE}"
             ),
             Error::NoPermission(_) => write!(f, "NNTP permission denied: <redacted>"),
             Error::ArticleNotFound(id) => write!(f, "article not found: {id}"),
-            // Generic by construction, like AuthFailed/NoPermission: the 440
-            // reply text is attacker-influenced and is never echoed.
             Error::PostProhibited(_) => write!(f, "NNTP posting not permitted: <redacted>"),
             Error::Malformed(r) => write!(f, "malformed input: {r}"),
             Error::CrcMismatch {

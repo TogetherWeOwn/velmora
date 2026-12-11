@@ -1,21 +1,3 @@
-//! Pins dot-block cancellation rollback and connection poisoning.
-//!
-//! Returned EOF/transport errors already roll back partial output and poison
-//! the connection (`transport_dot_block_rollback.rs`). This file pins the
-//! distinct cancellation path: a real `read_dot_block` future that has
-//! appended at least one line and then returns `Poll::Pending` is dropped.
-//! Dropping that pending future must restore the caller's original output
-//! prefix and make every subsequent read/write fail before touching the
-//! underlying transport.
-//!
-//! Positive controls pin the boundaries that must not change: dropping the
-//! future before its first poll neither consumes input nor poisons the
-//! connection, a completed dot-block retains its output and stays usable,
-//! and a returned EOF still rolls back and poisons exactly as before.
-//!
-//! In-memory scripted transport only; no network, no fixture server.
-//! Touches no transport implementation.
-
 use std::future::Future;
 use std::io;
 use std::pin::pin;
@@ -34,9 +16,6 @@ struct Trace {
     writes: usize,
 }
 
-/// Scripted transport: delivers `data` in `chunk`-byte reads. Once `pos`
-/// reaches `pend_after`, reads never resolve, so a caller awaiting the next
-/// line observes `Poll::Pending` with work already done.
 struct Script {
     data: Vec<u8>,
     pos: usize,
@@ -96,8 +75,6 @@ fn transport(
     (BufferedTransport::new(inner), trace)
 }
 
-/// Polls a future exactly once. The scripted transport only pends where it
-/// is scripted to, so one poll runs the dot-block read up to that point.
 fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
     let mut cx = Context::from_waker(Waker::noop());
     future.poll(&mut cx)
@@ -118,7 +95,6 @@ async fn assert_every_entrypoint_unusable_without_touching_transport(
     };
     let err = t.read_line().await.unwrap_err();
     assert_unusable(&err, "read_line after cancelled dot-block");
-    // A second dot-block attempt fails closed without touching its own `out`.
     let mut next = b"sentinel".to_vec();
     let err = t.read_dot_block(&mut next).await.unwrap_err();
     assert_unusable(&err, "read_dot_block after cancelled dot-block");
@@ -133,9 +109,6 @@ async fn assert_every_entrypoint_unusable_without_touching_transport(
 
 #[tokio::test]
 async fn dropping_pending_dot_block_after_one_line_rolls_back_and_poisons() {
-    // The first line ("aa\r\n", 4 wire bytes) is delivered whole; the next
-    // read then pends forever. One poll therefore appends that line to the
-    // caller's buffer and returns Pending inside the following line read.
     for chunk in [1, 4096] {
         let (mut t, trace) = transport(b"aa\r\n", chunk, Some(4));
         let mut out = PREFIX.to_vec();
@@ -151,16 +124,12 @@ async fn dropping_pending_dot_block_after_one_line_rolls_back_and_poisons() {
                 "chunk {chunk}: first line consumed, next read pending (reads={reads})"
             );
             reads
-            // `future` is dropped here, cancelling the pending dot-block
-            // after one line was appended to `out`.
         };
         assert_eq!(
             trace.lock().unwrap().reads,
             reads_after_poll,
             "chunk {chunk}: dropping must not read further"
         );
-        // Byte-exact rollback: exactly the prefilled prefix remains, the
-        // appended "aa\r\n" from the cancelled block is gone.
         assert_eq!(out, PREFIX, "chunk {chunk}");
         assert_eq!(out.len(), PREFIX.len(), "chunk {chunk}");
         assert_every_entrypoint_unusable_without_touching_transport(&mut t, &trace).await;
@@ -169,9 +138,6 @@ async fn dropping_pending_dot_block_after_one_line_rolls_back_and_poisons() {
 
 #[tokio::test]
 async fn dropping_pending_dot_block_after_two_lines_rolls_back_all_of_them() {
-    // Both lines are delivered, then the read for the terminator pends:
-    // rollback must remove every line the cancelled block appended, not
-    // just the most recent one.
     let wire = b"aa\r\n..b\r\n";
     let (mut t, trace) = transport(wire, 4096, Some(wire.len()));
     let mut out = PREFIX.to_vec();
@@ -189,14 +155,12 @@ async fn dropping_dot_block_before_first_poll_neither_consumes_nor_poisons() {
     let (mut t, trace) = transport(wire, 4096, None);
     let mut out = PREFIX.to_vec();
     {
-        // Created and dropped at the end of this block without a single poll.
         let _future = pin!(t.read_dot_block(&mut out));
     }
     assert_eq!(out, PREFIX);
     assert_eq!(trace.lock().unwrap().reads, 0, "unpolled future read input");
     assert_eq!(trace.lock().unwrap().writes, 0);
 
-    // The same connection then completes the same dot-block normally.
     t.read_dot_block(&mut out).await.unwrap();
     let mut expected = PREFIX.to_vec();
     expected.extend_from_slice(b"aa\r\n");
@@ -222,9 +186,6 @@ async fn completed_dot_block_retains_output_and_connection_stays_usable() {
 
 #[tokio::test]
 async fn returned_eof_error_still_rolls_back_and_poisons() {
-    // Positive control for the pre-existing returned-error contract: a
-    // truncated block (EOF before the lone `.`) keeps its current behavior
-    // alongside whatever cancellation cleanup is added.
     let (mut t, trace) = transport(b"aa\r\n", 4096, None);
     let mut out = PREFIX.to_vec();
     let err = t.read_dot_block(&mut out).await.unwrap_err();

@@ -1,24 +1,3 @@
-//! CopyObject: a new generation that references the extents of its source.
-//!
-//! Nothing is read, re-encrypted or posted. The copy is one catalogue
-//! batch, guarded on the source still being the live object it was when
-//! its conditions were checked. From then on the extents are in service
-//! for as long as either generation is live.
-//!
-//! Served only when `SERVER_SIDE_COPY` is on (see `BridgeConfig`).
-//!
-//! `If-None-Match: *` and `If-Match` are conditions on the destination
-//! key, as for a PutObject, and judged by the same batch. The
-//! `x-amz-copy-source-if-*` headers are conditions on the source.
-//!
-//! Not served, each `501 NotImplemented`:
-//! - a source in another bucket. Its file keys are wrapped under that
-//!   bucket's data key, so the copy would need a second wrapped key per
-//!   extent;
-//! - a source `versionId` where the catalogue has no versioning, and in
-//!   UploadPartCopy;
-//! - a checksum algorithm other than the one stored with the source.
-
 use std::cell::Cell;
 
 use velmora::rng::{FillRandom, SystemRng};
@@ -43,13 +22,8 @@ use crate::types::{
     Precondition, S3Response, VersionRef, VersionStamp,
 };
 
-/// Times the copy is re-planned when the source changes under it.
 const ATTEMPTS: usize = 3;
 
-/// The key `x-amz-copy-source` names, in the request's own bucket.
-///
-/// The value is `/bucket/key` or `bucket/key`, percent-encoded like a
-/// request path, so it is parsed by the same rules.
 pub(super) fn source_key(
     headers: &Headers,
     policy: &Policy,
@@ -61,9 +35,6 @@ pub(super) fn source_key(
     }
 }
 
-/// [`source_key`] with the `versionId` the source names, read only where
-/// `versions` (the catalogue has versioning); elsewhere one is
-/// `NotImplemented`.
 fn source_version(
     headers: &Headers,
     policy: &Policy,
@@ -96,9 +67,6 @@ fn source_version(
         .key
         .filter(|k| !k.is_empty())
         .ok_or_else(|| s3_error(ErrorCode::InvalidArgument))?;
-    // The caller holds write on the destination bucket, which includes
-    // read. Any other bucket is refused without a lookup, so the answer
-    // says nothing about which buckets exist.
     if source.bucket != bucket.name {
         return Err(S3Response::error(
             501,
@@ -109,8 +77,6 @@ fn source_version(
     Ok((key, version))
 }
 
-/// Judges the `x-amz-copy-source-if-*` conditions of a copy on the
-/// generation it reads from.
 fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3Response> {
     let metadata = ObjectMetadata::new(
         generation.id.as_str().to_owned(),
@@ -126,10 +92,6 @@ fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3R
         .map_err(s3_error)
 }
 
-/// The live generation a copy reads from, after its
-/// `x-amz-copy-source-if-*` conditions held: the generation row alone.
-/// UploadPartCopy reads the extents of its range by the id of this
-/// generation, as a GET does.
 pub(super) async fn source_generation<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     headers: &Headers,
@@ -170,17 +132,6 @@ fn source_too_large() -> S3Response {
     )
 }
 
-/// The live object a CopyObject shares its extents with, every extent
-/// row of it, after the `x-amz-copy-source-if-*` conditions held.
-///
-/// A copy names every extent of its source in one recovery record and
-/// loads every row for that, so a source of more than
-/// [`SINGLE_RECORD_EXTENTS`] extents is refused, and it is refused on
-/// its generation row, before any extent row is read. The key can get
-/// another generation between the two reads, so what was loaded is
-/// judged again, on its conditions and on its count; only in that
-/// window are the rows of a source above the limit read before it is
-/// refused.
 async fn source_object<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     headers: &Headers,
@@ -230,9 +181,6 @@ where
     Ok((generation, extents, stamp))
 }
 
-/// The version the current source of a copy is, by the id of the
-/// generation copied (so a later write to the key does not change it):
-/// none where the bucket never had versioning configured.
 async fn current_stamp<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
@@ -309,22 +257,17 @@ where
     if generation.extent_count > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
-    // Every extent, by the range of the whole object. An empty object's
-    // one empty extent begins at 0, where a range of one byte looks.
     let extents = bridge
         .catalog
         .extents_in(&generation.id, 0, generation.size.max(1))
         .await
         .map_err(|e| noted(fault, e))?;
     if u32::try_from(extents.len()).ok() != Some(generation.extent_count) {
-        // Taken by a delete of the version since it was read.
         return Err(super::versioning::no_such_version());
     }
     Ok((generation, extents, stamp))
 }
 
-/// `PUT /bucket/key` with `x-amz-copy-source`. The caller authenticated
-/// the request and passed the mutation gates.
 pub(super) async fn copy_object<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     authed: &Authed,
@@ -350,16 +293,12 @@ where
             "Server-side copy is not enabled.",
         ));
     }
-    // A copy has no body; one that was sent would be silently dropped.
-    // It can come without a declared length, so the stream is asked too.
     if declared.is_some_and(|len| len != 0) || !crate::ingress::body_is_empty(body).await {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
     if authed.headers.get("x-amz-copy-source-range").is_some() {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
-    // No bytes arrive, so there is nothing a checksum value could be
-    // checked against.
     if ChecksumAlgorithm::ALL
         .iter()
         .any(|a| authed.headers.get(a.header()).is_some())
@@ -397,9 +336,6 @@ where
     }
 
     for _ in 0..ATTEMPTS {
-        // A condition on the destination that does not hold now is
-        // answered before anything is written for the copy, the floor of
-        // the key included.
         if let Some(condition) = &condition {
             check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
         }
@@ -415,8 +351,6 @@ where
         .await
         .inspect_err(|_| mark_noted(observed, Stage::Lookup, &fault))?;
         observed.record_size(from.size);
-        // The copy keeps the checksum stored with the source. Computing
-        // another one would mean reading every byte.
         if wanted.is_some_and(|a| stored_checksum(&from).map(|c| c.algorithm()) != Some(a)) {
             return Err(S3Response::error(
                 501,
@@ -424,13 +358,6 @@ where
                 "A copy keeps the checksum of its source; computing another is not implemented.",
             ));
         }
-        // The newest id on the destination key, its live generation or
-        // its floor, so that the copy's id sorts after it. The batch
-        // holds the copy to that. The floor also covers the attempt that
-        // lost: should its record have survived, it sorts before this
-        // one. The id of the source does not matter: a replay applies
-        // the two records in either order (`sql/replay.rs`), and a copy
-        // onto its own source finds it as the newest id of the key.
         let newest = bridge
             .catalog
             .newest_id(&bucket.id, key)
@@ -452,7 +379,6 @@ where
             state: GenerationState::Live,
             size: from.size,
             etag: from.etag.clone(),
-            // The bytes are the source's, whatever the directive says.
             checksum_json: from.checksum_json.clone(),
             content_json,
             user_meta_json,
@@ -467,8 +393,6 @@ where
             checksum: stored_checksum(&generation),
             modified_ms: now.0,
         };
-        // A condition on the destination that does not hold ends the
-        // copy here, before a record exists under this id.
         hold_precondition(
             bridge,
             &bucket.id,
@@ -478,10 +402,6 @@ where
             observed,
         )
         .await?;
-        // The recovery record is durable before the catalogue batch, as
-        // for a PUT. It describes every extent in full, so a replay can
-        // rebuild the copy when the source it shares them with is gone.
-        // The extents have the same places in the copy as in the source.
         let record = write_generation(
             &bridge.catalog,
             &bridge.safety,
@@ -529,12 +449,6 @@ where
                 return Err(s3_error(ErrorCode::SlowDown));
             }
         };
-        // The source was overwritten or deleted since it was read, the
-        // destination got a generation this id does not sort after, or
-        // the condition on the destination no longer holds.
-        // Nothing was published under this id, so its record must not
-        // publish it in a replay either. A record that cannot be removed
-        // ends the request: no copy was made, and the caller is told so.
         discard_before_retry(
             bridge,
             &copy.generation,
@@ -543,10 +457,7 @@ where
             observed,
         )
         .await?;
-        // Refused as well when a replay started after this request
-        // passed the gate.
         restore_gate_observed(bridge, observed).await?;
-        // Plan again against what is live now.
     }
     observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(unavailable())

@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Regression test for the history scan's git log options.
-#
-# Usage: gitleaks-log-opts-test.sh <gitleaks-binary> <config> <log-opts>
-# Needs git and jq.
-#
-# Builds a throwaway repository with two known bypasses of a plain
-# `--log-opts=HEAD` history scan and asserts that <log-opts> catches both:
-#   1. a secret in a file marked `-diff` in .gitattributes (git log -p prints
-#      "Binary files differ" instead of the patch, so gitleaks sees nothing);
-#   2. a secret added only while resolving a merge conflict (git log -p prints
-#      no patch for merge commits by default).
-# It also asserts that `HEAD` alone misses each case, so the test proves the
-# options matter rather than passing on some unrelated finding.
-#
 # The scan uses <config> (the repo's .gitleaks.toml), so an allowlist there
 # that hid these findings would fail this test too. The fake token is
 # assembled at run time so this file itself is not a finding.
@@ -29,7 +15,6 @@ log_opts="$3"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gitleaks-log-opts-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-# Fake GitHub PAT shape (rule github-pat). Clearly fake, never valid.
 fake_token="ghp""_FakeTestSecretDoNotUse0123456789abcd"
 
 new_repo() {
@@ -66,7 +51,6 @@ scan() {
 }
 : > "$work/empty-ignore"
 
-# Case 1: secret hidden behind a `-diff` attribute.
 r1="$(new_repo diff-attr)"
 printf 'creds.env -diff\n' > "$r1/.gitattributes"
 git -C "$r1" add .gitattributes
@@ -75,7 +59,6 @@ printf 'TOKEN=%s\n' "$fake_token" > "$r1/creds.env"
 git -C "$r1" add creds.env
 git -C "$r1" commit -q -m creds
 
-# Case 2: secret added only in a merge-conflict resolution.
 r2="$(new_repo merge-resolution)"
 printf 'value=base\n' > "$r2/conf"
 git -C "$r2" add conf
@@ -93,7 +76,6 @@ fi
 printf 'value=%s\n' "$fake_token" > "$r2/conf"
 git -C "$r2" add conf
 git -C "$r2" commit -q --no-edit
-# Neither parent holds the token: only the resolution adds it.
 for parent in HEAD^1 HEAD^2; do
   # Capture first: `git log | grep -q` can lose to SIGPIPE under pipefail.
   parent_log="$(git -C "$r2" log -p "$parent")"

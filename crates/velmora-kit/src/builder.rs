@@ -19,15 +19,10 @@ use velmora_bridge::{
 
 #[derive(Default, Deserialize)]
 pub struct BuildAnnotations {
-    /// Optional independent whole-object digests, indexed by generation ID.
     #[serde(default)]
     pub source_md5: BTreeMap<String, Vec<u8>>,
-    /// Optional Drive manifest identities, scoped to the named destination
-    /// bucket and exact key/size, not to matching keys in every bucket.
     #[serde(default)]
     pub source_objects: Vec<SourceObject>,
-    /// When provided, only a plan matching a released catalogue revision is
-    /// usable. An unobserved extent is not assumed released.
     #[serde(default)]
     pub released: Option<BTreeMap<String, Release>>,
 }
@@ -46,7 +41,6 @@ pub struct Release {
     pub verified: Option<Vec<Verified>>,
 }
 
-/// Names are also tar paths. A storage namespace is never a local path.
 pub fn eligible_record(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("m/") else {
         return false;
@@ -79,8 +73,6 @@ pub struct Comparison {
     pub missing_examples: Vec<String>,
 }
 
-/// Compare eligible names before building. The result contains names only
-/// for a private diagnostic; never publish it in the plaintext manifest.
 pub fn cross_check<'a>(
     safety: impl IntoIterator<Item = &'a str>,
     e2: impl IntoIterator<Item = &'a str>,
@@ -139,10 +131,6 @@ fn load_checked(
     Ok(sealed)
 }
 
-/// Build the full index from one immutable listing of a record store. A
-/// store may be a local staging directory; the library performs no writes.
-/// The caller cross-checks source listings and uses exactly those names for
-/// packing and building. Records are opened with their exact original names.
 pub fn build_entries(
     names: impl IntoIterator<Item = String>,
     get: impl FnMut(&str) -> Result<Option<Vec<u8>>, Error>,
@@ -154,7 +142,6 @@ pub fn build_entries(
 
 #[derive(Default)]
 pub struct BuildStats {
-    /// Number of selected plans whose parity addendum could not be used.
     pub parity_omitted: u64,
 }
 
@@ -218,8 +205,6 @@ pub fn build_entries_with_stats(
                 match (&generation, &old.generation) {
                     (None, None) => continue,
                     (Some(a), Some(b)) => {
-                        // A record can exist in both layouts; equal identities
-                        // must not silently select different object data.
                         let prior = load_checked(&mut get, &records, b)?;
                         let prior =
                             open_manifest(kek, b, &prior).map_err(|_| Error::Authentication)?;
@@ -434,8 +419,6 @@ fn extent_base(bucket_id: &str, e: ExtentRecord) -> Result<Extent, Error> {
 }
 
 fn attach_plan(e: &mut Extent, plan: ArticleManifest) -> Result<bool, Error> {
-    // Check count before expanding spans; a malformed gigantic size cannot
-    // drive an allocation based only on the supplied numeric size.
     let subsequent = e
         .cipher_size
         .saturating_sub(velmora::article::ARTICLE_ZERO_PAYLOAD_BYTES);

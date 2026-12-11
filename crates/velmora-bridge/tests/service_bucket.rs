@@ -1,6 +1,3 @@
-//! HeadBucket, GetBucketLocation and a SigV4-signed CreateBucket through
-//! `Bridge::handle`.
-
 mod service_support;
 
 use service_support::*;
@@ -29,7 +26,6 @@ async fn head_bucket_answers_for_a_granted_bucket_only() {
     assert_eq!(ok.header("x-amz-bucket-region"), Some(REGION));
     assert!(ok.body.is_empty());
 
-    // Not granted and missing look the same, with no body.
     for name in [other.name.as_str(), "bkt-missing"] {
         let resp = rig
             .call(&signer, Method::Head, &format!("/{name}"), &[], &[], b"")
@@ -38,7 +34,6 @@ async fn head_bucket_answers_for_a_granted_bucket_only() {
         assert!(resp.body.is_empty());
     }
 
-    // A read-only grant may probe too.
     let ro = rig
         .key("AKIDREADONLY00000001", secret(), KeyStatus::Active)
         .await;
@@ -138,7 +133,6 @@ async fn signed_create_bucket_only_confirms_an_owned_bucket() {
         "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{REGION}</LocationConstraint></CreateBucketConfiguration>"
     );
 
-    // rclone's pre-upload CreateBucket on a bucket it may write.
     let resp = rig
         .call(
             &signer,
@@ -154,8 +148,6 @@ async fn signed_create_bucket_only_confirms_an_owned_bucket() {
         (409, "BucketAlreadyOwnedByYou")
     );
 
-    // A new name is not created by a key, and is not told apart from a
-    // bucket that exists without a grant.
     let other = rig.bucket("bkt-not-granted", true).await;
     for name in ["bkt-brand-new", other.name.as_str()] {
         let resp = rig
@@ -180,7 +172,6 @@ async fn signed_create_bucket_only_confirms_an_owned_bucket() {
         .unwrap()
         .is_none());
 
-    // Read-only is not write.
     let ro = rig
         .key("AKIDREADONLY00000001", secret(), KeyStatus::Active)
         .await;
@@ -190,7 +181,6 @@ async fn signed_create_bucket_only_confirms_an_owned_bucket() {
         .await;
     assert_eq!((resp.status, code(&resp).as_str()), (403, "AccessDenied"));
 
-    // A bad signature is refused before any answer about the bucket.
     let mut req = signer.sign(
         rig.now(),
         Method::Put,
@@ -213,7 +203,6 @@ async fn signed_create_bucket_only_confirms_an_owned_bucket() {
     );
 }
 
-/// rclone's CreateBucket carries `x-amz-bucket-object-lock-enabled: false`.
 #[tokio::test(flavor = "current_thread")]
 async fn signed_create_bucket_accepts_object_lock_disabled_only() {
     let rig = rig_selected();

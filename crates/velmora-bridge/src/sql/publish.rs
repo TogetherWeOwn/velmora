@@ -1,14 +1,3 @@
-//! The set-based publish: the statements that give a generation its
-//! extents, shared by CompleteMultipartUpload and a recovery replay.
-//!
-//! The placements of a generation travel as JSON text, one bound value
-//! per statement: `[["<extent id>",<seq>,<plain offset>],...]`. A value
-//! holds as many placements as the database takes in one statement
-//! ([`SqlLimits`], read from the [`crate::ports::Sql`] adapter), so the
-//! batch has one adopt statement per value instead of one per extent.
-//! Everything else in the batch is unchanged: its guards, in their
-//! order, decide whether what was adopted is the object.
-//!
 //! Join order and the unary `+` are part of the SQLite statements, not style.
 //! The values are the outer loop (`CROSS JOIN`, and `FROM m` in the
 //! update), and the `+` keeps the filters on `extents` from being used
@@ -23,8 +12,6 @@ use crate::types::{
     BridgeError, BucketId, ExtentPlacement, GenerationId, PartPlacement, Result, UploadId,
 };
 
-/// The placements of one statement as `m(extent_id, seq, off)`, read
-/// from the value bound as `?2`.
 macro_rules! placed {
     () => {
         "WITH m(extent_id, seq, off) AS (SELECT json_extract(value,'$[0]'), \
@@ -32,8 +19,6 @@ macro_rules! placed {
     };
 }
 
-/// Adopts the staged extents of the value into generation `?1` of bucket
-/// `?3`.
 macro_rules! adopt {
     ($input:expr) => {
         concat!(
@@ -46,8 +31,6 @@ macro_rules! adopt {
     };
 }
 
-/// A replay adopts whatever staged extent of the bucket the record
-/// names: its extents were put there, staged, from the same record.
 const ADOPT_RECORD: &str = adopt!(placed!());
 
 macro_rules! upload_source {
@@ -59,7 +42,6 @@ macro_rules! upload_source {
     };
 }
 
-/// A Complete adopts an extent only if a part of upload `?4` names it.
 const ADOPT_UPLOAD: &str = concat!(adopt!(placed!()), upload_source!());
 
 macro_rules! placed_pg {
@@ -95,9 +77,6 @@ const ADOPT_RECORD_PG: &str = concat!(
 );
 const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!());
 
-// Each selected part contributes its first extent and its later pieces.
-// The first id ties the statement to the exact part validated by Complete.
-// The upload revision guard runs before this statement in the same batch.
 macro_rules! placed_parts {
     ($selected:literal) => {
         concat!(
@@ -173,10 +152,6 @@ pub(super) fn adopt_parts_in(
         .collect()
 }
 
-/// References the extents of the value that another generation of the
-/// bucket holds: the two share them through a copy. An extent this
-/// generation adopted has its reference already (trigger
-/// `generation_extents_on_adopt`) and does not match.
 const REFERENCE_SHARED: &str = concat!(
     placed!(),
     "INSERT OR IGNORE INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
@@ -193,21 +168,12 @@ const REFERENCE_SHARED_PG: &str = concat!(
      ON CONFLICT (generation_id, seq) DO NOTHING"
 );
 
-/// Whose extents a generation takes.
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
-    /// The parts of this upload, and nothing else.
     Upload(&'a UploadId),
-    /// The extents a recovery record names, shared ones included.
     Record,
 }
 
-/// The placements as bound values: JSON arrays in `seq` order of the
-/// slice, each within `limits`.
-///
-/// A value is closed when the next placement would take it past either
-/// limit, so none is ever built above `limits.value_bytes`. A single
-/// placement that does not fit a value is refused.
 pub(super) fn placement_values(
     placements: &[ExtentPlacement],
     limits: SqlLimits,
@@ -219,15 +185,11 @@ pub(super) fn placement_values(
     let mut value = String::new();
     let mut held = 0usize;
     for p in placements {
-        // `serde_json` escapes the id: it comes from a recovery record on
-        // the replay path, and is text like any other there.
         let id = serde_json::to_string(p.extent_id.as_str())
             .map_err(|_| BridgeError::Invalid("an extent id that is not JSON text"))?;
-        // Offsets are stored as SQLite integers; JSON carries no more.
         let offset = i64::try_from(p.plain_offset)
             .map_err(|_| BridgeError::Invalid("integer out of SQL range"))?;
         let entry = format!("[{id},{},{offset}]", p.seq);
-        // The brackets of the value and the comma before this entry.
         if entry.len().saturating_add(2) > limits.value_bytes {
             return Err(TOO_LARGE);
         }
@@ -249,13 +211,6 @@ pub(super) fn placement_values(
     Ok(values)
 }
 
-/// The statements that give generation `g` of `bucket` the extents of
-/// `values` ([`placement_values`]): one per value for an upload, two per
-/// value for a record. They follow the insert of the generation row and
-/// come before the guards that count and measure what was taken.
-///
-/// Running them again changes nothing: an adopted extent is no longer
-/// staged, and a reference that exists is ignored.
 pub(super) fn adopt_in(
     dialect: Dialect,
     g: &GenerationId,
@@ -315,7 +270,6 @@ mod tests {
             .collect()
     }
 
-    /// The values, parsed and put end to end.
     fn parsed(values: &[String]) -> Vec<(String, u32, u64)> {
         values
             .iter()
@@ -350,9 +304,7 @@ mod tests {
             .collect();
         assert_eq!(rows, [100, 100, 50]);
         assert_eq!(parsed(&values), expected(&all));
-        // Nothing to place is no value, and so no statement.
         assert!(placement_values(&[], limits).unwrap().is_empty());
-        // A row limit of 0 is read as 1, never as "no rows".
         let one = SqlLimits {
             set_rows: 0,
             ..limits
@@ -366,8 +318,6 @@ mod tests {
         let whole = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(whole.len(), 1);
         let size = whole[0].len();
-        // At the border: the limit is the size of the whole list, then
-        // one byte less.
         let exact = SqlLimits {
             value_bytes: size,
             set_rows: 25_000,
@@ -384,7 +334,6 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert!(values.iter().all(|v| v.len() < size));
         assert_eq!(parsed(&values), expected(&all));
-        // Every limit below it holds as well.
         for value_bytes in [64, 65, 100, 1_000, 4_096, 50_000] {
             let limits = SqlLimits {
                 value_bytes,
@@ -402,7 +351,6 @@ mod tests {
 
     #[test]
     fn the_d1_limits_keep_a_value_under_what_d1_takes() {
-        // The largest object standard clients can send, at 8 MiB slices.
         let all = placements(131_072);
         let values = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(values.len(), 6);
@@ -427,7 +375,6 @@ mod tests {
             ..limits
         };
         assert_eq!(placement_values(&all[..1], limits).unwrap().len(), 1);
-        // An offset SQLite cannot hold is refused, not rounded.
         let mut far = placements(1);
         far[0].plain_offset = u64::MAX;
         assert!(placement_values(&far, SqlLimits::D1).is_err());

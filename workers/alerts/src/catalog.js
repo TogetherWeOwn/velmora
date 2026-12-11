@@ -1,12 +1,3 @@
-// Readings of the S3 Worker's PostgreSQL catalogue and export bucket (R2).
-//
-// Read-only: every statement here is a SELECT. The outbox reads use
-// the stage and next_at index:
-//   - the oldest due row of a stage: outbox_due (stage, next_at), 1 row;
-//   - dead rows: outbox_due, at most DEAD_CAP rows (normally none);
-//   - the attempts of the 20 soonest rows of a stage: outbox_due, 20 rows.
-// The provider_health table has one row per known provider.
-
 import { Client } from "pg";
 import { recoveryConditions } from "./recovery.js";
 
@@ -18,18 +9,9 @@ export const SQL = Object.freeze({
     "ORDER BY next_at, seq LIMIT 1",
   dead: `SELECT count(*) AS n FROM (SELECT 1 FROM outbox WHERE stage = 'dead' LIMIT ${DEAD_CAP})`,
   providers: "SELECT provider_id, cooldown_until, last_failure_reason FROM provider_health",
-  // The attempts of the 20 soonest rows of a stage, due or not: a row that
-  // fails is put back with a later next_at, so when every attempt fails
-  // the soonest rows carry high counts too. Healthy production: 0 or 1.
-  // Ordered along outbox_due; reads the 20 table rows (attempts and
-  // last_error are not in the index).
   attempts: "SELECT attempts, last_error FROM outbox WHERE stage = $1 ORDER BY next_at, seq LIMIT 20",
 });
 
-// Complete exports: d1/<database>/<restore point ms>.sql (one object, as
-// workers/s3-bridge/ops/catalog-export.sh writes it) or
-// d1/<database>/<restore point ms>.manifest.json (a split export, whose
-// manifest is written last; its parts alone are an incomplete export).
 export const EXPORT_PREFIX = "d1/velmora-catalog/";
 
 async function head(query, stage, now) {
@@ -37,10 +19,7 @@ async function head(query, stage, now) {
   return r ? { id: String(r.extent_id), nextAt: Number(r.next_at) } : null;
 }
 
-/** Newest complete export time (ms) among the recent ones; null when none. */
 export async function newestExport(bucket, now, prefix = EXPORT_PREFIX) {
-  // Keys sort by their 13-digit ms, so listing from three days back reads
-  // a few keys, however many exports have piled up before that.
   const startAfter = `${prefix}${String(now - 3 * 86_400_000).padStart(13, "0")}`;
   let newest = null;
   let cursor;
@@ -55,11 +34,6 @@ export async function newestExport(bucket, now, prefix = EXPORT_PREFIX) {
   return newest;
 }
 
-/**
- * Takes the readings. A reading that fails is left out and named in
- * `errors`; the others still count.
- * opts.checkExport: list the export bucket this tick (hourly is enough).
- */
 export async function readSnapshot(env, now, opts = {}) {
   const snap = {
     now,
@@ -83,9 +57,6 @@ export async function readSnapshot(env, now, opts = {}) {
         `${stage} attempts`,
         async () => {
           const rows = await query(SQL.attempts, [stage]);
-          // A verify that finds articles not yet propagated is put back as
-          // a failure (missing-pending) and counts an attempt: that is a
-          // scheduled wait, not a failing job.
           snap.attempts[stage] = rows.map((x) =>
             x.last_error === "missing-pending" ? 0 : Number(x.attempts),
           );

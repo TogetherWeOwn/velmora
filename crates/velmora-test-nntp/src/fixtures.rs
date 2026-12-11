@@ -1,5 +1,3 @@
-//! Synthetic fixture corpus.
-//!
 //! All audio bytes are **synthesized sine tones generated at runtime**
 //! (8-bit PCM WAV, 8 kHz, ≤ 0.25 s). No sampled, copyrighted, or
 //! network-fetched audio is embedded: the corpus is CC0 by construction
@@ -9,7 +7,6 @@
 
 use std::collections::HashMap;
 
-/// A single servable article.
 #[derive(Clone, Debug)]
 pub struct Article {
     pub message_id: String,
@@ -18,13 +15,10 @@ pub struct Article {
     pub subject: String,
     pub from: String,
     pub date: String,
-    /// Full article text (headers + blank line + body), CRLF, no dot-stuffing.
     pub raw: Vec<u8>,
-    /// Raw payload bytes before yEnc (for test assertions).
     pub payload: Vec<u8>,
 }
 
-/// Generate a tiny 8-bit PCM WAV sine tone. Deterministic, CC0.
 pub fn generate_wav_bytes(freq_hz: f32, duration_ms: u32, sample_rate: u32) -> Vec<u8> {
     let n = (sample_rate * duration_ms / 1000) as usize;
     let mut data = Vec::with_capacity(n);
@@ -38,19 +32,18 @@ pub fn generate_wav_bytes(freq_hz: f32, duration_ms: u32, sample_rate: u32) -> V
     wav.extend_from_slice(&(36 + n as u32).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&(sample_rate).to_le_bytes()); // byte rate (8-bit mono)
-    wav.extend_from_slice(&1u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(&(sample_rate).to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&(n as u32).to_le_bytes());
     wav.extend_from_slice(&data);
     wav
 }
 
-/// Deterministic pseudorandom filler (xorshift32) — no `rand` dependency.
 pub fn pseudo_random(seed: u32, len: usize) -> Vec<u8> {
     let mut x = seed.max(1);
     let mut out = Vec::with_capacity(len);
@@ -63,7 +56,6 @@ pub fn pseudo_random(seed: u32, len: usize) -> Vec<u8> {
     out
 }
 
-/// Single-part article with spec-conformant framing (`size` + `crc32`).
 fn article_single(
     number: u32,
     group: &str,
@@ -83,10 +75,6 @@ fn article_single(
     finish_article(number, group, subject, message_id, payload, body)
 }
 
-/// Multi-part article: `=ybegin size=` is the whole file size, `=ypart`
-/// carries this part's 1-based byte offset range, and `=yend` carries the
-/// part length plus `pcrc32`. All parts of one file share `yenc_file` so
-/// name-based grouping sees a single file.
 #[allow(clippy::too_many_arguments)]
 fn article_part(
     number: u32,
@@ -144,13 +132,11 @@ fn finish_article(
     }
 }
 
-/// Build the default corpus. Group: `alt.binaries.nntune.test`.
 pub fn default_corpus() -> Vec<Article> {
     let group = "alt.binaries.nntune.test";
     let mut articles = Vec::new();
     let mut number = 1u32;
 
-    // 1. Single-part yEnc WAV (440 Hz, 120 ms).
     let wav = generate_wav_bytes(440.0, 120, 8000);
     articles.push(article_single(
         number,
@@ -162,8 +148,6 @@ pub fn default_corpus() -> Vec<Article> {
     ));
     number += 1;
 
-    // 2. Multi-part (3 parts) 660 Hz tone, split into thirds. All parts share
-    // one yEnc file name; offsets are 1-based byte ranges into the full file.
     let wav3 = generate_wav_bytes(660.0, 210, 8000);
     let full3 = wav3.len() as u64;
     let chunk = wav3.len().div_ceil(3);
@@ -186,9 +170,6 @@ pub fn default_corpus() -> Vec<Article> {
         number += 1;
     }
 
-    // 3. Obfuscated subjects (same 550 Hz payload, 3 parts). Subjects stay
-    // opaque per part, but the yEnc file name is shared so name-based
-    // grouping sees one 3-part file.
     let wav_obf = generate_wav_bytes(550.0, 180, 8000);
     let full_obf = wav_obf.len() as u64;
     let chunk = wav_obf.len().div_ceil(3);
@@ -213,7 +194,6 @@ pub fn default_corpus() -> Vec<Article> {
         number += 1;
     }
 
-    // 4. Rar-style payload: "Rar!" marker + filler (simulated encrypted header).
     let mut rar_payload = b"Rar!\x1a\x07\x01\x00".to_vec();
     rar_payload.extend(pseudo_random(0xC0FFEE, 512));
     articles.push(article_single(
@@ -226,7 +206,6 @@ pub fn default_corpus() -> Vec<Article> {
     ));
     number += 1;
 
-    // 5. 7z-style payload: "7z" marker + filler.
     let mut seven_payload = b"7z\xbc\xaf\x27\x1c".to_vec();
     seven_payload.extend(pseudo_random(0x7E57, 512));
     articles.push(article_single(
@@ -239,7 +218,6 @@ pub fn default_corpus() -> Vec<Article> {
     ));
     number += 1;
 
-    // 6. Plain-text article (non-yEnc control).
     let text_raw = "From: fixture@nntune.test\r\nNewsgroups: alt.binaries.nntune.test\r\nSubject: NNTune-Fixture hello [01/01]\r\nDate: Mon, 13 Oct 2026 00:00:00 +0000\r\nMessage-ID: <plain-hello-001@nntune.test>\r\nLines: 2\r\n\r\nhello nntune\r\n".to_string();
     articles.push(Article {
         message_id: "<plain-hello-001@nntune.test>".to_string(),
@@ -255,12 +233,6 @@ pub fn default_corpus() -> Vec<Article> {
     articles
 }
 
-/// Render a minimal NZB 1.1 document for the given articles. Segment
-/// text carries the bare shared-rule identity (corpus keys arrive
-/// bracketed and are unbracketed here at the fixture boundary, never by
-/// the parser, which refuses non-bare spellings). `bytes=` is the encoded
-/// article length (`Article::raw`: headers + yEnc body + CRLF, before NNTP
-/// dot-stuffing/status/terminator), never the decoded payload length.
 pub fn nzb_for(articles: &[&Article], group: &str) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/nzb/nzb-1.1\">\n");
     for a in articles {
@@ -276,13 +248,6 @@ pub fn nzb_for(articles: &[&Article], group: &str) -> String {
     out
 }
 
-/// Render a minimal NZB 1.1 document with ONE `<file>` element carrying the
-/// given articles as sequentially numbered segments (`number="1..=n"`).
-/// The true multipart shape: one logical file split across articles. The
-/// production parser, NNTP fetch and yEnc decode path must handle several
-/// segments per file — one file per segment (what [`nzb_for`] emits) never
-/// exercises that. Subject is the first article's (multipart parts share
-/// the file subject); escaping and encoded article sizes match [`nzb_for`].
 pub fn nzb_for_multipart(articles: &[&Article], group: &str) -> String {
     assert!(
         !articles.is_empty(),
@@ -313,12 +278,10 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Message-IDs the server must answer `430` for even if present (fault injection).
 pub fn always_missing_ids() -> Vec<String> {
     vec!["<missing-430@nntune.test>".to_string()]
 }
 
-/// Lookup helpers shared by server and tests.
 pub fn index_by_id(articles: &[Article]) -> HashMap<String, Article> {
     articles
         .iter()
@@ -340,7 +303,6 @@ mod tests {
         assert!(ids.contains(&"<obf-550-part1-of-3@nntune.test>"));
         assert!(ids.contains(&"<enc-rar-001@nntune.test>"));
         assert!(ids.contains(&"<enc-7z-001@nntune.test>"));
-        // yEnc round-trips through the served body (after the header blank line).
         let single = c
             .iter()
             .find(|a| a.message_id == "<single-yenc-001@nntune.test>")

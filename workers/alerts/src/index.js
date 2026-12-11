@@ -1,15 +1,3 @@
-// velmora-alerts: emails the operator when something important breaks.
-//
-//   scheduled (every 5 min)  cheap checks of the catalogue (catalog.js,
-//                            checks.js), then emails what holds
-//   scheduled (daily)        the digest
-//   queue (dead-letter)      counts what lands in the dead-letter queue
-//   POST /v1/alert           reports from the operator host and CI
-//                            (bearer INGEST_TOKEN)
-//   GET /                    "ok", for an uptime check
-//
-// The alerts Worker can run even when the S3 Worker is unavailable.
-
 import { evaluate, figures, readingOf } from "./checks.js";
 import { readSnapshot } from "./catalog.js";
 import { readQueueLag } from "./queue-lag.js";
@@ -18,11 +6,8 @@ import { alertMessage, digestMessage, send } from "./email.js";
 
 const KEY_RE = /^[a-z0-9][a-z0-9._:-]{0,99}$/;
 const MAX_BODY = 16 * 1024;
-// Control characters (CR, LF ...) never reach a subject line.
 const oneLine = (s) => String(s).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
 const SOURCES = new Set(["host", "ci"]);
-// Keep the set finite: an alert can page once per code per hour. Never
-// persist caller-provided text, mail addresses, or message metadata.
 const MAIL_TITLES = new Map(Object.entries({
   delivery_dlq: "Mail delivery dead-lettered",
   delivery_failed: "Mail delivery exhausted its retries",
@@ -62,10 +47,6 @@ function dailyCap(env) {
   return Number.isFinite(n) && n > 0 ? n : 30;
 }
 
-/**
- * Emails the alert row if its claim succeeds: "sent", "failed" (the claim
- * is given back, the next tick retries) or "held" (not due, or capped).
- */
 export async function maybeSend(env, row, now, forMs) {
   const mailCap = Number(env.MAIL_DAILY_EMAIL_CAP);
   const claim = await store.claimSend(env.STATE, row, now, {
@@ -83,14 +64,9 @@ export async function maybeSend(env, row, now, forMs) {
   }
 }
 
-/**
- * Once the daily cap is reached, one email (outside the cap) says so, at
- * most once a day, so that a new problem is not muted without a word.
- */
 async function capNotice(env, now) {
   const db = env.STATE;
   const cap = dailyCap(env);
-  // The cap held an email since the last notice (claimSend marks it).
   const hit = await store.getMeta(db, "cap_hit_at");
   const last = await store.getMeta(db, "cap_notice_at");
   if (!hit || (last && hit <= last)) return "held";
@@ -115,15 +91,12 @@ async function heartbeat(url, ok) {
   try {
     await fetch(ok ? url : `${url}/fail`, { method: "POST" });
   } catch {
-    // The monitor notices the missing ping.
   }
 }
 
-/** One check tick. Exported for tests. */
 export async function tick(env, now) {
   const db = env.STATE;
   const prevPostHead = await store.getMeta(db, "post_head");
-  // The export bucket is listed once an hour; between, the last reading holds.
   const lastExport = await store.getMeta(db, "export_check");
   const checkExport = !lastExport || now - lastExport.at >= store.HOUR;
   const recoveryFirstSeenKey = "recovery_copy_pg_first_seen";
@@ -151,10 +124,8 @@ export async function tick(env, now) {
     const row = await store.observe(db, { ...c, source: "cron", severity: "page" }, now);
     results.push(await maybeSend(env, row, now, c.forMs));
   }
-  // Reports that came in while their key waited out its hour.
   for (const row of await store.unsentEvents(db)) results.push(await maybeSend(env, row, now, 0));
   results.push(await capNotice(env, now));
-  // A reading that failed hides its condition: its keys are not cleared.
   const failed = new Set(snap.errors.map((e) => e.split(":")[0]));
   await store.resolveCron(db, conds.map((c) => c.key), now, (k) => failed.has(readingOf(k)));
   await store.expireEvents(db, now);
@@ -217,7 +188,6 @@ function timingSafeEqual(a, b) {
 const json = (status, body) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-/** POST /v1/alert: { key, title, detail?, severity?: "page"|"info", source: "host"|"ci" }. */
 export async function ingest(request, env, now) {
   const auth = request.headers.get("authorization") ?? "";
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "body too large" });
@@ -227,7 +197,6 @@ export async function ingest(request, env, now) {
   return ingestEvent(request, env, now);
 }
 
-/** Called only by the named service-binding entrypoint, never by default fetch. */
 export async function ingestMail(request, env, now, ctx) {
   if (env.MAIL_ALERTS_ENABLED !== "on") return json(503, { error: "mail alerts disabled" });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "body too large" });
@@ -269,8 +238,6 @@ async function ingestEvent(request, env, now, mailCtx) {
   );
   if (!row || severity !== "page") return json(200, { key: namespacedKey, emailed: false });
   const sending = maybeSend(env, row, now, 0);
-  // Finish the email claim even if the calling Worker times out. A replay
-  // must not be needed to recover a claim that was already taken.
   mailCtx?.waitUntil(sending);
   return json(200, { key: namespacedKey, emailed: (await sending) === "sent" });
 }
@@ -298,8 +265,6 @@ export default {
       }
       return;
     }
-    // The heartbeat reports failure when the run threw or an email could
-    // not be sent, so a broken email path is seen from outside.
     let ok = false;
     try {
       if (event.cron === (env.DIGEST_CRON ?? "30 7 * * *")) {
@@ -307,7 +272,6 @@ export default {
           await digest(env, now);
         } catch {
           await store.setMeta(env.STATE, "digest_failed", true);
-          // The scheduled failure is recorded as an exception. Use a fixed message.
           throw new Error("Alert digest failed");
         }
         ok = true;
@@ -315,8 +279,6 @@ export default {
       }
       const r = await tick(env, now);
       ok = r.sendFailures === 0;
-      // A digest that failed is sent again by the next tick (and until it
-      // goes, the heartbeat keeps reporting failure).
       const lastDigest = await store.getMeta(env.STATE, "last_digest");
       const digestFailed = await store.getMeta(env.STATE, "digest_failed");
       if (digestFailed || (lastDigest && now - lastDigest > 25 * store.HOUR)) {

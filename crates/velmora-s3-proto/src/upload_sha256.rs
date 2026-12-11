@@ -1,6 +1,3 @@
-//! SHA-256 for upload payload and extent digests. The S3 Worker can use
-//! the runtime's synchronous native hash without buffering the body.
-
 use sha2::{Digest, Sha256};
 
 #[cfg(all(target_arch = "wasm32", feature = "worker-upload-sha256"))]
@@ -33,8 +30,6 @@ export function newUploadSha256() {
     }
 }
 
-/// One running upload digest. The backend is chosen before any bytes
-/// arrive. An error after that fails the upload.
 pub struct UploadSha256(Backend);
 
 enum Backend {

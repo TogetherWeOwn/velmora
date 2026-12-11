@@ -1,40 +1,3 @@
-//! The calls of the management plane and the paths they are served on.
-//!
-//! A pure table: a method and a path give a [`Call`], or a refusal. The
-//! paths and the scopes are the contract's (`velmora_mgmt_types::paths`):
-//!
-//! | Method | Path | Call | Scope |
-//! |---|---|---|---|
-//! | GET | `/v1/readiness` | operator readiness | `tenants:read` |
-//! | POST | `/v1/tenants` | tenant create | `tenants:create` (confirmed) |
-//! | GET | `/v1/tenants/{t}` | tenant read | `tenants:read` |
-//! | POST | `/v1/smoke-tenants/erase` | erase a release fixture | `tenants:delete` (confirmed) |
-//! | GET, POST | `/v1/tenants/{t}/buckets` | list, create | `tenants:read`, `buckets:write` |
-//! | GET, DELETE | `/v1/tenants/{t}/buckets/{b}` | read, delete an empty bucket | `tenants:read`, `buckets:delete` (confirmed) |
-//! | GET, POST | `/v1/tenants/{t}/keys` | list, create | `tenants:read`, `keys:write` |
-//! | GET, PATCH, DELETE | `/v1/tenants/{t}/keys/{k}` | read, update, revoke | `tenants:read`, `keys:write`, `keys:write` |
-//! | GET | `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/days`, `/v1/tenants/{t}/usage/buckets` | usage | `usage:read` |
-//! | POST | `/v1/tenants/{t}/objects/list` | `objects.list` | `objects:list` |
-//! | POST | `/v1/tenants/{t}/objects/presign` | `objects.presign` | `objects:presign_read` |
-//!
-//! The readiness route is private operator tooling on the named entry point.
-//! It stays outside the client contract.
-//!
-//! The scope here is the **least** a call needs. Where the body asks for
-//! more (a key that can write: `keys:write_rw`; a widening: `principals:write`;
-//! a presigned PUT: `objects:presign_write`), the call's handler asks for
-//! the wider scope after it has read the body.
-//!
-//! **Not served.** A method and path of the contract's `NOT_SERVED` list
-//! answer `404 not_found`, as an unknown path does. A known path with
-//! another method answers `405 method_not_allowed` when some method of it
-//! is served, and `404 not_found` when none is.
-//!
-//! **Ids.** Each `{t}`, `{b}` and `{k}` must be of the contract's form
-//! (`velmora_mgmt_types::ids`); tenant 0 is not one. The path is matched
-//! as received, without decoding: no id holds a character that needs
-//! encoding, so an encoded one is no path. A trailing `/` is another path.
-
 use velmora_mgmt_types::ids::{
     valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id,
 };
@@ -43,7 +6,6 @@ use velmora_mgmt_types::Code;
 
 use crate::mgmt::token::Scope;
 
-/// One call of the plane, with the ids its path names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     Readiness,
@@ -66,8 +28,6 @@ pub enum Call {
     Presign { tenant: String },
 }
 
-/// The templates of every path the contract names: the served ones
-/// ([`SERVED`]) and the ones in its `NOT_SERVED` list.
 const READINESS: &str = "/v1/readiness";
 const TENANTS: &str = "/v1/tenants";
 const TENANT: &str = "/v1/tenants/{t}";
@@ -81,7 +41,6 @@ const USAGE_BUCKETS: &str = "/v1/tenants/{t}/usage/buckets";
 const OBJECTS_LIST: &str = "/v1/tenants/{t}/objects/list";
 const OBJECTS_PRESIGN: &str = "/v1/tenants/{t}/objects/presign";
 
-/// The served calls: method and path template.
 pub const SERVED: &[(&str, &str)] = &[
     ("GET", READINESS),
     ("POST", TENANTS),
@@ -107,7 +66,6 @@ fn management_tenant_id(id: &str) -> bool {
     valid_tenant_id(id) || valid_smoke_tenant_id(id)
 }
 
-/// The ids a path names, by placeholder.
 #[derive(Default)]
 struct Ids {
     t: Option<String>,
@@ -157,8 +115,6 @@ impl Call {
         Some(call)
     }
 
-    /// The method and path template of the call, as in [`SERVED`]: what
-    /// a log line names instead of the path.
     pub fn route(&self) -> (&'static str, &'static str) {
         match self {
             Call::Readiness => ("GET", READINESS),
@@ -182,7 +138,6 @@ impl Call {
         }
     }
 
-    /// The least scope of the call. See the [module](self).
     pub fn scope(&self) -> Scope {
         match self {
             Call::TenantCreate => Scope::TenantsCreate,
@@ -206,7 +161,6 @@ impl Call {
         }
     }
 
-    /// The tenant the path names, when the call targets a tenant.
     pub fn tenant(&self) -> Option<&str> {
         match self {
             Call::Readiness | Call::TenantCreate | Call::SmokeTenantErase => None,
@@ -228,26 +182,18 @@ impl Call {
         }
     }
 
-    /// Whether the call takes a JSON body: every `POST` and `PATCH`.
     pub fn takes_body(&self) -> bool {
         matches!(self.route().0, "POST" | "PATCH")
     }
 
-    /// Whether the call changes something: every call but the reads
-    /// (`GET`) and `objects/list`, a read sent as a `POST`.
     pub fn writes(&self) -> bool {
         self.route().0 != "GET" && !matches!(self, Call::ObjectList { .. })
     }
 
-    /// Whether the call needs an `Idempotency-Key`: every write but
-    /// `objects/presign`, which keeps no record.
     pub fn needs_idempotency_key(&self) -> bool {
         self.writes() && !matches!(self, Call::Presign { .. })
     }
 
-    /// Whether the call needs `Kofra-Acting-Owner-Ref`: every write but
-    /// tenant create and smoke tenant erase. Object list and presign also
-    /// take the ref.
     pub fn needs_acting(&self) -> bool {
         match self {
             Call::TenantCreate | Call::SmokeTenantErase => false,
@@ -257,15 +203,9 @@ impl Call {
     }
 }
 
-/// Why a method and path are no call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoCall {
-    /// No served call has this path, an id in it is not of its form, or
-    /// the contract does not serve it yet: `404 not_found`.
     NotFound,
-    /// A served path, another method: `405 method_not_allowed`, with the
-    /// methods served on the path (never a `NOT_SERVED` one), in table
-    /// order, for `Allow`.
     Method(Vec<&'static str>),
 }
 
@@ -277,8 +217,6 @@ impl NoCall {
         }
     }
 
-    /// The value of `Allow` for a `405`: the served methods, joined by
-    /// `, `. `None` for a `404`.
     pub fn allow(&self) -> Option<String> {
         match self {
             NoCall::NotFound => None,
@@ -287,7 +225,6 @@ impl NoCall {
     }
 }
 
-/// Every path template the contract names, served or not.
 fn templates() -> impl Iterator<Item = &'static str> {
     SERVED
         .iter()
@@ -295,7 +232,6 @@ fn templates() -> impl Iterator<Item = &'static str> {
         .map(|(_, template)| *template)
 }
 
-/// The ids of `path` if it is of `template`'s shape, each id of its form.
 fn matches(template: &str, path: &str) -> Option<Ids> {
     let mut parts = path.split('/');
     let mut ids = Ids::default();
@@ -312,7 +248,6 @@ fn matches(template: &str, path: &str) -> Option<Ids> {
     parts.next().is_none().then_some(ids)
 }
 
-/// The call of `method` on `path` (no query). See the [module](self).
 pub fn route(method: &str, path: &str) -> Result<Call, NoCall> {
     let Some((template, ids)) = templates().find_map(|t| matches(t, path).map(|ids| (t, ids)))
     else {
@@ -342,7 +277,6 @@ mod tests {
 
     const T: &str = "t_1a2b3c4d5e6f7a8b";
 
-    /// `template` with the example ids in place of its placeholders.
     fn path(template: &str) -> String {
         template
             .replace("{t}", T)
@@ -368,13 +302,11 @@ mod tests {
         let allow =
             |method: &str, template: &str| route(method, &path(template)).unwrap_err().allow();
         assert_eq!(allow("GET", TENANTS).as_deref(), Some("POST"));
-        // DELETE of a tenant is NOT_SERVED: not in `Allow`.
         assert_eq!(allow("PUT", TENANT).as_deref(), Some("GET"));
         assert_eq!(allow("DELETE", TENANT), None);
         assert_eq!(allow("PUT", KEY).as_deref(), Some("GET, PATCH, DELETE"));
         assert_eq!(allow("PATCH", BUCKET).as_deref(), Some("GET, DELETE"));
         assert_eq!(allow("GET", OBJECTS_LIST).as_deref(), Some("POST"));
-        // A path with no served method: 404 for every method.
         assert_eq!(allow("POST", "/v1/tenants/{t}/reach"), None);
     }
 
