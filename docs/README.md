@@ -33,7 +33,6 @@ anything.
 - [00 · Glossary](./internals/00_glossary.md)
 - [01 · Architecture](./internals/01_architecture.md)
 - [15 · Testing](./internals/15_testing.md)
-- [17 · Scripts](./internals/17_scripts.md)
 - [Archive identities v1](./archive-provider-v1.md)
 - [Preserved SSRF guard and peer-pinned TLS](./transport-preservation.md)
 

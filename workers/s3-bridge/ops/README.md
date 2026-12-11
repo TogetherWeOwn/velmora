@@ -3121,15 +3121,7 @@ and some usage could be missing. If metering is interrupted or the Worker is
 rolled back across this change, hold billing for the affected interval
 until it has been reconciled.
 
-## S3 release staging
-
-The main push workflow packages the Worker entry module and Wasm once.
-The production job checks their SHA-256 manifest, deploys those modules
-to a per-attempt workers.dev staging Worker, and expects an unsigned
-root GET to return 403 with the S3 `AccessDenied` code. After the smoke
-passes, the job deletes the staging Worker and checks the same module
-digest and main tip before starting production. Both deployments
-disable Wrangler bundling. The run summary records both digests.
+## S3 release and preview staging
 
 When a production health check reports a Worker exception with HTTP 200
 or 206, check Workers Analytics for `scriptThrewException` by Worker
@@ -3138,15 +3130,8 @@ body fails. Compare the failure signature before and after deployment,
 and compare the shipped-file digests and version settings with the
 rollback target before attributing the exception to the release.
 
-When the main push run fails a test job, `Check` fails and the
-production job is skipped, so main is ahead of the live Worker. Before
-merging a code change, confirm that the commit on main has the same tree
-as the pull request head that passed CI, and find the failing test. If
-the failure is unrelated to the change, release main with a separate
-documentation-only pull request, so the deployed change can still be
-attributed to one release. Do not re-run the failed main run.
-
-The staging script uses the empty D1 database `velmora-release-stage`,
+The preview staging script (`tools/staging_smoke.py`, run by
+`preview.yml`) uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
 `velmora-release-stage-post` and `velmora-release-stage-verify`. Keep

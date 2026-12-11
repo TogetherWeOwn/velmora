@@ -34,7 +34,6 @@ Flag and ask to delete, trim, fold, or move down a layer:
 - **Bloat & duplication**: a new file for a single fix, or the same case on both catalogue backends when the shared statement test covers it.
 
 Leave `All clear` for tests of data loss, fail-closed storage routing, S3 compatibility, catalogue migrations, recovery kits and crypto identities.
-- **Deploy steps**: a change to a deploy step in `.github/workflows/deploy-production.yml` keeps `workers/s3-bridge/tools/test_deploy_config.py` and `test_deploy_d1_guard.py` passing.
 
 Leave `All clear` when nothing above applies.
 
