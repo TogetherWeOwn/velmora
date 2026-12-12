@@ -261,14 +261,45 @@ async fn put_is_not_acked_when_the_safety_copy_fails() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn put_succeeds_when_the_wake_up_is_lost() {
+    use std::{cell::Cell, rc::Rc};
+
     let rig = rig_selected();
-    let (bucket, signer) = rig.standard(BUCKET).await;
-    rig.bridge.jobs.fail.set(true);
-    let put = rig.put(&signer, BUCKET, "k", b"payload").await;
+    let (_, signer) = rig.standard(BUCKET).await;
+    let pending = Rc::new(Cell::new(None));
+    let work = Rc::clone(&pending);
+    let req = signer.sign(
+        rig.now(),
+        Method::Put,
+        &path(BUCKET, "doc"),
+        &[],
+        &[("x-kofra-timing", "1")],
+        b"payload".to_vec(),
+    );
+    let response = Rc::clone(&rig.bridge)
+        .handle_observed_with_background(
+            req.into_request(),
+            &mut Default::default(),
+            Some(Rc::new(move |task| work.set(Some(task)))),
+        )
+        .await;
+    let put = Resp::collect(response).await;
     put.expect(200);
     assert_eq!(put.header("etag"), Some(md5_etag(b"payload").as_str()));
-    assert!(rig.live(&bucket, "k").await.is_some());
+    assert!(timing_hops(&put).iter().any(|hop| hop == "scheduled"));
     assert_eq!(rig.count("outbox"), 1);
+    assert_eq!(rig.count("outbox WHERE sent_at = next_at"), 1);
+    assert!(
+        rig.bridge.jobs.inner.sent().is_empty(),
+        "queue send blocked PUT"
+    );
+    let read = rig
+        .call(&signer, Method::Get, &path(BUCKET, "doc"), &[], &[], &[])
+        .await;
+    read.expect(200);
+    assert_eq!(read.body, b"payload");
+
+    rig.bridge.jobs.fail.set(true);
+    pending.take().expect("post wake-up").await;
     assert_eq!(rig.count("outbox WHERE sent_at IS NULL"), 1);
     assert!(rig.bridge.jobs.inner.sent().is_empty());
 

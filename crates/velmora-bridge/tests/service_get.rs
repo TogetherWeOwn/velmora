@@ -1131,7 +1131,7 @@ async fn frozen_warm_get_skips_a_due_hot_hit_flush() {
             vec![],
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(Rc::clone(&spawner)),
@@ -2404,7 +2404,7 @@ async fn open_cold_stream(
         Vec::new(),
     );
     let response = Rc::clone(&rig.bridge)
-        .handle_observed_with_hit_flush(req.into_request(), &mut Default::default(), hit_flush)
+        .handle_observed_with_background(req.into_request(), &mut Default::default(), hit_flush)
         .await;
     assert_eq!(response.status, 200);
     let RespBody::Stream(body) = response.body else {
@@ -2770,7 +2770,7 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             Vec::new(),
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(flush),

@@ -2956,7 +2956,8 @@ carries the request header `x-kofra-timing: 1` is answered with a
 `Server-Timing` header of whole milliseconds. Any other value of the header
 asks for nothing. It is sent on success only, after the request was
 authenticated, and it holds durations and nothing else. The header need not
-be signed, and a request without it gets no `Server-Timing`.
+be signed. The public entry point adds its own timing to successful
+responses even without this header.
 
 | Hop       | What it covers                                                                              |
 | --------- | ------------------------------------------------------------------------------------------- |
@@ -2970,8 +2971,14 @@ be signed, and a request without it gets no `Server-Timing`.
 | `refused` | only after a refused commit: the transaction the key's newer id or condition refused        |
 | `retry`   | only after a refused commit: removing the record and minting the next id                    |
 | `commit`  | the catalogue transaction that publishes the generation                                     |
-| `jobs`    | handing the post job to its queue                                                           |
+| `scheduled` | scheduling the queue notification under `waitUntil` after the outbox commit                 |
+| `jobs`    | sending the notification inline when the host has no background runner                      |
 | `total`   | the handler, from the first hop to the answer; the edge and the network are outside it      |
+
+The Worker answers after the safety copy, recovery record and catalogue
+transaction are durable. `scheduled` measures only the handoff. A failed
+send clears the sent mark for the dispatcher, and a lost task is retried
+when the mark ages out.
 
 After a refused commit the attempt starts again at `hold`, so `hold`,
 `floor` and `record` appear once per attempt. A hop that does no I/O reads as

@@ -1517,7 +1517,7 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
                 )
                 .into_request();
             Rc::clone(&hot.rig.bridge)
-                .handle_observed_with_hit_flush(
+                .handle_observed_with_background(
                     req,
                     &mut Default::default(),
                     Some(Rc::clone(spawner)),
@@ -2658,7 +2658,7 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
         .into_request();
     let resp = Resp::collect(
         Rc::clone(&hot.rig.bridge)
-            .handle_observed_with_hit_flush(req, &mut Default::default(), Some(spawner))
+            .handle_observed_with_background(req, &mut Default::default(), Some(spawner))
             .await,
     )
     .await;
