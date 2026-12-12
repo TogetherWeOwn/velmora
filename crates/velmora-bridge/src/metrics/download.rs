@@ -223,6 +223,7 @@ impl Drop for ReadActivity {
             colo: "-".into(),
             doubles,
             failure: None,
+            tier: None,
         });
     }
 }
@@ -235,6 +236,7 @@ impl ReadActivity {
             colo: "-".into(),
             doubles: vec![],
             failure: None,
+            tier: None,
         });
     }
 }
@@ -246,6 +248,7 @@ pub fn body_point(ranged: bool, bytes: u64, expected_bytes: u64, part_retries: u
         colo: "-".into(),
         doubles: vec![bytes as f64, expected_bytes as f64, part_retries as f64],
         failure: None,
+        tier: None,
     }
 }
 

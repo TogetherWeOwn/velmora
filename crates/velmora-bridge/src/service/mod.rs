@@ -28,6 +28,7 @@ mod versioning;
 use std::rc::Rc;
 
 use crate::metrics::download::observe_metadata;
+use crate::metrics::ServeTier;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{Method, S3Request, S3Response};
 
@@ -343,9 +344,22 @@ where
             route = Route::NotImplemented;
         }
         let operation = route.name();
+        // Bucket sub-resource reads are answered from the catalogue alone,
+        // like a listing, and never reach the object body path.
+        if req.method == Method::Get
+            && matches!(
+                route,
+                Route::GetBucketLocation { .. }
+                    | Route::BucketCors { .. }
+                    | Route::BucketVersioning { .. }
+            )
+        {
+            observed.mark_tier(ServeTier::List);
+        }
         let mut response = match route {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
             Route::ListBuckets => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, list::list_buckets(&self, req, observed)).await
             }
             Route::CreateBucket { bucket } => {
@@ -366,6 +380,7 @@ where
                 delete::delete_objects(&self, req, observed, bucket).await
             }
             Route::ListMultipartUploads { bucket } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(
                     operation,
                     multipart_list::list_uploads(&self, req, observed, bucket),
@@ -373,6 +388,7 @@ where
                 .await
             }
             Route::ListParts { bucket, key } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(
                     operation,
                     multipart_list::list_parts(&self, req, observed, bucket, key),
@@ -390,9 +406,11 @@ where
             }
             Route::BucketVersioning { .. } => versioning::configuration(&self, req, observed).await,
             Route::ListObjectVersions { .. } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, versioning::list_versions(&self, req, observed)).await
             }
             Route::ListObjects { bucket } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, list::list_objects(&self, req, observed, bucket)).await
             }
             Route::PutObject { .. } => put::put_object(&self, req, observed, background).await,

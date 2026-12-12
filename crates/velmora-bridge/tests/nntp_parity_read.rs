@@ -157,7 +157,7 @@ fn assert_cold_get_failure(observed: GetObservation, stage: GetFailureStage) {
             .analytics_blobs()
             .skip(5)
             .collect::<Vec<_>>(),
-        [stage.code(), "le_1gib"],
+        [stage.code(), "le_1gib", "cold"],
     );
     let error = RequestError {
         method: request.method,
