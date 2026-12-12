@@ -1125,7 +1125,9 @@ shows the expected value with `wrangler versions view <id> --json`.
 
 ### Console downloads
 
-Console download links are off by default. Before enabling them, verify the
+Console download links, and the upload and delete links the confirmed
+service token can also ask for (`objects:presign_write`), are off by default.
+Before enabling them, verify the
 console's production service binding to `MgmtEntry`, set `VELMORA_MGMT_ENTRY=on`,
 and configure a customer S3 host in `VELMORA_S3_HOSTS`. The first customer host
 must use HTTPS on a custom domain and serve uploaded HTML and SVG with a

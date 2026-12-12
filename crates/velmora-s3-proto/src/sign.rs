@@ -1,4 +1,4 @@
-//! Client-side SigV4 for header authorization and presigned object GETs.
+//! Client-side SigV4 for header authorization and presigned object requests.
 //! The counterpart of [`crate::verify`].
 //!
 //! Narrow on purpose: what is signed must be what is sent, byte for
@@ -179,26 +179,76 @@ pub fn presign_get(
     expires_s: u32,
     path: &str,
 ) -> Result<String> {
-    if !valid_presign_host(host, dev_host)
+    presign(key, host, dev_host, unix_secs, expires_s, "GET", path, &[])
+}
+
+/// Pass the encoded path from [`object_path`] and raw subresources. Empty values
+/// appear bare on the wire but include the equals sign in the canonical query.
+#[allow(clippy::too_many_arguments)]
+pub fn presign(
+    key: &SigningKey<'_>,
+    host: &str,
+    dev_host: bool,
+    unix_secs: i64,
+    expires_s: u32,
+    method: &str,
+    path: &str,
+    subresources: &[(&str, &str)],
+) -> Result<String> {
+    if !matches!(method, "GET" | "PUT" | "POST" | "DELETE")
+        || !valid_presign_host(host, dev_host)
         || !path
             .strip_prefix('/')
             .is_some_and(|p| p.split('/').all(valid_presign_segment))
         || !valid_credentials(key)
         || !(1..=604_800).contains(&expires_s)
+        || subresources
+            .iter()
+            .any(|(k, _)| k.is_empty() || k.to_ascii_lowercase().starts_with("x-amz-"))
     {
         return Err(ErrorCode::InvalidArgument);
     }
     let date = amz_date(unix_secs)?;
     let scope = format!("{}/{}/s3/aws4_request", &date[..8], key.region);
     let credential = encode(&format!("{}/{scope}", key.access_key));
-    // These five names are in canonical query order.
-    let query = format!(
-        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={credential}&X-Amz-Date={date}\
-         &X-Amz-Expires={expires_s}&X-Amz-SignedHeaders=host"
+    let expires = expires_s.to_string();
+    let mut pairs: Vec<(String, String)> = [
+        ("X-Amz-Algorithm", ALGORITHM),
+        ("X-Amz-Credential", credential.as_str()),
+        ("X-Amz-Date", date.as_str()),
+        ("X-Amz-Expires", expires.as_str()),
+        ("X-Amz-SignedHeaders", "host"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .chain(subresources.iter().map(|(k, v)| (encode(k), encode(v))))
+    .collect();
+    pairs.sort();
+    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let query = |bare: bool| {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                if bare && v.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let canonical = format!(
+        "{method}\n{path}\n{}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+        query(false)
     );
-    let canonical = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
     let signature = request_signature(key, &date, &scope, &canonical)?;
-    Ok(format!("{path}?{query}&X-Amz-Signature={signature}"))
+    Ok(format!(
+        "{path}?{}&X-Amz-Signature={signature}",
+        query(true)
+    ))
 }
 
 fn valid_credentials(key: &SigningKey<'_>) -> bool {
