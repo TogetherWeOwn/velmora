@@ -139,6 +139,9 @@ test("newest export reads only manifests of the last three days", async () => {
   ]);
   assert.equal(await newestExport(b, T0), T0 - 30 * HOUR);
   assert.equal(await newestExport(new FakeBucket([]), T0), null);
+  const objects = [{ key: `${p}${T0 - 30 * HOUR}.manifest.json` }];
+  const incomplete = { list: async () => ({ objects, truncated: true }) };
+  await assert.rejects(newestExport(incomplete, T0), /no cursor/);
 });
 
 test("one email per key per hour, then backing off while it holds", async () => {

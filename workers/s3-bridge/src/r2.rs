@@ -589,10 +589,10 @@ impl BlobStore for R2Blobs {
             record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             keys.extend(page.objects().iter().map(worker::Object::key));
-            cursor = match (page.truncated(), page.cursor()) {
-                (true, Some(c)) => Some(c),
-                _ => break,
-            };
+            cursor = next_cursor(page.truncated(), page.cursor())?;
+            if cursor.is_none() {
+                break;
+            }
         }
         Ok(keys)
     }
@@ -625,15 +625,20 @@ impl BlobStore for R2Blobs {
                 size: o.size(),
                 md5: o.etag(),
             }));
-            cursor = match (page.truncated(), page.cursor()) {
-                (true, Some(c)) => Some(c),
-                (true, None) => {
-                    return Err(BridgeError::Blob("list: more to come and no cursor".into()))
-                }
-                (false, _) => break,
-            };
+            cursor = next_cursor(page.truncated(), page.cursor())?;
+            if cursor.is_none() {
+                break;
+            }
         }
         Ok(entries)
+    }
+}
+
+fn next_cursor(truncated: bool, cursor: Option<String>) -> Result<Option<String>> {
+    match (truncated, cursor) {
+        (false, _) => Ok(None),
+        (true, Some(c)) if !c.is_empty() => Ok(Some(c)),
+        (true, _) => Err(BridgeError::Blob("list: more to come and no cursor".into())),
     }
 }
 
@@ -641,6 +646,20 @@ impl BlobStore for R2Blobs {
 mod tests {
     use super::*;
     use velmora_bridge::{BucketId, ExtentId};
+
+    #[test]
+    fn only_a_complete_page_can_end_a_listing() -> Result<()> {
+        assert_eq!(next_cursor(true, Some("c1".into()))?.as_deref(), Some("c1"));
+        assert_eq!(next_cursor(false, None)?, None);
+        assert_eq!(next_cursor(false, Some("stale".into()))?, None);
+        for cursor in [None, Some(String::new())] {
+            assert!(matches!(
+                next_cursor(true, cursor),
+                Err(BridgeError::Blob(_))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn an_r2_error_keeps_its_class_and_code_only() {
