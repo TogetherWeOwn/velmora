@@ -2,6 +2,7 @@
 """Offline checks of tools/cx_probe.py. No credential, no network."""
 
 import datetime
+import http.client
 from pathlib import Path
 import sys
 import unittest
@@ -25,7 +26,7 @@ class SignTest(unittest.TestCase):
 
 
 class RunTest(unittest.TestCase):
-    def test_counts_answers_and_colos_and_spreads_heads(self):
+    def test_counts_answers_and_colos(self):
         seen, pauses = [], []
 
         def request(method, host, key_id, secret):
@@ -40,14 +41,16 @@ class RunTest(unittest.TestCase):
         self.assertEqual(out["colos"], {"IAD": 4})
 
     def test_network_errors_and_wrong_answers_are_failures_without_detail(self):
-        def request(method, host, key_id, secret):
-            if method == "HEAD":
-                raise ConnectionResetError("secret detail")
-            return 403, "-", False
-
-        out = probe.run("h.example", "KEYID123", "s" * 20, 1, 1, 0, request, lambda s: None)
-        self.assertEqual(out["failed"], 2)
-        self.assertEqual(out["answers"], {"GET 403": 1, "HEAD ConnectionResetError": 1})
+        request = unittest.mock.Mock(side_effect=[
+            http.client.BadStatusLine("secret detail"),
+            ConnectionResetError("secret detail"),
+            (403, "-", False),
+        ])
+        out = probe.run("h.example", "KEYID123", "s" * 20, 2, 1, 0, request, lambda s: None)
+        self.assertEqual(out["failed"], 3)
+        self.assertEqual(out["answers"], {
+            "GET BadStatusLine": 1, "HEAD ConnectionResetError": 1, "GET 403": 1,
+        })
         self.assertNotIn("secret", repr(out))
 
     def test_refuses_missing_or_odd_credentials_without_echoing_them(self):

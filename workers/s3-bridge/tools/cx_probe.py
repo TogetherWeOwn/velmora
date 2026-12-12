@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
 """Customer-experience probe: signed GET and HEAD of one small object.
 
-Run from a GitHub-hosted runner in the US East (`.github/workflows/cx-probe.yml`).
-The Worker marks every request that a key with a grant on PROBE_BUCKET
-signed (route `probe` in the `METRICS` dataset), so `ops/cx_readback.py`
-counts these as the ENAM probe and leaves them out of tenant figures.
-The probe only reads: it makes no bucket, key or object, and holds no
-state, so there is nothing to clean up.
-
-Env: VELMORA_S3_HOST (host name), CX_PROBE_KEY_ID, CX_PROBE_SECRET.
-Options: --gets N, --heads N, --pause SECONDS.
-Prints counts by status and by colo (from the cf-ray suffix); never a
-credential, URL or body. Exits 1 when more than a fifth of the requests
-did not get the expected answer.
+The Worker marks authenticated requests on the probe bucket so the
+CX readback can separate them from tenant traffic and filter by colo.
 """
 
 import argparse
@@ -75,7 +65,6 @@ def one(method, host, key_id, secret, opener=http.client.HTTPSConnection):
 
 
 def run(host, key_id, secret, gets, heads, pause, request=one, sleep=time.sleep):
-    # HEADs are spread through the GETs.
     order = []
     total = max(gets, heads, 1)
     for i in range(total):
@@ -89,7 +78,7 @@ def run(host, key_id, secret, gets, heads, pause, request=one, sleep=time.sleep)
             sleep(pause)
         try:
             status, colo, good = request(method, host, key_id, secret)
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             status, colo, good = type(error).__name__, "-", False
         label = f"{method} {status}"
         answers[label] = answers.get(label, 0) + 1
