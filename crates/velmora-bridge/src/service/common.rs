@@ -497,8 +497,10 @@ fn signed_by_verified<K: Kek>(
     })
 }
 
-/// Internal keys can only authorize a presigned GET of one object.
-fn internal_key_request(method: &str, target: &Target) -> bool {
+/// Internal keys authorize only what the management plane presigns: a GET
+/// or PUT of one object, and the calls of a multipart upload of one
+/// object or a `DeleteObjects` of a bucket.
+pub(super) fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
         b"X-Amz-Algorithm",
         b"X-Amz-Credential",
@@ -509,12 +511,23 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
     ];
     let query = target.query();
     // The verifier has already rejected duplicate names.
-    method == "GET"
-        && target.key.as_ref().is_some_and(|k| !k.is_empty())
-        && query.len() == PARAMS.len()
-        && query
-            .iter()
-            .all(|(name, _)| PARAMS.contains(&name.as_slice()))
+    let mut extra: Vec<&[u8]> = query
+        .iter()
+        .map(|(name, _)| name.as_slice())
+        .filter(|name| !PARAMS.contains(name))
+        .collect();
+    extra.sort();
+    let on_object = target.key.as_ref().is_some_and(|k| !k.is_empty());
+    let shape = matches!(
+        (method, on_object, extra.as_slice()),
+        ("GET" | "PUT", true, [])
+            | ("POST", true, [b"uploads"])
+            | ("PUT", true, [b"partNumber", b"uploadId"])
+            | ("POST" | "DELETE", true, [b"uploadId"])
+            | ("POST", false, [b"delete"])
+    );
+    shape
+        && query.len() == PARAMS.len() + extra.len()
         && query
             .iter()
             .find(|(name, _)| name == b"X-Amz-Expires")
@@ -646,7 +659,10 @@ where
     let fault = Cell::new(None);
     let authed = authenticate_inner(bridge, req, &fault, read, write).await;
     match &authed {
-        Ok(auth) => observed.record_principal(&auth.verified.principal),
+        Ok(auth) => {
+            observed.record_principal(&auth.verified.principal);
+            observed.record_bucket(&auth.target.bucket);
+        }
         Err(_) => match fault.get() {
             Some(fault) => observed.mark_fault(Stage::Auth, fault),
             None => observed.mark_stage(Stage::Auth),
@@ -669,7 +685,7 @@ async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
-    read: Option<&mut ReadAsk>,
+    mut read: Option<&mut ReadAsk>,
     write: bool,
 ) -> Result<Authed, S3Response>
 where
@@ -800,7 +816,7 @@ where
                     )
                     .is_ok()
                 });
-            match (read.filter(|_| signed), key) {
+            match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -886,6 +902,32 @@ where
     }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
+    }
+    // Once the signature is judged, the object and the extents of its
+    // range come in one statement; without an answer the plan reads as
+    // before, and the statement's own gate refuses a key revoked since.
+    if let (Some(read), Some(key), Some(row)) = (read, target.key.as_deref(), &verified_row) {
+        let cold = read.found.is_none()
+            && !read.head
+            && !key.is_empty()
+            && !authority.foreign
+            && bucket.is_some()
+            && bridge.cfg.maintenance != Maintenance::Restore
+            && matches!(super::versioning::requested_version(&target), Ok(None));
+        if cold {
+            let q = ReadQuery {
+                key,
+                window: window_hint(headers.get("range")),
+                max_len: read.max_len,
+            };
+            if let Ok(found) = bridge
+                .catalog
+                .read_lookup(&row.access_key_id, &target.bucket, &q)
+                .await
+            {
+                read.found = found.live;
+            }
+        }
     }
     Ok(Authed {
         policy,

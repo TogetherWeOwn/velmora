@@ -9,23 +9,56 @@ pub struct Point {
     pub colo: String,
     pub doubles: Vec<f64>,
     failure: Option<RequestObservation>,
+    tier: Option<ServeTier>,
 }
 
 impl Point {
+    // A tiered request pads blob6 and blob7 empty, so `blob6 != ''` still selects failures only.
     pub fn analytics_blobs(&self) -> impl Iterator<Item = &str> {
+        let failed = self.failure.map(|observed| {
+            [
+                observed.grant_refusal().map_or_else(
+                    || observed.stage.unwrap_or(FailureStage::Other).code(),
+                    |reason| reason.labels().1,
+                ),
+                observed.size.code(),
+            ]
+        });
+        let padded = failed.or(self.tier.map(|_| ["", ""]));
         self.blobs
             .iter()
             .copied()
             .chain(core::iter::once(self.colo.as_str()))
-            .chain(self.failure.into_iter().flat_map(|observed| {
-                [
-                    observed.grant_refusal().map_or_else(
-                        || observed.stage.unwrap_or(FailureStage::Other).code(),
-                        |reason| reason.labels().1,
-                    ),
-                    observed.size.code(),
-                ]
-            }))
+            .chain(padded.into_iter().flatten())
+            .chain(self.tier.map(ServeTier::code))
+    }
+}
+
+/// What served the first byte of a GET, or what answered a LIST. It
+/// says where the time to the response headers went: a GET sends its
+/// headers once its first piece is read, so `latency_ms` of a `req`
+/// point is the latency of this tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeTier {
+    /// The first piece came from the R2 cache copy.
+    Cache,
+    /// The first piece came from the R2 safety copy.
+    Safety,
+    /// The first piece was read from Usenet, or the cold path was
+    /// entered and ended in another copy.
+    Cold,
+    /// A listing answered from the catalogue alone.
+    List,
+}
+
+impl ServeTier {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Safety => "safety",
+            Self::Cold => "cold",
+            Self::List => "list",
+        }
     }
 }
 
@@ -331,14 +364,21 @@ enum TenantScope {
     Managed(MeterTenant),
 }
 
+/// Bucket of the internal CX probe (scheduled GET and HEAD from eastern North
+/// America). A request is marked only after its key verified, so a failed
+/// authentication stays a tenant point; any verified method on it is marked.
+pub const PROBE_BUCKET: &str = "velmora-cx-probe";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestObservation {
+    probe: bool,
     stage: Option<FailureStage>,
     fault: Option<Fault>,
     size: SizeClass,
     complete_multipart: bool,
     tenant: TenantScope,
     object_download: bool,
+    tier: Option<ServeTier>,
 }
 
 pub use FailureStage as GetFailureStage;
@@ -359,6 +399,12 @@ impl RequestObservation {
         #[cfg(not(feature = "tenancy-catalogue"))]
         let _ = principal;
         self.tenant = TenantScope::Legacy;
+    }
+
+    /// Mark the request as the internal probe's. Call it only for a verified
+    /// request whose key was granted `bucket`.
+    pub(crate) fn record_bucket(&mut self, bucket: &str) {
+        self.probe = bucket == PROBE_BUCKET;
     }
 
     pub fn meter_tenant(&self) -> Option<MeterTenant> {
@@ -389,6 +435,9 @@ impl RequestObservation {
             "managed_e",
             "managed_f",
         ];
+        if self.probe {
+            return "probe";
+        }
         match self.tenant {
             #[cfg(feature = "tenancy-catalogue")]
             TenantScope::Managed(tenant) => MANAGED[usize::from(Sha256::digest(tenant.0)[0] >> 4)],
@@ -405,6 +454,14 @@ impl RequestObservation {
 
     pub fn is_object_download(&self) -> bool {
         self.object_download
+    }
+
+    pub fn mark_tier(&mut self, tier: ServeTier) {
+        self.tier = Some(tier);
+    }
+
+    pub fn tier(&self) -> Option<ServeTier> {
+        self.tier
     }
 
     pub fn record_size(&mut self, bytes: u64) {
@@ -607,13 +664,18 @@ pub fn request_point(r: &Request<'_>, weight: u32) -> Point {
             "req",
             method(r.method),
             class(r.status),
-            request_route(r.sub, r.admin),
+            if r.get.probe && !r.admin && !r.sub {
+                "probe"
+            } else {
+                request_route(r.sub, r.admin)
+            },
         ],
         colo: colo(r.colo),
         failure: r
             .get
             .records_failure(r.method, r.admin, r.status)
             .then_some(r.get),
+        tier: r.get.tier,
         doubles: vec![
             f64::from(r.status),
             r.latency_ms as f64,
@@ -707,6 +769,7 @@ pub fn job_point(trace: &crate::trace::JobTrace, queue: &str, weight: u32) -> Op
         blobs: vec!["job.v1", kind, outcome, size.code(), job_queue(queue)],
         colo: "-".to_string(),
         failure: None,
+        tier: None,
         doubles,
     })
 }
@@ -717,6 +780,7 @@ pub fn cold_read_point() -> Point {
         blobs: vec!["cold"],
         colo: "-".to_string(),
         failure: None,
+        tier: None,
         doubles: vec![1.0],
     }
 }
@@ -949,6 +1013,62 @@ mod tests {
     }
 
     #[test]
+    fn only_the_probe_bucket_marks_a_point() {
+        let mut observed = RequestObservation::default();
+        observed.record_principal("legacy-private-principal");
+        observed.record_bucket("customer-bucket");
+        assert_eq!(
+            request_point(
+                &Request {
+                    get: observed,
+                    ..req("GET", 200, "IAD")
+                },
+                10
+            )
+            .blobs[3],
+            "s3"
+        );
+        assert_eq!(observed.tenant_bucket(), "legacy");
+
+        observed.record_bucket(PROBE_BUCKET);
+        let probe = Request {
+            get: observed,
+            ..req("GET", 200, "IAD")
+        };
+        assert_eq!(request_point(&probe, 10).blobs[3], "probe");
+        assert_eq!(observed.tenant_bucket(), "probe");
+        // A failed sub-request and an admin call keep their own route.
+        assert_eq!(
+            request_point(&Request { sub: true, ..probe }, 1).blobs[3],
+            "sub"
+        );
+        assert_eq!(
+            request_point(
+                &Request {
+                    admin: true,
+                    ..probe
+                },
+                1
+            )
+            .blobs[3],
+            "admin"
+        );
+        // The next request's bucket replaces the mark.
+        observed.record_bucket("customer-bucket");
+        assert_eq!(
+            request_point(
+                &Request {
+                    get: observed,
+                    ..req("GET", 200, "IAD")
+                },
+                10
+            )
+            .blobs[3],
+            "s3"
+        );
+    }
+
+    #[test]
     fn get_failure_dimensions_are_allowlisted_and_follow_colo() {
         let mut r = req(
             "GET",
@@ -972,6 +1092,37 @@ mod tests {
         assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
         r.method = "GET";
         r.admin = true;
+        assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
+    }
+
+    #[test]
+    fn serving_tier_is_blob8_and_keeps_blob6_empty_unless_the_request_failed() {
+        for (tier, code) in [
+            (ServeTier::Cache, "cache"),
+            (ServeTier::Safety, "safety"),
+            (ServeTier::Cold, "cold"),
+            (ServeTier::List, "list"),
+        ] {
+            let mut r = req("GET", 200, "iad");
+            r.get.mark_tier(tier);
+            let p = request_point(&r, 1);
+            assert_eq!(
+                p.analytics_blobs().collect::<Vec<_>>(),
+                ["req", "GET", "2xx", "s3", "IAD", "", "", code]
+            );
+            // The numbers do not move with the tier.
+            assert_eq!(p.doubles, [200.0, 12.0, 3.0, 4096.0, 1.0]);
+
+            r.status = 500;
+            r.get.record_size(1 << 30);
+            r.get.mark_stage(GetFailureStage::Nntp);
+            assert_eq!(
+                request_point(&r, 1).analytics_blobs().collect::<Vec<_>>(),
+                ["req", "GET", "5xx", "s3", "IAD", "nntp", "le_1gib", code]
+            );
+        }
+        // No tier known: the point keeps its earlier shape.
+        let r = req("GET", 200, "iad");
         assert_eq!(request_point(&r, 1).analytics_blobs().count(), 5);
     }
 

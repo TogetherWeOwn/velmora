@@ -22,11 +22,13 @@ mod multipart_list;
 mod put;
 mod slices;
 mod streamed_parts;
+mod timing;
 mod versioning;
 
 use std::rc::Rc;
 
 use crate::metrics::download::observe_metadata;
+use crate::metrics::ServeTier;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{Method, S3Request, S3Response};
 
@@ -296,21 +298,21 @@ where
     where
         Self: 'static,
     {
-        self.handle_observed_with_hit_flush(req, observed, None)
+        self.handle_observed_with_background(req, observed, None)
             .await
     }
 
-    pub async fn handle_observed_with_hit_flush(
+    pub async fn handle_observed_with_background(
         self: Rc<Self>,
         req: S3Request,
         observed: &mut crate::metrics::RequestObservation,
-        hit_flush: Option<crate::ingress::Spawner>,
+        background: Option<crate::ingress::Spawner>,
     ) -> S3Response
     where
         Self: 'static,
     {
         if self.cfg.hot_ctl.mode != crate::config::HotCtlMode::Fixed {
-            if let Some(spawner) = &hit_flush {
+            if let Some(spawner) = &background {
                 get::record_hit(&self, spawner, 0);
             }
         }
@@ -321,7 +323,7 @@ where
         // this Worker. It is told apart by its target alone and admitted
         // by its token alone, before any S3 routing.
         if crate::fanout::is_internal_target(&target) {
-            let mut response = get::fanout_piece(&self, req, observed, hit_flush).await;
+            let mut response = get::fanout_piece(&self, req, observed, background).await;
             if vary_read {
                 response.vary_on_origin();
             }
@@ -342,9 +344,22 @@ where
             route = Route::NotImplemented;
         }
         let operation = route.name();
+        // Bucket sub-resource reads are answered from the catalogue alone,
+        // like a listing, and never reach the object body path.
+        if req.method == Method::Get
+            && matches!(
+                route,
+                Route::GetBucketLocation { .. }
+                    | Route::BucketCors { .. }
+                    | Route::BucketVersioning { .. }
+            )
+        {
+            observed.mark_tier(ServeTier::List);
+        }
         let mut response = match route {
             Route::Admin { rest } => admin::handle(&self, req, rest).await,
             Route::ListBuckets => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, list::list_buckets(&self, req, observed)).await
             }
             Route::CreateBucket { bucket } => {
@@ -365,6 +380,7 @@ where
                 delete::delete_objects(&self, req, observed, bucket).await
             }
             Route::ListMultipartUploads { bucket } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(
                     operation,
                     multipart_list::list_uploads(&self, req, observed, bucket),
@@ -372,6 +388,7 @@ where
                 .await
             }
             Route::ListParts { bucket, key } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(
                     operation,
                     multipart_list::list_parts(&self, req, observed, bucket, key),
@@ -389,14 +406,16 @@ where
             }
             Route::BucketVersioning { .. } => versioning::configuration(&self, req, observed).await,
             Route::ListObjectVersions { .. } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, versioning::list_versions(&self, req, observed)).await
             }
             Route::ListObjects { bucket } => {
+                observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, list::list_objects(&self, req, observed, bucket)).await
             }
-            Route::PutObject { .. } => put::put_object(&self, req, observed).await,
+            Route::PutObject { .. } => put::put_object(&self, req, observed, background).await,
             Route::GetObject { .. } => {
-                let response = get::get_object(&self, req, observed, hit_flush).await;
+                let response = get::get_object(&self, req, observed, background).await;
                 if matches!(response.status, 200 | 206) {
                     observed.mark_object_download();
                 }

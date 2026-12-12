@@ -32,7 +32,7 @@ use crate::fetch::{
 };
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
-use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
+use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation, ServeTier};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, ReadExtent};
 use crate::types::{
     BridgeError, Bucket, ByteSpan, ExtentId, ExtentRow, GenerationId, GenerationRow, R2Copies,
@@ -909,15 +909,29 @@ async fn body<
     let spawner = bridge.budget.spawner().cloned();
     let activity = download::current();
     let body_activity = activity.clone();
+    let first_tier = Rc::new(Cell::new(None));
+    let relay_tier = Rc::clone(&first_tier);
     let mut items = driven(spawner.as_ref(), move |out| {
         download::scoped(
             activity,
-            Box::pin(relay(bridge, bucket, todo, out, measure, no_cold_fill)),
+            Box::pin(relay(
+                bridge,
+                bucket,
+                todo,
+                out,
+                measure,
+                no_cold_fill,
+                relay_tier,
+            )),
         )
     });
     // The first piece is produced before the status line goes out, so an
     // object that cannot be read is an error response, not a cut-off 200.
-    let first = match items.next().await {
+    let first = items.next().await;
+    if let Some(tier) = first_tier.get() {
+        observed.mark_tier(tier);
+    }
+    let first = match first {
         Some((Ok(held), hit_bytes)) => (Ok(held), hit_bytes),
         Some((Err(fail), _)) => {
             fail.mark(observed);
@@ -1138,6 +1152,7 @@ async fn relay<C, B, N, J, K, T>(
     out: Out<(Item, u64)>,
     measure: bool,
     no_cold_fill: bool,
+    first_tier: Rc<Cell<Option<ServeTier>>>,
 ) where
     C: Catalog,
     B: BlobStore,
@@ -1173,6 +1188,13 @@ async fn relay<C, B, N, J, K, T>(
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
                 cold.prepare(&bucket, piece, first).await
             };
+            if at == 0 {
+                // Set before the piece is sent: the headers wait for it.
+                first_tier.set(match &prepared {
+                    Ok(Prepared::Cold(_) | Prepared::Fill(_)) => Some(ServeTier::Cold),
+                    Ok(Prepared::Warm(_)) | Err(_) => cold.tier,
+                });
+            }
             let mut following = None;
             let (item, from_usenet) = match prepared {
                 Ok(Prepared::Warm(held)) => (Ok(held), false),
@@ -1629,6 +1651,8 @@ where
     /// as it goes, so a fill that was dropped still tells: a write sent
     /// and never confirmed is never read back.
     writes: Rc<RefCell<HashMap<String, StoredFill>>>,
+    /// What served the last piece prepared, for the point of the request.
+    tier: Option<ServeTier>,
 }
 
 const MID_BODY_WAITS: u32 = 3;
@@ -1674,6 +1698,7 @@ where
             measure: false,
             no_cold_fill: false,
             fill_always: false,
+            tier: None,
             writes: Rc::default(),
         }
     }
@@ -1768,6 +1793,11 @@ where
         let found = from_r2(bridge, bucket, piece, span, stores, &spent);
         let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
+        self.tier = Some(if from_cache {
+            ServeTier::Cache
+        } else {
+            ServeTier::Safety
+        });
         if !self.no_cold_fill {
             self.wait(stamp_read(bridge, &piece.extent, from_cache, piece.copies))
                 .await;
@@ -1817,6 +1847,9 @@ where
                 warm_failure.with_variant(reason),
             ));
         }
+        // From here the time to the first byte is the cold path's, whatever
+        // ends up serving the piece.
+        self.tier = Some(ServeTier::Cold);
         let cold = if matches!(self.wrote(extent), FillWrite::Unread(_)) {
             Err(ReadFail::ColdUnavailable(
                 Stage::R2,
@@ -1837,7 +1870,10 @@ where
         }
         self.hang_up().await;
         match self.warm(bucket, piece, span, &skipped).await {
-            Ok(held) => Ok(Prepared::Warm(held)),
+            Ok(held) => {
+                self.tier = Some(ServeTier::Cold);
+                Ok(Prepared::Warm(held))
+            }
             Err(ReadFail::Unavailable(fault))
                 if matches!(cold_fail, ReadFail::Unavailable(_))
                     && fault.variant() != "ExtentMissing" =>

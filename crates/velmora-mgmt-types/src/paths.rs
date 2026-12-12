@@ -31,7 +31,7 @@
 //! | `usage_buckets` | `GET /v1/tenants/{t}/usage/buckets?after=&limit=` | `usage:read` |
 //! | `events` | `GET /v1/tenants/{t}/events?after=&limit=` (`not_served`) | `events:read` |
 //! | `objects` | `POST /v1/tenants/{t}/objects/list` | `objects:list` |
-//! | `presign` | `POST /v1/tenants/{t}/objects/presign` | `objects:presign_read` |
+//! | `presign` | `POST /v1/tenants/{t}/objects/presign` | `objects:presign_read`; `objects:presign_write`, confirmed, for a write op |
 //!
 //! "Confirmed" is the confirmed service token; every other call takes the
 //! standard one. The plane checks the scope only: `kofra-api` picks the

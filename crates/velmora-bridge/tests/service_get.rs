@@ -44,12 +44,7 @@ async fn get_range<N: NntpConnector + 'static>(
     get(rig, signer, key, &[("range", range)]).await
 }
 
-async fn observed_get<N: NntpConnector + 'static>(
-    rig: &Rig<N>,
-    req: S3Request,
-    stage: &str,
-    size: &str,
-) -> Resp {
+async fn get_point<N: NntpConnector + 'static>(rig: &Rig<N>, req: S3Request) -> (Point, Resp) {
     let mut get = GetObservation::default();
     let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
     let point = request_point(
@@ -66,11 +61,169 @@ async fn observed_get<N: NntpConnector + 'static>(
         },
         1,
     );
+    (point, Resp::collect(resp).await)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_verified_read_of_the_probe_bucket_gets_the_probe_route() {
+    let probe = velmora_bridge::metrics::PROBE_BUCKET;
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(probe).await;
+    let signed = |name: &str| {
+        signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(name, "fixture.txt"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+    };
+    let (missing, _) = get_point(&rig, signed(probe).into_request()).await;
+    assert_eq!(missing.blobs[3], "probe");
+    rig.put(&signer, probe, "fixture.txt", b"x")
+        .await
+        .expect(200);
+    let (served, resp) = get_point(&rig, signed(probe).into_request()).await;
+    resp.expect(200);
+    assert_eq!(served.blobs[3], "probe");
+    assert_eq!(served.analytics_blobs().nth(7), Some("safety"));
+
+    let (ungranted, _) = get_point(&rig, signed("other-bkt").into_request()).await;
+    assert_eq!(ungranted.blobs[3], "s3");
+    // A request without a signature never is.
+    let mut unsigned = signed(probe).into_request();
+    unsigned
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    let (unsigned, _) = get_point(&rig, unsigned).await;
+    assert_eq!(unsigned.blobs[3], "s3");
+}
+
+async fn observed_get<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    req: S3Request,
+    stage: &str,
+    size: &str,
+) -> Resp {
+    let (point, resp) = get_point(rig, req).await;
+    // blob8 is the serving tier; what a failure reports of it is tested
+    // with the tiers.
     assert_eq!(
-        point.analytics_blobs().skip(5).collect::<Vec<_>>(),
+        point.analytics_blobs().skip(5).take(2).collect::<Vec<_>>(),
         [stage, size]
     );
-    Resp::collect(resp).await
+    resp
+}
+
+/// The `req` point of one signed request: its blobs, and the response.
+async fn point_of<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    signer: &Signer,
+    path: &str,
+    query: &[(&str, &str)],
+) -> (Vec<String>, Resp) {
+    let req = signer
+        .sign(rig.now(), Method::Get, path, query, &[], Vec::new())
+        .into_request();
+    let (point, resp) = get_point(rig, req).await;
+    let blobs = point.analytics_blobs().map(str::to_owned).collect();
+    (blobs, resp)
+}
+
+/// The tier a GET of `key` reports: blob8, after blob6 and blob7 that
+/// are empty because the request did not fail.
+async fn tier_of<N: NntpConnector + 'static>(rig: &Rig<N>, signer: &Signer, key: &str) -> String {
+    let (blobs, resp) = point_of(rig, signer, &path(BUCKET, key), &[]).await;
+    resp.expect(200);
+    assert_eq!(blobs[..4], ["req", "GET", "2xx", "s3"]);
+    assert_eq!(blobs[5..7], ["", ""], "{blobs:?}");
+    assert_eq!(blobs.len(), 8, "{blobs:?}");
+    blobs[7].clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_get_point_names_the_tier_that_served_its_first_byte() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let body = pattern(21, 200_000);
+    rig.put(&signer, BUCKET, "k", &body).await.expect(200);
+    let (_, extents) = rig.live(&bucket, "k").await.unwrap();
+    let extent = &extents[0];
+
+    // A fresh object has its safety copy only.
+    assert_eq!(tier_of(&rig, &signer, "k").await, "safety");
+    // A cache copy the catalogue does not count is read only after the
+    // cold path was tried: the time to the first byte was the cold one.
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'released' WHERE id = ?1",
+            &[SqlValue::Text(extent.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    warm_cache(&rig, &bucket, extent).await;
+    assert_eq!(tier_of(&rig, &signer, "k").await, "cold");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_get_point_says_cold_and_the_next_one_cache() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(22, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    assert_eq!(tier_of(rig, &cold.signer, "cold.bin").await, "cold");
+    // The fill left a counted cache copy.
+    assert_eq!(tier_of(rig, &cold.signer, "cold.bin").await, "cache");
+    let req = cold
+        .signer
+        .sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "cold.bin"),
+            &[],
+            &[("range", "bytes=10-20")],
+            Vec::new(),
+        )
+        .into_request();
+    let mut get = GetObservation::default();
+    let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
+    assert_eq!(resp.status, 206);
+    assert_eq!(get.tier().map(|t| t.code()), Some("cache"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_point_says_list() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"x").await.expect(200);
+    let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[("list-type", "2")]).await;
+    resp.expect(200);
+    assert_eq!(blobs[5..], ["", "", "list"]);
+    // Bucket sub-resource reads are catalogue-only answers too.
+    for query in ["location", "versioning"] {
+        let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[(query, "")]).await;
+        resp.expect(200);
+        assert_eq!(blobs[5..], ["", "", "list"], "{query}");
+    }
+    // A HEAD or a PUT has no tier: its point keeps five blobs.
+    let req = signer
+        .sign(
+            rig.now(),
+            Method::Head,
+            &path(BUCKET, "k"),
+            &[],
+            &[],
+            vec![],
+        )
+        .into_request();
+    let mut get = GetObservation::default();
+    Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
+    assert_eq!(get.tier(), None);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1079,7 +1232,7 @@ async fn frozen_warm_get_skips_a_due_hot_hit_flush() {
             vec![],
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(Rc::clone(&spawner)),
@@ -2352,7 +2505,7 @@ async fn open_cold_stream(
         Vec::new(),
     );
     let response = Rc::clone(&rig.bridge)
-        .handle_observed_with_hit_flush(req.into_request(), &mut Default::default(), hit_flush)
+        .handle_observed_with_background(req.into_request(), &mut Default::default(), hit_flush)
         .await;
     assert_eq!(response.status, 200);
     let RespBody::Stream(body) = response.body else {
@@ -2718,7 +2871,7 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             Vec::new(),
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(flush),

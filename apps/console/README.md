@@ -105,18 +105,34 @@ disable export.
 The `production` GitHub environment (main only, no reviewers) holds
 `VELMORA_WEB_ANALYTICS_TOKEN`, the manual Cloudflare Web Analytics site token
 for the console hostname (keep automatic injection disabled for the site so it
-serves one beacon), and `CONSOLE_SMOKE_ACCESS_JWT`, the `CF_Authorization`
-cookie value of an Access session for a console smoke identity. While either
-is unset, `deploy-console` skips with a warning and the S3 Worker still
-deploys. The job checks the workflow's version and Access smoke readback before
-and after promotion and rolls back automatically if verification of the new
-version fails. After a deploy, watch production errors and health; on a
-regression, fix forward or merge a revert, which deploys the same way.
+serves one beacon), and the smoke service token as the secrets
+`CONSOLE_SMOKE_ACCESS_CLIENT_ID` and `CONSOLE_SMOKE_ACCESS_CLIENT_SECRET`. The
+plain-text Worker variable `SMOKE_ACCESS_CLIENT_ID` on `velmora-console` is set
+to the same client id. While any of the three secrets is unset, `deploy-console`
+skips with a warning and the S3 Worker still deploys, and the
+`deploy / production` status says so. The smoke runs as a machine identity,
+never a human session: the deploy exchanges the token for a `CF_Authorization`
+cookie for each smoke attempt and never passes it to a child process. The job
+checks the workflow's version and Access smoke readback before and after
+promotion and rolls back automatically if verification of the new version
+fails. After a deploy, watch production errors and health; on a regression, fix
+forward or merge a revert, which deploys the same way.
 
-The smoke session cookie expires. Once it has, the console smoke fails and
-`deploy-console` fails and alerts. Renew `CONSOLE_SMOKE_ACCESS_JWT`; a service
-token (the direction of PR #466) is the durable fix. While either secret is
-empty, the deploy skips the console and the `deploy / production` status says so.
+The first release that carries the service-token check runs while the active
+version cannot yet accept the token. Create the Access service token, its
+Service Auth rule and the Worker variable first, merge, then store the two
+secrets and run the `deploy-production` workflow manually on main with
+`bootstrap_smoke` on. That run leaves the pre-upload and rollback smoke at the
+unauthenticated Access redirect; the promoted version is always smoked with the
+token. Never use `bootstrap_smoke` again after that release.
+
+The smoke token is a machine identity with one exact-app Service Auth rule
+on the production console's Access application; the human policy is
+untouched. The Access app must carry no mTLS rule. The console accepts its `common_name` (the client id, with JWT `type` `app`) only when
+`SMOKE_ACCESS_CLIENT_ID` names it, and then only for `GET`/`HEAD` of the page,
+its static assets, `/api/session` and `/api/buckets`. Every other route,
+and every write, answers `403`. To retire it, delete the Service Auth rule and
+the token, clear the two secrets and the Worker variable.
 
 Production expects an existing `velmora-console` Worker on its custom
 domain behind Access. Its Access settings, S3 host and credentials

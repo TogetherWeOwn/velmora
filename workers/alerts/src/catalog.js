@@ -29,6 +29,7 @@ export async function newestExport(bucket, now, prefix = EXPORT_PREFIX) {
   let cursor;
   do {
     const page = await bucket.list({ prefix, startAfter, cursor, limit: 1000 });
+    if (page.truncated && !page.cursor) throw new Error("list: more to come and no cursor");
     for (const o of page.objects) {
       const m = /^(\d{13})\.(?:manifest\.json|sql)$/.exec(o.key.slice(prefix.length));
       if (m) newest = Math.max(newest ?? 0, Number(m[1]));

@@ -1036,10 +1036,38 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     generation: &GenerationRow,
     extents: &[ExtentRow],
 ) -> Result<Recorded> {
+    write_generation_laps(
+        catalog,
+        safety,
+        kek,
+        layout,
+        bucket,
+        generation,
+        extents,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// [`write_generation`], calling `lap` with `"floor"` once the floor is
+/// raised and with `"record"` once the record is stored: the order and
+/// the effects are the same, `lap` only lets a caller time the two steps.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_generation_laps<C: Catalog, B: BlobStore, K: Kek>(
+    catalog: &C,
+    safety: &B,
+    kek: &K,
+    layout: &Layout,
+    bucket: &Bucket,
+    generation: &GenerationRow,
+    extents: &[ExtentRow],
+    lap: &mut dyn FnMut(&'static str),
+) -> Result<Recorded> {
     let record = GenerationManifest::new(bucket, generation, extents)?;
     catalog
         .raise_floor(&bucket.id, &generation.key, &generation.id, true)
         .await?;
+    lap("floor");
     let name = layout.generation_key(&generation.id);
     write(
         safety,
@@ -1050,6 +1078,7 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
         &record,
     )
     .await?;
+    lap("record");
     Ok(Recorded {
         generation: generation.id.clone(),
         key: name,

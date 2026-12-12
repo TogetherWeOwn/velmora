@@ -34,6 +34,8 @@ pub const MAX_GRANTS: usize = 64;
 
 pub const MAX_PRESIGN_EXPIRES_S: u32 = 900;
 
+pub const MAX_PART_NUMBER: u32 = 10_000;
+
 pub trait Validate {
     fn validate(&self) -> Result<(), Code>;
 }
@@ -613,31 +615,74 @@ pub struct ObjectPage {
     pub next: Option<String>,
 }
 
-/// The operation of a presigned URL: a read only, in this contract.
+/// The operation of a presigned URL. Every one but `GetObject` writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresignOp {
     GetObject,
+    PutObject,
+    CreateMultipart,
+    UploadPart,
+    CompleteMultipart,
+    AbortMultipart,
+    DeleteObjects,
 }
 
-/// `POST …/objects/presign`. Each call mints a new URL, and no URL is
-/// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
-/// to the tenant. The URL is signed with the tenant's internal key and
-/// redeems against that key's current access to the object.
+impl PresignOp {
+    /// The ops that change the bucket: they take `objects:presign_write`.
+    pub fn writes(self) -> bool {
+        self != PresignOp::GetObject
+    }
+}
+
+/// Each URL uses the tenant internal key and its current grants. For DeleteObjects,
+/// the caller supplies the keys in the unsigned body and computes Content-MD5.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {
     pub bucket_id: String,
-    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub op: PresignOp,
     pub expires_s: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<u32>,
 }
 
 impl Validate for Presign {
     fn validate(&self) -> Result<(), Code> {
+        use PresignOp::*;
+        let (key, upload_id, part_number) = match self.op {
+            GetObject | PutObject | CreateMultipart => (true, false, false),
+            UploadPart => (true, true, true),
+            CompleteMultipart | AbortMultipart => (true, true, false),
+            DeleteObjects => (false, false, false),
+        };
         check(valid_bucket_id(&self.bucket_id))?;
-        check(valid_object_key(&self.key))?;
+        check(match &self.key {
+            Some(k) => key && valid_object_key(k),
+            None => !key,
+        })?;
+        check(match &self.upload_id {
+            Some(id) => upload_id && valid_upload_id(id),
+            None => !upload_id,
+        })?;
+        check(match self.part_number {
+            Some(n) => part_number && (1..=MAX_PART_NUMBER).contains(&n),
+            None => !part_number,
+        })?;
         check((1..=MAX_PRESIGN_EXPIRES_S).contains(&self.expires_s))
     }
+}
+
+/// An `upload_id` of a multipart upload: 1 to 256 printable ASCII
+/// characters, none of `&`, `=`, `?`.
+fn valid_upload_id(s: &str) -> bool {
+    s.len() <= 256
+        && !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_graphic() && !b"&=?".contains(&c))
 }
 
 /// A presigned URL: a bearer credential until it expires. Its `Debug`
