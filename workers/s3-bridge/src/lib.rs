@@ -88,12 +88,11 @@ async fn handle_detached(
     let slot = Rc::new(RefCell::new(Slot::default()));
     let tx = Rc::clone(&slot);
     let spawn: ingress::Spawner = Rc::new(move |work| ctx.wait_until(work));
-    let flush = (bridge.cfg.hot_ctl.mode != velmora_bridge::config::HotCtlMode::Fixed)
-        .then(|| Rc::clone(&spawn));
+    let background = Rc::clone(&spawn);
     spawn(Box::pin(async move {
         let mut get = RequestObservation::default();
         let mut resp = bridge
-            .handle_observed_with_hit_flush(req, &mut get, flush)
+            .handle_observed_with_background(req, &mut get, Some(background))
             .await;
         let work = match &mut resp.body {
             RespBody::Deferred(d) => d.take_work(),

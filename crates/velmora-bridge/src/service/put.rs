@@ -38,7 +38,7 @@ use super::common::{
 use super::slices::{store_slices, SliceError, SliceSink};
 use super::timing::{Hops, REQUEST_HEADER};
 use crate::crypto::unwrap_bdk;
-use crate::ingress::{upload_lengths, SealedUpload, UploadLengths, UploadReadError};
+use crate::ingress::{upload_lengths, SealedUpload, Spawner, UploadLengths, UploadReadError};
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
@@ -71,17 +71,25 @@ pub(super) async fn put_object<
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
-) -> S3Response {
-    match put(bridge, req, observed).await {
+    background: Option<Spawner>,
+) -> S3Response
+where
+    Bridge<C, B, N, J, K, T>: 'static,
+{
+    match put(bridge, req, observed, background).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
 
 async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
-    bridge: &Bridge<C, B, N, J, K, T>,
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
-) -> Result<S3Response, S3Response> {
+    background: Option<Spawner>,
+) -> Result<S3Response, S3Response>
+where
+    Bridge<C, B, N, J, K, T>: 'static,
+{
     let mut hops = Hops::begin(
         req.headers
             .iter()
@@ -317,8 +325,19 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         hops.lap("retry", bridge.clock.now());
     };
 
-    send_post_jobs(bridge, &generation_id, vec![extent_id], commit.now).await;
-    hops.lap("jobs", bridge.clock.now());
+    // The commit includes the outbox row. Only its wake-up can run
+    // after the response, with the dispatcher covering a lost task.
+    let sender = Rc::clone(bridge);
+    let notify = async move {
+        send_post_jobs(&sender, &generation_id, vec![extent_id], now).await;
+    };
+    if let Some(spawn) = background {
+        spawn(Box::pin(notify));
+        hops.lap("scheduled", bridge.clock.now());
+    } else {
+        notify.await;
+        hops.lap("jobs", bridge.clock.now());
+    }
 
     let checksum = match checksum {
         Some((algorithm, value)) => Some(
