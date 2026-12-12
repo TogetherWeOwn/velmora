@@ -24,6 +24,15 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   the warm p95 lies within the range whichever GETs were cold. It passes
   only when the high end meets the target and fails only when the low end
   misses it; anything between is INCONCLUSIVE.
+- The internal probe. A scheduled signed GET and HEAD of one small object
+  from a runner in eastern North America (`tools/cx_probe.py`) gives the
+  ENAM points that tenant traffic does not. The Worker marks those points
+  with route `probe` (`blob4`), so every tenant figure here leaves them out
+  and they have their own section. The object is read again and again, so
+  the probe's ENAM GET p95 is the warm p95: it passes at the target and
+  fails above it, but only with at least PROBE_MIN_POINTS_PER_DAY ENAM GET
+  points per day of the window (otherwise INCONCLUSIVE). With no probe point
+  at all, the warm verdict comes from tenant traffic as described above.
 - Small GETs (<= 1 MiB of response): p50, p95 and the share slower than
   500 ms by tier, the share of all slow small GETs each tier owns, and
   the p95 of the non-cold tiers (`cache`, `safety`, `list`) against 500 ms.
@@ -79,6 +88,7 @@ ATL BNA BOS BUF CHS CLE CLT CMH CVG DTW EWR IAD IND JAX MCI MCO MEM MIA MSP
 OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
+PROBE_MIN_POINTS_PER_DAY = 100
 COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
 EPOCH = date(1970, 1, 1)
@@ -185,6 +195,12 @@ def latency_sql(start, end):
             f"LIMIT {MAX_ROWS}")
 
 
+def probe_sql(start, end):
+    return (f"SELECT blob2 AS method, blob5 AS colo, double1 AS status, double2 AS ms, _sample_interval * double5 AS w "
+            f"FROM {DATASET} WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 'probe' "
+            f"LIMIT {MAX_ROWS}")
+
+
 def status_sql(start, end):
     return (f"SELECT double1 AS status, SUM(_sample_interval * double5) AS requests, "
             f"MAX(_sample_interval * double5) AS w FROM {DATASET} "
@@ -257,6 +273,23 @@ def latency_summary(rows, cold_runs):
                 entry[key]["warm_p95_high_ms"] = quantile(pts, 0.95, trim, low=True)
         out[method] = entry
     return out
+
+
+def probe_summary(rows, days):
+    """The probe's own points: latency of what it was served (as the
+    tenant latency, with no cold trim: its object is read again and again),
+    and the weight of every other answer by status."""
+    served, failed = [], {}
+    for r in rows:
+        status = int(float(r["status"]))
+        if (r["method"] == "GET" and status in (200, 206)) or (r["method"] == "HEAD" and status == 200):
+            served.append(r)
+        else:
+            key = f"{r['method']} {status}"
+            failed[key] = failed.get(key, 0) + float(r["w"])
+    return {"days": days, "points": len(rows), "truncated": len(rows) >= MAX_ROWS,
+            "latency": latency_summary(served, 0.0),
+            "failed": {k: round(v) for k, v in sorted(failed.items())}}
 
 
 def tier_of(row):
@@ -378,15 +411,25 @@ def has_tiers(rep):
     return coverage is not None and coverage >= MIN_TIER_COVERAGE
 
 
-def tier_verdict(stats, truncated, target):
-    """PASS or FAIL on a p95 of tiered points; there is no cold run to hide."""
+def p95_verdict(stats, truncated, target, minimum=MIN_TIERED_POINTS):
     if truncated:
         return "TRUNCATED"
     if not stats["points"]:
         return "NO DATA"
-    if stats["points"] < MIN_TIERED_POINTS:
+    if stats["points"] < minimum:
         return "INCONCLUSIVE"
     return "PASS" if stats["p95_ms"] <= target else "FAIL"
+
+
+def enam_verdict(rep):
+    target = TARGETS["warm_get_p95_ms_enam"]
+    probe = rep["probe"]
+    stats = probe["latency"]["GET"]["enam"]
+    if stats["points"]:
+        return p95_verdict(stats, probe["truncated"], target, PROBE_MIN_POINTS_PER_DAY * probe["days"])
+    if has_tiers(rep):
+        return p95_verdict(rep["tiers"]["warm_enam"], rep["latency_truncated"], target)
+    return warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"], target)
 
 
 def judge(rep):
@@ -395,10 +438,8 @@ def judge(rep):
     tiers, truncated = rep["tiers"], rep["latency_truncated"]
     tiered = has_tiers(rep)
     return {
-        "warm_get_p95_ms_enam": tier_verdict(tiers["warm_enam"], truncated, TARGETS["warm_get_p95_ms_enam"])
-        if tiered else warm_verdict(rep["latency"]["GET"]["enam"], truncated,
-                                    TARGETS["warm_get_p95_ms_enam"]),
-        "small_get_p95_ms_noncold": tier_verdict(tiers["small_noncold"], truncated,
+        "warm_get_p95_ms_enam": enam_verdict(rep),
+        "small_get_p95_ms_noncold": p95_verdict(tiers["small_noncold"], truncated,
                                                  TARGETS["small_get_p95_ms_noncold"])
         if tiered else ("NO DATA" if tiers["coverage"] is None else "NO TIER DATA"),
         "non503_5xx_rate": rate_verdict([err["non503_5xx_rate"], rt.get("non503_5xx_rate")],
@@ -421,6 +462,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
         "tiers": tier_summary(lat),
         "errors": error_summary(sql(tok, acct, status_sql(start, end))),
         "throughput": throughput_summary(sql(tok, acct, body_sql(start, end)), (end - start).total_seconds()),
+        "probe": probe_summary(sql(tok, acct, probe_sql(start, end)), (end - start).days),
     }
     try:
         rep["runtime"] = runtime_summary(graphql(tok, RUNTIME_GQL, {"a": acct, "s": start.isoformat(),
@@ -446,11 +488,19 @@ def markdown(rep, top=8):
     w, v, err, lat = rep["window"], rep["verdict"], rep["errors"], rep["latency"]
     g = lat["GET"]
     lines = [f"Velmora CX readback {w['from'][:10]}..{w['to'][:10]} (UTC, end exclusive)", ""]
+    pe = rep["probe"]["latency"]["GET"]["enam"]
+    if pe["points"]:
+        lines.append(f"- warm GET p95 ENAM (probe): {fmt_ms(pe['p95_ms'])} ms (p50 {fmt_ms(pe['p50_ms'])}, "
+                     f"n={pe['points']} points, ~{pe['requests']} GETs, needs "
+                     f"{PROBE_MIN_POINTS_PER_DAY * rep['probe']['days']}) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+    if rep["probe"]["points"]:
+        lines.append(f"- probe answers other than served: {rep['probe']['failed'] or 'none'}")
+    tenant_target = "" if pe["points"] else f" vs <= 60 ms: {v['warm_get_p95_ms_enam']}"
     tr = rep["tiers"]
     if has_tiers(rep):
-        lines.append(f"- warm GET p95 ENAM (cache+safety tiers only): {fmt_ms(tr['warm_enam']['p95_ms'])} ms "
+        lines.append(f"- tenant warm GET p95 ENAM (cache+safety tiers only): {fmt_ms(tr['warm_enam']['p95_ms'])} ms "
                      f"(n={tr['warm_enam']['points']} points, ~{tr['warm_enam']['requests']} GETs; "
-                     f"all GETs {fmt_ms(g['enam']['p95_ms'])} ms) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+                     f"all GETs {fmt_ms(g['enam']['p95_ms'])} ms){tenant_target}")
         lines.append(f"- warm GET p95 all colos (cache+safety tiers only): {fmt_ms(tr['warm']['p95_ms'])} ms "
                      f"(p50 {fmt_ms(tr['warm']['p50_ms'])}, n={tr['warm']['points']}; all GETs p50 "
                      f"{fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms; GET includes listings)")
@@ -459,9 +509,9 @@ def markdown(rep, top=8):
                      f"(n={sn['points']}) vs <= 500 ms: {v['small_get_p95_ms_noncold']}")
     else:
         cov = tr["coverage"]
-        lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
+        lines.append(f"- tenant warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
                      f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
-                     f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+                     f"~{g['enam']['requests']} GETs){tenant_target}")
         lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all']['warm_p95_low_ms'])}..{fmt_ms(g['all']['warm_p95_high_ms'])} ms "
                      f"(all GETs p50 {fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms, "
                      f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")

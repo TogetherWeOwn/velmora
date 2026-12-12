@@ -22,6 +22,7 @@ mod multipart_list;
 mod put;
 mod slices;
 mod streamed_parts;
+mod timing;
 mod versioning;
 
 use std::rc::Rc;
@@ -297,21 +298,21 @@ where
     where
         Self: 'static,
     {
-        self.handle_observed_with_hit_flush(req, observed, None)
+        self.handle_observed_with_background(req, observed, None)
             .await
     }
 
-    pub async fn handle_observed_with_hit_flush(
+    pub async fn handle_observed_with_background(
         self: Rc<Self>,
         req: S3Request,
         observed: &mut crate::metrics::RequestObservation,
-        hit_flush: Option<crate::ingress::Spawner>,
+        background: Option<crate::ingress::Spawner>,
     ) -> S3Response
     where
         Self: 'static,
     {
         if self.cfg.hot_ctl.mode != crate::config::HotCtlMode::Fixed {
-            if let Some(spawner) = &hit_flush {
+            if let Some(spawner) = &background {
                 get::record_hit(&self, spawner, 0);
             }
         }
@@ -322,7 +323,7 @@ where
         // this Worker. It is told apart by its target alone and admitted
         // by its token alone, before any S3 routing.
         if crate::fanout::is_internal_target(&target) {
-            let mut response = get::fanout_piece(&self, req, observed, hit_flush).await;
+            let mut response = get::fanout_piece(&self, req, observed, background).await;
             if vary_read {
                 response.vary_on_origin();
             }
@@ -412,9 +413,9 @@ where
                 observed.mark_tier(ServeTier::List);
                 observe_metadata(operation, list::list_objects(&self, req, observed, bucket)).await
             }
-            Route::PutObject { .. } => put::put_object(&self, req, observed).await,
+            Route::PutObject { .. } => put::put_object(&self, req, observed, background).await,
             Route::GetObject { .. } => {
-                let response = get::get_object(&self, req, observed, hit_flush).await;
+                let response = get::get_object(&self, req, observed, background).await;
                 if matches!(response.status, 200 | 206) {
                     observed.mark_object_download();
                 }

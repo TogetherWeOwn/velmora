@@ -44,12 +44,7 @@ async fn get_range<N: NntpConnector + 'static>(
     get(rig, signer, key, &[("range", range)]).await
 }
 
-async fn observed_get<N: NntpConnector + 'static>(
-    rig: &Rig<N>,
-    req: S3Request,
-    stage: &str,
-    size: &str,
-) -> Resp {
+async fn get_point<N: NntpConnector + 'static>(rig: &Rig<N>, req: S3Request) -> (Point, Resp) {
     let mut get = GetObservation::default();
     let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
     let point = request_point(
@@ -66,13 +61,59 @@ async fn observed_get<N: NntpConnector + 'static>(
         },
         1,
     );
+    (point, Resp::collect(resp).await)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_verified_read_of_the_probe_bucket_gets_the_probe_route() {
+    let probe = velmora_bridge::metrics::PROBE_BUCKET;
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(probe).await;
+    let signed = |name: &str| {
+        signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(name, "fixture.txt"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+    };
+    let (missing, _) = get_point(&rig, signed(probe).into_request()).await;
+    assert_eq!(missing.blobs[3], "probe");
+    rig.put(&signer, probe, "fixture.txt", b"x")
+        .await
+        .expect(200);
+    let (served, resp) = get_point(&rig, signed(probe).into_request()).await;
+    resp.expect(200);
+    assert_eq!(served.blobs[3], "probe");
+    assert_eq!(served.analytics_blobs().nth(7), Some("safety"));
+
+    let (ungranted, _) = get_point(&rig, signed("other-bkt").into_request()).await;
+    assert_eq!(ungranted.blobs[3], "s3");
+    // A request without a signature never is.
+    let mut unsigned = signed(probe).into_request();
+    unsigned
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    let (unsigned, _) = get_point(&rig, unsigned).await;
+    assert_eq!(unsigned.blobs[3], "s3");
+}
+
+async fn observed_get<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    req: S3Request,
+    stage: &str,
+    size: &str,
+) -> Resp {
+    let (point, resp) = get_point(rig, req).await;
     // blob8 is the serving tier; what a failure reports of it is tested
     // with the tiers.
     assert_eq!(
         point.analytics_blobs().skip(5).take(2).collect::<Vec<_>>(),
         [stage, size]
     );
-    Resp::collect(resp).await
+    resp
 }
 
 /// The `req` point of one signed request: its blobs, and the response.
@@ -85,24 +126,9 @@ async fn point_of<N: NntpConnector + 'static>(
     let req = signer
         .sign(rig.now(), Method::Get, path, query, &[], Vec::new())
         .into_request();
-    let mut get = GetObservation::default();
-    let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
-    let point = request_point(
-        &Request {
-            method: "GET",
-            admin: false,
-            sub: false,
-            status: resp.status,
-            latency_ms: 0,
-            bytes_in: 0,
-            bytes_out: 0,
-            colo: "IAD",
-            get,
-        },
-        1,
-    );
+    let (point, resp) = get_point(rig, req).await;
     let blobs = point.analytics_blobs().map(str::to_owned).collect();
-    (blobs, Resp::collect(resp).await)
+    (blobs, resp)
 }
 
 /// The tier a GET of `key` reports: blob8, after blob6 and blob7 that
@@ -1206,7 +1232,7 @@ async fn frozen_warm_get_skips_a_due_hot_hit_flush() {
             vec![],
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(Rc::clone(&spawner)),
@@ -2479,7 +2505,7 @@ async fn open_cold_stream(
         Vec::new(),
     );
     let response = Rc::clone(&rig.bridge)
-        .handle_observed_with_hit_flush(req.into_request(), &mut Default::default(), hit_flush)
+        .handle_observed_with_background(req.into_request(), &mut Default::default(), hit_flush)
         .await;
     assert_eq!(response.status, 200);
     let RespBody::Stream(body) = response.body else {
@@ -2845,7 +2871,7 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             Vec::new(),
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(flush),
