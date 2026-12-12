@@ -19,6 +19,15 @@ ops/README.md) through the SQL API and reports, against the CX targets:
   the warm p95 lies within the range whichever GETs were cold. It passes
   only when the high end meets the target and fails only when the low end
   misses it; anything between is INCONCLUSIVE.
+- The internal probe. A scheduled signed GET and HEAD of one small object
+  from a runner in eastern North America (`tools/cx_probe.py`) gives the
+  ENAM points that tenant traffic does not. The Worker marks those points
+  with route `probe` (`blob4`), so every tenant figure here leaves them out
+  and they have their own section. The object is read again and again, so
+  the probe's ENAM GET p95 is the warm p95: it passes at the target and
+  fails above it, but only with at least PROBE_MIN_POINTS_PER_DAY ENAM GET
+  points per day of the window (otherwise INCONCLUSIVE). With no probe point
+  at all, the warm verdict comes from tenant traffic as described above.
 - 5xx and 503 rates. Analytics Engine has a point for every 5xx the Rust
   Worker answers on the public S3 route; refused fan-out children are left
   out of the denominator. A 500 the JavaScript wrapper answers after a
@@ -61,6 +70,7 @@ ATL BNA BOS BUF CHS CLE CLT CMH CVG DTW EWR IAD IND JAX MCI MCO MEM MIA MSP
 OMA ORD ORF PHL PIT RDU RIC SDF STL TLH TPA YHZ YOW YUL YWG YYZ
 """.split())
 MAX_ROWS = 10000
+PROBE_MIN_POINTS_PER_DAY = 100
 COLD_MARGIN = timedelta(hours=6)
 MIB = 1 << 20
 EPOCH = date(1970, 1, 1)
@@ -166,6 +176,12 @@ def latency_sql(start, end):
             f"LIMIT {MAX_ROWS}")
 
 
+def probe_sql(start, end):
+    return (f"SELECT blob2 AS method, blob5 AS colo, double1 AS status, double2 AS ms, _sample_interval * double5 AS w "
+            f"FROM {DATASET} WHERE {window_sql(start, end)} AND index1 = 'req' AND blob4 = 'probe' "
+            f"LIMIT {MAX_ROWS}")
+
+
 def status_sql(start, end):
     return (f"SELECT double1 AS status, SUM(_sample_interval * double5) AS requests, "
             f"MAX(_sample_interval * double5) AS w FROM {DATASET} "
@@ -240,6 +256,23 @@ def latency_summary(rows, cold_runs):
     return out
 
 
+def probe_summary(rows, days):
+    """The probe's own points: latency of what it was served (as the
+    tenant latency, with no cold trim: its object is read again and again),
+    and the weight of every other answer by status."""
+    served, failed = [], {}
+    for r in rows:
+        status = int(float(r["status"]))
+        if (r["method"] == "GET" and status in (200, 206)) or (r["method"] == "HEAD" and status == 200):
+            served.append(r)
+        else:
+            key = f"{r['method']} {status}"
+            failed[key] = failed.get(key, 0) + float(r["w"])
+    return {"days": days, "points": len(rows), "truncated": len(rows) >= MAX_ROWS,
+            "latency": latency_summary(served, 0.0),
+            "failed": {k: round(v) for k, v in sorted(failed.items())}}
+
+
 def error_summary(rows):
     by = {int(float(r["status"])): float(r["requests"]) for r in rows}
     total = sum(by.values())
@@ -307,12 +340,31 @@ def warm_verdict(stats, truncated, target):
     return "INCONCLUSIVE"
 
 
+def probe_verdict(probe, target):
+    if probe["truncated"]:
+        return "TRUNCATED"
+    stats = probe["latency"]["GET"]["enam"]
+    if not stats["points"]:
+        return "NO DATA"
+    if stats["points"] < PROBE_MIN_POINTS_PER_DAY * probe["days"]:
+        return "INCONCLUSIVE"
+    return "PASS" if stats["p95_ms"] <= target else "FAIL"
+
+
+def enam_verdict(rep):
+    """The probe's ENAM GET p95 when it has points there, else tenant traffic's."""
+    probe = rep.get("probe")
+    if probe and probe["latency"]["GET"]["enam"]["points"]:
+        return probe_verdict(probe, TARGETS["warm_get_p95_ms_enam"])
+    return warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"],
+                        TARGETS["warm_get_p95_ms_enam"])
+
+
 def judge(rep):
     err, rt = rep["errors"], rep.get("runtime") or {}
     complete = "error" not in rt
     return {
-        "warm_get_p95_ms_enam": warm_verdict(rep["latency"]["GET"]["enam"], rep["latency_truncated"],
-                                             TARGETS["warm_get_p95_ms_enam"]),
+        "warm_get_p95_ms_enam": enam_verdict(rep),
         "non503_5xx_rate": rate_verdict([err["non503_5xx_rate"], rt.get("non503_5xx_rate")],
                                         TARGETS["non503_5xx_rate"], complete),
         "rate_503": rate_verdict([err["rate_503"], rt.get("rate_503")], TARGETS["rate_503"], complete),
@@ -332,6 +384,7 @@ def collect(tok, acct, first, last, sql=ae_sql, graphql=gql):
         "latency": latency_summary(lat, cold_runs),
         "errors": error_summary(sql(tok, acct, status_sql(start, end))),
         "throughput": throughput_summary(sql(tok, acct, body_sql(start, end)), (end - start).total_seconds()),
+        "probe": probe_summary(sql(tok, acct, probe_sql(start, end)), (end - start).days),
     }
     try:
         rep["runtime"] = runtime_summary(graphql(tok, RUNTIME_GQL, {"a": acct, "s": start.isoformat(),
@@ -357,9 +410,19 @@ def markdown(rep, top=8):
     w, v, err, lat = rep["window"], rep["verdict"], rep["errors"], rep["latency"]
     g = lat["GET"]
     lines = [f"Velmora CX readback {w['from'][:10]}..{w['to'][:10]} (UTC, end exclusive)", ""]
-    lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
-                 f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
-                 f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+    pe = rep["probe"]["latency"]["GET"]["enam"]
+    if pe["points"]:
+        lines.append(f"- warm GET p95 ENAM (probe): {fmt_ms(pe['p95_ms'])} ms (p50 {fmt_ms(pe['p50_ms'])}, "
+                     f"n={pe['points']} points, ~{pe['requests']} GETs, needs "
+                     f"{PROBE_MIN_POINTS_PER_DAY * rep['probe']['days']}) vs <= 60 ms: {v['warm_get_p95_ms_enam']}")
+        lines.append(f"- probe answers other than served: {rep['probe']['failed'] or 'none'}")
+        lines.append(f"- tenant GET ENAM (no probe): {fmt_ms(g['enam']['warm_p95_low_ms'])}.."
+                     f"{fmt_ms(g['enam']['warm_p95_high_ms'])} ms, n={g['enam']['points']} points")
+    else:
+        lines.append(f"- warm GET p95 ENAM: {fmt_ms(g['enam']['warm_p95_low_ms'])}..{fmt_ms(g['enam']['warm_p95_high_ms'])} ms "
+                     f"(all GETs {fmt_ms(g['enam']['p95_ms'])} ms, n={g['enam']['points']} points, "
+                     f"~{g['enam']['requests']} GETs) vs <= 60 ms: {v['warm_get_p95_ms_enam']}"
+                     f" (no probe points)")
     lines.append(f"- warm GET p95 all colos: {fmt_ms(g['all']['warm_p95_low_ms'])}..{fmt_ms(g['all']['warm_p95_high_ms'])} ms "
                  f"(all GETs p50 {fmt_ms(g['all']['p50_ms'])} / p95 {fmt_ms(g['all']['p95_ms'])} ms, "
                  f"n={g['all']['points']}, cold runs {rep['cold_runs']}; GET includes listings)")
