@@ -1,11 +1,5 @@
-// Cloudflare Access JWT verification (RS256 against the team's certs).
-//
-// Every request must carry `Cf-Access-Jwt-Assertion`. The token is
-// accepted only if its signature verifies under a key of the team's
-// certs endpoint, `iss` is the team domain, `aud` holds the application's
-// AUD tag, it is inside its validity window and its email is allowed.
-// Anything else, including a configuration gap or a certs fetch failure,
-// is a refusal.
+// Access must verify the signature, issuer, audience and validity window for both identities.
+// The caller must restrict service tokens to smoke routes.
 
 const LEEWAY_S = 30;
 const CERTS_TTL_MS = 10 * 60 * 1000;
@@ -15,6 +9,7 @@ const REFRESH_MIN_INTERVAL_MS = 60 * 1000;
 const INFLIGHT_MAX_MS = 6000;
 const TEAM_DOMAIN_RE = /^[a-z0-9][a-z0-9-]{0,62}\.cloudflareaccess\.com$/;
 const AUD_RE = /^[0-9a-f]{64}$/;
+const CLIENT_ID_RE = /^[A-Za-z0-9._-]{8,128}$/;
 
 export class AccessDenied extends Error {
   constructor(reason) {
@@ -60,7 +55,14 @@ export function parseEmails(list) {
     .filter(Boolean);
 }
 
-export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCerts, now }) {
+export function parseClientIds(list) {
+  return String(list ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => CLIENT_ID_RE.test(s));
+}
+
+export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClientIds = [], fetchCerts, now }) {
   const configured =
     typeof teamDomain === "string" &&
     TEAM_DOMAIN_RE.test(teamDomain) &&
@@ -73,6 +75,7 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
   const getCerts = fetchCerts ?? ((url) => fetch(url, { signal: AbortSignal.timeout(5000) }));
   const clock = now ?? (() => Date.now());
   const allowed = new Set((allowedEmails ?? []).map((e) => String(e).toLowerCase()));
+  const smoke = new Set((smokeClientIds ?? []).filter((id) => typeof id === "string" && CLIENT_ID_RE.test(id)));
 
   let keys = new Map();
   let fetchedAt = -Infinity;
@@ -183,7 +186,11 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, fetchCert
     if (claims.nbf !== undefined && (typeof claims.nbf !== "number" || nowS + LEEWAY_S < claims.nbf)) {
       deny("not-yet-valid");
     }
-    if (typeof claims.email !== "string" || !allowed.has(claims.email.toLowerCase())) deny("email");
-    return claims;
+    if (typeof claims.email === "string") {
+      if (!allowed.has(claims.email.toLowerCase())) deny("email");
+      return { ...claims, smokeToken: false };
+    }
+    if (claims.type !== "app" || typeof claims.common_name !== "string" || !smoke.has(claims.common_name)) deny("email");
+    return { ...claims, smokeToken: true };
   };
 }

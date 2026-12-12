@@ -1,6 +1,7 @@
 """Regression coverage for the protected console staging configuration."""
 
 import ast
+from email.message import Message
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,13 @@ import unittest
 from unittest import mock
 
 import deploy
-from deploy import ANALYTICS_BINDING, APP, staging_config
+from deploy import ANALYTICS_BINDING, APP, access_cookie, staging_config
 
 SMOKE_JWT = "CONSOLE_SMOKE_ACCESS_JWT"
 SECRETS = {
     ANALYTICS_BINDING: "0123456789abcdef0123456789abcdef",
+    "CONSOLE_SMOKE_ACCESS_CLIENT_ID": "0123456789abcdef.access",
+    "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET": "fake-smoke-client-secret",
     SMOKE_JWT: "header.payload.signature",
 }
 # Stand-in for workers/telemetry/deploy.py: records the environment it received.
@@ -56,7 +59,7 @@ class CollectorEnvironmentTests(unittest.TestCase):
             "PYTHONPATH": "/tmp/planted",
         }
 
-    def test_child_gets_only_the_allowlist_and_neither_secret(self):
+    def test_child_gets_only_the_allowlist_and_no_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "dump_env.py"
             stub.write_text(DUMP_ENV)
@@ -75,8 +78,8 @@ class CollectorEnvironmentTests(unittest.TestCase):
         # The interpreter may add locale variables of its own; nothing else may appear.
         self.assertLessEqual(extra, {"LC_CTYPE"})
 
-    def test_allowlist_never_names_either_secret(self):
-        self.assertFalse({ANALYTICS_BINDING, SMOKE_JWT} & set(deploy.COLLECTOR_ENVIRONMENT))
+    def test_allowlist_never_names_secrets(self):
+        self.assertFalse(set(SECRETS) & set(deploy.COLLECTOR_ENVIRONMENT))
 
     def test_production_verify_call_scrubs_the_environment(self):
         calls = []
@@ -112,3 +115,43 @@ class CollectorEnvironmentTests(unittest.TestCase):
             self.assertIn("env", {keyword.arg for keyword in node.keywords}, ast.unparse(node)[:80])
         imported = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os")]
         self.assertEqual(imported, [], "Import modules whole so launches stay checkable.")
+
+
+JWT = "aaaa.bbbb.cccc"
+
+
+def response(status, *cookies):
+    headers = Message()
+    for value in cookies:
+        headers["Set-Cookie"] = value
+    return status, headers, b""
+
+
+class SmokeCookieTests(unittest.TestCase):
+    def exchange(self, result):
+        with mock.patch("deploy.probe", return_value=result) as probe:
+            cookie = access_cookie("console.example.test", "0123456789abcdef.access", "s" * 32)
+        return cookie, probe
+
+    def test_the_service_token_is_sent_only_as_access_headers_to_the_session_probe(self):
+        cookie, probe = self.exchange(response(200, f"CF_Authorization={JWT}; Path=/; Secure; HttpOnly"))
+        self.assertEqual(cookie, {"Cookie": f"CF_Authorization={JWT}"})
+        host, path, headers = probe.call_args.args
+        self.assertEqual((host, path), ("console.example.test", "/api/session"))
+        self.assertEqual(
+            headers, {"CF-Access-Client-Id": "0123456789abcdef.access", "CF-Access-Client-Secret": "s" * 32}
+        )
+
+    def test_a_refusal_or_missing_cookie_yields_no_session(self):
+        for result in (response(403), response(302), response(200), response(200, "other=1; Path=/"),
+                       response(200, "CF_Authorization=not-a-jwt; Path=/")):
+            self.assertIsNone(self.exchange(result)[0])
+
+
+class WranglerEnvironmentTests(unittest.TestCase):
+    def test_wrangler_environment_excludes_smoke_and_analytics_secrets(self):
+        with mock.patch.dict(os.environ, SECRETS, clear=True), \
+                mock.patch.object(deploy.subprocess, "run", side_effect=Stop) as run:
+            with self.assertRaises(Stop):
+                deploy.wrangler("versions", "upload")
+        self.assertFalse(set(SECRETS) & set(run.call_args.kwargs["env"]))
