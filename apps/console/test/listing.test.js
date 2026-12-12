@@ -1,7 +1,3 @@
-// Regression: "Load more" kept appending duplicates. After the last page
-// the button stayed visible (a class's display beat `hidden`), and a click
-// with no token fetched page 1 again and appended it.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -23,7 +19,7 @@ test("three pages load once each; nothing can be loaded past the last", () => {
     mergePage(l, page(n, n === 2), { more: true, prefix: "" });
   }
   assert.equal(l.next, null);
-  assert.equal(takeMoreToken(l), null); // never a tokenless request (= page 1 again)
+  assert.equal(takeMoreToken(l), null);
   assert.deepEqual(l.files.map((f) => f.key), ["f-0.txt", "f-1.txt", "f-2.txt"]);
 });
 
@@ -81,7 +77,7 @@ test("a failed Load more frees its token for a retry", () => {
 test("a server that repeats a token offers no Load more", () => {
   const l = emptyListing();
   mergePage(l, page(0), { more: false, prefix: "" });
-  takeMoreToken(l); // t1 sent
+  takeMoreToken(l);
   mergePage(l, { folders: [], files: [], truncated: true, next: "t1" }, { more: true, prefix: "" });
   assert.equal(l.next, null);
 });

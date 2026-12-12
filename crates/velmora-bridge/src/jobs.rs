@@ -245,21 +245,11 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
     rows
 }
 
-/// Recount steps one cron run takes: 5 chunks of 4,000 rows, about
-/// 5.7 million table rows a day.
 pub const RECOUNT_STEPS: u32 = 5;
-/// A recount of the usage counters starts this long after the last one
-/// ended: a week.
 pub const RECOUNT_EVERY_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// Jobs in one queue batch of the dispatcher (the bound of
-/// [`JobSink::send_many`]).
 pub const DISPATCH_BATCH: u32 = 100;
-/// Queue batches one dispatcher run sends at most.
 pub const DISPATCH_BATCHES: u32 = 20;
-/// Outbox rows one dispatcher run sends at most: 2,000, which at a run
-/// every five minutes is 576,000 a day.
-///
 /// What bounds it is the calls a single invocation may make. A run with
 /// this many rows makes three catalogue reads for them (one per stage),
 /// and per batch one catalogue write (the marks) and one queue call per
@@ -280,24 +270,7 @@ pub const DISPATCH_LIMIT: u32 = DISPATCH_BATCH * DISPATCH_BATCHES;
 /// ([`resend_secs`]). Nothing but time is at stake: the outbox row
 /// stays, and a release that is late only keeps its safety copy longer.
 pub const RESEND_SECS: u32 = 3600;
-/// The longest the dispatcher leaves a sent row alone, whatever its
-/// queues hold: a job whose message was lost is sent again within this
-/// time and one dispatcher run.
-///
-/// A queue that is more than this behind gets a second message for a
-/// row that waits in it, at most one per row in this time.
 pub const RESEND_MAX_SECS: u32 = 86_400;
-/// How much older than the oldest message in its queues a mark must be
-/// before its message counts as gone.
-///
-/// A mark carries the time its dispatcher run began, the time of the
-/// commit that made the row, or the due time a handler gave the row
-/// before it sent the job itself. The message carries the time the
-/// queue took it, later in that run or request: that takes well under
-/// this, so a message still in a queue is never newer than its row's
-/// mark by this much. It also covers a clock of the queues that
-/// is not this one, and a message that was delivered and whose job has
-/// not claimed its row yet.
 pub const RESEND_SLACK_SECS: u32 = 600;
 
 /// The oldest a message in a queue can be: the longest a queue keeps
@@ -305,9 +278,6 @@ pub const RESEND_SLACK_SECS: u32 = 600;
 /// message is not believed.
 pub const QUEUE_RETENTION_MAX_SECS: u32 = 14 * 86_400;
 
-/// How long the dispatcher leaves a sent row alone at `now`, given the
-/// oldest message its queues still hold.
-///
 /// A queue hands its messages out oldest first, near enough. While it
 /// holds one from before a row's mark (less [`RESEND_SLACK_SECS`]), the
 /// row's own message may wait behind it, and sending another would only
@@ -315,19 +285,10 @@ pub const QUEUE_RETENTION_MAX_SECS: u32 = 14 * 86_400;
 /// mark and the row is still unclaimed, its message is gone. So the
 /// wait is the age of the oldest message plus the slack, never under
 /// [`RESEND_SECS`] and never over [`RESEND_MAX_SECS`].
-///
-/// The oldest message may be one that waits out a delay or a retry and
-/// holds nothing up. Then the wait is longer than it had to be, within
-/// the same bound.
-///
-/// An empty queue, one that does not say, and one that names a time no
-/// message of its can have (older than [`QUEUE_RETENTION_MAX_SECS`])
-/// give [`RESEND_SECS`]: as before there was anything to ask.
 pub fn resend_secs(now: UnixMs, oldest: Oldest) -> u32 {
     let Oldest::At(at) = oldest else {
         return RESEND_SECS;
     };
-    // Rounded up, and a time ahead of `now` is no age at all.
     let age_secs = now.0.saturating_sub(at.0).max(0).saturating_add(999) / 1000;
     if age_secs > i64::from(QUEUE_RETENTION_MAX_SECS) {
         return RESEND_SECS;
@@ -337,47 +298,19 @@ pub fn resend_secs(now: UnixMs, oldest: Oldest) -> u32 {
         .unwrap_or(RESEND_MAX_SECS)
         .clamp(RESEND_SECS, RESEND_MAX_SECS)
 }
-/// Held extents one dispatcher run checks for the re-drive.
 pub const REDRIVE_LIMIT: u32 = 500;
-/// Extents with article rows one dispatcher run looks at to pack their
-/// plans. A run packs at most this many: each is one read, and a share
-/// of a write that deletes its rows.
 pub const PACK_LIMIT: u32 = 50;
-/// Claims after which the dispatcher moves an unleased row to `dead`.
 pub const MAX_ATTEMPTS: u32 = 50;
-/// GC rows one GC job handles before it re-enqueues itself.
 pub const GC_BATCH: u32 = 50;
-/// Open `gc` rows one run of the scan for orphaned upload parts reads.
-/// Most of them are rows of deleted objects, which it steps over.
 pub const ORPHAN_SCAN: u32 = 500;
-/// Orphaned parts one GC job deletes: the claims of all of them in a
-/// few batches, then a blob delete and a close each, which keeps a job
-/// well inside its subrequests.
 pub const ORPHAN_BATCH: u32 = 100;
-/// Extents one eviction job handles before it re-enqueues itself.
 pub const EVICT_BATCH: u32 = 50;
 
-/// Rows of the eviction order one step reads at most before it filters
-/// them ([`Catalog::evict_window`]): the bound on a step's reads when
-/// many rows in a row may not go.
 pub const EVICT_WINDOW: u32 = 200;
-/// Least time between two totals of the evictable bytes by the
-/// dispatcher. The total reads one index entry per evictable extent, so
-/// it is not taken on every run; the tier may sit over the cap for this
-/// long before a drain starts.
 pub const EVICT_CHECK_SECS: u32 = 1800;
-/// Retry delay when the catalogue, a blob store or the queue failed before
-/// anything could be recorded.
 pub const INFRA_RETRY_SECS: u32 = 60;
-/// Working memory of a job besides the extent itself: one article on the
-/// wire and one decoded.
 pub(crate) const JOB_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// What a job of `stage` charges to the isolate's byte budget for an
-/// extent of `cipher_size` bytes. Only the post stage holds the whole
-/// extent, and a rendered article and its copy on the wire per socket
-/// ([`POST_SOCKET_BYTES`]); verify and release hold
-/// one article at a time (a repost charges for itself).
 pub fn job_bytes(stage: OutboxStage, cipher_size: u64, post_sockets: u32) -> u64 {
     match stage {
         OutboxStage::Post => cipher_size
@@ -386,13 +319,6 @@ pub fn job_bytes(stage: OutboxStage, cipher_size: u64, post_sockets: u32) -> u64
     }
 }
 
-/// What a job that holds the parity shards of an extent charges on top:
-/// the `parity` shards themselves, and two more that the codec works in
-/// while it computes them (`velmora::rs::encode` builds the shards in
-/// place, beside one data shard and the shard it is converting). Each is
-/// as long as the extent's longest article. Nothing for an extent without
-/// parity. Measured on a deployed Worker, a post job with parity held
-/// 2.8 MiB more than one without: its 4 shards.
 pub fn parity_job_bytes(cipher_size: u64, parity: usize) -> u64 {
     let shard = match (parity, crate::parity::stripe_of(cipher_size)) {
         (0, _) | (_, None) => return 0,
@@ -401,8 +327,6 @@ pub fn parity_job_bytes(cipher_size: u64, parity: usize) -> u64 {
     (parity as u64).saturating_add(2).saturating_mul(shard)
 }
 
-/// Where a drain stops: 90 % of the cap, so that a tier sitting at the
-/// cap is not evicted a little on every run.
 pub fn low_watermark(cap: u64) -> u64 {
     cap - cap / 10
 }
@@ -423,10 +347,6 @@ pub fn low_watermark(cap: u64) -> u64 {
 /// ([`JOB_WAIT_MS`](crate::jobtable::JOB_WAIT_MS)).
 pub const SLOT_WAIT_MS: i64 = PERMIT_SECS as i64 * 1000;
 const _: () = assert!(SLOT_WAIT_MS + 393_000 < crate::jobtable::JOB_WAIT_MS);
-/// How long a job that waits for a slot sleeps at least before it asks
-/// again. A slot is held for a second or more by the shortest job there
-/// is (a connect, a login and one pass of a light check), so asking
-/// more often than this finds little.
 pub const SLOT_POLL_MS: u32 = 2_000;
 /// Catalogue calls the asks of one wait may make together, after the
 /// first ask (the one a job always made). D1 allows 1,000 queries per
@@ -438,11 +358,6 @@ pub const SLOT_POLL_MS: u32 = 2_000;
 /// providers sleeps longer between asks ([`slot_poll_ms`]).
 pub const SLOT_WAIT_CALLS: i64 = 500;
 
-/// The sleep before the next ask of `providers` providers: at least
-/// [`SLOT_POLL_MS`], and long enough that the asks that follow such
-/// sleeps make no more than [`SLOT_WAIT_CALLS`] calls in
-/// [`SLOT_WAIT_MS`]: as many asks as fit in the calls, spread over the
-/// wait.
 pub fn slot_poll_ms(providers: usize) -> u32 {
     let asks = (SLOT_WAIT_CALLS / (1 + 3 * providers as i64)).max(1);
     let ms = (SLOT_WAIT_MS + asks - 1) / asks;
@@ -453,8 +368,6 @@ pub(crate) const RETRY: JobOutcome = JobOutcome::Retry {
     delay_secs: INFRA_RETRY_SECS,
 };
 
-/// Verify wakes to send once the post envelope has run. Each row keeps
-/// its own due time and send mark for independent dispatcher recovery.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct VerifyWakes(pub(crate) RefCell<Vec<(Lease, UnixMs)>>);
@@ -468,7 +381,6 @@ where
     K: Kek,
     T: Clock,
 {
-    /// Runs one queue job to an outcome. Never panics on a stale job.
     pub async fn run_job(&self, job: &Job) -> JobOutcome {
         self.deliver_job(job, self.clock.now(), |job, wakes| async move {
             self.run_attempt(&job, wakes.as_deref()).await
@@ -476,7 +388,6 @@ where
         .await
     }
 
-    /// Runs an envelope through the adapter's per-extent event handler.
     #[doc(hidden)]
     pub async fn deliver_job<F, Fut>(&self, job: &Job, started: UnixMs, mut run: F) -> JobOutcome
     where
@@ -484,7 +395,6 @@ where
         Fut: core::future::Future<Output = JobOutcome>,
     {
         if job.is_wake_group() && self.wake_early(job).is_some() {
-            // Forward a wake that came early as one message.
             return self.run_attempt(job, None).await;
         }
         let wakes = job.groups_posts().then(|| Rc::new(VerifyWakes::default()));
@@ -505,8 +415,6 @@ where
     #[doc(hidden)]
     pub async fn run_attempt(&self, job: &Job, wakes: Option<&VerifyWakes>) -> JobOutcome {
         if self.cfg.maintenance == Maintenance::Restore {
-            // The outbox keeps the obligation; the dispatcher re-sends it
-            // once maintenance has ended and the row's mark has aged.
             return JobOutcome::Ack;
         }
         // A wake-up that came before its time is sent on for the rest
@@ -527,10 +435,6 @@ where
             Ok(false) => {}
             Ok(true) => return JobOutcome::Ack,
             Err(e) => {
-                // The other kinds of job show in the outbox figures; a
-                // sweep that never gets past this check shows nowhere.
-                // With the switch off a sweep job does nothing, so
-                // nothing of it failed.
                 if self.cfg.intent_sweep && matches!(job, Job::Sweep { .. }) {
                     crate::intents::job_failed(&e);
                 }
@@ -555,15 +459,11 @@ where
             Job::Evict { v, remaining } if *v == JOB_VERSION => {
                 match self.evict_batch(*remaining).await {
                     Ok(_) => JobOutcome::Ack,
-                    // Every step is idempotent, so the batch simply runs again.
                     Err(_) => RETRY,
                 }
             }
             Job::Sweep { v, write } if *v == JOB_VERSION => self.sweep_write(write).await,
             Job::Scrub { v } if *v == JOB_VERSION => self.run_scrub().await,
-            // Run by the adapter that holds the recovery store
-            // (`crate::copy`), never here: one that arrives all the same
-            // is dropped, and the next pass does its work.
             Job::RecoveryCopy { .. } => JobOutcome::Ack,
             // A message from another version: its outbox row is re-sent in
             // the current format.
@@ -571,10 +471,6 @@ where
         }
     }
 
-    /// The wait still ahead of a `Wake` job that was delivered before
-    /// its time, as a queue delay. `None` for any other job, and once
-    /// the time has come. Rounded up to a second: a job that arrives
-    /// early cannot claim its row.
     fn wake_early(&self, job: &Job) -> Option<u32> {
         let Job::Wake { v, at, .. } = job else {
             return None;
@@ -611,8 +507,6 @@ where
             .await
         {
             Ok(Some(lease)) => lease,
-            // Duplicate delivery, not yet due, leased by a running job,
-            // cancelled or already advanced.
             Ok(None) => return JobOutcome::Ack,
             Err(_) => return RETRY,
         };
@@ -638,7 +532,6 @@ where
         outcome
     }
 
-    /// The part of [`Self::run_extent`] after a successful claim.
     async fn run_leased(
         &self,
         lease: &Lease,
@@ -657,9 +550,6 @@ where
         };
         crate::trace::job_note(|t| t.payload_bytes = Some(row.extent.plain_size));
         let bytes = job_bytes(stage, row.extent.cipher_size, self.cfg.post_sockets);
-        // A post job computes the parity shards of its extent and holds
-        // them next to it: those of the stored plan, or of the plan it
-        // is about to draw.
         let parity = match (stage, row.parity_count, row.extent.article_count) {
             (OutboxStage::Post, Some(parity), _) => parity as usize,
             (OutboxStage::Post, None, None) if self.cfg.packed_plans && self.cfg.parity => {
@@ -670,15 +560,12 @@ where
             _ => 0,
         };
         let bytes = bytes.saturating_add(parity_job_bytes(row.extent.cipher_size, parity));
-        // A job larger than the whole budget still has to run: alone.
         let bytes = bytes.min(self.budget.job_capacity());
         let waited_from = self.clock.now();
         let charged = self.budget.charge_job(bytes).await;
         let wait_ms = self.clock.now().0 - waited_from.0;
         crate::trace::note(extent, |t| t.wait_ms = wait_ms);
         let Ok(_charge) = charged else {
-            // No memory right now is not a failure of the extent: give the
-            // lease back without spending an attempt.
             crate::trace::job_note(|t| t.result = crate::trace::JobResult::Budget);
             return settle(&self.catalog, &self.clock, lease, Stop::NoPermit).await;
         };
@@ -689,13 +576,6 @@ where
         }
     }
 
-    /// For a job that just found no slot on `providers` providers:
-    /// sleeps [`slot_poll_ms`] and says the job may ask again, while its
-    /// claim is younger than [`SLOT_WAIT_MS`]. `false`, with nothing
-    /// awaited, once it is not, and on a host without a timer: the job
-    /// is put off as before. The lease is not renewed here: a job that
-    /// connects after a wait renews it first, as after any wait
-    /// ([`Lease::fresh_at`]).
     pub(crate) async fn slot_wait(&self, lease: &Lease, providers: usize) -> bool {
         let age = self.clock.now().0 - lease.claimed_at.0;
         match self.budget.sleeper() {
@@ -709,11 +589,7 @@ where
         }
     }
 
-    /// Handles up to [`GC_BATCH`] due `gc` rows in the mode `GC_MODE`
-    /// allows, and one window of orphaned upload parts with `GC_ORPHANS`.
     async fn run_gc(&self) -> JobOutcome {
-        // Every step of both is idempotent, so a failed job simply runs
-        // again.
         let mut outcome = JobOutcome::Ack;
         let rows = match self.cfg.gc_mode {
             GcMode::Off => Ok(()),
@@ -730,16 +606,11 @@ where
     }
 
     async fn gc_batch(&self, disposable_only: bool) -> Result<()> {
-        // Nothing is deleted on a catalogue that is behind its stamp:
-        // its rows may name as garbage what a later commit used. A check
-        // that could not be made retries the job.
         if self.catalogue_rolled_back().await? {
             return Ok(());
         }
         let now = self.clock.now();
         let rows = self.catalog.gc_due(now, GC_BATCH, disposable_only).await?;
-        // One row that fails must not hold up the rows behind it. The row
-        // stays due, and the first error makes the job retry.
         let mut failed = None;
         for row in &rows {
             if let Err(e) = self.gc_row(row).await {
@@ -747,15 +618,11 @@ where
             }
         }
         if rows.len() >= GC_BATCH as usize {
-            // More may be due. If this send is lost, the dispatcher sends
-            // the next one.
             self.jobs.send(&Job::Gc { v: JOB_VERSION }, 0).await?;
         }
         failed.map_or(Ok(()), Err)
     }
 
-    /// One `gc` row: the catalogue re-checks that no live generation uses
-    /// the extent and names the one blob that may go.
     async fn gc_row(&self, row: &GcRow) -> Result<()> {
         match self.catalog.gc_begin(row, self.clock.now()).await? {
             GcStep::DeleteBlob { store, key } => {
@@ -769,14 +636,7 @@ where
         }
     }
 
-    /// One window of the scan for orphaned upload parts: deletes the
-    /// safety copies of the parts it finds (the rule is in `sql/gc.rs`).
-    /// The scan has already moved past the window, so a job that runs
-    /// again after an error reads the next one, and the rows that failed
-    /// wait for the next pass.
     async fn orphan_batch(&self) -> Result<()> {
-        // As in `gc_batch`: nothing is deleted on a catalogue that is
-        // behind its stamp.
         if self.catalogue_rolled_back().await? {
             return Ok(());
         }
@@ -801,51 +661,19 @@ where
         failed.map_or(Ok(()), Err)
     }
 
-    /// One orphaned part whose claim was granted.
     async fn orphan_row(&self, row: &GcRow) -> Result<()> {
         delete_blob(&self.safety, &row.extent_id.safety_key()).await?;
         self.catalog.gc_orphan_done(row.id, self.clock.now()).await
     }
 
-    /// One bounded step of the hot-tier drain; returns the bytes it freed.
-    ///
-    /// `remaining == 0` starts a drain: the job totals the evictable
-    /// bytes and, if they exceed the cap, has the excess over the low
-    /// watermark to evict. Otherwise `remaining` is what an earlier step
-    /// left, and nothing is totalled. Least recently read extents go
-    /// first, until the excess is gone or the batch is used up; then the
-    /// rest is handed to the next step.
-    ///
-    /// The safety copy of a pinned extent is never deleted: `begin_evict`
-    /// claims it only for an extent that is not pinned in the very
-    /// statement that makes the claim.
-    ///
-    /// A later step acts only once, however often its job is delivered:
-    /// it must claim what the step before it recorded. So a duplicate, or
-    /// the retry of a later step that failed part way, does nothing, and
-    /// the dispatcher starts a new drain if the tier is still over the
-    /// cap. Only a first step that is retried after an error totals the
-    /// tier again and goes on from there.
     pub async fn evict_batch(&self, remaining: u64) -> Result<u64> {
-        // Paused (`EVICTION=paused`): a step that was queued before does
-        // nothing, so no eviction decided under an earlier configuration
-        // deletes under a later one.
         if self.cfg.eviction_paused {
             return Ok(0);
         }
-        // As in garbage collection: no delete on a catalogue that is
-        // behind its stamp.
         if self.catalogue_rolled_back().await? {
             return Ok(0);
         }
-        // Safety writes (eviction's and the scrub's) whose invocation
-        // ended before their collection guard: collected if unreferenced,
-        // whatever `SCRUB` says.
         self.reconcile_put_intents(self.clock.now()).await?;
-        // Kept fills still to be written: from an earlier step that ran
-        // out of its share when the tier was no longer over its cap, or a
-        // sweep of the whole order after the rule changed. A sweep begun
-        // under another rule than the one now starts over.
         let stored = self.catalog.evict_cursor().await?;
         let fingerprint = self.rule_fingerprint();
         let (pending, sweep) = match &stored {
@@ -861,10 +689,6 @@ where
             None => EvictCursor::Promote(Box::new(resume)),
         };
         let mut excess = remaining;
-        // A marker's step writes fills and evicts nothing: it does not
-        // total the tier (an aggregate over the whole eviction order, on
-        // every step of a sweep). The fresh drain it queues at its end
-        // totals it.
         if excess == 0 {
             if pending.is_none() {
                 let cap = self.effective_cap().await?;
@@ -875,17 +699,9 @@ where
                 excess = total - low_watermark(cap);
             }
         } else if !self.catalog.hot_drain_claim(remaining).await? {
-            // A second delivery of a step that already ran, or a step of
-            // a drain that another one replaced: its `remaining` is stale.
             return Ok(0);
         }
         let mut freed = 0u64;
-        // A new drain starts at the head of the order; its later steps go
-        // on where the step before left the listing. Each step reads one
-        // bounded window, however many rows in it may not go, and moves
-        // the cursor past it even when none could.
-        // A step that writes the fills a marker names evicts nothing: its
-        // window starts at the marker, not where the oldest copies are.
         let promote_only = pending.is_some();
         let cursor = match (pending, remaining) {
             (Some(inner), _) => inner,
@@ -895,8 +711,6 @@ where
         let (rule, counting) = self.evict_rule();
         let window = self
             .catalog
-            // A marker's step evicts nothing: the whole window is its, not
-            // only as far as a batch of rows that may go.
             .evict_window(
                 &cursor,
                 EVICT_WINDOW,
@@ -931,9 +745,6 @@ where
                 .set_evict_cursor(&marker(first.resume.clone()))
                 .await?;
         }
-        // Whether each kept fill is still in the cache: HEADs, a few at a
-        // time rather than one after another, and only as far as the step
-        // gets.
         'chunks: for chunk in window.unproven.chunks(EVICT_HEADS_AT_ONCE) {
             let heads = chunk.iter().map(|kept| async move {
                 match kept.row.cache_bytes {
@@ -950,9 +761,6 @@ where
                 if kept.row.cache_bytes == 0 {
                     continue;
                 }
-                // A fill the cache's lifecycle rule took is no longer
-                // counted, and its bytes are no longer part of what this
-                // drain has to free: they would make it take other copies.
                 if !present? {
                     excess = excess.saturating_sub(self.forget_gone_fill(&kept.row).await?);
                     continue;
@@ -979,8 +787,6 @@ where
                 }
                 match self.promote_cache_fill(&kept.row).await? {
                     Promoted::Written => promoted += 1,
-                    // Nothing to write (no fill left, other bytes, not
-                    // released): not the step's share, and not waited for.
                     Promoted::Nothing => {}
                     Promoted::Busy => {
                         again = Some((kept.resume.clone(), EVICT_PROMOTE_BUSY_SECS));
@@ -990,8 +796,6 @@ where
             }
         }
         if rule.scrub && !window.unproven.is_empty() {
-            // And the scrub looks at them soon: its re-verify records a
-            // release under the backbones that count now.
             let kept: Vec<ExtentId> = window
                 .unproven
                 .iter()
@@ -1003,10 +807,6 @@ where
                 .await?;
         }
         if let Some((resume, delay)) = again {
-            // Nothing is evicted in this step; the next one goes on from
-            // the first fill not yet written. With nothing left to free,
-            // the cursor itself says so, and the next step starts as a
-            // drain does but writes those fills first.
             let next = if excess == 0 || promote_only {
                 self.catalog.set_evict_cursor(&marker(resume)).await?;
                 Job::Evict {
@@ -1026,7 +826,6 @@ where
         }
         if let Some(fp) = &sweep {
             if window.more {
-                // The sweep goes on with the next window.
                 self.catalog
                     .set_evict_cursor(&EvictCursor::Sweep(
                         fp.clone(),
@@ -1040,14 +839,10 @@ where
                 self.jobs.send(&next, 0).await?;
                 return Ok(0);
             }
-            // The whole order is swept under this rule.
             self.catalog.set_evict_rule_seen(fp).await?;
             crate::trace::alert(|| format!("evict-sweep-done rule={fp}"));
         }
         if promote_only {
-            // The fills the marker named are written. Eviction itself
-            // starts over at the head of the order, so that the oldest
-            // copies go first: a fresh drain, if the tier is over its cap.
             self.catalog.set_evict_cursor(&EvictCursor::Start).await?;
             let next = Job::Evict {
                 v: JOB_VERSION,
@@ -1059,8 +854,6 @@ where
         self.catalog.set_evict_cursor(&window.next).await?;
         let rows = window.rows;
         let mut more = window.more;
-        // One extent that fails must not hold up the ones behind it. It
-        // stays counted, and the first error makes the job retry.
         let mut failed = None;
         for row in &rows {
             if excess == 0 {
@@ -1071,14 +864,7 @@ where
                     freed = freed.saturating_add(bytes);
                     excess = excess.saturating_sub(bytes);
                 }
-                // Kept on purpose: the extents behind it still go, or a
-                // kept extent at the head of the order would end every
-                // drain there.
                 Ok(Evicted::Kept) => {}
-                // Another eviction job is at work on the same list, or a
-                // read just refilled the extent. Stop here rather than
-                // evict past the low watermark together; if the tier is
-                // still over the cap, the dispatcher starts a new drain.
                 Ok(Evicted::Contended) => {
                     more = false;
                     break;
@@ -1092,9 +878,6 @@ where
             return Err(e);
         }
         if excess > 0 && more {
-            // The next step runs once: it has to claim this record. If the
-            // send is lost, the dispatcher starts a new drain once the
-            // cap is exceeded.
             self.catalog.hot_drain_set(excess).await?;
             let next = Job::Evict {
                 v: JOB_VERSION,
@@ -1105,14 +888,6 @@ where
         Ok(freed)
     }
 
-    /// Evicts one extent's evictable R2 copies: the bytes it freed,
-    /// [`Evicted::Kept`] when a copy may be the one a repair needs
-    /// (nothing is deleted), or [`Evicted::Contended`] when something else
-    /// changed the extent meanwhile: either the catalogue refused the
-    /// eviction (nothing was deleted), or it could not be finished as
-    /// begun.
-    /// With the scrub on, the backbones whose losses fence eviction: the
-    /// ones the scrub checks (`verify::release_labels`).
     fn scrub_counting(&self) -> Option<Vec<String>> {
         self.cfg
             .scrub
@@ -1133,8 +908,6 @@ where
             crate::config::VerifyMode::Body => "body",
             crate::config::VerifyMode::Light => "light",
         };
-        // `SCRUB` decides whether a loss on record keeps a row from the
-        // sweep's promotion, so a toggle sweeps too.
         let digest = Sha256::digest(format!(
             "{}|{}|{mode}|scrub={}",
             labels.join(","),
@@ -1144,8 +917,6 @@ where
         digest[..12].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The rule eviction applies, and with the scrub on the backbones
-    /// whose losses fence it. One for the drain and `/_admin/evict`.
     pub(crate) fn evict_rule(&self) -> (EvictRule, Option<Vec<String>>) {
         let counting = self.scrub_counting();
         let rule = EvictRule {
@@ -1168,7 +939,6 @@ where
         }
     }
 
-    /// [`Self::safety_in_place`], with the ciphertext already read.
     pub(crate) async fn safety_holds(
         &self,
         extent: &ExtentId,
@@ -1200,7 +970,6 @@ where
             return Ok(Promoted::Busy);
         };
         let Some(bytes) = self.cache.get(&kept.extent.cache_key(), None).await? else {
-            // The lifecycle rule took it: no longer counted.
             self.catalog
                 .hot_forget(&kept.extent, kept.seq, false, true)
                 .await?;
@@ -1226,8 +995,6 @@ where
         self.safety
             .put(&kept.extent.safety_key(), bytes, &meta)
             .await?;
-        // A copy written after the extent stopped being referenced is
-        // collected (a no-op while it is referenced).
         self.catalog
             .gc_enqueue_scrub_safety(&kept.extent, self.clock.now())
             .await?;
@@ -1243,9 +1010,6 @@ where
         Ok(Promoted::Written)
     }
 
-    /// A kept fill that is gone from the cache (the lifecycle rule took
-    /// it) is no longer counted, if the row is as listed. The bytes no
-    /// longer counted (0 when the row moved).
     async fn forget_gone_fill(&self, kept: &EvictCandidate) -> Result<u64> {
         Ok(
             match self
@@ -1283,21 +1047,7 @@ where
                 return Ok(Evicted::Contended);
             }
         }
-        // Both keys go whatever the counts say, so a copy the catalogue
-        // did not count goes too. The one exception is the safety copy of
-        // a pinned extent, which is not part of the claim.
-        // The safety copy only if nothing pinned the extent again since
-        // the begin (the scrub re-pins a released extent and puts its
-        // copy back) and, with the scrub on, no loss of it is on record.
         if !row.pinned {
-            // Re-pinned since the begin, or, with the scrub on, a loss of
-            // the extent was recorded after the listing: either R2 copy
-            // may be what the repair needs (the cache fill can be the
-            // only one left). Nothing is deleted and nothing is finished:
-            // the counts stand, and the next listing leaves the extent
-            // out while the loss is on record. A moved sequence (a re-pin,
-            // a refill, another job) ends the drain as a refused claim
-            // does; a loss alone is passed over.
             match self.catalog.evict_safety_still_ok(row, counting).await? {
                 EvictCheck::Delete => {}
                 EvictCheck::Keep => return Ok(Evicted::Kept),
@@ -1308,23 +1058,16 @@ where
             delete_blob(&self.safety, &row.extent.safety_key()).await?;
         }
         delete_blob(&self.cache, &row.extent.cache_key()).await?;
-        // `false`: a cold read refilled the cache, or another eviction
-        // took the extent, since `begin_evict`. The counts stand, and
-        // what this drain still has to evict is no longer known.
         Ok(match self.catalog.finish_evict(row).await? {
             true => Evicted::Freed(row.evictable_bytes()),
             false => Evicted::Contended,
         })
     }
 
-    /// The effective eviction cap. Fixed and shadow keep the exact old
-    /// threshold without reading controller state.
     async fn effective_cap(&self) -> Result<u64> {
         if self.cfg.hot_ctl.mode != HotCtlMode::Adaptive {
             return Ok(self.cfg.hot_cap_bytes);
         }
-        // An unreadable cap is not a missing row: starting a drain at
-        // the fixed cap could discard the active cache after a grow.
         let rows = self.hot_ctl_rows(&HOT_EFFECTIVE_CAP_KEYS).await?;
         Ok(self.hot_ctl_cap(&rows, self.clock.now()).0)
     }
@@ -1338,10 +1081,6 @@ where
         let stale = hot_time(rows, "hot_ctl_at")
             .is_some_and(|at| now.0.saturating_sub(at.0) > HOT_CTL_STALE_MS);
         if cfg.mode == HotCtlMode::Adaptive && (rows.get(HOT_CAP_KEYS[1]) == Some(&0) || stale) {
-            // A stale decision may mean fixed mode or an adaptive outage.
-            // Seed from the fixed threshold within the current bounds.
-            // Only a previously applied cap can exceed a lowered maximum;
-            // zero provenance marks shadow, which never applied its target.
             let seed = self.cfg.hot_cap_bytes.clamp(cfg.min_bytes, max);
             let applied = hot_unsigned(rows, HOT_CAP_KEYS[1]).filter(|&applied| {
                 applied > 0
@@ -1359,8 +1098,6 @@ where
         if target < cfg.min_bytes {
             (cfg.min_bytes, "clamped_min")
         } else if target > max {
-            // Only an already applied, measurable cap can temporarily
-            // exceed a newly lowered bound. A bare target cannot.
             if target <= hotctl::MEASURABLE_MAX_BYTES
                 && hot_unsigned(rows, HOT_CAP_KEYS[1]) == Some(target)
             {
@@ -1433,7 +1170,6 @@ where
     }
 
     async fn hot_ctl_diagnostics_unavailable(&self, actual: u64) -> Result<HotCtlReport> {
-        // Diagnostic data is optional, but status must not invent a cap.
         let rows = if self.cfg.hot_ctl.mode == HotCtlMode::Adaptive {
             self.hot_ctl_rows(&HOT_EFFECTIVE_CAP_KEYS).await?
         } else {
@@ -1491,7 +1227,6 @@ where
                     .ok()
             }
         };
-        // A concurrent invocation may have committed since the point read.
         if recent(&rows) {
             return None;
         }
@@ -1555,7 +1290,7 @@ where
         let expected_at = rows.get("hot_ctl_at").copied().map(UnixMs);
         match self.catalog.hot_ctl_store(expected_at, &entries).await {
             Ok(true) => {}
-            Ok(false) => return None, // A competing tick saved first.
+            Ok(false) => return None,
             Err(_) => {
                 report.reason = "hold_err";
                 report.step = "hold";
@@ -1584,11 +1319,6 @@ where
         Some(report)
     }
 
-    /// The dispatcher's hot-tier check: at most one total per
-    /// [`EVICT_CHECK_SECS`], and an eviction job if it exceeds the cap or
-    /// kept fills are still to be written (a promotion marker). `true`
-    /// when it sent one. `GC_MODE` does not gate it: eviction removes no
-    /// data.
     async fn evict_check(&self, now: UnixMs, report: &mut DispatchReport) -> Result<bool> {
         let every_ms = i64::from(EVICT_CHECK_SECS) * 1000;
         if !self.catalog.hot_check_due(now, every_ms).await? {
@@ -1597,18 +1327,12 @@ where
         let shape = self.catalog.hot_shape().await?;
         report.hot_ctl = self.hot_ctl_check(now, shape).await;
         let over = shape.evictable_bytes > self.effective_cap().await?;
-        // Over the cap, or with kept fills still to be written (a step
-        // that came during a pause left its marker): a drain starts.
-        // A change of the rule's inputs starts a promote-only sweep of the
-        // whole order, whatever the cap.
         let cursor = self.catalog.evict_cursor().await?;
         let mut marked = matches!(cursor, EvictCursor::Promote(_) | EvictCursor::Sweep(..));
         if !self.cfg.eviction_paused && !matches!(cursor, EvictCursor::Sweep(..)) {
             let fingerprint = self.rule_fingerprint();
             match self.catalog.evict_rule_seen().await? {
                 Some(seen) if seen == fingerprint => {}
-                // A rule no sweep has covered yet, the first one included:
-                // a sweep depends on no count made before it.
                 _ => {
                     self.catalog
                         .set_evict_cursor(&EvictCursor::Sweep(
@@ -1629,46 +1353,28 @@ where
             };
             self.jobs.send(&job, 0).await?;
         }
-        // Safety writes whose invocation ended before their collection
-        // guard are reconciled here too, whether or not a drain runs or
-        // the scrub is on (catalogue writes only).
         self.reconcile_put_intents(now).await?;
-        // Recorded last: a check that failed is due again on the next run.
         self.catalog.hot_checked(now).await?;
         Ok(started)
     }
 
-    /// The whole cron handler: bounded catalogue reads and queue sends,
-    /// plus the rollback stamp (one list call of one key and one small
-    /// put in the safety bucket).
     pub async fn dispatch(&self) -> Result<DispatchReport> {
         let mut report = DispatchReport::default();
         if self.cfg.maintenance == Maintenance::Restore {
             return Ok(report);
         }
         if self.catalog.restore_pending().await? {
-            // Said on every run until the replay has ended. Checked
-            // against the bucket here too: a catalogue that was restored
-            // to a point where a replay ran is found now, not only by
-            // the last step of that replay.
             report.rolled_back = self.catalogue_rolled_back().await?;
             return Ok(report);
         }
-        // The rollback stamp, before anything else: on a catalogue that
-        // was restored to an earlier point this run must send no job. A
-        // check that could not be made ends the run as well.
         match self.stamp_advance(false).await? {
             Advance::RolledBack => {
                 report.rolled_back = true;
                 return Ok(report);
             }
-            // The check passed. A stamp object that could not be put is
-            // made up for by the next run.
             Advance::Raised(counter) => {
                 report.stamp_failed = self.stamp_store(counter).await.is_err();
             }
-            // The check passed and a write raised the stamp meanwhile:
-            // the run goes on without a raise of its own.
             Advance::Checked => {}
         }
         let now = self.clock.now();
@@ -1676,7 +1382,6 @@ where
         self.catalog.seed_permits(&self.cfg.providers).await?;
         report.permits_seeded = true;
 
-        // Buried first, so an exhausted row is not sent once more.
         report.buried = self.catalog.bury_exhausted(MAX_ATTEMPTS, now).await?;
 
         // A cancelled posting of an extent that a live generation
@@ -1689,16 +1394,10 @@ where
             Err(_) => report.redrive_failed = true,
         }
 
-        // A `done` extent whose safety copy is held was short of backbones
-        // when it was verified. Once enough are configured it is verified
-        // again; the rows moved here are due at once and sent below.
-        // Only the backbones that count toward a release are asked for.
         let labels = release_labels(&self.cfg.providers);
         let required = self.cfg.required_backbones;
         report.release_paused = self.cfg.release_paused().is_some();
         if self.cfg.verify.mode == crate::config::VerifyMode::Light {
-            // Read fresh: the report is how an operator learns of it.
-            // A failed read here leaves the list empty, not the run.
             if let Ok(raised) = self.catalog.verify_escalations(now).await {
                 report.verify_escalated = raised
                     .into_iter()
@@ -1708,8 +1407,6 @@ where
             }
         }
         if !report.release_paused {
-            // The re-drive is an extra: its failure must not keep the
-            // due rows below from being sent.
             let redriven =
                 self.catalog
                     .redrive_underverified(&labels, required, REDRIVE_LIMIT, now);
@@ -1719,18 +1416,6 @@ where
             }
         }
 
-        // Every due row that no job holds and that has no fresh mark,
-        // oldest first, in queue batches. A batch is marked as soon as
-        // it is sent, so the next run does not send it again. A send
-        // that fails ends the sending: the rows not yet sent stay
-        // unmarked, the checks below still run, and then the run fails
-        // unrecorded. A mark that fails ends nothing: its batch is sent
-        // again by the next run, and a duplicate job only finds its row
-        // claimed.
-        //
-        // How long a mark counts as fresh depends on what the queues
-        // still hold: a row is not sent again while its message can be
-        // waiting behind older ones.
         let mut send_failed = None;
         let backlog = self.jobs.backlog().await;
         let resend = Resend {
@@ -1766,21 +1451,17 @@ where
             GcMode::Disposable => !self.catalog.gc_due(now, 1, true).await?.is_empty(),
             GcMode::Full => self.gc_full_due(now).await?,
         };
-        // One window of orphaned parts per run, until a pass is through.
         let orphans_due = self.cfg.gc_orphans && self.catalog.gc_orphans_due(now).await?;
         if gc_due || orphans_due {
             self.jobs.send(&Job::Gc { v: JOB_VERSION }, 0).await?;
             report.gc_enqueued = true;
         }
 
-        // The hot-tier check is an extra, like the re-drive: its failure
-        // must not keep the run from being recorded.
         match self.evict_check(now, &mut report).await {
             Ok(sent) => report.evict_enqueued = sent,
             Err(_) => report.evict_failed = true,
         }
 
-        // Unpublished sliced writes whose slices are due for deletion.
         self.sweep_check(now, &mut report).await;
 
         // Plans from before packed plans are packed a few at a time,
@@ -1793,14 +1474,10 @@ where
             }
         }
 
-        // The usage counters are checked against the tables a few
-        // bounded chunks at a time. An extra, like the checks above.
         if self.recount_check(now, &mut report).await.is_err() {
             report.recount_failed = true;
         }
 
-        // A scrub run, when none holds the lease. An extra, like the
-        // checks above.
         if self.cfg.scrub.on {
             match self.scrub_check(now).await {
                 Ok(sent) => report.scrub_enqueued = sent,
@@ -1816,9 +1493,6 @@ where
         Ok(report)
     }
 
-    /// Sends a scrub run ([`crate::scrub`]) if no run holds the lease.
-    /// One a cron run at most: runs are under the cron interval
-    /// (`SCRUB_RUN_SECS`), so they do not overlap.
     async fn scrub_check(&self, now: UnixMs) -> Result<bool> {
         let state = self.catalog.scrub_state().await?;
         if state.lease_until.is_some_and(|until| until >= now) {
@@ -1828,17 +1502,10 @@ where
         Ok(true)
     }
 
-    /// Goes on with a recount of the usage counters, or starts the
-    /// weekly one. The first recount, which switches the counters on, is
-    /// started by an operator (`POST /_admin/usage/recount`), never here.
     async fn recount_check(&self, now: UnixMs, report: &mut DispatchReport) -> Result<()> {
         let (state, last) = self.catalog.usage_recounts().await?;
         if !state.running {
-            // Only a catalogue whose counters a recount switched on has
-            // a last one: nothing is started before the operator's.
             let due = last.is_some_and(|l| now.0 - l.finished_at.0 >= RECOUNT_EVERY_MS);
-            // Started only while the counters are on, which the
-            // statement that starts it checks: not after an `off`.
             if !due
                 || !self
                     .catalog
@@ -1865,33 +1532,20 @@ where
     }
 }
 
-/// At most this many kept cache fills are written to the safety store per
-/// eviction step (each one a read and a write of up to one extent); the
-/// next step goes on from the first one not written.
 const EVICT_PROMOTE_PER_STEP: usize = 8;
 
-/// Cache HEADs of kept fills a step has in flight at once.
 const EVICT_HEADS_AT_ONCE: usize = 16;
 
-/// The next step's delay when the jobs' memory had no room for a write.
 const EVICT_PROMOTE_BUSY_SECS: u32 = 60;
 
-/// What one promotion did (`promote_cache_fill`).
 enum Promoted {
-    /// The copy was written.
     Written,
-    /// Nothing to write.
     Nothing,
-    /// No memory to spare now: tried again in a later step.
     Busy,
 }
 
-/// What one eviction did (`evict_one`).
 enum Evicted {
-    /// The bytes it freed.
     Freed(u64),
-    /// Kept on purpose, nothing deleted: the drain goes on past it.
     Kept,
-    /// Another job or a read changed the extent: the drain stops.
     Contended,
 }

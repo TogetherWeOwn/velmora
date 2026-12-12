@@ -1,5 +1,3 @@
-//! Best-effort RPC projection of an answered S3 request.
-
 use worker::js_sys::{futures::JsFuture, Math, Object, Promise, Reflect};
 use worker::wasm_bindgen::{self, prelude::*};
 use worker::{Context, Env};

@@ -1,6 +1,3 @@
-//! The single-Sync write transport without a server: the error classes by
-//! statement position, the prelude, and the refusals that precede any I/O.
-
 use super::batch::{message_error, prelude, prelude_statements};
 use super::{PgConfig, PgConnect, PgConnection, PgSql, WriteTx};
 use crate::{Sql, SqlValue, MAX_SQL_INT};
@@ -53,9 +50,6 @@ fn the_prelude_statement_count_matches_the_prelude() {
     }
     assert_eq!(prelude_statements(Some(1)), 6);
     assert_eq!(prelude_statements(None), 5);
-    // The prelude keeps bind parameter values out of the server's error
-    // messages (a constraint error's DETAIL is a separate, pinned matter:
-    // tests/pg-secret-row-writes.txt).
     assert!(prelude(Some(1)).contains("SET LOCAL log_parameter_max_length_on_error = 0"));
 }
 
@@ -66,12 +60,10 @@ fn errors_are_classed_by_statement_position() {
     let guard = "GuardFailed";
     let constraint = "Sql(\"pg: constraint violation\")";
     let (p, n) = (6, 3);
-    // With the server's ReadyForQuery E after the error, as it sends it.
     let class = |code: Option<(&str, Option<&str>)>, done| {
         format!("{:?}", message_error(code, done, p, n, Some(b'E')))
     };
     let tx_guard = Some(("23514", Some("tx_guard_ok")));
-    // A catalogue statement: P <= index < P + n.
     for done in p..p + n {
         assert_eq!(class(tx_guard, done), guard);
         assert_eq!(class(Some(("23505", None)), done), constraint);
@@ -87,13 +79,11 @@ fn errors_are_classed_by_statement_position() {
         }
         assert_eq!(class(None, done), failed);
     }
-    // A prelude statement after BEGIN: never a guard.
     for done in 1..p {
         assert_eq!(class(tx_guard, done), failed);
         assert_eq!(class(Some(("55P03", None)), done), over);
         assert_eq!(class(Some(("58000", None)), done), failed);
     }
-    // The COMMIT position and beyond: always unknown.
     for done in [p + n, p + n + 1] {
         for code in [
             tx_guard,
@@ -105,8 +95,6 @@ fn errors_are_classed_by_statement_position() {
             assert_eq!(class(code, done), failed);
         }
     }
-    // Without ReadyForQuery E (none, or idle) nothing is a known refusal:
-    // the server may have run the rest, COMMIT included.
     for status in [None, Some(b'I'), Some(b'T')] {
         for done in 1..p + n {
             for code in [
@@ -123,7 +111,6 @@ fn errors_are_classed_by_statement_position() {
             }
         }
     }
-    // BEGIN itself: a pooler's 58000 may follow forwarding.
     for code in [
         Some(("58000", None)),
         Some(("55P03", None)),

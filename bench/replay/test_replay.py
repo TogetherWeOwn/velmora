@@ -45,7 +45,6 @@ class Body:
 
 
 class FakeS3:
-    """An in-memory S3 with the calls replay.py makes."""
 
     def __init__(self):
         self.objects, self.uploads, self.calls = {}, {}, Counter()
@@ -170,12 +169,12 @@ def args(state, **kw):
 class MixTest(unittest.TestCase):
     def test_build_classifies_requests(self):
         rows = [
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},  # listing
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},  # object
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},
             {"m": "GET", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
             {"m": "HEAD", "c": "2xx", "bi": 0, "bo": 9, "w": 10},
             {"m": "HEAD", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
-            {"m": "PUT", "c": "2xx", "bi": 16 * MIB, "bo": 0, "w": 40},  # parts
+            {"m": "PUT", "c": "2xx", "bi": 16 * MIB, "bo": 0, "w": 40},
             {"m": "PUT", "c": "2xx", "bi": 2000, "bo": 0, "w": 10},
             {"m": "POST", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
             {"m": "POST", "c": "2xx", "bi": 300, "bo": 0, "w": 10},
@@ -248,7 +247,6 @@ class ReplayUnitTest(unittest.TestCase):
             self.assertTrue(1 <= s <= 1000)
         self.assertEqual(replay.band_lower(1 << 20), 65536)
         self.assertEqual(replay.band_lower(4096), 0)
-        # Sparse bands keep their fixed lower edges: a 1 MiB band never yields 4 KiB.
         for _ in range(200):
             self.assertGreater(
                 replay.pick_size(rng, {"4096": 1, str(1 << 20): 1e9}), 4096
@@ -273,14 +271,13 @@ class ReplayRunTest(unittest.TestCase):
         r = self.make(s3, hours=0.0005)
         s = r.run(MIX)
         self.assertEqual(s["errors"], 0)
-        self.assertGreater(s["live_objects"], 0)  # the seeded corpus at least
+        self.assertGreater(s["live_objects"], 0)
         self.assertTrue(all(k.startswith(r.prefix) for k in s3.objects))
         v = self.make(s3, action="verify").verify()
         self.assertEqual(v["sha_mismatches"], 0)
         self.assertEqual(v["verified_ok"], v["verified_objects"])
         self.assertGreater(v["verified_ok"], 0)
         self.assertEqual(v["counts"].get("verify:ok"), v["live_objects"])
-        # A restart keeps the totals and does not seed again.
         before = s3.calls["put"] + s3.calls["create"]
         again = self.make(s3, hours=0.0005)
         self.assertEqual(again.c["seed:ok"], s["counts"]["seed:ok"])
@@ -381,7 +378,6 @@ class ReplayRunTest(unittest.TestCase):
         s3 = FakeS3()
         r = self.make(s3, hours=0.0005)
         r.run(MIX)
-        # Pretend the session died just after the schedule ended but before any event ran.
         (Path(self.tmp.name) / "ops.jsonl").write_text("")
         again = self.make(s3, hours=0.0005)
         s = again.run(MIX)
@@ -741,7 +737,6 @@ class ReadbackTest(unittest.TestCase):
 
     def test_idle_window_must_be_idle(self):
         with tempfile.TemporaryDirectory() as d:
-            # The idle window holds the seed/replay rows written at T0 + 10 s.
             with self.assertRaises(SystemExit):
                 self.report(
                     d,
@@ -769,7 +764,6 @@ class ReadbackTest(unittest.TestCase):
     def test_logical_bytes_weighs_lifetimes(self):
         with tempfile.TemporaryDirectory() as d:
             led = replay.Ledger(Path(d) / "l.sqlite")
-            # 100 B for the first half of a 2 h window, 50 B created and deleted inside it for 30 min.
             led.db.execute("INSERT INTO objects VALUES ('a', 100, 'x', 0, 3600, 0)")
             led.db.execute("INSERT INTO objects VALUES ('b', 50, 'x', 1000, 2800, 0)")
             led.db.close()

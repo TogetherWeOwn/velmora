@@ -6,8 +6,6 @@ description = "Throwaway Worker proving Cloudflare Workers can reach NNTP provid
 license = "MIT"
 publish = false
 
-# Deliberately its own workspace: this probe is not a member of the root
-# workspace, so it never affects the engine's lockfile or CI matrix.
 [workspace]
 
 [lib]

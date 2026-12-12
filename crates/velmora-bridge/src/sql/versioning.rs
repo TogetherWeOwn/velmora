@@ -54,14 +54,9 @@ const PUT_BUCKET_VERSIONING: &str =
      ON CONFLICT(bucket_id) DO UPDATE SET status = excluded.status, \
        updated_at_ms = excluded.updated_at_ms";
 
-/// Bucket deletion removes the row in its guarded batch.
 pub(super) const DELETE_BUCKET_VERSIONING: &str =
     "DELETE FROM bucket_versioning WHERE bucket_id = ?1";
 
-/// The generations a new generation `$id` of `(?1, ?2)` replaces: the
-/// current one while the bucket has no versioning configured, or the
-/// key's null version, current or not, while versioning is `Suspended`.
-/// With versioning `Enabled` nothing is replaced.
 macro_rules! replaced {
     ($id:literal) => {
         concat!(
@@ -79,10 +74,6 @@ macro_rules! replaced {
     };
 }
 
-/// The live version of `(?1, ?2)` that `versionId` names: `id $v`, the
-/// generation of that id written while versioning was enabled (by primary
-/// key), or `null`, the key's live null versions (all of them: two can be
-/// left by a Worker from before versioning).
 macro_rules! named {
     (id $v:literal) => {
         concat!(
@@ -122,10 +113,6 @@ macro_rules! retiring_from {
     };
 }
 
-/// The live null versions of `(?1, ?2)` below its newest one, leaving out
-/// `$id` (the new generation, not stamped yet). More than one live null
-/// version is left only by a Worker from before versioning; a write or
-/// delete of the null version retires these before the newest.
 macro_rules! older_nulls {
     ($id:literal) => {
         concat!(
@@ -144,7 +131,6 @@ macro_rules! older_nulls {
     };
 }
 
-/// [`older_nulls!`] while versioning is `Suspended`.
 macro_rules! older_replaced {
     ($id:literal) => {
         concat!(
@@ -179,9 +165,7 @@ macro_rules! retire_outbox {
     };
 }
 
-// `?1` bucket, `?2` key, `?3` now, `?4` shred due, `?5` new id.
 const RETIRE_OLDER_GC: &str = retire_gc!(older_replaced!("?5"));
-// `?1` bucket, `?2` key, `?3` now, `?4` new id.
 const RETIRE_OLDER_OUTBOX: &str = retire_outbox!(older_replaced!("?4"));
 const RETIRE_OLDER_GENERATION: &str = concat!(
     "UPDATE generations SET state = 'superseded', retired_at = ?3 WHERE id IN (",
@@ -189,12 +173,8 @@ const RETIRE_OLDER_GENERATION: &str = concat!(
     ")"
 );
 
-// `?1` bucket, `?2` key, `?3` now, `?4` shred due, `?5` new id.
 const RETIRE_REPLACED_GC: &str = retire_gc!(replaced!("?5"));
-// `?1` bucket, `?2` key, `?3` now, `?4` new id.
 const RETIRE_REPLACED_OUTBOX: &str = retire_outbox!(replaced!("?4"));
-/// Also clears a null delete marker of the key while `Suspended`: the
-/// new null version takes its place.
 const RETIRE_REPLACED_GENERATION: &str = concat!(
     "UPDATE generations SET \
        state = CASE WHEN state = 'live' THEN 'superseded' ELSE state END, \
@@ -210,45 +190,34 @@ const RETIRE_REPLACED_GENERATION: &str = concat!(
                                      WHERE bv.bucket_id = ?1 AND bv.status = 'Suspended'))"
 );
 
-// `?1` bucket, `?2` key, `?3` now, `?4` shred due, `?5` version id.
 const RETIRE_NAMED_GC: &str = retire_gc!(named!(id "?5"));
-// `?1` bucket, `?2` key, `?3` now, `?4` version id.
 const RETIRE_NAMED_OUTBOX: &str = retire_outbox!(named!(id "?4"));
 const RETIRE_NAMED_GENERATION: &str = concat!(
     "UPDATE generations SET state = 'superseded', retired_at = ?3 WHERE id IN (",
     named!(id "?4"),
     ")"
 );
-/// `?1` bucket, `?2` key, `?3` version id.
 const DROP_NAMED_MARKER: &str = "UPDATE generations SET delete_marker = 0 \
      WHERE id = ?3 AND bucket_id = ?1 AND key = ?2 AND delete_marker = 1 AND versioned = 1";
 
-// The same for `versionId=null`, older null versions first. `?1` bucket,
-// `?2` key, `?3` now, `?4` shred due.
 const RETIRE_OLDER_NULL_GC: &str = retire_gc!(older_nulls!("''"));
-// `?1` bucket, `?2` key, `?3` now.
 const RETIRE_OLDER_NULL_OUTBOX: &str = retire_outbox!(older_nulls!("''"));
 const RETIRE_OLDER_NULL_GENERATION: &str = concat!(
     "UPDATE generations SET state = 'superseded', retired_at = ?3 WHERE id IN (",
     older_nulls!("''"),
     ")"
 );
-// `?1` bucket, `?2` key, `?3` now, `?4` shred due.
 const RETIRE_NULL_GC: &str = retire_gc!(named!(null));
-// `?1` bucket, `?2` key, `?3` now.
 const RETIRE_NULL_OUTBOX: &str = retire_outbox!(named!(null));
 const RETIRE_NULL_GENERATION: &str = concat!(
     "UPDATE generations SET state = 'superseded', retired_at = ?3 WHERE id IN (",
     named!(null),
     ")"
 );
-/// `?1` bucket, `?2` key.
 const DROP_NULL_MARKER: &str = "UPDATE generations SET delete_marker = 0 \
      WHERE bucket_id = ?1 AND key = ?2 \
        AND (state = 'live' OR delete_marker = 1) AND versioned <> 1 AND delete_marker = 1";
 
-/// Points `(?1, ?2)` at its newest listed entry when that is a live
-/// version the pointer does not name already.
 const REPOINT: &str = "INSERT INTO objects(bucket_id, key, generation_id) \
      SELECT ?1, ?2, t.id FROM (SELECT n.id, n.state FROM generations n \
         WHERE n.bucket_id = ?1 AND n.key = ?2 AND (n.state = 'live' OR n.delete_marker = 1) \
@@ -257,24 +226,16 @@ const REPOINT: &str = "INSERT INTO objects(bucket_id, key, generation_id) \
         WHERE o.bucket_id = ?1 AND o.key = ?2 AND o.generation_id = t.id) \
      ON CONFLICT(bucket_id, key) DO UPDATE SET generation_id = excluded.generation_id";
 
-/// Removes the pointer of `(?1, ?2)` unless it names the newest listed
-/// entry and that is live: the key's newest entry is a delete marker, or
-/// it has none.
 const UNPOINT: &str = "DELETE FROM objects WHERE bucket_id = ?1 AND key = ?2 \
      AND NOT EXISTS (SELECT 1 FROM generations n WHERE n.id = objects.generation_id \
         AND n.state = 'live' AND NOT EXISTS (SELECT 1 FROM generations m \
           WHERE m.bucket_id = ?1 AND m.key = ?2 AND (m.state = 'live' OR m.delete_marker = 1) \
             AND m.id > n.id))";
 
-/// `?1` bucket, `?2` new generation: changes 1 row when versioning is
-/// `Enabled`, and then the generation is a version of its own id.
 const MARK_VERSIONED: &str = "UPDATE generations SET versioned = 1 \
      WHERE id = ?2 AND bucket_id = ?1 AND EXISTS (SELECT 1 FROM bucket_versioning bv \
        WHERE bv.bucket_id = ?1 AND bv.status = 'Enabled')";
 
-/// `?1` bucket, `?2` new generation: changes 1 row when versioning is
-/// `Suspended`, and then the generation is the null version, published
-/// with versioning configured.
 const MARK_NULL: &str = "UPDATE generations SET versioned = 2 \
      WHERE id = ?2 AND bucket_id = ?1 AND EXISTS (SELECT 1 FROM bucket_versioning bv \
        WHERE bv.bucket_id = ?1 AND bv.status = 'Suspended')";
@@ -282,14 +243,12 @@ const MARK_NULL: &str = "UPDATE generations SET versioned = 2 \
 const GUARD_CONFIGURED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
      (SELECT 1 FROM bucket_versioning WHERE bucket_id = ?1)";
 
-/// `?1` id, `?2` bucket, `?3` key, `?4` now.
 const INSERT_MARKER: &str =
     "INSERT INTO generations(id, bucket_id, key, state, size, etag, checksum_json, \
        content_json, user_meta_json, extent_count, created_at, retired_at, versioned, \
        delete_marker) \
      VALUES (?1, ?2, ?3, 'deleted', 0, '', NULL, '{}', '{}', 0, ?4, ?4, 0, 1)";
 
-/// A copy whose source is a version named by id: it must be live.
 const GUARD_COPY_VERSION: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS ( \
        SELECT 1 FROM generations s WHERE s.id = ?3 AND s.bucket_id = ?1 AND s.key = ?2 \
          AND s.state = 'live' AND s.size = ?4 AND s.etag = ?5 AND s.extent_count = ?6)";
@@ -308,7 +267,6 @@ const OBJECT_HEAD: &str = concat!(
      LEFT JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id"
 );
 
-/// `?1` bucket, `?2` key, `?3` a version id: that version or marker.
 const OBJECT_VERSION: &str = concat!(
     "SELECT ",
     generation_cols!(),
@@ -317,7 +275,6 @@ const OBJECT_VERSION: &str = concat!(
        AND (g.state = 'live' OR g.delete_marker = 1) AND g.versioned = 1"
 );
 
-/// `?1` bucket, `?2` key: the newest null version or null marker.
 const OBJECT_NULL_VERSION: &str = concat!(
     "SELECT ",
     generation_cols!(),
@@ -327,13 +284,9 @@ const OBJECT_NULL_VERSION: &str = concat!(
      ORDER BY g.id DESC LIMIT 1"
 );
 
-/// The newest version or delete marker of `(?1, ?2)`.
 const NEWEST_LISTED: &str = "SELECT max(id) FROM generations \
      WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1)";
 
-/// Refuses a replayed marker `?3` once `(?1, ?2)` lists a newer entry,
-/// or once a generation has its id (a concurrent retry of the same
-/// replay page put it first).
 const GUARD_NEWER_LISTED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
      (SELECT 1 FROM generations WHERE bucket_id = ?1 AND key = ?2 \
         AND (state = 'live' OR delete_marker = 1) AND id > ?3) \
@@ -352,11 +305,8 @@ macro_rules! listed {
     };
 }
 
-/// The older entries of one key: `?2` key, `?3` below this id, `?4` limit.
 const VERSIONS_OF_KEY: &str = listed!("key = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4");
-/// `?2` from (inclusive), `?3` after (exclusive), `?4` limit.
 const VERSIONS_FROM: &str = listed!("key >= ?2 AND key > ?3 ORDER BY key, id DESC LIMIT ?4");
-/// As [`VERSIONS_FROM`], below `?5` (exclusive).
 const VERSIONS_FROM_BELOW: &str =
     listed!("key >= ?2 AND key > ?3 AND key < ?5 ORDER BY key, id DESC LIMIT ?4");
 
@@ -440,9 +390,6 @@ pub(super) fn replaced_in(
     ]
 }
 
-/// The last two statements of a publication of `id`: they mark it as a
-/// version of its own while versioning is `Enabled`, and tell the caller
-/// ([`stamp`]) what it published.
 pub(super) fn stamp_stmts(bucket: &BucketId, id: &GenerationId) -> [Stmt; 2] {
     [
         (
@@ -453,7 +400,6 @@ pub(super) fn stamp_stmts(bucket: &BucketId, id: &GenerationId) -> [Stmt; 2] {
     ]
 }
 
-/// What a batch that ends with [`stamp_stmts`] of `id` published.
 pub(super) fn stamp(changed: &[u64], id: &GenerationId) -> Result<VersionStamp> {
     match changed {
         [.., numbered, null] => Ok(match (*numbered, *null) {
@@ -465,7 +411,6 @@ pub(super) fn stamp(changed: &[u64], id: &GenerationId) -> Result<VersionStamp> 
     }
 }
 
-/// The source guard of a copy from a version named by id.
 pub(super) fn guard_copy_version(
     bucket: &BucketId,
     key: &str,
@@ -487,8 +432,6 @@ pub(super) fn guard_copy_version(
     ))
 }
 
-/// Reads one row of [`OBJECT_VERSION`] or [`OBJECT_HEAD`]: the generation
-/// columns, then `versioned`, then one more column.
 fn versioned_generation(mut row: Vec<SqlValue>) -> Result<(ObjectVersion, SqlValue)> {
     if row.len() != GENERATION_WIDTH + 2 {
         return Err(bad("version width"));
@@ -513,7 +456,6 @@ pub(super) async fn object_version<S: Sql>(
     v: &VersionRef,
 ) -> Result<Option<ObjectVersion>> {
     if !c.sql.supports_bucket_versioning() {
-        // Without versioning every object is the null version.
         return Ok(match v {
             VersionRef::Null => {
                 super::objects::live_generation(c, bucket, key)
@@ -569,8 +511,6 @@ pub(super) async fn object_head<S: Sql>(
     if row.len() != GENERATION_WIDTH + 3 {
         return Err(bad("object head width"));
     }
-    // The newest listed entry, without a current version: its
-    // `delete_marker` and `versioned` digits, then its id.
     let newest = match row.pop() {
         Some(SqlValue::Text(n)) => Some(n),
         Some(SqlValue::Null) => None,
@@ -601,8 +541,6 @@ pub(super) async fn object_head<S: Sql>(
     Ok(head)
 }
 
-/// The stamp a publication of a generation with this `versioned` value
-/// answered with.
 fn published_stamp(id: &GenerationId, versioned: i64) -> VersionStamp {
     match versioned {
         1 => VersionStamp::Id(id.clone()),
@@ -611,7 +549,6 @@ fn published_stamp(id: &GenerationId, versioned: i64) -> VersionStamp {
     }
 }
 
-/// The stamp of a published generation (a completion retry).
 pub(super) async fn generation_stamp<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -628,7 +565,6 @@ pub(super) async fn generation_stamp<S: Sql>(
         )
         .await?;
     match rows.first().map(Vec::as_slice) {
-        // What the publication answered: the stamp is the generation's.
         Some([SqlValue::Int(versioned)]) => Ok(published_stamp(id, *versioned)),
         None => Ok(VersionStamp::Unversioned),
         Some(_) => Err(bad("generation stamp")),
@@ -727,12 +663,6 @@ pub(super) async fn put_marker<S: Sql>(
     }
 }
 
-/// DELETE with `versionId`: removes that version for good. A live
-/// version is retired (`superseded`, with GC of the extents nothing else
-/// holds); a delete marker stops being listed. The pointer then names the
-/// key's newest entry if that is live, and is removed otherwise. A
-/// version that does not exist changes nothing. `Lost`: a replay is
-/// under way.
 pub(super) async fn delete_version<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -769,8 +699,6 @@ pub(super) async fn delete_version<S: Sql>(
             (DROP_NULL_MARKER, vec![b(), text(key)]),
         ]),
     }
-    // What the statement that drops a marker changed says whether the
-    // version was a marker.
     let dropped = stmts.len() - 1;
     stmts.extend([
         (REPOINT, vec![b(), text(key)]),
@@ -791,7 +719,6 @@ pub(super) async fn delete_version<S: Sql>(
     }))
 }
 
-/// One read of a ListObjectVersions page (see [`VersionQuery`]).
 pub(super) async fn list_versions<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -823,7 +750,6 @@ pub(super) async fn list_versions<S: Sql>(
             let after = before_nul(after.as_ref().map_or("", |(key, _)| key.as_str()));
             let mut from = q.prefix.clone();
             if let Some(next) = q.skip_prefix.as_deref().map(skip_prefix_bound) {
-                // Nothing at all after a skipped group that no string follows.
                 let Some(next) = next else {
                     return Ok(Vec::new());
                 };

@@ -1,13 +1,3 @@
-//! `SqlCatalog` multipart uploads over the selected catalogue backend.
-//!
-//! The catalogue is single-writer per statement batch, so a race is two
-//! batches in either order: each test runs the competing call between the
-//! read (`upload`) and the write of the other, both ways round.
-//!
-//! Every statement goes through [`Probe`], which refuses more than 100
-//! bound parameters (the D1 limit) and can make a batch fail after all of
-//! its statements ran.
-
 use std::cell::{Cell, RefCell};
 
 use velmora_bridge::sql::SqlCatalog;
@@ -20,9 +10,7 @@ const KEY: &str = "dir/big file.bin";
 
 struct Probe {
     db: TestSql,
-    /// When set, every batch ends with a failing `tx_guard` insert.
     lose_guard: Cell<bool>,
-    /// The statements of every batch, as they were sent.
     batched: RefCell<Vec<(&'static str, Vec<SqlValue>)>>,
 }
 
@@ -97,7 +85,6 @@ impl Fx {
         self.cat.sql.db.fixture_exec(sql, params).await.unwrap()
     }
 
-    /// One integer from a query without parameters.
     async fn count(&self, sql: &str) -> i64 {
         match self.cat.sql.db.fixture_query(sql, &[]).await.unwrap()[0][0] {
             SqlValue::Int(n) => n,
@@ -105,7 +92,6 @@ impl Fx {
         }
     }
 
-    /// The first column of every row, as text.
     async fn texts(&self, sql: &str, params: &[SqlValue]) -> Vec<String> {
         let rows = self.cat.sql.db.fixture_query(sql, params).await.unwrap();
         rows.into_iter()
@@ -166,7 +152,6 @@ impl Fx {
         }
     }
 
-    /// Uploads part `number` of `size` bytes; returns its extent id.
     async fn part(&self, t: &UploadTarget<'_>, number: u16, size: u64) -> (ExtentId, Guard<()>) {
         let e = self.extent(t.bucket, size);
         let part = UploadPartRow {
@@ -231,7 +216,6 @@ impl Fx {
         .pop()
     }
 
-    /// The safety invariant: no extent of a live generation has a GC row.
     async fn assert_no_live_extent_is_gc_bound(&self) {
         let n = self
             .count(
@@ -254,10 +238,6 @@ fn target<'a>(bucket: &'a BucketId, key: &'a str, id: &'a UploadId) -> UploadTar
 
 const DIGEST: [u8; 32] = [0xd1; 32];
 
-// ---------------------------------------------------------------------------
-// Create, UploadPart, read
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn create_then_parts_bump_revision_and_list_in_order() {
     let fx = Fx::new().await;
@@ -279,7 +259,6 @@ async fn create_then_parts_bump_revision_and_list_in_order() {
             .collect::<Vec<_>>(),
         vec![(1, x1, 500), (2, x2, 700)]
     );
-    // Nothing is posted before Complete, and the parts are staged.
     assert_eq!(fx.count("SELECT COUNT(*) FROM outbox").await, 0);
     assert_eq!(
         fx.count("SELECT COUNT(*) FROM extents WHERE state = 'staged' AND generation_id IS NULL")
@@ -361,7 +340,6 @@ async fn part_checksum_is_tied_to_the_extent_across_an_old_worker_replacement() 
     );
 
     let (replacement, _) = fx.part(&t, 1, 900).await;
-    // The pre-migration upsert leaves this column at the old value.
     fx.run(set_evidence, &evidence).await;
     let (_, parts) = fx.read(&t).await;
     assert_eq!(parts[0].extent_id, replacement);
@@ -373,7 +351,6 @@ async fn upload_part_refuses_a_mismatched_extent() {
     let fx = Fx::new().await;
     let id = fx.create(&fx.bucket, KEY).await;
     let t = target(&fx.bucket, KEY, &id);
-    // The extent belongs to another bucket.
     let e = fx.extent(&fx.other_bucket, 10);
     let part = UploadPartRow {
         upload_id: id.clone(),
@@ -388,7 +365,6 @@ async fn upload_part_refuses_a_mismatched_extent() {
         fx.cat.put_upload_part(&t, &part, &e, T0).await,
         Err(BridgeError::Invalid(_))
     ));
-    // Part number outside 1..=10000 is refused by the schema, atomically.
     let e = fx.extent(&fx.bucket, 10);
     let part = UploadPartRow {
         part_number: 10_001,
@@ -403,12 +379,6 @@ async fn upload_part_refuses_a_mismatched_extent() {
     assert_eq!(fx.read(&t).await.0.revision, 0);
 }
 
-// ---------------------------------------------------------------------------
-// Target binding
-// ---------------------------------------------------------------------------
-
-/// Every call with the right upload id but the wrong bucket or key behaves
-/// exactly as if the id did not exist, and writes nothing.
 async fn wrong_target_is_unknown(
     fx: &Fx,
     id: &UploadId,
@@ -464,14 +434,9 @@ async fn upload_id_cross_key_is_nosuchupload() {
     wrong_target_is_unknown(&fx, &id, target(&fx.bucket, "other-key", &id), &x1).await;
 }
 
-// ---------------------------------------------------------------------------
-// Complete
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn complete_publishes_listed_parts_and_retires_the_rest() {
     let fx = Fx::new().await;
-    // A previous object under the key, published by an earlier upload.
     let old_id = fx.create(&fx.bucket, KEY).await;
     let old_t = target(&fx.bucket, KEY, &old_id);
     let (old_x, _) = fx.part(&old_t, 1, 100).await;
@@ -499,7 +464,6 @@ async fn complete_publishes_listed_parts_and_retires_the_rest() {
         Guard::Applied(())
     );
 
-    // Pointer, generation and extents in part order.
     let gen = c.generation.id.to_string();
     assert_eq!(fx.live_generation(&fx.bucket, KEY).await, Some(gen.clone()));
     let placed = fx
@@ -516,7 +480,6 @@ async fn complete_publishes_listed_parts_and_retires_the_rest() {
             format!("{x2}:1:500:committed")
         ]
     );
-    // One posting obligation per published extent, due now.
     let outbox = fx
         .texts(
             "SELECT extent_id || ':' || stage || ':' || next_at FROM outbox \
@@ -531,7 +494,6 @@ async fn complete_publishes_listed_parts_and_retires_the_rest() {
             format!("{x2}:post:{}", c.now.0)
         ]
     );
-    // The unlisted part and the previous generation's extent go to GC.
     let mut expected = vec![unlisted.to_string(), old_x.to_string()];
     expected.sort();
     assert_eq!(fx.gc_extents().await, expected);
@@ -553,7 +515,6 @@ async fn complete_publishes_listed_parts_and_retires_the_rest() {
         .await,
         vec!["cancelled"]
     );
-    // Receipt.
     let (upload, _) = fx.read(&t).await;
     assert_eq!(upload.state, UploadState::Completed);
     assert_eq!(upload.revision, 4);
@@ -565,9 +526,6 @@ async fn complete_publishes_listed_parts_and_retires_the_rest() {
     assert_eq!(upload.result_etag.as_deref(), Some("\"abc-2\""));
 }
 
-/// A placement naming an extent that is not a part of this upload must
-/// not adopt it: not another upload's staged part, not a published
-/// extent, not an unknown id. The whole completion rolls back.
 #[tokio::test]
 async fn complete_refuses_extent_of_another_upload() {
     let fx = Fx::new().await;
@@ -575,7 +533,6 @@ async fn complete_refuses_extent_of_another_upload() {
     let t = target(&fx.bucket, KEY, &id);
     let (mine, _) = fx.part(&t, 1, 500).await;
 
-    // Same bucket, same size: only the upload differs.
     let victim_id = fx.create(&fx.bucket, "victim").await;
     let victim_t = target(&fx.bucket, "victim", &victim_id);
     let (theirs, _) = fx.part(&victim_t, 1, 500).await;
@@ -604,8 +561,6 @@ async fn complete_refuses_extent_of_another_upload() {
     );
     assert_eq!(fx.read(&t).await.0.state, UploadState::Open);
 
-    // The victim still completes with its own extent, and an extent that
-    // is now published cannot be adopted by the first upload either.
     let c = fx.commit(&fx.bucket, "victim", &[(&theirs, 500)]);
     assert_eq!(
         fx.cat
@@ -638,7 +593,6 @@ async fn complete_refuses_offsets_that_do_not_tile() {
     let (x1, _) = fx.part(&t, 1, 500).await;
     let (x2, _) = fx.part(&t, 2, 700).await;
 
-    // A gap, an overlap, and a wrong total.
     let mut gap = fx.commit(&fx.bucket, KEY, &[(&x1, 500), (&x2, 700)]);
     gap.placements[1].plain_offset = 501;
     let mut overlap = fx.commit(&fx.bucket, KEY, &[(&x1, 500), (&x2, 700)]);
@@ -653,7 +607,6 @@ async fn complete_refuses_offsets_that_do_not_tile() {
     }
     assert_eq!(fx.count("SELECT COUNT(*) FROM generations").await, 0);
 
-    // Shape errors never reach the database.
     let mut count = fx.commit(&fx.bucket, KEY, &[(&x1, 500), (&x2, 700)]);
     count.generation.extent_count = 3;
     let mut seq = fx.commit(&fx.bucket, KEY, &[(&x1, 500), (&x2, 700)]);
@@ -674,9 +627,6 @@ async fn complete_refuses_offsets_that_do_not_tile() {
     );
 }
 
-/// A second Complete of a completed upload publishes nothing: it is
-/// `Lost`, and the receipt answers the retry. It must not move the key
-/// back over an object written after the first Complete.
 #[tokio::test]
 async fn complete_retry_returns_receipt() {
     let fx = Fx::new().await;
@@ -689,7 +639,6 @@ async fn complete_retry_returns_receipt() {
         Guard::Applied(())
     );
 
-    // A later overwrite of the same key by another upload.
     let later_id = fx.create(&fx.bucket, KEY).await;
     let later_t = target(&fx.bucket, KEY, &later_id);
     let (y1, _) = fx.part(&later_t, 1, 900).await;
@@ -722,8 +671,6 @@ async fn complete_retry_returns_receipt() {
     };
     let before = snapshot(&fx);
 
-    // The retry: same request, at the revision the client first saw and
-    // at the receipt's revision, with the same and with a fresh generation.
     for revision in [1, 2] {
         for retry in [c.clone(), fx.commit(&fx.bucket, KEY, &[(&x1, 500)])] {
             assert_eq!(
@@ -752,13 +699,8 @@ async fn complete_retry_returns_receipt() {
     fx.assert_no_live_extent_is_gc_bound().await;
 }
 
-// ---------------------------------------------------------------------------
-// Races: exactly one wins
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn complete_vs_upload_part_race() {
-    // UploadPart replace lands between Complete's read and its batch.
     let fx = Fx::new().await;
     let id = fx.create(&fx.bucket, KEY).await;
     let t = target(&fx.bucket, KEY, &id);
@@ -781,7 +723,6 @@ async fn complete_vs_upload_part_race() {
     assert_eq!(fx.count("SELECT COUNT(*) FROM outbox").await, 0);
     assert_eq!(fx.gc_extents().await, vec![x1.to_string()]);
 
-    // Re-read and re-validate: the new part set completes.
     let (seen, parts) = fx.read(&t).await;
     assert_eq!(parts[0].extent_id, x1b);
     let fresh = fx.commit(&fx.bucket, KEY, &[(&x1b, 600), (&x2, 700)]);
@@ -794,8 +735,6 @@ async fn complete_vs_upload_part_race() {
     );
     fx.assert_no_live_extent_is_gc_bound().await;
 
-    // The other order: Complete won, so the late UploadPart is refused and
-    // leaves no extent behind.
     let extents = fx.count("SELECT COUNT(*) FROM extents").await;
     let (_, g) = fx.part(&t, 1, 650).await;
     assert_eq!(g, Guard::Lost);
@@ -810,7 +749,6 @@ async fn complete_vs_upload_part_race() {
 
 #[tokio::test]
 async fn complete_vs_abort_race() {
-    // Abort lands between Complete's read and its batch: Abort wins.
     let fx = Fx::new().await;
     let id = fx.create(&fx.bucket, KEY).await;
     let t = target(&fx.bucket, KEY, &id);
@@ -829,7 +767,6 @@ async fn complete_vs_abort_race() {
             .unwrap(),
         Guard::Lost
     );
-    // Not even at the post-abort revision.
     assert_eq!(
         fx.cat
             .publish_upload(&t, seen.revision + 1, &DIGEST, &c)
@@ -842,13 +779,11 @@ async fn complete_vs_abort_race() {
     assert_eq!(fx.gc_extents().await, vec![x1.to_string()]);
     let (upload, _) = fx.read(&t).await;
     assert_eq!((upload.state, upload.revision), (UploadState::Aborted, 2));
-    // A second Abort and a late UploadPart change nothing.
     assert_eq!(fx.cat.abort_upload(&t, T0).await.unwrap(), Guard::Lost);
     assert_eq!(fx.part(&t, 2, 10).await.1, Guard::Lost);
     assert_eq!(fx.count("SELECT COUNT(*) FROM gc").await, 2);
     fx.assert_no_live_extent_is_gc_bound().await;
 
-    // The other order: Complete wins, Abort is refused and queues no GC.
     let id = fx.create(&fx.bucket, "second").await;
     let t = target(&fx.bucket, "second", &id);
     let (y1, _) = fx.part(&t, 1, 500).await;
@@ -863,8 +798,6 @@ async fn complete_vs_abort_race() {
     fx.assert_no_live_extent_is_gc_bound().await;
 }
 
-/// A batch that fails after its last statement leaves no trace: the
-/// guarded batches rely on all-or-nothing execution.
 #[tokio::test]
 async fn failed_batch_writes_nothing() {
     let fx = Fx::new().await;
@@ -892,11 +825,6 @@ async fn failed_batch_writes_nothing() {
     assert_eq!(parts[0].extent_id, x1);
 }
 
-// ---------------------------------------------------------------------------
-// Scope of side effects
-// ---------------------------------------------------------------------------
-
-/// Publishes a one-part object and returns its extent and generation ids.
 async fn publish(fx: &Fx, bucket: &BucketId, key: &str) -> (ExtentId, String) {
     let id = fx.create(bucket, key).await;
     let t = target(bucket, key, &id);
@@ -907,9 +835,6 @@ async fn publish(fx: &Fx, bucket: &BucketId, key: &str) -> (ExtentId, String) {
     (x, c.generation.id.to_string())
 }
 
-/// A part added after Complete's read is not in the list Complete
-/// validated. The revision catches it even though every listed extent is
-/// still adoptable.
 #[tokio::test]
 async fn complete_loses_to_a_part_added_after_its_read() {
     let fx = Fx::new().await;
@@ -934,8 +859,6 @@ async fn complete_loses_to_a_part_added_after_its_read() {
     assert_eq!(fx.read(&t).await.0.state, UploadState::Open);
 }
 
-/// An overwrite retires the previous generation of that key in that
-/// bucket and nothing else.
 #[tokio::test]
 async fn overwrite_retires_only_the_same_key_in_the_same_bucket() {
     let fx = Fx::new().await;
@@ -943,7 +866,6 @@ async fn overwrite_retires_only_the_same_key_in_the_same_bucket() {
     let (posted_x, posted_gen) = publish(&fx, &fx.bucket, "posted").await;
     let (neighbour_x, neighbour_gen) = publish(&fx, &fx.bucket, "neighbour").await;
     let (twin_x, twin_gen) = publish(&fx, &fx.other_bucket, KEY).await;
-    // One object already finished posting; overwrite it too, below.
     fx.run(
         "UPDATE outbox SET stage = 'done' WHERE extent_id = ?1",
         &[text(posted_x.as_str())],
@@ -975,7 +897,6 @@ async fn overwrite_retires_only_the_same_key_in_the_same_bucket() {
     assert_eq!(state(old_gen).await, "superseded");
     assert_eq!(state(posted_gen).await, "superseded");
     assert_eq!(stage(old_x.clone()).await, "cancelled");
-    // A finished job stays finished: its history is not rewritten.
     assert_eq!(stage(posted_x.clone()).await, "done");
     for (extent, generation) in [
         (neighbour_x, neighbour_gen),
@@ -1001,7 +922,6 @@ async fn overwrite_retires_only_the_same_key_in_the_same_bucket() {
     fx.assert_no_live_extent_is_gc_bound().await;
 }
 
-/// Abort and part replacement queue GC for this upload's extents only.
 #[tokio::test]
 async fn abort_touches_only_its_own_parts() {
     let fx = Fx::new().await;
@@ -1012,7 +932,6 @@ async fn abort_touches_only_its_own_parts() {
     let (x_mine, _) = fx.part(&t_mine, 1, 100).await;
     let (x_theirs, _) = fx.part(&t_theirs, 1, 100).await;
 
-    // Replacing my part 1 leaves their part 1 alone.
     let (x_mine2, _) = fx.part(&t_mine, 1, 120).await;
     assert_eq!(fx.gc_extents().await, vec![x_mine.to_string()]);
     assert_eq!(
@@ -1023,7 +942,6 @@ async fn abort_touches_only_its_own_parts() {
     want.sort();
     assert_eq!(fx.gc_extents().await, want);
 
-    // Their upload is intact and still completes.
     let (seen, parts) = fx.read(&t_theirs).await;
     assert_eq!((seen.state, parts.len()), (UploadState::Open, 1));
     let c = fx.commit(&fx.bucket, KEY, &[(&x_theirs, 100)]);
@@ -1036,10 +954,6 @@ async fn abort_touches_only_its_own_parts() {
     );
     fx.assert_no_live_extent_is_gc_bound().await;
 }
-
-// ---------------------------------------------------------------------------
-// Listing open uploads, and deleting a bucket
-// ---------------------------------------------------------------------------
 
 fn listing(prefix: &str, limit: u32) -> UploadListQuery {
     UploadListQuery {
@@ -1065,7 +979,6 @@ async fn upload_listing_normalizes_nul_in_prefix_key_and_id_markers() {
         .is_empty());
 
     let mut q = listing("foo", 10);
-    // An upload ID marker must not bring a truncated key back into the page.
     q.after = Some(("foo\0bar".into(), Some(before.as_str().into())));
     let ids = |rows: Vec<OpenUpload>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
     assert_eq!(
@@ -1083,7 +996,6 @@ async fn upload_listing_normalizes_nul_in_prefix_key_and_id_markers() {
 #[tokio::test(flavor = "current_thread")]
 async fn open_uploads_list_by_key_then_id_within_one_bucket() {
     let fx = Fx::new().await;
-    // Created out of key order; ids ascend with creation.
     let mut made = Vec::new();
     for key in ["dir/b", "a", "dir/a", "a", "dir0", "di", "100%_x", "100%"] {
         made.push((key.to_string(), fx.create(&fx.bucket, key).await));
@@ -1109,8 +1021,6 @@ async fn open_uploads_list_by_key_then_id_within_one_bucket() {
         .unwrap();
     assert_eq!(pairs(other), [("a".to_string(), elsewhere)]);
 
-    // The limit, and the prefix as a key range: `%` and `_` are bytes
-    // like any other.
     let rows = fx
         .cat
         .list_uploads(&fx.bucket, &listing("", 3))
@@ -1148,8 +1058,6 @@ async fn open_uploads_list_by_key_then_id_within_one_bucket() {
         .unwrap();
     assert!(rows.is_empty());
 
-    // After a key and an id: the later uploads of that key, then the
-    // keys after it. After a key alone: only the keys after it.
     let first_a = made.iter().find(|(k, _)| k == "a").unwrap().1.clone();
     let mut q = listing("", 100);
     q.after = Some(("a".into(), Some(first_a.as_str().to_owned())));
@@ -1159,7 +1067,6 @@ async fn open_uploads_list_by_key_then_id_within_one_bucket() {
     q.after = Some(("a".into(), None));
     let rows = fx.cat.list_uploads(&fx.bucket, &q).await.unwrap();
     assert_eq!(keys(&rows), ["di", "dir/a", "dir/b", "dir0"]);
-    // Past a common prefix: none of its members, whatever the position.
     q.after = Some(("dir/a".into(), None));
     q.skip_prefix = Some("dir/".into());
     let rows = fx.cat.list_uploads(&fx.bucket, &q).await.unwrap();
@@ -1172,7 +1079,6 @@ async fn open_uploads_list_by_key_then_id_within_one_bucket() {
         .unwrap()
         .is_empty());
 
-    // Only open uploads are listed.
     let (key, id) = made.last().unwrap().clone();
     assert_eq!(
         fx.cat
@@ -1202,11 +1108,8 @@ fn bucket_row(id: &BucketId, name: &str) -> Bucket {
     }
 }
 
-/// A bucket goes only while no row names it but its grants, and it
-/// takes exactly its grants with it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bucket_is_deleted_only_while_nothing_names_it() {
-    // Every way a bucket can be named by a row that is not a grant.
     let traces: [(&str, &str); 5] = [
         (
             "generations",
@@ -1231,7 +1134,6 @@ async fn a_bucket_is_deleted_only_while_nothing_names_it() {
         let one = bucket_row(&fx.bucket, "one");
         match table {
             "objects" => {
-                // The live pointer has no foreign key on the bucket.
                 fx.run(
                     "INSERT INTO generations(id, bucket_id, key, state, size, etag, \
                      content_json, user_meta_json, extent_count, created_at) \
@@ -1279,12 +1181,10 @@ async fn a_bucket_is_deleted_only_while_nothing_names_it() {
     for bucket in [&fx.bucket, &fx.other_bucket] {
         fx.cat.put_grant("AK", bucket, Perm::Rw).await.unwrap();
     }
-    // What the other bucket holds does not keep this one.
     fx.create(&fx.other_bucket, "k").await;
     assert!(!fx.cat.bucket_in_use(&fx.bucket).await.unwrap());
     assert!(fx.cat.bucket_in_use(&fx.other_bucket).await.unwrap());
 
-    // The row must be the bucket the caller read: same id, same name.
     assert_eq!(
         fx.cat
             .delete_bucket(&bucket_row(&fx.bucket, "renamed"))
@@ -1304,8 +1204,6 @@ async fn a_bucket_is_deleted_only_while_nothing_names_it() {
         fx.texts("SELECT bucket_id FROM grants", &[]).await,
         [fx.other_bucket.as_str().to_string()]
     );
-    // Gone: a second delete changes nothing, and nothing can be opened
-    // or recorded under the id any more.
     assert_eq!(fx.cat.delete_bucket(&one).await.unwrap(), Guard::Lost);
     let id = UploadId::mint([0xee; 16]);
     assert!(fx
@@ -1340,7 +1238,6 @@ async fn a_bucket_is_deleted_only_while_nothing_names_it() {
 #[tokio::test]
 async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload_open() {
     let fx = Fx::new().await;
-    // An object under the key, published by an earlier upload.
     let old_id = fx.create(&fx.bucket, KEY).await;
     let old_t = target(&fx.bucket, KEY, &old_id);
     let (old_x, _) = fx.part(&old_t, 1, 100).await;
@@ -1352,7 +1249,6 @@ async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload
     let (x1, _) = fx.part(&t, 1, 500).await;
     let (upload, _) = fx.read(&t).await;
 
-    // No object yet: nothing to match.
     for condition in [Precondition::Exists, Precondition::Etag("\"old-1\"".into())] {
         let c = fx.commit(&fx.bucket, KEY, &[(&x1, 500)]);
         assert_eq!(
@@ -1372,7 +1268,6 @@ async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload
         Guard::Applied(())
     );
 
-    // An object under the key: not absent, and another ETag.
     for condition in [Precondition::Absent, Precondition::Etag("\"abc-2\"".into())] {
         let c = fx.commit(&fx.bucket, KEY, &[(&x1, 500)]);
         assert_eq!(
@@ -1384,8 +1279,6 @@ async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload
             "{condition:?}"
         );
     }
-    // Refused, the upload is what it was: open, at the same revision,
-    // with its part, and the object under the key is the old one.
     let (after, parts) = fx.read(&t).await;
     assert_eq!(
         (after.state, after.revision),
@@ -1397,7 +1290,6 @@ async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload
         Some(old_c.generation.id.to_string())
     );
 
-    // So it can still be completed, here against the ETag that is live.
     let c = fx.commit(&fx.bucket, KEY, &[(&x1, 500)]);
     let matching = Precondition::Etag("\"old-1\"".into());
     assert_eq!(
@@ -1414,13 +1306,7 @@ async fn a_conditional_complete_is_judged_by_its_own_batch_and_leaves_the_upload
     assert_eq!(fx.read(&t).await.0.state, UploadState::Completed);
 }
 
-// ---------------------------------------------------------------------------
-// A part in several extents
-// ---------------------------------------------------------------------------
-
 impl Fx {
-    /// Stores part `number` as `sizes.len()` extents under intents of
-    /// their own; returns the extents in body order.
     async fn sliced(
         &self,
         t: &UploadTarget<'_>,
@@ -1441,7 +1327,6 @@ impl Fx {
         (ids, g)
     }
 
-    /// The extents of the open parts, as `part:piece:extent`.
     async fn staged(&self, t: &UploadTarget<'_>) -> Vec<String> {
         let all = self.cat.upload_extents(t, 1000).await.unwrap();
         all.iter()
@@ -1482,8 +1367,6 @@ async fn a_sliced_part_is_stored_only_under_its_own_open_intents() {
         }
     };
 
-    // No rows at all, the rows of another write, fewer extents than
-    // rows, and other extents than the rows name.
     assert_eq!(put(extents.clone(), write.clone()).await, Guard::Lost);
     assert_eq!(
         fx.cat.open_intents(&write, &ids, T0).await.unwrap(),
@@ -1499,12 +1382,10 @@ async fn a_sliced_part_is_stored_only_under_its_own_open_intents() {
     assert_eq!(fx.count("SELECT COUNT(*) FROM write_intents").await, 3);
     assert_eq!(fx.read(&t).await.0.revision, 0);
 
-    // Rows that were given up store nothing either.
     fx.cat.abandon_intents(&write).await.unwrap();
     assert_eq!(put(extents.clone(), write.clone()).await, Guard::Lost);
     assert_eq!(fx.count("SELECT COUNT(*) FROM extents").await, 0);
 
-    // Under its own open rows the part is stored, and the rows go.
     let (stored, g) = fx.sliced(&t, 1, &[100, 100, 40]).await;
     assert_eq!(g, Guard::Applied(()));
     assert_eq!(
@@ -1520,7 +1401,6 @@ async fn a_sliced_part_is_stored_only_under_its_own_open_intents() {
     assert_eq!((upload.revision, parts.len()), (1, 1));
     assert_eq!((parts[0].size, &parts[0].extent_id), (240, &stored[0]));
 
-    // One extent in its place: all three go to garbage collection.
     let (single, _) = fx.part(&t, 1, 100).await;
     let mut want: Vec<String> = stored.iter().map(|x| x.to_string()).collect();
     want.sort();
@@ -1531,7 +1411,6 @@ async fn a_sliced_part_is_stored_only_under_its_own_open_intents() {
         0
     );
 
-    // And slices in the place of the one extent. Abort takes them all.
     let (again, _) = fx.sliced(&t, 1, &[100, 100]).await;
     want.push(single.to_string());
     want.sort();
@@ -1556,8 +1435,6 @@ async fn complete_adopts_a_sliced_part_whole_and_in_order() {
     let (unlisted, _) = fx.sliced(&t, 3, &[100, 100]).await;
     let (a, b, c) = (&s[0], &s[1], &s[2]);
 
-    // Not a part of its slices, not in another order, and not with
-    // another part between them.
     for extents in [
         vec![a, b, &d],
         vec![a, c, &d],
@@ -1600,26 +1477,16 @@ async fn complete_adopts_a_sliced_part_whole_and_in_order() {
         .await;
     assert_eq!(placed, [a, b, c, &d].map(|x| x.to_string()));
     assert_eq!(fx.count("SELECT COUNT(*) FROM outbox").await, 4);
-    // Both slices of the part that was not listed are collected.
     let mut want: Vec<String> = unlisted.iter().map(|x| x.to_string()).collect();
     want.sort();
     assert_eq!(fx.gc_extents().await, want);
     fx.assert_no_live_extent_is_gc_bound().await;
 }
 
-// ---------------------------------------------------------------------------
-// Complete without the index on the generation of an extent
-// ---------------------------------------------------------------------------
-
-/// Complete finds the extents of its upload through the parts and the
-/// generation's own rows, each by its primary key: on the schema the
-/// next release leaves (no index on `extents.generation_id`) it adopts
-/// plain and sliced parts as before, and no statement of it reads the
-/// extents table through.
 #[tokio::test]
 async fn complete_reads_no_extent_but_its_own_once_the_generation_index_is_gone() {
     if TestSql::postgres_selected() {
-        return; // sqlite_only: inspects SQLite VDBE and EXPLAIN QUERY PLAN.
+        return;
     }
     let fx = Fx::new().await;
     fx.cat
@@ -1689,8 +1556,6 @@ async fn complete_reads_no_extent_but_its_own_once_the_generation_index_is_gone(
                 !step.starts_with("SCAN extents") && !step.starts_with("SCAN e"),
                 "{sql}\n{step}"
             );
-            // The offsets check walks the references in `seq` order
-            // from their primary key: no sort.
             if sql.contains(" OVER (") {
                 assert!(!step.contains("TEMP B-TREE"), "{sql}\n{step}");
             }
@@ -1698,8 +1563,6 @@ async fn complete_reads_no_extent_but_its_own_once_the_generation_index_is_gone(
     }
 }
 
-/// Every open of `table` in the program of `sql` comes right after an
-/// `FkIfZero`: it runs only when a foreign key of the statement is broken.
 async fn only_fk_guarded(fx: &Fx, sql: &str, params: &[SqlValue], table: &str) -> bool {
     let db = &fx.cat.sql.db;
     let root = db
@@ -1727,11 +1590,6 @@ async fn only_fk_guarded(fx: &Fx, sql: &str, params: &[SqlValue], table: &str) -
             .all(|&i| i > 0 && op(&code[i - 1]) == "FkIfZero")
 }
 
-// ---------------------------------------------------------------------------
-// UploadPart reads its own part only
-// ---------------------------------------------------------------------------
-
-/// Every `gc` row as `extent:action:due_at`, sorted.
 async fn gc_rows(fx: &Fx) -> Vec<String> {
     fx.texts(
         "SELECT extent_id || ':' || action || ':' || due_at FROM gc \
@@ -1755,7 +1613,6 @@ fn gc_want(extents: &[&ExtentId], now: UnixMs) -> Vec<String> {
     want
 }
 
-/// Every step of the query plan of `sql`.
 async fn plan_steps(fx: &Fx, sql: &str, params: &[SqlValue]) -> Vec<String> {
     let plan = fx
         .cat
@@ -1777,8 +1634,6 @@ async fn upload_part_seeks_its_own_part_and_gc_rows_are_unchanged() {
     let fx = Fx::new().await;
     let id = fx.create(&fx.bucket, KEY).await;
     let t = target(&fx.bucket, KEY, &id);
-    // Other parts, one of them sliced: none of them may be read or sent
-    // to GC by a replacement of part 2.
     let (one, _) = fx.part(&t, 1, 100).await;
     let (sliced3, _) = fx.sliced(&t, 3, &[100, 100, 40]).await;
     for n in 4..=40 {
@@ -1787,7 +1642,6 @@ async fn upload_part_seeks_its_own_part_and_gc_rows_are_unchanged() {
     let (two, _) = fx.sliced(&t, 2, &[100, 60]).await;
     assert!(fx.gc_extents().await.is_empty());
 
-    // The state alone, from the upload row.
     assert_eq!(
         fx.cat.upload_state(&t).await.unwrap(),
         Some(UploadState::Open)
@@ -1802,18 +1656,11 @@ async fn upload_part_seeks_its_own_part_and_gc_rows_are_unchanged() {
         "an upload id of another bucket is unknown here"
     );
 
-    // Replace part 2 (two extents) by one extent: exactly its two
-    // extents go to GC, each with both actions, as before.
     fx.cat.sql.batched.borrow_mut().clear();
     let (two_new, g) = fx.part(&t, 2, 70).await;
     assert_eq!(g, Guard::Applied(()));
     assert_eq!(gc_rows(&fx).await, gc_want(&[&two[0], &two[1]], T0));
 
-    // No statement of that batch walks the parts of the upload, whatever
-    // the alias: only the part tables have an `upload_id` column, so
-    // `(upload_id=?)` alone is such a walk; and nothing is scanned but
-    // constant rows and the one-row `restore_state`.
-    // sqlite_only: VDBE and SQLite planner detail; verify GC on both engines.
     if !TestSql::postgres_selected() {
         let ran = std::mem::take(&mut *fx.cat.sql.batched.borrow_mut());
         let mut by_part = 0;
@@ -1834,7 +1681,6 @@ async fn upload_part_seeks_its_own_part_and_gc_rows_are_unchanged() {
         );
     }
 
-    // Abort sends every remaining part extent to GC, as before.
     assert_eq!(
         fx.cat.abort_upload(&t, T0).await.unwrap(),
         Guard::Applied(())

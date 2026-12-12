@@ -157,27 +157,16 @@ use crate::types::{
     BridgeError, BucketId, ExtentId, Job, JobOutcome, OutboxStage, Result, UnixMs, JOB_VERSION,
 };
 
-/// A pass starts on the cron run that falls in the first
-/// [`START_WINDOW_MS`] of each interval of this length.
 pub const PASS_INTERVAL_MS: i64 = 15 * 60 * 1000;
-/// The cron period: exactly one run falls in the window.
 pub const START_WINDOW_MS: i64 = 5 * 60 * 1000;
 /// A generation record younger than this (by its id) is not copied yet.
 pub const MIN_AGE_MS: i64 = 2 * 60 * 1000;
-/// The fresh sweep of a pass covers the generation records and the
-/// tombstones minted in this long before the pass started. Older ones
-/// belong to the walk.
 pub const FRESH_MS: i64 = 60 * 60 * 1000;
-/// The fresh sweep has this much of a pass. After it the pass goes on
-/// with the walk, so that neither can keep the other from its turn.
 pub const SWEEP_MS: i64 = 10 * 60 * 1000;
 /// The walk rests this long after the pass that ended the last one.
 /// This bounds how long a record can be missing or damaged over there
 /// when neither the sweep nor a hint brought it over and no job knew.
 pub const WALK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
-/// The walk rests only this long when a job left something undone
-/// since the last walk began ([`WANT_KEY`]). It also bounds what a
-/// record that never can be copied costs: a walk every so often.
 pub const WALK_SOON_MS: i64 = 3 * 60 * 60 * 1000;
 /// Where the walk stopped: a key of the safety bucket, outside the
 /// records. Its body is the key the walk goes on after; empty, or no
@@ -201,18 +190,14 @@ pub const DOWN_KEY: &str = "rc/down";
 /// the gap (the copy was off, a pass was not started, its jobs were
 /// lost).
 pub const SWEPT_KEY: &str = "rc/swept";
-/// A hint is tried again while it is younger than this, then given up.
 pub const HINT_RETRY_MS: i64 = 10 * 60 * 1000;
 pub const HINT_RETRY_SECS: u32 = 120;
-/// After a hint found the store down, the others ask nothing of it for
-/// this long.
 pub const HINT_PAUSE_MS: i64 = 5 * 60 * 1000;
 /// Where [`S3Remote::place`] of the store that the times of the walk
 /// are about is saved. When it does not name the store of this pass
 /// (the copy was pointed at another bucket or prefix), those times
 /// count for nothing and the walk begins at once.
 pub const STORE_KEY: &str = "rc/store";
-/// The bytes read of a saved time.
 const TIME_BYTES: usize = 20;
 /// How far the fresh generation records came that are not sent yet: a
 /// JSON object, key of the record to the number of its article plans,
@@ -221,42 +206,19 @@ const TIME_BYTES: usize = 20;
 /// A record held back for a plan that is not written is kept instead as
 /// `w:<record key>\n<plan key>`, with the same number.
 pub const SWEEP_KEY: &str = "rc/sweep";
-/// Records at most in [`SWEEP_KEY`], and the bytes read of it.
 pub const SWEEP_RECORDS: usize = 1000;
 const SWEEP_BYTES: usize = 1024 * 1024;
-/// Bounds of one job; the next job goes on from the cursor. A copy and
-/// a check of an article plan count alike: a job starts 250 of them at
-/// most, [`CONCURRENCY`] at a time, and looks at the clock and at the
-/// answers of the store after each group.
 pub const JOB_COPIES: usize = 250;
 pub const JOB_PAGES: u32 = 40;
 pub const JOB_MS: i64 = 20_000;
-/// Copies under way at once.
 pub const CONCURRENCY: usize = 6;
-/// Segments a job has room for whenever a head is the first record it
-/// comes to. A job looks at every segment of a record before it sends
-/// the head, so they all have to fit into one job, beside the other
-/// records of its chunk and one group of article plans looked at again.
-/// No head has more ([`MAX_SEGMENTS`]): one that does not fit into the
-/// rest of a job is left to the next, and fits there.
 pub const HEAD_SEGMENTS: usize = JOB_COPIES - 2 * CONCURRENCY;
 const _: () = assert!(MAX_SEGMENTS <= HEAD_SEGMENTS);
-/// Source keys read per page.
 pub const PAGE: u32 = 1000;
-/// A job that failed is retried while its pass is younger than this.
-/// A pass ends when it is [`PASS_INTERVAL_MS`] old: the next one has
-/// started.
 pub const RETRY_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub const RETRY_SECS: u32 = 60;
-/// A job of the fresh sweep that found the store down is retried while
-/// its pass is younger than this. After it the sweep goes on past the
-/// records that got no answer, while it still has time ([`SWEEP_MS`]).
 pub const SWEEP_RETRY_MS: i64 = 5 * 60 * 1000;
-/// List requests to the store for one page of the source, and for
-/// counting the copies past the last source key.
 pub const LIST_PAGES: u32 = 10;
-/// A group of at least this many copies that got no answer at all means
-/// the store is down. Fewer are taken as a fault of those records.
 pub const OUTAGE_MIN: usize = 3;
 
 /// The key after the last tombstone (of the flat layout, as the next
@@ -265,65 +227,38 @@ const TOMBSTONES_END: &str = "m/del0";
 /// The key after the last generation record.
 const GENERATIONS_END: &str = "m/g`";
 
-/// What one job did. Counts only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CopyCounts {
-    /// Source records seen (tenant keys excluded) and their bytes.
     pub records: u64,
     pub bytes: u64,
-    /// Already equal over there.
     pub same: u64,
-    /// Records sent. An article plan sent ahead of the walk, for a
-    /// fresh generation record, is counted here and not in `records`.
     pub copied: u64,
-    /// Not copied, and worth another try (a later pass makes it).
     pub failed: u64,
-    /// Refused by the store with a 4xx: needs the operator.
     pub refused: u64,
-    /// Does not open here; not copied.
     pub source_unreadable: u64,
-    /// Generation records too young to copy.
     pub young: u64,
-    /// Fresh generation records held back: an article plan they name is
-    /// not over there yet. (One sent in its last fresh pass with a plan
-    /// missing is `copied`.)
     pub pending: u64,
-    /// Fresh generations held after a plan check could not confirm presence.
     pub plan_blocked: u64,
-    /// Copies without a source (at least this many). Never deleted.
     pub extra: u64,
-    /// Keys over there that this service would not write: something
-    /// else did. Never a copy, never deleted.
     pub foreign: u64,
 }
 
 impl CopyCounts {
-    /// Nothing is left for a later pass to mend.
     pub fn clean(&self) -> bool {
         self.failed == 0 && self.refused == 0
     }
 }
 
-/// Result of one job: what it did, and where the next one goes on
-/// (`None` = the pass has ended).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyStep {
     pub counts: CopyCounts,
     pub next: Option<String>,
-    /// The step stopped because the store did not answer.
     pub outage: bool,
-    /// The key the walk goes on after, when the step came to the walk
-    /// (empty = from the start).
     pub walk: Option<String>,
-    /// The step started the walk from the first key.
     pub began: bool,
-    /// The step came to the end of the keys: the walk rests.
     pub ended: bool,
-    /// The step came to the end of the fresh sweep.
     pub swept: bool,
-    /// The fresh sweep was left unfinished: its time was up.
     pub late: bool,
-    /// What the sweep learned could not be saved ([`SWEEP_KEY`]).
     pub unsaved: bool,
 }
 
@@ -331,44 +266,27 @@ pub struct CopyStep {
 /// text from a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepError {
-    /// The safety bucket could not be read.
     Source,
-    /// The recovery store could not be listed.
     Store(RemoteError),
-    /// The job for the next step could not be sent.
     Queue,
-    /// The fresh sweep was not at its end when its time was up
-    /// ([`SWEEP_MS`]), or when the next pass started: what was left of
-    /// it was not looked at. The next pass starts it again; what is
-    /// over there by then costs it nothing.
     Expired,
-    /// The place of the walk, or what the sweep learned, could not be
-    /// saved. The pass goes on; a later pass does that part again.
     Mark,
-    /// A hint did not make its article plan equal over there, the
-    /// store having answered. It is tried again, then left to the walk.
     Hint,
 }
 
-/// Aggregate job timings; stage durations are elapsed time, not sums of
-/// individual requests. Concurrent work in a stage is timed only once.
 #[derive(Debug, Default, Serialize)]
 pub struct JobTiming {
     pub job_ms: u64,
     pub plan_checks: u64,
-    /// Held generations not read again: the plan they wait for is not
-    /// over there yet.
     pub plan_waits: u64,
     pub plan_ms: u64,
     pub generation_reads: u64,
     pub generation_writes: u64,
     pub generation_ms: u64,
     pub queue_sends: u64,
-    /// Time awaiting the queue send, not the delivery of its successor.
     pub queue_ms: u64,
 }
 
-/// Best-effort telemetry from one job, not a checkpoint or a coverage proof.
 #[derive(Debug, Default)]
 pub struct JobReport {
     pub timing: JobTiming,
@@ -388,39 +306,21 @@ impl JobReport {
     }
 }
 
-/// The parts of a pass, in the order they are done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Opt-in retry of recorded holds that have aged out of the fresh window.
     Held,
-    /// Fresh tombstones of the flat layout (`d` in a cursor).
     Tombstones,
-    /// Fresh generation records of the flat layout, and whatever sorts
-    /// after them and before the tenant layout (`g`).
     Generations,
-    /// Fresh tombstones of the tenant layout (`e`).
     TenantTombstones,
-    /// Fresh generation records of the tenant layout (`h`).
     TenantGenerations,
-    /// The walk below the fresh tombstones (`a`).
     Low,
-    /// The walk between the tombstones and the fresh generation
-    /// records (`b`).
     High,
-    /// The walk of the tenant layout below its fresh tombstones (`c`).
     TenantLow,
-    /// The walk between the tombstones and the fresh generation
-    /// records of the tenant layout (`f`).
     TenantHigh,
-    /// The walk of whatever sorts after the generation records of the
-    /// tenant layout, to the last key (`z`).
     Tail,
-    /// No part of a pass: a hint, the job of one article plan
-    /// (`key`), made at `made` (`x`).
     Plan,
 }
 
-/// The phases and their names in a cursor.
 const PHASES: [(Phase, &str); 11] = [
     (Phase::Held, "r"),
     (Phase::Tombstones, "d"),
@@ -436,13 +336,11 @@ const PHASES: [(Phase, &str); 11] = [
 ];
 
 impl Phase {
-    /// Whether the phase is a part of the walk.
     fn walking(self) -> bool {
         use Phase::*;
         matches!(self, Low | High | TenantLow | TenantHigh | Tail)
     }
 
-    /// The layout whose keys the phase goes through.
     fn layout(self) -> Layout {
         use Phase::*;
         match self {
@@ -453,8 +351,6 @@ impl Phase {
         }
     }
 
-    /// The key the phase starts after, in the pass that started at
-    /// `pass`.
     fn first(self, pass: UnixMs) -> String {
         use Phase::*;
         let layout = self.layout();
@@ -468,8 +364,6 @@ impl Phase {
         }
     }
 
-    /// The phase after this one, in the sweep and in the walk; `None`
-    /// at the end of either.
     fn then(self) -> Option<Phase> {
         use Phase::*;
         match self {
@@ -496,21 +390,13 @@ impl Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
     phase: Phase,
-    /// The key the phase goes on after.
     key: String,
-    /// A generation record after `key` that an earlier job began, and
-    /// how many of its article plans, in order, are over there. They
-    /// stay in the cursor until the phase ends; only that record reads
-    /// them (`g` and `n`).
     generation: String,
     plans: u32,
-    /// Destination that confirmed these plans for the opt-in sweep (`d`).
     destination: String,
-    /// When a hint was made ([`Phase::Plan`]; `t`).
     made: i64,
 }
 
-/// A string as JSON. Serializing a string cannot fail.
 fn quoted(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
 }
@@ -586,33 +472,22 @@ impl Place {
         self.phase.walking()
     }
 
-    /// Where a pass starts.
     fn start(pass: UnixMs) -> Place {
         Place::first(Phase::Tombstones, pass)
     }
 
-    /// The start of `phase` in the pass that started at `pass`.
     fn first(phase: Phase, pass: UnixMs) -> Place {
         Place::at(phase, phase.first(pass))
     }
 }
 
-/// The keys of one phase: after the place of the pass, up to and
-/// including `until` (`None` = to the end).
 struct Span {
     until: Option<String>,
-    /// Generation records are sent after their article plans.
     plans: bool,
-    /// A generation record is fresh when its id was minted at or
-    /// after this time, in milliseconds.
     since: i64,
-    /// A generation record up to this key is not fresh any more when
-    /// the next pass starts: it is not held back.
     last: String,
 }
 
-/// The first key of the fresh generation records (or tombstones) of the
-/// pass that started at `pass`: every fresh one sorts after it.
 fn fresh(prefix: &str, pass: UnixMs) -> String {
     start_after(prefix, UnixMs(pass.0 - FRESH_MS))
 }
@@ -645,7 +520,6 @@ fn span(phase: Phase, pass: UnixMs) -> Span {
         Phase::Low | Phase::TenantLow => Some(fresh(&layout.tombstone_prefix(), pass)),
         Phase::High | Phase::TenantHigh => Some(fresh(&layout.generation_prefix(), pass)),
         Phase::Tail => None,
-        // No key lies in it: a hint is not a part of a pass.
         Phase::Held | Phase::Plan => Some(String::new()),
     };
     Span {
@@ -662,12 +536,8 @@ fn span(phase: Phase, pass: UnixMs) -> Span {
     }
 }
 
-/// Where the walk of a pass starts, from the place that was saved. A
-/// place outside the parts of the walk is read as the start.
 fn walk_from(saved: String, pass: UnixMs) -> Place {
     use Phase::*;
-    // The last part of the walk the place is at or after the start of;
-    // the place is in it when it is also before its end.
     let part = [Tail, TenantHigh, TenantLow, High, Low]
         .into_iter()
         .find(|part| saved >= part.first(pass));
@@ -679,7 +549,6 @@ fn walk_from(saved: String, pass: UnixMs) -> Place {
     }
 }
 
-/// What a job has used of its bounds.
 struct Budget<'a> {
     started: UnixMs,
     copies: usize,
@@ -688,17 +557,13 @@ struct Budget<'a> {
     timing: &'a mut JobTiming,
 }
 
-/// What [`SWEEP_KEY`] holds, read when a job first needs it.
 #[derive(Default)]
 struct Known {
     loaded: bool,
     changed: bool,
-    /// It could not be read: what this job knows is not all, and is
-    /// not saved over it.
     unread: bool,
     walk_requested: bool,
     mark_failed: bool,
-    /// Current destination digest in the opt-in sweep, even if the marker is unreadable.
     destination: Option<String>,
     plans: BTreeMap<String, u32>,
 }
@@ -710,11 +575,7 @@ impl Known {
             .map(|digest| format!("d:{digest}"))
     }
 
-    /// Keeps that `n` of the `of` plans of the record at `key` are over
-    /// there. Only a part is kept: a record with all of them is sent.
     fn keep(&mut self, key: &str, n: usize, of: usize) {
-        // A wait that is over leaves what it counted, as a count of its
-        // own, until the record is sent: a send that fails loses nothing.
         let prefix = wait_prefix(key);
         let waited = (self.plans.range(prefix.clone()..).next())
             .filter(|(entry, _)| entry.starts_with(&prefix))
@@ -731,8 +592,6 @@ impl Known {
         self.changed = true;
     }
 
-    /// A fully checked segmented cursor still has its segments to send.
-    /// Other saved prefixes must leave a final plan to recheck.
     fn confirmed(&self, place: &Place, key: &str, named: &Named) -> usize {
         let of = named.extents();
         let believed = |n: u32| {
@@ -753,8 +612,6 @@ impl Known {
         counted.max(saved).unwrap_or(0)
     }
 
-    /// Remember a checked prefix without letting a later attempt skip
-    /// all checks before publication.
     fn keep_for_retry(&mut self, key: &str, n: usize, of: usize) {
         self.keep(key, n.min(of.saturating_sub(1)), of);
     }
@@ -764,20 +621,12 @@ impl Known {
         self.unwait(key);
     }
 
-    /// The article plan the record at `key` was last held back for, not
-    /// written in the safety bucket then.
     fn waiting(&self, key: &str) -> Option<&str> {
         let prefix = wait_prefix(key);
         let (entry, _) = self.plans.range(prefix.clone()..).next()?;
         entry.strip_prefix(&prefix).filter(|plan| plan_name(plan))
     }
 
-    /// Keeps that the record at `key` is held back for the article plan
-    /// `plan`, which is not written, and that the `n` plans before it
-    /// are over there. It takes the place of what [`Known::keep`] keeps
-    /// of the record: one entry for a record either way, beside its hold
-    /// in the opt-in sweep. Without room nothing is kept, as by
-    /// [`Known::keep`]; a held record always has room.
     fn wait(&mut self, key: &str, plan: &str, n: usize) {
         let entry = format!("{}{plan}", wait_prefix(key));
         if self.plans.get(&entry) == Some(&(n as u32)) && !self.plans.contains_key(key) {
@@ -785,7 +634,6 @@ impl Known {
         }
         self.changed |= self.plans.remove(key).is_some();
         self.unwait(key);
-        // A held record has its slot already: its wait takes no other.
         let held = self.plans.contains_key(&format!("h:{key}"));
         if held || self.slots() < SWEEP_RECORDS {
             self.plans.insert(entry, n as u32);
@@ -793,8 +641,6 @@ impl Known {
         }
     }
 
-    /// Entries that take a slot of [`SWEEP_RECORDS`]: all but the waits
-    /// of held records, which ride on their hold's.
     fn slots(&self) -> usize {
         let riding = self
             .plans
@@ -831,8 +677,6 @@ fn wait_prefix(key: &str) -> String {
     format!("{WAIT_PREFIX}{key}\n")
 }
 
-/// The record key of an entry of [`SWEEP_KEY`] that keeps the plan the
-/// record waits for.
 fn waiting_record(entry: &str) -> Option<&str> {
     Some(entry.strip_prefix(WAIT_PREFIX)?.split_once('\n')?.0)
 }
@@ -848,8 +692,6 @@ fn plan_name(key: &str) -> bool {
         && other_plan_key(key).is_some()
 }
 
-/// Whether an entry of [`SWEEP_KEY`] is a wait that can be believed: of
-/// a generation record, for a plan name.
 fn valid_wait(entry: &str) -> bool {
     entry
         .strip_prefix(WAIT_PREFIX)
@@ -857,24 +699,17 @@ fn valid_wait(entry: &str) -> bool {
         .is_some_and(|(record, plan)| generation(record) && plan_name(plan))
 }
 
-/// How a phase stopped.
 #[derive(PartialEq, Eq)]
 enum Walked {
-    /// It reached the end of its keys.
     End,
-    /// A bound of the job was reached.
     More,
-    /// The store was found down.
     Outage,
 }
 
-/// What the store holds in a range.
 #[derive(Default)]
 struct Range {
     copies: Vec<Listed>,
     foreign: Vec<String>,
-    /// The last key listed, when the requests ran out before the end of
-    /// the range.
     cut: Option<String>,
 }
 
@@ -888,11 +723,9 @@ fn page_end(last: &str) -> String {
     }
 }
 
-/// What the listings say of a source record.
 enum What<'a> {
     Young,
     Same,
-    /// To copy; the copy over there, when one is listed.
     Copy(Option<&'a Listed>),
 }
 
@@ -907,40 +740,25 @@ enum Copied {
     Same,
     Gone,
     Unreadable,
-    /// Not copied; the store answered.
     Failed,
-    /// Not copied; the store gave no answer.
     Down,
     Refused,
-    /// A generation record held back for an article plan.
     Held,
 }
 
-/// A record to copy, after the first look at it.
 enum Read {
     Is(Copied),
-    /// The historical walk attempted an inline generation write.
     GenerationWrite(Copied),
-    /// A generation record that something is sent before: its bytes,
-    /// and what it names.
-    Generation {
-        bytes: Vec<u8>,
-        named: Named,
-    },
-    /// Not read: the plan it was held back for is not over there yet.
+    Generation { bytes: Vec<u8>, named: Named },
     Waiting,
 }
 
-/// What a generation record names that is sent before it.
 enum Named {
-    /// A fresh record of one document: the keys of its article plans.
     Plans(Vec<String>),
-    /// A segmented record: its head.
     Segments(Box<GenerationHead>),
 }
 
 impl Named {
-    /// How many extents the record has.
     fn extents(&self) -> usize {
         match self {
             Named::Plans(keys) => keys.len(),
@@ -949,16 +767,13 @@ impl Named {
     }
 }
 
-/// The contiguous prefix of plans confirmed present for one generation.
 struct PlanScan<'a> {
     key: &'a str,
     named: &'a Named,
     confirmed: usize,
     stopped: bool,
-    /// The plan the scan stopped at, when it is not written here.
     absent: Option<String>,
     unread: Option<Copied>,
-    /// Keep only the segment containing the next plans.
     segment: Option<(usize, Vec<String>)>,
 }
 
@@ -980,13 +795,10 @@ impl PlanScan<'_> {
     }
 }
 
-/// What became of the article plan of a fresh generation record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plan {
-    /// Equal over there already.
     There,
     Sent,
-    /// Not written yet: the extent is not posted.
     Absent,
     Unreadable,
     Failed,
@@ -999,25 +811,19 @@ struct ReadChunk<'a> {
     records: Vec<(usize, Read)>,
 }
 
-/// What became of the records of a chunk.
 struct Chunk {
-    /// How many of them, from the first, are finished. The cursor does
-    /// not pass the others.
     finished: usize,
     outage: bool,
 }
 
-/// At least [`OUTAGE_MIN`] requests, and no answer to any of them.
 fn all_down(asked: usize, down: usize) -> bool {
     asked >= OUTAGE_MIN && down == asked
 }
 
-/// The store was asked for this record.
 fn asked_store(copied: Copied) -> bool {
     !matches!(copied, Copied::Gone | Copied::Unreadable | Copied::Same)
 }
 
-/// True on the cron run that starts a pass.
 pub fn pass_due(now: UnixMs) -> bool {
     now.0.rem_euclid(PASS_INTERVAL_MS) < START_WINDOW_MS
 }
@@ -1039,8 +845,6 @@ pub fn plan_hint(job: &Job, outcome: &JobOutcome, now: UnixMs) -> Option<Job> {
     })
 }
 
-/// The extent of `job`, when `job` is a post job that is done: the one
-/// [`plan_hint`] has a hint for.
 pub fn posted<'j>(job: &'j Job, outcome: &JobOutcome) -> Option<&'j ExtentId> {
     match job {
         Job::Extent {
@@ -1073,7 +877,6 @@ pub async fn send_hint<B: BlobStore, J: JobSink>(
     sent
 }
 
-/// Saves `body` at `key` of the safety bucket, as a mark of the copy.
 async fn put_mark<B: BlobStore>(safety: &B, key: &str, body: Vec<u8>) -> Result<()> {
     let sha: [u8; 32] = Sha256::digest(&body).into();
     let meta = BlobMeta {
@@ -1084,15 +887,12 @@ async fn put_mark<B: BlobStore>(safety: &B, key: &str, body: Vec<u8>) -> Result<
     safety.put(key, body, &meta).await
 }
 
-/// A mark of the copy, read with a bound on its size.
 enum Bounded {
     Absent,
-    /// Longer than was asked for: not read.
     Over,
     Body(Vec<u8>),
 }
 
-/// A saved time: decimal milliseconds, and nothing else.
 fn saved_time(bytes: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(bytes).ok()?;
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -1101,13 +901,10 @@ fn saved_time(bytes: &[u8]) -> Option<i64> {
     text.parse().ok()
 }
 
-/// Whether `key` names a generation record, of either layout.
 fn generation(key: &str) -> bool {
     record_name(key).is_some_and(|n| n.kind == RecordKind::Generation)
 }
 
-/// Milliseconds in the id of a generation record's key, of either
-/// layout.
 fn minted_ms(key: &str) -> Option<i64> {
     let name = record_name(key).filter(|n| n.kind == RecordKind::Generation)?;
     let hex = name.id.strip_prefix("g_")?.get(..13)?;
@@ -1122,7 +919,6 @@ fn equal(copy: Option<&Listed>, size: u64, md5: &str) -> bool {
     copy.is_some_and(|c| c.size == size && c.etag.eq_ignore_ascii_case(md5))
 }
 
-/// Everything a pass touches.
 pub struct Copier<'a, B: BlobStore, K: Kek, T: Clock, H: HttpSend> {
     pub safety: &'a B,
     pub kek: &'a K,
@@ -1132,9 +928,6 @@ pub struct Copier<'a, B: BlobStore, K: Kek, T: Clock, H: HttpSend> {
 }
 
 impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
-    /// The cron hook: sends the first job of a pass when one is due at
-    /// `scheduled`, the time the cron run was set for. A run that
-    /// starts late still starts its pass.
     pub async fn start_pass<J: JobSink>(&self, jobs: &J, scheduled: UnixMs) -> Result<bool> {
         if self.maintenance == Maintenance::Restore || !pass_due(scheduled) {
             return Ok(false);
@@ -1148,14 +941,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Ok(true)
     }
 
-    /// One queue job of a pass: a step from `cursor`, then the message
-    /// for the next step. No counts = no work was counted (maintenance,
-    /// a newer pass has started, or the step failed first). The third value is
-    /// why the job did not do all of its work, when it did not; the
-    /// job may be acknowledged all the same, so it has to be reported.
-    ///
-    /// A job that is to be retried does its step again, and counts it
-    /// again: a sum over a pass takes the acknowledged jobs only.
     pub async fn run_job<J: JobSink>(
         &self,
         jobs: &J,
@@ -1185,9 +970,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         let started = self.clock.now();
         let (outcome, counts, why) = self.run_step(jobs, pass, cursor, place, &mut report).await;
-        // Something was left undone, and the job does not come again
-        // for it. The sweep of the next pass may mend it; if it does
-        // not, only the walk does, so the walk is asked to come soon.
         let undone = why.is_some() || counts.as_ref().is_some_and(|c| !c.clean());
         if undone && outcome == JobOutcome::Ack {
             self.want_walk().await;
@@ -1206,17 +988,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         place: Option<Place>,
         report: &mut JobReport,
     ) -> (JobOutcome, Option<CopyCounts>, Option<StepError>) {
-        // A pass ends when the next one starts. The walk loses nothing
-        // by it: the newer pass goes on from the place that was saved.
-        // A fresh sweep that is cut short is late, and says so.
         let age = self.clock.now().0 - pass.0;
         if age >= PASS_INTERVAL_MS {
             let walking = place.as_ref().is_some_and(|p| p.walking());
             let why = (!walking).then_some(StepError::Expired);
             return (JobOutcome::Ack, None, why);
         }
-        // Every step is idempotent, so a failed job simply runs again,
-        // but not for ever: a later pass takes over.
         let again = if age < RETRY_WINDOW_MS {
             JobOutcome::Retry {
                 delay_secs: RETRY_SECS,
@@ -1224,16 +1001,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         } else {
             JobOutcome::Ack
         };
-        // The first job of a pass: when the sweep of the pass before
-        // did not come to its end (or there was no such pass), records
-        // may have grown too old for this sweep, and the walk is asked
-        // for. The time is before this pass, so that a walk that
-        // begins in it answers.
         if place.is_none() {
             let last = self.read_time(SWEPT_KEY).await;
             if !matches!(last, Ok(Some(at)) if (0..=PASS_INTERVAL_MS).contains(&(pass.0 - at))) {
-                // Not over a later time that has come: a job that
-                // asked after this pass started would be forgotten.
                 let asked = self.read_time(WANT_KEY).await;
                 let later = pass.0..pass.0 + PASS_INTERVAL_MS;
                 if !matches!(asked, Ok(Some(at)) if later.contains(&at)) {
@@ -1256,12 +1026,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             }
         };
         report.outage = step.outage;
-        // The store is down: the cursor does not move while the job may
-        // be retried. After that the pass goes on past the records that
-        // failed, so that no record can hold back those behind it. A
-        // job that stopped in the sweep goes on sooner: the sweep ends
-        // at SWEEP_MS. One that began in the sweep and stopped in the
-        // walk is held as long as any job of the walk.
         let hold = if step.walk.is_some() {
             RETRY_WINDOW_MS
         } else {
@@ -1312,8 +1076,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 pass,
                 cursor,
             };
-            // Past records that got no answer the pass goes on slowly:
-            // a store that comes back finds most of them still ahead.
             let delay = if step.outage { RETRY_SECS } else { 0 };
             let started = self.clock.now();
             let sent = jobs.send(&next, delay).await;
@@ -1334,9 +1096,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         self.clock.now().0.saturating_sub(started.0).max(0) as u64
     }
 
-    /// Does the pass that started at `pass` from `cursor` on, phase
-    /// after phase, until a bound of the job is reached, the store is
-    /// found down, or the pass ends.
     pub async fn step(
         &self,
         pass: UnixMs,
@@ -1368,9 +1127,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let mut known = Known::default();
         let parallel = self.remote.parallel_fresh();
         if !parallel && cursor.is_empty() {
-            // A flag-off pass may have no fresh generations to open.
-            // Hand any saved holds to the walk at the pass boundary anyway.
-            // The same loaded marker is reused if this job checks plans.
             self.load_known(&mut known, &span(Phase::Tombstones, pass))
                 .await;
         }
@@ -1383,12 +1139,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                     Place::start(pass)
                 }
             });
-        // The time of the sweep is up: the walk has the rest of the pass.
-        // A hint is no part of a pass ([`Copier::run_job`] does it).
         let hint = place.phase == Phase::Plan;
         let late = !hint && !place.walking() && budget.started.0 - pass.0 >= SWEEP_MS;
         let (mut began, mut ended, mut swept) = (false, false, false);
-        // `None` = the pass is over: the walk rests.
         let mut turn = (!hint).then_some(place);
         if late {
             turn = self.enter_walk(pass, &mut began).await?;
@@ -1414,12 +1167,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             }
             turn = match (place.phase, place.phase.then()) {
                 (_, Some(then)) => Some(Place::first(then, pass)),
-                // The last phase of the sweep.
                 (Phase::TenantGenerations, None) => {
                     swept = true;
                     self.enter_walk(pass, &mut began).await?
                 }
-                // The last phase of the walk.
                 (Phase::Tail, None) => {
                     walk = Some(String::new());
                     ended = true;
@@ -1442,17 +1193,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         })
     }
 
-    /// Where the walk of the pass that started at `pass` goes on, or
-    /// `None` when it rests. A walk that is under way goes on whatever
-    /// the times say. `began` is set when it starts from the first key.
     async fn enter_walk(
         &self,
         pass: UnixMs,
         began: &mut bool,
     ) -> std::result::Result<Option<Place>, StepError> {
-        // What is saved of the walk, read in one place of the code (the
-        // Worker has a size budget): its place, its end, its start,
-        // and the store they are about.
         let here = self.remote.place().into_bytes();
         let marks = [
             (WALK_KEY, MAX_KEY_BYTES),
@@ -1470,31 +1215,17 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let left = left.unwrap_or_default();
         let stale = !left.is_empty();
         let place = walk_from(left, pass);
-        // A time that has not come yet is none: an end in the future
-        // would otherwise make every pass begin the walk again.
-        // And so is a time that is about another store: that one may
-        // hold nothing yet.
         let same = store == Some(here);
         let time = |mark: Option<Vec<u8>>| {
             let at = mark.and_then(|bytes| saved_time(&bytes));
             at.filter(|at| same && *at < pass.0 + PASS_INTERVAL_MS)
         };
         let (ended, start) = (time(ended), time(start));
-        // A walk is under way when one began after the last one ended.
-        // Only then does the saved place count: a place without such a
-        // start (stale, or written by something else) would make a walk
-        // that began in the middle of the keys end, and rest.
         let under_way = start.is_some_and(|at| ended.is_none_or(|ended| at > ended));
         if under_way && (place.phase != Phase::Low || !place.key.is_empty()) {
             return Ok(Some(place));
         }
-        // Under way without a place (the job that began it died before
-        // the place was saved): it begins again.
         if !under_way && !self.walk_due(pass, ended, start).await {
-            // A place left under a walk that rests is cleared: a start
-            // that turns up later (one saved with a time that had not
-            // come yet) would go on from it. Best effort: a walk that
-            // begins clears it too.
             if stale {
                 let _ = self.save_walk("").await;
             }
@@ -1504,14 +1235,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Ok(Some(Place::at(Phase::Low, String::new())))
     }
 
-    /// True when the walk, being at its start, is to start in the pass
-    /// that started at `pass`.
-    ///
-    /// Nothing that is saved can put it off for longer than
-    /// [`WALK_INTERVAL_MS`]: without a time of the last end, or with
-    /// one that has not come yet, it starts now. (A time up to one
-    /// pass ahead is the end of a walk in a pass that overlaps this
-    /// one.)
     async fn walk_due(&self, pass: UnixMs, ended: Option<i64>, began: Option<i64>) -> bool {
         let Some(ended) = ended else {
             return true;
@@ -1523,10 +1246,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if rested < WALK_SOON_MS {
             return false;
         }
-        // Sooner when a job left something undone since the last walk
-        // began: that walk may have been past it already. A time that
-        // has not come yet asks for nothing. If it cannot be read, the
-        // walk is taken as asked for.
         let want = match self.read_time(WANT_KEY).await {
             Ok(Some(want)) => want,
             Ok(None) => return false,
@@ -1538,14 +1257,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         began.is_none_or(|began| want >= began)
     }
 
-    /// The time saved at `key`; `None` when there is none, or what is
-    /// there is not a time.
     fn read_time<'s>(&'s self, key: &'s str) -> impl Future<Output = Result<Option<i64>>> + 's {
         self.read_mark(key, TIME_BYTES)
             .map(|read| read.map(|bytes| bytes.and_then(|bytes| saved_time(&bytes))))
     }
 
-    /// What is saved at `key`, when it is at most `max` bytes.
     async fn read_mark(&self, key: &str, max: usize) -> Result<Option<Vec<u8>>> {
         Ok(match self.read_bounded(key, max).await? {
             Bounded::Body(bytes) => Some(bytes),
@@ -1586,15 +1302,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         put_mark(self.safety, key, at.0.to_string().into_bytes())
     }
 
-    /// Asks for the walk to come soon. Best effort: without it the walk
-    /// comes [`WALK_INTERVAL_MS`] after the last.
     fn want_walk(&self) -> impl Future<Output = ()> + '_ {
         self.save_time(WANT_KEY, self.clock.now()).map(|_| ())
     }
 
-    /// Sends the hint for the article plan of a post job that is done
-    /// ([`plan_hint`]). True when one was sent. One that cannot be sent
-    /// leaves the plan to the walk, and asks for it.
     pub async fn hint<J: JobSink>(&self, jobs: &J, job: &Job, outcome: &JobOutcome) -> bool {
         if self.maintenance == Maintenance::Restore {
             return false;
@@ -1602,12 +1313,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         send_hint(self.safety, jobs, job, outcome, self.clock.now()).await
     }
 
-    /// The job of a hint: makes one article plan equal over there.
-    ///
-    /// A hint that gets no further is tried again while it is young,
-    /// then given up to the walk. While the store is known to be down
-    /// it asks nothing of it: the jobs it shares a queue with are not
-    /// to wait for a store that does not answer.
     async fn run_hint(&self, hint: &Place) -> (JobOutcome, Option<CopyCounts>, Option<StepError>) {
         let key = hint.key.as_str();
         let plan = record_name(key).is_some_and(|n| n.kind == RecordKind::ArticlePlan)
@@ -1635,7 +1340,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                     counts.copied = 1;
                     None
                 }
-                // Not written, or removed: nothing to send.
                 Plan::Absent => None,
                 Plan::Unreadable => {
                     counts.source_unreadable = 1;
@@ -1651,8 +1355,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 }
                 Plan::Down => {
                     counts.failed = 1;
-                    // The time after the tries, which take a minute
-                    // when no answer comes.
                     let _ = self.save_time(DOWN_KEY, self.clock.now()).await;
                     Some(down)
                 }
@@ -1671,8 +1373,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         (JobOutcome::Ack, counts, why)
     }
 
-    /// Reads [`SWEEP_KEY`] once in a job. Old prefixes are dropped
-    /// unless they belong to an opt-in hold still awaiting retry.
     async fn load_known(&self, known: &mut Known, span: &Span) {
         if known.loaded {
             return;
@@ -1700,8 +1400,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .destination_tag()
             .is_none_or(|tag| saved.remove(&tag) == Some(0));
         let before = saved.len();
-        // A wait that names no plan is dropped, and so is every wait of a
-        // record after its first: the record is read again.
         let mut waits = BTreeSet::new();
         saved.retain(|entry, _| {
             !entry.starts_with(WAIT_PREFIX)
@@ -1712,8 +1410,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known.changed = !matches || known.plans.len() < before;
     }
 
-    /// Writes [`SWEEP_KEY`] when the job changed it. False when it
-    /// could not be written.
     async fn save_known(&self, mut known: Known) -> bool {
         if !known.changed {
             return true;
@@ -1721,15 +1417,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if known.unread {
             return false;
         }
-        // This metadata does not count against the budget for generation entries.
         if let Some(tag) = known.destination_tag() {
             known.plans.insert(tag, 0);
         }
-        // Serializing strings and integers cannot fail.
         let mut body = serde_json::to_vec(&known.plans).unwrap_or_default();
         if body.len() > SWEEP_BYTES {
-            // Too long to be read back: the waits go first, which only
-            // makes those records read again. Holds and counts stay.
             known
                 .plans
                 .retain(|entry, _| !entry.starts_with(WAIT_PREFIX));
@@ -1742,9 +1434,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         put_mark(self.safety, WALK_KEY, at.as_bytes().to_vec())
     }
 
-    /// Walks the keys of `span` after `place.key`, and moves the place,
-    /// until a bound of the job is reached, the store is found down, or
-    /// the keys end.
     async fn walk(
         &self,
         span: &Span,
@@ -1769,16 +1458,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 .map_err(|_| StepError::Source)?;
             source.retain(|e| inside(&e.key));
             let Some(last) = source.last().map(|e| page_end(&e.key)) else {
-                // The keys have ended; what the store still lists in the
-                // span is extra.
                 let rest = self.listed(&place.key, span.until.as_ref()).await?;
                 counts.extra += rest.copies.iter().filter(|o| inside(&o.key)).count() as u64;
                 counts.foreign += rest.foreign.iter().filter(|k| inside(k)).count() as u64;
                 return Ok(Walked::End);
             };
-            // The store may hold far more keys in this range than the
-            // source: its listing is cut after LIST_PAGES requests, and
-            // the page then ends at the last key listed.
             let range = self.listed(&place.key, Some(&last)).await?;
             let end = match range.cut {
                 Some(cut) => {
@@ -1807,9 +1491,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 })
                 .collect();
 
-            // In key order, a chunk of CONCURRENCY copies at a time; the
-            // bounds are looked at after each chunk, and the page ends
-            // at the last record that is finished.
             let mut done = 0;
             let mut outage = false;
             while done < items.len() {
@@ -1916,8 +1597,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .buffer_unordered(CONCURRENCY)
             .collect()
             .await;
-        // Measure the union of the generation intervals. Another kind
-        // of record in the same batch contributes no time on its own.
         let mut intervals: Vec<_> = read
             .iter()
             .filter_map(|(_, _, interval)| *interval)
@@ -2010,18 +1689,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             .collect();
         let mut finished = chunk.len();
         let mut ready: Vec<usize> = Vec::new();
-        // Requests in a row, group after group, that got no answer.
         let mut silent = 0;
         for (&i, (bytes, named)) in &generations {
             let key = &chunk[i].entry.key;
             if outage && !plans {
-                // Not looked at, and the walk does not pass it.
                 finished = i;
                 break;
             }
             if outage {
-                // Do not continue after an outage. A later attempt will
-                // revisit the held generations.
                 if scans[&i].stopped {
                     counts.plan_blocked += 1;
                     if parallel {
@@ -2043,16 +1718,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             } = scans[&i];
             let of = named.extents();
             if let Some(copied) = unread {
-                // Its head is not sent: finished for this pass.
                 result[i] = Some(copied);
                 continue;
             }
             if parallel && stopped {
                 self.remember_hold(known, key).await;
             }
-            // Only a plan that is not written is waited for over there.
-            // One that is but could not be made equal is looked at here
-            // again by the next pass.
             match scans[&i].absent.as_deref().filter(|_| plans && stopped) {
                 Some(plan) => known.wait(key, plan, n),
                 None => known.keep(key, n, of),
@@ -2089,13 +1760,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                                 result[i] = Some(copied);
                                 false
                             }
-                            // Its segments did not fit into the job.
                             None => true,
                         }
                     }
                 }
             } else if stopped || outage {
-                // An unconfirmed plan holds back only this generation.
                 if stopped {
                     counts.plan_blocked += 1;
                 }
@@ -2154,7 +1823,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         outage |= all_down(asked, down);
 
-        // Only what this job finishes is counted: the next job counts the rest.
         counts.plan_blocked += waiting.iter().filter(|&&i| i < finished).count() as u64;
         for (item, copied) in chunk.iter().zip(result).take(finished) {
             let copied = match item.what {
@@ -2166,7 +1834,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 What::Copy(_) => copied,
             };
             match copied {
-                // Removed since it was listed: not a record any more.
                 Some(Copied::Gone) => continue,
                 Some(Copied::Done) => counts.copied += 1,
                 Some(Copied::Same) => counts.same += 1,
@@ -2182,7 +1849,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Chunk { finished, outage }
     }
 
-    /// Ready the keys in the segment containing the next plan, if any.
     async fn prepare_plan_scan(&self, scan: &mut PlanScan<'_>) {
         let Named::Segments(head) = scan.named else {
             return;
@@ -2192,7 +1858,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             return;
         };
         if scan.segment.as_ref().map(|(index, _)| *index) != Some(at) {
-            // At most one segment's plans are held per generation.
             scan.segment = None;
             let layout = record_name(scan.key).map_or_else(Layout::flat, |n| n.layout);
             match self.segment_plans(head, &layout, at).await {
@@ -2205,9 +1870,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
     }
 
-    /// Check until the first unfinished generation can be classified. Fill
-    /// unused slots with checks for later generations when opted in, but do
-    /// not start another batch once the time or operation budget is spent.
     async fn check_plans(
         &self,
         scans: &mut BTreeMap<usize, PlanScan<'_>>,
@@ -2224,8 +1886,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             }
             let scan = scans.get_mut(&first).expect("the first scan exists");
             if matches!(scan.named, Named::Segments(_)) {
-                // Do not wait on other generations' segment reads before
-                // making progress on the first unfinished generation.
                 let started = self.clock.now();
                 self.prepare_plan_scan(scan).await;
                 budget.timing.plan_ms += self.elapsed_ms(started);
@@ -2242,8 +1902,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 })
                 .take(room)
                 .collect();
-            // One plan per generation per round: a record with many
-            // plans may use spare slots but cannot take them all first.
             let mut work = Vec::with_capacity(room);
             while work.len() < room {
                 let before = work.len();
@@ -2259,9 +1917,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                     break;
                 }
             }
-            // Generations that refer to the same exact plan key share its
-            // result. Charge and count the actual check once, and replay the
-            // result in each generation's original order below.
             let mut keys = Vec::with_capacity(work.len());
             let mut uses = Vec::with_capacity(work.len());
             for (i, key) in work {
@@ -2311,17 +1966,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 scan.stopped |= !matches!(looked[at], Plan::There | Plan::Sent);
                 scan.confirmed += usize::from(!scan.stopped);
             }
-            // A group that asked nothing says nothing about the store.
             if asked > 0 {
                 *silent = if down == asked { *silent + down } else { 0 };
             }
         }
     }
 
-    /// What the store holds after `after`, at least up to and including
-    /// `upto` (`None` = to the end), from at most [`LIST_PAGES`]
-    /// requests. The last answer may reach past `upto`; the caller
-    /// counts only what lies before its cursor.
     async fn listed(
         &self,
         after: &str,
@@ -2352,10 +2002,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Ok(range)
     }
 
-    /// Reads a generation record that is to be copied. A segmented one
-    /// comes back with its head, in the sweep and in the walk; one of a
-    /// single document with the plans it names when they go first
-    /// (`plans`: the sweep), and is sent as it is otherwise.
     async fn read_generation(&self, key: &str, copy: Option<&Listed>, plans: bool) -> Read {
         let bytes = match self.safety.get(key, None).await {
             Ok(Some(bytes)) => bytes,
@@ -2371,8 +2017,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             return Read::Is(Copied::Same);
         }
         if record_version(&plain) == Some(SEGMENTED_VERSION) {
-            // A head that does not say which segments it has is never
-            // sent: nothing could be sent before it.
             return match GenerationHead::parse(key, &plain) {
                 Ok(head) => Read::Generation {
                     bytes,
@@ -2384,9 +2028,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if !plans {
             return Read::GenerationWrite(self.send(key, &bytes).await);
         }
-        // Without the extents it names, its plans cannot be sent first.
-        // As the layout of the record names them; [`Copier::plan`]
-        // looks under the other name too.
         let layout = record_name(key).map_or_else(Layout::flat, |n| n.layout);
         match plan_keys(&plain, &layout) {
             Some(plans) => Read::Generation {
@@ -2397,10 +2038,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
     }
 
-    /// The keys of the article plans that segment `index` of `head`
-    /// names, in the order of its extents. `Err` = what became of the
-    /// record instead: its segment could not be asked for (`Failed`),
-    /// or is not stored or not the one the head names (`Unreadable`).
     async fn segment_plans(
         &self,
         head: &GenerationHead,
@@ -2414,17 +2051,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
     }
 
-    /// Makes every segment of `head` equal over there, in order and
-    /// one at a time, and then sends the head, `bytes`, to `key`. The
-    /// head is sent only if every segment is stored and is the one the
-    /// head names ([`GenerationHead::open_segment`]), and is equal
-    /// over there; whatever an earlier job did, this one looks at them
-    /// all again. A segment that is sent is counted as copied.
-    ///
-    /// `None` = a bound of the job was reached; the next job begins
-    /// again and finds the segments that were sent equal. A job sends
-    /// at least one segment whatever the time, so the record is
-    /// finished after as many jobs as it has segments at the most.
     async fn send_segmented(
         &self,
         key: &str,
@@ -2434,8 +2060,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         budget: &mut Budget<'_>,
         counts: &mut CopyCounts,
     ) -> Option<Copied> {
-        // At most `MAX_SEGMENTS`, which a job that starts at this head
-        // has room for (`HEAD_SEGMENTS`).
         let segments = head.segments.len();
         if budget.copy_limit.saturating_sub(budget.copies) < segments {
             return None;
@@ -2478,10 +2102,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Some(self.send(key, bytes).await)
     }
 
-    /// Makes the article plan at `key` equal over there, or the plan of
-    /// the same extent under the name of the other layout, when there
-    /// is none at `key` or it does not open: an extent has one plan,
-    /// whichever name it was written under.
     async fn plan(&self, key: &str) -> Plan {
         let plan = self.plan_at(key).await;
         if !matches!(plan, Plan::Absent | Plan::Unreadable) {
@@ -2496,10 +2116,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
     }
 
-    /// Whether a copy of the article plan at `key`, or of the plan of
-    /// the same extent under the name of the other layout, is over
-    /// there. Asks the store only, nothing of the safety bucket. `None`
-    /// when the store did not say.
     async fn arrived(&self, key: &str) -> Option<bool> {
         for name in std::iter::once(key.to_owned()).chain(other_plan_key(key)) {
             match self.remote.head(self.clock, &name).await {
@@ -2511,7 +2127,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Some(false)
     }
 
-    /// Makes the article plan at `key` equal over there.
     async fn plan_at(&self, key: &str) -> Plan {
         let bytes = match self.safety.get(key, None).await {
             Ok(Some(bytes)) => bytes,

@@ -1,5 +1,3 @@
-//! Console download issuance and redemption on the selected catalogue.
-
 mod service_support;
 
 use futures_util::{stream, StreamExt};
@@ -284,7 +282,6 @@ async fn only_a_presigned_get_of_an_owned_object_is_authorized() {
         .await
         .expect_error(403, "SignatureDoesNotMatch");
     for perm in [Perm::Ro, Perm::Rw] {
-        // Inject a corrupt grant to demonstrate the independent owner check.
         rig.grant(&id, &foreign, perm).await;
         let target = presign_get(
             &key,
@@ -311,8 +308,6 @@ async fn only_a_presigned_get_of_an_owned_object_is_authorized() {
     .await
     .expect_error(403, "AccessDenied");
 
-    // For these cases a corrupt rw grant on the correct owner must still
-    // fail. Include multipart, which has a separate authorization path.
     rig.grant(&id, &bucket, Perm::Rw).await;
     assert_eq!(issue(&rig, TENANT, &bucket, "key").await.answer.status, 500);
     for (method, path, query) in [
@@ -432,8 +427,6 @@ async fn admin_can_revoke_but_cannot_reassign_or_change_internal_grants() {
     let next = link(&issue(&rig, TENANT, &bucket, "key").await);
     assert!(!next.url.contains(&id));
 
-    // Simulate a catalogue restored to before revocation. The durable
-    // revocation record must win even though the key and grant are back.
     rig.bridge.catalog.create_access_key(&row).await.unwrap();
     rig.grant(&id, &bucket, Perm::Ro).await;
     Rc::get_mut(&mut rig.bridge).unwrap().cfg.maintenance = config::Maintenance::Restore;

@@ -45,8 +45,6 @@ async function env(over = {}) {
   };
 }
 
-// ---- checks.js (pure) ----
-
 test("no readings, no conditions", () => {
   assert.deepEqual(evaluate({ now: T0, providers: [], deadRows: 0, dlqLastHour: 0, errors: [] }), []);
 });
@@ -84,15 +82,11 @@ test("verify backlog, DLQ, dead rows, cooldown and export thresholds", () => {
   assert.deepEqual(keys, ["catalog-export-stale", "dlq", "outbox-dead", "provider-cooldown:p1", "verify-backlog"]);
   const cool = evaluate(snap).find((c) => c.key === "provider-cooldown:p1");
   assert.equal(cool.forMs, 15 * MIN);
-  // Thresholds come from vars.
   const quiet = evaluate(snap, { VERIFY_BACKLOG_ALERT_SECS: "86400", DLQ_ALERT_MIN: "10", EXPORT_MAX_AGE_SECS: "200000" });
   assert.deepEqual(quiet.map((c) => c.key).sort(), ["outbox-dead", "provider-cooldown:p1"]);
-  // An export never checked (no binding) raises nothing; none found does.
   assert.equal(evaluate({ ...snap, exportNewestAt: undefined }).some((c) => c.key === "catalog-export-stale"), false);
   assert.equal(evaluate({ ...snap, exportNewestAt: null }).some((c) => c.key === "catalog-export-stale"), true);
 });
-
-// ---- catalog.js ----
 
 test("catalogue readings are SELECTs only, and read the oldest due rows", async () => {
   for (const s of Object.values(SQL)) assert.match(s, /^SELECT /);
@@ -110,7 +104,6 @@ test("catalogue readings are SELECTs only, and read the oldest due rows", async 
   assert.equal(s.releaseHead, null);
   assert.equal(s.deadRows, 1);
   assert.deepEqual(s.providers, [{ id: "p1", coolingUntil: T0 + HOUR, reason: "login" }]);
-  // The head reading rides the outbox_due index.
   const { rows } = await e.db.query(`EXPLAIN ${SQL.head}`, ["post", T0]);
   assert.match(rows.map((r) => r["QUERY PLAN"]).join(" "), /Index Scan using outbox_due/);
 });
@@ -142,13 +135,11 @@ test("newest export reads only manifests of the last three days", async () => {
   const b = new FakeBucket([
     `${p}${T0 - 10 * 86_400_000}.manifest.json`,
     `${p}${T0 - 30 * HOUR}.manifest.json`,
-    `${p}${T0 - 5 * HOUR}.sql.zst.part-000`, // no manifest: incomplete
+    `${p}${T0 - 5 * HOUR}.sql.zst.part-000`,
   ]);
   assert.equal(await newestExport(b, T0), T0 - 30 * HOUR);
   assert.equal(await newestExport(new FakeBucket([]), T0), null);
 });
-
-// ---- store.js ----
 
 test("one email per key per hour, then backing off while it holds", async () => {
   const db = new FakeD1().applyDir(MIG);
@@ -216,15 +207,13 @@ test("event alerts expire after two hours without a report, never before their e
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 1, "not emailed yet: kept");
   assert.ok(await store.claimSend(db, row, T0 + 3 * HOUR));
   await store.observe(db, { key: "host:a", source: "host", title: "t", detail: "d" }, T0 + 3 * HOUR);
-  await store.claimSend(db, row, T0 + 3 * HOUR); // held: inside the hour; seen_unsent stays 1
-  await db.prepare("UPDATE alerts SET seen_unsent = 0").run(); // as if its email went out
+  await store.claimSend(db, row, T0 + 3 * HOUR);
+  await db.prepare("UPDATE alerts SET seen_unsent = 0").run();
   await store.expireEvents(db, T0 + 4 * HOUR);
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 1, "reported an hour ago");
   await store.expireEvents(db, T0 + 6 * HOUR);
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 0);
 });
-
-// ---- index.js ----
 
 test("tick: a stalled post head emails once after 30 + 30 min, then clears", async () => {
   const e = await env();
@@ -240,7 +229,6 @@ test("tick: a stalled post head emails once after 30 + 30 min, then clears", asy
   assert.equal(m.subject, "[velmora] Posting stalled");
   assert.equal(m.to, "operator@example.invalid");
   assert.equal(m.from.email, "alerts@example.invalid");
-  // The head moves: resolved, no more email.
   await e.db.query("UPDATE outbox SET stage = 'verify', next_at = next_at + 99999999 WHERE extent_id = 'x1'");
   r = await tick(e, T0 + 40 * MIN);
   assert.deepEqual(r.conditions, []);
@@ -306,7 +294,6 @@ test("failing: most of the soonest rows with 3+ attempts, held 30 min", async ()
   const c = evaluate({ ...base, attempts: { post: [3, 7, 0, 4], verify: [9, 9, 9] } });
   assert.deepEqual(c.map((x) => x.key), ["post-failing", "verify-failing"]);
   assert.equal(c[0].forMs, 30 * MIN);
-  // End to end: post rows that fail cleanly move their next_at every time.
   const e = await env();
   for (let i = 0; i < 5; i++) {
     await e.db.query(
@@ -437,8 +424,6 @@ test("scheduled routes the digest cron and pings the heartbeat", async () => {
   }
 });
 
-// ---- regressions from review ----
-
 test("an export written as one .sql object counts; split parts alone do not", async () => {
   const p = "d1/velmora-catalog/";
   assert.equal(await newestExport(new FakeBucket([`${p}${T0 - 2 * HOUR}.sql`]), T0), T0 - 2 * HOUR);
@@ -456,8 +441,6 @@ test("a verify waiting for propagation (missing-pending) is not a failing job", 
   const s = await readSnapshot(e, T0);
   assert.deepEqual(s.attempts.verify, [0, 0, 0, 4, 4]);
   assert.equal(evaluate(s).some((c) => c.key === "verify-failing"), false);
-  // With a real backlog the planner must be able to stop after the first
-  // 20 rows, rather than sort the stage. Five rows alone favor a sort.
   await e.db.query(
     `INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at)
      SELECT 'backlog-' || n, 'g', 'verify', $1::bigint + n, 0 FROM generate_series(1, 2000) n`,
@@ -500,8 +483,8 @@ test("reports email once an hour without backoff", async () => {
 test("cap notice: sent when the cap held an email, even if the count dropped before the tick", async () => {
   const e = await env({ DAILY_EMAIL_CAP: "1" });
   await ingest(req({ source: "host", key: "a", title: "a" }), e, T0);
-  await ingest(req({ source: "host", key: "b", title: "b" }), e, T0 + MIN); // held by the cap
-  await tick(e, T0 + store.DAY + 2 * MIN); // the first send has aged out of the window
+  await ingest(req({ source: "host", key: "b", title: "b" }), e, T0 + MIN);
+  await tick(e, T0 + store.DAY + 2 * MIN);
   assert.ok(e.ALERT_EMAIL.sent.some((m) => m.subject === "[velmora] Alert email cap reached"));
 });
 
@@ -534,18 +517,17 @@ test("a failed digest is sent again by a later tick, and the heartbeat fails unt
     try {
       await worker.scheduled({ cron, scheduledTime: t }, e, { waitUntil: (p) => waits.push(p) });
     } catch {
-      // the failed digest run throws
     }
     await Promise.all(waits);
   };
   try {
-    await run("30 7 * * *", T0); // first digest works
+    await run("30 7 * * *", T0);
     e.ALERT_EMAIL.fail = "E_DELIVERY_FAILED";
     await run("30 7 * * *", T0 + store.DAY);
-    await run("*/5 * * * *", T0 + store.DAY + 5 * MIN); // retried at once, fails again
+    await run("*/5 * * * *", T0 + store.DAY + 5 * MIN);
     e.ALERT_EMAIL.fail = null;
     await run("*/5 * * * *", T0 + store.DAY + 10 * MIN);
-    await run("*/5 * * * *", T0 + store.DAY + 15 * MIN); // sent: no more retries
+    await run("*/5 * * * *", T0 + store.DAY + 15 * MIN);
   } finally {
     globalThis.fetch = realFetch;
     console.error = realErr;
@@ -583,8 +565,8 @@ test("a first digest that fails is retried by the next tick", async () => {
 test("at the cap, a condition not due for its own reminder holds nothing back", async () => {
   const e = await env({ DAILY_EMAIL_CAP: "1" });
   await outbox(e.db, "d", "dead", T0);
-  await tick(e, T0); // the one email of the day
-  await tick(e, T0 + 5 * MIN); // within the key's hour: not due, not held by the cap
+  await tick(e, T0);
+  await tick(e, T0 + 5 * MIN);
   assert.equal(await store.getMeta(e.STATE, "cap_hit_at"), null);
   assert.equal(e.ALERT_EMAIL.sent.filter((m) => /cap reached/.test(m.subject)).length, 0);
 });

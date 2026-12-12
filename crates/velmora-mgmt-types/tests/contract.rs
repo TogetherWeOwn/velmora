@@ -1,7 +1,3 @@
-//! The contract against its own examples: every body parses into its
-//! type and back, every request passes its checks, and the rules the
-//! crate states hold.
-
 use std::collections::HashSet;
 
 use serde::de::DeserializeOwned;
@@ -18,7 +14,6 @@ use velmora_mgmt_types::query::{self, BucketQuery, KeyQuery, List, UsageDaysQuer
 use velmora_mgmt_types::wire::*;
 use velmora_mgmt_types::{headers, paths, Validate};
 
-/// `json` parses as `T`, and `T` serializes back to the same JSON value.
 fn round_trip<T: DeserializeOwned + Serialize>(json: &str) -> T {
     let typed: T = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}"));
     let back = serde_json::to_value(&typed).unwrap();
@@ -114,7 +109,6 @@ fn check_answer(ex: &Example) {
     }
 }
 
-/// The path of each example, built with [`paths`] and [`query`].
 fn built_path(ex: &Example) -> String {
     let list = |limit| List { after: None, limit };
     match ex.call {
@@ -170,8 +164,6 @@ fn built_path(ex: &Example) -> String {
     }
 }
 
-/// The calls of the contract that write. Every one but `presign` needs an
-/// `Idempotency-Key`; `objects` is a read.
 fn writes(call: &str) -> bool {
     matches!(
         call,
@@ -208,8 +200,6 @@ fn every_example_parses_into_its_types_and_back() {
         if let Some(a) = ex.acting {
             assert!(ids::valid_owner_ref(a));
         }
-        // The acting header is on every write but the two sign-up calls,
-        // and on the object calls.
         let acting = (writes(ex.call) && !ex.call.starts_with("Tenancy::"))
             || matches!(ex.call, "objects" | "presign");
         assert_eq!(ex.acting.is_some(), acting, "{}", ex.call);
@@ -251,14 +241,12 @@ fn the_confirmed_token_is_used_where_the_contract_says() {
                 | "delete_tenant"
                 | "restore_tenant"
                 | "delete_bucket"
-                // The example's update is a widening.
                 | "update_key"
         );
         assert_eq!(ex.token == TokenClass::Confirmed, confirmed, "{}", ex.call);
     }
 }
 
-/// A request parser, for a table of bodies.
 type Parse = fn(&[u8]) -> Result<(), Code>;
 
 #[test]
@@ -315,7 +303,6 @@ fn an_answer_takes_a_field_it_does_not_know() {
 #[test]
 fn request_checks() {
     let tc = |j: &str| parse_request::<TenantCreate>(j.as_bytes()).map(|_| ());
-    // The principal-create key `<external_ref>/<owner_ref>` fits 255.
     let longest = "w".repeat(ids::MAX_EXTERNAL_REF_BYTES);
     assert!(ids::valid_external_ref(&longest));
     assert!(!ids::valid_external_ref(&format!("{longest}w")));
@@ -331,8 +318,6 @@ fn request_checks() {
         tc(r#"{"external_ref":"ws_1","jurisdiction":"US"}"#),
         Err(Code::BadRequest)
     );
-    // An absent jurisdiction is `none`; the shape takes any label,
-    // and velmora's handler refuses a value it does not serve.
     assert_eq!(tc(r#"{"external_ref":"ws_1"}"#), Ok(()));
     let absent: TenantCreate = parse_request(br#"{"external_ref":"ws_1"}"#).unwrap();
     assert_eq!(absent.jurisdiction, None);
@@ -533,8 +518,6 @@ fn grant_lists() {
 
 #[test]
 fn the_largest_key_fits_the_stored_answer() {
-    // The answer of a key create, as a replay stores it: 64 grants with
-    // the longest names, the longest key id and name.
     let grants = (0..MAX_GRANTS)
         .map(|i| Grant {
             bucket_id: format!("b_{i:016x}"),
@@ -545,7 +528,6 @@ fn the_largest_key_fits_the_stored_answer() {
     let key = Key {
         id: "A".repeat(ids::MAX_KEY_ID_BYTES),
         kind: KeyKind::S3,
-        // The widest characters: 4 bytes each.
         name: Some("\u{10FFFF}".repeat(ids::MAX_KEY_NAME_CHARS)),
         status: KeyStatus::Active,
         grants,
@@ -563,7 +545,6 @@ fn the_largest_key_fits_the_stored_answer() {
         "{} bytes",
         bytes.len()
     );
-    // A replay names the secret as null; it is never left out.
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["secret_access_key"], Value::Null);
 }
@@ -615,7 +596,6 @@ fn the_key_update_fingerprint_leaves_out_if_seq() {
         ..a.clone()
     };
     assert_ne!(f(&narrowed), f(&a));
-    // The same list in another order is the same request.
     let two = |first: &str, second: &str| -> KeyUpdate {
         serde_json::from_str(&format!(
             r#"{{"grants":[{{"bucket_id":"{first}","access":"rw"}},{{"bucket_id":"{second}","access":"ro"}}],"if_seq":1}}"#
@@ -628,7 +608,6 @@ fn the_key_update_fingerprint_leaves_out_if_seq() {
     ))
     .unwrap();
     assert_eq!(f(&two(x, y)), f(&swapped));
-    // Ascending bucket-id order, exactly: a kept row outlives a deploy.
     assert_eq!(
         swapped.fingerprint_body(),
         format!(
@@ -749,8 +728,6 @@ fn the_code_table() {
 #[test]
 fn the_kofra_api_mapping() {
     use KofraMapping as K;
-    // Gate codes and every velmora fault are Upstream: never a client
-    // mistake, and the client must not see "unauthenticated".
     for c in [
         "bad_request",
         "grant_limits_not_served",
@@ -784,8 +761,6 @@ fn the_kofra_api_mapping() {
     assert_eq!(m("external_ref_retired"), K::TenancyGone);
     assert_eq!(m("idempotency_key_in_use"), K::IdempotencyKeyInUse);
     assert_eq!(m("cap_reached"), K::Busy);
-    // Absolute limits: a 409 of their own, never the retryable
-    // 429, and sign-up pages on each.
     assert_eq!(m("bucket_limit_reached"), K::BucketLimitReached);
     assert_eq!(m("upload_limit_reached"), K::UploadLimitReached);
     assert_eq!(m("key_limit_reached"), K::KeyLimitReached);
@@ -801,8 +776,6 @@ fn the_kofra_api_mapping() {
     for c in ["tenant_restoring", "key_moved", "service_unavailable"] {
         assert_eq!(m(c), K::Unavailable, "{c}");
     }
-    // Every "not now" carries Retry-After, and maps to a variant that has
-    // one: none of them is stored by kofra-api as a final answer.
     for c in Code::ALL.into_iter().filter(|c| c.retry_after()) {
         assert!(
             matches!(c.kofra(), K::Unavailable | K::Busy | K::IdempotencyKeyInUse),
@@ -810,7 +783,6 @@ fn the_kofra_api_mapping() {
             c.as_str()
         );
     }
-    // The sign-up port.
     assert_eq!(Code::ExternalRefRetired.tenancy(), TenancyMapping::Gone);
     assert_eq!(
         Code::IdempotencyKeyReused.tenancy(),
@@ -824,7 +796,6 @@ fn the_kofra_api_mapping() {
     ] {
         assert_eq!(c.tenancy(), TenancyMapping::Retry, "{}", c.as_str());
     }
-    // A kofra-api or deploy fault at sign-up pages: it must not retry in silence.
     for c in Code::ALL.into_iter().filter(|c| c.kofra() == K::Upstream) {
         assert_eq!(c.tenancy(), TenancyMapping::RetryAndPage, "{}", c.as_str());
     }
@@ -919,7 +890,6 @@ fn id_and_header_forms() {
 
 #[test]
 fn positions_of_the_lists() {
-    // Each list's position round-trips through a query string.
     let positions = [
         NamePosition {
             name: "photos".into(),
@@ -948,7 +918,6 @@ fn positions_of_the_lists() {
     assert_eq!(query::LIMITS, 1..=1000);
 }
 
-/// Every code, exactly as the contract's table gives it.
 #[test]
 fn the_code_table_literally() {
     use KofraMapping as K;
@@ -1200,7 +1169,6 @@ fn the_code_table_literally() {
         assert_eq!(c.body().kofra(), kofra, "{name}");
         assert_eq!(c.body().tenancy(), tenancy, "{name}");
     }
-    // A code this crate does not know.
     let unknown = ErrorBody {
         code: "rate_limited".into(),
     };

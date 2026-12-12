@@ -1,5 +1,3 @@
-//! Disposable PostgreSQL schemas for native tests only.
-
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +16,6 @@ use crate::types::{BridgeError, Result};
 
 use super::ARM_USAGE;
 
-/// Every shipped PostgreSQL stage, in order. The fresh-test seed runs
-/// between the first two, as `pg-migrate.sh` does. A test checks that this
-/// list matches the stage files.
 pub(crate) const STAGES: &[(&str, &str)] = &[
     (
         "0001_baseline_pre.sql",
@@ -97,7 +92,6 @@ pub(crate) const STAGES: &[(&str, &str)] = &[
 ];
 const SEED: &str = "INSERT INTO usage_global(id) VALUES (1),(2)";
 
-/// The stages through `last` (a `NNNN` version), with the fresh seed.
 fn schema_script(last: &str) -> Result<String> {
     if !STAGES.iter().any(|(name, _)| name.starts_with(last)) || last.len() != 4 {
         return Err(BridgeError::Sql(format!(
@@ -129,15 +123,10 @@ static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 pub const URL_VAR: &str = "VELMORA_TEST_PG_URL";
 
-/// `VELMORA_TEST_PG_WRITE_TX=pipeline` runs the suite on the one-Sync-per-
-/// statement transport; unset or `single-sync` on the default transport.
 pub const WRITE_TX_VAR: &str = "VELMORA_TEST_PG_WRITE_TX";
 
-/// Run the transport comparison on every catalogue write (see
-/// [`TestPostgres::differential`]).
 pub const DIFFERENTIAL_VAR: &str = "VELMORA_TEST_PG_DIFFERENTIAL";
 
-/// The write transport selected by the test environment.
 pub fn write_tx() -> WriteTx {
     let value = std::env::var(WRITE_TX_VAR).ok();
     WriteTx::parse(value.as_deref()).unwrap_or_else(|e| panic!("{WRITE_TX_VAR}: {e}"))
@@ -180,7 +169,6 @@ fn prepare_config(config: &Config) -> Result<Config> {
 
 pub(crate) async fn connect(config: &Config) -> Result<(Client, JoinHandle<()>)> {
     let config = prepare_config(config)?;
-    // Every connection the server accepts costs it one transaction (login).
     SESSION_CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if config.get_ssl_mode() == SslMode::Disable {
         let (client, connection) = config
@@ -210,8 +198,6 @@ pub(crate) async fn connect(config: &Config) -> Result<(Client, JoinHandle<()>)>
     }
 }
 
-// Bound cached sessions, not concurrent operations: if every session is
-// leased, connect as before rather than serializing tests through the pool.
 const MAX_IDLE_SESSIONS: usize = 4;
 
 // Unlike DISCARD ALL, this preserves the driver's internal type-lookup
@@ -219,20 +205,14 @@ const MAX_IDLE_SESSIONS: usize = 4;
 const RESET_SESSION: &str = "CLOSE ALL; RESET ALL; UNLISTEN *; \
     SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES";
 
-// Session resets that reached the server. Each is one transaction of the
-// test pool only (production sessions come from Hyperdrive), so the bench
-// adds them to its native count when it checks it against the server's.
 static SESSION_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static SESSION_CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Connections the test kit has opened so far in this process (each costs
-/// the server one login transaction; production logins belong to Hyperdrive).
 pub fn session_connects() -> u64 {
     SESSION_CONNECTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Test-pool session resets completed so far in this process.
 pub fn session_resets() -> u64 {
     SESSION_RESETS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -256,8 +236,6 @@ struct PendingSession {
 struct SessionPool(Mutex<Vec<PendingSession>>);
 
 impl SessionPool {
-    /// Finish every reset this runtime started and close those sessions, so
-    /// none is cut off half-sent when the runtime ends.
     async fn settle(&self, runtime: Id) {
         while let Some(mut pending) = self.take_pending(runtime) {
             let _ = (&mut pending.reset.0).await;
@@ -275,8 +253,6 @@ impl SessionPool {
 
     async fn checkout(&self, config: &Config, runtime: Id) -> Result<Session> {
         while let Some(mut pending) = self.take_pending(runtime) {
-            // A failed reset is never reused. If checkout is cancelled while
-            // waiting, dropping the reset task also retires its driver.
             if let Ok(Some(session)) = (&mut pending.reset.0).await {
                 if !session.0.is_closed() {
                     return Ok(session);
@@ -290,8 +266,6 @@ impl SessionPool {
     fn checkin(&self, runtime: Id, session: Session) {
         let mut pending = self.0.lock().unwrap();
         if pending.len() < MAX_IDLE_SESSIONS {
-            // Start reset now, even if no later operation checks out this
-            // session. Do not delay the caller of an already confirmed write.
             let reset = tokio::spawn(async move {
                 let reset = session.0.batch_execute(RESET_SESSION).await;
                 SESSION_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -347,15 +321,10 @@ impl TestPostgres {
         Self::through(last, armed, _record, write_tx())
     }
 
-    /// A schema with the stages through `last` only, to compare a
-    /// superseded stage's behaviour with the shipped one.
     pub fn through_stage(last: &str, armed: bool) -> Result<Self> {
         Self::through(last, armed, false, write_tx())
     }
 
-    /// A schema whose catalogue writes use the one-Sync-per-statement
-    /// transport, for tests of the pooled session's driver state (type
-    /// lookups) that the single-Sync transport never creates.
     pub fn with_typed_writes() -> Result<Self> {
         let last = &STAGES[STAGES.len() - 1].0[..4];
         Self::through(last, true, false, WriteTx::Pipeline)
@@ -363,8 +332,6 @@ impl TestPostgres {
 
     fn through(last: &str, armed: bool, _record: bool, catalog_write_tx: WriteTx) -> Result<Self> {
         let script = schema_script(last)?;
-        // Read the switch before the schema exists, so an invalid value
-        // cannot leave a schema without an owner to drop it.
         let fixture_write_tx = write_tx();
         let url = std::env::var(URL_VAR)
             .map_err(|_| BridgeError::Sql(format!("pg testkit: {URL_VAR} must be UTF-8")))?;
@@ -416,7 +383,6 @@ impl TestPostgres {
         let setup_schema = schema.clone();
         management(move || async move {
             let (client, _) = connect(&setup_config).await?;
-            // One transaction: if setup fails, no partially migrated schema survives.
             let arm = if armed { ARM_USAGE } else { "" };
             client.batch_execute(&format!(
                 "BEGIN; CREATE SCHEMA {setup_schema}; SET LOCAL search_path = {setup_schema}, pg_temp; \
@@ -438,10 +404,6 @@ impl TestPostgres {
         self.lock_key
     }
 
-    /// Run one write transaction on each transport against the current
-    /// catalogue state, rolling both back: (pipelined, single Sync). The
-    /// second is `None` when the transaction is over the single-Sync size
-    /// bound and so ran one Sync per statement too: nothing was compared.
     pub async fn compare_transports(
         &self,
         stmts: &[(&str, Vec<SqlValue>)],
@@ -460,10 +422,6 @@ impl TestPostgres {
         (pipelined, compared.then_some(single_sync))
     }
 
-    /// With `VELMORA_TEST_PG_DIFFERENTIAL=1`, every catalogue write of the
-    /// suite first runs rolled back on both transports, with its own
-    /// values and again with NULL in every position, and the results must
-    /// be equal. Statement text, never values, goes into a failure.
     pub(super) async fn differential(&self, stmts: &[(&str, Vec<SqlValue>)], collect_rows: bool) {
         if std::env::var_os(DIFFERENTIAL_VAR).is_none() {
             return;
@@ -474,7 +432,6 @@ impl TestPostgres {
             .collect();
         for (variant, stmts) in [("values", stmts), ("nulls", &nulls[..])] {
             let (typed, message) = self.compare_transports(stmts, collect_rows).await;
-            // Over the size bound both sides ran one Sync per statement.
             let Some(message) = message else { continue };
             let same = match (&typed, &message) {
                 (Ok(a), Ok(b)) => a == b,
@@ -501,8 +458,6 @@ impl TestPostgres {
         }
     }
 
-    /// Open a session for typed PREPARE and fixture setup. The connection is
-    /// closed when the current test runtime shuts down or the client is dropped.
     pub async fn client(&self) -> Result<Client> {
         connect(&self.connector.config)
             .await
@@ -528,7 +483,6 @@ impl TestPostgres {
         })
     }
 
-    /// Finish the session resets started on the current runtime.
     pub(super) async fn settle(&self) {
         self.catalog_pool.settle(Handle::current().id()).await;
     }
@@ -656,7 +610,6 @@ mod tests {
         if server_ssl != "off" {
             return;
         }
-        // Preserve the test endpoint, but restore the mode of a config with no sslmode.
         config.ssl_mode(Config::new().get_ssl_mode());
         assert!(
             connect(&config).await.is_err(),

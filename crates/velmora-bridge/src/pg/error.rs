@@ -25,10 +25,6 @@ pub(super) fn before_catalogue(error: tokio_postgres::Error) -> BridgeError {
 /// `statement failed`, not a refusal.
 pub(super) const SINGLE_SYNC_58000_BEFORE_FORWARD: bool = false;
 
-/// SQLSTATEs a catalogue or prelude statement itself raises, by the C1
-/// classification table. Any other code inside a single-Sync transaction
-/// (a connection class, an internal error, a proxy's code) is `statement
-/// failed`, whatever `classify` would say.
 pub(super) fn server_statement_code(code: &str) -> bool {
     code.starts_with("23")
         || code.starts_with("22")

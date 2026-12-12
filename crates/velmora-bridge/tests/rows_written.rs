@@ -1,16 +1,8 @@
-//! The rig's "rows written" meter against D1's own counter.
-//!
 //! `MEASURED` is a statement list run, in this order, through a D1 binding
 //! of the local Workers runtime over this schema; the figure beside each
 //! statement is the `meta.rows_written` D1 returned for it (`None`: D1
 //! refused the statement). The meter must give the same figure for every
 //! statement, so what the rig reports per extent is what D1 bills.
-//!
-//! The list covers what the catalogue does: inserts into tables with one,
-//! two and three indexes, partial indexes a row enters and leaves, an
-//! assignment that keeps the value, trigger writes, `WITHOUT ROWID`
-//! tables, `REPLACE` over an existing row, upserts, deletes, statements
-//! that change nothing and a statement a trigger refuses.
 
 use velmora_bridge::ports::Sql;
 use velmora_bridge::testkit::{RusqliteSql, NEXT_DROP_SUPERSEDED_INDEXES};
@@ -93,7 +85,6 @@ const MEASURED: &[(&str, Option<u64>)] = &[
         Some(3),
     ),
     (
-        // The row and entries in `extents_evictable` and `extents_scrub_pending`.
         r#"UPDATE extents SET safety_state='released', released_at=2, hot_safety_bytes=cipher_size, last_read_at=COALESCE(last_read_at, created_at), evict_seq=evict_seq+1 WHERE id='x_c'"#,
         Some(3),
     ),
@@ -184,12 +175,10 @@ const MEASURED: &[(&str, Option<u64>)] = &[
         r#"INSERT INTO outbox(extent_id,generation_id,stage,next_at,updated_at) VALUES ('x_c','g_c','post',1,1)"#,
         Some(3),
     ),
-    // A claim of a row with attempts left: no entry in `outbox_exhausted`.
     (
         r#"UPDATE outbox SET attempts = attempts + 1, lease_token = lease_token + 1, lease_owner='a', lease_until=5 WHERE extent_id='x_c'"#,
         Some(1),
     ),
-    // The row runs out of attempts and enters the index.
     (
         r#"UPDATE outbox SET attempts = 51 WHERE extent_id='x_c'"#,
         Some(2),
@@ -202,7 +191,6 @@ const MEASURED: &[(&str, Option<u64>)] = &[
         r#"UPDATE outbox SET lease_owner=NULL, lease_until=NULL WHERE extent_id='x_c'"#,
         Some(1),
     ),
-    // The bury: the row and its `outbox_due` entry, as before the index.
     (
         r#"UPDATE outbox INDEXED BY outbox_exhausted SET stage = 'dead', updated_at = 9 WHERE attempts > 50 AND stage IN ('post', 'verify', 'release') AND attempts > 50 AND (lease_until IS NULL OR lease_until < 9)"#,
         Some(2),
@@ -238,8 +226,6 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-/// Runs `MEASURED` on `db` and checks each D1 observation, adjusted for
-/// the fixture's indexes.
 fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u64) {
     db.meter_writes().expect("meter");
     let mut wrong = Vec::new();
@@ -250,12 +236,6 @@ fn assert_meter_matches(db: &RusqliteSql, mut figure: impl FnMut(&str, u64) -> u
         let metered = db.writes().since(&before).billed();
         match (measured, ran) {
             (Some(d1), Ok(_)) => {
-                // Local stages 0008 and 0009 add one index entry per insert
-                // into these tables; the frozen D1 observations stay unchanged.
-                // Local stage 0016 adds two to the insert of a live
-                // generation: the partial indexes `generations_versions`
-                // and, while it is a null version (`versioned` 0),
-                // `generations_null_versions`.
                 let extra = u64::from(
                     [
                         "INSERT INTO buckets(",
@@ -302,13 +282,8 @@ fn the_meter_matches_d1_statement_by_statement() {
     assert_meter_matches(&db, |_, measured| measured);
 }
 
-/// The same list on the schema of the next release, where the indexes
-/// `extents_safety` replaced are gone: an extent costs two entries less
-/// at its insert than before this release's migration (three less than
-/// with it), and an adopted part one less.
 #[test]
 fn the_meter_matches_d1_after_the_index_drops() {
-    // Without usage counters, as above.
     let db = RusqliteSql::with_schema_unarmed().expect("schema");
     db.apply(NEXT_DROP_SUPERSEDED_INDEXES)
         .expect("the index drops apply");
@@ -412,9 +387,6 @@ fn a_rolled_back_batch_is_not_metered() {
     assert_eq!(report.writing_statements, 2);
 }
 
-/// A statement with RETURNING that fails after it wrote a row is undone
-/// as a whole: it is not metered, and what it left behind is not put on
-/// the next statement.
 #[test]
 fn a_failed_query_is_not_metered() {
     let db = RusqliteSql::with_schema().expect("schema");
@@ -427,7 +399,6 @@ fn a_failed_query_is_not_metered() {
     assert_eq!(db.writes().billed(), 0, "nothing was written");
     block_on(db.exec("INSERT INTO meta(k, v) VALUES ('b', 1)", &[])).expect("exec");
     assert_eq!(db.writes().billed(), 1, "one row");
-    // The same before a batch.
     let failed = block_on(db.query(
         "INSERT INTO meta(k, v) VALUES ('c', 1), ('c', 2) RETURNING k",
         &[],

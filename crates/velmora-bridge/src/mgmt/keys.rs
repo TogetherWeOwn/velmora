@@ -1,66 +1,7 @@
-//! `/v1/tenants/{t}/keys`: a tenant's S3 keys.
-//!
-//! | Call | Answer |
-//! |---|---|
-//! | `GET …/keys?kind=&after=&limit=` | `200`, a page in (`created_at_ms`, id) order; never a revoked key or a secret |
-//! | `GET …/keys/{k}` | `200` the key, never its secret, `revoked` once revoked; `404 key_not_found` for any key of another tenant |
-//! | `POST …/keys` | `201` the key and its secret, once; a replay `201` with `secret_access_key: null` |
-//! | `PATCH …/keys/{k}` | `200` the key: a rename, a grant list, or both |
-//! | `DELETE …/keys/{k}` | `204`, first or repeat |
-//!
-//! **Create** is a capped opening call (`crate::idem`, case 1). The plane
-//! checks the body, the scope (`keys:write_rw`, confirmed, when any grant
-//! is `rw`), then the stored answer of the `Idempotency-Key`, then that
-//! every granted bucket is the tenant's (`404 bucket_not_found`
-//! otherwise, the answer for a missing bucket) and that the tenant has
-//! fewer than [`MAX_ACTIVE_KEYS`] keys (`409 key_limit_reached`). It
-//! mints the key (`service::admin::mint_key`, the one minting path) and
-//! writes, in one batch, the idempotency row, the key row, its name and
-//! revision, each grant by the owner-checked grant write, a guard on the
-//! number of grants and a guard on the tenant's number of keys
-//! ([`SqlCatalog::mgmt_key_create_once`]). The secret is in the answer
-//! of the call that applied, and nowhere else: the stored answer has
-//! `secret_access_key: null`, the key row holds it wrapped under the KEK,
-//! and no log line, error or `Debug` carries it. An applied create asks
-//! for the bounded sweep of expired idempotency rows after the answer
-//! (`schedule_idem_sweep`, which the Worker runs under `waitUntil`).
-//!
-//! **The key cap** counts every key of the tenant that is not revoked,
-//! active or disabled, keys moved in by `/_admin/tenants/<t>/assign`
-//! too. The batch's guard counts again after its own insert, so
-//! concurrent creates never pass 20: on PostgreSQL each write batch
-//! holds the W1 lock and the guard reads every batch committed before.
-//!
-//! **Update** follows the contract's order (`wire::KeyUpdate`): the stored
-//! answer of the same request; the key already as asked (`200`, nothing
-//! written); another request under the key (`422`); `if_seq` not the
-//! key's revision (`409 key_changed`); then the change. A change that is
-//! not a narrowing of the current grants (a bucket added, or `ro` to
-//! `rw`) is a widening: `principals:write`, the confirmed token, and a
-//! capped opening call with a stored answer. A rename or a narrowing is a
-//! closing call on the standard token and keeps no row.
-//!
 //! **Not durable across a restore** (an M1 known limit): a narrowing or a
 //! rename is a catalogue change only. A catalogue restored to a point
 //! before it has the old grants and name again; the operator re-applies
 //! them from `kofra-api`'s audit log (`workers/s3-bridge/ops/README.md`).
-//! A revoke is durable: its record comes first.
-//!
-//! **Revoke** stores the recovery record `m/rk/<id>` first
-//! (`service::admin::record_revocation`), then deletes the key's grants
-//! and its row and marks it revoked under the tenant, in one batch
-//! guarded on the key being the tenant's. The next request with the key,
-//! signed or presigned, finds no key. A repeat answers `204`; a key of
-//! another tenant, revoked or not, answers `404 key_not_found`.
-//!
-//! **The internal key** (id prefix `AIVL`, velmora's own signing key of
-//! the tenant, not minted yet) is never listed or counted against the cap; a read,
-//! update or revoke of it answers `403 internal_key_refused` and writes
-//! nothing.
-//!
-//! **Not served in M1:** disabling and enabling a key (the contract has
-//! no such field); a key of kind `app_password` is never created here,
-//! only shown when it exists.
 
 use velmora_mgmt_types::{
     idem::{fingerprint, key_hash},
@@ -172,7 +113,6 @@ fn not_now(code: Code) -> Answer {
     }
 }
 
-/// The grant list of a request, by bucket id (a list holds a bucket once).
 fn grant_list(grants: &[wire::GrantIn]) -> Vec<(String, Perm)> {
     let mut list: Vec<(String, Perm)> = grants
         .iter()
@@ -182,9 +122,6 @@ fn grant_list(grants: &[wire::GrantIn]) -> Vec<(String, Perm)> {
     list
 }
 
-/// The grants of `list` with their bucket names, when every bucket is the
-/// tenant's; `None` when one is not (missing, or another tenant's: the
-/// same answer).
 async fn owned_grants<S: Sql>(
     catalog: &SqlCatalog<S>,
     tenant: &str,
@@ -210,8 +147,6 @@ async fn owned_grants<S: Sql>(
     ))
 }
 
-/// The idempotency scope and fingerprint of an admitted write. The
-/// fingerprint takes `body` (for a key update, its fingerprint body).
 fn idem(admitted: &Admitted, tenant: &str, body: &[u8]) -> Result<(IdemScope, [u8; 32]), Code> {
     let key = admitted
         .idempotency_key
@@ -228,7 +163,6 @@ fn idem(admitted: &Admitted, tenant: &str, body: &[u8]) -> Result<(IdemScope, [u
     Ok((scope, fp))
 }
 
-/// Serves a key call of an admitted request for its (active) tenant.
 pub(super) async fn serve<S: Sql, B: BlobStore, K: Kek>(
     plane: &Plane<'_, SqlCatalog<S>, B>,
     admitted: &Admitted,
@@ -258,9 +192,6 @@ pub(super) async fn serve<S: Sql, B: BlobStore, K: Kek>(
     }
 }
 
-/// The live key `akid` of `t`. The tenant's internal key answers `403
-/// internal_key_refused`: no call of this plane reads, changes or revokes
-/// it. A key of another tenant, or of none, is `None` ("not found").
 async fn live<S: Sql>(
     catalog: &SqlCatalog<S>,
     t: &str,
@@ -322,7 +253,6 @@ fn with_secret(stored: &str, secret: &[u8]) -> Result<Vec<u8>, Code> {
     let (Some((at, _)), None) = (found.next(), found.next()) else {
         return Err(Code::InternalError);
     };
-    // A minted secret is ASCII letters and digits: nothing to escape.
     if !secret.iter().all(u8::is_ascii_alphanumeric) {
         return Err(Code::InternalError);
     }
@@ -358,8 +288,6 @@ async fn create<S: Sql, K: Kek>(
     let list = grant_list(&input.grants);
     let grants = match create_checks(catalog, t, &list).await? {
         Ok(grants) => grants,
-        // An identical request may have applied since the admit (and
-        // reached the cap itself): its answer wins over the refusal.
         Err(code) => {
             return match store(admit(catalog, &scope, &fp).await)? {
                 Admit::Replay(answer) => Ok(stored(&answer)),
@@ -415,8 +343,6 @@ async fn create<S: Sql, K: Kek>(
         OnceOutcome::Replay(answer) => Ok(stored(&answer)),
         OnceOutcome::Reused => Err(Code::IdempotencyKeyReused),
         OnceOutcome::Closed => Ok(Answer::unavailable(CLOSED_RETRY_AFTER_SECS)),
-        // A guard failed: the cap was reached, or a bucket moved away,
-        // since the checks above. Nothing was written.
         OnceOutcome::Refused => match create_checks(catalog, t, &list).await? {
             Err(code) => Err(code),
             Ok(_) => Err(Code::ServiceUnavailable),
@@ -424,10 +350,6 @@ async fn create<S: Sql, K: Kek>(
     }
 }
 
-/// The refusals of a key create, before anything is written: a granted
-/// bucket that is not the tenant's (`404 bucket_not_found`, as for one
-/// that does not exist), then the key cap (`409 key_limit_reached`).
-/// `Ok(Ok(grants))` with the bucket names when the create may go ahead.
 async fn create_checks<S: Sql>(
     catalog: &SqlCatalog<S>,
     t: &str,
@@ -442,8 +364,6 @@ async fn create_checks<S: Sql>(
     Ok(Ok(grants))
 }
 
-/// Whether `new` gives no more than `current`: every bucket of it is in
-/// `current`, with the same access or `ro` where `current` has `rw`.
 fn narrows(new: &[(String, Perm)], current: &[MgmtGrant]) -> bool {
     new.iter().all(|(id, perm)| {
         current
@@ -462,7 +382,6 @@ async fn update<S: Sql>(
     let input: wire::KeyUpdate = parse_request(&admitted.body)?;
     let current = live(catalog, t, akid).await?.ok_or(Code::KeyNotFound)?;
     let (scope, fp) = idem(admitted, t, &input.fingerprint_body())?;
-    // (1) The same request, applied: its stored answer.
     let row = store(catalog.idem_find(&scope).await)?;
     if let Some(row) = &row {
         if row.fingerprint == fp {
@@ -475,21 +394,17 @@ async fn update<S: Sql>(
         .iter()
         .map(|g| (g.bucket_id.clone(), g.perm))
         .collect();
-    // (2) The key already as asked: its state, and nothing is written.
     let same_name = input.name.is_none() || input.name == current.name;
     let same_grants = list.as_ref().is_none_or(|l| *l == current_list);
     if same_name && same_grants {
         return json(200, &key_answer(&current)?);
     }
-    // (3) Another request under this key.
     if row.is_some() {
         return Err(Code::IdempotencyKeyReused);
     }
-    // (4) A revision the caller did not read.
     if input.if_seq != current.seq {
         return Err(Code::KeyChanged);
     }
-    // (5) The change.
     let widening = list.as_ref().is_some_and(|l| !narrows(l, &current.grants));
     if widening && !allows(admitted.class, Scope::PrincipalsWrite) {
         return Err(Code::InsufficientScope);
@@ -528,7 +443,6 @@ async fn update<S: Sql>(
         None
     };
     match store(catalog.mgmt_key_update(&change, once.as_ref()).await)? {
-        // A widening answers its stored bytes, as its replay will.
         OnceOutcome::Applied => match &once {
             Some(once) => {
                 schedule_idem_sweep(SWEEP_LIMIT);
@@ -539,13 +453,10 @@ async fn update<S: Sql>(
         OnceOutcome::Replay(answer) => Ok(stored(&answer)),
         OnceOutcome::Reused => Err(Code::IdempotencyKeyReused),
         OnceOutcome::Closed => Ok(Answer::unavailable(CLOSED_RETRY_AFTER_SECS)),
-        // A guard failed: nothing was written. Say why, from a re-read.
         OnceOutcome::Refused => {
             let Some(now) = store(catalog.mgmt_key(t, akid).await)? else {
                 return Err(Code::KeyNotFound);
             };
-            // A newer revision, or grants changed outside this plane
-            // (`/_admin`) since they were read: the caller re-reads.
             let now_list: Vec<(String, Perm)> = now
                 .grants
                 .iter()
@@ -587,7 +498,6 @@ async fn revoke<S: Sql, B: BlobStore, K: Kek>(
     }
     match store(catalog.mgmt_key_revoke(t, akid, now).await)? {
         Guard::Applied(()) => Ok(no_content()),
-        // Revoked by a call that ran beside this one, or moved away.
         Guard::Lost => revoked().await,
     }
 }
@@ -604,7 +514,6 @@ mod tests {
             with,
             br#"{"id":"AKVLX","secret_access_key":"Abc123","seq":1}"#.to_vec()
         );
-        // No field, or two, or a secret that would need escaping.
         for stored in [
             r#"{"id":"x"}"#,
             r#"{"a":{"secret_access_key":null},"secret_access_key":null}"#,
@@ -615,7 +524,6 @@ mod tests {
             with_secret(r#"{"secret_access_key":null}"#, b"a\"b"),
             Err(Code::InternalError)
         );
-        // A name that spells the field is escaped, so it is no match.
         let name = serde_json::to_string(&serde_json::json!({
             "name": "\"secret_access_key\":null",
             "secret_access_key": null,

@@ -37,7 +37,6 @@ export function observeConsole(binding, ctx) {
         });
         if (!data) return;
         const body = JSON.stringify(data);
-        // All schema strings are ASCII.
         if (body.length > maxConsoleBytes) return;
         ctx.waitUntil(Promise.resolve().then(async () => {
           await binding.fetch(new Request(relayUrl, {
@@ -47,7 +46,6 @@ export function observeConsole(binding, ctx) {
           }));
         }).catch(() => {}));
       } catch {
-        // Telemetry must not change the response, even if scheduling fails.
       }
     },
   };

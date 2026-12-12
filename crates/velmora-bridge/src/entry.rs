@@ -45,34 +45,25 @@
 /// Set by the named WebDAV entrypoint, deleted by the default one.
 pub const ENTRY_HEADER: &str = "x-velmora-entry";
 
-/// The value of [`ENTRY_HEADER`] that names the WebDAV entry point.
 pub const WEBDAV: &str = "webdav";
 
-/// The value of [`ENTRY_HEADER`] that names the management entry point.
 pub const MGMT: &str = "mgmt";
 
-/// Id prefix of an S3 key minted by the admin API.
 pub const S3_KEY_PREFIX: &str = "AKVL";
 
-/// Id prefix of an app password: a key pair for the WebDAV entry point.
 pub const APP_PASSWORD_PREFIX: &str = "APVL";
 
-/// Id prefix reserved for a tenant's internal key, which velmora alone
-/// holds to sign presigned URLs. Tenant key routes do not list, count,
-/// read, change or revoke these keys.
 pub const INTERNAL_KEY_PREFIX: &str = "AIVL";
 
 pub(crate) fn is_internal_key(access_key_id: &str) -> bool {
     access_key_id.starts_with(INTERNAL_KEY_PREFIX)
 }
 
-/// Longest validity of an internal key's presigned download URL.
 pub(crate) const INTERNAL_PRESIGN_MAX_S: u32 = 900;
 
 #[cfg(feature = "tenancy-catalogue")]
 const _: () = assert!(INTERNAL_PRESIGN_MAX_S == velmora_mgmt_types::wire::MAX_PRESIGN_EXPIRES_S);
 
-/// What a credential is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
     S3,
@@ -80,7 +71,6 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
-    /// The kind of the key with this id.
     pub fn of(access_key_id: &str) -> KeyKind {
         if access_key_id.starts_with(APP_PASSWORD_PREFIX) {
             KeyKind::AppPassword
@@ -89,7 +79,6 @@ impl KeyKind {
         }
     }
 
-    /// The prefix the admin API mints ids of this kind with.
     pub fn prefix(self) -> &'static str {
         match self {
             KeyKind::S3 => S3_KEY_PREFIX,
@@ -113,27 +102,14 @@ impl KeyKind {
     }
 }
 
-/// The entry point a request came in by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// The public S3 endpoint (and anything that is not provably WebDAV).
     S3,
-    /// The named entrypoint the WebDAV gateway is bound to.
     WebDav,
-    /// The named entrypoint of the management plane (`MgmtEntry`). Served
-    /// by `crate::mgmt` alone; admits no access key.
     Mgmt,
-    /// A request whose marker contradicts itself or its other headers
-    /// (a marker beside an edge header, two markers, another value). No
-    /// honest request looks like this: the default entrypoint deletes the
-    /// marker and `DavEntry` sets exactly one. It admits no key, so a
-    /// request that is neither provably S3 nor provably WebDAV is refused
-    /// rather than guessed.
     Refused,
 }
 
-/// A header the edge adds to every request from the Internet. The same
-/// list as the one dropped before signature verification.
 pub fn edge_header(name: &str) -> bool {
     name.starts_with("cf-")
         || name.starts_with("x-forwarded-")
@@ -155,19 +131,10 @@ pub fn dropped_header(name: &str) -> bool {
     edge_header(name) || name == ENTRY_HEADER
 }
 
-/// What the Worker does with a request, by its entry point: one of
-/// three outcomes, and a refusal is terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispatch {
-    /// The S3 handler: no marker (S3), or the WebDAV marker.
     S3,
-    /// The management plane (`crate::mgmt`), never the S3 handler.
     Mgmt,
-    /// [`Entry::Refused`]: answered at once with [`refused_response`],
-    /// never handed to the S3 handler or the management plane. Without
-    /// this, an anonymous call (a public bucket's object) would still be
-    /// served to a request that is neither provably S3 nor provably one
-    /// of the named entry points.
     Refused,
 }
 
@@ -181,18 +148,11 @@ impl Dispatch {
     }
 }
 
-/// The answer to a [`Dispatch::Refused`] request: `400 InvalidRequest`,
-/// naming nothing of the request ([`crate::ingress::IngressError::EntryRefused`]).
 pub fn refused_response() -> crate::types::S3Response {
     crate::ingress::IngressError::EntryRefused.response()
 }
 
 impl Entry {
-    /// The entry point of a request with these headers: S3 when there is
-    /// no [`ENTRY_HEADER`]; WebDAV or the management plane only when
-    /// exactly one says so and nothing says the request came from the
-    /// edge; [`Entry::Refused`] for any other request that carries the
-    /// marker.
     pub fn of(headers: &[(String, String)]) -> Entry {
         let mut marks = headers.iter().filter(|(name, _)| name == ENTRY_HEADER);
         match (marks.next(), marks.next()) {
@@ -203,7 +163,6 @@ impl Entry {
         }
     }
 
-    /// Whether this entry point accepts the key with this id.
     pub fn admits(self, access_key_id: &str) -> bool {
         matches!(
             (self, KeyKind::of(access_key_id)),
@@ -227,7 +186,6 @@ mod tests {
     fn kind_comes_from_the_id() {
         assert_eq!(KeyKind::of("AKVLABCDEFGH12345678"), KeyKind::S3);
         assert_eq!(KeyKind::of("APVLABCDEFGH12345678"), KeyKind::AppPassword);
-        // Ids from before app passwords, and test ids, are S3 keys.
         assert_eq!(KeyKind::of("AKIDTESTKEY000000001"), KeyKind::S3);
         assert_eq!(KeyKind::of("apvlLOWERCASE"), KeyKind::S3);
         assert_eq!(KeyKind::of(""), KeyKind::S3);
@@ -245,9 +203,6 @@ mod tests {
             Entry::of(&h(&[("host", "s3.test"), (ENTRY_HEADER, WEBDAV)])),
             Entry::WebDav
         );
-        // Any edge header: the marker is forged, the wrapper is missing, or
-        // a caller of `DavEntry` passed edge headers on. Refused, not S3:
-        // an S3 key must not get in through the WebDAV entrypoint either.
         for edge in [
             "cf-connecting-ip",
             "cf-ray",
@@ -262,7 +217,6 @@ mod tests {
                 "{edge}"
             );
         }
-        // Another value, a value with other case or spaces, or two markers.
         for value in ["WebDAV", " webdav", "webdav ", "s3", ""] {
             assert_eq!(Entry::of(&h(&[(ENTRY_HEADER, value)])), Entry::Refused);
         }
@@ -270,7 +224,6 @@ mod tests {
             Entry::of(&h(&[(ENTRY_HEADER, WEBDAV), (ENTRY_HEADER, WEBDAV)])),
             Entry::Refused
         );
-        // Names arrive in lower case; another case is no marker.
         assert_eq!(Entry::of(&h(&[("X-Velmora-Entry", WEBDAV)])), Entry::S3);
     }
 
@@ -335,9 +288,6 @@ mod tests {
         assert_eq!(refused_response().status, 400);
     }
 
-    /// The Worker answers a refused request at once, through the request
-    /// log like any early refusal: `Dispatch::Refused` takes the place of
-    /// the request's conversion, so it never reaches a router.
     #[test]
     fn the_worker_answers_a_refused_entry_at_once() {
         let lib = include_str!("../../../workers/s3-bridge/src/lib.rs");
@@ -347,9 +297,6 @@ mod tests {
         ));
         assert!(lib.contains("Dispatch::S3 => http::to_s3_request(req),"));
         assert!(!lib.contains("Dispatch::Refused => {}"));
-        // The conversion arm is the only place a refused entry is handled,
-        // and no answer of its own is built: an early return, logged or
-        // not, would bypass the request log.
         assert_eq!(lib.matches("Dispatch::Refused").count(), 1);
         assert_eq!(lib.matches("refused_response()").count(), 0);
     }
@@ -374,9 +321,6 @@ mod tests {
         }
     }
 
-    /// The Worker's main module is the wrapper (a revert to the generated
-    /// shim would drop the marker deletion and `DavEntry`), and its marker
-    /// module sets and deletes the same header with the same value.
     #[test]
     fn the_entry_module_agrees() {
         let wrangler = include_str!("../../../workers/s3-bridge/wrangler.toml");

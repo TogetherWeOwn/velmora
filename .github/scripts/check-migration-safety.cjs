@@ -23,7 +23,6 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
-/** Splits SQL into statements, dropping comments, and notes `-- rollback-safe:` markers. */
 function parseStatements(sql) {
   const statements = [];
   let text = "";
@@ -66,17 +65,13 @@ function parseStatements(sql) {
 
 const IDENT = String.raw`("[^"]+"|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[\w$.]+)`;
 
-/** The last dotted segment of an identifier, without quoting. */
 function bare(identifier) {
   const unquoted = identifier.replace(/^["`[]|["`\]]$/g, "");
   return unquoted.split(".").pop().replace(/^["`[]|["`\]]$/g, "");
 }
 
-/** Findings for one migration file: { kind, name, message }. */
 function inspect(sql) {
   const statements = parseStatements(sql);
-  // A table this file creates is new, so dropping or renaming it later in the same
-  // file is not a change to anything live. A table created AFTER its drop is a rebuild.
   const createdAt = new Map();
   statements.forEach(({ text }, index) => {
     const match = new RegExp(`^create\\s+(?:temp\\w*\\s+)?table\\s+(?:if\\s+not\\s+exists\\s+)?${IDENT}`, "i").exec(text);
@@ -119,7 +114,6 @@ function inspect(sql) {
   return findings;
 }
 
-/** The column definition with quoted text, and the parentheses of CHECK and DEFAULT (...), blanked out. */
 function columnClauses(part) {
   let out = "";
   let depth = 0;
@@ -143,7 +137,6 @@ function columnClauses(part) {
   return out.replace(/\bcheck\s*\(\s*\)/gi, " ");
 }
 
-/** Splits a comma-separated ALTER action list, ignoring commas inside parentheses and quotes. */
 function splitTopLevel(text) {
   const parts = [];
   let depth = 0;
@@ -173,7 +166,6 @@ const EXCLUDED = [
   ":(exclude,glob)**/pnpm-lock.yaml",
 ];
 
-/** True when tracked code at `rev`, outside migrations and docs, names the identifier. */
 function referencedAt(rev, name) {
   try {
     execFileSync("git", ["grep", "-q", "-I", "-i", "-w", "-F", "-e", name, rev, "--", ".", ...EXCLUDED], { stdio: "ignore" });

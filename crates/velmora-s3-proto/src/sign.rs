@@ -32,14 +32,11 @@ pub struct SigningKey<'a> {
     pub region: &'a str,
 }
 
-/// A request ready to send: the origin-form target and every header to
-/// set besides `host`.
 pub struct SignedRequest {
     pub target: String,
     pub headers: Vec<(String, String)>,
 }
 
-/// SHA-256 of an empty body, in hex.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn unreserved(c: u8) -> bool {
@@ -112,8 +109,6 @@ fn valid_value(value: &str) -> bool {
         && !value.contains("  ")
 }
 
-/// `YYYYMMDDTHHMMSSZ` for a Unix time in seconds, of a year of four
-/// digits (a time in milliseconds is refused, not signed).
 fn amz_date(unix_secs: i64) -> Result<String> {
     crate::civil::amz_date(unix_secs).ok_or(ErrorCode::InvalidArgument)
 }
@@ -176,8 +171,6 @@ fn valid_presign_segment(segment: &str) -> bool {
     true
 }
 
-/// Signs a GET with an unsigned payload and only the Host header signed.
-/// `path` is already wire-encoded, as returned by [`object_path`].
 pub fn presign_get(
     key: &SigningKey<'_>,
     host: &str,
@@ -231,11 +224,6 @@ fn request_signature(
     Ok(hex(&mac.finalize().into_bytes()))
 }
 
-/// What to sign. `query` keys and values are escaped by the signer.
-/// `headers` are extra headers to sign and send: lower-case names, of
-/// [`SIGNED_HEADERS`] or `x-amz-meta-*`; `host`, `x-amz-date` and
-/// `x-amz-content-sha256` are added. `payload_sha256` is the lower-case
-/// hex SHA-256 of the body ([`EMPTY_SHA256`] for none).
 pub struct Unsigned<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -244,7 +232,6 @@ pub struct Unsigned<'a> {
     pub payload_sha256: &'a str,
 }
 
-/// Signs `request` for `host` at `unix_secs`.
 pub fn sign_request(
     key: &SigningKey<'_>,
     host: &str,
@@ -267,8 +254,6 @@ pub fn sign_request(
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         || headers.iter().any(|(name, _)| !allowed_header(name))
-        // This crate's verifier reads a comma in such a value as two
-        // values that were merged, and refuses the request.
         || headers
             .iter()
             .any(|(name, value)| name.starts_with("x-amz-meta-") && value.contains(','))
@@ -341,14 +326,8 @@ pub fn sign_request(
     })
 }
 
-// ---------------------------------------------------------------------------
-// The answer to a ListObjectsV2 this service sent
-// ---------------------------------------------------------------------------
-
-/// Largest list answer that is parsed: 1,000 keys of the longest size.
 pub const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
-/// One object of a list answer. `etag` is as sent, without its quotes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Listed {
     pub key: String,
@@ -356,9 +335,6 @@ pub struct Listed {
     pub etag: String,
 }
 
-/// A page of a list answer. `truncated` = the store has more keys; the
-/// page then holds an object or `next_token` (`NextContinuationToken`),
-/// so a caller always has a point to go on from.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ListedPage {
     pub objects: Vec<Listed>,
@@ -374,7 +350,6 @@ fn reference(entity: &str) -> Result<char> {
         "quot" => '"',
         "apos" => '\'',
         s => {
-            // Digits only (no sign), and no control character.
             let code = match s.strip_prefix("#x") {
                 Some(hex) if hex.bytes().all(|c| c.is_ascii_hexdigit()) => {
                     u32::from_str_radix(hex, 16).ok()
@@ -392,19 +367,16 @@ fn reference(entity: &str) -> Result<char> {
     })
 }
 
-/// A number written in digits only, as `Size` is.
 fn digits(text: &str) -> Option<u64> {
     (!text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
 }
 
-/// The fields that are read, by the path of their element.
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
     Truncated,
     Token,
-    /// `EncodingType`: the keys of the answer are encoded.
     Encoded,
     Contents,
     Key,
@@ -426,7 +398,6 @@ fn field(at: &[String], name: &str) -> Option<Field> {
     })
 }
 
-/// Stores a field that must be given once.
 fn once<T>(slot: &mut Option<T>, value: T) -> Result<()> {
     match slot.replace(value) {
         None => Ok(()),
@@ -434,25 +405,6 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Result<()> {
     }
 }
 
-/// Parses the body of a `ListObjectsV2` answer: `Key`, `Size` and `ETag`
-/// of every `Contents`, `IsTruncated` and `NextContinuationToken`. Other
-/// elements are skipped.
-///
-/// Strict where a lenient reading could give a shorter or another list:
-/// - one root, and nothing but white space around it; the fields are
-///   read under a root `ListBucketResult` only, so another root gives
-///   no `IsTruncated` and is an error;
-/// - no DTD, CDATA or processing instruction; a declaration only
-///   before the root; no comment inside a field;
-/// - no control character in a field, written as it is or as a
-///   reference (tab and line feed included). A key with one makes the
-///   whole page an error; the keys this is used for have none;
-/// - a field that is read is given once, is not empty and holds text
-///   only (no element inside it);
-/// - an entry that lacks one of its three fields is an error;
-/// - an answer with `EncodingType` (keys encoded by the store) is an
-///   error: none is asked for;
-/// - a truncated page has an object or a token.
 pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
     use quick_xml::{events::Event, Reader};
 
@@ -467,7 +419,6 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
     let mut truncated = None;
     let (mut key, mut size, mut etag) = (None, None, None);
     let mut rooted = false;
-    // The field whose text is being read. No element may open in it.
     let mut leaf = false;
     loop {
         match reader.read_event().map_err(|_| bad)? {
@@ -478,8 +429,6 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
                 rooted = true;
                 let name = e.local_name().as_ref().to_owned();
                 let field = field(&path, &name);
-                // Keys are asked for as they are. An answer that says it
-                // encoded them would be read as other keys.
                 if field == Some(Field::Encoded) {
                     return Err(bad);
                 }
@@ -488,21 +437,15 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
                 text.clear();
             }
             Event::Empty(e) => {
-                // An empty element is never the root, never inside a
-                // field, and never a field that is read.
                 let name = e.local_name().as_ref().to_owned();
                 if path.is_empty() || leaf || field(&path, &name).is_some() {
                     return Err(bad);
                 }
             }
-            // A declaration comes before the root, and a comment is
-            // never inside a field: `fal<!-- -->se` is not `false`.
             Event::Decl(_) if !rooted => {}
             Event::Comment(_) if !leaf => {}
             Event::Text(e) => {
                 let part = e.xml10_content();
-                // Around the root, white space only. In a field, no
-                // control character, as for a reference.
                 if (path.is_empty() && !part.trim().is_empty())
                     || (leaf && part.chars().any(|c| c < ' '))
                 {
