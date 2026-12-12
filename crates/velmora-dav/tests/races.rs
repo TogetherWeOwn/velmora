@@ -54,24 +54,115 @@ async fn a_collection_overwrite_keeps_a_same_named_file() {
 
 #[tokio::test]
 async fn a_folder_delete_keeps_an_upload_that_replaced_a_listed_file() {
-    let w = World::new().await;
-    for (key, body) in [("docs/report.txt", &b"A"[..]), ("docs/other.txt", b"x")] {
-        assert_eq!(w.s3_put(key, body).await, 200);
+    for replacement in [b"A", b"B"] {
+        let w = World::new().await;
+        assert_eq!(w.s3_put("docs/report.txt", b"A").await, 200);
+        assert_eq!(w.s3_put("docs/other.txt", b"x").await, 200);
+        w.storage_fault_target(
+            "GET",
+            LIST_DOCS,
+            StorageFault::Replace {
+                key: "docs/report.txt".into(),
+                body: replacement.to_vec(),
+            },
+        );
+        let r = w.req("DELETE", "/dav/docs/", &[], b"").await;
+        let (status, body, _) = w.s3_get("docs/report.txt").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, replacement);
+        r.expect(207);
+        assert!(r.text().contains("/dav/docs/report.txt"), "{}", r.text());
+        assert!(r.text().contains("409 Conflict"));
+        assert_eq!(w.s3_get("docs/other.txt").await.0, 404);
     }
-    // An S3 sync replaces the file after the DELETE listed it.
-    w.storage_fault_target(
-        "GET",
-        LIST_DOCS,
+}
+
+#[tokio::test]
+async fn a_delayed_write_cannot_replace_identical_newer_content() {
+    for method in ["PUT", "DELETE", "COPY", "MOVE"] {
+        let w = World::new().await;
+        assert_eq!(w.s3_put("file", b"same").await, 200);
+        assert_eq!(w.s3_put("src/file", b"pending").await, 200);
+        let copying = matches!(method, "COPY" | "MOVE");
+        w.storage_fault(
+            if method == "DELETE" { "DELETE" } else { "PUT" },
+            "file",
+            StorageFault::Hold,
+        );
+        let held = w.on_hold();
+        let path = if copying {
+            "/dav/src/file"
+        } else {
+            "/dav/file"
+        };
+        let headers = [("destination", "/dav/file")];
+        let pending = w.req(
+            method,
+            path,
+            if copying { &headers } else { &[] },
+            if method == "PUT" { b"pending" } else { b"" },
+        );
+        tokio::select! {
+            result = pending => panic!("{method} returned {} before reaching storage", result.status),
+            reached = held => reached.unwrap(),
+        }
+        assert_eq!(w.s3_put("file", b"same").await, 200);
+        assert_eq!(w.commit_held().await, 412, "{method}");
+        assert_eq!(w.s3_get("file").await.1, b"same");
+    }
+}
+
+#[tokio::test]
+async fn multipart_completion_keeps_the_generation_seen_before_upload() {
+    let w = World::with(Config {
+        part_bytes: 5 * MIB,
+        ..Config::default()
+    })
+    .await;
+    assert_eq!(w.s3_put("file", b"same").await, 200);
+    w.storage_fault(
+        "HEAD",
+        "file",
         StorageFault::Replace {
-            key: "docs/report.txt".into(),
-            body: b"B".to_vec(),
+            key: "file".into(),
+            body: b"same".to_vec(),
         },
     );
-    let r = w.req("DELETE", "/dav/docs/", &[], b"").await;
-    r.expect(207);
-    assert!(r.text().contains("/dav/docs/report.txt"), "{}", r.text());
-    assert_eq!(w.s3_get("docs/report.txt").await.1, b"B");
-    assert_eq!(w.s3_get("docs/other.txt").await.0, 404);
+    let r = w.req("PUT", "/dav/file", &[], &vec![7; 5 * MIB + 1]).await;
+    r.expect(412);
+    assert_eq!(w.s3_get("file").await.1, b"same");
+}
+
+#[tokio::test]
+async fn a_recursive_move_checks_both_generations_even_when_bytes_match() {
+    for (after, key, bytes, expected) in [
+        ("GET", "docs/file", &b"old"[..], b"old"),
+        ("GET", "src/file", b"new", b"old"),
+        ("PUT", "src/file", b"new", b"new"),
+    ] {
+        let w = World::new().await;
+        assert_eq!(w.s3_put("src/file", b"new").await, 200);
+        assert_eq!(w.s3_put("docs/file", b"old").await, 200);
+        let target = if after == "GET" {
+            LIST_DOCS
+        } else {
+            "/dav/docs/file"
+        };
+        w.storage_fault_target(
+            after,
+            target,
+            StorageFault::Replace {
+                key: key.into(),
+                body: bytes.to_vec(),
+            },
+        );
+        let r = w
+            .req("MOVE", "/dav/src/", &[("destination", "/dav/docs/")], b"")
+            .await;
+        r.expect(207);
+        assert_eq!(w.s3_get("src/file").await.1, b"new");
+        assert_eq!(w.s3_get("docs/file").await.1, expected);
+    }
 }
 
 #[tokio::test]

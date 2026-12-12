@@ -66,9 +66,38 @@ pub trait Upstream {
     fn sleep(&self, ms: u64) -> LocalBoxFuture<'_, ()>;
 }
 
+/// Only storage can supply this validator. An ETag cannot identify a rewrite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generation(String);
+
+impl Generation {
+    fn parse(value: Option<&str>) -> Result<Self, S3Error> {
+        value
+            .filter(|v| {
+                v.strip_prefix("g_")
+                    .is_some_and(|s| s.len() == 29 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .map(|v| Self(v.to_owned()))
+            .ok_or_else(|| S3Error {
+                status: 502,
+                code: "MissingGeneration".into(),
+            })
+    }
+
+    fn header(&self) -> (String, String) {
+        ("if-match".into(), format!("\"{}\"", self.0))
+    }
+}
+
+pub struct Written {
+    pub etag: String,
+    pub generation: Generation,
+}
+
 /// What a HEAD says about an object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
+    pub generation: Generation,
     pub size: u64,
     /// Quoted, as sent.
     pub etag: String,
@@ -79,6 +108,7 @@ pub struct Meta {
 /// One key of a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    pub generation: Generation,
     pub key: String,
     pub size: u64,
     pub etag: String,
@@ -107,15 +137,14 @@ pub struct Listing {
 pub enum Cond {
     /// `If-None-Match: *`: only if nothing is there.
     Absent,
-    /// `If-Match: <etag>`: only if this is what is there.
-    Is(String),
+    Is(Generation),
 }
 
 impl Cond {
     fn header(&self) -> (String, String) {
         match self {
             Cond::Absent => ("if-none-match".into(), "*".into()),
-            Cond::Is(etag) => ("if-match".into(), etag.clone()),
+            Cond::Is(id) => id.header(),
         }
     }
 }
@@ -285,7 +314,7 @@ impl<'a, U: Upstream> S3<'a, U> {
             )
             .await?;
         match resp.status {
-            200..=299 => Ok(Some(meta_of(&resp.headers))),
+            200..=299 => meta_of(&resp.headers).map(Some),
             404 => Ok(None),
             // See `bucket_exists`: a 403 to a HEAD is the credential.
             401 | 403 => Err(S3Error {
@@ -367,6 +396,7 @@ impl<'a, U: Upstream> S3<'a, U> {
                 "Contents" => {
                     let key = name(text_of(el, "Key").unwrap_or_default())?;
                     page.entries.push(Entry {
+                        generation: Generation::parse(text_of(el, "Generation").as_deref())?,
                         key,
                         size: text_of(el, "Size")
                             .and_then(|s| s.trim().parse().ok())
@@ -434,13 +464,11 @@ impl<'a, U: Upstream> S3<'a, U> {
         len: u64,
         content_type: &str,
         meta: &[(String, String)],
-        cond: Option<&Cond>,
-    ) -> Result<String, S3Error> {
+        cond: &Cond,
+    ) -> Result<Written, S3Error> {
         let mut headers = vec![("content-type".to_string(), content_type.to_string())];
         headers.extend(meta.iter().cloned());
-        if let Some(c) = cond {
-            headers.push(c.header());
-        }
+        headers.push(cond.header());
         let resp = self
             .call(
                 "PUT",
@@ -454,7 +482,10 @@ impl<'a, U: Upstream> S3<'a, U> {
         if !(200..300).contains(&resp.status) {
             return Err(error_of(self.up, resp).await);
         }
-        Ok(header(&resp.headers, "etag").unwrap_or_default().to_owned())
+        Ok(Written {
+            etag: header(&resp.headers, "etag").unwrap_or_default().to_owned(),
+            generation: Generation::parse(header(&resp.headers, "x-velmora-generation"))?,
+        })
     }
 
     /// CopyObject in one bucket. The bridge returns the ETag of the
@@ -464,19 +495,15 @@ impl<'a, U: Upstream> S3<'a, U> {
         bucket: &str,
         from: &str,
         to: &str,
-        cond: Option<&Cond>,
-        source_if_match: Option<&str>,
+        cond: &Cond,
+        source: &Generation,
     ) -> Result<String, S3Error> {
         let mut headers = vec![(
             "x-amz-copy-source".to_string(),
             crate::path::encode(&format!("/{bucket}/{from}"), true),
         )];
-        if let Some(tag) = source_if_match {
-            headers.push(("x-amz-copy-source-if-match".into(), tag.to_owned()));
-        }
-        if let Some(c) = cond {
-            headers.push(c.header());
-        }
+        headers.push(("x-velmora-source-generation".into(), source.0.clone()));
+        headers.push(cond.header());
         let resp = self
             .call(
                 "PUT",
@@ -503,25 +530,23 @@ impl<'a, U: Upstream> S3<'a, U> {
             })
     }
 
-    /// DeleteObject, optionally with a condition. An unconditional delete
-    /// of an absent key is no error.
     pub async fn delete(
         &self,
         bucket: &str,
         key: &str,
-        cond: Option<&Cond>,
+        generation: &Generation,
     ) -> Result<(), S3Error> {
         let resp = self
             .call(
                 "DELETE",
                 &format!("/{bucket}/{key}"),
                 &[],
-                cond.map(|c| vec![c.header()]).unwrap_or_default(),
+                vec![generation.header()],
                 Body::Empty,
                 None,
             )
             .await?;
-        if (200..300).contains(&resp.status) || (cond.is_none() && resp.status == 404) {
+        if (200..300).contains(&resp.status) {
             Ok(())
         } else {
             Err(error_of(self.up, resp).await)
@@ -586,7 +611,7 @@ impl<'a, U: Upstream> S3<'a, U> {
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
-        cond: Option<&Cond>,
+        cond: &Cond,
     ) -> Result<String, S3Error> {
         let mut body = String::from("<CompleteMultipartUpload>");
         for (n, etag) in parts {
@@ -599,9 +624,7 @@ impl<'a, U: Upstream> S3<'a, U> {
         let bytes = body.into_bytes();
         let len = bytes.len() as u64;
         let mut headers = vec![("content-type".to_string(), "application/xml".to_string())];
-        if let Some(c) = cond {
-            headers.push(c.header());
-        }
+        headers.push(cond.header());
         let resp = self
             .call(
                 "POST",
@@ -668,9 +691,9 @@ impl<'a, U: Upstream> S3<'a, U> {
     }
 }
 
-/// What a HEAD or GET answer says about the object.
-pub fn meta_of(headers: &[(String, String)]) -> Meta {
-    Meta {
+fn meta_of(headers: &[(String, String)]) -> Result<Meta, S3Error> {
+    Ok(Meta {
+        generation: Generation::parse(header(headers, "x-velmora-generation"))?,
         size: header(headers, "content-length")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0),
@@ -679,5 +702,5 @@ pub fn meta_of(headers: &[(String, String)]) -> Meta {
             .and_then(parse_http_date)
             .unwrap_or(0),
         content_type: header(headers, "content-type").map(str::to_owned),
-    }
+    })
 }

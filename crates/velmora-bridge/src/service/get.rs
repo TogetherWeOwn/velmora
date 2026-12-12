@@ -549,6 +549,9 @@ async fn plan<
     )
     .map_err(s3_error)?;
     let mut headers = plan.headers;
+    if head && super::common::is_dav(&authed.verified) {
+        headers.push(("x-velmora-generation".into(), generation.id.to_string()));
+    }
     forbid_edge_transform(&mut headers);
     let mut resp = S3Response {
         status: plan.status,

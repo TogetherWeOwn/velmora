@@ -1074,6 +1074,7 @@ pub enum Precondition {
     Absent,
     Exists,
     Etag(String),
+    Generation(GenerationId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1083,18 +1084,16 @@ pub enum PreconditionError {
 }
 
 impl Precondition {
-    /// The condition against the ETag of the key's live object (`None` =
-    /// the key has none). The guard of the batch
-    /// (`sql::objects::guard_precondition`) decides the same way.
-    pub fn check(&self, live_etag: Option<&str>) -> std::result::Result<(), PreconditionError> {
-        match (self, live_etag) {
-            (Precondition::Absent, None) | (Precondition::Exists, Some(_)) => Ok(()),
-            (Precondition::Absent, Some(_)) => Err(PreconditionError::Failed),
-            (Precondition::Exists | Precondition::Etag(_), None) => {
-                Err(PreconditionError::NoSuchKey)
-            }
-            (Precondition::Etag(want), Some(live)) if want == live => Ok(()),
-            (Precondition::Etag(_), Some(_)) => Err(PreconditionError::Failed),
+    pub fn check(
+        &self,
+        live: Option<&GenerationRow>,
+    ) -> std::result::Result<(), PreconditionError> {
+        match (self, live) {
+            (Self::Absent, None) | (Self::Exists, Some(_)) => Ok(()),
+            (_, None) => Err(PreconditionError::NoSuchKey),
+            (Self::Etag(tag), Some(row)) if tag == &row.etag => Ok(()),
+            (Self::Generation(id), Some(row)) if id == &row.id => Ok(()),
+            _ => Err(PreconditionError::Failed),
         }
     }
 }
@@ -1473,6 +1472,7 @@ pub struct OpenUpload {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListEntry {
+    pub generation: Option<GenerationId>,
     pub key: String,
     pub size: u64,
     pub etag: String,

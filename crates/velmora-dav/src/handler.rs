@@ -12,7 +12,7 @@ use crate::http::{header, Body, Request, Response};
 use crate::ifhdr::{self, IfHeader};
 use crate::path::{self, as_collection, as_file, parent, Loc, PathError};
 use crate::props::{self, Resource, LIVE};
-use crate::s3::{Cond, Entry, Meta, S3Error, Upstream, S3};
+use crate::s3::{Cond, Entry, Generation, Meta, S3Error, Upstream, S3};
 use crate::sigv4::Credentials;
 use crate::slots::Slot;
 use crate::state::{Check, DeadProp, Lock, MovedMember, Op, Patch, Reply, Scope};
@@ -493,7 +493,7 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
                     0,
                     "application/x-directory",
                     &[],
-                    Some(&Cond::Absent),
+                    &Cond::Absent,
                 )
                 .await;
             if result.is_ok() {
@@ -511,16 +511,13 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         }
     }
 
-    /// Evaluates an `If` header against the request resource and every
-    /// tagged one. `412` when it is false; otherwise returns the guard
-    /// if the matching list tested the request resource's ETag.
     async fn check_if(
         &self,
         bucket: &str,
         req_path: &str,
         req_res: &Res,
         h: &IfHeader,
-    ) -> Result<Option<Cond>, Resp<U::Body>> {
+    ) -> Result<(), Resp<U::Body>> {
         // The state of each resource the header names.
         let mut targets: Vec<(Option<String>, String, Option<String>)> = Vec::new();
         let req_etag = match req_res {
@@ -566,10 +563,9 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         let states: Vec<_> = targets
             .into_iter()
             .zip(locks)
-            .map(|((tag, path, etag), locks)| {
+            .map(|((tag, _, etag), locks)| {
                 (
                     tag,
-                    path,
                     ifhdr::State {
                         etag,
                         tokens: locks.into_iter().map(|l| l.token).collect(),
@@ -577,20 +573,10 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
                 )
             })
             .collect();
-        let lookup = |tag: Option<&str>| states.iter().find(|(t, _, _)| t.as_deref() == tag);
-        let list = h
-            .matching_list(|tag| lookup(tag).map(|(_, _, s)| s.clone()).unwrap_or_default())
-            .ok_or_else(|| status(412))?;
-        let guard = lookup(list.tag.as_deref())
-            .filter(|(_, p, _)| p == req_path)
-            .filter(|_| {
-                list.conditions
-                    .iter()
-                    .any(|c| matches!(c.cond, ifhdr::Cond::ETag(_)))
-            })
-            .and_then(|(_, _, s)| s.etag.clone())
-            .map(Cond::Is);
-        Ok(guard)
+        let lookup = |tag: Option<&str>| states.iter().find(|(t, _)| t.as_deref() == tag);
+        h.matching_list(|tag| lookup(tag).map(|(_, s)| s.clone()).unwrap_or_default())
+            .map(|_| ())
+            .ok_or_else(|| status(412))
     }
 
     /// Check locks before evaluating `If` so a missing token gives 423
@@ -603,18 +589,6 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         h: Option<&IfHeader>,
         target: (&str, &Res),
     ) -> Result<String, Resp<U::Body>> {
-        self.begin_write_with_guard(bucket, checks, h, target)
-            .await
-            .map(|(holder, _)| holder)
-    }
-
-    async fn begin_write_with_guard(
-        &self,
-        bucket: &str,
-        checks: Vec<Check>,
-        h: Option<&IfHeader>,
-        target: (&str, &Res),
-    ) -> Result<(String, Option<Cond>), Resp<U::Body>> {
         let holder = self.dav.up.uuid();
         let tokens = h.map(IfHeader::submitted).unwrap_or_default();
         let replies = self
@@ -646,18 +620,13 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
             }
             _ => return Err(status(500)),
         }
-        let guard = if let Some(h) = h {
-            match self.check_if(bucket, target.0, target.1, h).await {
-                Ok(guard) => guard,
-                Err(refused) => {
-                    self.end_write(bucket, &holder, Vec::new()).await;
-                    return Err(refused);
-                }
+        if let Some(h) = h {
+            if let Err(refused) = self.check_if(bucket, target.0, target.1, h).await {
+                self.end_write(bucket, &holder, Vec::new()).await;
+                return Err(refused);
             }
-        } else {
-            None
-        };
-        Ok((holder, guard))
+        }
+        Ok(holder)
     }
 
     /// Runs `more` and ends the lease and reservation. After a storage
@@ -677,7 +646,7 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
     }
 
     /// Fence other DAV mutations while the request plans and changes storage.
-    /// Direct S3 writers do not use this state; their races are guarded by ETags.
+    /// Direct S3 writers do not use this state; storage checks generations at commit.
     async fn reserve(
         &self,
         bucket: &str,
@@ -702,9 +671,8 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
     }
 
     /// Require half a lease before each batch. Each call gets a quarter.
-    /// Storage can still commit late deletes after the reservation expires.
-    /// Keep the gateway disabled until storage checks generations.
-    /// An ETag identifies content and cannot distinguish identical rewrites.
+    /// A dispatched call can outlive its lease, so storage must also
+    /// check the observed generation in its publication or deletion batch.
     async fn fence(&self, bucket: &str, holder: &str) -> Result<(), Resp<U::Body>> {
         let lease = self.cfg().lease_secs;
         let replies = self
@@ -1180,17 +1148,9 @@ Use an S3 tool to list them all.</p>",
         self.require_write(bucket, key).await?;
         // HTTP conditions, judged against what is there now; the write
         // then carries a guard on exactly that, which closes the race.
-        let mut guard = http_conditions(&req, existing.as_ref(), existing.is_some())?;
+        http_conditions(&req, existing.as_ref(), existing.is_some())?;
+        let guard = guard_for(existing.as_ref());
         let ifh = self.parse_if(&req)?;
-        if let Some(h) = &ifh {
-            if h.lists.iter().any(|l| {
-                l.conditions
-                    .iter()
-                    .any(|c| matches!(c.cond, ifhdr::Cond::ETag(_)))
-            }) {
-                guard = Some(guard_for(existing.as_ref()));
-            }
-        }
         let mut checks = vec![Check {
             path: key.to_owned(),
             scope: Scope::Exact,
@@ -1230,7 +1190,7 @@ Use an S3 tool to list them all.</p>",
             .under_lease(
                 bucket,
                 &holder,
-                self.upload(bucket, key, body, len, &content_type, &meta, guard.as_ref()),
+                self.upload(bucket, key, body, len, &content_type, &meta, &guard),
             )
             .await
             .unwrap_or_else(|| Err(reservation_busy()));
@@ -1265,7 +1225,7 @@ Use an S3 tool to list them all.</p>",
         len: Option<u64>,
         content_type: &str,
         meta: &[(String, String)],
-        guard: Option<&Cond>,
+        guard: &Cond,
     ) -> Result<String, Resp<U::Body>> {
         let part = self.cfg().part_bytes;
         match (body, len) {
@@ -1273,6 +1233,7 @@ Use an S3 tool to list them all.</p>",
                 .s3
                 .put(bucket, key, Body::Native(b), len, content_type, meta, guard)
                 .await
+                .map(|written| written.etag)
                 .map_err(|e| from_s3(&e)),
             (Body::Native(b), _) => {
                 self.upload_parts(bucket, key, b, content_type, meta, guard)
@@ -1287,12 +1248,14 @@ Use an S3 tool to list them all.</p>",
                 self.s3
                     .put(bucket, key, body, len, content_type, meta, guard)
                     .await
+                    .map(|written| written.etag)
                     .map_err(|e| from_s3(&e))
             }
             (Body::Empty, _) => self
                 .s3
                 .put(bucket, key, Body::Empty, 0, content_type, meta, guard)
                 .await
+                .map(|written| written.etag)
                 .map_err(|e| from_s3(&e)),
         }
     }
@@ -1326,7 +1289,7 @@ Use an S3 tool to list them all.</p>",
         mut body: U::Body,
         content_type: &str,
         meta: &[(String, String)],
-        guard: Option<&Cond>,
+        guard: &Cond,
     ) -> Result<String, Resp<U::Body>> {
         let slot = Slot::acquire(self.cfg().parts_in_flight).await;
         let first = self.read_part(&mut body).await?;
@@ -1345,6 +1308,7 @@ Use an S3 tool to list them all.</p>",
                     guard,
                 )
                 .await
+                .map(|written| written.etag)
                 .map_err(|e| from_s3(&e));
             drop(slot);
             return r;
@@ -1475,9 +1439,9 @@ Use an S3 tool to list them all.</p>",
             Res::Bucket => Err(status(403)),
             Res::File(meta) => {
                 self.require_write(bucket, &path).await?;
-                let http_guard = http_conditions(&req, Some(meta), true)?;
-                let (holder, dav_guard) = self
-                    .begin_write_with_guard(
+                http_conditions(&req, Some(meta), true)?;
+                let holder = self
+                    .begin_write(
                         bucket,
                         vec![
                             Check {
@@ -1493,7 +1457,6 @@ Use an S3 tool to list them all.</p>",
                         (&path, &res),
                     )
                     .await?;
-                let guard = http_guard.or(dav_guard);
                 if let Err(r) = self
                     .reserve(bucket, &holder, vec![(path.clone(), false)])
                     .await
@@ -1505,7 +1468,7 @@ Use an S3 tool to list them all.</p>",
                     .under_lease(
                         bucket,
                         &holder,
-                        self.s3.delete(bucket, &path, guard.as_ref()),
+                        self.s3.delete(bucket, &path, &meta.generation),
                     )
                     .await;
                 // Properties and locks go with the file, and only when it
@@ -1683,7 +1646,7 @@ Use an S3 tool to list them all.</p>",
     }
 
     /// S3 writers bypass DAV reservations. Delete files before markers
-    /// with each listed ETag and report changed objects as 409.
+    /// with each listed generation and report changed objects as 409.
     /// DeleteObjects cannot enforce a per-key condition.
     async fn delete_tree(
         &self,
@@ -1694,7 +1657,7 @@ Use an S3 tool to list them all.</p>",
         self.delete_matching_members(
             bucket,
             holder,
-            entries.into_iter().map(|e| (e.key, e.etag)).collect(),
+            entries.into_iter().map(|e| (e.key, e.generation)).collect(),
             409,
         )
         .await
@@ -1762,7 +1725,7 @@ Use an S3 tool to list them all.</p>",
                     0,
                     "application/x-directory",
                     &[],
-                    Some(&Cond::Absent),
+                    &Cond::Absent,
                 ),
             )
             .await;
@@ -1848,10 +1811,7 @@ Use an S3 tool to list them all.</p>",
         if is_move {
             self.require_write(bucket, &src_path).await?;
         }
-        let http_source_guard = match http_conditions(&req, src_meta, true)? {
-            Some(Cond::Is(etag)) => Some(etag),
-            _ => None,
-        };
+        http_conditions(&req, src_meta, true)?;
         // A slash-terminated destination of a collection names the
         // collection, never a same-named file beside it: that file is a
         // separate resource and is not replaced or pruned.
@@ -1911,16 +1871,9 @@ Use an S3 tool to list them all.</p>",
         if is_move {
             roots.push((src_path.clone(), src_coll));
         }
-        let (holder, dav_guard) = self
-            .begin_write_with_guard(bucket, checks, ifh.as_ref(), (&src_path, &src))
+        let holder = self
+            .begin_write(bucket, checks, ifh.as_ref(), (&src_path, &src))
             .await?;
-        // An ETag the `If` header tested on a file source guards the copied
-        // version as If-Match does. With both, the HTTP one, judged against
-        // the same snapshot.
-        let source_guard = http_source_guard.or(match dav_guard {
-            Some(Cond::Is(tag)) if !src_coll => Some(tag),
-            _ => None,
-        });
         if let Err(r) = self.reserve(bucket, &holder, roots).await {
             self.end_write(bucket, &holder, Vec::new()).await;
             return Err(r);
@@ -1976,7 +1929,7 @@ Use an S3 tool to list them all.</p>",
             };
             let mut obsolete = Vec::new();
             let mut listed = Vec::new();
-            let mut destination_markers = HashMap::new();
+            let mut destinations = HashMap::new();
             if let Some(dcoll) = dest_collection {
                 let entries = self.list_tree(bucket, dcoll).await?;
                 require_visible_tree(&entries)?;
@@ -1986,17 +1939,19 @@ Use an S3 tool to list them all.</p>",
                 for e in entries {
                     listed.push((e.key.clone(), e.etag.clone()));
                     if !new_keys.contains(e.key.as_str()) {
-                        obsolete.push((e.key, e.etag));
-                    } else if e.key.ends_with('/') {
-                        destination_markers.insert(e.key, e.etag);
+                        obsolete.push((e.key, e.generation));
+                    } else {
+                        destinations.insert(e.key, e.generation);
                     }
                 }
             }
             let exact = match (src_coll, &dst) {
-                (true, Res::File(meta)) => Some((dst_existing, meta.etag.clone())),
+                (true, Res::File(meta)) => {
+                    obsolete.push((dst_existing.clone(), meta.generation.clone()));
+                    Some((dst_existing, meta.etag.clone()))
+                }
                 _ => None,
             };
-            obsolete.extend(exact.clone());
             // The complete listing can also reclaim rows whose keys are no
             // longer present. The mutation reservation covers the whole handoff.
             // `kept`: (destination, source) of each protected member.
@@ -2125,11 +2080,11 @@ Use an S3 tool to list them all.</p>",
                         0,
                         "application/x-directory",
                         &[],
-                        Some(&Cond::Absent),
+                        &Cond::Absent,
                     ))
                     .await;
                 match claim {
-                    Some(Ok(etag)) => {
+                    Some(Ok(claimed)) => {
                         // An S3 writer may have created a key under the
                         // destination since the check above: a folder with
                         // no marker. It exists, so the claim is taken back
@@ -2144,9 +2099,8 @@ Use an S3 tool to list them all.</p>",
                             });
                         if !matches!(others, Ok(false)) {
                             self.fence(bucket, &holder).await?;
-                            let claimed = Cond::Is(etag);
                             let _ = self
-                                .bounded(self.s3.delete(bucket, &dst_path, Some(&claimed)))
+                                .bounded(self.s3.delete(bucket, &dst_path, &claimed.generation))
                                 .await;
                             return Err(match others {
                                 Err(e) => from_s3(&e),
@@ -2155,7 +2109,7 @@ Use an S3 tool to list them all.</p>",
                         }
                         // The source's own root marker replaces exactly
                         // the claimed one.
-                        destination_markers.insert(dst_path.clone(), etag);
+                        destinations.insert(dst_path.clone(), claimed.generation);
                         markers.retain(|marker| marker != &dst_path);
                         written.push(dst_path.clone());
                     }
@@ -2166,29 +2120,29 @@ Use an S3 tool to list them all.</p>",
                     None => return Err(status(504)),
                 }
             }
-            let etag = if src_coll {
-                None
-            } else {
+            let etag = if let Some(source) = src_meta {
                 self.fence(bucket, &holder).await?;
-                let cond = (!overwrite).then_some(Cond::Absent);
+                let cond = match &dst {
+                    Res::File(meta) => Cond::Is(meta.generation.clone()),
+                    _ => Cond::Absent,
+                };
                 let copied = self
-                    .bounded(self.s3.copy(
-                        bucket,
-                        &src_path,
-                        &dst_path,
-                        cond.as_ref(),
-                        source_guard.as_deref(),
-                    ))
+                    .bounded(
+                        self.s3
+                            .copy(bucket, &src_path, &dst_path, &cond, &source.generation),
+                    )
                     .await
                     .ok_or_else(|| status(504))?;
                 Some(copied.map_err(|e| from_s3(&e))?)
+            } else {
+                None
             };
             let TreeCopy {
                 versions,
                 mut properties,
                 mut failed,
             } = self
-                .copy_tree(bucket, &holder, &members, &destination_markers, overwrite)
+                .copy_tree(bucket, &holder, &members, &destinations)
                 .await?;
             let claimed = written.len();
             written.extend(versions.iter().map(|m| m.destination.clone()));
@@ -2213,7 +2167,7 @@ Use an S3 tool to list them all.</p>",
                             0,
                             "application/x-directory",
                             &[],
-                            Some(&Cond::Absent),
+                            &Cond::Absent,
                         ))
                     }))
                     .await;
@@ -2313,29 +2267,26 @@ Use an S3 tool to list them all.</p>",
             }
 
             if is_move {
-                if let Some(etag) = &etag {
+                if let Some(meta) = src_meta {
                     self.fence(bucket, &holder).await?;
-                    self.bounded(
-                        self.s3
-                            .delete(bucket, &src_path, Some(&Cond::Is(etag.clone()))),
-                    )
-                    .await
-                    .ok_or_else(|| status(504))?
-                    .map_err(|e| {
-                        let r = from_s3(&e);
-                        if r.status == 412 {
-                            status(409)
-                        } else {
-                            r
-                        }
-                    })?;
+                    self.bounded(self.s3.delete(bucket, &src_path, &meta.generation))
+                        .await
+                        .ok_or_else(|| status(504))?
+                        .map_err(|e| {
+                            let r = from_s3(&e);
+                            if r.status == 412 {
+                                status(409)
+                            } else {
+                                r
+                            }
+                        })?;
                     let mut ops = forget(std::slice::from_ref(&src_path));
                     ops.push(Op::ClearMoved(vec![src_path.clone()]));
                     self.state(bucket, ops).await?;
                 } else {
-                    let source_versions = versions
+                    let source_versions = members
                         .iter()
-                        .map(|m| (m.source.clone(), m.etag.clone()))
+                        .map(|(entry, _)| (entry.key.clone(), entry.generation.clone()))
                         .collect();
                     // A failed state batch must abort before the first source
                     // delete. If interrupted afterward, matching records stay.
@@ -2408,27 +2359,20 @@ Use an S3 tool to list them all.</p>",
         bucket: &str,
         holder: &str,
         members: &[(Entry, String)],
-        destination_markers: &HashMap<String, String>,
-        overwrite: bool,
+        destinations: &HashMap<String, Generation>,
     ) -> Result<TreeCopy, Resp<U::Body>> {
         let mut copied = TreeCopy::default();
         let mut batches = members.chunks(self.cfg().fan_out.max(1));
         while let Some(batch) = batches.next() {
             self.fence(bucket, holder).await?;
             let outcomes = join_all(batch.iter().map(|(src, dst)| async move {
-                let marker_etag = src.key.ends_with('/').then_some(src.etag.as_str());
-                // A same-named destination marker can also become hidden
-                // after preflight. Replace only the listed (or claimed)
-                // empty object; with Overwrite: F nothing else.
-                let condition = match (marker_etag, destination_markers.get(dst)) {
-                    (Some(_), Some(tag)) => Some(Cond::Is(tag.clone())),
-                    _ if !overwrite => Some(Cond::Absent),
-                    (Some(_), None) => Some(Cond::Absent),
-                    (None, _) => None,
-                };
+                let condition = destinations
+                    .get(dst)
+                    .cloned()
+                    .map_or(Cond::Absent, Cond::Is);
                 self.bounded(
                     self.s3
-                        .copy(bucket, &src.key, dst, condition.as_ref(), marker_etag),
+                        .copy(bucket, &src.key, dst, &condition, &src.generation),
                 )
                 .await
             }))
@@ -2473,7 +2417,7 @@ Use an S3 tool to list them all.</p>",
         &self,
         bucket: &str,
         holder: &str,
-        members: Vec<(String, String)>,
+        members: Vec<(String, Generation)>,
         changed_status: u16,
     ) -> Result<(Vec<String>, Vec<(String, u16)>), Resp<U::Body>> {
         let (mut markers, files): (Vec<_>, Vec<_>) =
@@ -2506,10 +2450,11 @@ Use an S3 tool to list them all.</p>",
                 return Ok((deleted, failed));
             }
             self.fence(bucket, holder).await?;
-            let results = join_all(batch.iter().map(|(key, etag)| async move {
-                let cond = Cond::Is(etag.clone());
-                self.bounded(self.s3.delete(bucket, key, Some(&cond))).await
-            }))
+            let results = join_all(
+                batch
+                    .iter()
+                    .map(|(key, id)| self.bounded(self.s3.delete(bucket, key, id))),
+            )
             .await;
             let mut timed_out = false;
             for ((key, _), result) in batch.into_iter().zip(results) {
@@ -2655,7 +2600,7 @@ Use an S3 tool to list them all.</p>",
                 0,
                 props::guess_type(&lock_path),
                 &[],
-                Some(&Cond::Absent),
+                &Cond::Absent,
             )
             .await
         {
@@ -3187,7 +3132,7 @@ fn failed_members_with_kept<B>(
 /// `existing`.
 fn guard_for(existing: Option<&Meta>) -> Cond {
     match existing {
-        Some(m) => Cond::Is(m.etag.clone()),
+        Some(m) => Cond::Is(m.generation.clone()),
         None => Cond::Absent,
     }
 }
@@ -3250,14 +3195,13 @@ mod etag_tests {
 }
 
 /// `If-Match`, `If-None-Match` and `If-Unmodified-Since` of a write,
-/// judged against what is there. `Some(guard)` when there were any.
+/// judged against the same snapshot used for the storage guard.
 fn http_conditions<B>(
     req: &Request<B>,
     existing: Option<&Meta>,
     exists: bool,
-) -> Result<Option<Cond>, Resp<B>> {
+) -> Result<(), Resp<B>> {
     let etag = existing.map(|m| m.etag.as_str());
-    let mut any = false;
     let matches = |v: &str, weak| {
         if v.trim() == "*" {
             Ok(exists)
@@ -3266,13 +3210,11 @@ fn http_conditions<B>(
         }
     };
     if let Some(v) = req.header("if-match") {
-        any = true;
         if !matches(v, false)? {
             return Err(status(412));
         }
     }
     if let Some(v) = req.header("if-none-match") {
-        any = true;
         if matches(v, true)? {
             return Err(status(412));
         }
@@ -3281,14 +3223,13 @@ fn http_conditions<B>(
         .header("if-unmodified-since")
         .filter(|_| req.header("if-match").is_none())
     {
-        any = true;
         if let (Some(m), Some(t)) = (existing, crate::time::parse_http_date(v)) {
             if m.modified_ms / 1000 > t / 1000 {
                 return Err(status(412));
             }
         }
     }
-    Ok(any.then(|| guard_for(existing)))
+    Ok(())
 }
 
 /// What a PROPFIND asks for.

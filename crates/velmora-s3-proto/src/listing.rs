@@ -145,7 +145,7 @@ pub struct ObjectEntry {
 
 #[derive(Clone, Debug)]
 enum Entry {
-    Object(ObjectEntry),
+    Object(ObjectEntry, Option<String>),
     CommonPrefix(String),
 }
 
@@ -263,6 +263,14 @@ impl ListObjectsV2 {
     }
 
     pub fn push(&mut self, row: ObjectEntry) -> Result<()> {
+        self.push_with_generation(row, None)
+    }
+
+    pub fn push_with_generation(
+        &mut self,
+        row: ObjectEntry,
+        generation: Option<String>,
+    ) -> Result<()> {
         if !self.wants_more()
             || !row.key.starts_with(&self.scope.prefix)
             || self.after().is_some_and(|a| row.key.as_str() <= a)
@@ -302,7 +310,7 @@ impl ListObjectsV2 {
         };
         let entry = match common {
             Some(p) => Entry::CommonPrefix(p),
-            None => Entry::Object(row),
+            None => Entry::Object(row, generation),
         };
         self.entries.push((entry, self.cursor.clone()));
         Ok(())
@@ -382,12 +390,13 @@ impl ListObjectsV2 {
         }
         for (entry, _) in &self.entries {
             match entry {
-                Entry::Object(o) => out.push_str(&format!(
-                    "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                Entry::Object(o, generation) => out.push_str(&format!(
+                    "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass>{}</Contents>",
                     field(&o.key)?,
                     iso_date_ms(o.last_modified_ms)?,
                     xml(&o.etag),
-                    o.size
+                    o.size,
+                    generation.as_ref().map(|id| format!("<Generation>{}</Generation>", xml(id))).unwrap_or_default()
                 )),
                 Entry::CommonPrefix(p) => out.push_str(&format!(
                     "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",

@@ -716,6 +716,11 @@ pub(super) fn guard_precondition(bucket: &BucketId, key: &str, condition: &Preco
     match condition {
         Precondition::Absent => (GUARD_ABSENT, at()),
         Precondition::Exists => (GUARD_PRESENT, at()),
+        Precondition::Generation(id) => {
+            let mut params = at();
+            params.push(text(id.as_str()));
+            (GUARD_GENERATION, params)
+        }
         Precondition::Etag(etag) => {
             let mut params = at();
             params.push(text(etag));
@@ -1045,6 +1050,7 @@ pub(super) async fn list<S: Sql>(
                 }
                 None => {
                     page.entries.push(ListEntry {
+                        generation: None,
                         key: key.clone(),
                         size: cols.num()?,
                         etag: cols.text()?,
@@ -1145,6 +1151,7 @@ pub(super) async fn list_heads<S: Sql>(
     for row in rows {
         let mut cols = Cols::new(row);
         heads.push(ListEntry {
+            generation: Some(GenerationId::new(cols.text()?)),
             key: cols.text()?,
             size: cols.num()?,
             etag: cols.text()?,
@@ -1328,6 +1335,10 @@ const GUARD_PRESENT: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM objects \
                WHERE bucket_id = ?1 AND key = ?2)";
 
+const GUARD_GENERATION: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM objects \
+               WHERE bucket_id = ?1 AND key = ?2 AND generation_id = ?3)";
+
 const GUARD_ETAG: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM objects o \
                    JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
@@ -1483,7 +1494,7 @@ const LIST_OBJECTS_BELOW: &str = "SELECT o.key, g.size, g.etag, g.created_at FRO
 macro_rules! heads_plain {
     ($op:literal, $below:literal) => {
         concat!(
-            "SELECT o.key, g.size, g.etag, g.created_at FROM objects o \
+            "SELECT o.generation_id, o.key, g.size, g.etag, g.created_at FROM objects o \
                  JOIN generations g \
                  ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
                  WHERE o.bucket_id = ?1 AND o.key ",
@@ -1519,7 +1530,7 @@ macro_rules! heads_grouped {
             " ORDER BY o.key LIMIT 1) END \
                    FROM scan WHERE key IS NOT NULL AND n < ?3 \
                  ) \
-                 SELECT s.key, g.size, g.etag, g.created_at FROM scan s \
+                 SELECT o.generation_id, s.key, g.size, g.etag, g.created_at FROM scan s \
                  CROSS JOIN objects o ON o.bucket_id = ?1 AND o.key = s.key \
                  LEFT JOIN generations g \
                  ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
@@ -1552,7 +1563,7 @@ macro_rules! heads_grouped_pg {
     " ORDER BY o.key LIMIT 1) END \
                    FROM scan WHERE key IS NOT NULL AND n < ?3 \
                  ) \
-                 SELECT s.key, g.size, g.etag, g.created_at FROM scan s \
+                 SELECT o.generation_id, s.key, g.size, g.etag, g.created_at FROM scan s \
                  JOIN objects o ON o.bucket_id = ?1 AND o.key = s.key \
                  LEFT JOIN generations g \
                  ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
@@ -1606,6 +1617,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (GUARD_ABSENT, "TT"),
         (GUARD_PRESENT, "TT"),
         (GUARD_ETAG, "TTT"),
+        (GUARD_GENERATION, "TTT"),
         (CLEAR_FLOOR, "TTT"),
         (NEWEST_ID, "TT"),
         (NEWEST_ID_VERSIONS, "TT"),

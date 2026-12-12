@@ -144,7 +144,7 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         None
     };
     if status.is_some() || version.is_some() {
-        let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
+        let condition = conditional_gate(&bridge.cfg, &authed, bucket)?;
         if condition.is_some() {
             return Err(S3Response::not_implemented());
         }
@@ -166,7 +166,7 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         }
         return Ok(response);
     }
-    match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
+    match conditional_gate(&bridge.cfg, &authed, bucket)? {
         None => delete_key(bridge, bucket, key)
             .await
             .map_err(|e| e.response())?,
@@ -829,6 +829,9 @@ async fn delete_many<
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
+    if super::common::is_dav(&authed.verified) {
+        return Err(S3Response::not_implemented());
+    }
     mutation_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate(bridge).await?;
     if !names_integrity_check(&authed.headers) {

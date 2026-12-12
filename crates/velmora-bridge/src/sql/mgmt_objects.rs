@@ -92,6 +92,7 @@ pub(super) async fn list<S: Sql>(
             page.common_prefixes.push(prefix.to_owned());
         } else {
             page.entries.push(ListEntry {
+                generation: None,
                 key: key.clone(),
                 size: cols.num()?,
                 etag: String::new(),

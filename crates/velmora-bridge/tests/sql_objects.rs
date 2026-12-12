@@ -1962,6 +1962,30 @@ async fn refused_if(fx: &Fx, c: &CommitGeneration, condition: &Precondition) {
     assert_eq!(fx.footprint(), before, "{condition:?}");
 }
 
+#[tokio::test]
+async fn stale_generation_cannot_delete_or_replace_identical_content() {
+    let fx = Fx::new();
+    let b = fx.bucket("alpha").await;
+    let old = fx.put(&b.id, "k", T0).await;
+    let stale = Precondition::Generation(old.generation.id.clone());
+    let mut same = fx.commit(&b.id, "k", 1, T0.plus_ms(1));
+    same.generation.etag.clone_from(&old.generation.etag);
+    assert_eq!(
+        fx.cat.publish_if(&same, Some(&stale)).await.unwrap(),
+        Guard::Applied(())
+    );
+    let now = T0.plus_ms(2);
+    let late = fx.commit(&b.id, "k", 1, now);
+    refused_if(&fx, &late, &stale).await;
+    assert!(!fx
+        .cat
+        .delete_object_if(&b.id, "k", &late.generation.id, &stale, now)
+        .await
+        .unwrap());
+    let live = fx.cat.live_generation(&b.id, "k").await.unwrap().unwrap();
+    assert_eq!(live.id, same.generation.id);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_conditional_commit_is_judged_by_its_own_batch() {
     let fx = Fx::new();

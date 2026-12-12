@@ -85,7 +85,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     let (bucket, key) = authed.object()?;
     // `If-None-Match: *` or `If-Match`, held to by the batch that
     // publishes; any other conditional header is refused here.
-    let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
+    let condition = conditional_gate(&bridge.cfg, &authed, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
@@ -108,6 +108,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     if len > bridge.cfg.max_extent_bytes {
         validator.skip_unrequested_sha256();
         let upload = SlicedUpload {
+            dav: super::common::is_dav(&authed.verified),
             bucket,
             key,
             metadata,
@@ -318,11 +319,17 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         }
         .put_response(),
     );
+    if super::common::is_dav(&authed.verified) {
+        response
+            .headers
+            .push(("x-velmora-generation".into(), generation_id.to_string()));
+    }
     super::versioning::with_version(&mut response, &version);
     Ok(response)
 }
 
 struct SlicedUpload<'a> {
+    dav: bool,
     bucket: &'a Bucket,
     key: &'a str,
     metadata: UploadMetadata,
@@ -348,6 +355,7 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
     let SlicedUpload {
+        dav,
         bucket,
         key,
         metadata,
@@ -672,6 +680,12 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         }
         .put_response(),
     );
+    if dav {
+        response.headers.push((
+            "x-velmora-generation".into(),
+            commit.generation.id.to_string(),
+        ));
+    }
     super::versioning::with_version(&mut response, &version);
     Ok(response)
 }

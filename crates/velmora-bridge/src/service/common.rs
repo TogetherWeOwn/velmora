@@ -929,17 +929,46 @@ pub(super) fn window_hint(range: Option<&str>) -> ReadWindow {
     }
 }
 
+pub(super) fn is_dav(verified: &VerifiedRequest) -> bool {
+    crate::entry::KeyKind::of(&verified.access_key) == crate::entry::KeyKind::AppPassword
+}
+
 /// The condition a write request names, if any. Understood are
 /// `If-None-Match: *` and `If-Match` with `*` or one strong ETag, quoted
 /// or bare. Everything else is `501 NotImplemented`: a date condition,
 /// both headers at once, `If-None-Match` with an ETag, a list of ETags, a
 /// weak one. A header that is not understood is refused, never ignored.
-pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3Response> {
+pub(super) fn precondition(
+    headers: &Headers,
+    verified: &VerifiedRequest,
+) -> Result<Option<Precondition>, S3Response> {
     let refused = || S3Response::not_implemented();
     if headers.get("if-modified-since").is_some() || headers.get("if-unmodified-since").is_some() {
         return Err(refused());
     }
-    match (headers.get("if-none-match"), headers.get("if-match")) {
+    let pair = (headers.get("if-none-match"), headers.get("if-match"));
+    // The private DAV binding uses a generation as its strong validator.
+    // A legacy ETag, a wildcard overwrite or a missing condition must fail closed.
+    if is_dav(verified) {
+        return match pair {
+            (Some("*"), None) => Ok(Some(Precondition::Absent)),
+            (None, Some(tag)) => {
+                let id = tag
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(refused)?;
+                if !id
+                    .strip_prefix("g_")
+                    .is_some_and(|s| s.len() == 29 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(refused());
+                }
+                Ok(Some(Precondition::Generation(GenerationId::new(id))))
+            }
+            _ => Err(refused()),
+        };
+    }
+    match pair {
         (None, None) => Ok(None),
         (Some(none), None) if none.trim() == "*" => Ok(Some(Precondition::Absent)),
         (None, Some(tag)) => {
@@ -992,9 +1021,7 @@ pub(super) async fn check_precondition<
         .live_generation(bucket, key)
         .await
         .map_err(catalog_error)?;
-    condition
-        .check(live.as_ref().map(|g| g.etag.as_str()))
-        .map_err(precondition_error)
+    condition.check(live.as_ref()).map_err(precondition_error)
 }
 
 pub(super) fn mark_noted(
@@ -1030,7 +1057,7 @@ pub(super) async fn check_precondition_observed<
         }
     };
     condition
-        .check(live.as_ref().map(|g| g.etag.as_str()))
+        .check(live.as_ref())
         .map_err(precondition_error)
         .inspect_err(observed.on_error(Stage::Lookup))
 }
@@ -1081,10 +1108,10 @@ pub(super) async fn hold_precondition<
 
 pub(super) fn conditional_gate(
     cfg: &BridgeConfig,
-    headers: &Headers,
+    authed: &Authed,
     bucket: &Bucket,
 ) -> Result<Option<Precondition>, S3Response> {
-    let condition = precondition(headers)?;
+    let condition = precondition(&authed.headers, &authed.verified)?;
     open_gate(cfg, bucket)?;
     Ok(condition)
 }

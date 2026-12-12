@@ -390,6 +390,11 @@ where
         )
         .await
         .inspect_err(|_| mark_noted(observed, Stage::Lookup, &fault))?;
+        if super::common::is_dav(&authed.verified)
+            && authed.headers.get("x-velmora-source-generation") != Some(from.id.as_str())
+        {
+            return Err(s3_error(ErrorCode::PreconditionFailed));
+        }
         observed.record_size(from.size);
         if wanted.is_some_and(|a| stored_checksum(&from).map(|c| c.algorithm()) != Some(a)) {
             return Err(S3Response::error(
