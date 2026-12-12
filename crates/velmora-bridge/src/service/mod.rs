@@ -22,6 +22,7 @@ mod multipart_list;
 mod put;
 mod slices;
 mod streamed_parts;
+mod timing;
 mod versioning;
 
 use std::rc::Rc;

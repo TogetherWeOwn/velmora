@@ -831,3 +831,139 @@ async fn reserved_keys_are_stored_verbatim() {
     }
     assert_eq!(rig.count("objects"), 0);
 }
+
+// ---------------------------------------------------------------------------
+// The opt-in per-hop timing of a PutObject
+// ---------------------------------------------------------------------------
+
+/// The hop names of a `Server-Timing` answer, each with whole milliseconds.
+fn timing_hops(resp: &Resp) -> Vec<String> {
+    resp.header("server-timing")
+        .expect("server-timing")
+        .split(", ")
+        .map(|hop| {
+            let (name, dur) = hop.split_once(";dur=").expect("name;dur=n");
+            dur.parse::<u64>().expect("whole milliseconds");
+            name.to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_put_names_its_hops_only_to_a_request_that_asks() {
+    let rig = rig_selected();
+    let (_bucket, signer) = rig.standard(BUCKET).await;
+    let asked = rig
+        .call(
+            &signer,
+            Method::Put,
+            &path(BUCKET, "doc"),
+            &[],
+            &[("x-kofra-timing", "1")],
+            b"hello",
+        )
+        .await;
+    asked.expect(200);
+    assert_eq!(
+        timing_hops(&asked),
+        ["auth", "gate", "budget", "blob", "hold", "floor", "record", "commit", "jobs", "total"]
+    );
+    for value in ["0", "", "yes"] {
+        let resp = rig
+            .call(
+                &signer,
+                Method::Put,
+                &path(BUCKET, "doc"),
+                &[],
+                &[("x-kofra-timing", value)],
+                b"hello",
+            )
+            .await;
+        resp.expect(200);
+        assert!(resp.header("server-timing").is_none(), "{value:?}");
+    }
+    rig.put(&signer, BUCKET, "doc", b"hello").await.expect(200);
+    // The header does not have to be signed.
+    let mut req = signer.sign(
+        rig.now(),
+        Method::Put,
+        &path(BUCKET, "doc"),
+        &[],
+        &[],
+        b"hello".to_vec(),
+    );
+    req.set_header("x-kofra-timing", "1");
+    let unsigned = rig.send(req).await;
+    unsigned.expect(200);
+    assert_eq!(
+        timing_hops(&unsigned).last().map(String::as_str),
+        Some("total")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_that_is_not_a_plain_put_names_no_hops() {
+    let rig = rig_selected();
+    let (_bucket, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "doc", b"one").await.expect(200);
+    let ask = ("x-kofra-timing", "1");
+    let copy_source = format!("/{BUCKET}/doc");
+    type Case<'a> = (Method, &'a str, &'a str, Vec<(&'a str, &'a str)>, u16);
+    let cases: [Case; 4] = [
+        (Method::Get, BUCKET, "doc", vec![ask], 200),
+        (Method::Put, "no-such-bucket", "doc", vec![ask], 404),
+        // The key exists, so `If-None-Match: *` is refused after the hops.
+        (
+            Method::Put,
+            BUCKET,
+            "doc",
+            vec![ask, ("if-none-match", "*")],
+            412,
+        ),
+        (
+            Method::Put,
+            BUCKET,
+            "copy",
+            vec![ask, ("x-amz-copy-source", copy_source.as_str())],
+            200,
+        ),
+    ];
+    for (method, bucket, key, headers, status) in cases {
+        let resp = rig
+            .call(&signer, method, &path(bucket, key), &[], &headers, b"")
+            .await;
+        resp.expect(status);
+        assert!(resp.header("server-timing").is_none(), "{headers:?}");
+    }
+}
+
+/// A commit refused because the key carries a newer id is its own hop,
+/// and the attempt that follows names its hops again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_commit_is_not_billed_to_the_floor() {
+    let rig = rig_selected();
+    let (_bucket, signer) = rig.standard(BUCKET).await;
+    let now = rig.now();
+    // A write stamped an hour ahead leaves the key with a newer id.
+    rig.bridge.clock.set(now.plus_secs(3600));
+    rig.put(&signer, BUCKET, "doc", b"ahead").await.expect(200);
+    rig.bridge.clock.set(now);
+    let resp = rig
+        .call(
+            &signer,
+            Method::Put,
+            &path(BUCKET, "doc"),
+            &[],
+            &[("x-kofra-timing", "1")],
+            b"behind",
+        )
+        .await;
+    resp.expect(200);
+    assert_eq!(
+        timing_hops(&resp),
+        [
+            "auth", "gate", "budget", "blob", "hold", "floor", "record", "refused", "retry",
+            "hold", "floor", "record", "commit", "jobs", "total"
+        ]
+    );
+}

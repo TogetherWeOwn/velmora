@@ -2904,6 +2904,35 @@ To look up an ID a member quotes:
    class. Other lines from the same invocation (`cold read:`, budget lines)
    share its ray ID.
 
+## Where a PutObject spends its time
+
+A signed PutObject (not a copy, and not a body above one extent) that
+carries the request header `x-kofra-timing: 1` is answered with a
+`Server-Timing` header of whole milliseconds. Any other value of the header
+asks for nothing. It is sent on success only, after the request was
+authenticated, and it holds durations and nothing else. The header need not
+be signed, and a request without it gets no `Server-Timing`.
+
+| Hop       | What it covers                                                                              |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `auth`    | the signature, the key, the bucket, its grant and the replay flag (one catalogue read)      |
+| `gate`    | the restore gate, and for a conditional PUT the check of its condition (a catalogue read)   |
+| `budget`  | the wait for room in the byte budget before the body is read                                |
+| `blob`    | reading the body, sealing it and storing it in `SAFETY` (the first R2 write)                |
+| `hold`    | a conditional PUT's hold on the key (a catalogue write); 0 for any other PUT                |
+| `floor`   | raising the key's floor in the catalogue (a catalogue write)                                |
+| `record`  | sealing and storing the generation's recovery record in `SAFETY` (the second R2 write)      |
+| `refused` | only after a refused commit: the transaction the key's newer id or condition refused        |
+| `retry`   | only after a refused commit: removing the record and minting the next id                    |
+| `commit`  | the catalogue transaction that publishes the generation                                     |
+| `jobs`    | handing the post job to its queue                                                           |
+| `total`   | the handler, from the first hop to the answer; the edge and the network are outside it      |
+
+After a refused commit the attempt starts again at `hold`, so `hold`,
+`floor` and `record` appear once per attempt. A hop that does no I/O reads as
+0 ms: the runtime clock only moves at I/O. Subtract `total` from the client's
+wall time to see what the network and the edge cost.
+
 ## KEK
 
 The escrow file holds one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line
