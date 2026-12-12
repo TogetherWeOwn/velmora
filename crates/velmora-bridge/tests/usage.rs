@@ -1,15 +1,3 @@
-//! The usage counters (migration 0020) against the tables they count.
-//!
-//! - Random sequences of row changes, failed batches, rolled-back
-//!   transactions and recount steps: whenever the counters are switched
-//!   on, they equal what the tables say.
-//! - The recount: bounded chunks, resumable, reports a difference and
-//!   replaces the counters only when asked to.
-//! - The migration: additive, reads no table, and leaves a Worker from
-//!   before it with the row counts it had.
-//! - Migration 0025: a release by the verify job is counted as a verify
-//!   and a release, and nothing else is counted differently.
-
 use velmora_bridge::sql::usage::{
     BUCKET_TOTALS, COUNTERS, OLDEST, RECOUNT_CHUNK_MAX, STEP_EXTENTS, STEP_GENERATIONS_BUCKETS,
     STEP_GENERATIONS_CURSOR, STEP_OUTBOX,
@@ -20,7 +8,6 @@ use velmora_bridge::*;
 
 const T0: i64 = 1_762_992_000_123;
 
-/// xorshift64*: the sequences are the same on every run.
 struct Rng(u64);
 
 impl Rng {
@@ -91,7 +78,6 @@ fn row(db: &impl UsageFixture, sql: &str, n: usize) -> Vec<i64> {
         .collect()
 }
 
-/// The level counters of row `id`, in the order of [`TRUTH`].
 fn levels(db: &impl UsageFixture, id: i64) -> Vec<i64> {
     row(
         db,
@@ -104,7 +90,6 @@ fn levels(db: &impl UsageFixture, id: i64) -> Vec<i64> {
     )
 }
 
-/// The same figures, counted from the tables.
 const TRUTH: &str = "SELECT \
   (SELECT COUNT(*) FROM extents WHERE safety_state IN ('held', 'releasing')), \
   (SELECT COALESCE(SUM(cipher_size), 0) FROM extents \
@@ -132,8 +117,6 @@ fn pairs(db: &impl UsageFixture, sql: &str) -> Vec<(String, i64, i64)> {
         .collect()
 }
 
-/// Live objects per bucket as the counters have them. A row of zeros
-/// is a bucket without live objects.
 fn bucket_counters(db: &impl UsageFixture) -> Vec<(String, i64, i64)> {
     pairs(
         db,
@@ -158,7 +141,6 @@ fn armed(db: &impl UsageFixture) -> bool {
     )[0] == 1
 }
 
-/// The counters equal the tables. `at` names the place in a failure.
 fn assert_exact(db: &impl UsageFixture, at: &str) {
     assert_eq!(levels(db, 1), row(db, TRUTH, 11), "levels, {at}");
     assert_eq!(bucket_counters(db), bucket_truth(db), "buckets, {at}");
@@ -189,8 +171,6 @@ const ADD_GENERATION: &str = "INSERT INTO generations (id, bucket_id, key, state
      content_json, user_meta_json, extent_count, created_at) \
    VALUES (?1, ?2, ?1, ?3, ?4, 'e', '{}', '{}', 0, 0)";
 
-/// What the event counters must say: kept beside the database, moved
-/// only for a change that happened while the counters were on.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Totals {
     posts: i64,
@@ -216,8 +196,6 @@ fn totals(db: &impl UsageFixture) -> Totals {
     }
 }
 
-/// The filed hours and the hour under way add up to every event
-/// counted, an `off` in between or not.
 fn hourly_sum(db: &impl UsageFixture) -> Totals {
     let t = row(
         db,
@@ -238,7 +216,6 @@ fn hourly_sum(db: &impl UsageFixture) -> Totals {
     }
 }
 
-/// One random sequence. Returns how many recounts ended.
 async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
     let db = if start_armed {
         TestSql::with_schema().unwrap()
@@ -253,11 +230,8 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut now = T0;
     let mut model = Totals::default();
-    // The same since the counters were last switched off.
     let mut since = Totals::default();
     let mut ended = 0;
-    // Ids are drawn from a small space, so that a new row lands before
-    // the recount's cursor as often as after it.
     let xid = |rng: &mut Rng| format!("x_{:03}", rng.below(160));
     let gid = |rng: &mut Rng| format!("g_{:03}", rng.below(160));
 
@@ -296,7 +270,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
                     )
                     .await;
             }
-            // Refused by the foreign key while the extent has an outbox row.
             31..=35 => {
                 let id = xid(&mut rng);
                 let _ = db
@@ -397,8 +370,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
                     .fixture_exec("DELETE FROM generations WHERE id = ?1", &[text(&id)])
                     .await;
             }
-            // A batch whose last statement fails: all of it is undone,
-            // the counter changes of its first statements too.
             90..=91 => {
                 let before = (levels(db, 1), levels(db, 2), bucket_counters(db));
                 let failed = db
@@ -422,7 +393,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
                     "a failed batch moved a counter, {at}"
                 );
             }
-            // A transaction that is rolled back.
             92 => {
                 let before = (levels(db, 1), levels(db, 2), totals(db));
                 db.fixture_script(
@@ -448,8 +418,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
                 assert!(out.rows <= u64::from(chunk), "{at}");
                 if let Some(done) = out.finished {
                     ended += 1;
-                    // Counters that were on were right all along: the
-                    // recount finds nothing.
                     if on {
                         assert_eq!(done.drift, 0, "{at}: {:?}", done.detail);
                     } else {
@@ -472,8 +440,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
         assert_eq!(hourly_sum(db), model, "hours, {at}");
     }
 
-    // Whatever state the sequence ended in: a recount from the start
-    // ends with the counters on and exact.
     let was_on = armed(db);
     assert!(catalog
         .usage_recount_start(UnixMs(now), false, true, false)
@@ -495,8 +461,6 @@ async fn run_sequence(seed: u64, start_armed: bool, steps: u32) -> u32 {
 #[tokio::test]
 async fn counters_equal_the_tables_after_any_sequence() {
     let mut ended = 0;
-    // Preserve SQLite's full randomized model and exercise the same model
-    // on PostgreSQL, where each production SQL call opens a real connection.
     let (seeds, steps, minimum) = if TestSql::postgres_selected() {
         (8, 64, 8)
     } else {
@@ -508,11 +472,6 @@ async fn counters_equal_the_tables_after_any_sequence() {
     assert!(ended >= minimum, "{ended}");
 }
 
-// ---------------------------------------------------------------------------
-// The recount
-// ---------------------------------------------------------------------------
-
-/// `n` extents with an outbox row each and `n` live generations.
 async fn fill(db: &TestSql, n: u32) {
     let text = |s: &str| SqlValue::Text(s.into());
     add_buckets(db).await;
@@ -624,7 +583,6 @@ async fn the_first_recount_switches_the_counters_on_in_bounded_steps() {
     let catalog = SqlCatalog::new(db);
     let db = &catalog.sql;
 
-    // As the migration leaves it: nothing counted, nothing running.
     let before = catalog.usage_counters().await.unwrap();
     assert!(!before.seeded);
     assert_eq!(levels(db, 1), vec![0; 11]);
@@ -635,17 +593,14 @@ async fn the_first_recount_switches_the_counters_on_in_bounded_steps() {
         .usage_recount_start(UnixMs(T0), false, false, false)
         .await
         .unwrap());
-    // A second start does not begin again.
     assert!(!catalog
         .usage_recount_start(UnixMs(T0 + 1), false, false, false)
         .await
         .unwrap());
 
-    // 25 rows a table, 10 a step: 10, 10, 5 for each, then the end.
     let mut seen = Vec::new();
     let done = loop {
         let (state, _) = catalog.usage_recounts().await.unwrap();
-        // Rows written meanwhile are counted, on either side of the cursor.
         if seen.len() == 4 {
             let text = |s: &str| SqlValue::Text(s.into());
             let extent = add_extent(db);
@@ -672,7 +627,6 @@ async fn the_first_recount_switches_the_counters_on_in_bounded_steps() {
             .await
             .unwrap();
         }
-        // The counters stay off until the recount has ended.
         assert!(!catalog.usage_counters().await.unwrap().seeded);
         let out = catalog
             .usage_recount_step(10, UnixMs(T0 + 5))
@@ -706,7 +660,6 @@ async fn the_first_recount_switches_the_counters_on_in_bounded_steps() {
     );
     assert!(catalog.usage_counters().await.unwrap().seeded);
     assert_exact(db, "after the first recount");
-    // The recount's own rows are cleared.
     assert_eq!(
         row(db, "SELECT COUNT(*) FROM usage_buckets WHERE kind = 2", 1),
         [0]
@@ -724,7 +677,6 @@ async fn a_recount_reports_a_difference_and_replaces_only_when_asked() {
     let db = &catalog.sql;
     assert_exact(db, "filled");
 
-    // A counter that went wrong, however it did.
     db.fixture_script(
         "UPDATE usage_global SET ob_post = ob_post + 3, unreleased_bytes = 1 WHERE id = 1; \
          UPDATE usage_buckets SET live_objects = live_objects + 1 \
@@ -749,7 +701,6 @@ async fn a_recount_reports_a_difference_and_replaces_only_when_asked() {
         }
     };
 
-    // Reported, and left as it is: a difference is looked at first.
     let done = finish(false).await;
     assert_eq!((done.drift, done.adopted), (3, false));
     let detail: serde_json::Value = serde_json::from_str(&done.detail.expect("detail")).unwrap();
@@ -757,7 +708,6 @@ async fn a_recount_reports_a_difference_and_replaces_only_when_asked() {
     assert_eq!(detail["live"]["unreleased_bytes"].as_i64(), Some(1));
     assert_eq!(levels(db, 1), wrong);
 
-    // Asked to: replaced.
     let done = finish(true).await;
     assert_eq!((done.drift, done.adopted), (3, true));
     assert_exact(db, "adopted");
@@ -796,8 +746,6 @@ async fn a_restart_drops_the_recount_under_way_and_off_stops_the_counters() {
         [0]
     );
 
-    // Off: no trigger writes again, and the recount is gone. The event
-    // totals and the hour under way start again from zero.
     let events = "SELECT posts_total + verifies_total + releases_total + dead_total \
                   + failures_total + hour + h_posts + h_verifies + h_releases + h_dead \
                   + h_failures FROM usage_global WHERE id = 1";
@@ -809,18 +757,13 @@ async fn a_restart_drops_the_recount_under_way_and_off_stops_the_counters() {
     let counted = hourly_sum(db);
     catalog.usage_off().await.unwrap();
     assert_eq!(row(db, events, 1), [0]);
-    // The hour that was under way is filed, not lost.
     assert_eq!(hourly_sum(db), counted);
     assert!(counted.posts > 0);
-    // Counting that goes on within that same hour adds to the filed
-    // hour when it is filed again.
     db.fixture_script(ARM_USAGE).unwrap();
     db.fixture_script(
         "UPDATE outbox SET stage = 'release', updated_at = 7200001 WHERE stage = 'verify'",
     )
     .unwrap();
-    // The snapshot shows that hour whole while it is under way: what
-    // the off filed and what came after, once.
     let snap = catalog.usage_snapshot(48).await.unwrap();
     assert_eq!(
         (snap.counters.current.hour, snap.counters.current.posts),
@@ -843,9 +786,6 @@ async fn a_restart_drops_the_recount_under_way_and_off_stops_the_counters() {
         ),
         [again.posts, again.verifies]
     );
-    // The same through the other two places that file an hour: a
-    // second off (hour 3, with its releases), then a recorded failure
-    // of a later hour that files hour 3 again, with a failure in it.
     catalog.usage_off().await.unwrap();
     assert_eq!(hourly_sum(db), again);
     db.fixture_script(ARM_USAGE).unwrap();
@@ -869,9 +809,6 @@ async fn a_restart_drops_the_recount_under_way_and_off_stops_the_counters() {
     catalog.usage_off().await.unwrap();
     assert!(!catalog.usage_counters().await.unwrap().seeded);
     assert!(!catalog.usage_recounts().await.unwrap().0.running);
-    // The weekly recount starts only while the counters are on: one
-    // that read "on" before the off does not start, and cannot switch
-    // them back on.
     assert!(!catalog
         .usage_recount_start(UnixMs(T0 + 10), false, false, true)
         .await
@@ -909,7 +846,6 @@ async fn a_restart_drops_the_recount_under_way_and_off_stops_the_counters() {
     .await
     .unwrap();
     assert_eq!(frozen, (levels(db, 1), bucket_counters(db)));
-    // sqlite_only: only SQLite reports exact trigger writes via the preupdate hook.
     if let Some(db) = sqlite {
         let written = db.writes();
         assert!(
@@ -970,12 +906,8 @@ fn plan(db: &RusqliteSql, sql: &str, params: usize) -> Vec<String> {
     })
 }
 
-/// No statement of the recount or of a dashboard read walks a table:
-/// each goes into `extents`, `outbox` or `generations` through an index,
-/// at the cursor, and stops at its `LIMIT`.
 #[test]
 fn every_statement_reads_through_an_index() {
-    // sqlite_only: assert SQLite EXPLAIN QUERY PLAN text, not query results.
     let db = RusqliteSql::with_schema().unwrap();
     for (sql, params, table) in [
         (STEP_EXTENTS, 1, "extents"),
@@ -997,7 +929,6 @@ fn every_statement_reads_through_an_index() {
             );
         }
     }
-    // The counters themselves: two rows, and one row per bucket.
     for sql in [COUNTERS, BUCKET_TOTALS] {
         let plan = plan(&db, sql, 0);
         for big in ["extents", "outbox", "generations", "objects", "articles"] {
@@ -1010,11 +941,6 @@ fn every_statement_reads_through_an_index() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The migration and a Worker from before it
-// ---------------------------------------------------------------------------
-
-// sqlite_only: these seed historical D1 migration and billing fixtures.
 fn add_buckets_sqlite(db: &RusqliteSql) {
     db.with_conn(|c| {
         for b in BUCKETS {
@@ -1047,7 +973,6 @@ fn fill_sqlite(db: &RusqliteSql, n: u32) {
     });
 }
 
-/// The statements of the migration outside its triggers.
 fn top_level(script: &str) -> Vec<String> {
     let text: String = script
         .lines()
@@ -1068,10 +993,6 @@ fn top_level(script: &str) -> Vec<String> {
         .collect()
 }
 
-/// Additive, and no work at migration time: new tables, new triggers
-/// and two constant rows. Nothing is altered, dropped, indexed or read,
-/// so the migration takes the same time on any catalogue; the backfill
-/// is the recount, run afterwards in bounded steps.
 #[test]
 fn the_migration_adds_tables_and_triggers_and_reads_nothing() {
     let statements = top_level(MIGRATION_0020);
@@ -1087,7 +1008,6 @@ fn the_migration_adds_tables_and_triggers_and_reads_nothing() {
         assert!(!MIGRATION_0020.to_uppercase().contains(word), "{word}");
     }
 
-    // On a catalogue with rows it adds its two rows and counts nothing.
     let db = RusqliteSql::open_in_memory().unwrap();
     for script in before_0020() {
         db.apply(script).unwrap();
@@ -1109,7 +1029,6 @@ fn the_migration_adds_tables_and_triggers_and_reads_nothing() {
     assert!(!armed(&db));
 }
 
-/// The catalogue as it is before migration 0025, counters on.
 fn before_0025() -> RusqliteSql {
     let db = RusqliteSql::open_in_memory().unwrap();
     for script in before_0020() {
@@ -1121,8 +1040,6 @@ fn before_0025() -> RusqliteSql {
     db
 }
 
-/// Row changes as the Worker makes them, one batch each: the extent
-/// first where it changes, then its outbox row.
 fn stage_changes(db: &RusqliteSql) {
     add_buckets_sqlite(db);
     let rows = [
@@ -1156,23 +1073,14 @@ fn stage_changes(db: &RusqliteSql) {
             c.execute_batch("COMMIT").unwrap();
         })
     };
-    // Released by the verify job that checked it.
     batch("x_a", T0 + 5, true, "done");
-    // Parked with the copy held: too few backbones count.
     batch("x_b", T0 + 6, false, "done");
-    // Its copy was released at another time.
     batch("x_c", T0 + 7, false, "done");
-    // The last step of a release job.
     batch("x_d", T0 + 8, true, "done");
-    // A verify that passed before the minimum age was over.
     batch("x_e", T0 + 9, false, "release");
-    // Released by a verify job two hours later.
     batch("x_f", T0 + 2 * 3_600_000, true, "done");
 }
 
-/// Migration 0025. A row that goes from `verify` to `done` in the batch
-/// that releases its copy is a verify and a release, in the totals and
-/// in the hours. Every other change counts as it did.
 #[test]
 fn a_release_by_the_verify_job_counts_as_a_verify_and_a_release() {
     let db = RusqliteSql::with_schema().unwrap();
@@ -1185,12 +1093,9 @@ fn a_release_by_the_verify_job_counts_as_a_verify_and_a_release() {
     assert_eq!(totals(&db), want);
     assert_eq!(hourly_sum(&db), want);
     assert_exact(&db, "after the releases");
-    // The hour of the first five was filed when the sixth came.
     let filed = "SELECT COUNT(*), SUM(verifies), SUM(releases) FROM usage_hours";
     assert_eq!(row(&db, filed, 3), [1, 4, 2]);
 
-    // Before the migration the two releases by a verify job were
-    // verifies only: that is all it changes.
     let old = before_0025();
     stage_changes(&old);
     let before = Totals {
@@ -1201,10 +1106,6 @@ fn a_release_by_the_verify_job_counts_as_a_verify_and_a_release() {
     assert_eq!(levels(&old, 1), levels(&db, 1));
 }
 
-/// Migration 0025 replaces one trigger: the text of 0020 but for the
-/// two places that count a release. It reads and writes no row, so it
-/// takes the same time on any catalogue, and the counters stay as they
-/// are and switched on.
 #[test]
 fn migration_0025_replaces_the_stage_trigger_and_nothing_else() {
     assert_eq!(
@@ -1245,7 +1146,6 @@ fn migration_0025_replaces_the_stage_trigger_and_nothing_else() {
     assert!(armed(&db));
 }
 
-/// Every column of every row of a query, as text.
 fn pairs_of(db: &RusqliteSql, sql: &str) -> Vec<Vec<String>> {
     db.with_conn(|c| {
         let mut q = c.prepare(sql).unwrap();
@@ -1284,9 +1184,6 @@ fn before_0020() -> Vec<&'static str> {
     ]
 }
 
-/// The statements a Worker from before the migration runs, and the row
-/// count (`meta.changes`) each reports. Such a Worker compares some of
-/// them with exactly 1.
 async fn old_worker_changes(db: &RusqliteSql) -> Vec<u64> {
     let mut out = Vec::new();
     for sql in [
@@ -1312,18 +1209,12 @@ async fn old_worker_changes(db: &RusqliteSql) -> Vec<u64> {
     out
 }
 
-/// Rollback safety. Until a recount has switched the counters on, a
-/// Worker from before the migration sees the catalogue it knows: every
-/// statement reports the row count it did, and writes the rows it did.
-/// After `usage_off` it is so again.
 #[tokio::test]
 async fn an_old_worker_is_not_disturbed_until_the_counters_are_on() {
     let old = RusqliteSql::open_in_memory().unwrap();
     for script in before_0020() {
         old.apply(script).unwrap();
     }
-    // And the migrations after it: the usage counters are the only
-    // difference between the two.
     old.apply(MIGRATION_0021).unwrap();
     old.apply(MIGRATION_0022).unwrap();
     old.apply(MIGRATION_SCRUB).unwrap();
@@ -1344,14 +1235,11 @@ async fn an_old_worker_is_not_disturbed_until_the_counters_are_on() {
     assert_eq!(old_worker_changes(&new).await, expected);
     assert_eq!(new.writes().billed(), expected_rows);
 
-    // Switched on, a statement reports the counter row with its own:
-    // what a Worker from before the migration would take for a conflict.
     new.apply(ARM_USAGE).unwrap();
     let on = old_worker_changes(&new).await;
     assert_ne!(on, expected);
     assert!(on.iter().all(|n| *n >= 1));
 
-    // Switched off before such a Worker is put back: as before.
     let catalog = SqlCatalog::new(new);
     catalog.usage_off().await.unwrap();
     catalog.sql.reset_writes();

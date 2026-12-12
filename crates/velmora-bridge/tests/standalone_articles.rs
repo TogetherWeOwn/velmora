@@ -1,9 +1,3 @@
-//! Standalone yEnc articles: a new plan posts every article as its own
-//! single-part yEnc file under its own random name, with nothing that ties
-//! the articles of one extent together. A row planned before that keeps
-//! the multi-part form it was posted in. Both forms post, repost
-//! byte-identically, verify and read back cold.
-
 mod nntp_support;
 
 use nntp_support::*;
@@ -12,8 +6,6 @@ use velmora_bridge::fetch::ColdFetch;
 use velmora_bridge::recovery::ArticleManifest;
 use velmora_bridge::*;
 
-/// Three articles: one full article 0 (header plus 11 chunks), one full,
-/// one short.
 const PLAIN_LEN: usize = 1_500_000;
 /// Usenet providers commonly cap an article near 1 MiB; ours stay under.
 const ARTICLE_BOUND: usize = 1024 * 1024;
@@ -24,8 +16,6 @@ enum Form {
     Legacy,
 }
 
-/// The yEnc framing lines of a posted article: `=ybegin`, the `=ypart`
-/// line if any, and `=yend`.
 struct Framing {
     begin: String,
     part: Option<String>,
@@ -47,9 +37,6 @@ fn framing(article: &[u8]) -> Framing {
 }
 
 impl Rig {
-    /// Seeds an extent and posts it in `form`. A legacy plan is made the
-    /// way an older version left it: the plan is stored while posting is
-    /// refused, then its rows lose their own yEnc name.
     async fn posted_as(&self, n: u8, form: Form) -> (Seeded, Vec<ArticleRow>) {
         let s = self.seed(n, &marked_plaintext(PLAIN_LEN)).await;
         if form == Form::Legacy {
@@ -86,10 +73,6 @@ impl Rig {
     }
 }
 
-/// A new plan: every article is `=ybegin line=128 size=<own payload>
-/// name=<own random name>`, no `=ypart`, `=yend size=<own payload>
-/// crc32=`. No part number, no range and no extent size reach the wire,
-/// and the name has nothing in common with the message-id.
 #[tokio::test]
 async fn new_plans_post_standalone_single_part_articles() {
     let rig = simple_rig().await;
@@ -121,7 +104,6 @@ async fn new_plans_post_standalone_single_part_articles() {
         }
         assert!(!String::from_utf8_lossy(&article).contains(&extent_size));
 
-        // The checksum is of this article's payload alone.
         let mut payload = vec![0u8; row.cipher_len as usize];
         let part = decode_part_to(
             &row.message_id,
@@ -138,9 +120,6 @@ async fn new_plans_post_standalone_single_part_articles() {
     assert_eq!(names.len(), plan.len(), "every article has its own name");
 }
 
-/// A row planned before standalone articles is posted in the multi-part
-/// form it always had: part `idx + 1` of the extent's articles, its range,
-/// and the name taken from the message-id.
 #[tokio::test]
 async fn legacy_rows_keep_the_multi_part_form() {
     let rig = simple_rig().await;
@@ -183,9 +162,6 @@ async fn legacy_rows_keep_the_multi_part_form() {
     }
 }
 
-/// The provider loses an article after the first post; the job's
-/// successor posts it again, and the stored bytes are the same, in
-/// either form.
 async fn repost_is_byte_identical_in(form: Form, n: u8) {
     let rig = simple_rig().await;
     let s = rig.seed(n, &marked_plaintext(PLAIN_LEN)).await;
@@ -200,7 +176,6 @@ async fn repost_is_byte_identical_in(form: Form, n: u8) {
         });
         rig.bridge.clock.advance_secs(LEASE_SECS + 1);
     }
-    // The job dies before it records the plan (both tries fail).
     rig.bridge.catalog.fail_mark_posted.set(2);
     rig.run_post(&s).await;
     let plan = rig.plan(&s).await;
@@ -227,8 +202,6 @@ async fn repost_of_a_legacy_article_is_byte_identical() {
     repost_is_byte_identical_in(Form::Legacy, 4).await;
 }
 
-/// Verification and a cold read rely on the stored offsets, lengths and
-/// SHA-256 alone, never on yEnc part numbers: both forms pass.
 async fn verify_and_cold_read_in(form: Form, n: u8) {
     let rig = simple_rig().await;
     let (s, _) = rig.posted_as(n, form).await;
@@ -261,9 +234,6 @@ async fn legacy_articles_verify_and_read_cold() {
     verify_and_cold_read_in(Form::Legacy, 6).await;
 }
 
-/// The recovery record carries each row's yEnc name, so a replayed row
-/// reposts in its own form. A record of a legacy row has no `yenc_name`
-/// key at all (the same bytes as before) and reads back as legacy.
 #[tokio::test]
 async fn the_plan_record_keeps_each_rows_form() {
     let rig = simple_rig().await;
@@ -283,10 +253,6 @@ async fn the_plan_record_keeps_each_rows_form() {
     assert_eq!(names, want);
 }
 
-/// The record of a seeded plan carries the seeded form next to the
-/// rows, for a replay to give the catalogue the small form back. A
-/// record of any other plan is the same bytes as before, and a reader
-/// from before the field reads both.
 #[tokio::test]
 async fn the_plan_record_carries_a_seeded_plan() {
     use velmora_bridge::plan::{
@@ -294,7 +260,6 @@ async fn the_plan_record_carries_a_seeded_plan() {
     };
     use velmora_bridge::recovery::ArticleRecord;
 
-    /// The record as a Worker from before packed plans reads it.
     #[derive(serde::Deserialize)]
     struct Before {
         plan_rev: u32,
@@ -332,14 +297,11 @@ async fn the_plan_record_carries_a_seeded_plan() {
     assert_eq!(back, record);
     let before: Before = serde_json::from_value(json).unwrap();
     assert_eq!((before.plan_rev, &before.articles), (1, &record.articles));
-    // A replay takes the seeded form when it is these very rows.
     let replayed = back.rows(ArticleState::Posted).unwrap();
     assert!(same_plan(&replayed, &rows));
     let again = repack(&extent.id, size, &replayed, back.packed.as_deref());
     assert_eq!(again.as_deref(), Some(&blob[..]));
 
-    // A plan that was drawn at random: its packed form is made from the
-    // rows of the record, so the record does not carry it.
     let explicit = pack_explicit(&extent.id, size, &plan).unwrap();
     let stored = StoredPlan {
         rows: plan.clone(),
@@ -353,29 +315,21 @@ async fn the_plan_record_carries_a_seeded_plan() {
     let replayed = record.rows(ArticleState::Posted).unwrap();
     assert_eq!(repack(&extent.id, size, &replayed, None), Some(explicit));
 
-    // A seeded form that is not the rows of its record is not taken:
-    // the rows are what was posted.
     let got = repack(&extent.id, size, &replayed, Some(&blob)).unwrap();
     assert_eq!(seed_of(&got), None);
     let expanded = expand(&extent.id, size, &got, None, None).unwrap();
     assert!(same_plan(&expanded, &plan));
-    // Rows that are not the engine's cuts stay rows.
     let mut odd = replayed.clone();
     odd[0].cipher_len -= 1;
     assert_eq!(repack(&extent.id, size, &odd, Some(&blob)), None);
 }
 
-/// The record of a plan with parity carries the addendum next to the
-/// packed plan it is beside, and never without it. A record of a plan
-/// without parity is the same bytes as before, and a reader from before
-/// the field reads both.
 #[tokio::test]
 async fn the_plan_record_carries_the_parity_addendum() {
     use velmora_bridge::parity;
     use velmora_bridge::plan::{plan_seeded, StoredPlan};
     use velmora_bridge::recovery::ArticleRecord;
 
-    /// The record as a Worker from before parity reads it.
     #[derive(serde::Deserialize)]
     struct Before {
         plan_rev: u32,
@@ -417,7 +371,6 @@ async fn the_plan_record_carries_the_parity_addendum() {
     };
     let record = ArticleManifest::of(&extent, &stored);
     assert_eq!(record.parity.as_deref(), Some(&addendum[..]));
-    // The data articles only: the addendum says where the others are.
     assert_eq!(record.articles.len(), rows.len());
     let json = serde_json::to_value(&record).unwrap();
     assert!(json["parity"].is_string());
@@ -438,7 +391,6 @@ async fn the_plan_record_carries_the_parity_addendum() {
         json["packed"].as_str().map(String::from).as_ref()
     );
 
-    // Without parity: no key at all, the record of before.
     let plain = StoredPlan {
         parity: None,
         ..stored.clone()
@@ -452,7 +404,6 @@ async fn the_plan_record_carries_the_parity_addendum() {
     let back: ArticleManifest = serde_json::from_value(plain_json).unwrap();
     assert_eq!((back.parity.as_ref(), &back), (None, &without));
 
-    // A plan of rows has no addendum to carry.
     let as_rows = StoredPlan {
         packed: None,
         ..stored

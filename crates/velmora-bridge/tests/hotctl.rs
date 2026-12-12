@@ -174,7 +174,6 @@ fn idle_walks_down_in_bounded_steps_and_honors_both_cooldowns() {
         let mut c = Counters::default();
         let mut changes = Vec::new();
         for h in 0..14 * 24 {
-            // 192 extent reads/day, below the gate even after convergence.
             c.hit += 8 * EXTENT_BYTES;
             let d = decide(inputs(h, 0, 0, c), &state, &p);
             let cap = state.cap.unwrap();
@@ -257,9 +256,6 @@ fn repeated_18_hour_cohort_recovers_the_hit_floor_within_six_runs() {
     const DAY_BYTES: u64 = 2_000_000_000_000;
     const HOURLY_BYTES: u64 = DAY_BYTES / 24;
     const COHORT_GIB: u64 = 115;
-    // The 18 h cohort is revisited, and repeated reads of its same extents
-    // make traffic larger than unique cache occupancy. The baseline is the
-    // measured warm workload before this step, at a smaller request rate.
     let mut state = State {
         cap: Some(p.fixed_cap),
         sample: Some(Sample {
@@ -307,7 +303,7 @@ fn stationary_workload_changes_direction_at_most_twice_and_idle_recovers() {
     for h in 0..14 * 24 {
         if h > 0 && h <= 7 * 24 {
             c.hit += 23 * EXTENT_BYTES;
-            c.miss[11] += EXTENT_BYTES; // Stable ~96% hit ratio, above floor, below shrink margin.
+            c.miss[11] += EXTENT_BYTES;
         }
         let d = decide(inputs(h, 100, 18, c), &state, &p);
         let step = d.target.cmp(&state.cap.unwrap_or(p.fixed_cap));
@@ -330,8 +326,6 @@ fn growth_doubles_at_most_and_reports_unmet_hit_floor_at_max() {
     let mut state = State::default();
     let mut c = Counters::default();
     for h in 0..14 * 24 {
-        // Uniform 2 TB/day with 18 h reuse needs 1.5 TB of occupancy.
-        // A byte-reuse model with that deterministic age never hits at 1 TiB.
         let cap = state.cap.unwrap_or(p.fixed_cap);
         if h > 0 {
             c.miss[4] += 2_000_000_000_000 / 24;

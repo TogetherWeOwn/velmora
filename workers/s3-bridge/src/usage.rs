@@ -32,8 +32,6 @@ pub const COVERAGE_READ_PATH: &str = "/tenant-usage-coverage-read";
 pub const ADMIN_DOWNLOADS_PATH: &str = "/_admin/usage/tenant-downloads";
 const URL: &str = "https://tenant-usage.invalid/tenant-usage";
 const FLUSH_MS: i64 = 1_000;
-/// Allow another request to replace a timer if its invocation stopped
-/// before draining the isolate buffer.
 const REPLACE_TIMER_MS: i64 = 5_000;
 const STORAGE_LIMIT: &str = "TENANT_STORAGE_LIMIT_BYTES";
 const COVERAGE_URL: &str = "https://tenant-usage.invalid/tenant-usage-coverage";
@@ -361,8 +359,6 @@ impl Meter for UsageMeter<'_> {
     }
 }
 
-/// Read or establish the first full production day. Cron does this at
-/// startup even when there is no tenant traffic or management reader.
 pub async fn coverage_start(env: &Env) -> Result<i64> {
     if let Some(start) = COVERAGE_START.get() {
         return Ok(start);

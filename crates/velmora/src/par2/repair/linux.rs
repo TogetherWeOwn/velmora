@@ -86,8 +86,6 @@ fn reaper_with(
     cache: &Mutex<Option<Reaper>>,
     start_worker: impl FnOnce(Reaper) -> io::Result<()>,
 ) -> io::Result<Reaper> {
-    // Serialize startup, but cache only success so transient thread exhaustion
-    // rejects this attempt without disabling repair for the process lifetime.
     let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = cached.as_ref() {
         return Ok(Arc::clone(pending));
@@ -196,7 +194,6 @@ impl Process {
         // process_group(0) made its PID the PGID; both IDs remain reserved.
         if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
             let err = io::Error::last_os_error();
-            // An already-exited leader or empty group needs no signal.
             if err.raw_os_error() != Some(libc::ESRCH) {
                 return Err(err);
             }

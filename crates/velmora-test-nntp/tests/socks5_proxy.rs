@@ -1,10 +1,3 @@
-//! The SOCKS5 handshake of `velmora::socks5` over real TCP, against the
-//! synthetic proxy, and an NNTP session through the relayed connection.
-//!
-//! The servers here speak plaintext on loopback, so these tests cover
-//! the proxy stage and the hand-over to the target's stream. The TLS
-//! that production runs on the proxied connection is in `socks5_tls.rs`.
-
 use std::io;
 use std::time::Duration;
 
@@ -15,8 +8,6 @@ use velmora::socks5::{self, is_proxy_failure, is_target_failure};
 use velmora::transport::Transport;
 use velmora_test_nntp::{ProxyMode, TestNntpServer, TestSocks5Proxy};
 
-/// The proxy login of a test run, made at run time: no login is written
-/// in the source.
 fn login() -> &'static (String, String) {
     static LOGIN: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     LOGIN.get_or_init(|| {
@@ -33,7 +24,6 @@ fn proxy_pass() -> &'static str {
     &login().1
 }
 
-/// A plain TCP stream as the engine's transport.
 struct Tcp(TcpStream);
 
 impl Transport for Tcp {
@@ -65,7 +55,6 @@ fn nntp_config(server: &TestNntpServer) -> NntpConfig {
     }
 }
 
-/// Runs the handshake for `server` with the given login.
 async fn handshake(
     proxy: &TestSocks5Proxy,
     server: &TestNntpServer,
@@ -78,11 +67,6 @@ async fn handshake(
     (out, tcp)
 }
 
-/// A door in front of `server` that says nothing until the client has
-/// sent one byte, as a TLS server waits for the client's first message.
-/// (The plaintext server greets at once, and a greeting that arrives
-/// with the proxy's reply is refused by the handshake: see
-/// `bytes_after_the_reply_are_refused`.)
 async fn client_speaks_first(server: &TestNntpServer) -> std::net::SocketAddr {
     let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = door.local_addr().unwrap();
@@ -103,9 +87,6 @@ async fn client_speaks_first(server: &TestNntpServer) -> std::net::SocketAddr {
     addr
 }
 
-/// Through a correct proxy the engine logs in to the server and reads an
-/// article: the proxy was asked for exactly the server, by name, and
-/// nothing of the server's stream was lost to the handshake.
 #[tokio::test]
 async fn an_nntp_session_runs_through_the_proxy() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -120,7 +101,6 @@ async fn an_nntp_session_runs_through_the_proxy() {
     socks5::connect(&mut tcp, proxy_user(), proxy_pass(), &cfg.host, cfg.port)
         .await
         .unwrap();
-    // The client's first byte opens the door; the server greets after it.
     tcp.write_all(&[0]).await.unwrap();
 
     let mut client = NntpClient::connect(tcp, &cfg).await.unwrap();
@@ -135,8 +115,6 @@ async fn an_nntp_session_runs_through_the_proxy() {
     assert_eq!(proxy.connections(), 1);
 }
 
-/// A wrong login is refused by the proxy: a proxy failure, and the
-/// proxy was never asked to connect anywhere.
 #[tokio::test]
 async fn a_wrong_login_is_a_proxy_failure() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -154,12 +132,9 @@ async fn a_wrong_login_is_a_proxy_failure() {
     assert!(proxy.targets().is_empty());
 }
 
-/// A target nothing listens on: the proxy works and says so. That is the
-/// target's failure, not the proxy's.
 #[tokio::test]
 async fn a_dead_target_is_a_target_failure() {
     let proxy = TestSocks5Proxy::spawn(proxy_user(), proxy_pass(), ProxyMode::Relay).await;
-    // A port that was free a moment ago.
     let dead = {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
@@ -172,8 +147,6 @@ async fn a_dead_target_is_a_target_failure() {
     assert!(is_target_failure(&e) && !is_proxy_failure(&e));
 }
 
-/// Every way the proxy can misbehave ends the handshake with the fixed
-/// error for it, as a proxy failure, and with no secret in its text.
 #[tokio::test]
 async fn a_misbehaving_proxy_is_refused() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -205,16 +178,12 @@ async fn a_misbehaving_proxy_is_refused() {
             assert!(!text.contains(secret), "{mode:?}: {text}");
         }
     }
-    // The proxy that connects nowhere by its own reply code 5.
     let proxy =
         TestSocks5Proxy::spawn(proxy_user(), proxy_pass(), ProxyMode::RefuseConnect(5)).await;
     let (out, _tcp) = handshake(&proxy, &server, proxy_user(), proxy_pass()).await;
     assert!(is_target_failure(&out.unwrap_err()));
 }
 
-/// A reply with more bytes than its header says, in one segment: the
-/// handshake refuses it. The extra bytes would otherwise be taken for
-/// the start of the server's stream.
 #[tokio::test]
 async fn bytes_after_the_reply_are_refused() {
     let server = TestNntpServer::spawn_for_test().await;

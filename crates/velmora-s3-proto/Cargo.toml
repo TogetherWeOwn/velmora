@@ -5,10 +5,8 @@ edition = "2021"
 description = "Pure S3 protocol layer (SigV4, wire, upload validation, read planning); no I/O"
 license = "MIT"
 repository = "https://github.com/TogetherWeOwn/velmora"
-# Uses as_chunks, is_multiple_of and is_none_or; same MSRV as the workspace.
 rust-version = "1.89"
 
-# Pins copied from TogetherWeOwn/qerith crates/qerith-core/Cargo.toml at fc09396c.
 [features]
 worker-upload-sha256 = ["dep:wasm-bindgen", "dep:js-sys"]
 

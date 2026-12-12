@@ -209,24 +209,7 @@ neither a sandbox nor a hard disk quota.
 ```sh
 cargo test -p velmora                    # incl. Go-vector interop and age CCTV vectors
 cargo clippy -p velmora --all-targets    # clean, `-D warnings` in CI
-cargo bench -p velmora                   # yEnc ms/MB for the bench gate
+cargo bench -p velmora                   # yEnc ms/MB
 cargo check -p velmora --target wasm32-unknown-unknown --no-default-features [--features worker-transport]
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p velmora --target wasm32-unknown-unknown --no-default-features
 ```
-
-## Bench gate (this PR)
-
-Native x86_64 (`cargo bench`, 1 MiB buffers):
-
-| Case | Time | ms/MB |
-|---|---|---|
-| decode, clean (SIMD path) | 0.37 ms | **0.37** |
-| decode, escape-heavy (scalar lanes) | 1.19 ms | **1.19** |
-| encode | 2.54 ms | 2.54 |
-
-Baseline: TS/V8 implementation at 1.2 ms/MB **on Workers**. Native Rust
-decode beats it (0.37–1.19 ms/MB), but these are different machines and
-runtimes — wasm-on-Workers was NOT measured here. The `workers/bench`
-sibling card should run the same 1 MiB buffers through the deployed
-simd128 build and report `Date.now()` deltas before this gate is called
-fully closed.

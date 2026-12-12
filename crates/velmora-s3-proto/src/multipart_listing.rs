@@ -1,7 +1,3 @@
-//! ListMultipartUploads and ListParts: request parsing, the delimiter fold
-//! over rows the caller fetches in `(key, upload id)` order, and the XML
-//! renderers. Pure: no I/O.
-//!
 //! Uploads list in `(key, upload id)` order. S3 orders the uploads of one
 //! key by initiation time; the markers a client sends back work the same
 //! either way, because they only name the last entry it was given.
@@ -28,11 +24,6 @@ fn url_encoding(target: &Target) -> Result<bool> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ListMultipartUploads
-// ---------------------------------------------------------------------------
-
-/// One open upload as the catalogue returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadEntry {
     pub key: String,
@@ -46,8 +37,6 @@ enum Entry {
     CommonPrefix(String),
 }
 
-/// Where a scan stands: the last row consumed and the CommonPrefix whose
-/// remaining members are skipped.
 #[derive(Clone, Debug, Default)]
 struct Position {
     key: Option<String>,
@@ -55,13 +44,6 @@ struct Position {
     skip_prefix: Option<String>,
 }
 
-/// One ListMultipartUploads page. The caller loops: query the open uploads
-/// of the bucket whose key starts with [`Self::prefix`], sorts after
-/// [`Self::after`] and is not under [`Self::skip_prefix`], in ascending
-/// `(key, upload id)` order; `push` each while `wants_more()`; then
-/// `finish(exhausted)`, where `exhausted` means the scan reached the end
-/// of the prefix range (false = the caller's query budget ran out, which
-/// yields a valid truncated page).
 #[derive(Clone, Debug)]
 pub struct ListUploads {
     bucket: String,
@@ -91,15 +73,10 @@ impl ListUploads {
             .one("upload-id-marker")?
             .filter(|m| !m.is_empty() && key_marker.is_some())
             .map(str::to_owned);
-        // A key marker that is exactly one CommonPrefix under this prefix
-        // and delimiter is the `NextKeyMarker` of a page that ended on that
-        // group: the group is delivered, its members are skipped.
         let skip_prefix = match (&key_marker, &upload_id_marker) {
             (Some(marker), None) => marker
                 .strip_prefix(prefix.as_str())
                 .filter(|rest| {
-                    // The first delimiter after the prefix ends the
-                    // marker. A marker shorter than that names no group.
                     !delimiter.is_empty()
                         && rest
                             .len()
@@ -131,9 +108,6 @@ impl ListUploads {
         &self.prefix
     }
 
-    /// Exclusive lower bound of the next query: every key after this key,
-    /// and with an upload id also the later uploads of the key itself.
-    /// `None` = from the start of the prefix.
     pub fn after(&self) -> Option<(&str, Option<&str>)> {
         self.position
             .key
@@ -141,13 +115,10 @@ impl ListUploads {
             .map(|key| (key, self.position.upload_id.as_deref()))
     }
 
-    /// CommonPrefix already emitted; rows under it are skipped, so the
-    /// caller seeks past it instead of scanning them.
     pub fn skip_prefix(&self) -> Option<&str> {
         self.position.skip_prefix.as_deref()
     }
 
-    /// False once the page holds `max-uploads` entries plus one lookahead.
     pub fn wants_more(&self) -> bool {
         self.max_uploads > 0 && self.entries.len() <= self.max_uploads as usize
     }
@@ -164,7 +135,6 @@ impl ListUploads {
             return Err(ErrorCode::InternalError);
         }
         self.scanned += 1;
-        // Even a skipped group member advances a budget-limited page.
         self.position.key = Some(row.key.clone());
         self.position.upload_id = Some(row.upload_id.clone());
         if self
@@ -197,13 +167,11 @@ impl ListUploads {
         let overflow = self.entries.len() > max;
         let budget = !overflow && !exhausted && max > 0;
         if budget && self.scanned == 0 {
-            // A truncated page that scanned nothing would loop the client forever.
             return Err(ErrorCode::InternalError);
         }
         let truncated = overflow || budget;
         if overflow {
             self.entries.pop();
-            // Revisit the lookahead entry: only delivered entries are consumed.
             self.position = self
                 .entries
                 .last()
@@ -219,10 +187,6 @@ impl ListUploads {
             xml(self.upload_id_marker.as_deref().unwrap_or(""))
         );
         if truncated {
-            // After a CommonPrefix the marker is the prefix itself, so the
-            // next page skips the whole group; otherwise it is the last
-            // upload scanned, which is also right for a page cut short by
-            // the query budget.
             let (key, upload_id) = match &self.position.skip_prefix {
                 Some(p) => (p.as_str(), ""),
                 None => (
@@ -230,8 +194,6 @@ impl ListUploads {
                     self.position.upload_id.as_deref().unwrap_or(""),
                 ),
             };
-            // A page that names its own marker would loop the client; a
-            // caller that seeks past `skip_prefix` never gets here.
             if self.key_marker.as_deref() == Some(key)
                 && self.upload_id_marker.as_deref().unwrap_or("") == upload_id
             {
@@ -278,11 +240,6 @@ impl ListUploads {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ListParts
-// ---------------------------------------------------------------------------
-
-/// One stored part of an upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartEntry {
     pub part_number: u16,
@@ -292,10 +249,8 @@ pub struct PartEntry {
     pub checksum_sha256: Option<String>,
 }
 
-/// The paging of one ListParts request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListParts {
-    /// Parts with a number above this are listed. 0 = from the first.
     pub part_number_marker: u64,
     pub max_parts: u32,
 }
@@ -312,9 +267,6 @@ impl ListParts {
         })
     }
 
-    /// The page over `parts`, every stored part of the upload in ascending
-    /// part number order. `key` and `upload_id` are those of the request;
-    /// a key a request can name is one XML can carry.
     pub fn respond(
         &self,
         bucket: &str,

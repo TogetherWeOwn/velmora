@@ -1,13 +1,3 @@
-//! Contract tests for the walking skeleton (frozen with the contract):
-//!
-//! - `RusqliteSql::batch` is all-or-nothing, and the `tx_guard` CHECK maps
-//!   to `GuardFailed`;
-//! - `BridgeConfig::from_vars` loads the documented `wrangler.toml` vars
-//!   and fails closed on every missing or unsafe value;
-//! - `UnixMs` / `UnixSecs` conversions at fixed times;
-//! - the D1 schema applies cleanly and agrees with the row types;
-//! - every port method is callable through the testkit.
-
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -27,14 +17,8 @@ use velmora_bridge::testkit::{
 };
 use velmora_bridge::*;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// 2025-11-13T00:00:00.123Z.
 const T0: UnixMs = UnixMs(1_762_992_000_123);
 
-/// The backbones that count toward a release in these tests.
 fn bbs() -> Vec<String> {
     ["bb", "bb-a", "bb-b", "bb1", "bb2"]
         .map(String::from)
@@ -56,7 +40,6 @@ async fn count(db: &TestSql, table: &str) -> i64 {
     *count
 }
 
-/// Both engines bind the fixture blob, avoiding SQLite's x'00' syntax.
 const INSERT_BUCKET: &str =
     "INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,disposable,created_at) \
                              VALUES (?1,?2,'p',?3,1,1,?4)";
@@ -75,10 +58,6 @@ async fn seed_bucket(db: &TestSql, id: &str, name: &str) {
         .await
         .unwrap();
 }
-
-// ---------------------------------------------------------------------------
-// RusqliteSql::batch atomicity
-// ---------------------------------------------------------------------------
 
 const GUARD_BUCKET_EXISTS: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM buckets WHERE id = ?1)";
@@ -109,7 +88,6 @@ async fn batch_commits_when_guard_holds() {
 #[tokio::test(flavor = "current_thread")]
 async fn batch_guard_failure_rolls_back_everything() {
     let db = TestSql::with_schema_unrecorded().unwrap();
-    // A statement before the guard and one after it: neither may survive.
     let err = db
         .batch(vec![
             (
@@ -124,7 +102,6 @@ async fn batch_guard_failure_rolls_back_everything() {
     assert!(matches!(err, BridgeError::GuardFailed), "{err:?}");
     assert_eq!(count(&db, "gc").await, 0);
     assert_eq!(count(&db, "tx_guard").await, 0);
-    // The connection is usable afterwards (no transaction left open).
     db.exec(INSERT_GC_MARKER, &[text("x_later"), SqlValue::Int(T0.0)])
         .await
         .unwrap();
@@ -135,7 +112,6 @@ async fn batch_guard_failure_rolls_back_everything() {
 async fn batch_statement_failure_rolls_back_and_is_not_a_guard_loss() {
     let db = TestSql::with_schema_unrecorded().unwrap();
     seed_bucket(&db, "b_0000000000000001", "one").await;
-    // Third statement violates the UNIQUE bucket name.
     let err = db
         .batch(vec![
             (INSERT_GC_MARKER, vec![text("x_a"), SqlValue::Int(T0.0)]),
@@ -148,7 +124,6 @@ async fn batch_statement_failure_rolls_back_and_is_not_a_guard_loss() {
     assert_eq!(count(&db, "gc").await, 0);
     assert_eq!(count(&db, "buckets").await, 1);
 
-    // A CHECK on another table is a plain SQL error, not a guard loss.
     let err = db
         .batch(vec![(
             "INSERT INTO gc(extent_id, action, due_at) VALUES ('x_c', 'bogus', 0)",
@@ -173,15 +148,8 @@ fn guard_violation_rule_matches_sqlite_and_d1_text() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-// The real-data gate is open: catalogue recovery landed and its drills
-// passed. Closing it again must be a deliberate change.
 const _: () = assert!(REAL_DATA_READY, "real-data gate is open");
 
-/// `[vars]` and `[env.dev] vars = { … }` of the shipped `wrangler.toml`.
 fn wrangler_vars() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -222,8 +190,6 @@ fn wrangler_vars() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
 }
 
 const PROVIDER_TLS: &str = r#"[{"id":"p1","host":"nntp.invalid","port":563,"tls":true,"user":"u-fixture","pass":"p-fixture","backbone":"bb1","post":true,"read":true,"max_conns":2}]"#;
-/// A second backbone, read only: outside dev a release needs two backbones
-/// that count toward it, and a configuration with fewer is refused.
 const SECOND_BACKBONE: &str = r#"{"id":"p2","host":"nntp2.invalid","port":563,"tls":true,"user":"u-fixture","pass":"p-fixture","backbone":"bb2","post":false,"read":true,"max_conns":2}"#;
 const PROVIDER_PLAIN: &str = r#"[{"id":"p1","host":"127.0.0.1","port":11119,"tls":false,"user":"testuser","pass":"testpass","backbone":"fake","post":true,"read":true,"max_conns":2}]"#;
 const ADMIN_TOKEN_FIXTURE: &str = "admin-token-fixture-admin-token-fixture";
@@ -232,11 +198,8 @@ fn kek_b64(byte: u8, len: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(vec![byte; len])
 }
 
-/// The shipped prod `S3_HOST` is a placeholder that config refuses (see
-/// `config_loads_from_documented_vars`); fixtures use a concrete host.
 const PROD_HOST_FIXTURE: &str = "velmora-s3.example.workers.dev";
 
-/// `PROVIDER_TLS` and the second backbone: the smallest list prod accepts.
 fn prod_providers() -> String {
     format!(
         "{},{SECOND_BACKBONE}]",
@@ -262,7 +225,6 @@ fn load(vars: &BTreeMap<String, String>) -> std::result::Result<BridgeConfig, Co
 fn config_loads_from_documented_vars() {
     let (prod, dev) = wrangler_vars();
 
-    // Until deploy fills in the account subdomain, prod refuses to start.
     let mut shipped = with_secrets(prod.clone(), &prod_providers());
     shipped.insert("S3_HOST".into(), prod["S3_HOST"].clone());
     assert_eq!(
@@ -278,11 +240,8 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_extent_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.inflight_budget_bytes, 48 * 1024 * 1024);
     assert_eq!(cfg.job_budget_bytes, 90 * 1024 * 1024);
-    // No wait after the two-backbone verify: the release job's own STAT
-    // of every backbone that counts is the last check.
     assert_eq!(cfg.safety_min_age_secs, 0);
     assert_eq!(cfg.verify_delay_secs, 120);
-    // Production keeps the two-stage release; the dev fixture opts in.
     assert!(!cfg.release_at_verify);
     assert_eq!(
         cfg.newsgroups,
@@ -305,40 +264,27 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.maintenance, expected_maintenance);
     assert!(cfg.server_side_copy);
     assert!(cfg.packed_plans);
-    // No parity until it is turned on.
     assert!(!cfg.parity);
-    // A GET above 1 GiB is served in sub-ranges of 1 GiB.
     assert_eq!(cfg.get_fanout_bytes, Some(1 << 30));
     assert!(!cfg.dev_trust_http);
     assert_eq!(cfg.providers.len(), 2);
-    // Production posts on six sockets per job, so that three post jobs fit
-    // one isolate (see below); the grace keeps its default.
     assert_eq!(cfg.post_sockets, 6);
     assert_eq!(cfg.propagation_grace_secs, 21_600);
-    // A PutObject body may be 99 MiB, stored in slices of 8 MiB. The
-    // sweep of writes that were never published ships off in production.
     assert_eq!(cfg.max_put_bytes, 99 * 1024 * 1024);
     assert_eq!(cfg.max_put_bytes, (99 * 1024 * 1024));
     assert_eq!(cfg.slice_bytes, DEFAULT_SLICE_BYTES);
     assert_eq!(cfg.multipart_slice_bytes, cfg.max_extent_bytes);
     assert!(!cfg.intent_sweep);
-    // The orphan collector follows the checked-in switch, so shipping
-    // "off" (before a restore, ops/README.md) needs no test change. The
-    // older collector stays off (above).
     let expected_orphans = match prod["GC_ORPHANS"].as_str() {
         "on" => true,
         "off" => false,
         value => panic!("undocumented GC_ORPHANS value: {value:?}"),
     };
     assert_eq!(cfg.gc_orphans, expected_orphans);
-    // Production ships with every sliced part raising its own stamp.
     assert!(!cfg.defer_part_stamps);
-    // One object holds at most 10 000 extents unless the variable says
-    // fewer.
     assert_eq!(cfg.max_object_extents, 10_000);
     assert_eq!(cfg.max_object_bytes, 5 << 40);
 
-    // The dev environment is complete on its own (envs do not inherit vars).
     let cfg = load(&with_secrets(dev.clone(), PROVIDER_PLAIN)).unwrap();
     assert_eq!(cfg.environment, Environment::Dev);
     assert!(cfg.is_dev());
@@ -353,9 +299,7 @@ fn config_loads_from_documented_vars() {
         ((99 * 1024 * 1024), DEFAULT_SLICE_BYTES, true)
     );
     assert!(!cfg.gc_orphans);
-    // Dev sets no job budget: jobs and requests share the one limit.
     assert_eq!(cfg.job_budget_bytes, cfg.inflight_budget_bytes);
-    // Absent or empty is the default; any other size is taken as given.
     assert_eq!(cfg.hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
     let mut sized = with_secrets(dev, PROVIDER_PLAIN);
     for (value, want) in [("", DEFAULT_HOT_CAP_BYTES), ("0", 0), (" 4096 ", 4096)] {
@@ -405,8 +349,6 @@ fn config_loads_from_documented_vars() {
         bad.insert(key.into(), value.into());
         assert_eq!(load(&bad).unwrap_err(), ConfigError::Invalid(key.into()));
     }
-    // Dev serves a GET above 8 MiB in sub-ranges. Absent, empty or 0:
-    // never in sub-ranges; a size outside 1 MiB..=2 GiB is refused.
     assert_eq!(cfg.get_fanout_bytes, Some(8 << 20));
     for (value, want) in [
         ("", Some(None)),
@@ -437,7 +379,6 @@ fn config_loads_from_documented_vars() {
         assert_eq!(load(&sized).unwrap().grant_refusal_reasons, value == "on");
     }
     sized.remove("GRANT_REFUSAL_REASONS");
-    // A cold read fills the cache only on a re-read unless told otherwise.
     use velmora_bridge::config::ColdFill;
     assert_eq!(cfg.cold_fill, ColdFill::Reread);
     for (value, want) in [
@@ -457,9 +398,6 @@ fn config_loads_from_documented_vars() {
         }
     }
     sized.remove("COLD_FILL");
-    // A cold read uses four connections unless told otherwise, from one
-    // to eight, and never more than fit the byte budget beside one extent
-    // and its copy: 48 MiB less 32 MiB leaves room for ten more.
     assert_eq!(cfg.cold_sockets, 4);
     for (value, want) in [
         ("", Some(4)),
@@ -480,9 +418,6 @@ fn config_loads_from_documented_vars() {
             ),
         }
     }
-    // A budget that fits the rebuild but not all eight sockets lowers
-    // the count. The eighth socket's limit is counted from the
-    // ciphertext: two plaintext extents and seven buffers fall short.
     sized.insert("COLD_SOCKETS".to_string(), "8".to_string());
     for (budget, want) in [("44572768", 8), ("44572767", 7), ("44564480", 7)] {
         sized.insert("INFLIGHT_BUDGET_BYTES".to_string(), budget.to_string());
@@ -496,7 +431,6 @@ fn config_loads_from_documented_vars() {
     }
     sized.remove("COLD_SOCKETS");
     sized.insert("INFLIGHT_BUDGET_BYTES".to_string(), "50331648".to_string());
-    // The catalogue id is one path segment of the stamp keys.
     assert_eq!(cfg.catalogue_id, "main");
     for (value, want) in [("", Some("main")), (" eu-1 ", Some("eu-1")), ("a/b", None)] {
         sized.insert("CATALOGUE_ID".to_string(), value.to_string());
@@ -507,8 +441,6 @@ fn config_loads_from_documented_vars() {
     assert!(!cfg.providers[0].tls);
 }
 
-/// Turning parity off for new plans does not remove the room needed to
-/// rebuild extents whose parity is already stored.
 #[test]
 fn stored_parity_needs_rebuild_room_even_with_parity_off() {
     use velmora_bridge::fetch::{cold_read_bytes, cold_rebuild_bytes, cold_step_bytes};
@@ -524,7 +456,6 @@ fn stored_parity_needs_rebuild_room_even_with_parity_off() {
     let both = cold_step_bytes(cipher, 1) + cold_rebuild_bytes(u64::from(shard), most);
     assert!(read < both && both <= cfg.inflight_budget_bytes);
 
-    // The job budget follows the request budget.
     vars.remove("JOB_BUDGET_BYTES");
     vars.insert("PACKED_PLANS".into(), "on".into());
     vars.insert("COLD_SOCKETS".into(), "1".into());
@@ -541,9 +472,6 @@ fn stored_parity_needs_rebuild_room_even_with_parity_off() {
     }
 }
 
-/// The recovery copy is no part of the service's configuration: off
-/// when unset or blank, and a copy that is refused does not stop the
-/// service.
 #[test]
 fn recovery_copy_is_off_by_default_and_cannot_stop_the_service() {
     use velmora_bridge::remote::RemoteConfig;
@@ -600,10 +528,6 @@ fn replay_read_ahead_requires_explicit_opt_in() {
     );
 }
 
-/// `RECORD_LAYOUT` chooses where new recovery records are written. The
-/// shipped configuration does not set it, so a deploy keeps the flat
-/// names until an operator turns the tenant layout on, and a value that
-/// is neither of the two refuses to start instead of picking one.
 #[test]
 fn record_layout_is_flat_unless_tenant_is_asked_for() {
     use velmora_bridge::recovery::Layout;
@@ -638,7 +562,6 @@ fn record_layout_is_flat_unless_tenant_is_asked_for() {
 
 #[test]
 fn missing_secret_fails_closed() {
-    // Worker-only optional variables. BridgeConfig must never read these.
     const WORKER_ONLY_OPTIONAL: [&str; 5] = [
         "CATALOG_BACKEND",
         "PG_WRITE_TX",
@@ -665,35 +588,28 @@ fn missing_secret_fails_closed() {
     {
         let mut vars = full.clone();
         vars.remove(name);
-        // Without an explicit hot cap, the limit is 100 GiB.
         if name == "HOT_CAP_BYTES" {
             assert_eq!(load(&vars).unwrap().hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
             continue;
         }
-        // Sockets per post job: absent or blank is the default of four.
         if name == "POST_SOCKETS" {
             assert_eq!(load(&vars).unwrap().post_sockets, DEFAULT_POST_SOCKETS);
             vars.insert(name.clone(), "  ".into());
             assert_eq!(load(&vars).unwrap().post_sockets, DEFAULT_POST_SOCKETS);
             continue;
         }
-        // An absent or blank batch size preserves single-extent messages.
         if name == "POST_BATCH_SIZE" {
             assert_eq!(load(&vars).unwrap().post_batch_size, 1);
             vars.insert(name.clone(), "  ".into());
             assert_eq!(load(&vars).unwrap().post_batch_size, 1);
             continue;
         }
-        // Connections of a read from Usenet: absent or blank is the
-        // default of four.
         if name == "COLD_SOCKETS" {
             assert_eq!(load(&vars).unwrap().cold_sockets, DEFAULT_COLD_SOCKETS);
             vars.insert(name.clone(), "  ".into());
             assert_eq!(load(&vars).unwrap().cold_sockets, DEFAULT_COLD_SOCKETS);
             continue;
         }
-        // Sliced PutObject: absent or blank, a PUT is one extent as
-        // before, and nothing is swept.
         if name == "MAX_PUT_BYTES" || name == "INTENT_SWEEP" {
             for _ in 0..2 {
                 let cfg = load(&vars).unwrap();
@@ -708,7 +624,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Omitting the orphan collector switch keeps dropped parts.
         if name == "GC_ORPHANS" {
             for _ in 0..2 {
                 assert!(!load(&vars).unwrap().gc_orphans);
@@ -716,8 +631,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // The recovery copy: absent or blank is off. It is no part of
-        // this configuration and cannot stop the service.
         if name == "RECOVERY_COPY" {
             for _ in 0..2 {
                 load(&vars).unwrap();
@@ -728,8 +641,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // The verify mode: absent or blank is the full read of every
-        // extent, the stage as it was before the switch existed.
         if name == "VERIFY_MODE" {
             for _ in 0..2 {
                 assert_eq!(
@@ -740,8 +651,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Packed plans: absent or blank is off, the way a catalogue was
-        // before the switch existed.
         if name == "PACKED_PLANS" {
             for _ in 0..2 {
                 assert!(!load(&vars).unwrap().packed_plans);
@@ -749,8 +658,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Who releases after a verify round: absent or blank is the
-        // release job, as before the switch existed.
         if name == "RELEASE_AT_VERIFY" {
             for _ in 0..2 {
                 assert!(!load(&vars).unwrap().release_at_verify);
@@ -758,8 +665,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Absent or blank: every GET is served by one invocation, as
-        // before the variable existed.
         if name == "GET_FANOUT_BYTES" {
             for _ in 0..2 {
                 assert_eq!(load(&vars).unwrap().get_fanout_bytes, None);
@@ -767,8 +672,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Grant refusal reasons: absent or blank is off. Logging only;
-        // no value of it changes an admission decision.
         if name == "GRANT_REFUSAL_REASONS" {
             for _ in 0..2 {
                 assert!(!load(&vars).unwrap().grant_refusal_reasons);
@@ -776,9 +679,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // Where permits come from: absent or blank is the catalogue's
-        // slot rows, as before the switch existed. The Worker reads it,
-        // not this configuration.
         if name == "PERMITS" {
             use velmora_bridge::gate::PermitMode;
             for _ in 0..2 {
@@ -789,8 +689,6 @@ fn missing_secret_fails_closed() {
             }
             continue;
         }
-        // The job budget: absent or blank is the request budget, which
-        // is the smaller of the two bounds, so nothing fails open.
         if name == "JOB_BUDGET_BYTES" {
             let cfg = load(&vars).unwrap();
             assert_eq!(cfg.job_budget_bytes, cfg.inflight_budget_bytes);
@@ -813,8 +711,6 @@ fn missing_secret_fails_closed() {
     }
 }
 
-/// The light check: `body` unless asked for, and every value of it
-/// checked when the Worker starts.
 #[test]
 fn verify_mode_is_body_unless_light_is_asked_for() {
     use velmora_bridge::config::{VerifyConfig, VerifyMode};
@@ -830,7 +726,6 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     };
     let invalid = |k: &str| Err(ConfigError::Invalid(k.to_string()));
 
-    // Nothing set: the full read of every extent.
     let unset = with(&prod, &[]).unwrap();
     assert_eq!(unset, VerifyConfig::default());
     assert_eq!(unset.mode, VerifyMode::Body);
@@ -857,7 +752,6 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     assert_eq!(over.size_command("p1"), Some(SizeCommand::Over));
     assert_eq!(over.size_command("p2"), None);
 
-    // The overlap of a round's backbones: off unless asked for.
     assert!(!unset.overlap);
     assert_eq!(with(&prod, &[("VERIFY_OVERLAP", "off")]).unwrap(), unset);
     assert_eq!(with(&prod, &[("VERIFY_OVERLAP", "")]).unwrap(), unset);
@@ -869,14 +763,12 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
         );
     }
 
-    // No mode but the two.
     for mode in ["Light", "stat", "off", "sampled"] {
         assert_eq!(
             with(&prod, &[("VERIFY_MODE", mode)]),
             invalid("VERIFY_MODE")
         );
     }
-    // The sample: a number of percent, at most 100.
     for (percent, ppm) in [
         ("2", 20_000),
         ("100", 1_000_000),
@@ -895,7 +787,6 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
             "{percent}"
         );
     }
-    // Less than 1 % is a test setting.
     for percent in ["0", "0.5", "0.9999"] {
         assert!(matches!(
             with(&prod, &[("VERIFY_SAMPLE_PERCENT", percent)]),
@@ -904,7 +795,6 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
     }
     let none = with(&dev, &[("VERIFY_SAMPLE_PERCENT", "0")]).unwrap();
     assert_eq!(none.sample_ppm, 0);
-    // The period of full reads after a failed sample.
     for secs in ["59", "0", "2592001", "day"] {
         assert_eq!(
             with(&prod, &[("VERIFY_ESCALATE_SECS", secs)]),
@@ -912,8 +802,6 @@ fn verify_mode_is_body_unless_light_is_asked_for() {
             "{secs}"
         );
     }
-    // The size commands: known providers, known commands. A typo would
-    // leave the provider on `STAT` without a word.
     for json in [
         r#"{"p9":"head"}"#,
         r#"{"p1":"xhdr"}"#,
@@ -942,7 +830,6 @@ fn config_rejects_invalid_and_unsafe_values() {
     };
     let invalid = |k: &str| ConfigError::Invalid(k.to_string());
 
-    // Safety rules (the gate itself is pinned at compile time below).
     for base in [&prod, &dev] {
         let mut full = base.clone();
         full.insert("GC_MODE".into(), "full".into());
@@ -961,7 +848,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         ConfigError::Refused(_)
     ));
 
-    // Optional settings: a value that is set must be valid.
     for (name, bad) in [
         ("POST_SOCKETS", "0"),
         ("POST_SOCKETS", "9"),
@@ -972,12 +858,9 @@ fn config_rejects_invalid_and_unsafe_values() {
         ("COLD_SOCKETS", "9"),
         ("PROPAGATION_GRACE_SECS", "-1"),
         ("PROPAGATION_GRACE_SECS", "6h"),
-        // Below one extent, above what the edge lets through, not a number.
         ("MAX_PUT_BYTES", "16777215"),
         ("MAX_PUT_BYTES", "5368709121"),
         ("MAX_PUT_BYTES", "99MiB"),
-        // No slice, a slice above one extent, more than 16 slices in
-        // the largest body (99 MiB in slices of 6 MiB are 17).
         ("SLICE_BYTES", "0"),
         ("SLICE_BYTES", "16777217"),
         ("SLICE_BYTES", "6291456"),
@@ -1009,8 +892,6 @@ fn config_rejects_invalid_and_unsafe_values() {
     tuned.insert("PROPAGATION_GRACE_SECS".into(), "0".into());
     let cfg = load(&tuned).unwrap();
     assert_eq!((cfg.post_sockets, cfg.propagation_grace_secs), (8, 0));
-    // Who releases after a verify round: absent, blank and `off` leave
-    // it to the release job.
     let mut tuned = prod.clone();
     tuned.remove("RELEASE_AT_VERIFY");
     assert!(!load(&tuned).unwrap().release_at_verify);
@@ -1019,14 +900,12 @@ fn config_rejects_invalid_and_unsafe_values() {
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.release_at_verify, on, "RELEASE_AT_VERIFY={value:?}");
     }
-    // Deferred part stamps: absent, blank and `off` are off.
     for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
         let mut tuned = prod.clone();
         tuned.insert("DEFER_PART_STAMPS".into(), value.into());
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.defer_part_stamps, on, "DEFER_PART_STAMPS={value:?}");
     }
-    // Deferral needs collection off.
     let mut tuned = prod.clone();
     tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
     tuned.insert("GC_MODE".into(), "disposable".into());
@@ -1035,14 +914,11 @@ fn config_rejects_invalid_and_unsafe_values() {
     tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
     tuned.insert("INTENT_SWEEP".into(), "on".into());
     assert_eq!(load(&tuned).unwrap_err(), invalid("DEFER_PART_STAMPS"));
-    // The parity switch: absent, blank and `off` are off.
     for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
         let mut tuned = prod.clone();
         tuned.insert("PARITY".into(), value.into());
         assert_eq!(load(&tuned).unwrap().parity, on, "PARITY={value:?}");
     }
-    // Parity is stored beside a packed plan: on without packed plans it
-    // would give no extent parity, so it is refused.
     for packed in ["off", ""] {
         let mut tuned = prod.clone();
         tuned.insert("PARITY".into(), "on".into());
@@ -1054,8 +930,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         tuned.insert("PARITY".into(), "off".into());
         assert!(!load(&tuned).unwrap().packed_plans);
     }
-    // A packed plan counts its newsgroups in one byte; with parity on a
-    // longer list would fall back to plans of rows, without parity.
     let many = |n: usize| {
         (0..n)
             .map(|i| format!("alt.binaries.g{i}"))
@@ -1081,8 +955,6 @@ fn config_rejects_invalid_and_unsafe_values() {
             }
         }
     }
-    // The limits of the slice settings themselves are accepted, and the
-    // default slice is never above one extent.
     for (put, slice, sweep) in [
         ("16777216", "16777216", "off"),
         ("103809024", "6488064", " on "),
@@ -1098,8 +970,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         assert_eq!(cfg.multipart_slice_bytes, cfg.slice_bytes);
         assert_eq!(cfg.intent_sweep, sweep.trim() == "on");
     }
-    // The collector of orphaned upload parts: its own switch, whatever
-    // GC_MODE says.
     for (orphans, on) in [
         ("off", false),
         ("", false),
@@ -1126,9 +996,6 @@ fn config_rejects_invalid_and_unsafe_values() {
     small.remove("MAX_PUT_BYTES");
     let cfg = load(&small).unwrap();
     assert_eq!((cfg.max_put_bytes, cfg.slice_bytes), (4_194_304, 4_194_304));
-    // More than 16 slices (99 MiB in slices of 4 MiB are 25): the error
-    // names the variable that was set, not the slice that followed from
-    // the extent.
     small.remove("SLICE_BYTES");
     assert_eq!(
         set(&small, "MAX_PUT_BYTES", "103809024"),
@@ -1140,7 +1007,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         invalid("SLICE_BYTES")
     );
 
-    // Shape and range.
     assert_eq!(set(&prod, "ENVIRONMENT", "staging"), invalid("ENVIRONMENT"));
     assert_eq!(set(&prod, "GC_MODE", "on"), invalid("GC_MODE"));
     for bad in ["100GiB", "-1", "1.5", "9223372036854775808"] {
@@ -1179,9 +1045,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         set(&prod, "INFLIGHT_BUDGET_BYTES", "33554431"),
         invalid("INFLIGHT_BUDGET_BYTES")
     );
-    // Twice the plaintext is not enough: a cold read charges twice the
-    // ciphertext (33,562,720 bytes for the largest extent), and a budget
-    // under that could never charge one.
     for short in ["33554432", "33562719"] {
         assert_eq!(
             set(&prod, "INFLIGHT_BUDGET_BYTES", short),
@@ -1189,9 +1052,6 @@ fn config_rejects_invalid_and_unsafe_values() {
             "{short}"
         );
     }
-    // The job budget: from the request budget to 1.5 times it or
-    // MAX_JOB_BUDGET_BYTES (90 MiB), whichever is more. At the shipped
-    // 48 MiB request budget that is 90 MiB, not 72.
     assert_eq!(MAX_JOB_BUDGET_BYTES, 94_371_840);
     for bad in ["50331647", "94371841", "72MiB", "-1"] {
         assert_eq!(
@@ -1211,8 +1071,6 @@ fn config_rejects_invalid_and_unsafe_values() {
         vars.insert("JOB_BUDGET_BYTES".into(), good.into());
         assert_eq!(load(&vars).unwrap().job_budget_bytes, want, "{good:?}");
     }
-    // A request budget whose 1.5 times is above 90 MiB keeps that bound:
-    // 64 MiB allows 96 MiB and not a byte more.
     for (job, ok) in [("100663296", true), ("100663297", false)] {
         let mut vars = with_secrets(prod.clone(), PROVIDER_TLS);
         vars.insert("INFLIGHT_BUDGET_BYTES".into(), "67108864".into());
@@ -1271,15 +1129,12 @@ fn config_rejects_invalid_and_unsafe_values() {
         invalid("NNTP_PROVIDERS")
     );
 
-    // The active KEK version must exist.
     assert_eq!(
         set(&prod, "VELMORA_KEK_ACTIVE", "2"),
         ConfigError::Missing("VELMORA_KEK_2".into())
     );
 }
 
-/// The dashboard's settings: a read-only token, the admin host and the
-/// metrics sample. All three are optional.
 #[test]
 fn admin_read_token_host_and_metrics_sample() {
     let (prod, _) = wrangler_vars();
@@ -1309,7 +1164,6 @@ fn admin_read_token_host_and_metrics_sample() {
         Some(read)
     );
     assert_eq!(set.admin_host.as_deref(), Some("admin.internal"));
-    // The root's dot is the same name: kept as a request is compared.
     let dotted = with(&[("ADMIN_HOST", "admin.internal.")]).unwrap();
     assert_eq!(dotted.admin_host.as_deref(), Some("admin.internal"));
     assert_eq!(set.metrics_sample, 1);
@@ -1318,8 +1172,6 @@ fn admin_read_token_host_and_metrics_sample() {
         "Debug leaks the read token"
     );
 
-    // A read token as long as the admin token, and never the same one:
-    // that would hand the dashboard every route.
     for bad in ["short", ADMIN_TOKEN_FIXTURE] {
         assert_eq!(
             with(&[("ADMIN_READ_TOKEN", bad)]).unwrap_err(),
@@ -1407,24 +1259,18 @@ fn config_errors_and_debug_never_show_secret_values() {
     assert_eq!(msg, "invalid VELMORA_KEK_1");
 }
 
-// ---------------------------------------------------------------------------
-// Time newtypes (fixed instants)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn fixed_time_ms_secs_conversions() {
     assert_eq!(T0.secs(), UnixSecs(1_762_992_000));
     assert_eq!(T0.secs().ms(), UnixMs(1_762_992_000_000));
     assert_eq!(UnixMs(999).secs(), UnixSecs(0));
     assert_eq!(UnixMs(1000).secs(), UnixSecs(1));
-    // Floor, not truncation: just before the epoch is second -1.
     assert_eq!(UnixMs(-1).secs(), UnixSecs(-1));
     assert_eq!(T0.plus_secs(120), UnixMs(1_762_992_120_123));
     assert_eq!(T0.plus_secs(604_800).secs(), UnixSecs(1_763_596_800));
     assert_eq!(T0.plus_ms(-123), UnixMs(1_762_992_000_000));
     assert_eq!(UnixMs(i64::MAX).plus_secs(1), UnixMs(i64::MAX));
     assert_eq!(UnixSecs(i64::MAX).ms(), UnixMs(i64::MAX));
-    // Both serialize as bare JSON numbers.
     assert_eq!(serde_json::to_string(&T0).unwrap(), "1762992000123");
     assert_eq!(serde_json::to_string(&T0.secs()).unwrap(), "1762992000");
 }
@@ -1524,11 +1370,6 @@ async fn grouped_post_turns_each_extent_into_an_individual_attempt() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Schema
-// ---------------------------------------------------------------------------
-
-/// `(table, column) -> CHECK IN list` from the migration text.
 fn check_lists() -> BTreeMap<(String, String), Vec<String>> {
     let mut out = BTreeMap::new();
     let mut table = String::new();
@@ -1623,9 +1464,6 @@ fn ddl_enums_match_row_types() {
     }
 }
 
-/// Inserts one complete row into every table with fixed millisecond
-/// timestamps, then reads the times back unchanged. A renamed or retyped
-/// column fails here.
 #[tokio::test(flavor = "current_thread")]
 async fn ddl_applies_cleanly_with_fixed_times() {
     let db = RusqliteSql::with_schema().unwrap();
@@ -1740,10 +1578,6 @@ async fn ddl_applies_cleanly_with_fixed_times() {
          vec![text("AKVLREVOKED000000001"), text("t_1111111111111111"), text("laptop"), i(3), t.clone(), t.clone()]),
     ];
     let changed = db.batch(rows).await.unwrap();
-    // The committed extent (statement 5) also gets its reference row
-    // in `generation_extents`, written by the migration's trigger.
-    // The usage counters are on in this rig: the generation (3), both
-    // extents (5, 12) and the outbox row (10) each move one counter row.
     let want: Vec<u64> = (0..changed.len())
         .map(|n| 1 + u64::from(n == 5) + u64::from([3, 5, 10, 12].contains(&n)))
         .collect();
@@ -1819,7 +1653,6 @@ async fn ddl_applies_cleanly_with_fixed_times() {
         .unwrap();
     assert_eq!(revoked_time, vec![vec![t.clone(), t]]);
 
-    // Foreign keys are enforced, as on D1.
     let err = db
         .exec(
             "INSERT INTO objects(bucket_id,key,generation_id) VALUES ('b_1','k2','g_missing')",
@@ -1830,11 +1663,6 @@ async fn ddl_applies_cleanly_with_fixed_times() {
     assert!(matches!(err, BridgeError::Sql(_)));
 }
 
-// ---------------------------------------------------------------------------
-// Every port through the testkit
-// ---------------------------------------------------------------------------
-
-/// A connector that never connects (the real one is the engine client).
 struct NoConnector;
 enum NoSession {}
 
@@ -1890,8 +1718,6 @@ fn sample_extent(bucket: &BucketId) -> ExtentRow {
     }
 }
 
-/// One call per `Catalog` method. Results are not asserted here: the
-/// catalogue lanes own its behaviour; this proves the contract is callable.
 async fn exercise_catalog<C: Catalog>(c: &C) {
     let bucket = Bucket {
         id: BucketId::mint([1; 8]),
@@ -2107,7 +1933,6 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn contract_compiles_against_fakes() {
-    // Blob store: put with metadata, ranged get, head, delete.
     let blobs = MemBlobStore::new();
     let (b, x) = (BucketId::mint([2; 8]), ExtentId::mint([2; 13]));
     let digest: [u8; 32] = Sha256::digest(b"0123456789").into();
@@ -2136,13 +1961,11 @@ async fn contract_compiles_against_fakes() {
     assert_eq!(blobs.get(&x.safety_key(), None).await.unwrap(), None);
     assert_eq!(blobs.head(&x.cache_key()).await.unwrap(), None);
 
-    // Clock.
     let clock = FixedClock::new(T0);
     clock.advance_secs(2);
     clock.advance_ms(-1);
     assert_eq!(clock.now(), UnixMs(T0.0 + 1999));
 
-    // Job sink with lost notifications.
     let jobs = FakeJobs::new();
     let job = Job::Gc { v: JOB_VERSION };
     jobs.drop_next(1);
@@ -2156,18 +1979,15 @@ async fn contract_compiles_against_fakes() {
     assert_eq!(jobs.take().len(), 101);
     assert!(jobs.sent().is_empty());
 
-    // KEK.
     let kek = TestKek::with_versions(2, &[(1, [1; 32]), (2, [2; 32])]);
     assert_eq!(kek.active().0, 2);
     assert_eq!(kek.version(1).unwrap().expose(), &[1; 32]);
     assert!(kek.version(3).is_none());
     assert!(!format!("{:?}", kek.active().1).contains('2'));
 
-    // Catalogue over the selected test backend, every method.
     let catalog = SqlCatalog::new(TestSql::with_schema().unwrap());
     exercise_catalog(&catalog).await;
 
-    // The service core over the fakes: handle, run_job, dispatch.
     let (_, dev) = wrangler_vars();
     let vars = with_secrets(dev, PROVIDER_PLAIN);
     let cfg = load(&vars).unwrap();
@@ -2195,14 +2015,6 @@ async fn contract_compiles_against_fakes() {
     assert!((200..600).contains(&resp.status));
 }
 
-// ---------------------------------------------------------------------------
-// Regressions from the contract review
-// ---------------------------------------------------------------------------
-
-/// The verify stage's missing-article backoff (2 min, 10 min, 1 h, 6 h,
-/// then record `missing`) is derived from the lease alone: `attempts`
-/// counts the claim that produced the lease, `cursor` is the backbone
-/// resume point.
 #[test]
 fn lease_carries_attempts_and_cursor() {
     const BACKOFF_SECS: [u32; 4] = [120, 600, 3_600, 21_600];
@@ -2224,8 +2036,6 @@ fn lease_carries_attempts_and_cursor() {
     assert_eq!(lease.cursor, 2);
 }
 
-/// Complete publishes staged extents in place from placements only: the
-/// input type has no field that could carry hashes, keys or headers.
 #[test]
 fn complete_upload_takes_placements_not_extent_rows() {
     let gen = GenerationId::mint(T0, [4; 8]);
@@ -2255,7 +2065,6 @@ fn complete_upload_takes_placements_not_extent_rows() {
         placements,
         now: T0,
     };
-    // Exhaustive destructuring: adding a field to either type fails here.
     let CompleteUpload {
         generation,
         placements,
@@ -2316,8 +2125,6 @@ async fn sql_rejects_more_than_100_params_like_d1() {
         "an over-limit statement rolls back its batch"
     );
 
-    // An integer crosses to D1 as a JS number: one that a number does
-    // not hold exactly is refused, by the fixture as by the adapter.
     for ok in [MAX_SQL_INT, -MAX_SQL_INT, 0] {
         db.query("SELECT ?1", &[SqlValue::Int(ok)]).await.unwrap();
     }
@@ -2406,12 +2213,10 @@ fn kek_ring_loads_every_version_up_to_active() {
         "nothing above the active version"
     );
 
-    // Only the active version is mandatory.
     assert_eq!(
         KekRing::from_vars(2, |k| vars.get(k).cloned()).unwrap_err(),
         ConfigError::Missing("VELMORA_KEK_2".into())
     );
-    // A present but malformed older key still fails closed.
     vars.insert("VELMORA_KEK_2".into(), kek_b64(0x02, 16));
     assert_eq!(
         KekRing::from_vars(3, |k| vars.get(k).cloned()).unwrap_err(),
@@ -2587,8 +2392,6 @@ fn fail_classes_are_fixed_strings() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn mem_blob_store_refuses_a_digest_mismatch() {
-    // Same rule as the R2 adapter: the store checks the bytes against
-    // `cipher_sha256` and refuses a mismatch without storing anything.
     let blobs = MemBlobStore::new();
     let (b, x) = (BucketId::mint([3; 8]), ExtentId::mint([3; 13]));
     let good: [u8; 32] = Sha256::digest(b"original").into();
@@ -2598,7 +2401,6 @@ async fn mem_blob_store_refuses_a_digest_mismatch() {
         cipher_sha256: d,
     };
 
-    // A wrong digest on an absent key stores nothing.
     let wrong = [0u8; 32];
     let err = blobs
         .put(&x.cache_key(), b"original".to_vec(), &meta(&wrong))
@@ -2607,8 +2409,6 @@ async fn mem_blob_store_refuses_a_digest_mismatch() {
     assert!(matches!(err, BridgeError::Blob(_)), "{err:?}");
     assert!(!blobs.contains(&x.cache_key()));
 
-    // A matching digest stores; one flipped byte against the same digest
-    // is refused and leaves the stored blob untouched.
     blobs
         .put(&x.cache_key(), b"original".to_vec(), &meta(&good))
         .await
@@ -2623,7 +2423,6 @@ async fn mem_blob_store_refuses_a_digest_mismatch() {
         Some(b"original".to_vec())
     );
 
-    // The empty blob has a digest too.
     let empty: [u8; 32] = Sha256::digest(b"").into();
     blobs
         .put(&x.safety_key(), Vec::new(), &meta(&empty))
@@ -2632,11 +2431,6 @@ async fn mem_blob_store_refuses_a_digest_mismatch() {
     assert_eq!(blobs.head(&x.safety_key()).await.unwrap(), Some(0));
 }
 
-// ---------------------------------------------------------------------------
-// Provider pool settings in `NNTP_PROVIDERS`
-// ---------------------------------------------------------------------------
-
-/// One provider entry with the old fields, then `extra` (JSON members).
 fn provider_json(id: &str, extra: &str) -> String {
     let sep = if extra.is_empty() { "" } else { "," };
     format!(
@@ -2646,8 +2440,6 @@ fn provider_json(id: &str, extra: &str) -> String {
 
 fn providers_of(entries: &[String]) -> std::result::Result<Vec<ProviderConfig>, ConfigError> {
     let (prod, _) = wrangler_vars();
-    // A list of one gets the second backbone prod asks for; the entries
-    // under test stay first.
     let second = match entries.len() {
         1 => format!(",{SECOND_BACKBONE}"),
         _ => String::new(),
@@ -2656,15 +2448,9 @@ fn providers_of(entries: &[String]) -> std::result::Result<Vec<ProviderConfig>, 
     load(&with_secrets(prod, &json)).map(|cfg| cfg.providers)
 }
 
-/// `release` says whether a provider's backbone counts toward releasing
-/// the safety copy. It is optional and true when absent; one provider
-/// saying false speaks for its whole backbone. A list with fewer
-/// counting, readable backbones than `REQUIRED_BACKBONES` still loads,
-/// so the Worker keeps serving, and says that the release is paused.
 #[test]
 fn release_backbones_are_counted_and_too_few_pause_the_release() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
-    // `on` puts the provider on a named backbone.
     let on = |id: &str, backbone: &str, extra: &str| {
         provider_json(id, extra).replace(&format!("bb-{id}"), backbone)
     };
@@ -2675,7 +2461,6 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         let cfg = load(&with_secrets(prod, &json))?;
         Ok(cfg.providers.iter().map(|p| p.release).collect())
     };
-    // Whether the list loads with the release paused.
     let paused = |entries: &[String]| -> std::result::Result<bool, ConfigError> {
         let (prod, _) = wrangler_vars();
         let json = format!("[{}]", entries.join(","));
@@ -2688,7 +2473,6 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         Ok(warning.is_some())
     };
 
-    // Absent means it counts; so does an explicit true.
     assert_eq!(
         flags(&[
             provider_json("a", ""),
@@ -2696,7 +2480,6 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         ]),
         Ok(vec![true, true])
     );
-    // Two that count and one that does not.
     assert_eq!(
         flags(&[
             provider_json("a", off),
@@ -2710,20 +2493,15 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         assert_eq!(flags(&[entry, provider_json("b", "")]), invalid, "{bad}");
     }
 
-    // One backbone, however many accounts.
     assert_eq!(paused(&[provider_json("a", "")]), Ok(true));
     assert_eq!(
         paused(&[on("a", "one", ""), on("b", " ONE ", "")]),
         Ok(true)
     );
-    // Two backbones, one of them marked.
     assert_eq!(
         paused(&[provider_json("a", ""), provider_json("b", off)]),
         Ok(true)
     );
-    // One account's mark is its backbone's: the other account on it does
-    // not bring the backbone back, whichever comes first, and whether the
-    // marked one reads, only posts, or is disabled.
     let unread = |json: String| json.replace(r#""read":true"#, r#""read":false"#);
     for marked in [
         on("b", "two", off),
@@ -2736,12 +2514,9 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         assert_eq!(paused(&list), Ok(true), "{marked}");
         list = vec![pair[1].clone(), pair[0].clone(), provider_json("a", "")];
         assert_eq!(paused(&list), Ok(true), "{marked}");
-        // A third backbone that counts makes the two.
         list.push(provider_json("d", ""));
         assert_eq!(paused(&list), Ok(false), "{marked}");
     }
-    // A backbone nothing can be read from, or whose reader is disabled,
-    // proves nothing and does not count.
     for other in [
         unread(provider_json("b", "")),
         provider_json("b", r#""enabled":false"#),
@@ -2750,7 +2525,6 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
         assert_eq!(paused(&list), Ok(true), "{}", list[1]);
     }
 
-    // Dev asks for one backbone: one that counts, and not one that does not.
     let (_, dev) = wrangler_vars();
     let dev_load = |extra: &str| {
         let json = PROVIDER_PLAIN.replace(r#""max_conns":2"#, &format!(r#""max_conns":2{extra}"#));
@@ -2765,9 +2539,6 @@ fn release_backbones_are_counted_and_too_few_pause_the_release() {
     );
 }
 
-/// A provider list written before the pool settings existed still loads,
-/// and means what it meant: first priority, no retention limit, no pool,
-/// enabled.
 #[test]
 fn old_provider_config_parses_with_pool_defaults() {
     let (prod, _) = wrangler_vars();
@@ -2784,7 +2555,6 @@ fn old_provider_config_parses_with_pool_defaults() {
     assert_eq!(p.pool_max_conns, None);
     assert_eq!(p.max_ips, None);
     assert!(p.enabled);
-    // No retention limit: every article is in reach, whatever its age.
     let now = UnixMs(1_800_000_000_000);
     assert!(p.retains(Some(UnixMs(0)), now));
     assert!(p.retains(None, now));
@@ -2794,10 +2564,6 @@ fn proxy_json(host: &str, port: u32, user: &str, pass: &str) -> String {
     format!(r#"{{"host":"{host}","port":{port},"user":"{user}","pass":"{pass}"}}"#)
 }
 
-/// `proxies` is optional: without it a provider is connected directly.
-/// With it, every entry is a SOCKS5 proxy with a login, kept in order.
-/// Neither the provider's nor a proxy's `Debug` shows a proxy's host or
-/// login.
 #[test]
 fn provider_proxies_parse_in_order_and_are_redacted() {
     let direct = providers_of(&[provider_json("a", "")]).unwrap();
@@ -2833,9 +2599,6 @@ fn provider_proxies_parse_in_order_and_are_redacted() {
     assert!(shown.contains("proxies: 2"), "{shown}");
 }
 
-/// A `proxies` list that cannot be used as written is refused as a
-/// whole: nothing in it is dropped or guessed, and a provider is never
-/// left to connect directly because its proxy entry was wrong.
 #[test]
 fn provider_proxies_fail_closed() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
@@ -2845,13 +2608,10 @@ fn provider_proxies_fail_closed() {
         providers_of(&[provider_json("a", &extra)])
     };
     assert!(with(std::slice::from_ref(&ok)).is_ok());
-    // A list that is there and empty is refused: only a provider
-    // without the field is connected directly.
     assert_eq!(with(&[]), invalid);
 
     let long = "x".repeat(256);
     let bad = [
-        // Port, login and host that SOCKS5 or the network cannot carry.
         proxy_json("proxy.example", 0, "u", "p"),
         proxy_json("proxy.example", 65536, "u", "p"),
         proxy_json("proxy.example", 1080, "", "p"),
@@ -2862,7 +2622,6 @@ fn provider_proxies_fail_closed() {
         proxy_json("proxy example", 1080, "u", "p"),
         proxy_json("proxy.example:1080", 1080, "u", "p"),
         proxy_json("socks5://proxy.example", 1080, "u", "p"),
-        // Addresses no proxy of the bridge can have.
         proxy_json("127.0.0.1", 1080, "u", "p"),
         proxy_json("10.1.2.3", 1080, "u", "p"),
         proxy_json("100.64.0.1", 1080, "u", "p"),
@@ -2876,18 +2635,14 @@ fn provider_proxies_fail_closed() {
     ];
     for entry in bad {
         assert_eq!(with(std::slice::from_ref(&entry)), invalid, "{entry}");
-        // Not next to a good one either.
         assert_eq!(with(&[ok.clone(), entry.clone()]), invalid, "{entry}");
     }
-    // Next to the shared range, on both sides: public.
     for host in ["100.63.255.255", "100.128.0.1"] {
         assert!(with(&[proxy_json(host, 1080, "u", "p")]).is_ok(), "{host}");
     }
-    // A login of the longest length SOCKS5 carries is in order.
     let longest = "x".repeat(255);
     assert!(with(&[proxy_json("proxy.example", 1080, &longest, &longest)]).is_ok());
 
-    // The same proxy twice, also in another case; more than the most.
     assert_eq!(with(&[ok.clone(), ok.clone()]), invalid);
     let upper = proxy_json("PROXY.example", 1080, "u2", "p2");
     assert_eq!(with(&[ok.clone(), upper]), invalid);
@@ -2897,10 +2652,6 @@ fn provider_proxies_fail_closed() {
     assert_eq!(with(&many), invalid);
     assert!(with(&many[1..]).is_ok());
 
-    // Every proxy may be in use at the same time, each with its own
-    // address: more proxies than the address limit are refused, and so
-    // is a list without the limit, which nothing could be checked
-    // against.
     for list in [&many[1..], &many[1..2]] {
         let extra = format!(r#""proxies":[{}]"#, list.join(","));
         assert_eq!(providers_of(&[provider_json("a", &extra)]), invalid);
@@ -2919,9 +2670,6 @@ fn provider_proxies_fail_closed() {
     assert!(capped(2, &three[..2]).is_ok());
     assert!(capped(1, &three[..1]).is_ok());
 
-    // The proxy is given the provider's host as a name, and the
-    // certificate is checked against that name: a provider known by an
-    // address, or by a name the request cannot carry, takes no proxy.
     for host in ["203.0.113.5", "nntp", "nntp_1.invalid"] {
         let entry = |extra: &str| {
             let json = provider_json("a", extra).replace("nntp.invalid", host);
@@ -2931,11 +2679,9 @@ fn provider_proxies_fail_closed() {
         assert!(entry("").is_ok(), "{host}");
         let extra = format!(r#""max_ips":4,"proxies":[{ok}]"#);
         assert_eq!(entry(&extra), invalid, "{host}");
-        // The same entry on a provider known by a name is accepted.
         assert!(providers_of(&[provider_json("a", &extra)]).is_ok());
     }
 
-    // Unknown or missing members, and the wrong shape.
     for extra in [
         r#""proxies":[{"host":"proxy.example","port":1080,"user":"u","pass":"p","fallback":"direct"}]"#,
         r#""proxies":[{"host":"proxy.example","port":1080,"user":"u"}]"#,
@@ -2946,7 +2692,6 @@ fn provider_proxies_fail_closed() {
         r#""proxy":{"host":"proxy.example","port":1080,"user":"u","pass":"p"}"#,
         r#""proxy_fallback":"direct""#,
     ] {
-        // With the address limit, so that the entry is the only fault.
         let extra = format!(r#""max_ips":4,{extra}"#);
         assert_eq!(
             providers_of(&[provider_json("a", &extra)]),
@@ -2956,8 +2701,6 @@ fn provider_proxies_fail_closed() {
     }
 }
 
-/// Through a proxy there is no plaintext: `proxies` on a provider
-/// without TLS is refused, in every environment.
 #[test]
 fn provider_proxies_need_tls() {
     let (prod, dev) = wrangler_vars();
@@ -2978,15 +2721,9 @@ fn provider_proxies_need_tls() {
             Err(ConfigError::Invalid("NNTP_PROVIDERS".into()))
         );
     }
-    // The same plaintext provider without a proxy is in order in dev:
-    // it is the proxy that is refused.
     assert_eq!(loads(&dev, &entry(false, "")), Ok(()));
 }
 
-/// `max_ips` is the number of source addresses an account may be
-/// connected from at once. It is optional, at least one, and no more
-/// than the largest connection limit; it may be larger than the
-/// account's own `max_conns`, where it limits nothing.
 #[test]
 fn provider_address_limit_parses_and_fails_closed() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
@@ -3005,12 +2742,9 @@ fn provider_address_limit_parses_and_fails_closed() {
     for bad in ["0", "65", "100000", "-1", "1.5", r#""4""#, "true"] {
         assert_eq!(one(&format!(r#""max_ips":{bad}"#)), invalid, "{bad}");
     }
-    // The setting is not a secret, and shows when a provider is printed.
     assert!(format!("{:?}", providers[0]).contains("max_ips: Some(1)"));
 }
 
-/// `hosts` lists more host names of one account next to `host`. It is
-/// optional: an entry without it has `host` alone, as before.
 #[test]
 fn provider_hosts_parse_and_extend_host() {
     let providers = providers_of(&[
@@ -3025,7 +2759,6 @@ fn provider_hosts_parse_and_extend_host() {
     );
     assert_eq!(providers[1].endpoints(), ["nntp.invalid"]);
     assert_eq!(providers[2].endpoints(), ["nntp.invalid"]);
-    // Host names stay out of `Debug`, like `host`: only their number shows.
     let shown = format!("{:?}", providers[0]);
     assert!(
         !shown.contains("us.nntp.invalid") && shown.contains("hosts: 2"),
@@ -3033,7 +2766,6 @@ fn provider_hosts_parse_and_extend_host() {
     );
 }
 
-/// `host_select` is `fastest` (the default) or `ordered`.
 #[test]
 fn provider_host_select_parses_and_fails_closed() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
@@ -3064,7 +2796,6 @@ fn provider_hosts_fail_closed() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
     let one = |extra: &str| providers_of(&[provider_json("a", extra)]);
 
-    // Not a list of names.
     for bad in [
         r#""hosts":"us.nntp.invalid""#,
         r#""hosts":[1]"#,
@@ -3084,21 +2815,18 @@ fn provider_hosts_fail_closed() {
     ] {
         assert_eq!(one(bad), invalid, "{bad}");
     }
-    // A label is at most 63 bytes, the name at most 253.
     let label = |n: usize| format!(r#""hosts":["{}.nntp.invalid"]"#, "a".repeat(n));
     assert!(one(&label(63)).is_ok());
     assert!(one(r#""hosts":["news.example","n1.example.co"]"#).is_ok());
     assert_eq!(one(&label(64)), invalid);
-    assert!(one(&format!(r#""hosts":["{}"]"#, labels_of(4))).is_ok()); // 251 bytes
+    assert!(one(&format!(r#""hosts":["{}"]"#, labels_of(4))).is_ok());
     let long = format!(r#""hosts":["{}.a.b"]"#, labels_of(4));
-    assert_eq!(one(&long), invalid); // 255 bytes
-                                     // No host twice, whatever its case, and not `host` again.
+    assert_eq!(one(&long), invalid);
     assert_eq!(
         one(r#""hosts":["us.nntp.invalid","US.nntp.invalid"]"#),
         invalid
     );
     assert_eq!(one(r#""hosts":["NNTP.invalid"]"#), invalid);
-    // At most `MAX_HOSTS`.
     let names = |n: usize| -> String {
         let list: Vec<String> = (0..n).map(|i| format!(r#""h{i}.nntp.invalid""#)).collect();
         format!(r#""hosts":[{}]"#, list.join(","))
@@ -3107,13 +2835,10 @@ fn provider_hosts_fail_closed() {
     assert_eq!(one(&names(velmora_bridge::config::MAX_HOSTS + 1)), invalid);
 }
 
-/// `n` labels of 62 bytes, joined with dots.
 fn labels_of(n: usize) -> String {
     (0..n).map(|_| "a".repeat(62)).collect::<Vec<_>>().join(".")
 }
 
-/// The local fake server is one plaintext loopback host: `hosts` is for
-/// TLS providers only.
 #[test]
 fn provider_hosts_only_on_tls() {
     let (_, dev) = wrangler_vars();
@@ -3126,12 +2851,6 @@ fn provider_hosts_only_on_tls() {
     assert!(load(&with_secrets(dev, &one_host)).is_ok());
 }
 
-/// `drill_conns` is optional and `0` without it: a drill then reads
-/// over one connection of the provider's own. Stated, it is refused
-/// where a drill connection could take something from production: on a
-/// provider that is not read, and on a direct account with an address
-/// limit, where it would be one more address. No provider may have the
-/// name the drill slots are kept under.
 #[test]
 fn provider_drill_conns_parse_and_fail_closed() {
     let invalid = Err(ConfigError::Invalid("NNTP_PROVIDERS".into()));
@@ -3147,19 +2866,16 @@ fn provider_drill_conns_parse_and_fail_closed() {
     assert_eq!(one(r#""drill_conns":100000"#), invalid);
     assert_eq!(one(r#""drill_conns":-1"#), invalid);
     assert_eq!(one(r#""drill_conns":"4""#), invalid);
-    // Not read: nothing to drill over.
     let unread =
         provider_json("a", r#""drill_conns":1"#).replace(r#""read":true"#, r#""read":false"#);
     assert_eq!(providers_of(std::slice::from_ref(&unread)), invalid);
     assert!(providers_of(&[unread.replace(r#""drill_conns":1"#, r#""drill_conns":0"#)]).is_ok());
-    // An address limit: only through the account's proxies.
     assert_eq!(one(r#""max_ips":1,"drill_conns":1"#), invalid);
     let proxied = format!(
         r#""max_ips":1,"drill_conns":1,"proxies":[{}]"#,
         proxy_json("proxy.example", 1080, "proxy-login", "proxy-secret")
     );
     assert_eq!(one(&proxied).unwrap()[0].drill_conns, 1);
-    // The name of a provider's drill slots is no provider's id.
     assert_eq!(providers_of(&[provider_json("a/drill", "")]), invalid);
     assert_eq!(
         providers_of(&[provider_json("a", ""), provider_json("a/drill", "")]),
@@ -3184,17 +2900,13 @@ fn provider_pool_settings_parse() {
     );
     assert!(a.enabled && !providers[1].enabled && providers[2].enabled);
 
-    // Retention is counted from the article's posting time.
     const DAY_MS: i64 = 86_400_000;
     let now = UnixMs(1_800_000_000_000);
     assert!(a.retains(Some(now.plus_ms(-30 * DAY_MS)), now));
     assert!(!a.retains(Some(now.plus_ms(-30 * DAY_MS - 1)), now));
-    // An article with no posting time is not ruled out.
     assert!(a.retains(None, now));
 }
 
-/// Two spellings of one pool name are one pool: the name is stored
-/// trimmed and lower case, and the members must agree on the limit.
 #[test]
 fn provider_pool_names_are_normalised() {
     let pool = |name: &str, max: u32| format!(r#""pool":"{name}","pool_max_conns":{max}"#);
@@ -3212,7 +2924,6 @@ fn provider_pool_names_are_normalised() {
         provider_json("b", &pool("bundle", 4)),
     ];
     assert_eq!(providers_of(&mixed), invalid);
-    // Only blanks is no name.
     assert_eq!(providers_of(&[provider_json("a", &pool("  ", 3))]), invalid);
 }
 
@@ -3222,7 +2933,6 @@ fn provider_pool_settings_fail_closed() {
     let one = |extra: &str| providers_of(&[provider_json("a", extra)]);
     let pool = |max: &str| format!(r#""pool":"bundle","pool_max_conns":{max}"#);
 
-    // A pool and its limit come together.
     assert_eq!(one(r#""pool":"bundle""#), invalid);
     assert_eq!(one(r#""pool_max_conns":3"#), invalid);
     assert_eq!(one(r#""pool":"","pool_max_conns":3"#), invalid);
@@ -3230,7 +2940,6 @@ fn provider_pool_settings_fail_closed() {
     assert_eq!(one(&pool("100000")), invalid);
     let long = format!(r#""pool":"{}","pool_max_conns":3"#, "x".repeat(65));
     assert_eq!(one(&long), invalid);
-    // Every account of a pool states the same limit.
     assert_eq!(
         providers_of(&[
             provider_json("a", &pool("3")),
@@ -3244,7 +2953,6 @@ fn provider_pool_settings_fail_closed() {
     ])
     .is_ok());
 
-    // Values of the wrong shape or range.
     assert_eq!(one(r#""retention_days":0"#), invalid);
     assert_eq!(one(r#""retention_days":-1"#), invalid);
     assert_eq!(one(r#""priority":256"#), invalid);
@@ -3252,7 +2960,6 @@ fn provider_pool_settings_fail_closed() {
     assert_eq!(one(r#""enabled":"no""#), invalid);
     assert_eq!(one(r#""prority":1"#), invalid, "unknown field");
 
-    // A disabled provider cannot be the only one that posts or reads.
     assert_eq!(one(r#""enabled":false"#), invalid);
     let read_only = provider_json("b", "").replace(r#""post":true"#, r#""post":false"#);
     assert_eq!(
@@ -3261,7 +2968,6 @@ fn provider_pool_settings_fail_closed() {
     );
     assert!(providers_of(&[provider_json("a", ""), read_only]).is_ok());
 
-    // The list itself is bounded.
     let many: Vec<String> = (0..33)
         .map(|i| provider_json(&format!("p{i}"), ""))
         .collect();
@@ -3269,14 +2975,6 @@ fn provider_pool_settings_fail_closed() {
     assert!(providers_of(&many[..32]).is_ok());
 }
 
-/// The shipped `POST_SOCKETS` and `JOB_BUDGET_BYTES` let three post jobs
-/// of full-size extents and a verify job share one isolate's byte budget,
-/// with parity (`PARITY`) and without, and never a fourth post job of
-/// either kind. The queue's invocations share isolates (and so do the
-/// post queues), so with a larger socket count or a smaller job budget a
-/// post job waits for another: with parity at 72 MiB only two fitted, and
-/// posting was 20% slower than without. Three post jobs with parity at
-/// once is what the shipped limit was measured with.
 #[test]
 fn three_post_jobs_and_a_verify_job_fit_the_shipped_budget() {
     use velmora::media::{FileKey, Profile, Sealer};
@@ -3293,8 +2991,6 @@ fn three_post_jobs_and_a_verify_job_fit_the_shipped_budget() {
     let sealer = Sealer::random(&Profile::drive(), &key, &mut SystemRng).unwrap();
     let cipher_size = sealer.seal_to_vec(&vec![0u8; max_extent]).unwrap().len() as u64;
 
-    // What `run_leased` charges a post job of a new plan with the switch
-    // on: the job, and the parity of its articles.
     let plain = job_bytes(OutboxStage::Post, cipher_size, sockets);
     let parity = parity_count(article_spans(cipher_size).len());
     let with_parity = plain + parity_job_bytes(cipher_size, parity);
@@ -3324,8 +3020,6 @@ fn three_post_jobs_and_a_verify_job_fit_the_shipped_budget() {
         assert!(jobs.try_charge_job(post).is_none());
         drop(held);
     }
-    // No fourth post job, of any kind and in any mix, even with nothing
-    // else charged.
     for fourth in [plain, with_parity] {
         let jobs = budget_of();
         let held: Vec<_> = [plain, plain, plain]
@@ -3335,16 +3029,10 @@ fn three_post_jobs_and_a_verify_job_fit_the_shipped_budget() {
         assert!(jobs.try_charge_job(fourth).is_none(), "{fourth}");
         drop(held);
     }
-    // The shipped budget is the most a deployment may set, and no more
-    // than the three jobs with parity and the verify job need, rounded
-    // up to a MiB.
     assert_eq!(budget, MAX_JOB_BUDGET_BYTES);
     assert_eq!(budget, (3 * with_parity + verify).div_ceil(1 << 20) << 20);
 }
 
-/// The queue tables of the shipped `wrangler.toml`: producers as
-/// (binding, queue) and the queues with a consumer, for production
-/// (`env` empty) or `env.dev.`.
 fn wrangler_queues(env: &str) -> (Vec<(String, String)>, Vec<String>) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3374,12 +3062,6 @@ fn wrangler_queues(env: &str) -> (Vec<(String, String)>, Vec<String>) {
     (producers, consumers)
 }
 
-/// Every queue the shipped configuration sends jobs to has exactly one
-/// consumer (a queue that is only read is being emptied), and the bindings of a kind are numbered without a gap: an
-/// extent's jobs always go to the same queue, so a queue nobody reads
-/// would hold the same extents back for good. Production also binds the
-/// queue of the jobs without an extent (`AUX_Q`); dev leaves it out, which
-/// keeps the fallback to the first verify queue in use.
 #[test]
 fn every_shipped_job_queue_has_one_consumer_and_bindings_have_no_gap() {
     for env in ["", "env.dev."] {
@@ -3412,8 +3094,6 @@ fn every_shipped_job_queue_has_one_consumer_and_bindings_have_no_gap() {
                 .count(),
             "{env}: a producer of another kind"
         );
-        // A consumer without a producer is a queue being emptied before
-        // it is taken away; a producer without a consumer is never right.
         let mut sent: Vec<&String> = producers.iter().map(|(_, queue)| queue).collect();
         for queue in &sent {
             let readers = consumers.iter().filter(|c| c == queue).count();
@@ -3429,18 +3109,6 @@ fn every_shipped_job_queue_has_one_consumer_and_bindings_have_no_gap() {
     }
 }
 
-/// The tables of the shipped `wrangler.toml` by their first key, split
-/// into production's and those of an `[env.*]` environment, plus the
-/// first key of every line above the first table (root keys, which
-/// may name a table inline or dotted, e.g. `exports.X.type = ...`). A
-/// TOML header names its table from the root wherever it stands, so a
-/// table is production's by its name, not by its place in the file.
-/// Spaces, quotes and a trailing comment do not change a name.
-/// The keys and values of one table of the shipped `wrangler.toml`, as
-/// `key=value` with the value's quotes removed, sorted. The table is
-/// found by its header with spaces removed (`[exports . X]` is
-/// `[exports.X]`); a value keeps its inner spaces, so `"sql ite"` is not
-/// `sqlite`.
 fn table_body(header: &str) -> Vec<String> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3486,7 +3154,6 @@ fn wrangler_tables() -> (Vec<String>, Vec<String>, Vec<String>) {
     let (mut prod, mut env, mut root) = (Vec::new(), Vec::new(), Vec::new());
     let mut seen_table = false;
     for line in toml.lines() {
-        // No name in this file holds a `#`, so a comment starts at the first.
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
             continue;
@@ -3509,15 +3176,6 @@ fn wrangler_tables() -> (Vec<String>, Vec<String>, Vec<String>) {
     (prod, env, root)
 }
 
-/// A Durable Object class can never be rolled back past, so production
-/// declares and binds the permit gate in deploys of their own, after the
-/// code that knows `PERMITS` has run ("Shipping the gate" in
-/// ops/README.md). Deploy 2 declared the class `PermitGate`; deploy 3
-/// added the `PERMIT_GATE` binding and `[version_metadata]`; deploy 4,
-/// a deploy of its own, set production's `PERMITS` to `"do"` (dev keeps
-/// `"d1"`; its end-to-end run sets `do` itself). The legacy
-/// `[[migrations]]` array is never used: once a class is declared by
-/// `exports`, a deploy that declares one by `[[migrations]]` is refused.
 #[test]
 fn production_declares_and_binds_the_gate_and_takes_permits_from_it() {
     let (prod, env, root) = wrangler_tables();
@@ -3566,7 +3224,6 @@ fn production_declares_and_binds_the_gate_and_takes_permits_from_it() {
         !env.iter().any(|t| t.ends_with(".migrations")),
         "a legacy [[migrations]] table"
     );
-    // Dev (the end-to-end run with PERMITS = "do") declares and binds it.
     for table in [
         "env.dev.exports.PermitGate",
         "env.dev.durable_objects.bindings",
@@ -3576,10 +3233,6 @@ fn production_declares_and_binds_the_gate_and_takes_permits_from_it() {
     }
 }
 
-/// Production runs its fetch handler next to its D1 and R2 (both ENAM):
-/// one `[placement]` table, region `aws:us-east-1`, nowhere else in the
-/// production section, and no inline `placement =` key at the root. An
-/// environment inherits `[placement]`, so dev says `off` for itself.
 #[test]
 fn production_places_the_fetch_handler_in_us_east_1_and_dev_does_not() {
     let (prod, env, root) = wrangler_tables();
@@ -3601,9 +3254,6 @@ fn production_places_the_fetch_handler_in_us_east_1_and_dev_does_not() {
     assert_eq!(table_body("[env.dev.placement]"), ["mode=off"]);
 }
 
-/// The scrub's settings: off unless `on`; a run checks at least as many
-/// extents as the breaker needs; outside dev the second look at a loss
-/// comes an hour after the first at the soonest.
 #[test]
 fn scrub_settings_are_bounded() {
     let (prod, dev) = wrangler_vars();
@@ -3645,7 +3295,6 @@ fn scrub_settings_are_bounded() {
         assert_eq!(with(&prod, &[(name, "0")]).map(|_| ()), invalid(name));
         assert_eq!(with(&prod, &[(name, "3651")]).map(|_| ()), invalid(name));
     }
-    // `off` is the explicit "never" of the full read-back, and only for it.
     let never = with(&prod, &[("SCRUB_FULL_INTERVAL_DAYS", "off")])
         .unwrap()
         .scrub;
@@ -3662,7 +3311,6 @@ fn scrub_settings_are_bounded() {
         invalid("SCRUB_INTERVAL_DAYS"),
         "STAT has no off: SCRUB=off is"
     );
-    // The weekly age sample: 0 is none, at most 1,000 a backbone.
     for (raw, n) in [("0", 0), ("16", 16), ("1000", 1000)] {
         assert_eq!(
             with(&prod, &[("SCRUB_AGE_SAMPLE_PER_WEEK", raw)])

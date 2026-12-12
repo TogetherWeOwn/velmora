@@ -65,8 +65,6 @@ pub(crate) fn is_read_only(sql: &str) -> bool {
     scan(sql, false).is_ok_and(|s| s.kind == Kind::Read)
 }
 
-/// Translate bind markers, not SQL semantics. Tokenize code separately from
-/// strings, identifiers and comments for both dialect refusal and routing.
 fn scan(sql: &str, postgres: bool) -> Result<Statement> {
     if sql.as_bytes().contains(&0) {
         return Err(untranslated());
@@ -187,7 +185,6 @@ fn scan(sql: &str, postgres: bool) -> Result<Statement> {
                     previous.clear();
                     continue;
                 }
-                // Dollar-quoted strings (including an empty tag).
                 if bytes.get(i).is_some_and(|&b| word_start(b)) {
                     i += 1;
                     while bytes.get(i).is_some_and(|&b| word_byte(b)) {
@@ -225,7 +222,6 @@ fn scan(sql: &str, postgres: bool) -> Result<Statement> {
                 {
                     return Err(untranslated());
                 }
-                // Catalogue statements do not use PostgreSQL escape literals.
                 if postgres && token == "E" && bytes.get(i) == Some(&b'\'') {
                     return Err(untranslated());
                 }

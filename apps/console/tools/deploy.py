@@ -22,6 +22,15 @@ APP = Path(__file__).resolve().parents[1]
 WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
 COLLECTOR = "velmora-telemetry"
 COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
+# The collector tool talks to Cloudflare and runs Wrangler. It gets these
+# variables and nothing else, so the smoke Access session and the Web Analytics
+# token in this job's environment never reach it.
+COLLECTOR_ENVIRONMENT = (
+    "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
 PRODUCTION = "velmora-console"
 SMOKE_SECRETS = ("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET")
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
@@ -37,6 +46,11 @@ class DeployError(Exception):
 def require(condition, message):
     if not condition:
         raise DeployError(message)
+
+
+def run_collector(action, name, timeout):
+    environment = {key: os.environ[key] for key in COLLECTOR_ENVIRONMENT if key in os.environ}
+    subprocess.run([*COLLECTOR_COMMAND, action, name], env=environment, check=True, timeout=timeout)
 
 
 def interrupted(signum, _frame):
@@ -69,16 +83,12 @@ def cloudflare(path, method="GET", missing_ok=False):
     return payload["result"]
 
 
-def child_environment():
-    """The environment for a child process: the smoke token never leaves this process."""
-    return {k: v for k, v in os.environ.items() if k not in SMOKE_SECRETS}
-
-
 def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
-        environment = {**child_environment(), "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
-        environment.pop(ANALYTICS_BINDING, None)
+        environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
+        for name in (*SMOKE_SECRETS, "CONSOLE_SMOKE_ACCESS_JWT", ANALYTICS_BINDING):
+            environment.pop(name, None)
         if analytics_token is not None:
             secrets = Path(directory) / "secrets.json"
             secrets.write_text(json.dumps({ANALYTICS_BINDING: analytics_token}))
@@ -188,7 +198,7 @@ def stage():
         return True
 
     try:
-        subprocess.run([*COLLECTOR_COMMAND, "deploy", collector], check=True, timeout=240, env=child_environment())
+        run_collector("deploy", collector, timeout=240)
         with tempfile.TemporaryDirectory() as directory:
             generated = Path(directory) / "wrangler.json"
             generated.write_text(json.dumps(staging_config(name, collector)))
@@ -211,7 +221,7 @@ def stage():
             require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
             print(f"Cleanup verified for {name}.", flush=True)
         finally:
-            subprocess.run([*COLLECTOR_COMMAND, "delete", collector], check=True, timeout=120, env=child_environment())
+            run_collector("delete", collector, timeout=120)
 
     print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} on {name} (workers.dev).")
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
@@ -224,7 +234,7 @@ def production():
     previous = active_version(script)
     before = cloudflare(f"{script}/settings")
     verify_observability(before)
-    subprocess.run([*COLLECTOR_COMMAND, "verify", COLLECTOR], check=True, timeout=120, env=child_environment())
+    run_collector("verify", COLLECTOR, timeout=120)
     bindings = {binding["name"]: binding for binding in before["bindings"]}
     required = {
         "ACCESS_AUD": "plain_text", "ACCESS_TEAM_DOMAIN": "plain_text", "ALLOWED_EMAILS": "plain_text",

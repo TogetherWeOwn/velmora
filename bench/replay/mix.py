@@ -23,8 +23,6 @@ from collections import Counter
 from datetime import UTC, datetime
 
 MIB = 1 << 20
-# Upper bounds of the size bands, in bytes. A size lands in the first band
-# whose bound is at least that size.
 BANDS = (
     4096,
     65536,
@@ -37,7 +35,6 @@ BANDS = (
     1 << 30,
     5 << 30,
 )
-# Upload parts: the clients seen in production send 8 to 16 MiB parts.
 PART_BAND = (8 * MIB, 16 * MIB)
 DATASET = "velmora_requests"
 ROW_LIMIT = 100_000
@@ -67,15 +64,6 @@ def ident(name):
 
 
 def build(rows, cold_rows, days, dataset):
-    """Aggregate sampled request rows into the replay mix.
-
-    rows: dicts with m (method), c (status class), bi, bo (request and
-    response bytes) and w (the point's weight times its sample interval).
-    A GET answered 2xx without a Content-Length is a listing: object bodies
-    always carry one. An upload is multipart when its client sent a
-    CreateMultipartUpload (a POST with no body); its parts are the PUTs in
-    the part band.
-    """
     counts = Counter()
     put_sizes = Counter()
     get_sizes = Counter()
@@ -115,7 +103,6 @@ def build(rows, cold_rows, days, dataset):
     mpu = counts["mpu_create"]
     parts_per = counts["part"] / mpu if mpu else 0.0
     if not mpu and counts["part"]:
-        # Part-sized PUTs with no multipart create are single objects.
         put_sizes[band(PART_BAND[1])] += counts["part"]
         counts["put"] += counts["part"]
         counts["part"] = 0

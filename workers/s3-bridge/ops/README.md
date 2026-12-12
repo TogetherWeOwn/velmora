@@ -2562,7 +2562,8 @@ answers itself. A request the runtime ends (an exception, error 1101,
 or a limit) gets no point: those are in the Worker's own invocation
 figures, not here. A point has
 the method, the status class, `s3` or `admin` (or `sub`: a failed
-sub-request of a large GET), and the colo as text,
+sub-request of a large GET; or `probe`: the internal probe's own reads,
+see "Customer-experience probe"), and the colo as text,
 and the status, latency in ms, request bytes, response bytes and the
 sampling weight as numbers; sum the weight to estimate request counts.
 A run of reads from Usenet (cache misses) is a point of kind `cold`,
@@ -2806,6 +2807,42 @@ not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
 
+### Customer-experience probe
+
+`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` (both land in a
+follow-up change to the one that adds the route) every half hour
+on a GitHub-hosted runner in the US East, in the protected `production`
+environment. Each run signs 30 GETs and 6 HEADs of one 28-byte object
+(`velmora-cx-probe/fixture.txt`) with a read-only key on the primary S3
+host: about 1,440 GETs a day, so about 144 ENAM points a day at
+`METRICS_SAMPLE = 10`. It only reads. It has no state, creates nothing,
+and has nothing to clean up.
+
+The Worker writes the route `probe` (`blob4`) for a verified request on the
+bucket `velmora-cx-probe` (`PROBE_BUCKET` in `crates/velmora-bridge/src/metrics.rs`).
+A request that fails authentication is never marked, and the bucket name
+is unique, so tenant traffic cannot take the route. Every verified
+method on that bucket is marked. The bucket holds the fixture and
+nothing else, and no member data. If the probe only partly runs in a
+window (fewer than 100 ENAM GET points a day), the verdict is
+`INCONCLUSIVE`; with no probe ENAM point at all in the window the
+readback falls back to tenant traffic.
+
+Set up once (operator, admin token on the primary host; the `ro` key is the
+only value stored, as the `production` environment secrets
+`VELMORA_CX_PROBE_KEY_ID` and `VELMORA_CX_PROBE_SECRET`):
+
+1. `PUT /velmora-cx-probe` with the bearer, then a short-lived `rw` key
+   (`POST /_admin/keys`, `{"buckets":["velmora-cx-probe"],"perm":"rw"}`).
+2. Put `fixture.txt` (the exact bytes `cx_probe.BODY`) with that key,
+   then revoke it (`DELETE /_admin/keys/<id>`).
+3. Make the `ro` key the same way and store it as the two secrets.
+
+To stop the probe, disable the workflow first, then revoke the `ro` key
+(a revoked key under a running workflow fails the job every half hour).
+To roll the whole probe back, also delete the object (with a short-lived
+`rw` key), then the bucket, and remove the two secrets.
+
 ### CX readback
 
 `ops/cx_readback.py` reads the points above for closed UTC days and
@@ -2818,6 +2855,14 @@ Analytics query.
 CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
 ```
 
+- The internal probe (below) has its own route, `probe` in `blob4`, so
+  every figure on the `s3` route leaves it out. Its ENAM GET p95 becomes
+  the ENAM verdict once the window holds 100 ENAM GET points a day (fewer
+  is `INCONCLUSIVE`); with no probe point the verdict is from tenant
+  traffic as before. The probe's object is read again and again, so its
+  p95 is a warm p95. Its failures are listed in the report, and its 5xx
+  are not in the customer error rates. Its `req.error.v1` points carry
+  `blob10 = probe`.
 - Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
@@ -2903,6 +2948,42 @@ To look up an ID a member quotes:
 4. The `req` record gives the operation, status, duration, bytes and error
    class. Other lines from the same invocation (`cold read:`, budget lines)
    share its ray ID.
+
+## Where a PutObject spends its time
+
+A signed PutObject (not a copy, and not a body above one extent) that
+carries the request header `x-kofra-timing: 1` is answered with a
+`Server-Timing` header of whole milliseconds. Any other value of the header
+asks for nothing. It is sent on success only, after the request was
+authenticated, and it holds durations and nothing else. The header need not
+be signed. The public entry point adds its own timing to successful
+responses even without this header.
+
+| Hop       | What it covers                                                                              |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `auth`    | the signature, the key, the bucket, its grant and the replay flag (one catalogue read)      |
+| `gate`    | the restore gate, and for a conditional PUT the check of its condition (a catalogue read)   |
+| `budget`  | the wait for room in the byte budget before the body is read                                |
+| `blob`    | reading the body, sealing it and storing it in `SAFETY` (the first R2 write)                |
+| `hold`    | a conditional PUT's hold on the key (a catalogue write); 0 for any other PUT                |
+| `floor`   | raising the key's floor in the catalogue (a catalogue write)                                |
+| `record`  | sealing and storing the generation's recovery record in `SAFETY` (the second R2 write)      |
+| `refused` | only after a refused commit: the transaction the key's newer id or condition refused        |
+| `retry`   | only after a refused commit: removing the record and minting the next id                    |
+| `commit`  | the catalogue transaction that publishes the generation                                     |
+| `scheduled` | scheduling the queue notification under `waitUntil` after the outbox commit                 |
+| `jobs`    | sending the notification inline when the host has no background runner                      |
+| `total`   | the handler, from the first hop to the answer; the edge and the network are outside it      |
+
+The Worker answers after the safety copy, recovery record and catalogue
+transaction are durable. `scheduled` measures only the handoff. A failed
+send clears the sent mark for the dispatcher, and a lost task is retried
+when the mark ages out.
+
+After a refused commit the attempt starts again at `hold`, so `hold`,
+`floor` and `record` appear once per attempt. A hop that does no I/O reads as
+0 ms: the runtime clock only moves at I/O. Subtract `total` from the client's
+wall time to see what the network and the edge cost.
 
 ## KEK
 
@@ -3121,15 +3202,7 @@ and some usage could be missing. If metering is interrupted or the Worker is
 rolled back across this change, hold billing for the affected interval
 until it has been reconciled.
 
-## S3 release staging
-
-The main push workflow packages the Worker entry module and Wasm once.
-The production job checks their SHA-256 manifest, deploys those modules
-to a per-attempt workers.dev staging Worker, and expects an unsigned
-root GET to return 403 with the S3 `AccessDenied` code. After the smoke
-passes, the job deletes the staging Worker and checks the same module
-digest and main tip before starting production. Both deployments
-disable Wrangler bundling. The run summary records both digests.
+## S3 release and preview staging
 
 When a production health check reports a Worker exception with HTTP 200
 or 206, check Workers Analytics for `scriptThrewException` by Worker
@@ -3138,15 +3211,8 @@ body fails. Compare the failure signature before and after deployment,
 and compare the shipped-file digests and version settings with the
 rollback target before attributing the exception to the release.
 
-When the main push run fails a test job, `Check` fails and the
-production job is skipped, so main is ahead of the live Worker. Before
-merging a code change, confirm that the commit on main has the same tree
-as the pull request head that passed CI, and find the failing test. If
-the failure is unrelated to the change, release main with a separate
-documentation-only pull request, so the deployed change can still be
-attributed to one release. Do not re-run the failed main run.
-
-The staging script uses the empty D1 database `velmora-release-stage`,
+The preview staging script (`tools/staging_smoke.py`, run by
+`preview.yml`) uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
 `velmora-release-stage-post` and `velmora-release-stage-verify`. Keep

@@ -30,8 +30,6 @@ fn count(n: usize) -> Result<SqlValue> {
         .map_err(|_| BridgeError::Invalid("slice count exceeds the catalogue range"))
 }
 
-/// Fails the batch unless the write has exactly `slices` rows, all of
-/// them `open`, and (with `generation`) all under that generation id.
 fn guard_open(
     dialect: Dialect,
     write: &WriteId,
@@ -48,8 +46,6 @@ fn guard_open(
     ))
 }
 
-/// Fails the batch when the write has a generation row or an extent row:
-/// it was published.
 fn guard_unpublished(write: &WriteId) -> Stmt {
     (GUARD_UNPUBLISHED, vec![text(write.as_str())])
 }
@@ -192,7 +188,6 @@ pub(super) async fn due_intents<S: Sql>(
         .collect()
 }
 
-/// The rows of a fenced write.
 async fn fenced<S: Sql>(
     c: &SqlCatalog<S>,
     write: &WriteId,
@@ -279,7 +274,6 @@ pub(super) async fn hold_intent_fence<S: Sql>(
 }
 
 pub(super) async fn keep_intents<S: Sql>(c: &SqlCatalog<S>, write: &WriteId) -> Result<()> {
-    // Counted once: a second call finds no `sweeping` row.
     let stmts = vec![
         (
             c.sql

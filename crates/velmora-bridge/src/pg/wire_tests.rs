@@ -1,6 +1,3 @@
-//! Run with `VELMORA_PG_WP1_PORT=<disposable loopback Postgres port>` and
-//! `cargo test -p velmora-bridge --features pg --lib pg::wire_tests -- --ignored`.
-
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -115,8 +112,6 @@ async fn proxy(listener: TcpListener, port: u16, fault: Fault, trace: Trace) -> 
                     trace.lock().unwrap().push(Wire::BeginReadWrite);
                 }
                 if matches!(fault, Fault::RejectPrelude) {
-                    // Reject only this Q. Keep forwarding subsequent independent
-                    // Parse/Bind/Execute/Sync requests to the real server.
                     fault_reply(&mut *writer.lock().await, "58000", true).await?;
                     continue;
                 }
@@ -153,7 +148,6 @@ async fn proxy(listener: TcpListener, port: u16, fault: Fault, trace: Trace) -> 
             }
             let mut downstream = writer.lock().await;
             if matches!(fault, Fault::ChunkReplies) {
-                // Force distinct transport frames for lengths and bodies.
                 downstream.write_all(&packet[..3]).await?;
                 tokio::task::yield_now().await;
                 downstream.write_all(&packet[3..]).await?;
@@ -214,7 +208,6 @@ async fn through_proxy_mode(
     let result = tokio::time::timeout(Duration::from_secs(5), pg.batch(stmts))
         .await
         .expect("transaction or rollback timed out");
-    // The connection may close before Terminate on this disposable proxy.
     task.abort();
     let wire = trace.lock().unwrap().clone();
     (result, wire)
@@ -274,9 +267,6 @@ async fn pg_sql_faults_preserve_transaction_outcomes_on_the_wire() {
         "{trace:?}"
     );
 
-    // Negative control: without the role default, dropping the same prelude
-    // allows an extended write to autocommit. Classification alone cannot
-    // turn this into a known rollback.
     root.batch_execute("ALTER ROLE wp1_fault_writer RESET default_transaction_read_only")
         .await
         .unwrap();

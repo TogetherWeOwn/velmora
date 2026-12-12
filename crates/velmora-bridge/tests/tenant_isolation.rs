@@ -1,16 +1,3 @@
-//! The isolation rule of the S3 path: a key acts only on buckets whose
-//! `owner` is the key's `principal`, whatever grant rows say.
-//!
-//! Tenant A's key holds a forged `rw` grant row on tenant B's bucket (the
-//! admin route refuses such a grant, so a row like it can only be stale
-//! or written around the API). Every S3 route refuses it with the
-//! standard `403 AccessDenied`, whose body names nothing of B, and leaves
-//! B's data as it was. A key without any grant on B's bucket still gets
-//! exactly the `NoSuchBucket` of a bucket that does not exist. Rows that
-//! hold the same value in both columns (production's `admin` rows, and
-//! every other rig in these tests) behave as before; the rule costs no
-//! catalogue round trip.
-
 mod service_support;
 
 use base64::Engine as _;
@@ -24,15 +11,10 @@ const A_BUCKET: &str = "tenant-a-files";
 const B_BUCKET: &str = "tenant-b-files";
 const A_KEY: &str = "AKIDTENANTA000000001";
 const B_KEY: &str = "AKIDTENANTB000000001";
-/// Tenant A's second key: no grant on B's bucket at all.
 const A_PLAIN_KEY: &str = "AKIDTENANTA000000002";
 const SECRET_OBJECT: &str = "secret/plan.txt";
 const SECRET_BODY: &[u8] = b"tenant b only";
 const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
-/// Catalogue round trips of a CopyObject refused for a source in another
-/// bucket, and of such an UploadPartCopy: what the request costs before
-/// the source is looked at (measured on the source before the rule). The
-/// replay flag comes with the authority of a write (one trip each before).
 const COPY_REFUSAL_TRIPS: u32 = 1;
 const PART_COPY_REFUSAL_TRIPS: u32 = 2;
 
@@ -43,18 +25,13 @@ struct World {
     a: Signer,
     b: Signer,
     a_plain: Signer,
-    /// An open upload of B in B's bucket, with one part.
     b_upload: String,
 }
 
-/// Two tenants, each with a bucket and a key; A's key also holds a
-/// forged `rw` grant row on B's bucket. B stores one object and opens
-/// one multipart upload.
 async fn world() -> World {
     world_with(rig_selected()).await
 }
 
-/// [`world`] over a rig with bucket CORS switched on.
 async fn cors_world() -> World {
     let mut rig = rig_selected();
     std::rc::Rc::get_mut(&mut rig.bridge)
@@ -80,7 +57,6 @@ async fn world_with(rig: Rig) -> World {
     rig.grant(A_KEY, &a_bucket, Perm::Rw).await;
     rig.grant(A_PLAIN_KEY, &a_bucket, Perm::Rw).await;
     rig.grant(B_KEY, &b_bucket, Perm::Rw).await;
-    // The forged row: `put_grant` is the unconditional catalogue upsert.
     rig.grant(A_KEY, &b_bucket, Perm::Rw).await;
 
     rig.put(&b, B_BUCKET, SECRET_OBJECT, SECRET_BODY)
@@ -178,8 +154,6 @@ fn copy_source(bucket: &str, key: &str) -> String {
     format!("/{bucket}/{}", uri_encode(key, true))
 }
 
-/// The standard refusal, and nothing in it (body or headers) that names
-/// B's bucket, B's tenant or B's object.
 #[track_caller]
 fn refused(resp: &Resp, what: &str) {
     assert_eq!(resp.status, 403, "{what}: {}", resp.text());
@@ -197,8 +171,6 @@ fn refused(resp: &Resp, what: &str) {
     }
 }
 
-/// B's object, B's upload and the catalogue rows of B's bucket are as
-/// `world` left them.
 async fn b_untouched(w: &World) {
     let got = w
         .rig
@@ -301,7 +273,6 @@ async fn object_reads_and_writes_across_owners_are_access_denied() {
     );
     b_untouched(&w).await;
 
-    // The same requests by B's own key, on B's bucket, do what they say.
     let b = &w.b;
     rig.put(b, B_BUCKET, "second", b"second").await.expect(200);
     rig.call(b, Method::Delete, &object, &[], &[], b"")
@@ -461,7 +432,6 @@ async fn multipart_across_owners_is_access_denied() {
     );
     b_untouched(&w).await;
 
-    // The same calls by B's own key list and abort B's upload.
     let b = &w.b;
     let uploads = rig
         .call(
@@ -540,14 +510,11 @@ async fn cors_call(rig: &Rig, signer: &Signer, method: Method, doc: &[u8]) -> Re
 async fn bucket_cors_across_owners_is_access_denied_and_works_for_the_owner() {
     let w = cors_world().await;
     let (rig, a, b) = (&w.rig, &w.a, &w.b);
-    // B's own key sets the configuration.
     cors_call(rig, b, Method::Put, CORS_DOC).await.expect(200);
     let stored = cors_call(rig, b, Method::Get, b"").await;
     stored.expect(200);
     assert!(stored.text().contains("https://app.example.test"));
 
-    // A's key with its forged grant: refused for every method, and B's
-    // configuration is unchanged.
     refused(&cors_call(rig, a, Method::Get, b"").await, "GetBucketCors");
     refused(
         &cors_call(rig, a, Method::Put, CORS_DOC).await,
@@ -557,7 +524,6 @@ async fn bucket_cors_across_owners_is_access_denied_and_works_for_the_owner() {
         &cors_call(rig, a, Method::Delete, b"").await,
         "DeleteBucketCors",
     );
-    // A's key with no grant: the bucket does not exist to it.
     for method in [Method::Get, Method::Put, Method::Delete] {
         let doc: &[u8] = if method == Method::Put { CORS_DOC } else { b"" };
         cors_call(rig, &w.a_plain, method, doc)
@@ -568,7 +534,6 @@ async fn bucket_cors_across_owners_is_access_denied_and_works_for_the_owner() {
     got.expect(200);
     assert_eq!(got.body, stored.body);
 
-    // B's own key reads, deletes, and then finds none.
     cors_call(rig, b, Method::Delete, b"").await.expect(204);
     cors_call(rig, b, Method::Get, b"")
         .await
@@ -582,7 +547,6 @@ async fn copies_never_read_a_source_of_another_owner() {
     let (rig, a) = (&w.rig, &w.a);
     let source = copy_source(B_BUCKET, SECRET_OBJECT);
 
-    // Inside B's bucket: the addressed bucket is B's.
     refused(
         &rig.call(
             a,
@@ -595,7 +559,6 @@ async fn copies_never_read_a_source_of_another_owner() {
         .await,
         "CopyObject within B's bucket",
     );
-    // UploadPartCopy into B's upload.
     refused(
         &rig.call(
             a,
@@ -615,13 +578,6 @@ async fn copies_never_read_a_source_of_another_owner() {
 async fn a_source_in_another_bucket_is_refused_before_any_lookup() {
     let w = world().await;
     let (rig, a) = (&w.rig, &w.a);
-    // Into A's bucket from B's. The `501` here is not the owner rule: it
-    // is the uniform refusal of a source in any other bucket, given to
-    // every key (an `admin` key too) before any lookup. So the answer is
-    // the same whether the source bucket exists, and nothing of it is
-    // read: any catalogue read keyed by B's bucket name fails the request,
-    // and the request costs exactly the round trips of a copy from a
-    // bucket that does not exist.
     *rig.bridge.catalog.sql.fail_read_for.borrow_mut() = Some(("buckets", B_BUCKET.to_string()));
     let copy_from = |bucket: &str| {
         a.sign(
@@ -651,7 +607,6 @@ async fn a_source_in_another_bucket_is_refused_before_any_lookup() {
     );
     assert!(rig.live(&w.a_bucket, "copied").await.is_none());
 
-    // UploadPartCopy into A's own upload, from B's bucket: the same.
     let own = create_upload(rig, a, A_BUCKET, "a-upload").await;
     let part_copy_from = |bucket: &str| {
         a.sign(
@@ -710,8 +665,6 @@ async fn presigned_requests_across_owners_are_access_denied() {
     refused(&rig.send(part).await, "presigned UploadPart");
     b_untouched(&w).await;
 
-    // The same presigned URLs signed by B's own key work: the refusal is
-    // the owner rule, not the presigned form.
     rig.send(presign(&w.b, now, &object)).await.expect(200);
 }
 
@@ -755,7 +708,6 @@ async fn without_a_grant_another_owners_bucket_does_not_exist() {
             assert!(!got.text().contains(TENANT_B));
         }
     }
-    // Byte for byte the answer of a bucket that does not exist.
     let b = rig
         .call(plain, Method::Get, &path(B_BUCKET, "k"), &[], &[], b"")
         .await;
@@ -820,30 +772,12 @@ async fn a_tenant_key_works_in_full_on_its_own_bucket() {
     assert_eq!(listed.values("Key"), ["big", "doc", "doc-copy"]);
 }
 
-/// Catalogue round trips of each measured request, pinned to what the
-/// same request cost on the source before the rule (#339's head, the
-/// same tests, measured with the same counter).
-///
-/// HeadBucket is authentication alone: the key row, the bucket row and
-/// the grant row, in one read (three before the reads were joined). A
-/// request refused at authentication costs exactly that too.
-///
-/// GetObject reads its authority, the live generation and the extents of
-/// the body in one statement too (three before), then stamps the extent
-/// it served.
-///
-/// CreateMultipartUpload reads the replay flag with its authority too
-/// (one trip of its own before).
 const AUTH_TRIPS: u32 = 1;
 const HEAD_BUCKET_TRIPS: u32 = 1;
 const GET_TRIPS: u32 = 2;
 const CREATE_UPLOAD_TRIPS: u32 = 2;
 const LIST_BUCKETS_TRIPS: u32 = 2;
 
-/// The rule reads only what every request already reads: each measured
-/// request costs, for legacy rows and for tenant rows alike, the round
-/// trips it cost before the rule, and a refusal costs no more than
-/// authentication.
 #[tokio::test(flavor = "current_thread")]
 async fn the_rule_adds_no_catalogue_round_trip() {
     let w = world().await;
@@ -926,15 +860,10 @@ async fn the_rule_adds_no_catalogue_round_trip() {
     for (label, op, got, pinned) in &measured {
         assert_eq!(*got, (200, *pinned), "{label} {op}");
     }
-    // Refused at authentication: nothing past its one read.
     assert_eq!(trips(head(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
     assert_eq!(trips(get(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
     assert_eq!(trips(create(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
 }
-
-// ---------------------------------------------------------------------------
-// The admin routes never write a grant across owners
-// ---------------------------------------------------------------------------
 
 async fn admin(rig: &Rig, method: Method, target: &str, body: Value) -> Resp {
     let body = body.to_string().into_bytes();
@@ -980,8 +909,6 @@ async fn admin_grant_route_refuses_a_grant_across_owners() {
     rig.key("AKIDLEGACY0000000001", secret(), KeyStatus::Active)
         .await;
 
-    // An `admin` key on a tenant's bucket, and a tenant's key on another
-    // tenant's or on an `admin` bucket: all refused, nothing written.
     for (akid, bucket) in [
         ("AKIDLEGACY0000000001", A_BUCKET),
         (A_PLAIN_KEY, B_BUCKET),
@@ -1004,8 +931,6 @@ async fn admin_grant_route_refuses_a_grant_across_owners() {
         assert_eq!(grant_rows(rig, akid).await, before, "{akid} on {bucket}");
     }
 
-    // A grant row that already crosses owners (the forged one) is not
-    // reported as a narrowing, and is not widened or rewritten.
     let resp = admin(
         rig,
         Method::Post,
@@ -1017,7 +942,6 @@ async fn admin_grant_route_refuses_a_grant_across_owners() {
     let v: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["error"], "CrossOwnerGrantRefused");
 
-    // Within one owner the route works as before: legacy and tenant.
     for (akid, bucket) in [("AKIDLEGACY0000000001", "legacy-files"), (B_KEY, B_BUCKET)] {
         let resp = admin(
             rig,
@@ -1032,7 +956,6 @@ async fn admin_grant_route_refuses_a_grant_across_owners() {
         grant_rows(rig, "AKIDLEGACY0000000001").await,
         [row("legacy-files", "rw")]
     );
-    // An unknown key and an unknown bucket still say which is missing.
     let resp = admin(
         rig,
         Method::Post,
@@ -1066,7 +989,6 @@ async fn admin_key_minting_refuses_a_bucket_of_another_owner() {
     }
     assert_eq!(rig.count("access_keys"), keys_before);
     assert_eq!(rig.count("grants"), grants_before);
-    // An `admin` bucket alone mints as before.
     let resp = admin(
         rig,
         Method::Post,

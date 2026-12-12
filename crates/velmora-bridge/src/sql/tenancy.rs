@@ -1,5 +1,3 @@
-//! Account catalogue; not used by the S3 or operator request paths.
-
 use velmora_mgmt_types::{
     ids::{
         valid_smoke_tenant_id, valid_smoke_tenant_ref, SMOKE_TENANT_ID_PREFIX, SMOKE_TENANT_PREFIX,
@@ -72,8 +70,6 @@ pub(super) async fn tenant_create<S: Sql>(
     // when a unique constraint made this insert wait on another create.
     let row = tenant_lookup(catalogue, TENANT_BY_EXTERNAL_REF, recorded.external_ref()).await?;
     Ok(match (inserted, row) {
-        // This insert wrote the reference's row: no other create can
-        // have changed a row of the same reference.
         (1, Some(row)) => Some(TenantCreate::Created(row)),
         (0, Some(row)) => Some(TenantCreate::Existing(row)),
         (0, None) => None,
@@ -210,7 +206,6 @@ pub(super) async fn mgmt_token_row_exists<S: Sql>(
     Ok(!rows.is_empty())
 }
 
-/// The JSON array of a presence lookup, after every entry passed `check`.
 fn lookup_list(values: &[String], check: fn(&str) -> Result<()>) -> Result<String> {
     if values.len() > crate::tenancy::MAX_REPLAY_PAGE as usize {
         return Err(BridgeError::Invalid("too many names for one lookup"));
@@ -338,9 +333,6 @@ mod tests {
     use super::*;
     use crate::testkit::TestSql;
 
-    /// The plan of a presence lookup over a JSON list of `list`. On
-    /// PostgreSQL the list is inlined: the plan is the same, and the
-    /// test does not need the adapter's parameter typing.
     async fn presence_plan(db: &TestSql, sqlite: &str, pg: &str, list: &str) -> Vec<String> {
         #[cfg(feature = "testkit-pg")]
         if let Some(pgdb) = db.postgres() {
@@ -371,8 +363,6 @@ mod tests {
         .collect()
     }
 
-    /// One page's presence lookup is a primary key search per listed
-    /// name on both backends, never a scan of the table.
     #[tokio::test]
     async fn presence_lookups_use_the_primary_keys() {
         let db = TestSql::with_schema().unwrap();

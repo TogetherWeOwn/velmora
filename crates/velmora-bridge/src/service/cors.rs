@@ -1,5 +1,3 @@
-//! Signed bucket CORS configuration and unauthenticated browser preflight.
-
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::metrics::RequestObservation;
 use crate::{
@@ -189,7 +187,6 @@ impl ActualRequest {
         bridge: &Bridge<C, B, N, J, K, T>,
         response: &mut S3Response,
     ) {
-        // A lookup failure never replaces or changes a normal S3 status.
         let Ok(Some(config)) = bridge
             .catalog
             .cached_bucket_cors(&self.bucket, bridge.clock.now())

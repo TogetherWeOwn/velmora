@@ -17,8 +17,6 @@
 # `webpki-roots` (CDLA-Permissive-2.0). No git or non-crates.io sources.
 
 [graph]
-# The two targets CI ever builds: native tests/lints and the Worker
-# deploy target. Deps exclusive to any other target are out of scope.
 targets = [
   "x86_64-unknown-linux-gnu",
   "wasm32-unknown-unknown",
@@ -26,8 +24,6 @@ targets = [
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# A yanked dependency (e.g. inout 0.2.3, fixed by updating) must fail the
-# gate: silently building on yanked code is not acceptable.
 yanked = "deny"
 # The one advisory exception, by ID only: every other advisory, including
 # any later chrono advisory under another ID, still fails the gate.
@@ -36,8 +32,6 @@ ignore = [
 ]
 
 [licenses]
-# Dev-dependencies ship in no artifact but still enter the tree; check them
-# against the same allow list so a disallowed dev-only license fails loudly.
 include-dev = true
 # Fail-closed allow list: any license not named here rejects the build.
 # Copyleft licenses (GPL/AGPL/LGPL-any, SSPL, ...) are deliberately absent.
@@ -60,10 +54,6 @@ allow = [
 ]
 
 [bans]
-# Duplicate versions are common in the workers-rs graph and upgrading them
-# in lockstep is follow-up work, so duplicates warn rather than fail.
-# New crates with wildcard requirements fail: every version bound must be
-# an explicit range.
 multiple-versions = "warn"
 wildcards = "deny"
 # chrono is allowed only as a dependency of worker (workers-rs); see the
@@ -73,7 +63,5 @@ deny = [
 ]
 
 [sources]
-# Every dependency must come from crates.io. A new git or registry source
-# fails the gate until it is reviewed and added here deliberately.
 unknown-registry = "deny"
 unknown-git = "deny"

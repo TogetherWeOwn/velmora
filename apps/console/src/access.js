@@ -1,15 +1,5 @@
-// Cloudflare Access JWT verification (RS256 against the team's certs).
-//
-// Every request must carry `Cf-Access-Jwt-Assertion`. The token is
-// accepted only if its signature verifies under a key of the team's
-// certs endpoint, `iss` is the team domain, `aud` holds the application's
-// AUD tag, it is inside its validity window and its email is allowed.
-// A service-token JWT has no email; it is accepted only when its
-// `common_name` (the token's client id) is one the deploy configured, and
-// the claims it returns carry `smokeToken: true` so the caller can confine
-// it to read-only smoke routes.
-// Anything else, including a configuration gap or a certs fetch failure,
-// is a refusal.
+// Access must verify the signature, issuer, audience and validity window for both identities.
+// The caller must restrict service tokens to smoke routes.
 
 const LEEWAY_S = 30;
 const CERTS_TTL_MS = 10 * 60 * 1000;
@@ -58,7 +48,6 @@ function decodeJson(part) {
   }
 }
 
-/** Parses the comma-separated allow list into lower-case emails. */
 export function parseEmails(list) {
   return String(list ?? "")
     .split(",")
@@ -66,7 +55,6 @@ export function parseEmails(list) {
     .filter(Boolean);
 }
 
-/** Parses the comma-separated service-token client ids; malformed entries are dropped. */
 export function parseClientIds(list) {
   return String(list ?? "")
     .split(",")
@@ -74,15 +62,6 @@ export function parseClientIds(list) {
     .filter((s) => CLIENT_ID_RE.test(s));
 }
 
-/**
- * @param {object} opts
- * @param {string} opts.teamDomain  e.g. `example.cloudflareaccess.com`
- * @param {string} opts.aud         the Access application's AUD tag
- * @param {string[]} opts.allowedEmails
- * @param {string[]} [opts.smokeClientIds] service-token client ids allowed as smoke callers
- * @param {(url: string) => Promise<Response>} [opts.fetchCerts]
- * @param {() => number} [opts.now] milliseconds
- */
 export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClientIds = [], fetchCerts, now }) {
   const configured =
     typeof teamDomain === "string" &&
@@ -98,10 +77,9 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
   const allowed = new Set((allowedEmails ?? []).map((e) => String(e).toLowerCase()));
   const smoke = new Set((smokeClientIds ?? []).filter((id) => typeof id === "string" && CLIENT_ID_RE.test(id)));
 
-  let keys = new Map(); // kid -> CryptoKey
+  let keys = new Map();
   let fetchedAt = -Infinity;
   let lastRefresh = -Infinity;
-  // When a refresh last actually failed (not merely was abandoned).
   let lastFailure = -Infinity;
 
   async function refresh() {
@@ -140,7 +118,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
     fetchedAt = clock();
   }
 
-  // One certs fetch at a time; concurrent requests wait for it.
   // A fetch started by a request that was then cancelled may never
   // settle; after INFLIGHT_MAX_MS it is no longer waited on.
   let inflight = null;
@@ -162,7 +139,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
     return inflight;
   }
 
-  // Each wait has its own bound, whoever started the fetch.
   function waitFor(p) {
     let timer;
     const limit = new Promise((_, reject) => {
@@ -174,7 +150,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
   async function keyFor(kid) {
     if (clock() - fetchedAt > CERTS_TTL_MS) {
       if (inflight && clock() - inflightAt <= INFLIGHT_MAX_MS) await waitFor(inflight);
-      // The last attempt failed, and recently: refuse without fetching again.
       else if (lastFailure > fetchedAt && clock() - lastFailure < REFRESH_MIN_INTERVAL_MS) deny("certs-unavailable");
       else await waitFor(refreshOnce());
     }
@@ -187,7 +162,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
     return key;
   }
 
-  /** Returns the verified claims, or throws `AccessDenied`. */
   return async function verify(token) {
     if (!configured) deny("not-configured");
     if (typeof token !== "string" || token.length === 0) deny("missing");
@@ -216,9 +190,6 @@ export function createAccessVerifier({ teamDomain, aud, allowedEmails, smokeClie
       if (!allowed.has(claims.email.toLowerCase())) deny("email");
       return { ...claims, smokeToken: false };
     }
-    // No email: only a configured service token may pass, and only as a smoke caller.
-    // `type: "app"` is what Access sets for a service token; an mTLS certificate
-    // JWT also has a `common_name` but another type.
     if (claims.type !== "app" || typeof claims.common_name !== "string" || !smoke.has(claims.common_name)) deny("email");
     return { ...claims, smokeToken: true };
   };

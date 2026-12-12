@@ -1,9 +1,3 @@
-//! par2 verification and NZB parsing benches. Report as ms/MB for the bench
-//! gate: the `review_bench_guard` test fails on a >20% regression past its
-//! pinned baseline.
-//!
-//! Native runs: `cargo bench -p velmora --bench par2_nzb`.
-
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::hint::black_box;
 use velmora::nzb::Parser;
@@ -13,7 +7,6 @@ const BLOCK_SIZE: u64 = 32 << 10;
 const FILE_LEN: usize = 1 << 20;
 const FILENAME: &str = "bench.bin";
 
-/// Deterministic PRNG (xorshift64*) so benches are stable across runs.
 fn pseudorandom(len: usize) -> Vec<u8> {
     let mut x = 0x1234_5678_9abc_def1u64;
     let mut out = Vec::with_capacity(len);
@@ -114,7 +107,6 @@ fn bench_verify(c: &mut Criterion) {
 fn bench_precheck(c: &mut Criterion) {
     let data = pseudorandom(FILE_LEN);
     let set = RecoverySet::parse(&recovery_set_bytes(&data)).unwrap();
-    // Uneven "segments" as fetch_release would record them.
     let cuts = [0usize, 300_000, 700_000, FILE_LEN];
     let segments: Vec<(u32, u64)> = cuts
         .windows(2)
@@ -133,9 +125,6 @@ fn bench_precheck(c: &mut Criterion) {
 }
 
 fn bench_nzb_parse(c: &mut Criterion) {
-    // Small-document, large-declared stress shape: 64 files x 16 segments x
-    // 1 MiB declared, so the bench measures parser throughput per document
-    // byte while accounting gigabytes of declared payload.
     let mut xml = String::from("<nzb>");
     for f in 0..64 {
         xml.push_str("<file poster=\"p\" date=\"1700000000\" subject=\"s\"><segments>");

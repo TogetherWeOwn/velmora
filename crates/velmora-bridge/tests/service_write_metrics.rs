@@ -1,5 +1,3 @@
-//! Request metrics for Worker-answered HEAD and upload errors.
-
 mod service_support;
 
 use std::rc::Rc;
@@ -32,8 +30,6 @@ async fn observed(rig: &Rig, req: Req, method: &str, status: u16, tail: &[&str])
         },
         1,
     );
-    // Assert the entire serialized blob allowlist, not just the stage. The
-    // signed URL, bucket, key, upload ID, and injected SQL text are not blobs.
     let class = match status {
         200 => "2xx",
         404 => "4xx",
@@ -64,8 +60,6 @@ async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
-    // The replay flag is read in the statement of the authority, so a
-    // failed read of it is a failure of authentication.
     *sql.fail_matching.borrow_mut() = Some(("FROM restore_state", 0));
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
@@ -117,8 +111,6 @@ async fn a_sliced_put_reports_a_failed_rollback_stamp_separately_from_commit() {
         &[],
         vec![1; 5 * 1024],
     );
-    // Refuse only the stamp counter read; the follow-up restore-state
-    // check still succeeds and the caller gets its ordinary SlowDown.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() =
         Some(("SELECT counter, rolled_back_at IS NOT NULL", 0));
     observed(&rig, req, "PUT", 503, &["stamp", "le_1gib"])
@@ -132,8 +124,6 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
     let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, KEY, b"payload").await.expect(200);
-    // A key this isolate has not verified reads its object on its own,
-    // after authentication; the uploader's reads it with its authority.
     let cold = rig
         .key(
             "AKIDTESTCOLDKEY00001",
@@ -160,8 +150,6 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
             .body
             .is_empty()
     );
-    // Read by parts: the object and the bucket's versioning status are
-    // one read.
     *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN bucket_versioning v", 0));
     assert!(
         observed(&rig, head(&cold), "HEAD", 500, &["lookup", "unknown"])
@@ -170,7 +158,6 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
             .is_empty()
     );
     sql.fail_matching.borrow_mut().take();
-    // A generation that does not decode, read with the authority.
     sql.inner
         .fixture_exec("UPDATE generations SET size = -1", &[])
         .await

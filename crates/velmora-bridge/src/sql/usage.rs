@@ -1,27 +1,3 @@
-//! Usage counters: what the status page and the dashboard read instead
-//! of scanning `extents`, `outbox` and `generations`.
-//!
-//! The counters are moved by triggers (migration 0020), in the statement
-//! that changes the row they count: no code path here or elsewhere has
-//! to remember them, and a batch that rolls back takes its counter
-//! changes with it.
-//!
-//! What this module adds is the recount. It walks the three tables in
-//! id order, a bounded chunk per statement, and adds each chunk to row 2
-//! of `usage_global` in the same statement that moves the cursor past
-//! it. The triggers keep the part behind the cursor current, so when the
-//! last chunk is counted row 2 is exact at that instant, however long
-//! the walk took and whatever was written meanwhile.
-//!
-//! - The first recount switches the counters on: row 2 is copied to
-//!   row 1 (the backfill).
-//! - Every later one compares the rows and records the difference in
-//!   `usage_recounts`. It replaces row 1 only when asked to (`adopt`):
-//!   a difference is a bug to look at, not something to paper over.
-//!
-//! All of its state is in the catalogue, so a recount goes on from
-//! where it stopped, whoever runs the next step.
-
 use super::uploads::{ms, text, Cols, Stmt};
 use super::SqlCatalog;
 use crate::ports::{Sql, SqlValue};
@@ -30,13 +6,9 @@ use crate::types::{
     UsageSnapshot,
 };
 
-/// Rows one recount statement counts when the caller names no figure.
 pub const RECOUNT_CHUNK: u32 = 2_000;
-/// Most rows one recount statement counts. A row is read twice, once in
-/// the primary-key index and once in the table: 8,000 rows read.
 pub const RECOUNT_CHUNK_MAX: u32 = 4_000;
 
-/// The live counters, in the order [`counters`] reads them.
 pub const COUNTERS: &str = "SELECT all_x AND all_o AND all_g, \
        x_unreleased, unreleased_bytes, x_released, released_bytes, x_deleted, \
        ob_post, ob_verify, ob_release, ob_done, ob_cancelled, ob_dead, \
@@ -124,8 +96,6 @@ async fn last_recount<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UsageRecount>>
     recount_record(c, None).await
 }
 
-/// The last recount, or with `started_at` the last one that began then:
-/// the record of one pass, whatever has ended since.
 async fn recount_record<S: Sql>(
     c: &SqlCatalog<S>,
     started_at: Option<UnixMs>,
@@ -151,20 +121,13 @@ async fn recount_record<S: Sql>(
     }))
 }
 
-/// Each `MIN` is one seek in `outbox_due(stage, next_at)`.
 pub const OLDEST: &str = OLDEST_BY_STAGE;
 
-/// One row per bucket with a counted object (a bucket emptied since
-/// keeps a row of zeros until a recount is adopted): the bucket count,
-/// not the object count, bounds this read.
 pub const BUCKET_TOTALS: &str = "SELECT COALESCE(SUM(live_objects), 0), \
    COALESCE(SUM(live_bytes), 0), COUNT(*) FROM usage_buckets WHERE kind = 1";
 
 pub(super) async fn snapshot<S: Sql>(c: &SqlCatalog<S>, hours: u32) -> Result<UsageSnapshot> {
     let mut counters = counters(c).await?;
-    // The hour under way, with what is already filed for it: counters
-    // switched off and on again within an hour filed its first part.
-    // One statement, so no event is in both or in neither.
     let current = c.sql.query(CURRENT_HOUR, &[]).await?;
     counters.current = hour(&mut Cols::new(first(current)?))?;
     let mut totals = Cols::new(first(c.sql.query(BUCKET_TOTALS, &[]).await?)?);
@@ -176,9 +139,6 @@ pub(super) async fn snapshot<S: Sql>(c: &SqlCatalog<S>, hours: u32) -> Result<Us
         .sql
         .query(
             PREVIOUS_HOURS,
-            // Not the current hour: what is filed for it is in the
-            // current figures above, and one filed between the two
-            // reads would be there twice.
             &[
                 SqlValue::Int(i64::from(hours)),
                 SqlValue::Int(counters.current.hour),
@@ -209,15 +169,11 @@ fn first(rows: Vec<crate::ports::Row>) -> Result<crate::ports::Row> {
         .ok_or_else(|| crate::types::BridgeError::Sql("usage: no row".into()))
 }
 
-/// Buckets after `after` (a bucket id, or empty), in id order.
 pub(super) async fn buckets<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
     limit: u32,
 ) -> Result<(bool, Vec<BucketUsage>)> {
-    // One statement, so the page and the answer to "are the counters
-    // on" are of the same moment. Its first row is there for an empty
-    // page too, with no bucket in it.
     let rows = c
         .sql
         .query(BUCKET_PAGE, &[text(after), SqlValue::Int(i64::from(limit))])
@@ -240,15 +196,6 @@ pub(super) async fn buckets<S: Sql>(
     Ok((seeded, out))
 }
 
-// ---------------------------------------------------------------------------
-// Recount
-// ---------------------------------------------------------------------------
-
-/// Starts a recount. `false` when one is running and `restart` is not
-/// set, and with `only_on` when the counters are off: that is checked
-/// in the statement that starts it, so a start cannot follow an `off`
-/// it did not see. With `adopt` its figures replace the live counters at the end;
-/// the first recount does that anyway.
 pub(super) async fn recount_start<S: Sql>(
     c: &SqlCatalog<S>,
     now: UnixMs,
@@ -274,8 +221,6 @@ pub(super) async fn recount_start<S: Sql>(
     Ok(changed.get(1).copied().unwrap_or(0) == 1)
 }
 
-/// One chunk of `extents`: counted into row 2 and the cursor moved past
-/// it, in one statement. A chunk shorter than asked for was the last.
 pub const STEP_EXTENTS: &str = "UPDATE usage_global SET \
    x_unreleased = x_unreleased + p.unrel, unreleased_bytes = unreleased_bytes + p.unrel_b, \
    x_released = x_released + p.rel, released_bytes = released_bytes + p.rel_b, \
@@ -294,7 +239,6 @@ pub const STEP_EXTENTS: &str = "UPDATE usage_global SET \
               ORDER BY id LIMIT ?1)) AS p \
  WHERE usage_global.id = 2 AND pass = 1 AND all_x = 0";
 
-/// One chunk of `outbox`, as [`STEP_EXTENTS`].
 pub const STEP_OUTBOX: &str = "UPDATE usage_global SET \
    ob_post = ob_post + p.post, ob_verify = ob_verify + p.verify, \
    ob_release = ob_release + p.release, ob_done = ob_done + p.done, \
@@ -312,10 +256,6 @@ pub const STEP_OUTBOX: &str = "UPDATE usage_global SET \
               ORDER BY extent_id LIMIT ?1)) AS p \
  WHERE usage_global.id = 2 AND pass = 1 AND all_x = 1 AND all_o = 0";
 
-/// The chunk of `generations` after the cursor. Its two statements run
-/// in one batch and read the same chunk: the cursor row is only moved
-/// by the second. A recount that is not at this table has no cursor
-/// here (`NULL`), and the chunk is empty.
 macro_rules! generations_chunk {
     ($cols:literal) => {
         concat!(
@@ -347,7 +287,6 @@ pub const STEP_GENERATIONS_CURSOR: &str = concat!(
      WHERE usage_global.id = 2 AND pass = 1 AND all_x = 1 AND all_o = 1 AND all_g = 0"
 );
 
-/// True while row 2 holds a complete count.
 macro_rules! counted {
     () => {
         "EXISTS (SELECT 1 FROM usage_global WHERE id = 2 AND pass = 1 \
@@ -355,8 +294,6 @@ macro_rules! counted {
     };
 }
 
-/// True while row 2 holds a complete count that is to replace row 1:
-/// asked for, or row 1 is not switched on yet.
 macro_rules! adopting {
     () => {
         "EXISTS (SELECT 1 FROM usage_global s, usage_global l \
@@ -366,8 +303,6 @@ macro_rules! adopting {
     };
 }
 
-/// Buckets whose live and counted rows differ. A row of zeros is a
-/// bucket without live objects, the same as no row.
 macro_rules! bucket_drift {
     () => {
         "(SELECT COUNT(DISTINCT bucket_id) FROM ( \
@@ -385,7 +320,6 @@ macro_rules! bucket_drift {
     };
 }
 
-/// The counters a recount can check, as a JSON object of row `$r`.
 macro_rules! levels_json {
     ($r:literal, $ctor:literal) => {
         concat!(
@@ -424,8 +358,6 @@ macro_rules! levels_json {
     };
 }
 
-/// The record of the recount: nothing to compare when row 1 was not
-/// switched on.
 const FINISH_RECORD: &str = concat!(
     "INSERT INTO usage_recounts (started_at, finished_at, rows, adopted, drift, detail) \
      SELECT s.started_at, ?1, s.rows_seen, \
@@ -452,24 +384,17 @@ const FINISH_RECORD: &str = concat!(
         AND s.all_x = 1 AND s.all_o = 1 AND s.all_g = 1"
 );
 
-/// Ends a counted recount: one batch, so the comparison, the adoption
-/// and the reset of row 2 see the same counters.
 fn finish_stmts(dialect: crate::ports::Dialect, now: UnixMs) -> Vec<Stmt> {
     vec![
         (dialect.pick(FINISH_RECORD, FINISH_RECORD_PG), vec![ms(now)]),
         (FINISH_REMOVE_UNCOUNTED_BUCKETS, vec![]),
         (FINISH_ADOPT_BUCKETS, vec![]),
-        // Last of the three that read `adopting`: it ends it.
         (FINISH_ADOPT_GLOBAL, vec![]),
         (FINISH_CLEAR_COUNTED, vec![]),
         (FINISH_RESET, vec![]),
     ]
 }
 
-/// One step of the running recount: a chunk of at most `chunk` rows of
-/// the table it is at, or the end of it. Safe to call from two places at
-/// once: each statement finds the cursor itself and moves it in the same
-/// statement, so a chunk is counted once.
 pub(super) async fn recount_step<S: Sql>(
     c: &SqlCatalog<S>,
     chunk: u32,
@@ -517,10 +442,7 @@ pub(super) async fn recount_step<S: Sql>(
         }
         "finish" => {
             let changed = c.sql.batch(finish_stmts(c.sql.dialect(), now)).await?;
-            // Ended by this call, not by another that ran beside it.
             if changed.last().copied().unwrap_or(0) == 1 {
-                // The record of the pass this step saw; after a restart
-                // in between there is none, and the last one is it.
                 step.finished = match recount_record(c, Some(state.started_at)).await? {
                     Some(record) => Some(record),
                     None => last_recount(c).await?,
@@ -539,17 +461,10 @@ pub(super) async fn recount_step<S: Sql>(
     Ok(step)
 }
 
-/// Switches the counters off: every trigger writes nothing again, and a
-/// running recount is dropped. The figures are stale from here on; the
-/// next recount replaces them.
 pub(super) async fn off<S: Sql>(c: &SqlCatalog<S>) -> Result<()> {
     c.sql
         .batch(vec![
             (RESET_RECOUNT_STATE, vec![]),
-            // The event totals and the hour under way count "since the
-            // counters were switched on": they start again with the
-            // next recount, and do not span the time in between. The
-            // hour under way is filed first, so its events are kept.
             (
                 c.sql
                     .dialect()
@@ -563,8 +478,6 @@ pub(super) async fn off<S: Sql>(c: &SqlCatalog<S>) -> Result<()> {
     Ok(())
 }
 
-/// The recount under way and the last one that ended: what the cron
-/// reads before it goes on with one or starts the weekly one.
 pub(super) async fn recounts<S: Sql>(
     c: &SqlCatalog<S>,
 ) -> Result<(RecountState, Option<UsageRecount>)> {
@@ -771,7 +684,6 @@ const FINISH_ADOPT_GLOBAL: &str = concat!(
 const FINISH_CLEAR_COUNTED: &str =
     concat!("DELETE FROM usage_buckets WHERE kind = 2 AND ", counted!());
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

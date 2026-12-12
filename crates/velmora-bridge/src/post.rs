@@ -121,7 +121,6 @@ pub async fn stored_sizes<T: Transport>(
     for id in message_ids {
         client.raw_send(&format!("{verb} <{id}>")).await?;
     }
-    // `None` = to be asked with `STAT`.
     let mut out: Vec<Option<SizeOutcome>> = Vec::with_capacity(message_ids.len());
     let mut block = Vec::new();
     for id in message_ids {
@@ -138,7 +137,6 @@ pub async fn stored_sizes<T: Transport>(
         client.raw_dot_block(&mut block).await?;
         let named = format!("<{id}>");
         if how == SizeCommand::Head && !head_names(&reply.text, &named) {
-            // Not an answer about this article.
             return Err(
                 velmora::Error::Malformed("HEAD reply names another article".into()).into(),
             );
@@ -146,7 +144,6 @@ pub async fn stored_sizes<T: Transport>(
         out.push(match reported_size(&block, &named, how) {
             Some(Reported::Own(size)) => Some(SizeOutcome::Present(Some(size))),
             Some(Reported::Carried(size)) => Some(SizeOutcome::Carried(size)),
-            // The headers of the article asked for: it is there.
             None if how == SizeCommand::Head => Some(SizeOutcome::Present(None)),
             // An `HDR` or `OVER` answer that cannot be tied to the
             // article (no line, more than one, another message-id) does
@@ -179,12 +176,9 @@ pub async fn stored_sizes<T: Transport>(
     Ok(sizes.collect())
 }
 
-/// A size in a provider's answer, and whose count it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reported {
-    /// The provider's own count of the article it stores.
     Own(u64),
-    /// A count that came with the article (`X-Received-Bytes:`).
     Carried(u64),
 }
 
@@ -195,8 +189,6 @@ fn head_names(text: &str, named: &str) -> bool {
     text.split_whitespace().nth(1) == Some(named)
 }
 
-/// The size in the data block of a size command's answer, if it has one.
-/// `named` is the message-id in angle brackets.
 fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported> {
     let text = core::str::from_utf8(block).ok()?;
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
@@ -218,8 +210,6 @@ fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported
             }
         }
         SizeCommand::Over => {
-            // One line, as for `HDR`: two are not an answer about one
-            // article.
             let mut lines = lines.filter(|l| !l.is_empty());
             let (line, more) = (lines.next()?, lines.next());
             let fields: Vec<&str> = line.split('\t').collect();
@@ -309,38 +299,20 @@ impl<T: Transport> NntpSession for NntpClient<T> {
     }
 }
 
-/// First retry delay of a failed job; doubles per attempt.
 const RETRY_BASE_SECS: u32 = 60;
-/// Longest retry delay of a failed job.
 const RETRY_MAX_SECS: u32 = 3600;
-/// Retry delay when the catalogue itself failed and nothing was recorded.
 const CATALOG_RETRY_SECS: u32 = 60;
-/// A job without a provider slot comes back after 15–60 s.
 const NO_PERMIT_MIN_SECS: u32 = 15;
 const NO_PERMIT_SPREAD_SECS: u32 = 46;
 
-/// Why a stage stopped before finishing.
 #[derive(Debug)]
 pub(crate) enum Stop {
-    /// The lease token no longer matches: write nothing more and ack.
     Fenced,
-    /// No provider slot: free the lease without spending an attempt.
     NoPermit,
-    /// A provider refused the connection or the login, and not for a
-    /// connection limit ([`ProviderSession::session`]). The session has
-    /// the strike. It is not connected again in this run; a run that
-    /// failed in no other way frees the lease without spending an
-    /// attempt, so a refusal that lasts never uses the attempts up: the
-    /// strikes cool the provider down and the job waits for that.
     Refused,
-    /// Every provider that could do the work is in a cooldown until then:
-    /// free the lease until that time without spending an attempt.
     Cooling(UnixMs),
-    /// Free the lease with a failure class; `None` = the default backoff.
     Fail(FailClass, Option<u32>),
-    /// The catalogue failed, so nothing can be recorded; the lease expires.
     Catalog,
-    /// A session error the caller has not classified yet (it may reconnect).
     Session(BridgeError),
 }
 
@@ -369,13 +341,11 @@ impl From<BridgeError> for Stop {
     }
 }
 
-/// `60 s · 2^(attempts-1)`, capped at one hour.
 pub(crate) fn backoff_secs(attempts: u32) -> u32 {
     let shift = attempts.saturating_sub(1).min(6);
     (RETRY_BASE_SECS << shift).min(RETRY_MAX_SECS)
 }
 
-/// Turns an early stop into the catalogue write and the queue outcome.
 pub(crate) async fn settle<C: Catalog, T: Clock>(
     catalog: &C,
     clock: &T,
@@ -398,7 +368,6 @@ pub(crate) async fn settle_at<C: Catalog, T: Clock>(
     cursor: Option<u32>,
 ) -> JobOutcome {
     let now = clock.now();
-    // A put-off stores the resume point in its own write.
     let defer = |next_at: UnixMs| async move {
         match cursor {
             Some(cursor) => catalog.defer_at(lease, cursor, next_at, now).await,
@@ -468,18 +437,11 @@ pub(crate) async fn settle_at<C: Catalog, T: Clock>(
     }
 }
 
-/// Out of line, so that the hashing code is in the Worker once for all
-/// its callers.
 #[inline(never)]
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// The payload an article row describes, if it is in bounds: a slice of
-/// `cipher` for a data article. A parity article is addressed past the
-/// ciphertext, one shard length per article
-/// ([`ParityPlan::articles`]): its payload is that shard of `parity`,
-/// which holds the shards in the order of the addendum.
 fn payload_of<'a>(cipher: &'a [u8], parity: &'a [Vec<u8>], row: &ArticleRow) -> Option<&'a [u8]> {
     let start = usize::try_from(row.cipher_offset).ok()?;
     let len = usize::try_from(row.cipher_len).ok()?;
@@ -495,8 +457,6 @@ fn payload_of<'a>(cipher: &'a [u8], parity: &'a [Vec<u8>], row: &ArticleRow) -> 
     }
 }
 
-/// The parity shards `rows` of the ciphertext of an extent: the stripe
-/// is its articles, one data shard each.
 fn parity_shards(cipher: &[u8], rows: &[u16]) -> Option<Vec<Vec<u8>>> {
     let data: Option<Vec<&[u8]>> = article_spans(cipher.len() as u64)
         .iter()
@@ -522,21 +482,15 @@ fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     same.then_some(shards)
 }
 
-/// The addendum a job drew for a new plan, and the shards it describes.
 struct DrawnParity {
     addendum: Vec<u8>,
     shards: Vec<Vec<u8>>,
 }
 
-/// What a post job holds once its extent is loaded.
 struct Loaded {
-    /// The verified ciphertext.
     cipher: Vec<u8>,
-    /// The stored plan: the data articles, then the parity articles.
     plan: Vec<ArticleRow>,
-    /// The parity shards, in the order of the parity articles.
     parity: Vec<Vec<u8>>,
-    /// This job drew the plan, so no article of it was ever sent.
     drawn: bool,
 }
 
@@ -573,10 +527,6 @@ fn render_article(row: &ArticleRow, total: u32, file_size: u64, payload: &[u8]) 
             file_size,
         },
     };
-    // Headers, blank line and yEnc body go into one buffer; the bytes are
-    // the ones `encode_segment` + `assemble_article` give.
-    // The hint covers the usual output plus the encoder's working room for
-    // its last block, so the buffer is not moved near the end.
     Ok(assemble_article_with(
         &row.headers,
         payload.len() + payload.len() / 16 + 10 * 1024,
@@ -584,14 +534,11 @@ fn render_article(row: &ArticleRow, total: u32, file_size: u64, payload: &[u8]) 
     )?)
 }
 
-/// [`sha256`] for the CPU benchmark (`velmora-cpu-bench`). Not an API.
 #[doc(hidden)]
 pub fn bench_sha256(bytes: &[u8]) -> [u8; 32] {
     sha256(bytes)
 }
 
-/// [`render_article`] for the CPU benchmark (`velmora-cpu-bench`), which
-/// times the code the post stage runs. Not an API.
 #[doc(hidden)]
 pub fn bench_render_article(
     row: &ArticleRow,
@@ -611,8 +558,6 @@ where
     K: Kek,
     T: Clock,
 {
-    /// Runs the post stage for a claimed extent: plan, POST every planned
-    /// article, then hand over to the verify stage.
     pub async fn post_stage(&self, lease: &Lease, job: &JobExtent) -> JobOutcome {
         self.post_with_wakes(lease, job, None).await
     }
@@ -636,18 +581,12 @@ where
         wakes: Option<&crate::jobs::VerifyWakes>,
     ) -> core::result::Result<(), Stop> {
         let extent = &job.extent;
-        // A job that comes back to an extent it has posted already (a
-        // crash before the stage moved on, a revived obligation) needs no
-        // provider: it only writes the recovery record again.
         let stored = self.catalog.stored_plan(&extent.id).await?;
         if !stored.rows.is_empty() && stored.rows.iter().all(|a| a.state == ArticleState::Posted) {
             self.load_planned(lease, extent, stored).await?;
             return self.to_verify(lease, wakes).await;
         }
         let holder = job_holder(lease);
-        // The articles left to post are known before the extent is read:
-        // every one of a new plan, the planned ones of a stored plan.
-        // The parity articles of a plan are posted with it.
         let todo = match stored.rows.is_empty() {
             true => {
                 let data = article_spans(extent.cipher_size).len();
@@ -668,14 +607,6 @@ where
         let asked = self.clock.now();
         crate::trace::job_note(|t| t.articles = u32::try_from(todo).unwrap_or(u32::MAX));
         let mut waited = false;
-        // The slots first. Loading and hashing the extent is the expensive
-        // part of the job: one that would only find every slot of its
-        // first tier taken gives its lease back before it, not after.
-        // Before that it waits for one under the claim for a bounded time
-        // ([`crate::jobs::SLOT_WAIT_MS`]). Each ask reads the pool again,
-        // so a cooldown or a login refusal that begins during the wait is
-        // met as a job claimed then meets it. A catalogue error of a
-        // later ask ends the wait as a put-off, not as a spent attempt.
         let (cooling, probing, order, mut held) = loop {
             let pool = match Pool::load(&self.catalog, &self.cfg.providers, self.clock.now()).await
             {
@@ -774,13 +705,6 @@ where
         advanced
     }
 
-    /// Renews the lease and the permits of `sessions` in one round trip.
-    /// `Ok(Some(at))`: both were confirmed at `at` by a renewal that came
-    /// back within the renewal interval (as in `Round::kept`), so the
-    /// sessions may connect now and the first round counts it as its own.
-    /// `Ok(None)`: not confirmed in time (a slow catalogue, a lost
-    /// permit); nothing connects early and the round renews first.
-    /// `Err(Fenced)`: the lease is gone.
     async fn renew_held<'a>(
         &self,
         lease: &Lease,
@@ -826,9 +750,6 @@ where
             return away;
         }
         let now = self.clock.now();
-        // A connect ends within `NNTP_CALL_SECS` like any call, and the
-        // round could not end before it either: it would wait for the
-        // article that socket had taken.
         let stops = join_all(
             sessions
                 .iter_mut()
@@ -870,7 +791,6 @@ where
         away
     }
 
-    /// Every article is recorded as posted: the extent goes on to verify.
     async fn to_verify(
         &self,
         lease: &Lease,
@@ -943,9 +863,6 @@ where
         })
     }
 
-    /// The parity addendum of a new plan (`packed`) of the extent: the
-    /// parity shards of its ciphertext, each with its SHA-256, under
-    /// identifiers from a fresh seed.
     fn draw_parity(
         &self,
         extent: &ExtentRow,
@@ -1005,10 +922,6 @@ where
         if plan.rows.is_empty() {
             let groups: Vec<&str> = self.cfg.newsgroups.iter().map(String::as_str).collect();
             let now_secs = self.clock.now().secs().0;
-            // Every new plan is drawn from a fresh seed. With the switch
-            // on it is stored packed; a plan that cannot be packed (a
-            // newsgroup list the form does not hold) is stored as rows,
-            // like every plan with the switch off.
             let (seed, rows) = draw(
                 &mut SystemRng,
                 now_secs,
@@ -1069,29 +982,6 @@ where
         Ok((plan, drawn, mine))
     }
 
-    /// Posts the planned articles, priority tier by priority tier. The
-    /// job opens up to `post_sockets` connections, each on its own permit,
-    /// spread over the providers of the tier in pool order (a provider
-    /// without a free slot is passed over), and every socket takes the
-    /// next article from one shared queue: each article is posted once,
-    /// by whichever socket is free. When a provider refuses the post or
-    /// its connection fails, its article goes back to the queue for
-    /// another socket, **under the same stored message-id and headers**:
-    /// a provider that already has an article answers "duplicate", which
-    /// is confirmed and recorded once, like any other accepted post.
-    ///
-    /// A lower tier is a backup for failure, not overflow: it is reached
-    /// only when every provider of the tiers above was tried and failed
-    /// or refused the connection. While one of them is merely busy the
-    /// job waits for a slot.
-    ///
-    /// When no tier is left, the first failure is the job's and costs an
-    /// attempt. A run in which providers only refused the connection or
-    /// the login ends as [`Stop::Refused`], without one.
-    ///
-    /// `order` is the posting providers in pool order and `first` the
-    /// sessions the job already holds on its first tier: they are the
-    /// first round.
     async fn post_with_failover<'a>(
         &'a self,
         lease: &Lease,
@@ -1112,8 +1002,6 @@ where
         let probing = first.probing.clone();
         let mut first = Some(first);
         let mut failed = None;
-        // A provider refused the connection or the login. That alone
-        // spends no attempt: see `Stop::Refused`.
         let mut refused = false;
         // Per article: a POST of it may have landed on a provider that
         // then failed, so the next provider is asked before it is sent.
@@ -1124,29 +1012,17 @@ where
         // died or was put off (which spends no attempt): it finds every
         // article planned, and asks before it sends any of them.
         let mut unknown = vec![!drawn; plan.len()];
-        // Per article: the provider that took it in this job.
         let mut posted_by: Vec<Option<String>> = vec![None; plan.len()];
         for tier in order.chunk_by(|a, b| a.priority == b.priority) {
-            // Providers of the tier that have not posted for this job yet.
             let mut untried: Vec<&ProviderConfig> = tier.to_vec();
-            // A provider of the tier refused a login because its account
-            // is at its limit (or a permit was gone): it is not asked
-            // again in this job, but it may do the work later.
             let mut busy = false;
-            // A provider still untried had no slot in the catalogue when
-            // the tier was last asked.
             let mut no_slot;
             loop {
                 let todo: Vec<usize> = (0..plan.len())
                     .filter(|at| plan[*at].state == ArticleState::Planned)
                     .collect();
-                // The first round runs on the sessions the job opened
-                // before it loaded the extent; the renewal they were
-                // connected under is the round's first.
                 let (sessions, kept_at) = match first.take() {
                     Some(opened) => {
-                        // A provider that turned a connect away is not
-                        // asked again in this job, as after a round.
                         no_slot = false;
                         let away = opened.turned_away;
                         busy |= !away.busy.is_empty();
@@ -1171,8 +1047,6 @@ where
                 if sessions.is_empty() {
                     break;
                 }
-                // Each provider gets one round: one that failed is not
-                // asked again in this job, the rest of the tier is.
                 untried.retain(|p| !sessions.iter().any(|s| s.provider.id == p.id));
                 let round = Round::new(&self.catalog, &self.clock, lease, extent, cipher, plan)
                     .parity(parity)
@@ -1205,21 +1079,14 @@ where
                         if matches!(stop, Stop::Fail(FailClass::NntpError, _)) {
                             unknown.fill(true);
                         }
-                        // The first failure is the one reported.
                         failed.get_or_insert(stop);
                     }
-                    // Every socket of the round found no slot: the rest
-                    // of the tier is asked first.
                     Some(Stop::NoPermit) => {}
-                    // No socket got further than a refused connect: the
-                    // rest of the tier, then the next one.
                     Some(Stop::Refused) => refused = true,
                     Some(stop) => return Err(stop),
                 }
             }
             if busy || no_slot {
-                // A healthy provider of the tier had no slot: wait for it
-                // rather than spend an attempt or fall to a backup.
                 return Err(Stop::NoPermit);
             }
         }
@@ -1263,26 +1130,6 @@ where
         }
     }
 
-    /// Opens up to `post_sockets` posting sessions (never more than
-    /// `articles`) over `providers`, one provider after the other in
-    /// turns, so the sockets spread over every provider with a free slot.
-    /// Every slot is taken under the one `holder` of the job run, so on a
-    /// provider with `max_ips` the job counts as one address however many
-    /// sockets it opens there. The flag says whether a provider had no
-    /// slot at all.
-    ///
-    /// The slots are asked for in passes, one catalogue call each, all
-    /// calls of a pass at once, in turns over the providers. A provider
-    /// that has given the job no slot yet is asked for one per pass, so a
-    /// provider with no free slot costs one call. One that gave a slot
-    /// is asked for its full turn in the next pass, and each slot it no
-    /// longer has costs a refused call. A provider that refuses is not
-    /// asked again, and what it did not give goes to the others in the
-    /// next pass.
-    ///
-    /// A provider in `probing` ([`Pool::refusing`]) gets one socket: its
-    /// last word was a refusal, and one login shows whether it still
-    /// refuses.
     pub(crate) async fn open_sessions<'a>(
         &'a self,
         providers: &[&'a ProviderConfig],
@@ -1333,7 +1180,6 @@ where
                     }
                 }
             }
-            // Nothing may hold a slot the job will not use.
             if let Some(e) = failed {
                 close_all(sessions).await;
                 return Err(e);
@@ -1397,17 +1243,12 @@ where
             )
             .await;
         match (other_shards, done) {
-            // The data articles are dealt with; the addendum is not
-            // one of this ciphertext.
             (true, Ok(_)) => Err(Stop::fail(FailClass::Corrupt)),
             (_, done) => done,
         }
     }
 
-    /// [`Self::repost`]. `other_shards` is set when the shards of the
-    /// safety copy are not the ones the addendum describes: then only
-    /// the data articles are posted.
-    #[allow(clippy::too_many_arguments)] // `repost` and its one flag
+    #[allow(clippy::too_many_arguments)]
     async fn repost_from_copy(
         &self,
         lease: &Lease,
@@ -1422,8 +1263,6 @@ where
             return Ok(false);
         }
         let data = plan.len();
-        // The parity plan counts only when one of its articles is asked
-        // for: the shards are computed for nothing else.
         let parity = parity.filter(|p| p.articles.iter().any(|a| missing.contains(&a.idx)));
         let with_parity: Vec<ArticleRow>;
         let plan = match parity {
@@ -1436,9 +1275,6 @@ where
         let shard_bytes = parity.map_or(0, |p| {
             parity_job_bytes(extent.cipher_size, p.articles.len())
         });
-        // Unlike the rest of its stage, a repost holds the whole extent. A
-        // repost larger than the budget still has to run, alone: next to
-        // what its own stage already holds.
         let room = self
             .budget
             .job_capacity()
@@ -1500,8 +1336,6 @@ where
         if sessions.is_empty() {
             return Err(Stop::NoPermit);
         }
-        // Stamped before the first POST: without the stamp nothing may
-        // be sent, or a release could follow the repost at once.
         let idxs: Vec<u32> = todo.iter().map(|at| plan[*at].idx).collect();
         let stamped = self
             .catalog
@@ -1516,7 +1350,6 @@ where
         }
         let round =
             Round::new(&self.catalog, &self.clock, lease, extent, &cipher, plan).parity(&shards);
-        // `true`: each article is looked up before it is sent.
         crate::trace::job_note(|t| t.articles = u32::try_from(todo.len()).unwrap_or(u32::MAX));
         let todo = todo.into_iter().map(|at| (at, true));
         let ended = round.run(sessions, todo, Record::Reposted).await;
@@ -1527,11 +1360,6 @@ where
         }
     }
 
-    /// Posts the articles `missing` of a posted extent once more, to
-    /// every provider that posts: its data articles and, by their
-    /// `idx`, the parity articles of its addendum. `Err` = the job
-    /// stopped, with the failure class when it failed. For tests of the
-    /// repost alone. Never compiled into the Worker.
     #[cfg(feature = "testkit")]
     pub async fn repost_run(
         &self,
@@ -1575,10 +1403,6 @@ where
 /// than they charged.
 pub(crate) const POST_SOCKET_BYTES: u64 = 3 * 512 * 1024;
 
-/// The sessions a job opened before it loaded its extent, the time of the
-/// renewal they were connected under (`None` = not connected yet), the
-/// providers that turned a connect away meanwhile (those sessions are
-/// ended), and the providers the job probes with one socket.
 struct Opened<'a, C: Catalog, N: NntpConnector, T: Clock> {
     sessions: Vec<ProviderSession<'a, C, N, T>>,
     kept_at: Option<UnixMs>,
@@ -1586,17 +1410,12 @@ struct Opened<'a, C: Catalog, N: NntpConnector, T: Clock> {
     probing: Vec<&'a str>,
 }
 
-/// The providers that turned a connect of the job away.
 #[derive(Default)]
 struct TurnedAway<'a> {
-    /// For a limit: the account takes no more connections now.
     busy: Vec<&'a str>,
-    /// For the account, with no session of the job logged in.
     refused: Vec<&'a str>,
 }
 
-/// Ends every session and frees its slot, with one health report per
-/// provider however many sessions it had, as at the end of a round.
 async fn close_all<C: Catalog, N: NntpConnector, T: Clock>(
     sessions: Vec<ProviderSession<'_, C, N, T>>,
 ) {
@@ -1617,7 +1436,6 @@ const _: () = assert!(POST_RESERVE_MS >= NNTP_CALL_SECS as i64 * 1000 + 10_000);
 const _: () = assert!(PERMIT_SECS as i64 * 1000 - KEEP_EVERY_MS >= POST_RESERVE_MS);
 const _: () = assert!(LEASE_SECS >= PERMIT_SECS);
 
-/// Why a whole round stops: nothing more is posted or recorded.
 #[derive(Clone, Copy)]
 enum Fatal {
     Fenced,
@@ -1633,81 +1451,48 @@ impl Fatal {
     }
 }
 
-/// One socket of a round.
 struct Socket<'a> {
     provider: &'a str,
-    /// `None` = the permit is lost or given back.
     permit: Option<Permit>,
-    /// The socket was logged in at some time since the job opened it.
     logged_in: bool,
 }
 
 struct RoundState<'a> {
-    /// Articles nobody has accepted yet: positions in the plan.
     queue: VecDeque<usize>,
-    /// Per plan position: a POST of the article may have landed without
-    /// anyone knowing (a lost reply, a broken connection), so it is
-    /// looked up before it is sent again, on any provider.
     unknown: Vec<bool>,
-    /// Articles a socket is posting right now.
     in_flight: usize,
-    /// How many of them are data articles.
     data_in_flight: usize,
-    /// Sockets waiting for an article that may come back to the queue.
     idle: Vec<Waker>,
-    /// The time of the last renewal that confirmed the lease.
     kept_at: Option<UnixMs>,
     fatal: Option<Fatal>,
     sockets: Vec<Socket<'a>>,
-    /// Providers whose verdict another of their sockets would only repeat.
     closed: Vec<&'a str>,
-    /// Per plan position: the provider that accepted the article.
     accepted: Vec<Option<&'a str>>,
-    /// Per plan position: recorded as posted in the catalogue.
     marked: Vec<bool>,
 }
 
-/// How a round ended.
 pub(crate) struct Ended {
-    /// `None` = every article of the round was accepted (and, when the
-    /// round records, recorded). Otherwise why articles are left.
     pub(crate) stop: Option<Stop>,
-    /// Per plan position: the provider that took the article in this
-    /// round.
     pub(crate) accepted: Vec<Option<String>>,
-    /// Per plan position: a POST may have landed (see [`post_one`]).
     pub(crate) unknown: Vec<bool>,
-    /// A socket found no slot: its permit was gone, or the provider
-    /// refused the connect because the account is at its limit.
     pub(crate) busy: bool,
 }
 
-/// How a round records an article a provider accepted.
 #[derive(Clone, Copy)]
 pub(crate) enum Record {
-    /// The first post: the row becomes `posted`, with the provider and
-    /// the time.
     Posted,
-    /// A repost of a posted article: only the time of the repost is
-    /// stamped. The first provider stays the recorded one.
     Reposted,
 }
 
-/// One pass of a job over its open sockets. The sockets share the queue,
-/// the time of the last renewal and the pending catalogue writes; the job runs on
-/// one thread, so the state is only ever borrowed between two awaits.
 pub(crate) struct Round<'a, C: Catalog, T: Clock> {
     catalog: &'a C,
     clock: &'a T,
     lease: &'a Lease,
     extent: &'a ExtentRow,
     cipher: &'a [u8],
-    /// The parity shards of the plan's parity articles, in their order.
     parity: &'a [Vec<u8>],
     plan: &'a [ArticleRow],
-    /// How accepted articles are recorded.
     record: Cell<Record>,
-    /// Serialises renewals: one socket renews, the others wait for it.
     tick: Mutex<()>,
     state: RefCell<RoundState<'a>>,
 }
@@ -1747,31 +1532,20 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         }
     }
 
-    /// The plan ends with parity articles: `shards` holds their
-    /// payloads, in the same order.
     pub(crate) fn parity(mut self, shards: &'a [Vec<u8>]) -> Self {
         self.parity = shards;
         self
     }
 
-    /// Whether the article at plan position `at` is a data article: its
-    /// payload is in the ciphertext, not past it.
     fn is_data(&self, at: usize) -> bool {
         self.plan[at].cipher_offset < self.extent.cipher_size
     }
 
-    /// Counts a renewal at `at` that confirmed the lease and the permit of
-    /// every session the round will run on as the round's own, so that
-    /// its first call does not renew again. `None` changes nothing.
     pub(crate) fn kept_at(self, at: Option<UnixMs>) -> Self {
         self.state.borrow_mut().kept_at = at;
         self
     }
 
-    /// Posts the articles of `todo` (positions in the plan, each with its
-    /// `unknown` flag, see [`post_one`]) over `sessions`, all sockets at
-    /// once, and closes every session. The accepted articles are
-    /// recorded in the catalogue as `record` says, under the lease.
     pub(crate) async fn run<N: NntpConnector>(
         self,
         sessions: Vec<ProviderSession<'a, C, N, T>>,
@@ -1803,10 +1577,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             .enumerate()
             .map(|(slot, session)| self.work(slot, session));
         let mut ended = join_all(work).await;
-        // A provider that took one login of the round does not refuse
-        // the account, whatever the words of its reply: a refused
-        // connect of another of its sockets is its limit. "No slot", and
-        // no strike.
         let logged_in: Vec<&'a str> = ended
             .iter()
             .zip(&self.state.borrow().sockets)
@@ -1819,13 +1589,8 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             }
             end.2 = forgiven(end.2);
         }
-        // Also after the catalogue failed once: what the providers
-        // accepted is recorded if the catalogue answers now. The write is
-        // fenced like every other, so a stale lease still writes nothing.
         self.flush(true).await;
 
-        // One strike or one recovery per provider, however many sockets:
-        // a provider that answered one socket in order is in order.
         for provider in providers {
             let mine = || ended.iter().filter(|e| e.0 == provider);
             let health = match mine().any(|e| e.2 == Some(Ok(()))) {
@@ -1840,16 +1605,12 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         let stop = match (state.fatal, left) {
             (Some(fatal), _) => Some(fatal.stop()),
             (None, 0) => None,
-            // Articles are left: the first provider in order says why. A
-            // socket that only found no slot does not outweigh one that
-            // was refused, and neither outweighs one that failed.
             (None, _) => {
                 let weight = |stop: &Stop| match stop {
                     Stop::NoPermit => 2,
                     Stop::Refused => 1,
                     _ => 0,
                 };
-                // The first of the lightest.
                 let stop = ended
                     .into_iter()
                     .filter_map(|e| e.1)
@@ -1870,10 +1631,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         }
     }
 
-    /// One socket: takes the next article until none is left or the
-    /// socket fails, then ends the session and frees its slot. A failed
-    /// article goes back to the queue for another socket. Returns the
-    /// provider, why the socket stopped early, and the session's health.
     async fn work<N: NntpConnector>(
         &self,
         slot: usize,
@@ -1888,19 +1645,10 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             let mut state = self.state.borrow_mut();
             state.in_flight -= 1;
             state.data_in_flight -= usize::from(self.is_data(at));
-            // Whatever happened, a waiting socket has to look again.
             state.idle.drain(..).for_each(Waker::wake);
             match posted {
                 Ok(()) => {
-                    // The provider has the article, so it is recorded.
                     state.accepted[at] = Some(provider);
-                    // The slot went to someone else during the call (a
-                    // renewal by another socket found it gone): nothing
-                    // more is sent on this socket. The check before the
-                    // next call (`keep`) would stop the socket as well,
-                    // so no test can tell this exit from that one by its
-                    // outcome; it drops the socket at once, without
-                    // taking another article from the queue first.
                     if state.sockets[slot].permit.is_none() {
                         session.discard();
                         break Some(Stop::NoPermit);
@@ -1911,16 +1659,9 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
                         Stop::Session(e) => e.into(),
                         stop => stop,
                     };
-                    // A broken connection: the article may have landed.
                     let landed = matches!(stop, Stop::Fail(FailClass::NntpError, _));
                     state.unknown[at] |= landed;
                     state.queue.push_front(at);
-                    // Only "no slot", a refused connect and a broken
-                    // connection are this socket's own trouble; any
-                    // other verdict would be repeated to every socket of
-                    // the provider. (A refused connect may be the
-                    // provider's limit: that is known when the round is
-                    // over, see `run`.)
                     if !(landed || matches!(stop, Stop::NoPermit | Stop::Refused)) {
                         state.closed.push(provider);
                     }
@@ -1931,8 +1672,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         {
             let mut state = self.state.borrow_mut();
             state.sockets[slot].permit = None;
-            // A socket that held back for this provider (`take`) has to
-            // look again.
             state.idle.drain(..).for_each(Waker::wake);
         }
         let health = session.finish().await;
@@ -1993,7 +1732,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         if !matches!(self.record.get(), Record::Posted) {
             return false;
         }
-        // Not before every data article has its provider.
         if state.data_in_flight > 0 {
             return true;
         }
@@ -2018,8 +1756,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         at: usize,
     ) -> core::result::Result<(), Stop> {
         let row = &self.plan[at];
-        // The articles of the extent's ciphertext: parity is not a part
-        // of it.
         let data = (0..self.plan.len()).filter(|at| self.is_data(*at)).count();
         let total = u32::try_from(data).map_err(|_| Stop::fail(FailClass::Internal))?;
         self.keep(slot, session).await?;
@@ -2051,7 +1787,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
 
     async fn kept(&self, slot: usize) -> core::result::Result<(), Stop> {
         let _one_at_a_time = self.tick.lock().await;
-        // A second try covers a renewal that itself took too long.
         for _ in 0..2 {
             let now = self.clock.now();
             {
@@ -2071,12 +1806,9 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             }
             self.renew(now).await;
         }
-        // The catalogue is too slow to prove the lease: come back later.
         Err(Stop::Catalog)
     }
 
-    /// Renews the lease and every held permit in one round trip, then
-    /// records the articles accepted since the last time.
     async fn renew(&self, now: UnixMs) {
         let (slots, permits): (Vec<usize>, Vec<Permit>) = {
             let state = self.state.borrow();
@@ -2091,11 +1823,8 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             match renewed {
                 Ok((true, held)) if held.len() == slots.len() => {
                     for (slot, held) in slots.into_iter().zip(held) {
-                        // A socket that ended meanwhile stays ended.
                         if !held {
                             state.sockets[slot].permit = None;
-                            // A socket that held back for its provider
-                            // (`take`) has to look again.
                             state.idle.drain(..).for_each(Waker::wake);
                         }
                     }
@@ -2108,9 +1837,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         self.flush(false).await;
     }
 
-    /// Records the articles accepted so far ([`Record`]), all in one fenced
-    /// write. A stale lease writes nothing and stops the round. `last` =
-    /// the round is over: one more try even after a catalogue failure.
     async fn flush(&self, last: bool) {
         let due: Vec<(usize, u32, &str)> = {
             let state = self.state.borrow();
@@ -2132,10 +1858,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         }
         let now = self.clock.now();
         let marked = match self.record.get() {
-            // A first post is recorded once, when the whole plan is
-            // posted, by the job (`Bridge::record_posted`): until then
-            // which articles are posted is kept here, not in the
-            // catalogue.
             Record::Posted => Ok(true),
             Record::Reposted => {
                 let idxs: Vec<u32> = due.iter().map(|(_, idx, _)| *idx).collect();
@@ -2153,13 +1875,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
     }
 }
 
-/// One try at one article: connect if there is no session, look the
-/// message-id up when the article may be there already, then POST. Each
-/// of the three is one call to the connector, which ends within
-/// [`NNTP_CALL_SECS`]; the lease and the permit are checked again
-/// ([`Round::keep`]) before the lookup and before the POST, so every
-/// call starts with [`POST_RESERVE_MS`] left however long the calls
-/// before it took. The inner result is the session's own verdict.
 async fn exchange<'a, C: Catalog, N: NntpConnector, T: Clock>(
     round: &Round<'a, C, T>,
     slot: usize,
@@ -2211,8 +1926,6 @@ async fn post_one<'a, C: Catalog, N: NntpConnector, T: Clock>(
     let row = &round.plan[at];
     let mut attempt = 1;
     loop {
-        // The flag is the round's, not this call's: it stays with the
-        // article when this socket gives up on it.
         let unknown = round.state.borrow().unknown[at];
         let result = match exchange(round, slot, session, row, article, unknown).await {
             Ok(result) => result,
@@ -2220,7 +1933,6 @@ async fn post_one<'a, C: Catalog, N: NntpConnector, T: Clock>(
             Err(stop) => return Err(stop),
         };
         let err = match result {
-            // Posted, a confirmed duplicate, or found by the lookup.
             Ok(()) => {
                 session.note_ok();
                 return Ok(());
@@ -2228,7 +1940,6 @@ async fn post_one<'a, C: Catalog, N: NntpConnector, T: Clock>(
             Err(e) => e,
         };
         session.note_err(&err);
-        // Any session error: never reuse the session.
         session.discard();
         if matches!(&err, BridgeError::Nntp(e) if is_retryable_post_error(e)) {
             round.state.borrow_mut().unknown[at] = true;
@@ -2238,9 +1949,6 @@ async fn post_one<'a, C: Catalog, N: NntpConnector, T: Clock>(
                 attempt += 1;
                 round.keep(slot, session).await?;
             }
-            // The server says "duplicate" (or a bare "posting failed") but
-            // cannot show the article: come back later with the same
-            // message-id, never a new one.
             BridgeError::Nntp(velmora::Error::NntpReply {
                 code: 435 | 441, ..
             }) => return Err(Stop::fail(FailClass::DupUnconfirmed)),
@@ -2259,7 +1967,6 @@ mod tests {
     fn a_head_reply_names_its_article_in_the_second_field() {
         assert!(head_names(&format!("0 {NAMED}"), NAMED));
         assert!(head_names(&format!("7 {NAMED} article"), NAMED));
-        // Another article, with the one asked for in the free text.
         assert!(!head_names(
             &format!("7 <b2@example.invalid> {NAMED}"),
             NAMED
@@ -2276,8 +1983,6 @@ mod tests {
             Some(Reported::Own(744_918))
         );
         assert_eq!(head("subject: x\nbytes:12\n"), Some(Reported::Own(12)));
-        // The size that came with the article, where the provider adds
-        // none of its own: told apart, it is no count of what is stored.
         assert_eq!(
             head("X-Received-Bytes: 1883\r\nPath: a!b\r\n"),
             Some(Reported::Carried(1_883))
@@ -2286,8 +1991,6 @@ mod tests {
             head("X-Received-Bytes: 1883\r\nBytes: 1900\r\n"),
             Some(Reported::Own(1_900))
         );
-        // The first header of a name counts; one that is no number is no
-        // size, and the other name does not stand in for it.
         assert_eq!(head("Bytes: 7\r\nBytes: 9\r\n"), Some(Reported::Own(7)));
         assert_eq!(head("Bytes: many\r\nX-Received-Bytes: 5\r\n"), None);
         assert_eq!(head("Bytes: -5\r\n"), None);
@@ -2295,7 +1998,6 @@ mod tests {
         assert_eq!(head("Bytes: 9999999999999999\r\n"), None);
         assert_eq!(head("Subject: Bytes: 5\r\n"), None);
         assert_eq!(head(""), None);
-        // Nothing after the header block is read.
         assert_eq!(head("Subject: x\r\n\r\nBytes: 5\r\n"), None);
         assert_eq!(reported_size(&[0xff, 0xfe], NAMED, SizeCommand::Head), None);
     }
@@ -2309,7 +2011,6 @@ mod tests {
         assert_eq!(hdr("0\r\n"), None);
         assert_eq!(hdr("0 12 13\r\n"), None);
         assert_eq!(hdr("0 twelve\r\n"), None);
-        // Two lines are not an answer about one article.
         assert_eq!(hdr("1 12\r\n2 13\r\n"), None);
     }
 
@@ -2320,13 +2021,11 @@ mod tests {
             format!("0\tsubject\tfrom\tdate\t{id}\t\t{bytes}\t17\tXref: x\r\n")
         };
         assert_eq!(over(&line(NAMED, "744918")), Some(Reported::Own(744_918)));
-        // The line of another article says nothing about this one.
         assert_eq!(over(&line("<other@example.invalid>", "744918")), None);
         assert_eq!(over(&line(NAMED, "")), None);
         assert_eq!(over(&line(NAMED, "big")), None);
         assert_eq!(over("0\tsubject\r\n"), None);
         assert_eq!(over(""), None);
-        // Two lines are not an answer about one article.
         let two = line(NAMED, "744918") + &line("<other@example.invalid>", "12");
         assert_eq!(over(&two), None);
     }

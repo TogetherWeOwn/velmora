@@ -150,8 +150,6 @@ def survivors(store, evidence):
 
 
 def apply(stores, evidence):
-    # Check both stores first. On retry, only planned deletions may
-    # already be absent. Historical versions go before the current one.
     resolved = [survivors(store, ev) for store, ev in zip(stores, evidence, strict=True)]
     for store, (live, selected) in zip(stores, resolved, strict=True):
         for row in selected:
