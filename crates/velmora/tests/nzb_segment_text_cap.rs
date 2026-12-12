@@ -1,29 +1,3 @@
-//! Segment-text accumulation-cap pin (`crates/velmora/src/nzb.rs:44`
-//! `push_segment_text`, `MAX_SEGMENT_TEXT_BYTES`).
-///
-/// Contract under test:
-///
-/// - a `<segment>` whose accumulated character data is one byte over
-///   [`MAX_SEGMENT_TEXT_BYTES`] (1 MiB) is rejected with
-///   `segment text is too large`;
-/// - the same over-cap text split across two parser events (`Text` +
-///   `CDATA`, each half individually under the cap, totalling one byte over)
-///   is still rejected with the same message, proving the cap is on the
-///   accumulation across `Text`/`CData`/`GeneralRef` events, not on any
-///   single event's chunk;
-/// - the same over-cap text fed through a `BufRead` that yields at most
-///   64 KiB per `fill_buf` is still rejected with the same message (chunked
-///   transport does not bypass the cap);
-/// - a small valid NZB still parses (positive control).
-///
-/// Sensitivity: deleting the accumulation check lets every over-cap payload
-/// through to `normalize_message_id`, which fails with a different message
-/// (`at most 998 bytes`); checking only `chunk.len()` instead of
-/// `text.len() + chunk.len()` lets the split-event payload through to the
-/// same different message. Asserting the exact `segment text is too large`
-/// wording kills both mutants (verified by running the suite against each
-/// mutant locally). Uses only the public `nzb::{Parser, Limits}` surface;
-/// the implementation is untouched.
 use std::io::{self, BufRead, Read};
 
 use velmora::nzb::{Limits, Parser, MAX_SEGMENT_TEXT_BYTES};
@@ -37,8 +11,6 @@ fn doc_with_segment_text(inner: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// `BufRead` adapter that caps each `fill_buf` to `cap` bytes, forcing the
-/// parser to stream the document in 64 KiB transport chunks.
 struct Chunked<R> {
     inner: R,
     cap: usize,
@@ -80,8 +52,6 @@ fn max_plus_one_segment_text_rejects_with_exact_message() {
         err.to_string().contains("segment text is too large"),
         "expected segment-text cap message, got: {err}"
     );
-    // Same verdict through the explicit default-limits constructor, proving
-    // the pin goes through the public `Limits` surface.
     let err = Parser::new(Limits::default())
         .unwrap()
         .parse(xml.as_slice())
@@ -111,12 +81,6 @@ fn over_cap_text_split_across_64kib_chunks_still_rejects() {
 
 #[test]
 fn over_cap_text_split_across_two_events_still_rejects() {
-    // Each half is individually under the cap, so only an accumulating
-    // check can reject the total; a per-chunk-only mutant
-    // (`chunk.len() > MAX_SEGMENT_TEXT_BYTES`) lets both halves through and
-    // fails later in `normalize_message_id` with a different message.
-    // `Text` + `CDATA` are two `push_segment_text` calls on the same
-    // accumulation buffer.
     let half = MAX_SEGMENT_TEXT_BYTES / 2;
     let first = "a".repeat(half);
     let second = "a".repeat(MAX_SEGMENT_TEXT_BYTES + 1 - half);

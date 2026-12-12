@@ -184,8 +184,6 @@ const EXTENT: &str = concat!(
     " FROM extents WHERE id = ?1"
 );
 
-// Limit the number of extent references before joining generations, so
-// a heavily copied extent never turns a report page into an open scan.
 macro_rules! reference_rows {
     ($tombstone:literal) => {
         concat!(

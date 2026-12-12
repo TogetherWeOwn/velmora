@@ -67,9 +67,7 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
   if (typeof v !== "string" || v.length === 0 || !v.isWellFormed()) throw new BadRequest("key");
   if (new TextEncoder().encode(v).length > 1024) throw new BadRequest("key");
   // A `.` or `..` segment would be resolved away by the URL parser.
-  // (Keys sent in an XML body, as for DeleteObjects, are not parsed as a path.)
   if (inPath && v.split("/").some((seg) => seg === "." || seg === "..")) throw new BadRequest("key");
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(v)) throw new BadRequest("key");
   if (!allowSlashEnd && v.endsWith("/")) throw new BadRequest("key");
   return v;
@@ -77,7 +75,6 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
 
 function prefixOf(v) {
   if (v === undefined || v === null || v === "") return "";
-  // A prefix travels in the query, never in the path.
   objectKey(v, { inPath: false });
   return v;
 }
@@ -153,7 +150,6 @@ async function download(s3, url, request) {
   const bucket = bucketName(url.searchParams.get("bucket"));
   const key = objectKey(url.searchParams.get("key"));
   if (request.method === "HEAD") {
-    // A HEAD never starts a read of the object's bytes.
     const head = await s3.head(bucket, key);
     const h = secure(new Headers({ "cache-control": "private, no-store", "content-type": "application/octet-stream" }), "default-src 'none'; sandbox");
     h.set("content-length", String(head.size));
@@ -162,7 +158,6 @@ async function download(s3, url, request) {
     return new Response(null, { status: 200, headers: h });
   }
   const range = request.headers.get("range");
-  // A multi-range or odd value is not forwarded: the whole object comes.
   const upstream = await s3.get(bucket, key, range && RANGE_RE.test(range) ? range : undefined);
   if (!upstream.ok && upstream.status !== 206) {
     if (upstream.status === 416) {
@@ -193,8 +188,6 @@ async function api(request, env, s3, claims, url, observation) {
   const m = request.method;
   const q = (n) => url.searchParams.get(n);
 
-  // `adopt`: whether this deploy lets the console take over any existing
-  // bucket at all (the server still checks each name).
   if (path === "/session" && m === "GET") {
     observation?.route("session");
     return json(200, { email: claims.email, adopt: adoptEnabled(env) });
@@ -238,7 +231,6 @@ async function api(request, env, s3, claims, url, observation) {
     return download(s3, url, request);
   }
 
-  // Existence only (no velmora state lookup): used before large uploads.
   if (path === "/head" && m === "GET") {
     observation?.route("head");
     const bucket = bucketName(q("bucket"));
@@ -338,7 +330,6 @@ async function api(request, env, s3, claims, url, observation) {
     try {
       return json(200, await s3.completeUpload(bucket, key, uploadId(body.uploadId), parts, body.overwrite === true));
     } catch (e) {
-      // A refused complete leaves the upload open with its parts.
       if (e instanceof UpstreamError && e.status === 412) return exists();
       throw e;
     }
@@ -383,7 +374,6 @@ async function api(request, env, s3, claims, url, observation) {
       if (e instanceof UpstreamError && e.status === 412) {
         return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
       }
-      // Deleted by someone else in between: the copy stands, so it moved.
       if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
       throw e;
     }
@@ -401,7 +391,6 @@ async function api(request, env, s3, claims, url, observation) {
     return json(200, await s3.deleteObjects(bucket, keys));
   }
 
-  // Not polled by the UI: velmora's status reads the outbox.
   if (path === "/status" && m === "GET") {
     observation?.route("status");
     return json(200, await s3.status());
@@ -410,7 +399,6 @@ async function api(request, env, s3, claims, url, observation) {
   return error(404, "NotFound", "No such route.");
 }
 
-/** `ALLOW_ADOPT=1`, or the exact name in the comma-separated `ADOPT_BUCKETS`. */
 export function adoptAllowed(env, name) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -419,7 +407,6 @@ export function adoptAllowed(env, name) {
     .includes(name);
 }
 
-/** Whether adopt is on for some bucket (the UI only offers it then). */
 export function adoptEnabled(env) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -467,7 +454,6 @@ async function serveAsset(request, env) {
   const token = env.VELMORA_WEB_ANALYTICS_TOKEN;
   const analytics = typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
   if (analytics && request.method === "GET" && asset.status === 304) {
-    // The browser may have cached the original HTML and sent its asset ETag.
     const fresh = new Request(request);
     fresh.headers.delete("if-none-match");
     fresh.headers.delete("if-modified-since");
@@ -482,7 +468,6 @@ async function serveAsset(request, env) {
     headers.delete("etag");
     headers.delete("content-length");
     if (body) {
-      // The console serves a small, bundled HTML shell. Folder changes use fragments.
       const beacon = `<script type="module" src="${BEACON_SCRIPT}" data-cf-beacon='{"token":"${token}","spa":false}'></script>`;
       body = (await asset.text()).replace("</head>", `${beacon}</head>`);
     }
@@ -490,7 +475,6 @@ async function serveAsset(request, env) {
   return new Response(body, { status: asset.status, headers });
 }
 
-/** The whole request path; `deps` lets tests swap the clock and certs. */
 export async function handle(request, env, deps = {}, observation) {
   let claims;
   try {
@@ -540,10 +524,8 @@ export async function handle(request, env, deps = {}, observation) {
   return serveAsset(request, env);
 }
 
-/** Keeps a declared length on a stream body (Workers runtime only). */
 function defaultFixedLength(len, body) {
   if (typeof FixedLengthStream === "undefined" || !(body instanceof ReadableStream)) return body;
-  // eslint-disable-next-line no-undef
   const fixed = new FixedLengthStream(len);
   body.pipeTo(fixed.writable).catch(() => {});
   return fixed.readable;

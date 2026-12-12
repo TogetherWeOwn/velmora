@@ -1,6 +1,3 @@
-//! Aggregate R2 binding activity for S3 object reads and metadata routes.
-//! A large GET emits separate activity for its parent and each child.
-
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
@@ -103,9 +100,6 @@ pub(crate) fn observe_metadata<T>(
     observe(Scope::Metadata(operation), Box::pin(read))
 }
 
-/// Put the observation on the stack only while polling this future.
-/// The request future is already boxed so this wrapper does not put
-/// another large async frame on the request dispatcher's stack.
 pub(crate) fn scoped<T>(
     mut activity: Option<Rc<ReadActivity>>,
     mut read: Pin<Box<impl Future<Output = T>>>,
@@ -132,8 +126,6 @@ pub(crate) fn scoped<T>(
     })
 }
 
-/// Called at the R2 binding, so a failed attempt and each LIST page
-/// count even when the result never reaches the service.
 pub fn record(tier: Tier, op: Operation) {
     CURRENT.with_borrow(|slot| {
         let Some(activity) = slot else { return };
@@ -193,8 +185,6 @@ impl Drop for ReadActivity {
             safety.lists,
         ];
         let (index, doubles) = if matches!(self.scope, Scope::Metadata(_)) {
-            // A point with no operations is the denominator and proves
-            // the request was observed.
             (
                 "metadata.r2.v1",
                 attempts

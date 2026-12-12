@@ -1,5 +1,3 @@
-//! Runs unchanged against the SQLite and PostgreSQL catalogue fixtures.
-
 use std::cell::{Cell, RefCell};
 
 use futures_util::{stream, StreamExt};
@@ -102,8 +100,6 @@ async fn fixture() -> Cat {
     object(&cat, BUCKET, "2026/11/x", 1).await;
     object(&cat, BUCKET, "2026/z.jpg", 1).await;
     object(&cat, OTHER_B, "private", 123).await;
-    // The contract example's counters are independent of the sample's keys.
-    // A nonzero row for the other tenant is deliberate.
     for (id, count, bytes) in [(BUCKET, 42, 52_428_800), (OTHER_B, 11, 123)] {
         cat.sql
             .fixture_exec(
@@ -275,7 +271,6 @@ async fn bucket_read_list_lookup_usage_and_objects_match_examples() {
         let actual = body(&answer);
         let mut expected: Value = serde_json::from_str(example.answer.unwrap()).unwrap();
         match example.call {
-            // These illustrative storage limits are not configured in M1.
             "tenant" => expected["limits"]["storage_bytes"] = Value::Null,
             "usage" => expected["storage_limit_bytes"] = Value::Null,
             _ => {}
@@ -623,7 +618,6 @@ async fn bucket_create_rejects_invalid_name_without_consuming_the_key() {
         None,
         &velmora_bridge::mgmt::contract::idem::key_hash(key),
     );
-    // Query the primary key directly: expiry must not hide a stored row.
     let rows = cat
         .sql
         .fixture_query(
@@ -697,7 +691,6 @@ async fn bucket_create_refuses_a_name_owned_by_another_tenant() {
             .owner,
         TENANT
     );
-    // A refused create did not consume the other tenant's key.
     let other = send(
         &cat,
         bucket_create_request(OTHER_T, "another-name", "same-key"),
@@ -910,15 +903,11 @@ async fn undefined_queries_are_refused_before_any_effect() {
 #[tokio::test(flavor = "current_thread")]
 async fn values_above_the_wire_integer_limit_are_not_returned() {
     let cat = fixture().await;
-    // SQLite rejects oversized results at the adapter. PostgreSQL can pass
-    // native bigint to the handler, where the wire check must reject it.
     let expected = if TestSql::postgres_selected() {
         (500, "internal_error")
     } else {
         (503, "service_unavailable")
     };
-    // Fixtures use literals to represent out-of-contract stored values;
-    // the normal bind path correctly rejects integers above the limit.
     cat.sql
         .fixture_exec(
             "UPDATE usage_buckets SET live_bytes = 9007199254740992 WHERE kind = 1 AND bucket_id = ?1",
@@ -942,12 +931,9 @@ async fn values_above_the_wire_integer_limit_are_not_returned() {
         )
         .await
         .unwrap();
-    // SQLite's catalogue lookup fails before dispatch; that gate 503 is
-    // an acceptable fail-closed response for a corrupt tenant timestamp.
     let answer = get(&cat, "").await;
     assert_eq!((answer.status, answer.code), expected);
 
-    // Restore the tenant so the SQLite gate cannot mask the object fault.
     cat.sql
         .fixture_exec(
             "UPDATE tenants SET created_at_ms = ?2 WHERE id = ?1",
@@ -1119,6 +1105,33 @@ fn create_request(reference: &str, idem: &str) -> S3Request {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_tenant_in_a_jurisdiction_not_served_is_refused() {
+    let cat = fixture().await;
+    let safety = MemBlobStore::new();
+    let create = |jurisdiction: &str| {
+        let body = json!({"external_ref": "ws_eu", "jurisdiction": jurisdiction});
+        let body = body.to_string();
+        request(
+            "POST",
+            "/v1/tenants",
+            CONF,
+            None,
+            Some(jurisdiction),
+            Some(&body),
+        )
+    };
+
+    let refused = send_with_safety(&cat, &safety, create("eu")).await;
+    assert_eq!(
+        (refused.status, refused.code),
+        (400, "jurisdiction_not_served")
+    );
+    assert!(safety.keys().is_empty());
+    let created = send_with_safety(&cat, &safety, create("none")).await;
+    assert_eq!(created.status, 201);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn operator_monitoring_tenant_is_hidden_from_management() {
     let cat = fixture().await;
     let safety = MemBlobStore::new();
@@ -1244,8 +1257,6 @@ async fn tenant_create_refuses_when_catalogue_returns_none() {
         .unwrap()
         .is_none());
 
-    // Suppress only this insert without a SQL error or a competing row.
-    // Both lookups miss, so zero changed rows maps to catalogue None.
     cat.sql.fixture_script(cat.sql.fixture(
         "CREATE TRIGGER suppress_tenant_insert BEFORE INSERT ON tenants \
          WHEN NEW.external_ref = 'workspace-missing-row' BEGIN SELECT RAISE(IGNORE); END;",
@@ -1267,7 +1278,6 @@ async fn tenant_create_refuses_when_catalogue_returns_none() {
     )
     .await
     .answer;
-    // The record proves this went past the pre-read collision check.
     assert_eq!(safety.keys(), [tenancy::tenant_record_key(&id)]);
     assert!(cat.tenant_get(&id).await.unwrap().is_none());
     assert_eq!((refused.status, refused.code), (500, "internal_error"));
@@ -1410,7 +1420,6 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     assert_eq!(body(&first)["next"], "d2026-11-28");
 
     let page = "/days?after_day=2026-11-27&after=d2026-11-28&limit=2";
-    // The management clock has passed the cutoff before the ledger's.
     let before = body(&read(TENANT, page, settled + 1, STD).await);
     assert_eq!(before["items"][1]["status"], "provisional");
     meter.ledger_clock.set(UnixMs(settled));

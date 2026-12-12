@@ -125,6 +125,6 @@ revision, then `deploy-console` promotes `apps/console`, and a `deploy / product
 commit status marks the commit. A newer push supersedes an older queued run.
 A pull request labeled `preview` deploys isolated `*.workers.dev` Workers
 (`.github/workflows/preview.yml`) and removes them in the same run. Database
-migrations ship only as rollback-safe expand/contract changes: the `migration safety`
+migrations ship only as rollback-safe expand/contract changes: the `diff rules`
 job of CI fails a pull request that drops or renames a table or column the code still
 uses, or adds a NOT NULL column without a default.

@@ -111,8 +111,6 @@ test("a persistent GET-only 503 pages within 60 min while copier jobs are health
   for (const minutes of [15, 30, 45, 60]) {
     const at = T0 + minutes * MIN;
     await f.row("job", at, { swept: 1 });
-    // The sampler's fallback can turn a missed tenant probe into one
-    // checked-but-unavailable flat record (the Rust sampler test).
     await f.row("audit", at, minutes > 30 ? { checked: 1, detail: '{"counts":{"unavailable":1}}' } : unavailable);
     const checked = await f.check(at);
     assert.equal(has(checked, FAILING), false);
@@ -159,7 +157,7 @@ test("copied rows and the D1 observation clock do not consume the PostgreSQL obs
 
 test("successful empty audits during the quiet-upload sampling gap do not page", async () => {
   const f = await fixture();
-  await f.healthy(T0); // Final recent sample, four hours after the upload.
+  await f.healthy(T0);
   const empty = { detail: '{"counts":{"checked":0,"source_errors":0}}' };
   for (let hour = 1; hour <= 44; hour++) {
     const at = T0 + hour * HOUR;
@@ -188,7 +186,6 @@ test("regular empty audits page after 50 hours without a checked record", async 
   }
   assert.equal(has(await f.check(deadline - 1), AUDIT), false);
   assert.equal(has(await f.check(deadline), AUDIT), true, "a clean run is not a sample");
-  // Evidence of a sample outside the 24 h problem query still counts.
   await f.row("audit", T0 + 20 * HOUR, { checked: 1 });
   assert.equal(has(await f.check(deadline), AUDIT), false);
 });

@@ -1,5 +1,3 @@
-//! S3 bucket CORS documents and first-match evaluation.
-
 use super::control::{tree, Node};
 use crate::{xml, ErrorCode, Result};
 use std::fmt::Write;
@@ -126,9 +124,7 @@ fn element(output: &mut String, tag: &str, value: &str) {
 }
 
 impl CorsConfiguration {
-    /// Parse a bounded CORSConfiguration, rejecting unknown fields and DTDs.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        // An element consumes at least seven source bytes even with empty content.
         let root = tree(bytes, MAX_CORS_BYTES, MAX_CORS_BYTES / 7)?;
         if root.name != "CORSConfiguration" || !(1..=MAX_RULES).contains(&root.children.len()) {
             return Err(ErrorCode::MalformedXML);
@@ -145,7 +141,6 @@ impl CorsConfiguration {
         self.0.len()
     }
 
-    /// Serialize once for both the stored document and the GET response.
     pub fn document(&self) -> Result<String> {
         let mut doc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CORSConfiguration xmlns=\"{XMLNS}\">"

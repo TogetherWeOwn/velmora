@@ -55,7 +55,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One error code of the plane. See the [module](self) for the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Code {
     BadRequest,
@@ -153,7 +152,6 @@ pub enum TenancyMapping {
 }
 
 impl Code {
-    /// Every code, in the order of the table.
     pub const ALL: [Code; 43] = [
         Code::BadRequest,
         Code::GrantLimitsNotServed,
@@ -200,7 +198,6 @@ impl Code {
         Code::InternalError,
     ];
 
-    /// The code as it is on the wire.
     pub fn as_str(self) -> &'static str {
         use Code::*;
         match self {
@@ -256,7 +253,6 @@ impl Code {
         Code::ALL.into_iter().find(|c| c.as_str() == s)
     }
 
-    /// The HTTP status of an answer with this code.
     pub fn status(self) -> u16 {
         use Code::*;
         match self {
@@ -315,7 +311,6 @@ impl Code {
         )
     }
 
-    /// The `kofra-api` storage error this code maps to.
     pub fn kofra(self) -> KofraMapping {
         use Code::*;
         use KofraMapping as K;
@@ -400,7 +395,6 @@ impl Code {
         }
     }
 
-    /// The error body of this code.
     pub fn body(self) -> ErrorBody {
         ErrorBody {
             code: self.as_str().to_string(),

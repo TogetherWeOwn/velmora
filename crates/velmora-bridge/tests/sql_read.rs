@@ -1,8 +1,3 @@
-//! The one-statement lookups of a read (`Catalog::read_lookup`,
-//! `Catalog::pinned_read`) answer what the single reads they stand for
-//! answer, for every key, bucket, object and window, on SQLite and on
-//! PostgreSQL.
-
 mod service_support;
 
 use service_support::*;
@@ -23,8 +18,6 @@ fn active(authority: &Authority) -> Option<&str> {
         .map(|key| key.access_key_id.as_str())
 }
 
-/// The lookup of `q`, in one round trip, checked against the single
-/// reads.
 async fn same(rig: &Rig, akid: &str, bucket: &str, q: &ReadQuery<'_>) -> Option<LiveRead> {
     let catalog = &rig.bridge.catalog;
     let what = format!("{akid:?} {bucket:?} {q:?}");
@@ -99,8 +92,6 @@ async fn one_statement_answers_what_the_single_reads_answer() {
         for name in ["bkt-one", "bkt-two", "bkt-none", ""] {
             let granted = (akid == AKID && name == "bkt-one")
                 || (akid == "AKIDTESTKEY000000003" && name == "bkt-two");
-            // Every window only where the object is read; a refused
-            // lookup joins nothing whatever the window, so a few do.
             let (windows, max_lens): (&[ReadWindow], &[u64]) = match granted {
                 true => (&windows, &[0, 1, 2 * CHUNK, size - 1, size, u64::MAX]),
                 false => (&windows[..3], &[u64::MAX]),
@@ -124,7 +115,6 @@ async fn one_statement_answers_what_the_single_reads_answer() {
     }
     assert!(with_extents > 100, "{with_extents}");
 
-    // A whole read of the object: every extent, in order.
     let q = ReadQuery {
         key: "big",
         window: ReadWindow::Span {
@@ -140,7 +130,6 @@ async fn one_statement_answers_what_the_single_reads_answer() {
     assert_eq!(got, rows.iter().collect::<Vec<_>>());
     assert_eq!(rows.len(), 4);
 
-    // The read pinned to a generation.
     let catalog = &rig.bridge.catalog;
     for start in edges {
         for end in edges {
@@ -163,7 +152,6 @@ async fn one_statement_answers_what_the_single_reads_answer() {
             assert_eq!(extents(&one.2), extents(&parts.2), "{start} {end}");
         }
     }
-    // A generation is found only in its own bucket.
     for found in [
         catalog
             .pinned_read(&other.id, &generation.id, 0, size)
@@ -177,8 +165,6 @@ async fn one_statement_answers_what_the_single_reads_answer() {
     }
 }
 
-/// An extent read within the hour comes with its stamp, so that the
-/// read does not stamp it again.
 #[tokio::test(flavor = "current_thread")]
 async fn an_extent_comes_with_its_read_stamp() {
     let rig = rig_selected();
@@ -209,8 +195,6 @@ async fn an_extent_comes_with_its_read_stamp() {
     assert_eq!(found.extents[0].last_read_at, Some(at));
 }
 
-/// A grant across owners joins nothing of the object: the statement
-/// keeps the isolation rule, so no object of another owner is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_grant_across_owners_joins_nothing_of_the_object() {
     let rig = rig_selected();
@@ -266,8 +250,6 @@ async fn a_grant_across_owners_joins_nothing_of_the_object() {
     assert_eq!(live.extents.len(), 1);
 }
 
-/// Nor is the versioning status of a bucket the key may not read: the
-/// statement returns it only under the grant and owner rule.
 #[tokio::test(flavor = "current_thread")]
 async fn a_grant_across_owners_reads_no_versioning_status() {
     let rig = rig_selected();
@@ -326,14 +308,11 @@ async fn a_grant_across_owners_reads_no_versioning_status() {
     assert!(suspended(&owner.unwrap()));
 }
 
-/// A window past the longest that brings extents reads no extent
-/// reference at all: the cut is made before the bisections and the
-/// extent join, not after them (PostgreSQL plan, as production runs it).
 #[cfg(feature = "testkit-pg")]
 #[tokio::test(flavor = "current_thread")]
 async fn a_window_past_the_cut_reads_no_extent_reference() {
     if !velmora_bridge::testkit::TestSql::postgres_selected() {
-        return; // postgres_only: reads EXPLAIN ANALYZE of the PostgreSQL statement.
+        return;
     }
     let mut cfg = config(Vec::new());
     cfg.max_extent_bytes = 2 * CHUNK;
@@ -359,13 +338,11 @@ async fn a_window_past_the_cut_reads_no_extent_reference() {
         .client()
         .await
         .unwrap();
-    // Rows the nodes over the references returned, times their loops.
     let rows_read = |max_len: i64| {
         let client = &client;
         let explain = &explain;
         async move {
             let size = size as i64;
-            // Each integer as the type the server inferred for it.
             let stmt = client.prepare(explain).await.unwrap();
             let ints = [0, size, 0, max_len, 1];
             let narrow: Vec<i32> = ints.iter().map(|&v| v as i32).collect();

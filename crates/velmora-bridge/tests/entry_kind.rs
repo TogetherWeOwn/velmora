@@ -1,8 +1,3 @@
-//! Each entry point admits one kind of credential:
-//! an app password works through the WebDAV entry point only, an S3 key
-//! through the S3 entry point only. A key of the wrong kind is answered
-//! as an unknown key, on the plain path and on the multipart path.
-
 mod service_support;
 
 use service_support::*;
@@ -12,7 +7,6 @@ use velmora_bridge::*;
 const APP: &str = "APVLTESTAPPPASSWORD1";
 const S3K: &str = "AKVLTESTS3KEY0000001";
 
-/// A rig with one bucket, an S3 key and an app password, both `rw` on it.
 async fn two_kinds() -> (Rig, Signer, Signer) {
     let rig = rig();
     let b = rig.bucket("dav", true).await;
@@ -25,8 +19,6 @@ async fn two_kinds() -> (Rig, Signer, Signer) {
     (rig, s3, app)
 }
 
-/// Signs a request and adds unsigned headers to it, as the WebDAV
-/// entrypoint (the marker) or the edge (`cf-*`) would.
 async fn send(
     rig: &Rig,
     signer: &Signer,
@@ -104,23 +96,17 @@ async fn a_marker_beside_edge_headers_admits_no_key() {
         ("cf-connecting-ip", "192.0.2.1"),
         ("x-forwarded-for", "192.0.2.1"),
     ] {
-        // A marker beside an edge header is forged, or a caller of the
-        // WebDAV entrypoint passed edge headers on: neither kind gets in.
-        // The app password is not admitted...
         let got = send(&rig, &app, Method::Put, "/dav/a", &[], b"x", &[MARK, edge]).await;
         assert_eq!(
             (got.status, code(&got).as_str()),
             (403, "InvalidAccessKeyId")
         );
-        // ...and neither is an S3 key, so the WebDAV entrypoint can never
-        // admit one, whatever headers its caller sends.
         let got = send(&rig, &s3, Method::Put, "/dav/a", &[], b"x", &[MARK, edge]).await;
         assert_eq!(
             (got.status, code(&got).as_str()),
             (403, "InvalidAccessKeyId")
         );
     }
-    // Without the marker the S3 key works with the same edge headers.
     let plain = send(
         &rig,
         &s3,
@@ -132,7 +118,6 @@ async fn a_marker_beside_edge_headers_admits_no_key() {
     )
     .await;
     assert_eq!(plain.status, 200);
-    // Two markers, or one with another value, admits neither kind.
     let two = send(&rig, &app, Method::Get, "/dav/a", &[], b"", &[MARK, MARK]).await;
     assert_eq!(
         (two.status, code(&two).as_str()),
@@ -162,7 +147,6 @@ async fn a_marker_beside_edge_headers_admits_no_key() {
 #[tokio::test]
 async fn multipart_holds_the_same_binding() {
     let (rig, s3, app) = two_kinds().await;
-    // Through the WebDAV entry point an app password uploads in parts.
     let created = send(
         &rig,
         &app,
@@ -196,8 +180,6 @@ async fn multipart_holds_the_same_binding() {
         (part.status, code(&part).as_str()),
         (403, "InvalidAccessKeyId")
     );
-    // The multipart authenticator refuses a marker beside an edge header
-    // for both kinds, as the object path does.
     for key in [&s3, &app] {
         let part = send(
             &rig,
@@ -217,7 +199,6 @@ async fn multipart_holds_the_same_binding() {
     let part = send(&rig, &app, Method::Put, "/dav/big", &q, b"part", &[MARK]).await;
     assert_eq!(part.status, 200, "{}", String::from_utf8_lossy(&part.body));
 
-    // The S3 entry point refuses the app password on create too.
     let created = send(
         &rig,
         &app,

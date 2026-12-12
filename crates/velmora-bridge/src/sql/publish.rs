@@ -23,8 +23,6 @@ use crate::types::{
     BridgeError, BucketId, ExtentPlacement, GenerationId, PartPlacement, Result, UploadId,
 };
 
-/// The placements of one statement as `m(extent_id, seq, off)`, read
-/// from the value bound as `?2`.
 macro_rules! placed {
     () => {
         "WITH m(extent_id, seq, off) AS (SELECT json_extract(value,'$[0]'), \
@@ -32,8 +30,6 @@ macro_rules! placed {
     };
 }
 
-/// Adopts the staged extents of the value into generation `?1` of bucket
-/// `?3`.
 macro_rules! adopt {
     ($input:expr) => {
         concat!(
@@ -46,8 +42,6 @@ macro_rules! adopt {
     };
 }
 
-/// A replay adopts whatever staged extent of the bucket the record
-/// names: its extents were put there, staged, from the same record.
 const ADOPT_RECORD: &str = adopt!(placed!());
 
 macro_rules! upload_source {
@@ -193,12 +187,9 @@ const REFERENCE_SHARED_PG: &str = concat!(
      ON CONFLICT (generation_id, seq) DO NOTHING"
 );
 
-/// Whose extents a generation takes.
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
-    /// The parts of this upload, and nothing else.
     Upload(&'a UploadId),
-    /// The extents a recovery record names, shared ones included.
     Record,
 }
 
@@ -227,7 +218,6 @@ pub(super) fn placement_values(
         let offset = i64::try_from(p.plain_offset)
             .map_err(|_| BridgeError::Invalid("integer out of SQL range"))?;
         let entry = format!("[{id},{},{offset}]", p.seq);
-        // The brackets of the value and the comma before this entry.
         if entry.len().saturating_add(2) > limits.value_bytes {
             return Err(TOO_LARGE);
         }
@@ -315,7 +305,6 @@ mod tests {
             .collect()
     }
 
-    /// The values, parsed and put end to end.
     fn parsed(values: &[String]) -> Vec<(String, u32, u64)> {
         values
             .iter()
@@ -350,9 +339,7 @@ mod tests {
             .collect();
         assert_eq!(rows, [100, 100, 50]);
         assert_eq!(parsed(&values), expected(&all));
-        // Nothing to place is no value, and so no statement.
         assert!(placement_values(&[], limits).unwrap().is_empty());
-        // A row limit of 0 is read as 1, never as "no rows".
         let one = SqlLimits {
             set_rows: 0,
             ..limits
@@ -366,8 +353,6 @@ mod tests {
         let whole = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(whole.len(), 1);
         let size = whole[0].len();
-        // At the border: the limit is the size of the whole list, then
-        // one byte less.
         let exact = SqlLimits {
             value_bytes: size,
             set_rows: 25_000,
@@ -384,7 +369,6 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert!(values.iter().all(|v| v.len() < size));
         assert_eq!(parsed(&values), expected(&all));
-        // Every limit below it holds as well.
         for value_bytes in [64, 65, 100, 1_000, 4_096, 50_000] {
             let limits = SqlLimits {
                 value_bytes,
@@ -402,7 +386,6 @@ mod tests {
 
     #[test]
     fn the_d1_limits_keep_a_value_under_what_d1_takes() {
-        // The largest object standard clients can send, at 8 MiB slices.
         let all = placements(131_072);
         let values = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(values.len(), 6);
@@ -427,7 +410,6 @@ mod tests {
             ..limits
         };
         assert_eq!(placement_values(&all[..1], limits).unwrap().len(), 1);
-        // An offset SQLite cannot hold is refused, not rounded.
         let mut far = placements(1);
         far[0].plain_offset = u64::MAX;
         assert!(placement_values(&far, SqlLimits::D1).is_err());

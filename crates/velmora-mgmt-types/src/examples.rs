@@ -8,7 +8,6 @@
 
 use crate::idem::TokenClass;
 
-/// One call of the contract, by example.
 #[derive(Clone, Copy, Debug)]
 pub struct Example {
     /// The `kofra-api` port call (`Tenancy::` for the sign-up port).
@@ -28,13 +27,9 @@ pub struct Example {
     pub answer: Option<&'static str>,
 }
 
-/// The tenant of the examples.
 pub const TENANT: &str = "t_1a2b3c4d5e6f7a8b";
-/// A bucket of the examples.
 pub const BUCKET: &str = "b_00aa11bb22cc33dd";
-/// A key of the examples.
 pub const KEY: &str = "VKEXAMPLE0000001";
-/// The member who acts in the examples.
 pub const OWNER_REF: &str = "usr_01JD2Q9A7M";
 
 const TENANT_JSON: &str = r#"{
@@ -53,7 +48,6 @@ const KEY_JSON: &str = r#"{
 const BUCKET_JSON: &str = r#"{"id": "b_00aa11bb22cc33dd", "name": "photos",
   "created_at_ms": 1763800200000, "stored_bytes": 52428800, "object_count": 42}"#;
 
-/// Every call of the contract, once: 21 calls and the name lookup.
 pub const EXAMPLES: &[Example] = &[
     Example {
         call: "Tenancy::create_tenant",

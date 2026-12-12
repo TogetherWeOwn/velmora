@@ -1,18 +1,3 @@
-//! Acceptance: NNTP command arguments that escape their delimiters are
-//! refused before any byte is written.
-//!
-//! Message-ids are framed as `<id>` and group names are a bare token, so
-//! an argument containing `<`, `>`, space, tab, CR, LF or NUL would break
-//! out of its framing on the wire (e.g. `STAT <a> ARTICLE <b>` or an
-//! injected second command line). Every command path that formats a
-//! caller-supplied id or name -- `STAT`, `ARTICLE`, `BODY`, `GROUP` and
-//! the pipelined `ARTICLE`s in `fetch_many` -- must refuse such an
-//! argument with [`Error::Malformed`] and write nothing for that call.
-//!
-//! The fake transport records every write instead of asserting inline,
-//! so a refused call can be checked after the fact: the only bytes on
-//! the wire may be the connect handshake (`MODE READER` + `AUTHINFO`).
-
 use std::collections::VecDeque;
 use std::io;
 
@@ -20,7 +5,6 @@ use velmora::error::Error;
 use velmora::nntp::{NntpClient, NntpConfig};
 use velmora::transport::Transport;
 
-/// Transport that serves scripted reads and records every write.
 struct Recorder {
     to_client: VecDeque<u8>,
     writes: Vec<Vec<u8>>,
@@ -61,7 +45,6 @@ impl Transport for Recorder {
     }
 }
 
-/// Bytes the connect handshake writes (server accepts at AUTHINFO USER).
 const HANDSHAKE_WRITES: &[&[u8]] = &[b"MODE READER\r\n", b"AUTHINFO USER user\r\n"];
 
 fn config() -> NntpConfig {
@@ -76,7 +59,6 @@ fn config() -> NntpConfig {
     }
 }
 
-/// Connects a client whose post-handshake reads are `extra_read`.
 async fn connected(extra_read: &str) -> NntpClient<Recorder> {
     let readable = format!("200 ready\r\n500 no\r\n281 ok\r\n{extra_read}");
     NntpClient::connect(Recorder::new(&readable), &config())
@@ -84,11 +66,8 @@ async fn connected(extra_read: &str) -> NntpClient<Recorder> {
         .expect("handshake")
 }
 
-/// The seven characters that escape an argument's delimiters.
 const ESCAPES: [char; 7] = ['<', '>', ' ', '\t', '\r', '\n', '\0'];
 
-/// Asserts the call wrote nothing beyond the handshake and returns the
-/// error classification check to the caller via the recorded writes.
 fn assert_no_command_bytes(client: NntpClient<Recorder>, ctx: &str) {
     let recorder = client.into_inner();
     assert_eq!(
@@ -123,7 +102,6 @@ async fn stat_refuses_message_ids_that_escape_the_angle_brackets() {
         assert_malformed(client.stat(&id).await, &ctx);
         assert_no_command_bytes(client, &ctx);
     }
-    // A full injection shape: close the bracket, then a second command.
     let mut client = connected("").await;
     assert_malformed(
         client.stat("a@x> ARTICLE <victim@x").await,
@@ -167,7 +145,6 @@ async fn group_refuses_names_that_escape_the_bare_token() {
         assert_malformed(client.group(&name).await, &ctx);
         assert_no_command_bytes(client, &ctx);
     }
-    // A trailing escape breaks the token just as an embedded one does.
     let mut client = connected("").await;
     assert_malformed(
         client.group("alt.binaries.test ").await,
@@ -189,10 +166,6 @@ async fn pipelined_article_refuses_message_ids_that_escape_the_angle_brackets() 
 
 #[tokio::test]
 async fn pipelined_article_validates_the_whole_batch_before_writing() {
-    // A batch is written ahead of its replies, so validating each id as
-    // it is written would put the valid prefix on the wire and then
-    // fail with unread replies outstanding. One escaping id anywhere
-    // in the batch must refuse the call before any ARTICLE is sent.
     for ids in [
         vec!["one@x", "bad id@x"],
         vec!["bad\tid@x", "two@x"],
@@ -205,9 +178,6 @@ async fn pipelined_article_validates_the_whole_batch_before_writing() {
     }
 }
 
-/// Green control: ordinary ids and names -- including the punctuation
-/// real message-ids carry -- still reach the wire unchanged on every
-/// command path, so refusal cannot be implemented by over-blocking.
 #[tokio::test]
 async fn valid_ids_and_names_still_work_on_every_command_path() {
     let id = "a.b-c_d+e%f@x-y.example";

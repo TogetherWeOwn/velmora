@@ -40,7 +40,6 @@
 
 use crate::ids::{valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id};
 
-/// The prefix of every path of the plane.
 pub const PREFIX: &str = "/v1";
 
 /// Method and path templates that answer `404 not_found` in the initial
@@ -60,7 +59,6 @@ pub fn tenants() -> String {
     format!("{PREFIX}/tenants")
 }
 
-/// `/v1/tenants/{t}` and `rest`, for an ordinary or smoke tenant ID.
 fn under(t: &str, rest: &str) -> Option<String> {
     (valid_tenant_id(t) || valid_smoke_tenant_id(t)).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
 }
@@ -69,7 +67,6 @@ pub fn tenant(t: &str) -> Option<String> {
     under(t, "")
 }
 
-/// A tenant delete, with its hold.
 pub fn tenant_delete(t: &str, hold_days: u32) -> Option<String> {
     under(t, &format!("?hold_days={hold_days}"))
 }

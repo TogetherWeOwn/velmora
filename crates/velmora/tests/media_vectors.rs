@@ -1,21 +1,3 @@
-//! `velmora.media.v1` known-answer vectors from an independent
-//! implementation (format decision §4.2).
-//!
-//! `testdata/media-v1/vectors.txt` comes from `gen_vectors.py`, which uses
-//! only pyca `cryptography` (OpenSSL HKDF, HMAC and ChaCha20-Poly1305). For
-//! every mode, both product contexts and P ∈ {0, 1, 65,535, 65,536, 65,537,
-//! 720,896, 720,897, 196,608} this test checks, byte for byte:
-//!
-//! - the convergent `K` (VaultConvergent from the vault dedupe key,
-//!   PublicConvergent from the OPRF output) and the OPRF input encoding;
-//! - the header (`N`, commitment) and the whole sealed object: equal to the
-//!   generator's bytes for the small objects, equal SHA-256 for the rest;
-//! - that opening those exact bytes (full verify and every-chunk ranged
-//!   reads) returns the plaintext.
-//!
-//! The age payload layer itself is pinned against the C2SP CCTV vectors in
-//! `src/media.rs` (`cctv_age_stream_vectors`).
-
 use sha2::{Digest, Sha256};
 use velmora::media::{
     public_oprf_input, ContentIdentity, ConvergentKey, FileKey, Header, KeyMode, Profile, Sealer,
@@ -41,7 +23,6 @@ fn arr<const N: usize>(s: &str) -> [u8; N] {
     hex(s).try_into().unwrap()
 }
 
-/// Replays fixed bytes as the "CSPRNG" so Random-mode `N` is the vector's.
 struct Replay(Vec<u8>);
 
 impl FillRandom for Replay {
@@ -57,8 +38,6 @@ fn plaintext(size: usize) -> Vec<u8> {
 }
 
 fn records() -> Vec<Vec<(String, String)>> {
-    // `.gitattributes` keeps testdata byte-exact; normalise anyway so a
-    // CRLF checkout cannot turn every record into one block.
     let text = include_str!("../testdata/media-v1/vectors.txt").replace("\r\n", "\n");
     text.split("\n\n")
         .map(|block| {
@@ -145,7 +124,6 @@ fn independent_vectors_match_byte_for_byte() {
             assert_eq!(object, hex(ct), "{label}: full ciphertext");
         }
 
-        // `object` is now proven equal to the generator's bytes; open them.
         let key = FileKey::from_bytes(arr(get("k")));
         let parsed = Header::from_slice(&object[..48]).unwrap();
         let verified = VerifiedHeader::verify(&profile, mode, &key, &parsed).unwrap();
@@ -158,7 +136,6 @@ fn independent_vectors_match_byte_for_byte() {
         let mut all = vec![0u8; pt.len()];
         assert_eq!(reader.read_at(&object, &mut all, 0).unwrap(), pt.len());
         assert_eq!(all, pt, "{label}: full read");
-        // One byte from every chunk, and the first/last byte.
         let mut offsets: Vec<u64> = (0..size).step_by(PLAIN_CHUNK_SIZE as usize).collect();
         offsets.extend(size.checked_sub(1));
         for off in offsets {

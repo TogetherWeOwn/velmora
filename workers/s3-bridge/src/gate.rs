@@ -1,8 +1,3 @@
-//! The permit gate as a Durable Object, and the Worker's way to ask it.
-//!
-//! All rules are in `velmora_bridge::gate`. Here: one object per gate
-//! name, its one stored record, and the two ways in.
-//!
 //! - A **session** is a WebSocket the object accepts for hibernation.
 //!   The first request rides in a header of the upgrade and its reply
 //!   is the first message, so taking the slots of a job is one round
@@ -14,8 +9,6 @@
 //!   is out, and hands every open socket back when the next event
 //!   brings it in again. Nothing is written to storage for a slot and
 //!   no timer keeps the object in memory.
-//! - A plain JSON `POST` asks without a session (the rollout step, the
-//!   load for the operator). It can take no slot.
 //!
 //! A Rust object class cannot export RPC methods, so there is no stub
 //! to hold instead of the socket.
@@ -44,21 +37,14 @@ use worker::{
 use crate::catalog_sql::CatalogSql;
 use crate::env::WorkerClock;
 
-/// Name of the Durable Object namespace binding.
 pub const GATE_BINDING: &str = "PERMIT_GATE";
 
-/// Name of the version metadata binding: the id of the deployed version
-/// tells a gate that it runs new code (`Gate::new`).
 pub const VERSION_BINDING: &str = "CF_VERSION_METADATA";
 
-/// Key of the one value a gate stores.
 const RECORD_KEY: &str = "record";
 
-/// The header of a session's upgrade request that carries its first
-/// [`GateRequest`], as JSON in ASCII.
 const REQUEST_HEADER: &str = "x-velmora-gate";
 
-/// JSON with every character outside ASCII escaped: a header value.
 /// Parsed from the text, here and in the caller: a permit's token is a
 /// 64-bit number, and a JavaScript number does not hold one.
 fn ascii_json<T: serde::Serialize>(value: &T) -> Option<String> {
@@ -78,7 +64,6 @@ fn ascii_json<T: serde::Serialize>(value: &T) -> Option<String> {
     Some(out)
 }
 
-/// The record as one JSON string in the object's storage.
 struct DoStore(Storage);
 
 impl GateStore for DoStore {
@@ -103,13 +88,11 @@ impl GateStore for DoStore {
     }
 }
 
-/// The session a socket was accepted for, from its attachment.
 fn attached(ws: &WebSocket) -> Option<SessionState> {
     let raw = ws.deserialize_attachment::<String>().ok().flatten()?;
     serde_json::from_str(&raw).ok()
 }
 
-/// Keeps the session with its socket. `false`: it could not be kept.
 fn attach(ws: &WebSocket, session: &SessionState) -> bool {
     serde_json::to_string(session).is_ok_and(|raw| ws.serialize_attachment(raw).is_ok())
 }
@@ -117,14 +100,10 @@ fn attach(ws: &WebSocket, session: &SessionState) -> bool {
 #[durable_object]
 pub struct PermitGate {
     state: State,
-    /// `Err`: a binding is missing; every request fails with its name.
     gate: core::result::Result<Rc<Gate<CatalogSql, DoStore>>, &'static str>,
 }
 
 impl PermitGate {
-    /// The gate, started: with the sessions whose sockets are still
-    /// open when the object has just come into memory. `ending`: the
-    /// session whose socket is closing, which is none of them.
     async fn ready(
         &self,
         ending: Option<u64>,
@@ -139,7 +118,6 @@ impl PermitGate {
             match attached(&ws) {
                 Some(session) if Some(session.id) == ending => {}
                 Some(session) if !session.stale(now) => sessions.push(session),
-                // Nothing live on it and long silent, or not a session.
                 _ => {
                     let _ = ws.close(Some(1001), Some("idle"));
                 }
@@ -149,7 +127,6 @@ impl PermitGate {
         gate.resume(sessions, now)
             .await
             .map_err(|e| format!("gate: {e}"))?;
-        // Once per time the object comes into memory.
         if let Some(record) = gate.record() {
             console_log!(
                 "permit gate started: sessions={} jobs_until={} reads_until={} warm_until={} seized={}",
@@ -177,7 +154,6 @@ impl PermitGate {
         }
     }
 
-    /// The end of a session's socket, however it came.
     async fn ended(&self, ws: &WebSocket) {
         let Some(session) = attached(ws) else {
             return;
@@ -221,7 +197,6 @@ impl DurableObject for PermitGate {
             Ok(gate) => gate,
             Err(e) => return Response::error(e, 500),
         };
-        // Every job and every sweep comes this way once.
         self.reap(gate);
         let upgrade = req
             .headers()
@@ -235,7 +210,6 @@ impl DurableObject for PermitGate {
         else {
             return Response::error("gate: bad request", 400);
         };
-        // A class only, as everywhere.
         let refused = |e: BridgeError| Response::error(format!("gate: {e}"), 500);
         let now = WorkerClock.now();
         if !upgrade {
@@ -311,8 +285,6 @@ impl DurableObject for PermitGate {
             end(1008, "gate: bad request");
             return Ok(());
         };
-        // A request the gate could not answer is told so: the session
-        // and what is held on it stand, and the caller asks again.
         let id = request.id;
         let reply = match gate
             .handle(Some(session.id), request, WorkerClock.now())
@@ -350,7 +322,6 @@ impl DurableObject for PermitGate {
     }
 }
 
-/// Asks the gate objects of one namespace.
 pub struct DoTransport {
     namespace: ObjectNamespace,
 }
@@ -376,7 +347,6 @@ fn failed(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("gate: {what}"))
 }
 
-/// What a session's socket has delivered and not been asked for yet.
 #[derive(Default)]
 struct Inbox {
     replies: VecDeque<String>,
@@ -392,8 +362,6 @@ impl Inbox {
     }
 }
 
-/// A session with one gate: the caller's end of its WebSocket. It
-/// belongs to the invocation that opened it and ends with it.
 pub struct DoSession {
     ws: WebSocket,
     inbox: Rc<RefCell<Inbox>>,
@@ -448,12 +416,8 @@ impl DoSession {
         Ok(session)
     }
 
-    /// The reply to request `id`. Replies to requests their caller gave
-    /// up on are passed over.
     async fn reply(&self, id: u64) -> Result<GateReply> {
         core::future::poll_fn(|cx| {
-            // Closed from this end: what was held on it is free, and
-            // a reply that still arrives says nothing that holds.
             if self.closed.get() {
                 return Poll::Ready(Err(failed("session ended")));
             }

@@ -19,8 +19,6 @@ pub(super) const HOT_SHAPE: &str =
     "(hot_cache_bytes > 0 OR (hot_safety_bytes > 0 AND safety_state NOT IN ('held', 'releasing')))"
 );
 
-// `first` means no LRU timestamp, not necessarily no previous customer
-// GET. Release can seed the existing recency field from creation time.
 const GHOST: &str = "INSERT INTO meta(k, v) SELECT CASE \
     WHEN last_read_at IS NULL THEN ?22 \
     WHEN last_read_at >= ?2 THEN ?12 \
@@ -85,8 +83,6 @@ fn state_key(k: &str) -> bool {
     k == "hot_cap_target" || k.starts_with("hot_ctl_")
 }
 
-// Keep one bind per key on both dialects: the PG adapter rewrites the
-// numbered markers, and no packed bind needs a separate size bound.
 fn load_sql(arity: usize) -> String {
     let placeholders = (1..=arity)
         .map(|i| format!("?{i}"))
@@ -106,7 +102,6 @@ pub(super) async fn load<S: Sql>(c: &SqlCatalog<S>, keys: &[&str]) -> Result<Vec
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    // One snapshot for all counters. IN uses the primary key point lookups.
     let params = keys.iter().map(|&key| text(key)).collect::<Vec<_>>();
     let sql = load_sql(keys.len());
     let mut result = vec![None; keys.len()];
@@ -142,8 +137,6 @@ pub(super) async fn store<S: Sql>(
     Ok(matches!(guarded(c, stmts).await?, Guard::Applied(())))
 }
 
-/// The hot controller uses shared SQL; list its actual texts and wire
-/// parameter types for PostgreSQL typed PREPARE and execution coverage.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

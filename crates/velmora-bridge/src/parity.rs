@@ -1,36 +1,3 @@
-//! The parity addendum: the plan of an extent's repair parity, one value
-//! beside its packed article plan ([`crate::plan`]).
-//!
-//! An extent's articles are the data shards of one stripe
-//! ([`velmora::rs`]): shard `i` is the ciphertext payload of article `i`.
-//! A few parity shards computed over them are posted as articles of their
-//! own, so that as many lost articles as there are parity articles can be
-//! rebuilt from the rest. The addendum says where the parity articles
-//! are: per parity article its row number in the code and the SHA-256 of
-//! its payload, plus a 16-byte random seed, the posting clock and the
-//! newsgroup list its identifiers are derived from, the way a seeded
-//! plan derives those of a data article ([`SeedRng`], keyed by the row
-//! number), from a stream under a label of its own.
-//!
-//! The data plan is not changed by it, byte for byte. A reader takes the
-//! stripe from the addendum, never from [`parity_count`]: the number of
-//! data shards, the shard length and the row numbers are all stored.
-//!
-//! The form, big-endian:
-//!
-//! ```text
-//! tag u8 = 1 | kind u8 = 0 | parity_rev u16 | k u16 | L u32 | seed [16]
-//!   | planned_secs i64 | check [16] | groups | m u8 | m x (row u16, sha256 [32])
-//! ```
-//!
-//! `groups` is a count byte and then one length byte and the name per
-//! group, as in a packed plan. `check` is a digest of the extent's id, of
-//! the digest of the data plan the addendum is beside, and of everything
-//! each parity article is posted and read back with. A value that is not
-//! exactly the addendum of this plan of this extent (a changed byte, a
-//! derivation that came out different, the addendum of another extent or
-//! of another plan) is an error, never other parity.
-
 use sha2::{Digest, Sha256};
 use velmora::article::{obfuscate_article, render_obfuscated_headers};
 use velmora::rng::FillRandom;
@@ -40,11 +7,8 @@ use crate::articles::article_spans;
 use crate::plan::{check_digest, put_groups, Reader, SeedRng, CHECK_LEN, SEED_LEN};
 use crate::types::{ArticleRow, ArticleState, BridgeError, ExtentId, Result};
 
-/// First byte of a parity addendum.
 pub const TAG: u8 = 1;
-/// Second byte of the addendum of parity over the extent's own articles.
 pub const KIND_IN_EXTENT: u8 = 0;
-/// `parity_rev` of an addendum that was never rewritten.
 pub const FIRST_REV: u16 = 1;
 
 pub(crate) const ERR_PARITY: BridgeError = BridgeError::Invalid("parity addendum");
@@ -58,18 +22,12 @@ pub fn parity_count(k: usize) -> usize {
     k.div_ceil(6).max(1)
 }
 
-/// The row numbers of the parity articles of a new extent of `k` data
-/// articles: `0..parity_count(k)`.
 pub fn new_rows(k: usize) -> Vec<u16> {
     (0..parity_count(k))
         .map_while(|row| u16::try_from(row).ok())
         .collect()
 }
 
-/// The stripe of a `cipher_size`-byte extent: how many data shards it
-/// has (its articles) and the shard length (its longest article, rounded
-/// up to an even number). `None` = the extent has no article, or more
-/// than an addendum counts.
 pub fn stripe_of(cipher_size: u64) -> Option<(u16, u32)> {
     let spans = article_spans(cipher_size);
     let k = u16::try_from(spans.len()).ok()?;
@@ -78,34 +36,16 @@ pub fn stripe_of(cipher_size: u64) -> Option<(u16, u32)> {
     Some((k, u32::try_from(len).ok()?))
 }
 
-/// What an addendum expands to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParityPlan {
-    /// How often the addendum was rewritten, from [`FIRST_REV`].
     pub rev: u16,
-    /// The shard length of the stripe: the payload length of every
-    /// parity article.
     pub shard_len: u32,
-    /// The row number in the code of each parity article, in the order
-    /// of `articles`. No two are the same.
     pub rows: Vec<u16>,
-    /// The parity articles. With `k` data articles in a `cipher_size`
-    /// byte extent, the one in place `slot` has `idx = k + slot`, and its
-    /// payload is addressed as the `shard_len` bytes from
-    /// `cipher_size + slot * shard_len`: past the ciphertext, where no
-    /// data article is.
     pub articles: Vec<ArticleRow>,
 }
 
-/// The label of the keyed stream the identifiers of a parity article are
-/// drawn from: block `n` of parity row `row` is
-/// `HMAC-SHA256(seed, "velmora parity plan, v1" || row || n)`. It is not
-/// the label of the data plan's stream, so no parity article shares a
-/// stream with a data article, whatever the two seeds are.
 const STREAM_LABEL: &[u8; 23] = b"velmora parity plan, v1";
 
-/// The identifiers of the parity articles `rows` (row number and payload
-/// hash each) of the stripe (`k`, `len`) of `extent`.
 fn derive(
     seed: &[u8; SEED_LEN],
     planned_secs: i64,
@@ -143,9 +83,6 @@ fn derive(
     Ok(out)
 }
 
-/// Digest of an addendum: the extent's id, the digest of the data plan
-/// it is beside, the stripe, and everything each parity article is posted
-/// and read back with.
 fn check_of(
     extent: &ExtentId,
     plan_check: &[u8; CHECK_LEN],
@@ -180,8 +117,6 @@ fn check_of(
     out
 }
 
-/// Row numbers an addendum may hold: at least one, no more than one call
-/// of the codec takes, none above its highest row, none twice.
 fn check_rows(rows: &[(u16, [u8; 32])]) -> Result<()> {
     let twice = |at: usize, row: u16| rows[..at].iter().any(|(other, _)| *other == row);
     let bad = rows
@@ -242,17 +177,6 @@ pub fn build<R: FillRandom>(
     Ok(out)
 }
 
-/// The parity articles of the addendum `blob` of extent `extent`
-/// (`cipher_size` bytes of ciphertext), which is beside the packed plan
-/// `plan`. Every article is `planned`: the posting state is the plan's
-/// ([`crate::plan::StoredPlan::parity_plan`]).
-///
-/// Anything that is not exactly an addendum of this plan of this extent
-/// is an error: another tag or kind, a truncated or overlong value, a
-/// stripe that is not the extent's (the number of data articles, the
-/// shard length), no parity article or more than one call of the codec
-/// takes, a row number twice or above the codec's highest, an addendum
-/// that does not match its digest.
 pub fn expand(extent: &ExtentId, cipher_size: u64, plan: &[u8], blob: &[u8]) -> Result<ParityPlan> {
     parse(extent, cipher_size, plan, blob).map_err(|_| ERR_PARITY)
 }
@@ -272,7 +196,6 @@ fn parse(extent: &ExtentId, cipher_size: u64, plan: &[u8], blob: &[u8]) -> Resul
     let check: [u8; CHECK_LEN] = r.array()?;
     let groups = r.groups()?;
     let m = usize::from(r.u8()?);
-    // Bounded by what is there, before anything is allocated.
     let (entries, rest) = r
         .take(m.checked_mul(34).ok_or(ERR_PARITY)?)?
         .as_chunks::<34>();
@@ -318,7 +241,6 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     const GROUPS: [&str; 1] = ["alt.binaries.test"];
 
-    /// A byte source that counts up: the same seed every time.
     struct Counting(u8);
 
     impl FillRandom for Counting {
@@ -339,7 +261,6 @@ mod tests {
         Some(Sha256::digest(span.start.to_be_bytes()).into())
     }
 
-    /// Refused as no addendum of the plan, whatever is wrong with it.
     fn refused<T>(result: Result<T>) -> bool {
         matches!(result, Err(BridgeError::Invalid("parity addendum")))
     }
@@ -348,14 +269,12 @@ mod tests {
         ExtentId::new("0123456789abcdef0123456789abcdef")
     }
 
-    /// The packed plan of a `cipher`-byte extent, the same every time.
     fn data_plan(extent: &ExtentId, cipher: u64) -> Vec<u8> {
         plan::plan_seeded(&mut Counting(0), NOW, &GROUPS, extent, cipher, hash_of)
             .unwrap()
             .0
     }
 
-    /// Row numbers `0..m`, each with a hash made from its number.
     fn rows(m: u16) -> Vec<(u16, [u8; 32])> {
         (0..m)
             .map(|row| (row, Sha256::digest(row.to_be_bytes()).into()))
@@ -425,7 +344,6 @@ mod tests {
             assert_eq!(a.newsgroup, GROUPS[0]);
             assert!(a.yenc_name.is_some());
             assert_eq!(a.state, ArticleState::Planned);
-            // No identifier of a data article, and none twice.
             assert!(data.iter().all(|d| d.message_id != a.message_id));
             assert!(parity.articles[..slot]
                 .iter()
@@ -460,9 +378,6 @@ mod tests {
         );
     }
 
-    /// A parity article draws from a stream of its own: with the seed
-    /// and the number of a data article, its identifiers are still not
-    /// that article's.
     #[test]
     fn a_parity_stream_is_not_a_data_stream() {
         use velmora::rng::FillRandom;
@@ -487,8 +402,6 @@ mod tests {
         "e9c6cf139d38069d59caf03c7a2e4afcf2aa9d360005147dd586550f2e58ca81";
     const PINNED_YENC_NAME: &str = "kcii56b6rc40";
 
-    /// The size of an addendum: 50 bytes, the newsgroup list, and 34
-    /// bytes per parity article.
     #[test]
     fn an_addendum_is_small() {
         let extent = extent();
@@ -526,8 +439,6 @@ mod tests {
         assert_eq!(some.rows, [3, 1]);
         assert_eq!(some.articles[0].message_id, all.articles[3].message_id);
         assert_eq!(some.articles[1].headers, all.articles[1].headers);
-        // The place in the addendum, not the row number, says where the
-        // payload is addressed.
         assert_eq!(some.articles[0].idx, all.articles[0].idx);
         assert_eq!(
             some.articles[0].cipher_offset,
@@ -550,19 +461,14 @@ mod tests {
             &data_plan(&other, cipher),
             &blob
         )));
-        // Another plan of the same extent: other identifiers, so another
-        // digest.
         let redrawn = plan::plan_seeded(&mut Counting(7), NOW, &GROUPS, &extent, cipher, hash_of)
             .unwrap()
             .0;
         assert!(refused(expand(&extent, cipher, &redrawn, &blob)));
-        // Not a packed plan at all.
         assert!(refused(expand(&extent, cipher, &[], &blob)));
         assert!(refused(expand(&extent, cipher, &blob, &blob)));
     }
 
-    /// The same plan in its explicit form has the same digest: an
-    /// addendum stays good when a catalogue is given its plan again.
     #[test]
     fn an_addendum_holds_beside_either_form_of_its_plan() {
         let extent = extent();
@@ -583,8 +489,6 @@ mod tests {
         let extent = extent();
         let cipher = cipher_size(2 * MIB);
         let blob = addendum(&extent, cipher, 1);
-        // One byte less of ciphertext: as many articles, a shorter last
-        // one, the same shard length. The data plan is another, though.
         for other in [
             cipher - 1,
             cipher + 1,
@@ -596,7 +500,6 @@ mod tests {
                 "{other} bytes"
             );
         }
-        // The stripe fields themselves: k at 4..6, L at 6..10.
         for at in 4..10 {
             let mut bad = blob.clone();
             bad[at] ^= 1;
@@ -633,7 +536,6 @@ mod tests {
         assert!(refused(make(&many)));
         assert!(make(&many[1..]).is_ok());
 
-        // The same in a stored value: the digest is not what refuses it.
         let blob = make(&[(0, hash), (1, hash)]).unwrap();
         let at = blob.len() - 2 * 34;
         let mut twice = blob.clone();
@@ -653,7 +555,6 @@ mod tests {
         assert!(expand(&extent, cipher, &plan, &blob).is_ok());
 
         assert!(refused(expand(&extent, cipher, &plan, &[])));
-        // Every truncation, and a byte too many.
         for len in 0..blob.len() {
             assert!(
                 refused(expand(&extent, cipher, &plan, &blob[..len])),
@@ -663,8 +564,6 @@ mod tests {
         let mut long = blob.clone();
         long.push(0);
         assert!(refused(expand(&extent, cipher, &plan, &long)));
-        // Every single changed bit, the tag, the kind and the revision
-        // included.
         for at in 0..blob.len() {
             for bit in 0..8 {
                 let mut bad = blob.clone();

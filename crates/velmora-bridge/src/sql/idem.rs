@@ -47,7 +47,6 @@ const RESERVE: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, r
                        expires_at_ms = excluded.expires_at_ms \
                        WHERE mgmt_idempotency.expires_at_ms <= excluded.applied_at_ms";
 
-/// [`RESERVE`] on PostgreSQL.
 const RESERVE_PG: &str = "INSERT INTO mgmt_idempotency(scope_sha256, fingerprint, rid, \
                           answer_status, answer_body, applied_at_ms, expires_at_ms) \
                           SELECT ?1, ?2, ?3, ?4, ?5, n.at, n.at + ?6 FROM \
@@ -93,10 +92,6 @@ const SWEEP: &str = "DELETE FROM mgmt_idempotency WHERE scope_sha256 IN \
                       WHERE expires_at_ms <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) \
                       ORDER BY expires_at_ms LIMIT ?1)";
 
-/// [`SWEEP`] that skips rows another transaction holds with a row lock,
-/// so it never waits on an apply or another sweep for a row. Like every
-/// catalogue write it still takes the W1 advisory lock first, so it can
-/// queue behind another write batch.
 const SWEEP_PG: &str = "DELETE FROM mgmt_idempotency WHERE scope_sha256 IN \
                         (SELECT scope_sha256 FROM mgmt_idempotency \
                          WHERE expires_at_ms <= (SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS bigint)) \
@@ -142,8 +137,6 @@ pub(super) async fn create_once<S: Sql>(
     let scope = once.scope.hex();
     let rid = once.rid.hex();
     let mut stmts = Vec::with_capacity(3 + effect.0.len());
-    // Every create, whatever its effect, is refused while a replay of the
-    // recovery records is under way.
     stmts.push((GUARD_OPEN, Vec::new()));
     stmts.push((
         c.sql.dialect().pick(RESERVE, RESERVE_PG),
@@ -170,16 +163,12 @@ pub(super) async fn create_once<S: Sql>(
         .unwrap_or(OnceOutcome::Refused))
 }
 
-/// One run of the batch: its outcome, or `None` when it lost a guard and
-/// the re-read finds no live row.
 async fn run_once<S: Sql>(
     c: &SqlCatalog<S>,
     once: &Once,
     stmts: Vec<(&'static str, Vec<SqlValue>)>,
 ) -> Result<Option<OnceOutcome>> {
     match c.sql.batch(stmts).await {
-        // The answer goes out at the commit. The sweep is the caller's,
-        // after the answer (`Catalog::idem_sweep`).
         Ok(_) => Ok(Some(OnceOutcome::Applied)),
         Err(BridgeError::CatalogueClosed) => Ok(Some(OnceOutcome::Closed)),
         Err(BridgeError::GuardFailed) => Ok(match find_with(c, &once.scope, true).await? {
@@ -239,8 +228,6 @@ mod tests {
     use crate::types::{BucketId, UnixMs};
 
     fn two_buckets(seed: u8) -> Effect {
-        // A generic effect of several statements, none of them the
-        // replay guard: two buckets, each with its own guard.
         let mut stmts = Vec::new();
         for i in 0..2u8 {
             let b = Bucket {
@@ -305,7 +292,6 @@ mod tests {
         assert_eq!(generic_buckets(&c).await, 0);
         assert_eq!(idem_find(&c, &once(1).scope).await.unwrap(), None);
 
-        // The replay ends: the same effect applies, whole.
         c.sql
             .fixture_exec(
                 "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1",
@@ -321,7 +307,6 @@ mod tests {
         assert!(c.idem_find(&once(1).scope).await.unwrap().is_some());
     }
 
-    /// Rows enough that a sequential scan is not simply cheaper.
     async fn filled(db: &TestSql) {
         for i in 0..200i64 {
             db.fixture_exec(
@@ -385,7 +370,6 @@ mod tests {
                 plan.iter().any(|l| l.contains("mgmt_idempotency_expires")),
                 "{plan:?}"
             );
-            // A range the index bounds, not a filter over the whole index.
             assert!(
                 plan.iter()
                     .any(|l| l.contains("Index Cond: (expires_at_ms <=")),

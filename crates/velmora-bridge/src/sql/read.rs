@@ -23,20 +23,11 @@ use crate::types::{
     BridgeError, Bucket, BucketId, GenerationId, GenerationRow, KeyStatus, Result, VersioningStatus,
 };
 
-/// Columns of a generation row.
 const GENERATION_WIDTH: usize = 12;
-/// Columns of a bucket row.
 const BUCKET_WIDTH: usize = 7;
-/// Columns after a generation: its `versioned` flag and the bucket's
-/// versioning status.
 const VERSIONING_WIDTH: usize = 2;
-/// Columns of an extent of a read: the placed extent, its two hot-tier
-/// counts and its read stamp.
 const EXTENT_WIDTH: usize = 21 + 3;
 
-/// The largest offset a statement is given: the largest integer a
-/// database driver that counts in doubles (D1) takes as a parameter.
-/// No object is that long.
 const MAX_OFFSET: u64 = (1 << 53) - 1;
 
 fn bad(what: &'static str) -> BridgeError {
@@ -78,8 +69,6 @@ macro_rules! live {
     };
 }
 
-/// The extents of generation `$gen` between the two bisections, as
-/// `EXTENTS_IN` selects them.
 macro_rules! extents_join {
     ($greatest:literal, $gen:literal) => {
         concat!(
@@ -103,14 +92,6 @@ macro_rules! extent_cols_of_read {
     };
 }
 
-/// `?1` key id, `?2` bucket name, `?3` object key, `?4`..`?6` the window
-/// (see `live!`), `?7` the longest window that brings extents, `?8` 1
-/// to ask for them. Both bisections and the extent join run on `xid`,
-/// which is NULL unless extents are asked for and the window is within
-/// `?7`: a window past the fan-out size reads no extent reference.
-/// After the generation: its `versioned` flag and the bucket's
-/// versioning status (`$status`), both constant where the catalogue has
-/// no versioning.
 macro_rules! lookup_sql {
     ($greatest:literal, $least:literal, $seed:literal, $versioned:literal, $status:expr) => {
         concat!(
@@ -149,7 +130,6 @@ macro_rules! lookup_sql {
     };
 }
 
-/// `?1` generation id, `?2` bucket id, `?3` start, `?4` end.
 macro_rules! pinned_sql {
     ($greatest:literal, $seed:literal) => {
         concat!(
@@ -202,13 +182,10 @@ fn int(v: u64) -> SqlValue {
     SqlValue::Int(v.min(MAX_OFFSET) as i64)
 }
 
-/// Whether the joined row in `cols` is there: its NOT NULL column `at`
-/// is not NULL.
 fn present(cols: &[SqlValue], at: usize) -> bool {
     !matches!(cols.get(at), None | Some(SqlValue::Null))
 }
 
-/// One extent of a read from its columns.
 fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     let last_read_at = Cols::new(vec![cols.pop().ok_or_else(|| bad("stamp"))?]).opt_ms()?;
     let (row, copies) = placed_extent(cols)?;
@@ -219,8 +196,6 @@ fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     })
 }
 
-/// The extents of `rows`, each from the columns from `at` on; none for
-/// a row whose extent is NULL (no extent was joined).
 fn extents(rows: Vec<Row>, at: usize) -> Result<Vec<ReadExtent>> {
     let mut out = Vec::new();
     let mut seen_none = false;
@@ -232,14 +207,12 @@ fn extents(rows: Vec<Row>, at: usize) -> Result<Vec<ReadExtent>> {
         }
         out.push(read_extent(cols)?);
     }
-    // A LEFT JOIN without a match is one row; with matches, none is NULL.
     if seen_none && !out.is_empty() {
         return Err(bad("rows"));
     }
     Ok(out)
 }
 
-/// See [`crate::ports::Catalog::read_lookup`].
 pub(super) async fn read_lookup<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
@@ -282,8 +255,6 @@ pub(super) async fn read_lookup<S: Sql>(
     if rows.iter().any(|row| row.len() != width) {
         return Err(bad("width"));
     }
-    // The authority is the same in every row: it is the one row the
-    // others are joined to.
     let mut first = rows[0].clone();
     let rest = first.split_off(AUTHORITY_WIDTH);
     let authority = authority_row(first)?;
@@ -349,7 +320,6 @@ pub(super) async fn read_lookup<S: Sql>(
     })
 }
 
-/// See [`crate::ports::Catalog::pinned_read`].
 pub(super) async fn pinned_read<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -390,7 +360,6 @@ pub(super) async fn pinned_read<S: Sql>(
     Ok(Some((bucket, generation, extents(rows, 0)?)))
 }
 
-/// The statements of this module with parameters of their wire types.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     let t = || text("x");

@@ -1,5 +1,3 @@
-//! Issues short-lived, path-style S3 URLs of one request for an owned bucket.
-
 use velmora_mgmt_types::wire::PresignOp;
 use velmora_mgmt_types::{wire, Code};
 use velmora_s3_proto::{

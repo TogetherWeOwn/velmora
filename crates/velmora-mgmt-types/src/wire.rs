@@ -22,7 +22,6 @@ use crate::ids::{
 };
 use crate::position::{Day, ObjectPosition};
 
-/// The most bytes in a request body.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 /// The most bytes in an answer the plane keeps for a replay
@@ -33,15 +32,11 @@ pub const MAX_STORED_ANSWER_BYTES: usize = 16 * 1024;
 /// `409 grant_limit_reached`.
 pub const MAX_GRANTS: usize = 64;
 
-/// The most seconds a presigned URL is valid.
 pub const MAX_PRESIGN_EXPIRES_S: u32 = 900;
 
-/// The highest part number of a multipart upload.
 pub const MAX_PART_NUMBER: u32 = 10_000;
 
-/// The checks of a request after it parsed.
 pub trait Validate {
-    /// `Err` with the code of the refusal.
     fn validate(&self) -> Result<(), Code>;
 }
 
@@ -69,11 +64,6 @@ fn safe(n: u64) -> Result<(), Code> {
     check(n <= MAX_SAFE_INTEGER)
 }
 
-// ---------------------------------------------------------------------------
-// Grants
-// ---------------------------------------------------------------------------
-
-/// What a grant lets a key do in its bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -103,7 +93,6 @@ pub struct GrantIn {
 }
 
 impl GrantIn {
-    /// A grant of `access` on `bucket_id`, and nothing more.
     pub fn new(bucket_id: impl Into<String>, access: Access) -> GrantIn {
         GrantIn {
             bucket_id: bucket_id.into(),
@@ -139,10 +128,6 @@ pub struct Grant {
     pub bucket_name: Option<String>,
     pub access: Access,
 }
-
-// ---------------------------------------------------------------------------
-// Tenants
-// ---------------------------------------------------------------------------
 
 /// The initial release serves no data-location jurisdiction. This is
 /// also what an absent `jurisdiction` means.
@@ -283,7 +268,6 @@ pub enum TenantAccess {
 #[serde(rename_all = "snake_case")]
 pub enum SuspensionMode {
     ReadOnly,
-    /// The tenancy design's `locked`.
     Blocked,
 }
 
@@ -359,10 +343,6 @@ impl Validate for TenantRestore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Principals
-// ---------------------------------------------------------------------------
-
 /// `POST …/principals`: create, or find, the principal of `owner_ref`.
 ///
 /// One principal that is not `revoked` per `owner_ref`. A create that
@@ -402,10 +382,6 @@ pub struct Principal {
     pub grants: Vec<Grant>,
 }
 
-// ---------------------------------------------------------------------------
-// Buckets
-// ---------------------------------------------------------------------------
-
 /// `POST …/buckets`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -419,7 +395,6 @@ impl Validate for BucketCreate {
     }
 }
 
-/// A bucket and its current storage counters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bucket {
     pub id: String,
@@ -428,10 +403,6 @@ pub struct Bucket {
     pub stored_bytes: u64,
     pub object_count: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Keys
-// ---------------------------------------------------------------------------
 
 /// The kind of a key in an answer. Lists and reads never show a
 /// principal or the tenant's internal key.
@@ -594,14 +565,9 @@ impl KeyUpdate {
             name: self.name.as_deref(),
             grants: grants.as_deref(),
         };
-        // A struct of strings and enums: serializing it cannot fail.
         serde_json::to_vec(&body).unwrap_or_default()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Objects
-// ---------------------------------------------------------------------------
 
 /// `POST …/objects/list`: a read, though it is a `POST` (it keeps no
 /// record, and needs no `Idempotency-Key`). The acting principal needs a
@@ -633,7 +599,6 @@ impl Validate for ObjectList {
     }
 }
 
-/// One object of a listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectEntry {
     pub key: String,
@@ -669,17 +634,8 @@ impl PresignOp {
     }
 }
 
-/// `POST …/objects/presign`. Each call mints a new URL, and no URL is
-/// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
-/// to the tenant. The URL is signed with the tenant's internal key and
-/// redeems against that key's current access to the object.
-///
-/// `key` is required, except for `DeleteObjects` (a `POST /{bucket}?delete`
-/// whose body names the keys), where it must be absent. `upload_id` is for
-/// `UploadPart`, `CompleteMultipart` and `AbortMultipart` only, and
-/// `part_number` for `UploadPart` only. The caller sends the body and the
-/// headers (`Content-MD5` of a `DeleteObjects`, `If-None-Match`); none is
-/// signed.
+/// Each URL uses the tenant internal key and its current grants. For DeleteObjects,
+/// the caller supplies the keys in the unsigned body and computes Content-MD5.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {
@@ -746,10 +702,6 @@ impl fmt::Debug for Presigned {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Usage
-// ---------------------------------------------------------------------------
-
 /// The upload allowance of a rolling 24 hours.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upload24h {
@@ -813,10 +765,6 @@ pub struct BucketUsage {
     pub object_count: u64,
     pub as_of_ms: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Events and pages
-// ---------------------------------------------------------------------------
 
 /// The event types the plane writes today. A caller passes a type it does
 /// not know on: the list grows without a breaking change.

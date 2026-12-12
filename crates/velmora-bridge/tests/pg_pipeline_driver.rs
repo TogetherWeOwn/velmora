@@ -1,8 +1,3 @@
-//! The vendored driver's `Client::pipeline_typed` on a real server
-//! (`VELMORA_TEST_PG_URL`), through the framing proxy: one request, one
-//! Sync, one ReadyForQuery; the exact index of an error; nothing sent on
-//! an encode error; binary binds and rows as `query_typed_raw` has them.
-
 #![cfg(feature = "testkit-pg")]
 
 mod pg_support;
@@ -82,7 +77,6 @@ async fn an_error_reports_its_exact_statement_index() {
     for k in 0..ok.len() - 1 {
         let mut texts = ok.to_vec();
         texts[k] = if k == 1 {
-            // A prelude statement that fails: an invalid setting.
             "SET LOCAL lock_timeout = 'never'"
         } else {
             "SELECT 1/0"
@@ -159,7 +153,6 @@ async fn an_encode_error_sends_nothing() {
         before,
         "zero bytes sent"
     );
-    // The connection is still usable and nothing was written.
     client.batch_execute("SELECT 1").await.unwrap();
     assert_eq!(s.count("p").await, 0);
 }
@@ -170,7 +163,6 @@ async fn binds_and_rows_are_binary_and_typed() {
         return;
     };
     let (_proxy, client) = proxied(&s).await;
-    // 100 parameters.
     let values: Vec<i64> = (1..=100).collect();
     let sum = (1..=100)
         .map(|i| format!("${i}"))
@@ -187,7 +179,6 @@ async fn binds_and_rows_are_binary_and_typed() {
     let o = client.pipeline_typed(&stmts, true).await.unwrap();
     assert_eq!(o.replies[0].rows[0].get::<_, i64>(0), 5050);
     assert_eq!(o.replies[0].tag, "SELECT 1");
-    // 2,000,000-byte TEXT and BYTEA round-trip byte for byte.
     let text: String = (0..2_000_000)
         .map(|i| char::from(b'a' + (i % 26) as u8))
         .collect();
@@ -203,7 +194,6 @@ async fn binds_and_rows_are_binary_and_typed() {
     let row = &o.replies[0].rows[0];
     assert_eq!(row.get::<_, String>(0), text);
     assert_eq!(row.get::<_, Vec<u8>>(1), blob);
-    // Built-in result types keep their OIDs.
     let stmts = [stmt(
         "SELECT 1::int2, 2::int4, 3::int8, true, 5.00::numeric, 't'::text, 'v'::varchar, 'n'::name, '\\x00ff'::bytea",
     )];
@@ -238,7 +228,6 @@ async fn binds_and_rows_are_binary_and_typed() {
         (1, 2, 3, true)
     );
     assert_eq!(row.get::<_, Vec<u8>>(8), [0, 255]);
-    // Without collecting rows, only tags and counts come back.
     client
         .batch_execute("INSERT INTO p(n) VALUES (1), (2), (3)")
         .await
@@ -295,8 +284,6 @@ async fn dropping_the_reply_early_leaves_the_connection_usable() {
     )
     .await;
     assert!(r.is_err(), "dropped before the reply");
-    // The connection reads the rest of the request's replies up to its
-    // ReadyForQuery, then answers the next request.
     client.batch_execute("ROLLBACK").await.unwrap();
     let row = client.query_one("SELECT 2::int8", &[]).await.unwrap();
     assert_eq!(row.get::<_, i64>(0), 2);
@@ -313,13 +300,13 @@ async fn every_reply_form_has_its_exact_tag_rows_and_index() {
         .await
         .unwrap();
     let stmts = [
-        stmt("BEGIN"),                                        // NoData
-        stmt("SELECT n FROM p WHERE false"),                  // zero-row SELECT
-        stmt("UPDATE p SET t = 'x' WHERE false"),             // zero-row DML
-        stmt("UPDATE p SET t = 'x' WHERE false RETURNING n"), // zero rows, RETURNING
-        stmt(""),                                             // EmptyQueryResponse
-        stmt("UPDATE p SET t = 'y' RETURNING n, t"),          // one row
-        stmt("SELECT 1/0"),                                   // fails at Execute
+        stmt("BEGIN"), // NoData
+        stmt("SELECT n FROM p WHERE false"),
+        stmt("UPDATE p SET t = 'x' WHERE false"),
+        stmt("UPDATE p SET t = 'x' WHERE false RETURNING n"),
+        stmt(""), // EmptyQueryResponse
+        stmt("UPDATE p SET t = 'y' RETURNING n, t"),
+        stmt("SELECT 1/0"),
         stmt("COMMIT"),
     ];
     let o = client.pipeline_typed(&stmts, true).await.unwrap();
@@ -344,7 +331,6 @@ async fn every_reply_form_has_its_exact_tag_rows_and_index() {
     assert_eq!(t, None, "rolled back");
 }
 
-/// Writes 3 bytes for an INT8: the server refuses it at Bind.
 #[derive(Debug)]
 struct Short;
 
@@ -401,7 +387,6 @@ async fn an_error_in_each_protocol_phase_has_its_index_and_rolls_back() {
         assert_eq!(o.status, Some(b'E'), "{phase}");
         client.batch_execute("ROLLBACK").await.unwrap();
         assert_eq!(s.count("p").await, 0, "{phase}: rolled back");
-        // The connection answers the next request.
         assert_eq!(
             client
                 .query_one("SELECT 3::int8", &[])
@@ -418,8 +403,6 @@ async fn a_describe_error_has_its_index_and_leaves_the_connection_usable() {
     let Some(s) = Schema::new(SETUP).await else {
         return;
     };
-    // The proxy fails the second statement's Describe and ends the request
-    // as a server would (the real server ran it; only the reply is faked).
     let proxy = Proxy::start(&s.base, Delay::None, Fault::DescribeError).await;
     let client = connect(&proxy.config(&s.config())).await;
     let stmts = [
@@ -448,7 +431,6 @@ async fn asynchronous_messages_anywhere_in_the_reply_change_nothing() {
     let Some(s) = Schema::new(SETUP).await else {
         return;
     };
-    // From the server: notices, a ParameterStatus and a notification.
     let (_proxy, client) = proxied(&s).await;
     client.batch_execute("LISTEN velmora_a3").await.unwrap();
     let notice = "DO $$ BEGIN RAISE NOTICE 'a notice'; END $$";
@@ -476,8 +458,6 @@ async fn asynchronous_messages_anywhere_in_the_reply_change_nothing() {
     assert_eq!(o.error.as_ref().map(|(i, _)| *i), Some(2));
     assert_eq!(o.status, Some(b'E'));
     client.batch_execute("ROLLBACK").await.unwrap();
-    // From the proxy, before and after every reply message, on success and
-    // around an error.
     for failing in [false, true] {
         let proxy = Proxy::start(&s.base, Delay::None, Fault::InjectAsync).await;
         let client = connect(&proxy.config(&s.config())).await;
@@ -570,8 +550,6 @@ async fn a_reply_error_after_sending_is_an_outcome_not_an_err() {
         stmt("SELECT 1::int8"),
         stmt("COMMIT"),
     ];
-    // Sent: the caller must learn that, with the index, to end the
-    // transaction.
     let o = client
         .pipeline_typed(&stmts, true)
         .await
@@ -590,8 +568,6 @@ async fn a_reply_error_after_sending_is_an_outcome_not_an_err() {
     );
 }
 
-/// The adapter's prelude, statement by statement (crates/velmora-bridge
-/// src/pg/batch.rs PRELUDE and LOCK).
 const PRELUDE: [&str; 6] = [
     "BEGIN READ WRITE, ISOLATION LEVEL READ COMMITTED",
     "SET LOCAL lock_timeout = '2s'",
@@ -608,7 +584,6 @@ async fn an_error_at_every_prelude_position_has_its_index() {
     };
     let (_proxy, client) = proxied(&s).await;
     let key = s.lock_key;
-    // A failing variant of each prelude statement.
     let failing = [
         "BEGIN READ WRITE, ISOLATION LEVEL NONSENSE",
         "SET LOCAL lock_timeout = 'never'",
@@ -621,7 +596,6 @@ async fn an_error_at_every_prelude_position_has_its_index() {
         let holder = connect(&s.config()).await;
         let mut texts: Vec<&str> = PRELUDE.to_vec();
         if k == 5 {
-            // The lock itself: held by another session, with a short wait.
             holder
                 .batch_execute(&format!(
                     "BEGIN; SELECT pg_advisory_xact_lock({key}::bigint)"

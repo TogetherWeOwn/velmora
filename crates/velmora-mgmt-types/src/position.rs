@@ -40,8 +40,6 @@ impl fmt::Display for InvalidPosition {
 
 impl std::error::Error for InvalidPosition {}
 
-/// The body of a position after its one-letter marker, if `s` is not
-/// longer than a position may be.
 fn body(s: &str, marker: char) -> Result<&str, InvalidPosition> {
     if s.len() > MAX_POSITION_BYTES {
         return Err(InvalidPosition);
@@ -49,7 +47,6 @@ fn body(s: &str, marker: char) -> Result<&str, InvalidPosition> {
     s.strip_prefix(marker).ok_or(InvalidPosition)
 }
 
-/// A decimal number of a position.
 fn number(s: &str) -> Result<u64, InvalidPosition> {
     let canonical = !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_digit())
@@ -62,7 +59,6 @@ fn number(s: &str) -> Result<u64, InvalidPosition> {
     (n <= MAX_SAFE_INTEGER).then_some(n).ok_or(InvalidPosition)
 }
 
-/// After a name (buckets, usage per bucket).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamePosition {
     pub name: String,
@@ -84,7 +80,6 @@ impl NamePosition {
     }
 }
 
-/// After a key, in (`created_at_ms`, id) order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyPosition {
     pub created_ms: u64,
@@ -109,7 +104,6 @@ impl KeyPosition {
     }
 }
 
-/// After a day (usage days).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DayPosition {
     pub day: Day,
@@ -126,7 +120,6 @@ impl DayPosition {
     }
 }
 
-/// After an object key, or after a common prefix (with a delimiter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectPosition {
     Key(String),
@@ -311,7 +304,6 @@ mod tests {
         for bad in ["e", "e1", "e1.", "e.1", "e01.1", "e1.01", "e-1.1", "e1.1.1"] {
             assert!(EventPosition::parse(bad).is_err(), "{bad}");
         }
-        // 2^53 is one above the largest number on the wire.
         assert!(EventPosition::parse("e9007199254740992.0").is_err());
         assert!(EventPosition::parse("e9007199254740991.0").is_ok());
         assert!(EventPosition::parse("e99999999999999999999.0").is_err());

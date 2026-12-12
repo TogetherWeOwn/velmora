@@ -20,12 +20,14 @@ def point(method, colo, ms, w=10):
 class FakeAe:
     """Answers each query by which kind of point it reads."""
 
-    def __init__(self, lat, status, body, cold):
-        self.lat, self.status, self.body, self.cold = lat, status, body, cold
+    def __init__(self, lat, status, body, cold, probe=()):
+        self.lat, self.status, self.body, self.cold, self.probe = lat, status, body, cold, list(probe)
         self.sql = []
 
     def __call__(self, tok, acct, sql):
         self.sql.append(sql)
+        if "blob4 = 'probe'" in sql:
+            return self.probe
         if "index1 = 'cold'" in sql:
             return [{"runs": self.cold}]
         if "get.body.v1" in sql:
@@ -56,14 +58,12 @@ class QuantileTest(unittest.TestCase):
         pts = [(10, 10), (900, 10)]
         self.assertEqual(cx.quantile(pts, 0.95), 900)
         self.assertEqual(cx.quantile(pts, 0.95, trim=10), 10)
-        # A partial trim keeps the rest of a point's weight.
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 900)
         self.assertIsNone(cx.quantile(pts, 0.5, trim=50))
 
     def test_trim_from_the_fast_end(self):
         pts = [(40, 95), (150, 5)]
         self.assertEqual(cx.quantile(pts, 0.95), 40)
-        # Five fast GETs were cold: the warm p95 can be 150.
         self.assertEqual(cx.quantile(pts, 0.95, trim=5, low=True), 150)
         self.assertEqual(cx.quantile(pts, 0.95, trim=5), 40)
 
@@ -102,8 +102,8 @@ class TenantReportTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def report(self, lat, status, cold=0, body=(), groups=None):
-        ae = FakeAe(lat, status, list(body), cold)
+    def report(self, lat, status, cold=0, body=(), groups=None, probe=()):
+        ae = FakeAe(lat, status, list(body), cold, probe)
         rep = cx.collect("t", "a", date(2026, 12, 3), date(2026, 12, 3), sql=ae,
                          graphql=lambda t, q, v: runtime(t, q, v, groups))
         return rep, ae
@@ -140,6 +140,53 @@ class ReportTest(unittest.TestCase):
         self.assertIn("not measured", text)
         self.assertIn("IAD 20 20 50 (ENAM)", text)
 
+    def probe_row(self, method, colo, ms, status=200, w=10):
+        return {"method": method, "colo": colo, "status": status, "ms": ms, "w": w}
+
+    def test_probe_gives_the_enam_verdict_with_enough_points(self):
+        # Tenant traffic has no ENAM point; the probe has 100 a day.
+        lat = [point("GET", "AMS", 50)] * 10
+        status = [{"status": 200, "requests": 100}]
+        rows = [self.probe_row("GET", "IAD", 30)] * 90 + [self.probe_row("GET", "IAD", 45)] * 10 \
+            + [self.probe_row("HEAD", "IAD", 8)] * 5 + [self.probe_row("GET", "IAD", 503, 503, 1)]
+        rep, ae = self.report(lat, status, probe=rows)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
+        probe = rep["probe"]
+        self.assertEqual(probe["latency"]["GET"]["enam"]["p95_ms"], 45)
+        self.assertEqual(probe["latency"]["GET"]["enam"]["points"], 100)
+        self.assertEqual(probe["failed"], {"GET 503": 1})
+        probe_q = next(q for q in ae.sql if "blob4 = 'probe'" in q)
+        self.assertIn("index1 = 'req'", probe_q)
+        # Tenant queries never read probe points.
+        for q in ae.sql:
+            if "blob4 = 's3'" in q:
+                self.assertNotIn("probe", q)
+        text = cx.markdown(rep)
+        self.assertIn("warm GET p95 ENAM (probe): 45 ms", text)
+        self.assertIn("{'GET 503': 1}", text)
+        slow = [self.probe_row("GET", "IAD", 80)] * 100
+        rep, _ = self.report(lat, status, probe=slow)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
+
+    def test_probe_with_too_few_points_is_inconclusive(self):
+        rows = [self.probe_row("GET", "IAD", 30)] * 99
+        rep, _ = self.report([], [{"status": 200, "requests": 100}], probe=rows)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
+        # Colos outside ENAM do not count.
+        rows = [self.probe_row("GET", "AMS", 30)] * 200
+        rep, _ = self.report([], [{"status": 200, "requests": 100}], probe=rows)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "NO DATA")
+
+    def test_a_window_of_seven_days_needs_seven_hundred_points(self):
+        rows = [self.probe_row("GET", "IAD", 30)] * 699
+        ae = FakeAe([], [{"status": 200, "requests": 1}], [], 0, rows)
+        rep = cx.collect("t", "a", date(2026, 11, 27), date(2026, 12, 3), sql=ae, graphql=runtime)
+        self.assertEqual(rep["probe"]["days"], 7)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "INCONCLUSIVE")
+        ae.probe = rows + [self.probe_row("GET", "ORD", 30)]
+        rep = cx.collect("t", "a", date(2026, 11, 27), date(2026, 12, 3), sql=ae, graphql=runtime)
+        self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "PASS")
+
     def test_cold_runs_make_the_warm_range(self):
         lat = [point("GET", "EWR", 30)] * 9 + [point("GET", "EWR", 800)]
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
@@ -150,7 +197,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["warm_get_p95_ms_enam"], "FAIL")
 
     def test_a_sampled_cold_get_cannot_fail(self):
-        # One cold run behind a point of weight 10: every warm GET took 40 ms.
         lat = [point("GET", "IAD", 40)] * 9 + [point("GET", "IAD", 800)]
         rep, _ = self.report(lat, [{"status": 200, "requests": 100}], cold=1)
         self.assertEqual(rep["latency"]["GET"]["enam"]["warm_p95_low_ms"], 40)
@@ -198,8 +244,6 @@ class ReportTest(unittest.TestCase):
         cx.markdown(rep)
 
     def test_sampled_denominator_is_a_lower_bound(self):
-        # 10,000 estimated from points of weight 10; one wrapper 500 is
-        # exactly 0.01% of the estimate but may be above it in truth.
         rep, _ = self.report([], [{"status": 200, "requests": 10000, "w": 10}],
                              groups=[("success", 200, 9800), ("success", 500, 1)])
         self.assertLess(rep["errors"]["requests_low"], 9801)
@@ -211,7 +255,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["non503_5xx_rate"], "FAIL")
 
     def test_wrapper_500_without_a_point_fails(self):
-        # Two 500s answered by the JavaScript wrapper: in Workers Analytics only.
         rep, _ = self.report([], [{"status": 200, "requests": 10000}],
                              groups=[("success", 200, 9998), ("success", 500, 2)])
         self.assertEqual(rep["errors"]["non503_5xx"], 0)
@@ -230,7 +273,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rep["verdict"]["non503_5xx_rate"], "PASS")
 
     def test_credentials_never_reach_output(self):
-        real, cx.collect = cx.collect, None  # a call would raise TypeError, not exit with the message
+        real, cx.collect = cx.collect, None
         self.addCleanup(setattr, cx, "collect", real)
         for tok, acct in (("secret-token\nvalue-0123456789", "0" * 32), ("x" * 40, "0" * 32 + " junk")):
             env = {"CF_API_TOKEN": tok, "CF_ACCOUNT_ID": acct}

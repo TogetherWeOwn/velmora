@@ -1,18 +1,8 @@
 [workspace]
 members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-guard", "crates/velmora-s3-proto", "crates/velmora-bridge", "crates/velmora-parity-bench", "crates/velmora-cpu-bench", "crates/velmora-kit", "crates/velmora-recover", "crates/velmora-mgmt-types", "workers/s3-bridge", "workers/pg-load"]
 resolver = "2"
-# The vendored driver is a path patch, not a member: it keeps its upstream
-# formatting and lints.
 exclude = ["vendor/tokio-postgres-0.7.18"]
 
-# `cargo test` only. The tests seal, encode, hash and read back hundreds of
-# megabytes, and at opt-level 0 that work alone took most of the native CI
-# job. The dependencies and the two library crates that do it are optimized
-# here; the bridge, its tests and every other member are not, so they build
-# as fast as before. Debug assertions and overflow checks stay on: they are
-# set by the `dev` profile, which `test` inherits, and not by the opt-level.
-# `cargo build`, `cargo check`, clippy and the release build of the Worker
-# do not use this profile.
 [profile.test.package."*"]
 opt-level = 3
 
@@ -142,8 +132,5 @@ opt-level = 3
 [profile.release.package.pin-project-lite]
 opt-level = 3
 
-# tokio-postgres 0.7.18 from crates.io, verbatim, plus one request type that
-# sends several extended-protocol statements with a single Sync
-# (`Client::pipeline_typed`). See vendor/tokio-postgres-0.7.18/VENDORED.md.
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres-0.7.18" }
