@@ -1,21 +1,3 @@
-//! Streaming NZB parser, ported from the v1 Go worker (`worker/internal/ingest/nzb`).
-//!
-//! Event-based (`quick-xml`) with bounded buffering: the input is never
-//! materialised as a DOM, text accumulation is capped, and every resource
-//! dimension (files, segments per file, declared bytes, document bytes, XML
-//! prolog, metadata nesting) has a hard bound from [`Limits`].
-//!
-//! Two deliberate differences from v1:
-//!
-//! - No canonical-XML re-serialisation: that exists in v1 to give the ingest
-//!   pipeline a stable document hash for storage dedup. The content-addressing
-//!   primitive the data plane needs — the SHA-256 [`Document::segment_digest`]
-//!   over sorted Message-IDs — is preserved exactly (same length-prefix
-//!   scheme), and canonicalisation belongs to the ingest worker, not the
-//!   shared core.
-//! - Timestamps are Unix seconds (`i64`), not calendar types: no `time`/`chrono`
-//!   dependency on wasm.
-//
 //! ## Subject metadata contract
 //!
 //! [`File::filename`], [`File::role`] and [`File::container`] all derive from
@@ -49,32 +31,19 @@ use crate::error::{Error, Result};
 /// Compiled-in absolute bounds. [`Limits`] values must be positive and within
 /// these.
 pub const MAX_FILES: usize = 1024;
-/// Maximum segments accepted in one file.
 pub const MAX_SEGMENTS_PER_FILE: usize = 4096;
-/// Maximum total declared `bytes=` across the document.
 pub const MAX_ENCODED_BYTES: i64 = 64 << 30;
-/// Maximum accepted input document size.
 pub const MAX_DOCUMENT_BYTES: u64 = 32 << 20;
-/// Maximum bytes before the root element (XML prolog).
 pub const MAX_PROLOG_BYTES: u64 = 4096;
-/// Maximum declared `bytes=` of a single segment.
 pub const MAX_SEGMENT_BYTES: i64 = (1 << 31) - 1;
-/// Maximum accumulated character data inside one `<segment>`.
 pub const MAX_SEGMENT_TEXT_BYTES: usize = 1 << 20;
-/// Maximum nesting depth of metadata elements (bounds quadratic expansion).
 pub const MAX_METADATA_DEPTH: usize = 64;
 
-/// Parser resource limits. Start from [`Limits::default`] (the compiled-in
-/// maxima) and tighten per call-site.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Maximum `<file>` elements.
     pub files: usize,
-    /// Maximum `<segment>` elements per file.
     pub segments_per_file: usize,
-    /// Maximum total declared segment bytes.
     pub encoded_bytes: i64,
-    /// Maximum input document bytes.
     pub document_bytes: u64,
 }
 
@@ -108,7 +77,6 @@ impl Limits {
     }
 }
 
-/// One `<segment>`: a single article reference.
 #[derive(Debug, Clone)]
 pub struct Segment {
     /// 0-based index within the file.
@@ -121,12 +89,10 @@ pub struct Segment {
     pub encoded_bytes: i64,
 }
 
-/// One `<file>` in the NZB document.
 #[derive(Debug, Clone)]
 pub struct File {
     /// 0-based index within the document.
     pub ordinal: usize,
-    /// Raw `subject=` attribute.
     pub subject: String,
     /// First complete, nonempty double-quoted span of the subject; `None`
     /// when the subject carries no such span (see the module contract).
@@ -137,29 +103,22 @@ pub struct File {
     /// Container hint from the same token (`flac`, `opus`, `mp3`, `rar`,
     /// `7z`, `par2`, `other`).
     pub container: String,
-    /// `date=` attribute as Unix seconds.
     pub posted_at_unix: i64,
-    /// Ordered segments.
     pub segments: Vec<Segment>,
 }
 
-/// A parsed NZB document.
 #[derive(Debug, Clone)]
 pub struct Document {
-    /// Files in document order.
     pub files: Vec<File>,
     /// SHA-256 over sorted Message-IDs (length-prefixed scheme, identical to
     /// v1's `DigestMessageIDs`): the content identity of the segment set.
     pub segment_digest: [u8; 32],
     /// Earliest file `date=` as Unix seconds.
     pub posted_at_unix: i64,
-    /// Whether `<meta type="password">` was present in `<head>`.
     pub has_password: bool,
-    /// Total declared segment bytes.
     pub encoded_bytes: i64,
 }
 
-/// Parses an NZB document with default [`Limits`].
 pub fn parse(xml: &[u8]) -> Result<Document> {
     Parser::with_default_limits()?.parse(xml)
 }
@@ -205,13 +164,11 @@ impl<R: BufRead> Read for BoundedReader<R> {
     }
 }
 
-/// Streaming parser over any buffered byte source.
 pub struct Parser {
     limits: Limits,
 }
 
 impl Parser {
-    /// Builds a parser with default limits.
     pub fn with_default_limits() -> Result<Self> {
         Ok(Parser {
             limits: Limits::default(),
@@ -250,8 +207,6 @@ impl Parser {
         reader.config_mut().trim_text(true);
 
         let mut buf = Vec::with_capacity(8192);
-        // The root must appear within the prolog bound; quick-xml reports the
-        // stream position so a gigabyte of comments/PIs before <nzb> fails.
         let root_name = loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -380,7 +335,6 @@ impl Parser {
             buf.clear();
         }
 
-        // Trailing garbage after the root element is rejected.
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Eof) => break,
@@ -526,7 +480,6 @@ impl Parser {
     }
 }
 
-/// Parses `<head>`: returns true when password metadata was seen (and skips it).
 fn parse_head<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -573,8 +526,6 @@ fn parse_head<R: BufRead>(
     Ok(has_password)
 }
 
-/// Skips one metadata element (already opened), returning true when it — or
-/// any nested element — is password metadata. Depth-bounded like v1.
 fn copy_metadata<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -642,7 +593,6 @@ fn copy_metadata<R: BufRead>(
     Ok(has_password)
 }
 
-/// Skips one already-opened element (used to drop password metadata).
 fn skip_element<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -729,9 +679,6 @@ fn parse_segment<R: BufRead>(
                 push_segment_text(&mut text, chunk)?;
             }
             Ok(Event::GeneralRef(e)) => {
-                // Character/predefined references are part of the ID text:
-                // resolve them (expanded output counts against the same
-                // bound) instead of silently dropping them.
                 let resolved = resolve_segment_reference(&e)?;
                 push_segment_text(&mut text, &resolved)?;
             }
@@ -781,9 +728,6 @@ fn parse_segment<R: BufRead>(
     })
 }
 
-/// Appends one piece of `<segment>` character data, enforcing
-/// [`MAX_SEGMENT_TEXT_BYTES`] on the accumulated (already reference-expanded)
-/// text.
 fn push_segment_text(text: &mut String, chunk: &str) -> Result<()> {
     if chunk.len() > MAX_SEGMENT_TEXT_BYTES - text.len() {
         return Err(Error::Malformed("segment text is too large".into()));
@@ -792,14 +736,6 @@ fn push_segment_text(text: &mut String, chunk: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a `&...;` reference inside `<segment>` text.
-///
-/// Only decimal/hex character references and the five predefined XML
-/// entities (`lt`, `gt`, `amp`, `apos`, `quot`) resolve; DTDs are rejected
-/// before this point, so nothing else is defined — unknown names, malformed
-/// numbers, non-scalars and characters outside the XML 1.0 `Char`
-/// production are explicit errors, never empty text. No external or
-/// network resolution is ever attempted.
 fn resolve_segment_reference(reference: &BytesRef<'_>) -> Result<Cow<'static, str>> {
     if reference.is_char_ref() {
         // `resolve_char_ref` also errors on malformed numbers, surrogates,
@@ -921,11 +857,6 @@ pub fn digest_message_ids(message_ids: &[String]) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-/// Filename plus role/container hints from one selected subject token.
-///
-/// The quoted filename (first complete, nonempty `"…"` span) supplies the
-/// hints when present; otherwise the first whitespace-separated token with
-/// a supported terminal extension does. See the module contract.
 fn subject_metadata(subject: &str) -> (Option<String>, String, String) {
     let filename = filename_from_subject(subject);
     let hint_source = filename.as_deref().or_else(|| unquoted_hint_token(subject));
@@ -936,10 +867,7 @@ fn subject_metadata(subject: &str) -> (Option<String>, String, String) {
     (filename, role.to_string(), container.to_string())
 }
 
-/// First complete, nonempty double-quoted span. Empty pairs are skipped; a
-/// dangling quote ends the scan because no complete span can follow it.
 fn filename_from_subject(subject: &str) -> Option<String> {
-    // `"` is one byte, so byte indexing around it is always on a boundary.
     let mut rest = subject;
     while let Some(open) = rest.find('"') {
         let after_open = &rest[open + 1..];
@@ -953,8 +881,6 @@ fn filename_from_subject(subject: &str) -> Option<String> {
     None
 }
 
-/// First token carrying a supported terminal extension. Quotes split tokens
-/// as well as whitespace so broken quoting cannot glue tokens together.
 fn unquoted_hint_token(subject: &str) -> Option<&str> {
     subject
         .split(|c: char| c.is_whitespace() || c == '"')
@@ -964,8 +890,6 @@ fn unquoted_hint_token(subject: &str) -> Option<&str> {
         })
 }
 
-/// Lowercased text after the final `.`; `None` when there is no dot or the
-/// suffix is empty.
 fn terminal_extension(name: &str) -> Option<String> {
     let dot = name.rfind('.')?;
     let ext = &name[dot + 1..];
@@ -975,8 +899,6 @@ fn terminal_extension(name: &str) -> Option<String> {
     Some(ext.to_lowercase())
 }
 
-/// Supported terminal extensions to `(role, container)`. The set is fixed:
-/// no new formats are implied by subject metadata.
 fn classify_extension(ext: &str) -> Option<(&'static str, &'static str)> {
     match ext {
         "par2" => Some(("par2", "par2")),
@@ -1052,8 +974,6 @@ mod tests {
 
     #[test]
     fn unquoted_hint_selects_first_supported_token() {
-        // Dotted prose (versions, site names) and later supported tokens must
-        // not win: the first token with a supported terminal extension does.
         for (subject, token) in [
             (
                 "Album v2.0 - track.flac repair.par2 (1/2)",

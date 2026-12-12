@@ -14,6 +14,15 @@ kept outside it:
      newsgroup, headers, spans, digests), written before its first POST.
    - `m/rk/<access key id>`: one per revoked access key (the id and the
      time, never the secret), written before the key's row is deleted.
+   - `m/tc/<tenant id>`: one per tenant (id, external reference,
+     display name, time), written before its `tenants` row.
+   - `m/td/<sha256>`: one per disabled management token (the digest,
+     class, reason and time, never the token), written before its
+     `mgmt_tokens_disabled` row.
+   - `m/oc/<seq>_<request>_<nonce>`: one per reassignment (the new
+     owner, the bucket ids and key ids it moves), written before the
+     catalogue changes `owner` and `principal` (see "Moving buckets and
+     keys to a tenant" below).
 
    With `RECORD_LAYOUT=tenant` the first three are written under the
    tenant they belong to instead: `m/x/<tenant id>/<generation id>`,
@@ -39,6 +48,9 @@ the records do not hold (access keys, grants, verification history).
 | Buckets | yes | those with at least one write |
 | Article plans | yes | for every extent that reached posting |
 | Access keys and grants | yes, less the keys revoked since: the first replay step deletes them | no: issue them again |
+| Tenants | up to the export | all of them, as created: the replay's first phases insert those the catalogue lacks. A later change of state (suspension, deletion) has no record yet |
+| Disabled management tokens | up to the export | all of them: the replay's first phases insert those the catalogue lacks. A disable is never undone |
+| Owners of buckets and keys (reassignments) | up to the export | the owner change records after the generations and tombstones, on the rows there are when the replay reaches them: buckets the records bring back, and keys only where the catalogue holds them (keys are issued again after a records-only rebuild, then moved again). Withdrawn records and those at or below the catalogue's `owner_change_seq` are skipped |
 | Verification history | yes | no: pinned extents are posted (a no-op for articles that exist) and verified again; released extents come back as done, and every read still checks every byte |
 | Open multipart uploads | up to the export | no: clients restart them |
 
@@ -120,10 +132,11 @@ Limits to know:
     is listed again after a DeleteObject of the key, and by a replay
     into an empty database, which reads the record before the newer
     ones; the key ends as the newer records say all the same.
-  - Every replay that lists such a record exits with status 2, and for
-    a record that stays listed that does not end. Exit status 2 from
-    this list alone is then no new damage: compare the list with the
-    list of the replay before.
+  - Every replay that lists such a record exits with status 2 (status 3
+    if the script sent a call again, Restore step 4), and for a record
+    that stays listed that does not end. Exit status 2 from this list
+    alone is then no new damage: compare the list with the list of the
+    replay before.
 - A CompleteMultipartUpload that got no answer from the catalogue and
   was sent again can leave two records of one object. The replay
   publishes one and counts the other in `duplicate`; nothing is missing.
@@ -153,7 +166,8 @@ Limits to know:
   of this, because the stale bucket has its old grants again and one
   client write into it would keep it for good:
   1. run the replay to its end (`catalog-replay.sh` exits with status 2
-     because of the `other_bucket` list; that is expected here);
+     because of the `other_bucket` list, or 3 if it sent a call again;
+     that is expected here);
   2. delete the stale bucket with `DELETE /<bucket>` and the admin
      token. This one change is accepted under maintenance once no replay
      is unfinished. The answer is `204`. Do not delete a bucket after
@@ -178,13 +192,23 @@ Limits to know:
   point does not read records that old. The replay checks every `held`
   row against the store at its end and counts the ones without a copy
   in `held_missing_total`; a replay from `0` sets them right.
+- A part that left its upload and whose copy `GC_ORPHANS` took after
+  the restore point also still says `held`. Nothing can read it again
+  (no object or copy adopted it, no open upload lists it, and no write
+  whose outcome is not known can name it: the key of its upload is not
+  marked, or, when its upload is no longer known, no key of its bucket
+  that an upload was begun on is), so the replay
+  counts it in `held_dropped_total` instead, and it does not stop the
+  restore. The collector closes its row once it runs again, 31 days
+  after the replay ended ("After a restore" below).
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
   (it does not open, and is then listed under `unreadable`). The tenant
   name is listed under `twins` either way. A write stores its record
   under one name only, so a twin is the trace of a blob that was put
-  into `SAFETY` by hand; `catalog-replay.sh` exits with status 2 for it.
+  into `SAFETY` by hand; `catalog-replay.sh` exits with status 2 for it
+  (status 3 if it sent a call again).
 - An empty bucket that never had a write is not in the records.
 
 ## Revoking an access key
@@ -204,9 +228,23 @@ and its record may already be stored (a later restore then deletes the
 key): send the call again until it answers `204` or `404`. Revocation is accepted
 under maintenance and during a replay.
 
-`GET /_admin/keys` lists every key: id, status, created time and its
-grants (bucket and permission), never a secret, 500 per page in id
+`GET /_admin/keys` lists every key: id, kind, status, created time and
+its grants (bucket and permission), never a secret, 500 per page in id
 order; follow `next` with `?after=<next>`.
+
+An **app password** is a key pair for the WebDAV gateway only: mint it
+with `"kind":"app_password"` in the `POST /_admin/keys` body. Its id
+starts with `APVL`. The S3 endpoint refuses it (`403
+InvalidAccessKeyId`), and the WebDAV entry point refuses every other
+key; nothing else about it differs (grants, revocation).
+
+Its secret is wrapped under its own domain (`velmora/app-password/v1`,
+not the S3 keys' `velmora/ak/v1`). A Worker built before key kinds
+cannot open it, so after a rollback below that build every request
+signed with an app password fails (`500 InternalError`) instead of
+being accepted as an S3 key on the public endpoint. Rolling forward again
+gives WebDAV users their access back. Revoking an app password instead
+deletes it for good: its holder needs a new one.
 
 ## Granting a key on another bucket
 
@@ -218,7 +256,13 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
 (`rw` or `ro`) on the bucket. A second call may repeat the permission
 or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
-answers `409 GrantNarrowingRefused` and changes nothing. The only way
+answers `409 GrantNarrowingRefused` and changes nothing. A grant never
+crosses owners: a bucket whose owner is not the key's principal
+answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
+in the statement that stores the grant, so a reassignment that commits
+at the same time cannot leave one behind; minting a key with
+`POST /_admin/keys` answers the same for a bucket of another owner, and
+then leaves the new key without that grant). The only way
 to reduce a key's access is to revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
@@ -251,13 +295,188 @@ a key, so that call is never skipped. A revocation record is never deleted: ever
 replay deletes that id again. The ids the Worker mints are random, so a
 new key does not get the id of a revoked one.
 
+Tenants and disabled management tokens (when the build has the tenancy
+catalogue) are brought back by the replay itself: its first phases, after
+the revoked keys are deleted and the replay is on record as started, and
+before any object. Every `m/td/` and then every `m/tc/` record is read,
+not only those newer than the restore point: a present row is left as it
+is, so the result does not depend on the restore point and a replay can
+be repeated. One call reads at most the replay's record limit of names
+in all, across the two phases (every name counts, a present row too),
+looks up which of them have a row in one query per page, inserts the
+missing ones, and answers `200` with the place to go on from, as every
+other step does. A tenant record is also held to its row: a `409` with
+`tenant_conflicts` means the catalogue holds a tenant's id under another
+reference, or its reference under another id. The conflicting tenants
+are not written and the saved place of the replay does not move, so the
+replay stays unfinished; other rows of the same page may already be
+inserted (they are skipped when the call is sent again). Keep
+maintenance on and report the ids. A disable is never
+undone: no call deletes its row or its record, and a management token
+is refused when either exists, so a catalogue restored to before a
+disable refuses the token before any replay ran. A tenant id is derived
+from the tenant's external reference, so a replay gives each tenant back
+the id its buckets are owned by. The management entrypoint serves
+nothing under `MAINTENANCE = "restore"` or while a replay is unfinished.
+This holds for a PostgreSQL point-in-time restore as for D1 (Restore,
+step 2). Start the replay (`since_ms`) and run it to its end on builds
+with the tenancy catalogue: a build without it begins at the objects
+and restores no tenant state, and it answers `409` to a cursor within
+the tenant state, recording nothing.
+
+## Moving buckets and keys to a tenant
+
+```
+curl -X POST -H @<0600 header file with the bearer> -H 'content-type: application/json' \
+  --data '{"buckets":["<bucket>"],"keys":["<access key id>"],"drop_other_grants":false}' \
+  <base-url>/_admin/tenants/<tenant id>/assign
+```
+
+Builds with the tenancy catalogue only (elsewhere the route is `404`).
+`<tenant id>` is an active tenant (`t_` and 16 hex digits) or `admin`,
+which moves objects back. Name 1 to 32 buckets, 1 to 32 keys, or both.
+Disabled keys move like active ones.
+
+`200` with `{tenant, buckets, keys, drop_other_grants}`: every bucket
+named has `owner` `<tenant id>` and every key named has that
+`principal`, in one catalogue transaction. Grants on a moved bucket
+held by keys of its old owner that do not move are removed in the same
+transaction (those keys get `404 NoSuchBucket` from then on), so no
+grant crosses owners after the call. The S3 path does no extra
+catalogue read for a moved bucket: the owner check uses the rows it
+reads anyway.
+
+Errors (nothing is changed, and no record stands for the call):
+
+| Answer | Meaning |
+|---|---|
+| `404 NoSuchTenant` | no such tenant (or not a tenant id) |
+| `409 TenantNotActive` | the tenant is suspended or being deleted |
+| `404 NoSuchBucket`, `404 NoSuchAccessKey` | a bucket or key named does not exist (also one deleted or revoked while the call ran) |
+| `409 CrossOwnerGrantRefused` | a key that moves holds a grant on a bucket of another owner that does not move; `grants` lists them. Name those buckets too, or send `"drop_other_grants": true` to remove those grants |
+| `400 InvalidArgument`, `400 MalformedJSON` | bad counts, a bucket name outside the naming rules, or a field that is not one of the three |
+| `503 ServiceUnavailable` | under maintenance, or while a replay is unfinished |
+| `503 ServiceUnavailable` (rollback) | the catalogue is behind its rollback stamp: replay the recovery records first |
+
+`503 SlowDown` is not one of these: other reassignments kept committing
+first, a replay began, or the stamp raise after the commit failed. The
+move may be committed, or a replay may apply it; send the same call
+again until it answers `200`.
+
+**The record comes first.** Each call stores an owner change record
+`m/oc/<seq>_<request>_<nonce>` before the transaction. `seq` is at least
+the time of the call and above the last committed one (kept in `meta`
+as `owner_change_seq`); the transaction commits only above it, so
+reassignments commit in the order of their records, and it logs its
+commit (`meta` row `owner_change:<name>`).
+
+**No replay applies a move the catalogue refused.** Before a record is
+stored, the catalogue gets a mark of it (`meta` row
+`owner_change_void:<name>`); the batch that commits it (the call's, or a
+replay's) removes the mark. A record whose transaction was refused is
+withdrawn: one catalogue batch raises the sequence number to its own
+(nothing can commit it afterwards, neither a call nor a replay) and
+keeps its mark unless its commit is logged; then the record is stored
+again marked withdrawn, and the mark goes. Every call first withdraws
+every marked record it does not commit itself, and every record above
+the last commit: those of earlier calls that failed before the catalogue
+answered, wherever they fall among the commits, and withdrawals whose
+store failed. So a call that answers `404`, `409` or `200` leaves no
+record a replay applies, whatever came before it. A mark whose record
+was never stored is kept for an hour (its put may still land), then the
+sequence number is raised past it and it goes.
+
+**Rollback stamp.** The route answers `503 ServiceUnavailable` on a
+catalogue that is behind its rollback stamp (restored to an earlier
+point, see "The rollback stamp"): there a committed move looks like a
+failed call's, and withdrawing it would lose it. Replay the records
+first. Every batch of a call is held to the stamp counter it checked,
+and every call raises the stamp before it answers `200`, also one that
+finds the move already done (a `503 SlowDown` there means the move is
+committed; a retry raises the stamp and answers `200`).
+
+**After a `500`** the call may or may not have committed, and its record
+stands until the next call. Send the same call again until it answers:
+it commits that same record instead of storing another one when it is
+still the newest, or answers `200` at once if the first one committed.
+A replay that runs before any further call applies such a record in its
+place in the order. If a replay begins while a call waits for its
+transaction and applies its record, the call answers `200`. If the
+replay has not reached the record, the catalogue refuses the commit and
+the withdrawal alike (a raise of the sequence number then could pass
+records the replay has still to apply): the call answers `503`, the
+record stays, the replay applies it, and the call sent again after the
+replay answers `200`.
+
+**Idempotent.** The same request again answers the same `200` and
+stores nothing when the catalogue already holds its result. The bodies
+`{"buckets":["a","a"]}` and `{"buckets":["a"]}` are the same request.
+A bucket name outside the bucket naming rules answers `400` before
+any lookup.
+
+**Replay.** A replay (`POST /_admin/restore`) applies the owner change
+records after the generations and tombstones, in name order, which is
+the order they committed in. Each sets the owner and principal of the
+objects it names (those that exist) and removes the grants of those keys
+and buckets that would cross owners. A withdrawn record is skipped, and
+so is every record at or below the catalogue's `owner_change_seq`: a
+catalogue from an export or a point-in-time restore holds those already
+(re-applying one would remove grants made after it), and a refused one
+can never commit. The records after the restore point are applied, so
+the catalogue ends with the owners it had; one rebuilt from the records
+alone (no `owner_change_seq`; each bucket first comes back with the
+owner its oldest record names) gets every record. The count is
+`owner_changes` in the replay report.
+
+To undo a reassignment, send the inverse call: the same buckets and
+keys, to their old owner. That restores ownership only: grants the
+forward call removed (those of the old owner's keys that stayed, and
+with `drop_other_grants` those of the moved keys) do not come back.
+Grant them again (`POST /_admin/keys/<id>/grants`) once the key's and
+the bucket's owners match.
+
 ## Routine: export
 
-`ops/catalog-export.sh` runs `wrangler d1 export` and stores the SQL file
-in the bucket `velmora-catalog-export` (create it once with
-`npx wrangler r2 bucket create velmora-catalog-export`). Run it from cron,
-for example daily. It prints the **restore point**, which is also the
-object's name. D1 does not answer queries while an export runs.
+`ops/catalog-export.sh` runs `wrangler d1 export`, compresses the SQL with
+zstd, and uploads the parts to `velmora-catalog-export` (create it once
+with `npx wrangler r2 bucket create velmora-catalog-export`). Run it from
+cron, for example daily. D1 does not answer queries while an export runs.
+
+The script prints the **restore point** in milliseconds. Under `d1/<db>/`,
+the parts are named `<restore point>.<attempt>.part-000`, `-001`, and so on.
+The script uploads `<restore point>.manifest.json` last. The format 2
+manifest lists the attempt, its parts and their checksums. Concurrent
+exports at the same restore point do not overwrite each other's parts.
+The importer also reads format 1 manifests with `.sql.zst.part-NNN` keys.
+
+Install the pinned Wrangler with `npm ci` in `workers/s3-bridge` before
+running either script. They require the local Wrangler version from
+`package-lock.json`, Python 3.10 or later with SQLite support, and `flock`.
+The importer requires SQLite 3.37 or later. On the same host, run these
+scripts as the same user with the same `TMPDIR` so they share
+locks: exports lock by source database name, imports by resolved target UUID.
+
+The exporter requires a full remote dump with schema and data. Its Wrangler
+arguments are limited to configuration options (`--config`/`-c`, `--env`/`-e`,
+`--cwd`, `--env-file`, and `--profile`). It has no single-file SQL size limit,
+but refuses an export with any SQL statement over 100,000 bytes,
+which D1 cannot import. Its summary gives the longest statement and the D1 file
+size along with the snapshot sizes. Set `VELMORA_EXPORT_SIZES_LOG` to append
+those measurements as JSON lines. The export warns at 60% of either the
+statement limit or the paid plan's 10 GB
+[database limit](https://developers.cloudflare.com/d1/platform/limits/).
+If the D1 size is unavailable, the export warns, records `database_size_bytes`
+as `null` in that log, and still publishes the snapshot.
+
+Wrangler uploads each part by default. Splitting keeps each upload under
+Wrangler's 300 MiB limit. `VELMORA_EXPORT_PART_BYTES` defaults to 268435456
+(256 MiB) and accepts positive integers up to 300000000. At the default, the
+1,000-part limit holds over 268 GB of compressed SQL. To use rclone for
+uploads and restores, set `VELMORA_EXPORT_RCLONE_REMOTE` to the name of a
+configured remote for the R2 S3 endpoint. On failure, the scripts report
+where they kept private transfer logs. URL query strings are removed before
+logging, and Wrangler's own disk logging is disabled. Staged SQL and parts
+are removed locally even on failure.
 
 Take a fresh export after every deploy that applied a migration. An
 export carries the schema of its day and the list of the migrations
@@ -270,19 +489,122 @@ exists: restore it to a timestamp, then replay from that timestamp.
 
 ## Restore
 
+This procedure is for a writable D1 deployment or a separate restore target.
+Do not run it against a frozen D1 backup: applying migrations, restoring a
+point in time, and arming a replay all write to the database. Production CI
+requires an explicit `CATALOG_BACKEND` and only applies D1 migrations for
+writable `d1`. For a PostgreSQL catalogue, follow the point-in-time
+restore in step 2; its roles, connection file and migrations are in
+[the PostgreSQL catalogue schema guide](../pg/README.md).
+
+Deploy a Worker revision with the incomplete-import replay guard before
+using the batched importer. The arming SQL also checks the marker, but an
+older Worker cannot enforce it on a direct replay call.
+
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
 2. Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
-   - Export: create an empty database (do not apply the migrations
-     first: the export carries the schema and the list of applied
-     migrations), download the newest `d1/<db>/<restore point>.sql` and
-     load it with `npx wrangler d1 execute <db> --remote --file <file>`.
-   - Nothing: create a database. The restore point is `0`.
+   - Export: find the newest complete export with
+     `rclone lsf <remote>:velmora-catalog-export/d1/<db>/ --include '*.manifest.json' | sort | tail -n 1`.
+     An export from before the manifests is one `<restore point>.sql` object
+     (`--include '*.sql'`); it loads too, without checksums.
+     The number before `.manifest.json` is the restore point. Set
+     `VELMORA_D1` to the source database of the export. Create an empty
+     database and set `VELMORA_IMPORT_DATABASE_ID` to its UUID from
+     `wrangler d1 info <new db> --json` (use the same Wrangler config and
+     environment as the import). Export `CLOUDFLARE_ACCOUNT_ID` for the target
+     account. Run `ops/catalog-import.sh <new db> <restore point>`.
+     The script resolves the supplied name or binding with the operator's
+     config and checks the UUID. It then confirms the same UUID and name in
+     `CLOUDFLARE_ACCOUNT_ID` and pins every subsequent D1 call to that account
+     and UUID with a private config containing no database names or bindings.
+     The pinned calls retain the shell credentials and explicit `--profile`
+     and `--env-file` (use absolute paths with `--cwd`), not `--env`.
+     A production catalogue also requires `VELMORA_IMPORT_PRODUCTION=yes`.
+     The export carries the schema and the list of applied migrations, so
+     apply migrations after loading it. Do not run against production without
+     these confirmations. The script refuses a non-empty database. It caps
+     the manifest at 1 MiB, legacy SQL at 5,000,000,000 bytes, and each part at
+     its declared size. It stages at most one extra byte to detect overflow
+     (which does not limit bytes already in flight). It also bounds
+     decompression by the manifest's SQL size and checks every checksum
+     before splitting. Legacy single-file exports have no checksums.
 
-   Then, in every case, bring the schema up to date and close the
-   catalogue:
+     Restore always uses statement-safe batches, even for small exports:
+     table schemas first, INSERTs in foreign-key order, then the remaining
+     statements (including indexes and triggers). A dependency cycle is
+     refused, as are rows for a self-referencing table that cannot fit in
+     one batch. `VELMORA_IMPORT_BATCH_BYTES` defaults to 1,000,000,000 bytes
+     and cannot exceed D1's 5,000,000,000-byte file import limit. The script
+     proves that every original statement is accounted for and rechecks each
+     batch's checksum before loading it.
+
+     Reserve local disk for the download and spool (about another SQL dump).
+     The importer checks available space before fetching manifest parts (or
+     before splitting a legacy download), using about 2.1 times the SQL size
+     or the larger decompression/assembly requirement. It discards compressed
+     bytes after verification, the SQL after spooling, and spools as used.
+
+     Before batch 0, a single D1 import checks that the target is still
+     empty and marks it incomplete. The marker blocks arming and replay.
+     If loading stops before all batches are recorded as loaded, delete and
+     recreate the target before retrying. The script never deletes databases.
+
+     Verification counts the idle target in indexed pages of at most 5,000
+     rows per query. If a verification query fails or is interrupted, rerun
+     the same command with the same source, restore point, and target UUID.
+     It verifies the counts saved from the dump without downloading or
+     reloading any batches. If the counts differ, delete and recreate the
+     target; never skip verification of a known mismatch. The opt-out
+     (`VELMORA_IMPORT_SKIP_ROW_COUNTS=yes`) is accepted only on a fresh load
+     and prints a warning. A retry cannot clear the marker by skipping.
+   - Nothing: create a database. The restore point is `0`.
+   - PostgreSQL point-in-time restore (PlanetScale branch restore):
+     1. Maintenance first: step 1 is live before anything else, and
+        stays on until step 6. Check that no deploy is running.
+     2. Restore the catalogue into a new branch (a backup's start or a
+        point in time is `T`, in ms; its host: see "Recovery drill").
+     3. Bring that branch's schema up to date before the Worker sees
+        it: a branch can be older than a migration (the tenancy
+        tables `0007`/`0008`, for one).
+        `ops/pg-migrate.sh <branch connection file> --pending` lists
+        what the branch lacks (exit 3 when anything). Apply it with
+        `ops/pg-migrate.sh <branch connection file>`, then
+        `ops/pg-migrate.sh <branch connection file> --verify` must pass
+        and `--pending` must print nothing.
+     4. Close the catalogue:
+        `psql -X -v ON_ERROR_STOP=1 -f ops/pg-restore-arm.sql` as the
+        migration role on the branch.
+     5. Point both catalogue bindings, `CATALOG_PG_W` (writes) and
+        `CATALOG_PG_R` (reads), at the restored branch, the same branch
+        for both, and deploy with maintenance still on.
+     6. Go on with step 3 (the KEK, if the secret is gone too: the
+        records do not open without it), then step 4 from `T`. Here
+        step 4 must end with exit status 0: a `409` with
+        `tenant_conflicts`, or any damage, stops the procedure with
+        maintenance on. One exception: when the replay exits with
+        status 2 (never 3: a retried call may have lost diagnostics),
+        `held_missing_total`, `damaged_total` and `other_bucket_total`
+        are 0 and the only list that is not empty is
+        `damaged_unpublished`, go on after resolving
+        every entry as that list's notes say (above): the write was
+        not acknowledged, and the key's current state (its live
+        object, or 404 after a later delete) is the one its newer
+        writes left. Record each entry and its resolution. An entry
+        whose write was acknowledged is data loss: stop.
+     7. After step 4 and before step 6: for each tenant created after
+        `T`, its reference has its row
+        (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
+        for each management token disabled after `T` its digest has its
+        row (`SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 =
+        '<sha256>'`). Point reads by key only; never count or scan the
+        tables.
+
+   Then, for D1 (Time Travel, an export or a new database), bring the
+   schema up to date and close the catalogue (a PostgreSQL restore did
+   both in its own steps 3 and 4 above):
 
    ```
    npx wrangler d1 migrations apply <db> --remote
@@ -305,11 +627,50 @@ exists: restore it to a timestamp, then replay from that timestamp.
      `SAFETY_MIN_AGE_SECS` is likely to need it, and with the shipped 0 a
      copy of any age can, because a copy may be released minutes after
      its post.
+   - Set `REPLAY_READ_AHEAD = "on"` on the restore Worker to enable
+     bounded parallel reads and steps of up to 250 records and 1,000
+     extents. Unset or `"off"` retains sequential reads and the 50-record,
+     100-extent limits. The script prints the running rate after each call.
+   - A call that gets no answer is sent again by the script after a
+     wait. Leave that wait in place: the Worker may still be at work
+     on the call it did not answer.
+     If a replay completed after any retry, the script exits with
+     status 3, also where this guide expects status 2. A retry can see a later catalogue state and omit damage
+     that the lost response reported. Inspect the returned lists, but
+     do not treat empty lists as proof that the replay found no damage.
 5. Check: `GET /_admin/status` (`replay_unfinished` must be `false`), a
    listing, and a GET of a recent object.
+
+   Reads under `MAINTENANCE = "restore"` are served before the replay
+   reaches the owner change records, so a bucket moved after the
+   restore point still answers its former owner's keys until then; in
+   M1 every move is from `admin` (the operator's own keys) to a tenant,
+   so that former owner is the operator.
 6. Set `MAINTENANCE = "off"` and deploy. Issue access keys again if the
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
+
+   Key grant changes and renames made through the management plane
+   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
+   whatever brought the database back (D1 Time Travel, an export, or a
+   PostgreSQL point-in-time restore). They are catalogue rows only, with
+   no recovery record, so each key has its
+   grants and name as of the restore point, and a narrowing made after
+   it is wide again (a revoke is not lost: its `m/rk/` record removes the
+   key in step 4). Before this step, list every key update after the
+   restore point from `kofra-api`'s audit log. Then either:
+   - re-apply them right after this step, before anything else on the
+     management plane: send each key's latest grant list and name again,
+     with the key's current `seq` as `if_seq`. A narrowed key has its old
+     access from this step until its update is sent again; or
+   - for no such window, revoke each key narrowed after the restore point
+     right after step 1, before the database is brought back, with
+     `DELETE /_admin/keys/<id>` (served under maintenance), and have
+     `kofra-api` issue its holder a replacement. Reads are served under
+     maintenance, but its revocation record refuses the key from then on,
+     whatever the restored catalogue holds, and step 4 deletes the key.
+     Revoked any later, a narrowed key can read with its old grants from
+     the moment the Worker serves the restored catalogue until its revoke.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
@@ -363,8 +724,10 @@ it. No build writes them yet. Any other value of the variable refuses to start.
 
 - A record is never renamed, moved or rewritten: it is sealed under its
   whole name and would not open under another. Changing the setting
-  changes where the next record goes, nothing else, and it can be
-  changed in either direction at any time.
+  changes where the next record goes, nothing else. It can be changed
+  in either direction until a build has written segments (below); from
+  then on `flat` is set only under the conditions of "Turning it off
+  again" at the end of this section.
 - Every reader reads both layouts whatever the setting says: the
   replay, the recovery copy, the intent sweep, and the lookup of an
   article plan (in the layout of
@@ -397,11 +760,83 @@ Turning it on, in two deploys:
 1. Deploy a version that knows `RECORD_LAYOUT`, with the variable unset
    or `flat`. Let it serve until a rollback to an earlier version is no
    longer wanted.
-2. Set `RECORD_LAYOUT = "tenant"` and deploy. From this deploy on the
-   rollback floor below applies.
+2. Set `RECORD_LAYOUT = "tenant"` and deploy, alone in its deploy.
+   From this deploy on the rollback floor below applies.
 
-Turning it off again (`flat`) is safe at any time and does not lower
-the floor: the tenant records that were written stay.
+In production the variable is not set in `wrangler.toml`, and a value
+set by hand in the dashboard or with `wrangler deploy --var` is gone
+at the next CI deploy. The deploy job writes it from the variable
+`VELMORA_RECORD_LAYOUT` of the `production` environment of the
+repository (unset, empty or `flat`: flat; `tenant`; any other value
+fails the job before the deploy). Step 2 in production:
+
+1. Let nothing else merge to `main` until step 6 has passed.
+2. Check that the version that serves production was deployed by the
+   push run of the tip of `main`: its message is `ci <run>.<attempt>
+   <commit>`, and the commit is the tip. If the tip was not deployed
+   (its deploy failed or was rolled back), stop: the switch would then
+   deploy other code together with the variable.
+3. Check that this push run is younger than 7 days: the job `deploy
+   (production)` takes the release artifact the run built, and it is
+   kept for 7 days. If it is older, wait for the next deploy.
+4. Check the other variables of the `production` environment that the
+   deploy job writes into the config (every variable the step
+   "Generate the production wrangler config" reads, including
+   `RECOVERY_COPY_PARALLEL_FRESH` and the `VELMORA_*` variables): the run in
+   step 5 deploys their values of now, not those of the serving deploy.
+   Compare them with what the serving version carries:
+   `wrangler versions view <id> --json` lists its variables and
+   bindings in full (without `--json` long values are cut). Put
+   any difference right, or confirm it is meant, before going on. Then
+   set `VELMORA_RECORD_LAYOUT` to `tenant` in the `production`
+   environment.
+5. Run the job `deploy (production)` of that push run again, and that
+   job only. Running `deploy-build` again builds a new bundle from the
+   same commit with the toolchain of that day, which is not the bundle
+   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   tip of `main` from a fresh build.)
+6. Read the deploy log: the step "Generate the production wrangler
+   config" names the layout the generated config carries, `tenant`,
+   and the deploy message carries the same commit as the version that
+   served before. Then check that the job ended green and that the
+   version that serves production carries this run's message. A job
+   that fails after the deploy rolls back to the version before it,
+   but not always: with no version recorded before the deploy, the
+   rollback is skipped; when this run's version is not known and the
+   serving one is not the one before, or when a third version serves,
+   the step stops with an error and rolls nothing back; and the
+   rollback command itself can fail. When this run's version is known
+   but the serving one could not be read, it rolls back without that
+   check. A failed job sends the deploy alert only where its settings
+   are present, and a failed send is only a warning in the log. So
+   after a failed job, read which version serves before taking
+   production as restored.
+   Nothing else changed.
+
+`wrangler secret list` must show no secret named `RECORD_LAYOUT`,
+before and after: the Worker reads a secret where the variable is
+absent, a deploy keeps secrets, and the deploy job cannot see them.
+
+What to watch after the switch, in the Worker log:
+
+| Line | Meaning |
+|---|---|
+| `recovery copy: pass=… retry=… records=… copied=… failed=… refused=… source_unreadable=… pending=… extra=… foreign=…` | a copy pass that did not copy everything: `failed`, `refused` and `source_unreadable` count records. A pass without an error logs the line without those three fields |
+| `recovery copy: pass=… retry=… stopped: …` | a copy pass that stopped before its end |
+| `dispatch: the sweep of unpublished writes was not sent` | the cron could not send the sweep jobs |
+
+and in `GET /_admin/status`: `write_intents.anomalies`, which must not
+go up.
+
+Turning it off again (`flat`) is done the same way, with
+`VELMORA_RECORD_LAYOUT` set to `flat` or removed. It does not lower the
+floor: the tenant records that were written stay. It is safe until a
+build has written segments. A segmented upload of a large object writes
+segment records for as long as it runs, which can be days, and no
+segment may be written under a flat name. So once a build that writes
+segments has been deployed with its writer on, the layout is not set
+back to `flat`: the writer is turned off first, and `flat` is set only
+when no segmented upload is open.
 
 With the recovery copy on, a pass that finds nothing to send costs 6
 list calls here and 6 at the other provider (4 and 4 before), in either
@@ -410,6 +845,15 @@ tombstones and the generations of each layout) costs one more call on
 each side while it holds records of the last hour, so a pass in the
 hour after the setting changed, with fresh records in both layouts, can
 cost 8 and 8.
+
+The deploy job holds one rule between the layout and segments. A
+generation record above 10,000 extents is a segmented one, so a prod
+`MAX_OBJECT_EXTENTS` above 10,000 means segments can be written. With
+that in the generated config and the layout `flat` (or
+`VELMORA_RECORD_LAYOUT` unset), the step "Generate the production
+wrangler config" fails and nothing is deployed: no segment is written
+under a flat name. A value that is not a plain number
+counts as above. `tenant` with any value passes.
 
 ## The rollback stamp
 
@@ -536,7 +980,9 @@ the code real data relies on. Never roll back past the floor:
   rolls back like any other. See "Permit gate".
 
 - **Once `RECORD_LAYOUT=tenant` has been deployed:** never to a version
-  older than the first one that knows `RECORD_LAYOUT`. From then on a
+  older than the first one that knows `RECORD_LAYOUT`: the first one
+  built from a commit that contains #133 (`tenant-prefixed names for
+  new recovery records, behind RECORD_LAYOUT`). From then on a
   recovery record can be stored under `m/x/<tenant id>/`. An older
   Worker reads the flat names only:
   - its replay lists `m/g_` and `m/del/g_` and so passes over every
@@ -568,6 +1014,12 @@ the code real data relies on. Never roll back past the floor:
   variable back to `flat` does not lower the floor, because the tenant
   records that were written stay. This floor is independent of the
   `PACKED_PLANS` floor: the later of the two versions is the floor.
+- **Once `BUCKET_VERSIONING=on` has been deployed** (from then on a
+  `bucket_versioning` row can exist): never, with writes open, to a
+  version from before bucket versioning; it would retire versions for
+  good (see the rollback hazard under Bucket versioning). Fix forward,
+  or roll back with writes refused. The deploy that turns it on rolls
+  back to a release with versioning, which is safe.
 
 Above the floor a rollback is still not free:
 
@@ -594,15 +1046,110 @@ here):
 2. A CI deploy carries the message `ci <run>.<attempt> <commit>`. A
    version made by a secret change (`workers/triggered_by` = `secret`)
    runs the code of the version before it.
-3. Take the latest floor that applies: the merge commit of #121 (the
-   one that brought `PACKED_PLANS`) once the switch has been deployed
-   on, else the merge commit of #71. For each version, oldest first,
+3. Take the latest floor that applies: the merge commit of #133 (the
+   one that brought `RECORD_LAYOUT`) once `tenant` has been deployed,
+   else the merge commit of #121 (the one that brought `PACKED_PLANS`)
+   once that switch has been deployed on, else the merge commit of
+   #71. For each version, oldest first,
    check the commit: `git merge-base --is-ancestor <that merge commit>
    <commit>`. The first version for which it succeeds is the floor. A secret-change
    version takes the answer of the version before it. Treat any other
    version without a CI message (an upload by hand) as below the floor.
 
+## More than one S3 host
+
+`S3_HOST` is always in the `legacy` class. Extra hosts can be `legacy` or
+`customer`. Both classes admit every key for now, because there is one
+tenant; a later change binds tenants to classes. A request is checked
+against the host it was sent to: a signature made for one host is refused
+on another, and `CompleteMultipartUpload` names the host it was sent to
+in `Location`.
+A configured host may not be a subdomain of another configured host so
+virtual-hosted requests remain refused.
+Customer-class hosts return HTTP 404 for `/_admin` routes and HTTP 403
+for bearer-token CreateBucket and DeleteBucket requests.
+
+1. Attach the new host to the Worker as a Custom Domain.
+2. Set the GitHub Actions variable `VELMORA_S3_HOSTS` to the full list of
+   extra hosts, for example `s3.example.io=customer,archive.example.io=legacy`.
+   Use up to eight lowercase hostnames without ports or spaces.
+3. Let CI deploy. Check the smoke lines for an HTTP 403 with
+   `AccessDenied` for each host. Index 1 is the primary host, followed
+   by the extra hosts in list order.
+
+To remove a host, remove its entry from `VELMORA_S3_HOSTS`, let CI deploy
+successfully, then detach the Custom Domain.
+
+## Management plane
+
+The management plane is off by default and only reachable through a service
+binding to `MgmtEntry`. Enabling it requires production `CATALOG_BACKEND = "pg"`.
+
+1. Set the Worker secrets `MGMT_TOKEN_SHA256_STANDARD` and
+   `MGMT_TOKEN_SHA256_CONFIRMED` with `wrangler secret put`, using the
+   production Worker config and supplying each value on stdin. Use one
+   64-character lowercase SHA-256 hex digest for the corresponding token
+   class, or two comma-separated digests (no spaces) during rotation.
+   Do not put the hashes in CI variables or pass them on the command line.
+   Before switching on, run `wrangler secret list` against that same Worker
+   config. It lists names only; both names must be present.
+2. Set `VELMORA_MGMT_ENTRY=on` in the GitHub Actions `production`
+   environment and follow the switch-only deploy procedure below.
+3. From a caller with a production service binding to `MgmtEntry`, send
+   `GET /v1/tenants/<tenant-id>` without an `Authorization` header. Expect
+   the management plane's HTTP 401 `unauthenticated` response. A 503 means
+   the plane is still off or otherwise unavailable. This probe uses no
+   token; the console wiring read-back checks end-to-end authentication
+   with a 200 for each token class.
+   From the same private binding, `GET /v1/readiness` returns
+   `200 {"status":"ready"}` with each credential class, including on an
+   empty catalogue. It checks the same switch, restore gate and token
+   revocations as a tenant read. It requires no tenant and makes no
+   changes. Without a token it returns `401 unauthenticated`.
+
+To turn it off, set `VELMORA_MGMT_ENTRY=off` and follow the same deploy
+procedure. This writes `MGMT_ENTRY = "off"`; leaving the variable unset
+adds no binding. Confirm the serving version shows `MGMT_ENTRY` off or
+absent and that a request through the binding gets the off response
+(HTTP 503). Do not create a Worker secret named `MGMT_ENTRY`.
+
+For either change, follow the switch-only procedure in [Record
+layout](#record-layout): first check the other variables read by the deploy
+config generator (including the `VELMORA_*` variables) against the serving
+version with `wrangler versions view <id> --json`. Use the next normal
+`main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
+push run while its bundle artifact is still available, or run
+`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
+line, then confirm the serving version carries this run's message and
+shows the expected value with `wrangler versions view <id> --json`.
+
+### Console downloads
+
+Console download links are off by default. Before enabling them, verify the
+console's production service binding to `MgmtEntry`, set `VELMORA_MGMT_ENTRY=on`,
+and configure a customer S3 host in `VELMORA_S3_HOSTS`. The first customer host
+must use HTTPS on a custom domain and serve uploaded HTML and SVG with a
+sandbox CSP and `X-Content-Type-Options: nosniff`.
+
+Set `VELMORA_MGMT_OBJECTS_PRESIGN=true` in the GitHub Actions `production`
+environment and follow the switch-only deploy procedure above. Read the
+`console downloads in the generated config: on` log line and confirm the
+serving version carries `MGMT_OBJECTS_PRESIGN="true"`. Use the console's
+service binding to issue a link for a test object and verify that it downloads
+from the customer host.
+
+To stop issuing links, unset `VELMORA_MGMT_OBJECTS_PRESIGN` or set it to
+`false` and follow the same procedure. Confirm the log reports `off` and
+the serving version omits the binding. Existing links expire within 900
+seconds. To retire them immediately, use `DELETE /_admin/keys/<id>` for the
+affected tenant's internal key. Do not create a Worker secret named
+`MGMT_OBJECTS_PRESIGN`.
+
 ## Client settings
+
+For browser uploads on a CORS-enabled endpoint, see [S3 bucket CORS](../../../docs/s3-compatibility.md).
+On PostgreSQL, apply the bucket CORS migration before turning on `BUCKET_CORS`.
+The switch defaults to `off`. The legacy D1 backend does not serve bucket CORS.
 
 Write with parts of 16 MiB, start multipart at 16 MiB, keep about 16
 requests in flight, and give rclone one connection per request:
@@ -662,9 +1209,9 @@ Why these values:
   At 95 MiB rclone reaches its cutoff and goes multipart, so that row
   is six parts of 16 MiB, not twelve slices.
 
-- **Concurrency.** One UploadPart of 16 MiB takes 2.4 to 3.6 s through
-  the Worker at 4 at once: it is received whole, encrypted, then
-  stored. A small PutObject takes about 1.4 s, most of it round trips.
+- **Concurrency.** One UploadPart of 16 MiB takes 2.0 to 2.3 s through
+  the Worker at 4 at once: it is encrypted and stored while it
+  arrives. A small PutObject takes about 1.1 s, most of it round trips.
   Both gain from more requests at once. Measured on a test deployment
   from one client host, 256 MiB in 16 MiB parts and 40 PutObjects of
   1 MiB (MiB/s; three deployments for the first and last columns, two
@@ -676,14 +1223,21 @@ Why these values:
   | 8 | 20.5 to 27.1 | | | 10.7, 16.4 | 4.5 to 5.3 |
   | 16 | 19.6 to 27.8 | 24.0, 28.7 | 32.1, 27.8 | 7.5 to 15.0 | 8.1 to 9.3 |
 
-  No answer was a 5xx, and no client retried.
+  No answer was a 5xx, and no client retried. The table is from
+  before uploads were stored while they arrive. With that, the S3 test
+  client measured on one deployment (three runs each; the other
+  columns were not measured again): 24.2 to 29.2 MiB/s at 4 at once
+  (1 GiB, five runs), 30.5 to 39.4 at 8, 39.0 to 43.3 at 16, and 3.3
+  to 3.7 and 10.2 to 11.3 MiB/s for the 1 MiB PutObjects at 4 and 16.
   - Big parts gain less than small files: the parts in one Worker
-    isolate share its CPU and its in-flight byte budget, so one part
-    takes about 5.3 s at 16 at once. A 16 MiB part counts 32 MiB
-    (plaintext and ciphertext) against an isolate's 48 MiB
-    `INFLIGHT_BUDGET_BYTES`, so one isolate stores one such part at a
-    time; another waits up to 20 s for budget, then gets 503
-    `SlowDown`, which clients retry. None was refused in these runs.
+    isolate share its CPU, so one part takes about 4.3 s at 16 at
+    once. An upload of at most one extent holds a window of a few
+    chunks and counts 512 KiB against an isolate's 48 MiB
+    `INFLIGHT_BUDGET_BYTES` whatever its length, so the budget does
+    not hold such parts back. A slice of a longer upload, a copied
+    part and a download count what they hold; one that finds no
+    budget waits up to 20 s, then gets 503 `SlowDown`, which clients
+    retry. None was refused in these runs.
   - rclone sends all its requests to one host over a single HTTP/2
     connection, and that one connection carries 7 to 16 MiB/s at any
     concurrency. `--disable-http2` gives each request its own
@@ -697,49 +1251,60 @@ restart aborts the copies it runs.
 
 With `MAX_PUT_BYTES` above `MAX_EXTENT_BYTES` (shipped: 99 MiB over
 16 MiB), the body of one PutObject or one UploadPart may be larger than
-one extent. It is stored as slices of `SLICE_BYTES` (8 MiB), each an
-extent of its own, one in memory at a time. The object is one
-generation with one recovery record, like any other. The ETag of a
-PutObject, and of a part, is the MD5 of its body. A part made by
-UploadPartCopy stays at `MAX_EXTENT_BYTES`.
+one extent. PutObject defaults to 8 MiB slices. Streamed UploadPart uses
+`MAX_EXTENT_BYTES`. An explicit `SLICE_BYTES` sets both sizes, capped at
+`MAX_EXTENT_BYTES`. Each slice is one extent. The object has one generation
+and one recovery record. The ETag of a PutObject or part is the MD5 of its
+body. A part made by UploadPartCopy stays at `MAX_EXTENT_BYTES`.
 
-**How large an object can be.** One object is made of at most
-`MAX_OBJECT_EXTENTS` extents (10 000, the most this build takes): one
-recovery record names them all, and one request publishes them.
-CompleteMultipartUpload counts the extents of every part the upload
-holds, listed or not, and answers 400 `EntityTooLarge` above the limit.
-The upload stays open.
+### Large multipart uploads
 
-| Part size | Extents per part | Largest object |
-|---|---|---|
-| 16 MiB (one extent) | 1 | 156 GiB |
-| above 16 MiB, up to 99 MiB | one per 8 MiB | 78 GiB |
-| 5 MiB | 1 | 48 GiB |
+The shipped configuration still limits an upload to 10,000 extents. Above
+that setting, use the tenant record layout and publish a segmented generation
+record. Each segment holds up to 4,096 extents. Complete writes the head only
+after the segments are durable, and publishes the selected parts, the live
+object pointer and the completion receipt in one catalogue transaction. The
+upload revision guards that transaction. Existing records keep their names and
+formats. The rollback version must read tenant and segmented records once a
+writer has stored them.
 
-A part above 16 MiB saves requests, not extents: 95 MiB is one request
-for twelve extents. For the largest objects use parts of 16 MiB. An
-object above 156 GiB does not fit this build.
+The protected deploy generator's `1-tb` profile keeps `MAX_PUT_BYTES`
+at 99 MiB, uses 16 MiB slices and admits up to 70,000 extents. Each
+of 10,000 parts can hold up to seven extents. The profile sets
+`MAX_OBJECT_BYTES` to 1,000,000,000,000 bytes. This setting defaults to
+5 TiB and must be at least `MAX_PUT_BYTES`. It applies to new object
+writes. A retry of a successful Complete still returns its receipt,
+and GET can read objects published with a higher limit. See
+[large-upload client settings](../../../docs/s3-compatibility.md#large-uploads).
 
-- A request body above 100 MiB is refused before the Worker runs, so
-  99 MiB is the most `MAX_PUT_BYTES` takes. That limit counts the bytes
-  on the wire: a body sent in signed chunks carries 89 bytes of framing
-  per chunk. With chunks of 8 KiB, the smallest S3 allows, a body above
-  about 98.9 MiB is over it and is refused there; chunks of 16 KiB or
-  more fit up to 99 MiB. A client has to send larger
-  files as multipart uploads. aws-cli does so from 8 MiB in 8 MiB parts,
-  rclone from 200 MiB in 5 MiB parts. Use the settings in
-  [Client settings](#client-settings) instead: multipart from 16 MiB, in
-  parts of 16 MiB. Parts up to 95 MiB work too (`--s3-chunk-size 95M`;
-  aws-cli: `multipart_chunksize = 95MB`), within the object size above,
-  but they cost more extents: a part above 16 MiB is cut into slices of
-  8 MiB, about twice as many extents as parts of 16 MiB.
+For a large-upload deployment, size `MAX_OBJECT_EXTENTS` to the configured
+part and slice sizes. With 16 MiB slices, 5 TiB takes at most 337,680 extents
+across 10,000 parts, including space for a short extent in each part. A
+1 GiB GET fan-out setting can cover a 5 TiB response. `MAX_PUT_BYTES`
+accepts up to 5 GiB of decoded payload. Leave headroom under the ingress
+plan's request body limit for transfer framing. The S3 limit of 10,000 parts
+per upload still applies. Before raising the extent limit, drill replay from
+R2 through the hosted Worker at the intended extent count. The format limit
+of 786,432 extents measures record capacity. Local catalogue publication
+and replay tests cover 327,680 synthetic extents.
+
+On an endpoint with a 100 MiB request cap, 99 MiB of decoded data per part
+can carry up to 1,038,090,240,000 bytes in 10,000 parts if the framing fits.
+For a known-size 1,000,000,000,000-byte file, rclone v1.75.1 calculates
+96 MiB parts by default. AWS CLI v2.31.23 and boto3 1.34.46 with
+s3transfer 0.10.1 choose 128 MiB parts by default. AWS CLI and boto3 need
+an endpoint that accepts that request size or a chunk-size configuration
+such as 96 MiB. Size alone does not establish client compatibility or a
+successful transfer. A 5 TiB upload needs at least 549,755,814 bytes of
+payload per part on average, plus any framing.
+
 - Before its first slice is stored, the request writes one row per
   slice into `write_intents`. The commit removes the rows. A request
   that died leaves its rows, and its slices in `SAFETY`.
 - A sliced UploadPart has no recovery record: an open upload is in none
   (see the table at the top). Its commit stores the part and removes
-  the rows in one batch, and the request raises the rollback stamp
-  after it, before it answers. If that raise fails it answers 503
+  the rows in one batch, and the request raises the rollback stamp after
+  it, before it answers (not with `DEFER_PART_STAMPS` on). If that fails it answers 503
   `SlowDown`; the part is stored all the same, and the client's retry
   replaces it. A client may instead take the part from ListParts, so
   CompleteMultipartUpload raises the stamp again, before the recovery
@@ -760,12 +1325,12 @@ object above 156 GiB does not fit this build.
 - The request raises the rollback stamp before it writes its recovery
   record, and once more after the commit. If the first raise fails, it
   answers 503 `SlowDown` and publishes nothing.
-- Such a request counts two slices (16 MiB) against
-  `INFLIGHT_BUDGET_BYTES`, so with the shipped 48 MiB one isolate reads
-  three at once. A fourth waits a bounded time for room and then
-  answers 503 `SlowDown`. Measured on a test deployment: with three
-  95 MiB bodies at once in one isolate, its wasm memory stayed at
-  41.9 MiB or less (1.4 MiB before any large body).
+- An UploadPart streams each sliced extent to `SAFETY` in batches of
+  media chunks. Its admission charge is about 1 MiB regardless of slice size.
+  The R2 size and MD5 must agree with the sealed stream before the
+  extent can be committed, and the catalogue stores its ciphertext
+  SHA-256 for recovery and verification. A sliced PutObject charges for
+  one plaintext and one ciphertext slice against `INFLIGHT_BUDGET_BYTES`.
 
 **The sweep** (`INTENT_SWEEP = "on"`, independent of `GC_MODE`) removes
 what such a request left. Each cron run sends a job for up to 20
@@ -789,7 +1354,7 @@ deployed Worker has passed.
 | Field | Meaning | If it stays above 0 |
 |---|---|---|
 | `open_writes` | requests under way, and dead ones younger than a day | nothing to do |
-| `waiting_writes`, `oldest_waiting_at` | writes that are due for the sweep: bytes in `SAFETY` that no object uses | the sweep is off, a replay is unfinished, the catalogue is rolled back, or the cron could not send the jobs (it logs `dispatch: the sweep of unpublished writes was not sent`) |
+| `waiting_writes`, `oldest_waiting_at` | writes that are due for the sweep: bytes in `SAFETY` that no object uses | the sweep is off, a replay is unfinished, the catalogue is rolled back, the cron could not send the jobs (it logs `dispatch: the sweep of unpublished writes was not sent`), or the jobs fail (each failed job logs `alert: intent sweep: a job failed and is tried again: class=…`, with the class `catalog`, `blob`, `crypto` or `internal`, and is tried again; a job of any kind that did not end or was dropped logs `job table: a job did not end and was given up` or `job table: a running job was dropped`, which does not name the sweep) |
 | `kept_writes`, `kept_slices`, `oldest_kept_at` | writes with a recovery record and without an object in the catalogue: the request died between the two, its publication was refused and the record could not be removed, or the database was restored to a point before the commit and the restore was not noticed | run the restore steps above with a `since_ms` no later than `oldest_kept_at`. The replay reads only the records from `since_ms` (less the margin) on: it publishes those, and its first step removes their rows. A `kept` row whose record is older than that stays, and so does the figure |
 | `anomalies` | how often a write was marked `kept`, ever; it does not go down | see `kept_writes` |
 
@@ -825,6 +1390,446 @@ Going back to a Worker version from before this table needs nothing
 else: the objects are ordinary generations, which it reads, posts,
 verifies and replays. It answers `EntityTooLarge` to a new PutObject
 above one extent.
+
+## Full R2 garbage collection
+
+`GET /_admin/gc-dry-run` on the admin host uses the regular admin bearer
+and reports the full collector's next page while `GC_MODE` is `off`,
+`disposable`, or `full`. It reads the catalogue and R2 without changing
+either. Follow `next` as `?after=<cursor>` until it is `null`. Record
+`gc_mode`, `scanned`, and `cutoff_ms` for each page. The queue is live, so
+the cutoff and catalogue evidence are evaluated again on each request.
+
+Each candidate names the `x/` object in `SAFETY` or the `c/` object in
+`CACHE`, whether it currently exists, its queue timestamp, and the
+authenticated tombstone ID and timestamps covering each generation that
+references it. All timestamps are Unix milliseconds. The queue row,
+every generation retirement, and every tombstone must be at least 31 days
+old. Each tombstone must match the generation's bucket, key and retirement
+time and sort after the generation. The original generation and all its
+copy aliases must be deleted, with no open upload reference.
+PostgreSQL records the exact tombstone ID for new retirements. Older
+retirements rely on a bounded lookup in the recovery store.
+
+The report lists rows kept for missing proof in `held`. This includes
+superseded generations and historical or heavily copied extents whose evidence the
+bounded lookup cannot prove. A blocked page returns HTTP 409, a `blocked`
+reason and no deletion candidates. Stop the preflight on that result or
+an error. A catalogue behind its rollback stamp, a replay in progress or
+finished inside the grace window, and unsettled recovery records that
+could publish another alias all stop collection. A versioning configuration
+on any bucket also blocks collection because replay can treat a tombstone
+as a versioned delete marker while retaining versions of a copy alias.
+
+`GC_MODE=full` uses that same planner and rechecks the whole page in the
+catalogue before issuing any R2 deletes. It handles ciphertext only.
+Wrapped keys, article metadata and recovery records remain subject to
+their own retention paths. `GC_ORPHANS` retains its independent rules.
+Keep full GC off when enabling bucket versioning, across restores and for
+31 days after any restore, including one undone before a replay recorded
+it. Server-side copy must have used a publication mark since it was
+first enabled, so failed copies can be ruled out from the catalogue.
+
+## Upload parts that left their upload
+
+Three things take a part out of a multipart upload for good: the part
+is uploaded again under its number, the upload is aborted, or
+CompleteMultipartUpload leaves the part out of its list. Such a part
+was never posted. Its ciphertext stays in `SAFETY` (`x/<extent id>`),
+and `GC_MODE` takes it only in a disposable bucket.
+
+`GC_ORPHANS = "on"` (its own switch, in every bucket, whatever
+`GC_MODE` says) deletes these copies and nothing else. The copy of an
+extent goes when all of this holds in one batch of the catalogue:
+
+1. the extent has an open `delete_safety` row in `gc`. For an extent
+   that is still `staged`, only the three writes above queue one, in
+   the batch that takes the part out of the upload, dated with that
+   moment;
+2. that moment is 31 days ago or more;
+3. the extent is `staged` and has no generation: no object was ever
+   made of it;
+4. no `generation_extents` row names it: no object and no server-side
+   copy reads it;
+5. no part of an open upload names it. An upload in progress keeps
+   every part it lists, however old it is;
+6. no replay is under way, the catalogue is not behind its rollback
+   stamp, and the last replay ended 31 days ago or more ("After a
+   restore" below);
+7. no key that could still get an object made of the part has a write
+   whose outcome is not known (below).
+
+**Why 31 days.** Nothing a request or a job does brings a dropped part
+back: its extent id is never issued again, and only an open upload
+that lists an extent can publish it. A database taken back to before
+the drop does list it. D1 Time Travel reaches 30 days. For PostgreSQL,
+check the actual PlanetScale backup and WAL retention and the age of
+any protected backup or retained branch. Use only restore sources
+within 30 days for the normal restore procedure while collection is
+enabled. The 31st day is the margin between clocks. A database taken
+back to before collection still has the part dropped with its row
+open, and the collector deletes the absent copy once more.
+
+**A write whose outcome is not known.** CompleteMultipartUpload stores
+its recovery record, which names the parts it was given, before its
+batch runs. If the batch does not run and the record cannot be removed
+either, the request answers 5xx, the upload stays open, and the record
+stays: a replay would publish it. The catalogue marks the key before
+any such record is stored (`key_floors.unpublished`), and only a write
+or a delete of the key that was acknowledged takes the mark away. While
+the key of an upload is marked, the collector leaves the parts of that
+upload. For a part that was uploaded again, and for the slices after
+the first of a part above one extent, the catalogue no longer knows
+the upload: those wait until no key of their bucket that an upload was
+ever begun on is marked. The catalogue asks that of a bucket once a
+day at most and keeps the answer for that day (`scan_cursors`, key
+`orphans:bucket:<bucket id>`, value `clean:<time>` or `marked:<time>`
+in milliseconds). A key that is marked after a bucket was found clean
+holds nothing back that day, and need not: its record was stored then,
+from a part list that a part dropped 31 days earlier is not in. The
+marked keys:
+
+```
+npx wrangler d1 execute <db> --remote --command \
+  "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
+```
+
+To let the parts go, settle the key: PUT the object again, or DELETE
+the key (a delete of a marked key stores a tombstone also when the key
+has no object). The parts of that key's upload go with the pass after
+that. The others go with the first pass after the answer about their
+bucket is a day old. What holds a bucket's parts back now:
+
+```
+npx wrangler d1 execute <db> --remote --command \
+  "SELECT k, v FROM scan_cursors WHERE k LIKE 'orphans%'"
+```
+
+`orphans:bucket:<bucket id>` = `marked:<time>` means the parts of
+unknown uploads in that bucket wait for a marked key, as found at that
+time. `orphans` is the position of the scan (`rest:<time>`: the next
+pass starts then).
+
+The `wrangler d1` commands above are for a D1 catalogue. For PostgreSQL,
+check marks in a verified catalogue snapshot, using the same join and
+`unpublished <> 0` predicate. Read the current scan position on the
+active PostgreSQL catalogue with a read-only role and an indexed
+lookup (`WHERE k = 'orphans'` or `WHERE k = 'orphans:bucket:<id>'`).
+
+**Before turning it on.**
+
+1. A record stored before the catalogue had `key_floors` (migration
+   0007) set no mark. Such a record names only parts that were stored
+   before it. This must print 0:
+
+   ```
+   npx wrangler d1 execute <db> --remote --command \
+     "SELECT COUNT(*) FROM extents WHERE state = 'staged' AND created_at < COALESCE((SELECT CAST(strftime('%s', applied_at) AS INTEGER) * 1000 FROM d1_migrations WHERE name = '0007_key_floors.sql'), 9007199254740991)"
+   ```
+
+   A database with no row for that migration in `d1_migrations` (it
+   was applied by hand, or the database was imported) counts every
+   staged extent: put the time the migration was applied in place of
+   the subquery.
+
+   The Worker version that came with that migration is the first one
+   that sets the mark. A version from before it may have served for a
+   while after the migration was applied, and serves again after a
+   Worker rollback: put the time from which only versions with the
+   mark have served in place of `applied_at` when it is the later one.
+
+   On PostgreSQL use a verified catalogue snapshot and the time from
+   which only Workers that set the mark have served. The D1 migration
+   ledger is absent from the PostgreSQL catalogue. In the snapshot run
+   `SELECT count(*) FROM extents WHERE state = 'staged' AND created_at < :cutoff_ms`,
+   where `cutoff_ms` is that time in Unix milliseconds. For a cutover
+   snapshot, verify there has been no restore or pre-mark writer since
+   the snapshot. Keep the unindexed count off the production primary.
+
+   If it does not, leave the switch off until every key that had an
+   upload before that time has been written again: PUT an object
+   to it, and DELETE that object after if the key should hold none. A
+   DELETE alone is not enough there: such a key carries no mark, and
+   on a key with no object and no mark a delete stores nothing, so the
+   old record would stay the newest one of the key.
+2. Run it on a deployed test environment, with `GC_ORPHANS = "on"`
+   and `GC_MODE` off there: with `GC_MODE=disposable` the older
+   collector deletes a dropped part in a bucket flagged disposable as
+   soon as it is dropped, and the run would show nothing about this
+   one. Abort an upload, upload a part twice and keep one upload open.
+   Then delete the row `orphans` of `scan_cursors` on that environment
+   (the scan rests a day after a pass, and a database used before may
+   hold a row from then) and wait until the row is back and reads
+   `rest:<ms>`: the collector has then made a pass since the parts
+   were dropped (the first cron run of a new deployment can be a
+   quarter of an hour away). The copies of the dropped parts are still
+   in `SAFETY` (`x/<extent id>`): the grace period holds them. Then
+   date the `gc` rows of the dropped parts 31 days back, delete the
+   row `orphans` again, and wait for a cron run. Then see both: the
+   copies of the dropped parts are gone from `SAFETY` and their
+   extents say `deleted` with the `gc` row closed, so the collector
+   did run; and the open upload completes and reads back.
+
+**What it costs.** While nothing is due, one row read per cron run. A
+pass reads the open `gc` rows in windows of 500, oldest first, and a
+job takes at most 100 parts; each part is one delete in `SAFETY` and
+three rows written (the extent, the usage counter, the `gc` row), plus
+one row per job for the position of the scan. After a pass over every
+due row the next one starts a day later. With `GC_MODE` off the rows
+of deleted and replaced objects stay open, and every pass reads them
+again: one row read for each, plus one for its extent, once a day. The
+parts whose upload is no longer known (point 7) need one statement per
+bucket that reads every row of `uploads`, about two rows read per
+upload ever begun. It runs once a day per bucket, whatever the number
+of parts and jobs, and also while a marked key holds such parts back:
+those are then refused for the rest of the day without another read of
+the uploads. Two jobs that run at the same moment on an answer that is
+a day old both ask: the read is then done once for each of them.
+
+**After a restore.** A restore from within the normal window can still
+return to an earlier branch of the catalogue's history. That branch
+may list in an open upload a part that was dropped and collected on
+the history that was kept. So the collector deletes nothing until
+31 days after the last replay ended
+(`SELECT state, finished_at FROM restore_state`): a catalogue that was
+taken back takes no write before a replay has run to its end, and by
+then every state of a history left before it is out of reach.
+
+It cannot see a restore that was undone before the replay after it
+ended, or in the minutes after it ended and before the next cron run
+raised the rollback stamp: the catalogue that is brought back holds no
+trace of the time it was away. So two rules stay as well, for every
+Time Travel restore, also one that undoes another, and also one that
+the rollback check did not report:
+
+1. Before starting a production restore, ship `GC_ORPHANS = "off"`
+   through the protected deploy workflow and verify the live setting.
+   Keep the setting off in `main` across deployments for 31 days
+   after the last restore. A dashboard override alone is lost on a
+   deploy from checked-in configuration.
+2. run the replay to its end before the switch goes back on. A restore
+   can take away the mark of a write whose outcome is not known while
+   its record stays; the replay publishes such a record and takes its
+   parts into the object, so they are not collected.
+
+A restore from an older export, backup, or retained branch (one more
+than 30 days old, outside the normal procedure while collection is
+on) can list parts that have already been collected. The replay counts
+the ones nothing can need in `held_dropped_total`, and a collected part
+that an open upload lists in `held_missing_total`, but not every such
+part: one that the replay itself marked `deleted` (a lingering record
+of a failed completion named it) is in neither. So after such a
+restore keep writes and collection off, and abort every upload that is
+open in the restored catalogue (`SELECT id FROM uploads WHERE state =
+'open'`, served by `uploads_open`) before reopening writes; clients
+start those uploads again. The
+public AbortMultipartUpload answers `SlowDown` in restore maintenance,
+and a client that completes the upload once writes are open would get
+an object whose bytes are gone. As the migration role, in one
+transaction per upload (`<id>` the upload id, `<now>` the time in Unix
+milliseconds), run the batch the abort runs. Each statement acts only
+while the upload is still open, so running it again changes nothing:
+
+```
+BEGIN;
+INSERT INTO gc(extent_id, action, due_at)
+  SELECT p.extent_id, a.action, a.due_at FROM
+    (SELECT extent_id FROM upload_parts WHERE upload_id = '<id>'
+     UNION ALL SELECT extent_id FROM upload_part_extents WHERE upload_id = '<id>') p
+  JOIN extents e ON e.id = p.extent_id
+  CROSS JOIN (SELECT 'delete_safety' AS action, <now> AS due_at
+              UNION ALL SELECT 'shred_key', <now> + 86400000) a
+  WHERE e.state = 'staged'
+    AND EXISTS (SELECT 1 FROM uploads WHERE id = '<id>' AND state = 'open');
+DELETE FROM upload_part_extents WHERE upload_id = '<id>'
+  AND EXISTS (SELECT 1 FROM uploads WHERE id = '<id>' AND state = 'open');
+UPDATE uploads SET state = 'aborted', revision = revision + 1
+  WHERE id = '<id>' AND state = 'open';
+COMMIT;
+```
+
+Then run the replay again: those parts count in `held_dropped_total`,
+and `held_missing_total` must be 0. A client that completes the upload
+later gets `NoSuchUpload`.
+A catalogue rebuilt from recovery records alone does not know the
+parts that were not collected yet: their copies stay in `SAFETY`.
+
+With the switch off nothing is deleted, and the rows stay for a later
+run with the switch on.
+
+## Object deletion and recovery copies
+
+An accepted object deletion removes the live object pointer. A
+server-side copy can continue to reference the same extents. The
+catalogue queues GC when the last live generation stops referencing
+an extent and no open upload uses it. With `GC_MODE = "off"` those
+rows stay queued. `GC_ORPHANS` covers only dropped upload parts
+and removes their `SAFETY` blobs. The production `CACHE` bucket's
+configured lifecycle expires blobs 30 days from storage, independently
+of the object deletion time. Check the live R2 lifecycle before quoting
+its retention.
+
+The live PostgreSQL catalogue stores each wrapped FileKey in
+`extents.wrapped_file_key`. Single-document generation records under
+`m/g_…` embed those wraps, including in each copy's manifest. For a
+segmented manifest the wraps are in `m/seg/…`, and the head holds the
+bucket key wrap and the segment digests. Tenant layout stores those
+record types under `m/x/<tenant>/`. The tombstones in `m/del/` carry
+the object name and deletion order. The plans in `m/art/` and their
+addenda carry article locations. Tombstones and plans contain no
+FileKey wraps. Retain the deletion order until recovery can no longer
+resurrect an older generation of the key.
+
+The off-site recovery store retains versions of the copied records.
+Its Worker credential has no delete permission. A delete marker or
+the disappearance of a record from an ordinary listing leaves older
+versions retrievable. A purge must account for all versions and for
+any exported recovery kits that contain the wraps. Posted Usenet
+articles remain as ciphertext. A FileKey wrap remains usable by
+anyone who can unwrap its bucket key.
+
+For bucket erasure, account for all copies of the bucket key wrap,
+including bucket rows, generation records and access exports. The
+usual bucket-delete route refuses a bucket that has held data.
+
+The current production PlanetScale schedule retains backups for two
+days. Point-in-time recovery retains WAL from the
+oldest available backup onward. Protected backups, custom policies
+and restored branches can retain older rows. Check the live policy
+and outstanding copies before quoting a deadline. Hyperdrive uses
+uncached catalogue queries in production. The frozen D1 catalogue
+and any retained catalogue exports or cutover snapshots have their
+own expiry and can still contain pre-cutover wraps.
+
+## Bucket versioning
+
+A bucket opts in with PutBucketVersioning (`Enabled`, later
+`Suspended`; never back to unversioned, and `MfaDelete` is
+`NotImplemented`). Only the PostgreSQL catalogue serves it: on D1 the
+`?versioning`, `?versions` and `versionId` requests answer
+`501 NotImplemented`. A bucket that never opted in answers as before.
+
+**The switch.** PutBucketVersioning is served only with the Worker
+variable `BUCKET_VERSIONING=on` (on PostgreSQL; `on` on D1 fails the
+Worker's start, as `BUCKET_CORS` does). Absent or `off`, it answers
+`501 NotImplemented` and stores nothing. Everything else does not wait
+for the switch: GET `?versioning`, ListObjectVersions, `versionId`
+reads and deletes, and every write and delete follow the bucket's
+stored `bucket_versioning` row whenever the catalogue has versioning.
+A Worker deployed with the switch off therefore keeps the versions of
+any bucket configured later. Turning it on is a separate, later
+configuration deploy, and it is the floor event below: its own
+rollback target (the release deployed with the switch off) already
+understands versioning, so an automatic rollback of that deploy is
+safe. Leave `wrangler.toml` without the variable (absent is off);
+set it for the deploy that turns it on.
+
+Versions are catalogue rows. A noncurrent version is a `generations`
+row with `state = 'live'` that the `objects` pointer does not name, so
+its extents stay in service; a delete marker is a row with
+`state = 'deleted'` and `delete_marker = 1`, and no extents. A
+noncurrent version counts in the usage counters as a live object
+(`live_objects`, `live_bytes`); a marker does not. A delete without a
+`versionId` stores a tombstone record under the marker's id before the
+batch, as any delete does. A delete with `versionId` stores no record.
+
+**Refused deletes.** A delete reads the bucket's status before its
+batch. When versioning is configured in between, the unversioned batch
+is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
+key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+a plain delete leaves a marker; a retry of a conditional delete gets
+`501` again, as every conditional delete on a bucket with versioning
+configured does. Residual: a delete that was refused or lost keeps its
+tombstone record, as a lost delete does without versioning, and a
+replay of the records may apply it. The same records always replay the
+same way. While the bucket is `Enabled`, the replay puts a numbered
+marker over the key's retained version: nothing is lost, the version
+stays readable by its id, and deleting the marker by its version id
+restores the object. While the bucket is `Suspended`, the replay puts
+a null marker that replaces the key's null version, as a Suspended
+delete does: the null version is retired and deleting the marker does
+not bring it back. Numbered versions of the key are kept either way.
+
+**Restores.** A PlanetScale point-in-time branch restore (the
+production restore path) keeps every version and marker: they are
+rows. A replay of the R2 records keeps versions only where the
+catalogue it replays into already has the bucket's versioning
+configuration (`bucket_versioning` is not in the records). There a
+replayed PUT replaces what a PUT under the current status replaces
+(nothing while `Enabled`, the null version while `Suspended`) and is
+stamped as a numbered or null version, and a replayed tombstone
+becomes a delete marker only when its id sorts above every version and
+marker the key lists: an older tombstone changes nothing (it neither
+adds a marker nor retires a version), as an older delete never wins
+over a newer write. An older replayed PUT is refused the same way. The
+status used is the one at replay time, not the one at the original
+write: replayed while `Suspended`, a version written while `Enabled`
+becomes the null version and the key's next replayed write replaces
+it, so set the bucket `Enabled` before a replay to keep every replayed
+write as a version. Into a catalogue without the configuration, for example a fresh
+one, a replay restores each key to its newest generation as on a
+bucket without versioning: a replayed PUT retires the generation it
+replaces, its extents are collected, and a replayed tombstone deletes
+the key. Restore a bucket with versioning from a branch; replay only
+the records after the branch's restore point.
+
+**Known limit of record replay.** A permanent version delete
+(`versionId`) and the removal of a delete marker store no R2 record.
+A replay of the records after a restore point can therefore publish a
+version that was deleted for good after that point, or bring back a
+marker that was removed. This must have a record before the GC of
+deleted versions is enabled (#382); until then, check the versions of
+a replayed bucket against what its owner expects.
+
+**Deploy order.** Apply and verify PG stage 0014 before deploying the
+Worker that returns multipart SHA-256 checksums. Part evidence is
+bound to the extent id, so an older Worker can replace a part without
+carrying its checksum forward. D1 Workers keep the ETag-only multipart
+response. The SQLite twin exercises the PG schema in native tests.
+
+Apply and verify PG stages 0015 (`bucket_versioning`,
+`generations.versioned`, `generations.delete_marker`) and 0016 (the
+partial indexes `generations_versions` and `generations_null_versions`,
+built `CONCURRENTLY` outside a transaction) before deploying the
+Worker that serves versioning. That Worker reads `bucket_versioning`
+in every write batch and in the GET lookup, so on a catalogue without
+0015 every write and read fails. Without 0016, ListObjectVersions and
+version lookups scan the superseded history of a key, and a `null`
+lookup the numbered versions above it. D1 Workers do not read either
+stage. The SQLite twins exercise the PG schema in native tests.
+
+**Rollback hazard.** Once any `bucket_versioning` row exists, never
+roll the Worker back below this release while writes are open. With
+the switch, the first row can only appear after `BUCKET_VERSIONING=on`
+has been deployed, so the floor is the deploy that turned it on:
+after it, roll back (by hand or by the CI rollback after a failed
+smoke) only to a release with versioning, or with writes refused. An
+older Worker ignores `bucket_versioning` and the new columns: its PUT
+on a key of a bucket with versioning `Enabled` retires the current
+version for good (and its extents are collected) instead of keeping it
+as noncurrent, and its DELETE retires the current version instead of
+writing a marker. Those versions cannot be brought back short of a
+branch restore. Fix forward instead, or roll back only with writes
+refused (maintenance) until a release with versioning serves again.
+Reads on an older Worker are safe: a noncurrent version stays `live`
+and invisible (its extents stay in service and keep counting in
+usage), and a delete marker is invisible.
+
+An older Worker's PUT under `Suspended` writes an unstamped
+generation (`versioned = 0`) without retiring the existing null
+version, which can leave two live null versions of one key. The
+current release tolerates that: `versionId=null` and ListObjectVersions
+name the newest of them only, and the next PUT under `Suspended` or
+delete of `versionId=null` retires all of them, the older ones first,
+so that extents they share leave service with the newest.
+
+**Cost.** `generations_versions` holds every live generation and
+marker, and `generations_null_versions` every live null version and
+null marker (in a bucket without versioning, every live generation):
+two more index entries per PutObject, CopyObject and Complete, and two
+removals when a generation is retired. A write batch probes the
+newest listed id of the key (which orders a new version after every
+listed one) and the key's null versions, each one index probe.
 
 ## Packed article plans
 
@@ -870,6 +1875,53 @@ service, so such a value is not dropped by hand. The replay (below)
 replaces it: for each extent of a record it reads the stored plan, and
 one that cannot be read gives way to the plan in the extent's record.
 A plan that reads is left as it is.
+
+## Release by the verify job
+
+`RELEASE_AT_VERIFY = "on"` lets the verify job whose round passed release
+the pinned copy itself when `SAFETY_MIN_AGE_SECS` is already over at that
+moment (always, when it is `0`). The release job would ask the same
+backbones the same question a moment later; with the switch on that
+second round of `STAT`, its job and its writes are not made.
+
+- What a release needs is the same: every article present on
+  `REQUIRED_BACKBONES` backbones that count, by checks recorded under the
+  claim of the job that releases, and the full read on record. The
+  catalogue refuses anything less, whichever job asks.
+- "Recorded under the claim" is told by the lease token each
+  verification row carries (migration `0026_verification_claim.sql`;
+  apply it before the Worker that writes the column), not by its time:
+  a claim made in the millisecond an earlier one recorded a pass does
+  not count that pass. A row from before the column is never presence
+  for a release, though a full read stays on record. A check that ends
+  in the millisecond of another row of its backbone, and that the
+  catalogue does not keep beside it, is no evidence: the job hands the
+  release to the release stage, which asks again a millisecond later.
+- A backbone the releasing verify job did not ask itself is asked with
+  `STAT` in that job first: one a job before it checked (a round that
+  waited for propagation or made a repost), and one whose check began
+  before the minimum age was over. If there is no provider slot or
+  the extra check runs out of reconnects, the row goes to the release
+  stage, which asks every backbone.
+- Production ships with the switch off and a minimum age of `0`: a
+  passing verify round can schedule the release job without an added
+  wait. With the switch on and a positive minimum age, a passing round
+  that finishes before `SAFETY_MIN_AGE_SECS` has elapsed since the newest
+  post hands off to the release job. A repost restarts that minimum age.
+- The release by a verify job is one write to the catalogue: the copy
+  goes from `held` to `released` and the row from `verify` to `done`
+  together, or nothing changes. A job that dies leaves the copy held and
+  the row at `verify` for the next verify job. No copy is `releasing`
+  under a row at `verify`.
+- The switch can be turned on and off at any time, and Workers of both
+  values, and Workers from before the switch, may run side by side:
+  none of them meets a state it does not know.
+- `outbox` rows of such an extent go from `verify` to `done`, so the
+  `release` count of `/_admin/status` stays near 0. The release counters
+  (`releases_total` and the hourly `releases`) count these releases from
+  migration `0025_usage_release_at_verify.sql` on. Apply it before the
+  Worker that has the switch on: without it such a release is counted as
+  a verify only.
 
 ## Permit gate
 
@@ -1046,8 +2098,9 @@ array). So the class goes out on its own, with the same code that has
 already run, and nothing that uses it comes in the same deploy. The
 production tables change in three pull requests after the code, each a
 deploy of its own, in this order. Production now declares the class
-(deploy 2), so the rollback floor it sets is in force, and binds it
-(deploy 3) with `PERMITS = "d1"`:
+(deploy 2), so the rollback floor it sets is in force, binds it
+(deploy 3), and takes its permits from the gate with `PERMITS = "do"`
+(deploy 4):
 
 | # | change to the production tables | rollback | merge the next one when |
 | - | ------------------------------- | -------- | ----------------------- |
@@ -1177,9 +2230,12 @@ cache, with `exceededCpu`. A GET, whole or ranged, of more plaintext
 than `GET_FANOUT_BYTES` (shipped: 1 GiB) is therefore served in
 sub-ranges of that size. The invocation that answers the client checks
 the signature and the grant and sends the headers, the same as for any
-GET; it then asks this Worker for one sub-range after the other through
-the `SELF` service binding, and the runtime moves each answer into the
-client's response. Each sub-range is an invocation of its own, with its
+GET. While the runtime streams one sub-range into the client's response,
+the Worker can open the next one through the `SELF` service binding. It
+waits for the current sub-range to finish before reading the next
+response body. The window holds at most two sub-ranges. Canceling the
+download stops the active stream and cancels any in-flight request or
+unread response. Each sub-range is an invocation of its own, with its
 own `cpu_ms`. A smaller GET is served as before.
 
 - **The binding.** `[[services]] binding = "SELF"` must name this
@@ -1204,14 +2260,24 @@ own `cpu_ms`. A smaller GET is served as before.
   answers 503 before its first byte is asked for again, up to three
   times, before the download is given up; a 503 of the first sub-range
   is the answer to the client.
-- **Limits.** `GET_FANOUT_BYTES` is from 1 MiB to 2 GiB; a GET of more
-  than 8,192 sub-ranges (8 TiB at 1 GiB) is refused with 500 before any
-  byte. Sub-requests count against the subrequest limit of the first
-  invocation (10,000) and are not billed as requests; their CPU is.
+- **Limits.** `GET_FANOUT_BYTES` is from 1 MiB to 2 GiB. When the
+  catalogue is not frozen, a GET of more than 8,192 sub-ranges (8 TiB at
+  1 GiB) is refused with 500 before any byte. Sub-requests count against
+  the first invocation's subrequest limit (10,000) and are not billed
+  as requests; their CPU is.
   One download of 100 sub-ranges was read whole on a deployed Worker.
   If the platform ever stops a download at a fixed number of
   sub-requests, the log has `fanout: download aborted (transport)` at
   the same sub-range each time: raise `GET_FANOUT_BYTES`.
+- **Frozen catalogue.** The front checks every requested extent for a
+  cache or safety copy before sending object headers. It budgets up to
+  two HEADs per extent plus the sub-ranges and retry reserve in 9,500
+  subrequests. Each child also has a 9,500-call budget, counting both
+  tiers and possible re-reads. A missing extent or an over-budget plan
+  returns 503 with `Retry-After: 30`, even when the sub-range count by
+  itself fits. An over-budget download can use smaller client `Range`
+  requests during the freeze. Neither the front nor its children refill
+  the cache or update the catalogue.
 - **A sub-range that ends short.** A sub-response is refused unless it
   declares the length asked for. Should its body still end early, the
   download comes out shorter than its `Content-Length` and the close
@@ -1239,13 +2305,21 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
 - **Verified, then sent.** The articles of an extent arrive on whichever
   connection is free, each is checked against its hash, the extent
   against its own, and only then is it decrypted and sent. The cache
-  write of an extent runs beside the read of the next one and is not
-  waited for by the client; a cache write that fails does not fail the
-  read.
+  write of an extent normally runs beside the read of the next one. If
+  the next extent cannot charge the bytes for a rebuild, the GET waits
+  for its own previous cache write, then tries that charge once more
+  before giving up on that rebuild attempt. A cache write that fails
+  does not fail the read.
 - **One step ahead, no further.** The Worker reads one extent ahead of
   the client and holds one cache write, all within
   `INFLIGHT_BUDGET_BYTES`. A client that stops reading stops the Worker
   after that extent, and a client that goes away ends the read.
+- **Before deploying with a custom request budget.** Check that it fits
+  a cold read and a rebuild from stored parity. With 16 MiB extents,
+  `INFLIGHT_BUDGET_BYTES` must be at least 43,658,464 bytes even for one
+  cold socket. Raise a lower budget before deploying. `PARITY=off`
+  stops writing new parity but does not remove this requirement. The
+  shipped 48 MiB budget already fits.
 - **A failed article.** An article a provider lacks, or sends wrong, is
   asked for from the next provider that has a connection or a permit. A
   connection that breaks is opened again a bounded number of times,
@@ -1289,7 +2363,9 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   being slow, articles asked for a second time, articles and bytes per
   provider id, and the milliseconds spent asking the cache, reading,
   waiting for room in the byte budget, waiting for the client, and
-  writing to the cache. It names no key, bucket, message-id or host.
+  writing to the cache. Time a rebuild spends waiting for this GET's
+  previous cache write counts in `read_ms`. The log names no key, bucket,
+  message-id or host.
 
 Measured on a deployed Worker with an object of 6 GiB (384 extents of
 16 MiB) that was in neither bucket, one provider reached through a
@@ -1313,7 +2389,92 @@ range from Usenet at 1.3 MiB/s, and one such GET lost its provider
 connection in the second sub-range and broke after 1,152 MiB; a
 connection lost now is opened again.
 
+## Scrub
+
+The scrub checks released extents on every counting backbone and queues repairs through verify (`src/scrub.rs` in the bridge crate). `SCRUB` is off by default.
+
+**Schema rollout.** Merge only after the PostgreSQL cutover. Apply PostgreSQL migrations `0005`, `0006` and `0010` (the age sample's key on `scrub_copies` and its indexes, in one transaction) with `ops/pg-migrate.sh`, then run `--verify` before enabling `SCRUB`. **Known limit: `0010` needs an empty `scrub_copies`, that is, a catalogue on which `SCRUB` was never enabled.** It backfills no key: its unique index `scrub_copies_unkeyed` fails the stage on a populated table (unique violation on `backbone`), and a single leftover copy per backbone is caught at run time, where the sample refuses that backbone (`scrub-sample-unkeyed`). A deployment that already ran the scrub needs a backfill that this release does not ship. PostgreSQL builds the three indexes on the existing extent table concurrently without holding W1; how long a build waits for older transactions is the runner's, described in `pg/README.md`. If a build fails (an error, a cancel, or a lost connection), it can leave an INVALID index behind, and the rerun then stops with `VL015`. To recover, drop that index with `DROP INDEX CONCURRENTLY IF EXISTS <name>;` (`extents_scrub_pending`, `extents_scrub_enrolled`, `extents_scrub_watch`, as the error or `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` names it) and rerun the migrator. The scrub ships no D1 migration: the frozen D1 never takes its schema, and local development and the tests take its SQLite twins, `migrations-local/0005_scrub.sql`, `0006_scrub_indexes.sql` and `0010_scrub_age_index.sql`. `0005` is additive and runs online in one message within the 3-second budget; `0006` builds the indexes as above. Leaving the switch off prevents scheduled work, not migration work.
+
+**PostgreSQL precondition.** Do not enable `SCRUB` on a PostgreSQL catalogue while the frozen D1 is still the rollback target. A scrub repair moves a released extent of any age back to `held` and writes the repair only to PostgreSQL; a rollback to D1 replays only extents created after the cutover, so D1 would count that extent on a backbone that lacks it. The Worker enforces this: with `CATALOG_BACKEND` `pg` or `pg-frozen`, `SCRUB=on` needs `D1_ROLLBACK_RETIRED=1`, set only once the D1 rollback window has closed. On a D1 catalogue the Worker refuses `SCRUB=on`: the frozen D1 has none of the scrub's schema, and with `SCRUB` off nothing reads it.
+
+**Turning it on.** Verify the schema of the active catalogue backend first, then enable `SCRUB` separately. Each counting copy has an existence check (`SCRUB_INTERVAL_DAYS`, 30) and a full read-back (`SCRUB_FULL_INTERVAL_DAYS`, 90). The first checks are spread across their intervals from activation or release, whichever is later. Healthy checks return to their phases after retries, and repair-source reads do not complete a copy's checks.
+
+**Schedules.** `SCRUB_FULL_INTERVAL_DAYS=off` schedules no full read-back: copies are enrolled with no full deadline, and a full deadline left from a cadence with no loss on record is moved to never without a read. A loss still gets its confirming read in full. A loss on record whose extent a visit finds held by no live object is looked at again on the STAT cadence, not parked at never. A legacy pending loss's recheck is marked as asked for once and kept across any switch of the cadence. Switching between `off` and a number of days walks the enrolled extents again (a bounded page a run, as a change of the counting backbones does) and moves each copy's full deadline to the new kind; a copy with a loss on record keeps its confirming read. The existence check has no `off`: `SCRUB=off` is the switch for the whole scrub.
+
+**The age sample (`SCRUB_AGE_SAMPLE_PER_WEEK`, 16; 0 turns it off).** Each week (Unix time in 7-day steps), each run, after its due checks and within what they leave of its quota and time, reads in full, on each counting backbone, the next of the oldest released extents by the newest post of their articles, through the same check as a scheduled full read-back. The order is one for every plan kind: each copy carries that time (`scrub_copies.posted_at`, index `scrub_copies_age`, PostgreSQL stage `0010`), set once when the copy is enrolled, from a packed plan's post time or the latest of its article rows; packing a plan gives the same time, and a repack or a repost does not move it. An extent with any article whose post time is unknown has the time 0 and is not sampled (packing keeps such a plan's time unknown). These are passed over and not counted: an extent that no live object holds, one whose copy is not enrolled, one with a loss of that copy (full or STAT) already on record (it is confirmed and repaired by the scheduled check at its own deadline, never sooner), one whose plan or parity addendum cannot be read or whose articles are not all posted, one with any article re-posted (a repair, or verify posting what a backbone lacked), whose fresh copy says nothing of retention, an extent no longer released, and a legacy recheck still pending. The sample waits while any released extent still waits for enrollment (the first enable, a change of the counting backbones or of the full cadence): one of those may be older than everything enrolled. The week's count is taken before each read, so runs that die read no more. A reservation whose week has ended by the time it would be made, or by the time its read would begin, stops that backbone's sample; a later backbone in the same run then starts on the new week. A backbone reads at most `SCRUB_AGE_SAMPLE_PER_WEEK` + 1 times in a week: the extra one a read that began just past the week's turn (on a session opened lazily) and was counted against the old week. A run reads at most 8 per backbone. The sample runs after the run's due checks, which leave it 2 extents of the run's quota (`SCRUB_EXTENTS_PER_RUN`) while the week still has reads to make, fewer if that would leave the due checks under the breaker's 8 (so at a quota of 8 none, at 9 one), so it reads even when the due backlog is larger than the quota. Each read logs `scrub: sample <extent> backbone=<backbone> posted_age_days=<days|unknown> result=<intact|lacking>`. The age is from the newest post of any of the extent's articles, never from its upload; `unknown` when one of its articles has no post time on record. A copy found lacking is an alert (`scrub-sample-miss`) and a loss on record, confirmed after `SCRUB_CONFIRM_SECS` and repaired as any other loss; sample reads count toward the breaker like any full check, so a backbone that has dropped every old article trips it. The week's counts per backbone are one row of `scan_cursors` each (key `scrub-sample:<backbone>`), read with a range of its primary key:
+
+```sql
+SELECT k, v FROM scan_cursors WHERE k >= 'scrub-sample:' AND k < 'scrub-sample;';
+```
+
+`v` is JSON: `week`, `taken`, `ok`, `missing`, `oldest_ok_ms` (the oldest posted age read intact this week), `youngest_missing_ms` (the youngest found lacking) and `unknown_age` (reads with no post time on record, left out of the two ages): the retention the backbones keep for this data. At 16 extents of about 8 MiB on two backbones the sample reads about 270 MB a week and writes about 64 small rows a week.
+
+**Turning it off.** Use the durability fence below: pause eviction and repairs, wait, turn `SCRUB` off, then resume eviction. A scrub run that started before the change keeps the old settings until it ends; with repairs on it could re-pin an extent from an R2 copy that an eviction under the new configuration, which no longer reads the scrub's loss records, deletes at the same moment. The additive schema can remain, and the normal verify pipeline continues handling extents already re-pinned. Write-ahead PUT intents (`scan_cursors` keys `scrub-put:<until>:<extent>`) left by a run or an eviction step that stopped are reconciled by later scrub runs, eviction steps and the dispatcher's 30-minute eviction check, with `SCRUB` on or off.
+
+**Durability fence (for every `SCRUB` toggle and every change of the release rule).** The release rule's inputs are which backbones count (`release`, `enabled` or `read` on a provider), `REQUIRED_BACKBONES` and `VERIFY_MODE`: eviction and the scrub both apply the rule, so a change of any of them is made through the fence. Switching `VERIFY_MODE` from `light` to `body` keeps every extent released on `STAT`-only evidence until it is re-verified with a full read: count those first. On a production snapshot of 2026-11-25 that was 160,958 extents, about 1.67 TB, or about $25 a month of R2 that eviction would otherwise free, and each of them is a full Usenet read and a safety write at no more than `SCRUB_REPAIRS_PER_RUN` per run. Precondition: no eviction and no scrub run in flight across the change. Steps:
+
+1. Deploy `EVICTION=paused` and `SCRUB_REPAIRS_PER_RUN=0`. No eviction starts, a queued eviction step does nothing, and no scrub run re-pins. A scrub run can still write a lost extent's only cache fill to the safety store (`scrub-protect`). That write deletes nothing and moves the row's eviction sequence, so no eviction claimed under the old configuration can act on that row.
+2. Wait at least 16 minutes (`JOB_MAX_AGE_MS`, the longest a queue invocation lives). Every eviction and every scrub run started under the old configuration has then ended. This wait is the fence: it drains the in-flight invocations.
+3. Deploy the change, still with `EVICTION=paused` and `SCRUB_REPAIRS_PER_RUN=0`.
+4. Deploy `EVICTION=on` and restore `SCRUB_REPAIRS_PER_RUN`. Every eviction and re-pin from then on is decided under the new configuration, and every Worker still on an older one is paused and makes no re-pins.
+5. Wait for the sweep. The dispatcher's next eviction check (at most 30 minutes) finds that the rule's fingerprint (the backbones that count, `REQUIRED_BACKBONES`, `VERIFY_MODE` and `SCRUB`, which decides whether a loss on record keeps a row from promotion) differs from the one the last sweep covered and logs `evict-sweep-start rule=<fingerprint>`. Promote-only steps then walk the whole eviction order, whatever the cap, and write every kept cache fill to the safety store, including one whose safety count outlived its copy. The fence ends with `evict-sweep-done rule=<fingerprint>`. Drains wait meanwhile. On the 2026-11-25 snapshot a sweep reads about 217,000 rows in about 1,090 steps. Under the current rule it writes nothing. A switch to `VERIFY_MODE=body` would write 504 fills (8.2 GB): about $0.003 of R2 operations once, and $0.12 a month of storage until those extents are re-verified. The first check after this release finds no rule on record and runs a sweep as well, so the release depends on no count made before it. Each step reads one keyset window of at most 200 rows of `extents_evictable`.
+
+**Rolling back below the age sample's release.** In this order:
+
+1. Turn `SCRUB` off through the fence (steps above) while this release still runs.
+2. Remove `SCRUB_FULL_INTERVAL_DAYS=off` (unset it, or set a number of days): a Worker from before it refuses that value, and with it its whole configuration. `SCRUB_AGE_SAMPLE_PER_WEEK` is ignored by it and may stay.
+3. Deploy the older Worker. **After stage `0010`, `SCRUB` must stay off while any older Worker runs**, or `scrub_copies_unkeyed` must be dropped first: an older Worker enrolls copies with no age key, the second such copy of a backbone violates that unique index, and its scrub run then stops at enrollment and makes no checks or repairs at all.
+
+The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) and the `scrub-sample:` rows of `scan_cursors` can stay. Copies enrolled under `off` keep no full deadline under the older Worker; a full cadence returns only with this release and a number of days. Rolling forward again: copies the older Worker enrolled (only possible with the index dropped) have no key, and the sample refuses their backbone (`scrub-sample-unkeyed`) until they are keyed or removed.
+
+**Rolling a change back.** Rolling back is itself a change of the same kind: apply the durability fence again, with the old values in step 3. The fence's 16-minute wait drains invocations. It is not a rollback window, and it does not replace the D1 rollback precondition above. The reasons for the fence follow.
+
+**Turning it on again after it was off (known residual).** Precondition: no eviction and no scrub run in flight across a `SCRUB` toggle. With `SCRUB` on, eviction keeps the copies of an extent whose loss the scrub has on record, and the scrub re-pins a loss only once its first sighting is 32 minutes old (two queue invocations). Together they make sure that an eviction which checked the extent before the loss was recorded has deleted before the re-pin. With `SCRUB` off, eviction does not read the scrub's loss records, so that it never needs the scrub tables before they are applied. Loss records from before the toggle stay old. On the first run after `SCRUB` is turned back on, the scrub may therefore re-pin from an R2 copy that an eviction started under the old configuration is still about to delete. That needs that eviction's R2 delete to be stalled across the redeploy. No cheap fence closes this: one would need a new catalogue column recording when the scrub was last switched on. To meet the precondition, turn it back on through the durability fence above. A first enable has no old loss records and needs no such step. The same precondition and the durability fence apply when a backbone is made to count again (`release` back on, or a provider of it enabled). Eviction counts only losses on the backbones that count now, so a Worker still on the old provider list does not see that backbone's aged loss records, while the new configuration may re-pin from them at once.
+
+**Retiring a backbone.** Eviction deletes an extent's last R2 copy only while the extent is releasable under the backbones that count now. The rule is the release rule itself (`verify::release_rule`), applied to the passes its release recorded for its current plan: `REQUIRED_BACKBONES` counting backbones, plus a full (`BODY`) pass on one of them under `VERIFY_MODE=body` or when the release relied on one (a sampled or escalated extent). With `SCRUB` on, the scrub must also have no loss of it on record there. Evidence that cannot be read is no release. A pinned extent's cache fill is deleted only while its safety copy is in place, whatever `SCRUB` says: a blob under its safety key whose size and SHA-256, as R2 checked them at the put, are the ones the catalogue records. A copy written by a streamed put (an upload's own copy) has no checked digest, so a pinned extent's cache fill stays until the extent is released. The check runs after eviction claims the row, and the claim is checked again before the delete; the scrub moves the row's sequence before it deletes a safety object, and never deletes one whose digest R2 checked. A kept fill does not stop the drain. When the scrub finds a safety object whose bytes are not the extent's (`scrub-bad-safety-copy <extent>`), one compare-and-set on the extent's sequence, read before its check, first stops counting it. The object is then deleted only where the scrub holds verified bytes of the extent (a repair, which read them); elsewhere it is kept, as its intact chunks may be the last readable bytes (each chunk is authenticated on its own, so range reads of them still serve verified bytes), until a verified write replaces it. If a cold fill counted the copy it wrote in between, nothing is uncounted or deleted. A fill whose write the delete still takes came from Usenet, which still has the bytes; the next read fills again. Any other safety copy goes only with its extent, by GC, where GC runs (`GC_MODE`). `/_admin/evict` applies the same rule, read for each extent right before its deletes (a fill it keeps is counted in `cache_kept`), and is refused while `EVICTION=paused`. An extent whose evidence names a backbone that stopped counting keeps its R2 copies, so retiring a backbone grows the hot tier until its extents are verified elsewhere. With `SCRUB` on, the scrub re-verifies such an extent when it next looks at it (a passing check, or its own deadline): it is re-pinned from verified bytes (`scrub-reverify <extent> unproven=[...]`), verify reads the counting backbones its evidence does not name in full, posting what one lacks, and the release then records evidence on the backbones that count now. These re-verifies come out of `SCRUB_REPAIRS_PER_RUN`; one past the run's re-pins is looked at again after `SCRUB_CONFIRM_SECS`. An extent eviction keeps for want of a release whose only R2 copy is its cache fill gets that fill written to the safety store at once, from its verified bytes (`evict-promote <extent>`), whatever `SCRUB` says. A step writes at most 8, each after taking its share of the jobs' memory, and moves its cursor past a kept fill only once it is written: the next step goes on from the first one left (a minute later when memory was short). The safety store has no lifecycle rule, so the cache's 30-day rule can no longer take the extent's last R2 copy once eviction has looked at it. Only a released extent's fill is written. An extent whose state is `deleted` (its safety copy was given up: a restore without one, a drill) keeps its fill under the same rule, unwritten. With `SCRUB` on, eviction also gives each extent it keeps for want of a release a scrub deadline at once, so its re-verify is due at the next scrub run instead of at its next scheduled check. Those re-verifies share `SCRUB_REPAIRS_PER_RUN` with repairs, so a backlog of N such extents takes about N / `SCRUB_REPAIRS_PER_RUN` runs; size it from the count of extents the change leaves unreleasable. The safety copy it writes is the durable one. Cache copies still expire after 30 days under the `CACHE` lifecycle rule. That does not reach a kept extent's only R2 copy, whatever the cap. An extent becomes unreleasable only through a change of the rule's inputs, and the sweep (step 5 of the fence) writes its fill then. A loss the scrub records keeps the extent from eviction, and the scrub writes a fill that is its only R2 copy to the safety store at the sighting, and again on every look that does not re-pin it (`scrub-protect <extent>`). A cold GET of an extent that is already unreleasable uses SAFETY as its fill destination (`fill-protect <extent>`). After the confirmed write it reads the requested span from that copy. If safety protection fails (`fill-protect-failed <extent>`), the request stops before serving the extent. On the 2026-11-25 snapshot every released extent (1,098,057) is releasable under the current rule, so today no fill takes that path. With `SCRUB` off nothing re-verifies. What keeps a retired backbone's extents safe is the operator rule. Do not stop counting a backbone, or disable its providers, while extents may hold their only verified copies there. Add the replacement first. Keep the retiring providers readable (`release: false`, still `read` and `enabled`) until the extents are verified on `REQUIRED_BACKBONES` counting backbones. Apply the durability fence above to each change.
+
+**One-time catalogue writes.** Production runs the scrub on PostgreSQL only: the frozen D1 has none of its schema, and the Worker refuses `SCRUB=on` on a D1 catalogue. The counts below come from the tests' write meter, which counts rows written by D1's billing rules on the SQLite catalogue: a sizing of rows touched, not a PostgreSQL measurement. For 500,000 already released extents on two counting backbones, the migration creates about 500,000 pending-index entries. The first enable enrolls those extents: the write meter finds 8 rows per extent (six for the two copies with their due and age index entries and two for the extent's enrollment update), or about 4.0 million rows, excluding run overhead.
+
+**Recurring catalogue writes.** The write meter finds 3 rows per standalone healthy STAT check (one extent summary and a copy's clock and index entry) and 4 per healthy BODY check, which also moves the extent's `last_verified_at` forward. At 500,000 extents and two counting backbones, two STAT checks per 30 days and two BODY checks per 90 days cost about 4.3 million rows per 30 days, assuming separate visits. Checks that share a visit share the extent summary write. This excludes run state, provider permits, enrollment of new extents, and repairs. Each new release also writes one pending-index row even with `SCRUB` off.
+
+**Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
+
+**Watching it.** One row:
+
+```sql
+SELECT runs, checked, ok, suspect, repaired, unrecoverable, stalled, incidents, bytes_read,
+       last_run_at, last_unrecoverable_at, last_incident_at, last_incident, incident_body_by, lease_until
+  FROM scrub_state;
+```
+
+Each run logs one `scrub: checked=... ended=...` line. `refetched=` counts articles recovered from a different provider during repair-source reads. Unreferenced extents are never read. A busy, unknown, or interrupted copy check leaves its deadline unchanged and removes that backbone from scheduled checks for the rest of the run. The next run can try it again. A repeatedly interrupted oldest BODY check can postpone STAT work on that same backbone across runs; other backbones continue. Visits without a completed check or repair watch do not spend the quota. Held extents' copy checks wait for their repair watch. A run that deferred due checks but could complete none logs `alert: scrub-no-progress`, even when it ends idle.
+
+**Alert lines** (`alert:` in the Worker logs; no key, bucket, message-id or host):
+
+| Line | Meaning | What to do |
+|---|---|---|
+| `scrub-sample-unkeyed backbone=<backbone>: ...` | A copy of that backbone has no age key: it was enrolled before stage `0010`. The sample skips the backbone (every run), so it measures nothing there. | Stage `0010` assumes an empty `scrub_copies`; key the copy (a backfill this release does not ship) or remove it, then the sample resumes. |
+| `scrub-sample-miss <extent> backbone=<backbone> posted_age_days=<days>: ...` | The age sample read that backbone's copy of one of the oldest live extents, and it lacks articles: an old article the backbone no longer serves, or an outage. The loss is on record and is confirmed after `SCRUB_CONFIRM_SECS`. | Nothing for one extent: `scrub-repair` follows if it is confirmed. If they repeat at about the same age, that is the backbone's retention for this data: report the age. |
+| `scrub-repair <extent> source=<usenet\|parity\|cache\|safety> lacking=[<backbones>]` | A loss seen twice; the extent is held again and its outbox row is in verify. | Nothing: verify posts what a backbone lacks and the release follows. |
+| `scrub-incident <backbone> <lost>/<checked>` | At least 8 extents and more than 12% of checks of the same kind on this backbone failed. At most one re-pin per run triggered by a confirmed loss on a blocked backbone, until 8 clean checks. A re-pin triggered elsewhere must still pass full verification on unresolved copies, including blocked backbones. A BODY incident requires clean BODY checks. | Inspect provider outages, purges and throttling. `last_incident` names blocked backbones; `incident_body_by` identifies those that need BODY recovery evidence. |
+| `scrub-stalled <extent> ... safety copy <intact\|written again\|missing, not written>` | A re-pinned extent is still held when its repair should have ended (minimum age + every verify wait + one confirm interval). "intact" / "written again": the copy is pinned in R2. "missing, not written": the copy is gone and could not be written back; it is tried again after `SCRUB_CONFIRM_SECS`. | Look at the extent's outbox row: no provider that posts to the backbone that lacks the article, or a backbone that refuses the stored message-id. For "missing, not written", check the SAFETY bucket now: until the copy is back, the extent has one copy fewer. |
+| `scrub-unpostable <extent> lacking=[...]` | A confirmed loss on a backbone no enabled provider posts to. The extent is still re-pinned (unless the run is past its re-pins or under an incident there): verify cannot post it to that backbone, so with two backbones that count it stays pinned (then `scrub-stalled`). | Give that backbone a provider with `post: true`, or wait for a fresh article plan (follow-up). |
+| `scrub-repair-copy-missing <extent>` | Re-pinned, but the safety copy could not be written back (twice). | The watch looks again after `SCRUB_CONFIRM_SECS` and tries to write it from Usenet or the cache. Check the SAFETY bucket if it repeats. |
+| `scrub-no-progress ended=... checked=0` | Due checks were deferred or repair reconstruction had no slot, and no scheduled check finished. | Inspect provider health, permit usage and pending due work. |
+| `scrub-deferred <extent>` | The read of that extent broke off twice in a row while every backbone answers `STAT`; or, for a loss seen before (`suspect` or `unrecoverable`, kept on record through the break), a look broke off and the last look of it that ended is more than two `SCRUB_CONFIRM_SECS` old (its looks since broke off, or the scrub did not reach it: paused, or runs that ended early). | Look at the providers' health; an interrupted scheduled check stays due for the next run. |
+| `scrub-reverify <extent> unproven=[<backbones>]` | A released extent is not releasable under the backbones that count now (one that held it stopped counting): it is re-pinned and verify reads the listed backbones in full. | Nothing, if a backbone was retired on purpose. Otherwise check the provider settings. |
+| `scrub-bad-plan <extent> ...` | The extent's packed plan or its parity addendum cannot be read. Its checks wait `SCRUB_CONFIRM_SECS` with their losses kept; no result is recorded, and the run goes on. Repeats every confirm interval. | The stored plan of that extent is damaged or newer than this Worker. Do not delete it; report it with the extent id. |
+| `scrub-unrecoverable <extent> ...` | Lost on every backbone, and neither cache nor safety copy is intact. Checked again every `SCRUB_CONFIRM_SECS`. | The object's bytes in this extent cannot be read. Restore from another copy if one exists outside velmora. |
+
 ## Usage counters and metrics
+
+Keep native Cloudflare Workers Logs and Traces disabled for the S3
+Worker. Cloudflare can attach URL paths to custom logs even with query
+redaction enabled and invocation logs disabled. Trace attributes can
+also include fetch URLs and R2 keys. Before enabling either signal,
+verify on isolated staging that a synthetic S3 request produces a
+retained event with no object key, presigned query, authorization
+header or body.
 
 The catalogue keeps running totals so that the status and dashboard
 routes read a handful of rows instead of counting tables: extents by
@@ -1401,13 +2562,428 @@ answers itself. A request the runtime ends (an exception, error 1101,
 or a limit) gets no point: those are in the Worker's own invocation
 figures, not here. A point has
 the method, the status class, `s3` or `admin` (or `sub`: a failed
-sub-request of a large GET), and the colo as text,
+sub-request of a large GET; or `probe`: the internal probe's own reads,
+see "Customer-experience probe"), and the colo as text,
 and the status, latency in ms, request bytes, response bytes and the
 sampling weight as numbers; sum the weight to estimate request counts.
 A run of reads from Usenet (cache misses) is a point of kind `cold`,
 never sampled. One GET can have several such runs and a copy reads
 too, so these points show how much is read from Usenet over time; they
-are not a hit rate and are not to be subtracted from the GET count. No bucket, key, query, header or request id is written.
+are not a hit rate and are not to be subtracted from the GET count. No
+bucket, key, query, header, ID, IP address or token is written.
+
+### Diagnose HTTP 5xx responses
+
+Each handled S3, admin or fan-out 5xx also emits a `req.error.v1` point
+with the actual HTTP status in `double1`. This includes the public entry
+wrapper's catch-all 500. The error point is independent of request sampling
+and the existing `req` points used for the SLO. Do not combine the two
+series when counting requests. The error point uses these fields:
+
+| Field | Value |
+|---|---|
+| `blob2` | HTTP method |
+| `blob3` | `s3`, `admin`, `sub` for an admitted fan-out child, or `unrouted` for the wrapper catch |
+| `blob4` | Fixed S3 operation label |
+| `blob5` | Edge colo |
+| `blob6` | Failure stage, or `other` |
+| `blob7` | S3 error class when known, otherwise the observed cause or `unknown` |
+| `blob8` | Observed cause, such as `ExtentMissing`, `R2Read`, `ColdFillWrite`, `ColdFillReadback` or `ColdFillTimeout` |
+| `blob9` | Redacted provider code, if available |
+| `blob10` | `legacy`, `smoke`, one of 16 shared `managed_*` buckets, or `unattributed` |
+
+For 501s, `blob8` can identify a known unsupported S3 subresource, header
+feature or listing type. Other handler responses may only carry the
+`NotImplemented` class and their operation.
+
+The tenant bucket comes only from the verified S3 principal. Each managed
+bucket groups multiple possible tenant IDs and contains no ID or full hash.
+Errors without a verified principal, including failures before authentication
+and fan-out children, use `unattributed`. These points contain no request ID,
+bucket name, object key, query values, headers, provider messages or secrets.
+Use Workers Analytics separately for responses generated outside the handlers.
+
+```sql
+SELECT double1 AS status, blob3 AS route, blob4 AS operation, blob6 AS stage,
+       blob7 AS error_class, blob8 AS cause, blob9 AS provider_code,
+       blob10 AS tenant_bucket, SUM(_sample_interval) AS requests
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' HOUR
+  AND index1 = 'req.error.v1' AND (double1 = 501 OR double1 = 503)
+GROUP BY status, route, operation, stage, error_class, cause, provider_code, tenant_bucket
+ORDER BY requests DESC
+LIMIT 100
+```
+
+### R2 operations per downloaded TB
+
+Use the `get.r2.v1` and `get.body.v1` points on `METRICS` over the same
+closed UTC window. The Worker emits these independently of
+`METRICS_SAMPLE`. Multiply every total by Analytics Engine's
+`_sample_interval` to account for provider sampling.
+
+| Point | `blob2` | Numeric fields |
+|---|---|---|
+| `get.r2.v1` | `front` or `part` | Doubles 1–8 are GET, HEAD, PUT, LIST attempts, each as a CACHE/SAFETY pair. Doubles 9–16 pair fully read ciphertext bytes, requested range bytes, missing GET results and GET errors by tier. Doubles 17–18 count pieces discarded while waiting for the client and repeat provider fetches. |
+| `get.body.v1` | `full` or `range` | Doubles 1–3 are streamed plaintext bytes, declared plaintext bytes and fan-out child retries at the external response. Partial and canceled transfers contribute the bytes handed to the stream. |
+
+When a direct GET stream or a fan-out child stream ends with a read error
+after the first piece, `get.body_error.v1` records the route (`front` or
+`part`) in `blob2`, the failure stage in `blob3`, and the error class in
+`blob4`. The point contains no request identifiers or provider messages.
+Failures before the first piece are recorded through the HTTP response
+metrics, and canceling a body alone emits no body error point.
+
+Add attempts from both R2 sources, including failed child invocations.
+For Standard R2, multiply PUTs and LISTs per GB by $0.0045, and GETs
+and HEADs per GB by $0.00036 to get dollars per decimal TB. Use streamed
+plaintext as the denominator. This estimates marginal cost at list rates
+from binding attempts. Compare to provider counts by action and status
+to account for provider-side retries or billing differences. R2 bucket
+totals also include recovery, ingest and maintenance. Keep those
+operations in the overall cost report. The download points carry only
+fixed labels and counts. A hard isolate termination can drop a point,
+and completion timestamps can place a large transfer's R2 work and
+body totals in different days.
+
+### R2 operations per S3 request
+
+For the object GET ratio, divide the weighted sum of doubles 1 and 2
+from `get.r2.v1` (parent and children, including misses and retries)
+by the weighted count of `get.body.v1` (object bodies served to the
+client). The attempt count also includes GETs that failed before sending
+a body. The body count includes partial transfers and zero-length objects
+that returned 200. Use the same closed UTC window for both. A request
+spanning multiple extents can need one GET per R2 extent even when all of
+its metadata came from the catalogue. GET-method request counts mix
+listings with downloads. R2 bucket metrics include background traffic.
+Report those totals separately for the service bill.
+
+`metadata.r2.v1` adds one Analytics Engine write for each routed S3 HEAD
+or LIST when `METRICS` is bound, independent of `METRICS_SAMPLE`. That
+includes requests that made zero R2 binding calls. It uses the same first
+eight counters as `get.r2.v1` and adds CACHE and SAFETY delete attempts
+as doubles 9 and 10. Normal catalogue reads are expected to show zero.
+The recovery-mode revocation checks can read SAFETY.
+
+```sql
+SELECT blob2 AS operation, SUM(_sample_interval) AS requests,
+       SUM(_sample_interval * (double1 + double2 + double3 + double4 + double5 +
+           double6 + double7 + double8 + double9 + double10)) AS r2_ops
+FROM velmora_requests
+WHERE index1 = 'metadata.r2.v1' AND timestamp >= NOW() - INTERVAL '1' HOUR
+GROUP BY operation
+```
+
+A returned row with requests and zero calls establishes coverage for
+that operation in the window. An operation with no row has no observed
+traffic.
+
+### Cold-read cache admission
+
+`COLD_FILL` decides when a GET that reads a released extent from Usenet
+writes it to CACHE. Unset or `reread` caches it only if the extent's
+`last_read_at` is under 24 hours old. Release seeds that stamp from the
+creation time for eviction order. For extents under 1 MiB, the first
+actual read replaces that creation stamp and a subsequent cold read can
+promote the extent. When the read skips promotion, the GET serves from
+the ciphertext the cold reader checked against the extent's SHA-256,
+authenticates every chunk it serves, and stamps the read, so a re-read
+within 24 hours fills.
+Such a read skips the fill PUT and its readback GET. Any CACHE probes
+the GET made before reading Usenet are charged as for any cold read.
+`always` restores
+a fill and readback on every cold read. Extents that are not released,
+or no longer releasable, always fill, the latter as their safety copy.
+
+### Sampled queue attempts
+
+`JOB_METRICS_SAMPLE` controls `job` points on `METRICS`: `8` when unset.
+For local tests set `1` to sample every claimed attempt. `0` or a malformed
+value disables points. The managed production deploy does not carry
+dashboard-only variable overrides into a new deployment. Early wakes,
+duplicate deliveries that claim nothing, and abandoned attempts emit no point. A verify attempt that reaches the repair read is labeled `repost`
+instead of emitting a second point. This does not change queue decisions
+or permit admission.
+
+- `blob1`–`blob6`: `job.v1`, job kind, outcome, extent size class, queue lane,
+  and `-` (queue events do not supply a trusted colo). All are fixed labels.
+- `double1`–`double3`: sampling weight, logical extent bytes, total attempt ms.
+- `double4`–`double9`: ms to first permit, total sleep ms while polling for a
+  slot, R2 load ms, connect ms, wire-phase ms, and catalogue advance ms.
+  These phases need not be disjoint. A phase not reached is zero.
+- `double10`–`double13`: peak permits held at once, sockets wanted, articles,
+  and ms from the first grant to the last observed release.
+- `double14`–`double20`: decoded payload bytes in fully written `POST`
+  bodies to IDs `p1`–`p7`, including repeats and even if the final reply
+  is lost. Refusal before the body or a partial write does not count. No
+  provider ID is written as text, and nothing is attributed to other IDs.
+
+To estimate claimed attempts, filter `index1 = 'job'` and sum
+`_sample_interval * double1`; for byte totals, also multiply by `double2`.
+
+### S3 failure stages
+
+Workers Analytics (GraphQL) can show HTTP status counts, including
+responses from the runtime. Use the [Analytics Engine SQL API][ae-sql]
+to break down Worker-answered GET errors (including range GETs) and
+5xx responses to HEAD, PUT (including UploadPart), and the POST for
+CompleteMultipartUpload. This uses the existing request point, with
+colo still in `blob5`:
+
+- `blob6`: `auth` (authentication, including the key and bucket
+  lookups), `lookup` (catalogue reads, including write-path restore and
+  upload state checks), `commit` (catalogue writes or publication that
+  could not complete), `stamp` (rollback-stamp check or update failure
+  not attributed to the blob store), `plan` (GET metadata, range or
+  extent planning), `grant` (fan-out grant creation,
+  admission, scope, or a granted generation that no longer exists),
+  `subrange_transport` (binding/stream setup or opening the first
+  sub-request), `subrange_length` (first sub-range's declared length),
+  `subrange_status` (other non-200 first sub-range response), `r2`
+  (blob-store failure or warm copies unavailable without a cold plan),
+  `nntp` (provider read failed or was interrupted), `slot_wait` (timed
+  out waiting for a provider connection slot), `budget` (byte-budget
+  exhaustion), `decrypt` (could not open verified cold bytes), or
+  `other` (unclassified, including an HTTP response-conversion fallback).
+- `blob7`: `le_1gib` or `gt_1gib` for the full object size when known
+  (for PUT, the accepted decoded length; for CompleteMultipartUpload,
+  the assembled size once planned); `unknown` if it was not available,
+  including UploadPart, which does not know the whole object size. This does not disclose the exact object size or indicate that a
+  range fanned out.
+
+With `GRANT_REFUSAL_REASONS=on` (off when unset or set to anything else),
+child grant refusals set `stage` `grant`, `err` `<Reason>` and `code`
+`<detail>` on the request record. `Expired` reports whole seconds past expiry. `EdgeHeader`
+reports only allowlisted header labels joined by `+`, with unlisted
+matches collapsed to `other`. For the existing GET 403 points, use
+`blob4 = 's3'`, `double1 = 403`, and the `grant:` prefix in `blob6`:
+refused children never acquire the `sub` route label. The point carries
+only `grant:<Reason>`, not the log detail. The child's 403 and the
+parent's response and telemetry are unchanged.
+
+Production sets it in the `[vars]` table of `workers/s3-bridge/wrangler.toml`;
+a Dashboard-only variable does not survive the next CI deploy.
+
+A failed queue wake-up does not produce an `outbox` response stage. The
+write has already committed, and the dispatcher can resend from the
+outbox. The response and its count remain those of a successful write.
+
+For example, group public S3 GET 500s over the last hour by stage and
+size class (`velmora_requests_dev` for dev):
+
+```sql
+SELECT blob6 AS stage, blob7 AS size_class,
+       SUM(_sample_interval * double5) AS requests
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' HOUR
+  AND index1 = 'req' AND blob2 = 'GET' AND blob4 = 's3'
+  AND double1 = 500 AND blob6 != ''
+GROUP BY stage, size_class
+ORDER BY requests DESC
+```
+
+For short clusters, group public S3 PUT and HEAD 500s by UTC minute,
+method and stage:
+
+```sql
+SELECT toStartOfMinute(timestamp) AS minute, blob2 AS method,
+       blob6 AS stage, SUM(_sample_interval * double5) AS requests
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' HOUR
+  AND index1 = 'req' AND blob2 IN ('PUT', 'HEAD') AND blob4 = 's3'
+  AND double1 = 500 AND blob6 != ''
+GROUP BY minute, method, stage
+ORDER BY minute DESC, method, stage
+```
+
+The empty-stage filter omits older points. To include 503s (for example,
+byte-budget exhaustion), use `blob3 = '5xx'` instead of `double1 = 500`.
+To inspect failures inside admitted sub-requests, query `blob4 = 'sub'`
+separately; do not add these to public counts. The Worker reports
+one response point before streaming the body. Failures after that
+point, including later sub-range failures on the front request, do
+not change its HTTP status or that point.
+
+[ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
+
+### Customer-experience probe
+
+`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` (both land in a
+follow-up change to the one that adds the route) every half hour
+on a GitHub-hosted runner in the US East, in the protected `production`
+environment. Each run signs 30 GETs and 6 HEADs of one 28-byte object
+(`velmora-cx-probe/fixture.txt`) with a read-only key on the primary S3
+host: about 1,440 GETs a day, so about 144 ENAM points a day at
+`METRICS_SAMPLE = 10`. It only reads. It has no state, creates nothing,
+and has nothing to clean up.
+
+The Worker writes the route `probe` (`blob4`) for a verified request on the
+bucket `velmora-cx-probe` (`PROBE_BUCKET` in `crates/velmora-bridge/src/metrics.rs`).
+A request that fails authentication is never marked, and the bucket name
+is unique, so tenant traffic cannot take the route. Every verified
+method on that bucket is marked. The bucket holds the fixture and
+nothing else, and no member data. If the probe only partly runs in a
+window (fewer than 100 ENAM GET points a day), the verdict is
+`INCONCLUSIVE`; with no probe ENAM point at all in the window the
+readback falls back to tenant traffic.
+
+Set up once (operator, admin token on the primary host; the `ro` key is the
+only value stored, as the `production` environment secrets
+`VELMORA_CX_PROBE_KEY_ID` and `VELMORA_CX_PROBE_SECRET`):
+
+1. `PUT /velmora-cx-probe` with the bearer, then a short-lived `rw` key
+   (`POST /_admin/keys`, `{"buckets":["velmora-cx-probe"],"perm":"rw"}`).
+2. Put `fixture.txt` (the exact bytes `cx_probe.BODY`) with that key,
+   then revoke it (`DELETE /_admin/keys/<id>`).
+3. Make the `ro` key the same way and store it as the two secrets.
+
+To stop the probe, disable the workflow first, then revoke the `ro` key
+(a revoked key under a running workflow fails the job every half hour).
+To roll the whole probe back, also delete the object (with a short-lived
+`rw` key), then the bucket, and remove the two secrets.
+
+### CX readback
+
+`ops/cx_readback.py` reads the points above for closed UTC days and
+reports against the CX targets: warm GET p95 at most 60 ms from ENAM
+colos, non-503 5xx at most 0.01% and 503 at most 0.1%. It only runs
+read-only analytics queries: Analytics Engine SQL and one Workers
+Analytics query.
+
+```sh
+CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
+```
+
+- The internal probe (below) has its own route, `probe` in `blob4`, so
+  every figure on the `s3` route leaves it out. Its ENAM GET p95 becomes
+  the ENAM verdict once the window holds 100 ENAM GET points a day (fewer
+  is `INCONCLUSIVE`); with no probe point the verdict is from tenant
+  traffic as before. The probe's object is read again and again, so its
+  p95 is a warm p95. Its failures are listed in the report, and its 5xx
+  are not in the customer error rates. Its `req.error.v1` points carry
+  `blob10 = probe`.
+- Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
+  the Worker's time to hand over the response head, without the
+  client's round trip to the colo. ENAM is a fixed list of colo codes.
+  Points carry no S3 operation, so GET includes bucket listings.
+- Points carry no cache tier either. Warm GET p95 is a range. `cold`
+  points are counted over the window widened by six hours on both
+  sides, as a run is recorded when its read ends, so a day can be read
+  only from 06:00 UTC the next day. A GET whose cold read starts more
+  than six hours after its response head is not covered. Each cold run could sit behind a sampled
+  point, so it drops the heaviest point weight: from the slow end for
+  the low figure, from the fast end for the high one.
+  Only a high figure within the target passes, only a low figure above
+  it fails, and anything else is `INCONCLUSIVE`. A latency query that
+  hits the row cap gets `TRUNCATED`, not a verdict.
+- 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
+  latency points; the report gives the count.
+- Error rates leave refused fan-out children out of the denominator,
+  and divide by a lower bound of the sampled request count (three
+  standard deviations), never below the 5xx count.
+  Workers Analytics covers a 500 the JavaScript entry answers after a
+  Rust throw. The 5xx of all HTTP invocations (admin and
+  sub-requests included) are also divided by the public requests, and
+  each verdict uses the worse rate. If that query fails, no rate passes:
+  a rate within target is `INCONCLUSIVE`.
+- Analytics Engine error diagnostics use coarse tenant buckets. For
+  per-tenant averages, pass `--tenant-labels FILE`, a private JSON object
+  mapping short report aliases to managed tenant IDs. In addition to the
+  analytics credentials, set `VELMORA_CX_ADMIN_ORIGIN` to the HTTPS admin
+  origin and `VELMORA_CX_ADMIN_TOKEN` to the operator bearer inside the process.
+  The report contains aliases and totals. Days before metering coverage
+  or a tenant's first full day are excluded. The average divides recorded
+  bytes, including late arrivals, by all covered UTC seconds, including
+  idle days.
+- The tool uses `GET /_admin/usage/tenant-downloads?tenant=…&first=…&last=…`.
+  The range uses inclusive UTC day numbers since 1970-01-01 and allows up
+  to 90 closed days. The admin ingress restricts this route to the operator
+  bearer. It reads the established coverage date and the tenant's stored
+  byte counts using SQLite SELECTs. Billing cutoff publication stays in
+  the management usage handler.
+
+## Looking up a request by its ID
+
+Every S3 answer carries `x-amz-request-id` and `x-amz-id-2`, both set to the
+request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
+error repeats it in `<RequestId>` and `<HostId>`. A request through a service
+binding has no ray ID and gets an ID ending in `-local`. A client that quotes
+the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+
+The fetch handler writes one JSON record per answered request
+(`src/request_log.rs`, built by `ingress::record`):
+
+| Field                   | Value                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `msg`                   | `req`                                                                                  |
+| `requestId`             | the `x-amz-request-id` the client got                                                  |
+| `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
+| `op`                    | the S3 operation (`PutObject`, `CopyObject`, `ListObjectsV2`, `PreflightRequest`, `FanoutSubrange` for a sub-range read, `unrouted`, ...) |
+| `method`                | the HTTP method                                                                        |
+| `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
+| `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
+| `status`                | the HTTP status the client received                                                    |
+| `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
+| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
+| `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
+
+The record never holds an object key, a customer bucket name, the query (presigned
+credentials), a header or a body. To find the bucket of a record, hash the
+member's bucket name the same way and compare.
+
+`entry.mjs` answers a throw from the Rust Worker with an S3 `InternalError`
+that carries the same ID, and writes a record with `errorClass` `thrown`,
+`op` `unrouted` and `bucketHash` `null`.
+
+To look up an ID a member quotes:
+
+1. If the member quoted a `cf-ray` value, drop its three-letter data center
+   suffix (`-CDG`). Keep an ID ending in `-local` as it is.
+2. In the Cloudflare dashboard, open the `velmora-s3` Worker, then
+   **Observability** and **Events**. Workers Logs must be on for the Worker.
+3. Choose a time range that includes the request. Filter on `requestId` equals
+   the ID.
+4. The `req` record gives the operation, status, duration, bytes and error
+   class. Other lines from the same invocation (`cold read:`, budget lines)
+   share its ray ID.
+
+## Where a PutObject spends its time
+
+A signed PutObject (not a copy, and not a body above one extent) that
+carries the request header `x-kofra-timing: 1` is answered with a
+`Server-Timing` header of whole milliseconds. Any other value of the header
+asks for nothing. It is sent on success only, after the request was
+authenticated, and it holds durations and nothing else. The header need not
+be signed. The public entry point adds its own timing to successful
+responses even without this header.
+
+| Hop       | What it covers                                                                              |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `auth`    | the signature, the key, the bucket, its grant and the replay flag (one catalogue read)      |
+| `gate`    | the restore gate, and for a conditional PUT the check of its condition (a catalogue read)   |
+| `budget`  | the wait for room in the byte budget before the body is read                                |
+| `blob`    | reading the body, sealing it and storing it in `SAFETY` (the first R2 write)                |
+| `hold`    | a conditional PUT's hold on the key (a catalogue write); 0 for any other PUT                |
+| `floor`   | raising the key's floor in the catalogue (a catalogue write)                                |
+| `record`  | sealing and storing the generation's recovery record in `SAFETY` (the second R2 write)      |
+| `refused` | only after a refused commit: the transaction the key's newer id or condition refused        |
+| `retry`   | only after a refused commit: removing the record and minting the next id                    |
+| `commit`  | the catalogue transaction that publishes the generation                                     |
+| `scheduled` | scheduling the queue notification under `waitUntil` after the outbox commit                 |
+| `jobs`    | sending the notification inline when the host has no background runner                      |
+| `total`   | the handler, from the first hop to the answer; the edge and the network are outside it      |
+
+The Worker answers after the safety copy, recovery record and catalogue
+transaction are durable. `scheduled` measures only the handoff. A failed
+send clears the sent mark for the dispatcher, and a lost task is retried
+when the mark ages out.
+
+After a refused commit the attempt starts again at `hold`, so `hold`,
+`floor` and `record` appear once per attempt. A hop that does no I/O reads as
+0 ms: the runtime clock only moves at I/O. Subtract `total` from the client's
+wall time to see what the network and the edge cost.
 
 ## KEK
 
@@ -1418,8 +2994,9 @@ KEK.
 
 ## Naming a wasm frame
 
-The deployed wasm has no `name` section (bundle.sh drops it to stay
-under the size budget), so a panic's message is logged as before but
+The deployed wasm has no `name` section (bundle.sh drops it to keep the
+bundle small: about 800 KB, about 8 ms on a request served by a new
+isolate), so a panic's message is logged as before but
 its trace frames read `wasm-function[N]:0xOFF` instead of Rust function
 names. To name a frame:
 
@@ -1436,3 +3013,429 @@ names. To name a frame:
 After 90 days, rebuild at `<sha>` with the same toolchain
 (`bash bundle.sh`) and use `symbols/index_bg.unstripped.wasm`; a
 different rustc may number the functions differently.
+
+## Catalogue cutover to Postgres
+
+These are opt-in operator tools; they do not deploy a Worker or switch its
+backend. Stop writers and arm the D1 restore fence before taking a **full**
+export with `catalog-export.sh`. Keep its verified manifest and original SQL;
+the wrapper disables Wrangler disk logging and redacts upload/download URLs.
+Do not run raw `wrangler d1 export` to obtain this receipt. Keep the frozen D1.
+Never use a live export, a subset of tables, or a reverse PG-to-D1 copy to roll back. Run these host tools from a trusted checkout with Python 3.11+, psycopg 3.2+
+(`psycopg[binary]`), `sqlite3` with `-safe`, `psql`, and `zstd` for a compressed
+export. Keep the inputs, working files and output receipts in a private
+operator-owned directory (`umask 077`).
+
+1. Record the freeze start and the exact `restore_state` rows before and after
+   the D1 arm. Use `pg-cutover-disarm.py --f1 pre-arm.json --prepare-f1 f1.json`
+   to generate a new private receipt from the pre-arm data. The F1 JSON contains
+   `f1_started_at_ms` (integer), `d1_uuid`, `worker_name`, `f1_attempt_id`
+   (new random 32 lowercase hex digits),
+   `restore_state_before` (row object or `null`) and `restore_state_armed`
+   (row object). Each row object has `id`, `state`, `since_ms`, `started_at`,
+   `finished_at`, `reached_phase`, `reached_after`, and `reached_extent`.
+   The arm has `id=1`, `state="replaying"`, `since_ms=-1`, `started_at` equal
+   to the pre-arm value plus one (or 0 if no previous row), `reached_after`
+   equal to the attempt id, and null finish/phase/extent fields. Use
+   `pg-cutover-disarm.py --f1 f1.json --remote --database <D1-UUID>
+   --operation arm-f1 --confirm-fence`, and require one changed row before
+   draining. Replay ignores `reached_after` while `reached_phase` is null.
+2. While the D1 writers are still frozen, collect the independent source
+   witness. It checks indexed first/last keys and the table set; PK-less tables
+   use capped indexed rowid pages. It never counts or scans an unbounded D1
+   table. The load/copy and verify modes do not call D1. Use the manifest
+   returned by `catalog-export.sh` and its original SQL or verified, reassembled
+   `.zst` file. The export command removes its staging files. In a new private
+   working directory, retrieve the exact printed bucket and manifest key via
+   the exporter's configured R2 rclone remote. Stop on any missing part or
+   size/digest mismatch; do not run `catalog-import.sh` to retrieve the files.
+
+   ```sh
+   set -eu
+   umask 077
+   rclone copyto -- "$EXPORT_REMOTE:$EXPORT_BUCKET/$MANIFEST_KEY" export.manifest.json
+   jq -er '.parts[] | [.key, .bytes, .sha256] | @tsv' export.manifest.json > export.parts.tsv
+   : > export.sql.zst
+   while IFS="$(printf '\t')" read -r key bytes digest; do
+     rclone copyto --ignore-times -- "$EXPORT_REMOTE:$EXPORT_BUCKET/$key" export.part
+     test "$(wc -c < export.part)" -eq "$bytes"
+     printf '%s  export.part\n' "$digest" | sha256sum --check --status
+     cat export.part >> export.sql.zst
+   done < export.parts.tsv
+   test "$(wc -c < export.sql.zst)" -eq "$(jq -er .zst_bytes export.manifest.json)"
+   printf '%s  export.sql.zst\n' "$(jq -er .zst_sha256 export.manifest.json)" | sha256sum --check --status
+   ```
+
+   Keep the generated SQLite seal beside `frozen.sqlite`.
+
+   ```sh
+   python3 ops/pg-copy.py --capture-boundaries --f1 f1.json > boundaries.json
+   python3 ops/pg-copy.py --export export.sql.zst --sqlite frozen.sqlite --f1 f1.json \
+     --manifest export.manifest.json --source-boundaries boundaries.json > census.json
+   ```
+
+   The loader rejects wrong bytes or digest before opening SQLite, and checks
+   the independent D1 witness before publishing a local seal. The census
+   reports storage classes, held/releasing count and oldest `created_at`
+   (`s_held_ms`), extent count and timings. Do not coerce violations, ignore an
+   arm mismatch, or repair a source seal. A literal NUL also stops the run.
+3. Provision the destination roles and a fresh schema with `kofra_app` schema
+   `USAGE` revoked. Use the migrate role and the literal, mode-0600 libpq file
+   described in [the Postgres schema guide](../pg/README.md). The script runs
+   the pre schema in import mode, creates a persistent claim marker under the
+   catalogue write lock, then does FK-ordered binary COPY and applies the post
+   schema. Interrupted or invalid copies remain fenced. Do not clear a marker
+   to reuse the target; inspect the failure, then rebuild a fresh target.
+
+   ```sh
+   python3 ops/pg-copy.py --sqlite frozen.sqlite --f1 f1.json --pg-env pg.env \
+     --manifest export.manifest.json --source-boundaries boundaries.json --apply > copy.json
+   python3 ops/pg-verify.py --sqlite frozen.sqlite --f1 f1.json --pg-env pg.env \
+     --manifest export.manifest.json --source-boundaries boundaries.json --activate > verify.json
+   ```
+
+   The imported `outbox.seq` follows the **exported** SQLite rowid order,
+   `scan_cursors` omits `revive`, and imported `restore_state` is the recorded
+   pre-arm row. Verification checks counts and length-prefixed content on both
+   sides; PK tables use keyset chunks and logs give a chunk ordinal and range
+   fingerprints, never raw keys. PK-less tables use a multiset hash, including
+   duplicates. `pg-verify` without `--activate` is read-only. Explicit
+   activation follows successful content and schema checks and atomically drops
+   the marker and grants `USAGE`. Keep maintenance on through the PG read canary.
+4. Before starting the first deployment that admits writes on PG, persist the
+   F7 boundary in D1 with `pg-cutover-disarm.py --f1 f1.json --remote --database
+   <D1-UUID> --operation mark-f7 --confirm-fence`. Proceed only on one changed
+   row; keep the output receipt with the freeze records. The marker is never
+   cleared to attempt R0.
+
+### Rollback
+
+- **R0, only before F7 starts:** use `python3 ops/pg-cutover-disarm.py --f1
+  f1.json --remote --confirm-r0 --database <D1-UUID> --worker <name>` with the
+  scoped Cloudflare credentials in the process environment. Local tests use
+  `--local --database <name> --config <wrangler.toml> [--persist-to <dir>]`.
+  The remote tool refuses missing deployment history or any PG version since
+  F1 without `MAINTENANCE=restore`, then restores the previous row (or deletes
+  the initial arm) only if the exact attempt still matches and no durable F7
+  marker exists. A zero-change response distinguishes an already-restored row
+  from a different arm, but never authorizes a version rollback on its own.
+- **R1b, once F7 starts:** freeze and pause PG writers, apply
+  `pg-restore-arm.sql` with the migrate role and `ON_ERROR_STOP`, then drain.
+  This SQL takes the same catalogue lock and refuses an incomplete import. It
+  uses the public schema's fixed lock by default; tests set `search_path` and
+  `velmora.lock_key` for the isolated schema. For R1b, set the session's
+  `velmora.cutover_attempt` to the F1 attempt id before arming so the SQL also
+  stamps the frozen PG epoch for access reconciliation. Wait at least 15
+  minutes from that stamp before producing the access report, applying it, or
+  starting replay: an older Worker invocation may still commit a revocation.
+  Select D1 with maintenance still on and apply the durable access revocations
+  before replay. Use a report taken against that exact frozen PG epoch. Before any
+  revocation and before reopening, re-read the access delta in a fresh bounded
+  read-only PG snapshot and require it to match the report. A matching epoch
+  or WAL position alone does not prove access is unchanged. Compute the exact
+  replay start with `python3 ops/pg-cutover-disarm.py --f1 f1.json --r1b-census
+  census.json`. Pass the returned `since_ms` and `margin_ms` to `catalog-replay.sh`
+  (margin 0; the tool already subtracts ten minutes). If `held_missing_total`
+  is nonzero, replay again from zero. Keep maintenance on through clean replay
+  and read verification; do not reopen with unresolved damage or wrong-bucket
+  results. Restore the recorded queue/runner states after rollback and verify
+  their progress.
+
+Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integration
+cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
+and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
+an existing shared or production cluster.
+
+### Rolling back grouped queue notifications
+
+For a planned downgrade to a Worker that predates grouped wakes, deploy
+`POST_BATCH_SIZE = "1"` with the current Worker first. Let existing post
+and verify messages, including delayed wakes, drain before downgrading.
+An immediate rollback can leave grouped messages unreadable by the old
+consumer. The dispatcher will resend their durable outbox rows after the
+existing resend window.
+
+### Class C verification of grouped queue notifications
+
+Use a scheduled health observation whose collection started after the
+standard and copy canaries finished. A snapshot taken during either upload
+can show open rows with no completed jobs even though verification is
+progressing. Apply the existing Class C provider, dead-job and outbox progress
+checks to the post-canary observation. Keep the Worker error and queue checks
+over the full deploy window.
+
+After the Class C gate passes, upload a temporary five-part object using 8 MiB
+parts. Wait for all five extents to release, check the read-back checksum,
+then delete the object and verify teardown. Include the probe in the production
+health watch.
+
+## Tenant billing traffic
+
+The management plane serves `/usage` and `/usage/days` with `usage:read`.
+`TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
+managed tenant. It is set in bytes and does not impose a write-path limit.
+Billing plans and download allowances are owned by the caller. The
+`downloads` snapshot shows bytes recorded since the start of the current UTC
+calendar month.
+
+The Worker counts authenticated tenant S3 requests and successful object
+GET response chunks. A ranged response counts its emitted bytes. Fan-out
+counts at the client stream, including chunks accepted before an interrupted
+response, and excludes internal range requests. Each isolate batches counts
+by tenant and UTC day under `waitUntil`. Separate tenant instances in the
+existing SQLite Durable Object namespace hold the totals and deduplicate
+batch retries. The S3 response does not wait for a metering write.
+
+Closed days become final 30 seconds after midnight UTC to allow an in-flight
+batch to settle. An idle day is filled in at read time. The first cron tick
+or usage-days read persists the following UTC day as the start of covered
+production traffic. Days between a tenant's creation and that cutoff are
+under review. The tenant ledger uses the same clock for reads and writes
+and persists each new cutoff it reports. A distinct late batch marks its day under review and leaves the finalized
+total intact. The ledger retains the deduplicated late amounts in
+`traffic_day.late_downloaded_bytes` and `traffic_day.late_requests` for
+manual reconciliation. The daily upload and peak storage fields are reserved
+and return zero. Current storage still comes from the catalogue.
+
+A `tenant_usage_flush_failed` log means the Worker exhausted its retries
+and some usage could be missing. If metering is interrupted or the Worker is
+rolled back across this change, hold billing for the affected interval
+until it has been reconciled.
+
+## S3 release and preview staging
+
+When a production health check reports a Worker exception with HTTP 200
+or 206, check Workers Analytics for `scriptThrewException` by Worker
+version and UTC minute. A GET can send its status before the response
+body fails. Compare the failure signature before and after deployment,
+and compare the shipped-file digests and version settings with the
+rollback target before attributing the exception to the release.
+
+The preview staging script (`tools/staging_smoke.py`, run by
+`preview.yml`) uses the empty D1 database `velmora-release-stage`,
+the R2 buckets `velmora-release-stage-safety` and
+`velmora-release-stage-cache`, and the producer queues
+`velmora-release-stage-post` and `velmora-release-stage-verify`. Keep
+these dedicated to staging. The database is bound read-only in the Worker.
+The queues have no consumers. The Worker has no cron, production service
+bindings or Usenet credentials.
+
+Run compatibility checks that deliberately elicit a 5xx on an isolated
+staging Worker with synthetic data. This includes capability probes that
+expect `501 NotImplemented` for disabled bucket versioning, Object Lock,
+or unsupported checksum options. For signed probes, use a disposable
+staging catalogue and scoped test key.
+
+Use production smoke to verify supported operations and expected access
+controls. A deliberate 501 on the public endpoint counts against the
+customer error target even when it comes from a disposable test bucket.
+
+## Deferred part stamps
+
+`DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
+when an UploadPart above one extent raises the rollback stamp.
+
+- **Off (shipped):** each such part raises the stamp before its `200`.
+  A raise is one list and one put in `SAFETY`, so two Class A
+  operations per part. That is about $0.09/TB with 96 MiB parts and
+  $0.27/TB with 32 MiB parts.
+- **On:** the part answers without a raise. CompleteMultipartUpload
+  still raises before it writes the recovery record, so a published
+  object is covered as before. A part of one extent has never raised
+  one. It needs `GC_MODE = "off"` and `INTENT_SWEEP = "off"`, and the
+  Worker refuses to start otherwise. Either could delete slices before
+  a raise covers what named them: `GC_MODE` a replaced part, and the
+  sweep the slices of a part that a completion recorded just before a
+  restore.
+
+What changes is how much a restore can hide. No recovery record names a
+part, and a restore does not bring open uploads back (clients restart
+them). So a catalogue restored to a point inside an open upload has no
+row of the part, and the completion that names it fails with
+`InvalidPart`. The stamp finds a rollback only to a point before a
+later raise. The cron tick raises it every five minutes, as does every
+sliced PutObject and every completion of an upload that holds a sliced
+part. With fewer raises, a restore can also
+land after the last raise and hide other writes made since, such as a
+single-extent PutObject. The restore procedure therefore always ends
+with the replay from the recovery records, whatever the stamp says.
+Dropped part copies stay for 31 days (`GC_ORPHANS`), far past the next
+raise.
+
+To turn it on, add `DEFER_PART_STAMPS = "on"` to the production vars
+and deploy. To turn it off, remove it and deploy.
+
+**Once it has been on, `INTENT_SWEEP` stays off** until every
+`write_intents` row of a part from that time has been checked against
+the recovery records. A restore during a CompleteMultipartUpload can
+leave a record that names a deferred part's slices while the restored
+intent rows carry no generation id. The sweep's record check looks the
+record up by that id, so it would not see it and would delete the only
+copy of the slices. Rows with a record are kept, not swept: mark them
+`kept` before the switch goes on.
+
+## Recovery drill
+
+`ops/dr_drill.py` times a whole catalogue recovery end to end: a
+PlanetScale backup restored into a new branch, both Hyperdrive pools
+(`CATALOG_PG_W` and `CATALOG_PG_R`) pointed at that branch, writes
+fenced, the recovery records replayed, and every acknowledged write
+checked. It runs on an isolated drill Worker (`velmora-drill-<stamp>`)
+built from the **pre-merge** release modules: the CI artifact
+`s3-bridge-release-<attempt>` of the main push run before the change
+under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
+check its digest with `tools/release_digest.py`). The production Worker,
+its two Hyperdrive configs and the `main` branch are never changed, so
+a drill costs customers nothing and has no fail-back step.
+
+Every run keeps `state.json` in its private `--work` directory and
+records each branch, backup, Hyperdrive config, bucket, queue, Worker
+and credential file the moment it exists. The run deletes all of them
+at its end and reads back that each is gone; after an interrupted run,
+`dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
+job. Use `--keep` only while debugging, and tear down the same day.
+
+Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
+service token file, the production connection files of `kofra_app` and
+`kofra_migrate` (used only to log in once on the new branch with the
+inherited password and set a fresh one there: production passwords
+never change), the Cloudflare account and token in the environment, and
+for a production drill also `kofra_ro`'s file and the KEK escrow file.
+
+### Staging rehearsal
+
+```
+python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
+  --release <pre-merge release dir> --pg-app <file> --pg-migrate <file> \
+  --safety-bucket velmora-release-stage-safety \
+  --cache-bucket velmora-release-stage-cache
+```
+
+1. Restores the newest production backup into `drill-<stamp>-src`,
+   applies the migrations it lacks (the newest automatic backup is
+   often older than the last migration, and the Worker's writes fail
+   on a schema behind it) and empties it of every data row before
+   anything reads it (`DATA_TABLES`; `tools/test_dr_drill.py` fails
+   when a migration adds a table that is not classified). No member
+   data is read, written out or kept.
+2. Deploys the drill Worker on the staging buckets
+   (`--safety-bucket velmora-release-stage-safety --cache-bucket
+   velmora-release-stage-cache`; production bucket names are refused,
+   and the deploy token can bind a bucket but cannot create one), with
+   queues of its own without consumers, a fresh KEK and admin token, no
+   cron, production's placement, an unreachable Usenet provider and a
+   catalogue id of its own (`CATALOGUE_ID=drill-<stamp>`, also set in
+   the copy's `rollback_stamp` row), so its rollback stamps never mix
+   with production's. Writes N objects through S3.
+3. Backs the source branch up; the backup's start is the restore point.
+   Writes N more objects, overwrites one and deletes one. That is the
+   window a restore loses and the replay brings back.
+4. **t0:** fences (`MAINTENANCE = "restore"`, checked with a PUT that
+   must answer 503), restores the backup into `drill-<stamp>-rst`, sets
+   fresh credentials there, creates two Hyperdrive configs for it,
+   lists and applies pending migrations, runs `pg-restore-arm.sql`,
+   redeploys with both pools on the restored branch, checks the fence
+   again and replays from the restore point: the same calls, sums and
+   exit status as `catalog-replay.sh`, but the answers (which can name
+   buckets and objects) are reduced to counts in memory and never
+   written to a file. The
+   restored branch has the source branch's (rotated) passwords, so the
+   fresh ones are set with those. A replay whose only finding is
+   `held_missing` runs again from 0, as step 4 of the Restore asks;
+   any other damage, or exit status 3, fails the run. The replay's margin reaches back to
+   the run's start only: the staging SAFETY bucket keeps the sealed
+   records of earlier runs, which no key of this run opens.
+5. GETs every object: each acknowledged write must read back with its
+   SHA-256, the deleted one must answer 404 `NoSuchKey`. Any miss stops
+   the run with the fence on. Then lifts the fence and writes and reads
+   one more object. **t1.** The objects never post (no consumer), so
+   their only copies and their recovery records stay in the staging
+   SAFETY bucket, sealed under the run's KEK, which goes with the
+   Worker. The deploy token has no R2 API to delete them.
+
+RTO is t1 - t0. RPO is the number of acknowledged writes missing after
+the replay (it must be 0); the backup's age at the incident is reported
+next to it, as the window the replay had to close. Rehearsals with the pre-merge
+release of #415 (20 + 20 objects, one overwrite, one delete) measured
+RTO 175-204 s (three runs), of which the branch restore took 66-76 s and
+the replay 32-35 s, with 0 acknowledged writes lost.
+
+### Production drill
+
+Only on the lead's go, after any production deploy it depends on has
+settled. It needs `VELMORA_DRILL_PRODUCTION=yes`.
+
+```
+VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
+  --planetscale-env <file> --release <pre-merge release dir> \
+  --pg-app <file> --pg-migrate <file> --pg-ro <file> \
+  --kek-file <escrow file> --safety-bucket <production SAFETY bucket> \
+  --cache-bucket velmora-release-stage-cache
+```
+
+1. **t0:** the incident is declared. The newest successful automatic
+   backup of `main` (one with a backup policy; manual backups taken
+   for a release are skipped) is what a real recovery starts from; its start is
+   the restore point. The 50 newest generation ids are read from `main`
+   with `kofra_ro` (primary-key order, read only).
+2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
+   two Hyperdrive configs, counts how many of the 50 generations the
+   backup already holds, keys the copy to `CATALOGUE_ID=drill-<stamp>`
+   (production's cron raises its stamps under `main` every few minutes,
+   and a replay that sees a stamp raised after its start refuses to
+   end), deletes the copy's access keys and grants (it serves reads
+   under maintenance with the escrowed KEKs: without key rows no
+   production key opens it; the replay never needs one), applies the
+   migrations since the backup and runs `pg-restore-arm.sql`.
+3. Deploys the pre-merge drill Worker with both pools on the branch,
+   production's SAFETY bucket for the records and the escrowed KEK
+   versions, and `MAINTENANCE = "restore"` from its first deploy to
+   its deletion: it never writes there (the replay only reads records,
+   and every write answers 503, checked before and after the replay).
+4. Replays as the Restore's step 4 does (again from 0 on
+   `held_missing` only), checks `restore_state` is `complete`, counts
+   the 50 generations on the branch again (point lookups) and checks
+   the fence once more. **t1**, only when every one is there.
+
+RTO is t1 - t0. RPO is the number of those generations missing (it
+must be 0); the run also reports how many the backup held and how many
+came back through the replay. With no key rows on the copy, the one admin
+route served under maintenance that writes to SAFETY (`DELETE
+/_admin/keys/<id>`, which stores a revocation record) answers 404
+before it writes; the drill's admin token stays in the run directory
+and goes at teardown.
+
+The tool passes libpq only the connection fields it routes
+(`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
+and token, so a `PGSERVICE` or a Wrangler name override in the
+operator's shell cannot point it at production. Only counts leave the run:
+the replay's answers can name buckets and objects, so they are reduced
+to counts and list lengths in memory and never written.
+
+Cost: one PS-10 branch per restore for about an hour, two for a
+rehearsal (plus the probe below). The drill copy is temporary under the
+same rules as a release restore proof: fresh credentials, counts and
+ids only, deleted and read back the same day.
+
+### New branches answer on their own host
+
+A new branch (point-in-time or backup restore) can be served behind a
+different PlanetScale host than `main`. A connection file copied from
+production keeps `main`'s host, and that host's router answers
+`FATAL: branch <id> does not exist` to every login on the new branch,
+for as long as one cares to retry (the router does not learn it
+later). Point-in-time branches showed it first, so it read as a
+point-in-time defect; it is the host. The branch's host is the
+`access_host_url` of a role the API creates on that branch;
+`dr_drill.py` makes such a role, reads the host and drops the role
+before it routes anything there. `dr_drill.py probe` shows both sides
+(`--branch` for an existing drill branch, which the probe never
+deletes; without it the probe makes and deletes its own point-in-time
+branch): each role through production's host and through the branch's
+host, once a minute.
+
+Restored branches also carry PlanetScale's `production` flag, so the
+tool tells production apart by the name and id of the branch it is
+given, never by that flag. A recovery may still restore a backup
+rather than a point in time: the backup's start is the restore point
+and the replay brings the records forward from there.

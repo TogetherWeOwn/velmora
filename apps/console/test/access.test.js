@@ -68,7 +68,7 @@ test("alg other than RS256 is refused before any key work", async () => {
 test("unknown kid is refused and refreshes certs at most once a minute", async () => {
   let t = NOW;
   const v = verifier({ now: () => t });
-  await v(await issuer.token()); // warm
+  await v(await issuer.token());
   t += 61 * 1000;
   const before = issuer.certFetches;
   await denied(v(await issuer.token({}, { kid: "nope" })), "unknown-kid");
@@ -94,9 +94,6 @@ test("certs endpoint failure refuses", async () => {
   const v2 = verifier({ fetchCerts: async () => { throw new Error("net"); } });
   await denied(v2(await issuer.token()), "certs-unreachable");
 });
-
-// Through the Worker entry: every path answers 403 without a valid JWT,
-// and velmora is never called.
 
 async function workerStatus(token, path = "/api/buckets", extraEnv = {}) {
   const up = fakeUpstream(() => new Response("<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>"));
@@ -176,7 +173,7 @@ test("an abandoned (hung) certs fetch does not lock everyone out for a minute", 
     fetchCerts: (url) => (++calls === 1 ? new Promise(() => {}) : issuer.fetchCerts(url)),
   });
   await denied(v(await issuer.token()), "certs-timeout");
-  t += 7000; // past the in-flight bound, well inside a minute
+  t += 7000;
   const claims = await v(await issuer.token());
   assert.equal(claims.email, EMAIL);
   assert.equal(calls, 2);

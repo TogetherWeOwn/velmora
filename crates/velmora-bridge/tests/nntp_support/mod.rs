@@ -1,16 +1,9 @@
-//! Shared rig for the NNTP stage tests: the in-process fake server, a TCP
-//! connector that counts live sessions, and a small in-memory `Catalog`
-//! that models leases, article plans, verifications and provider permits.
-//!
-//! The in-memory catalogue exists so the stages are tested against the
-//! `Catalog` trait alone; the SQL catalogue has its own tests.
-
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use velmora::article::assemble_article;
@@ -27,35 +20,33 @@ use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
 pub const T0: UnixMs = UnixMs(1_800_000_000_000);
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub use velmora_bridge::LEASE_SECS;
 
 thread_local! {
-    /// What the job did, in the order it began: `connect`, `post`,
-    /// `plan` (the plan stored in the catalogue) and `acquire` (a slot
-    /// asked for). One log per test thread.
     static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
-    /// Every POST as it is sent: the provider and the Message-ID, with
-    /// angle brackets.
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
-    /// Asked before a POST is sent, with its provider and Message-ID: a
-    /// flag returned here holds the POST back until it is set.
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
+    static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
+type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
+type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
 
-/// The POSTs sent so far in this test: provider and `<Message-ID>`.
 pub fn post_starts() -> Vec<(String, String)> {
     POST_STARTS.with(|s| s.borrow().clone())
 }
 
-/// Runs `gate` before each POST of this test is sent; a flag it returns
-/// holds that POST back until the flag is set.
 pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'static) {
     BEFORE_POST.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
+    BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -69,7 +60,6 @@ pub fn note_event(event: &'static str) {
     EVENTS.with(|e| e.borrow_mut().push(event));
 }
 
-/// The events of this test so far.
 pub fn events() -> Vec<&'static str> {
     EVENTS.with(|e| e.borrow().clone())
 }
@@ -80,29 +70,22 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-// ---------------------------------------------------------------------------
-// Connector
-// ---------------------------------------------------------------------------
-
-/// Dials the provider's host and port in plaintext and counts sessions.
 #[derive(Default)]
 pub struct TcpConnector {
     live: Rc<Cell<u32>>,
     peak: Rc<Cell<u32>>,
     connects: Cell<u32>,
-    /// The provider of every session opened, in order.
     opened: RefCell<Vec<String>>,
-    /// The provider of every connect tried, in order.
     dialed: RefCell<Vec<String>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
 }
 
-/// Calls that take time on the test clock, and when each one started.
 struct Slow {
     clock: FixedClock,
     ms: i64,
     calls: Vec<(&'static str, UnixMs)>,
+    budget: Option<usize>,
 }
 
 fn begin(slow: &RefCell<Option<Slow>>, what: &'static str) {
@@ -113,49 +96,51 @@ fn begin(slow: &RefCell<Option<Slow>>, what: &'static str) {
 
 fn end(slow: &RefCell<Option<Slow>>) {
     if let Some(slow) = slow.borrow().as_ref() {
-        slow.clock.advance_ms(slow.ms);
+        if slow.budget.is_none_or(|n| slow.calls.len() <= n) {
+            slow.clock.advance_ms(slow.ms);
+        }
     }
 }
 
 impl TcpConnector {
-    /// From now on every connect, lookup, read and POST takes `ms` on
-    /// `clock`.
     pub fn slow(&self, clock: &FixedClock, ms: i64) {
         *self.slow.borrow_mut() = Some(Slow {
             clock: clock.clone(),
             ms,
             calls: Vec::new(),
+            budget: None,
         });
     }
-    /// The next POST to be answered does not return to the job until the
-    /// flag is set: the call stays in flight for as long as a test wants.
+    pub fn slow_for(&self, clock: &FixedClock, ms: i64, calls: usize) {
+        self.slow(clock, ms);
+        if let Some(slow) = self.slow.borrow_mut().as_mut() {
+            slow.budget = Some(calls);
+        }
+    }
     pub fn park_next_post(&self) -> Rc<Cell<bool>> {
         let release = Rc::new(Cell::new(false));
         *self.park.borrow_mut() = Some(Rc::clone(&release));
         release
     }
-    /// The slow calls so far: what, and the time each started.
     pub fn calls(&self) -> Vec<(&'static str, UnixMs)> {
         let slow = self.slow.borrow();
         slow.as_ref().map(|s| s.calls.clone()).unwrap_or_default()
     }
-    /// Most sessions ever open at once.
     pub fn peak(&self) -> u32 {
         self.peak.get()
+    }
+    pub fn reset_peak(&self) {
+        self.peak.set(self.live.get());
     }
     pub fn live(&self) -> u32 {
         self.live.get()
     }
-    /// Sessions opened so far.
     pub fn connects(&self) -> u32 {
         self.connects.get()
     }
-    /// Sessions opened so far on provider `id`.
     pub fn connects_to(&self, id: &str) -> usize {
         self.opened.borrow().iter().filter(|p| *p == id).count()
     }
-    /// Connects tried so far on provider `id`, counted before the dial:
-    /// those the provider refused too.
     pub fn dials_to(&self, id: &str) -> usize {
         self.dialed.borrow().iter().filter(|p| *p == id).count()
     }
@@ -200,25 +185,52 @@ impl CountedSession {
     fn client(&mut self) -> &mut NntpClient<NativeTlsTransport> {
         self.inner.as_mut().expect("session in use after quit")
     }
+
+    async fn wait_before_body(&self, message_id: &str) {
+        let wait = BEFORE_BODY.with(|g| {
+            g.borrow_mut()
+                .as_mut()
+                .and_then(|f| f(&self.provider, message_id))
+        });
+        if let Some(wait) = wait {
+            wait.await;
+        }
+    }
 }
 
 impl NntpSession for CountedSession {
     async fn post(&mut self, message_id: &str, article: &[u8]) -> Result<PostOutcome> {
+        self.post_observed(message_id, article, || {}).await
+    }
+
+    async fn post_observed(
+        &mut self,
+        message_id: &str,
+        article: &[u8],
+        written: impl FnOnce(),
+    ) -> Result<PostOutcome> {
         note_event("post");
         let id = bracketed(message_id);
         let hold =
             BEFORE_POST.with(|g| g.borrow_mut().as_mut().and_then(|f| f(&self.provider, &id)));
         if let Some(go) = hold {
+            let deadline = Instant::now() + WAIT_TIMEOUT;
             while !go.get() {
+                assert!(Instant::now() < deadline, "the held POST was never started");
                 tokio::task::yield_now().await;
             }
         }
         POST_STARTS.with(|s| s.borrow_mut().push((self.provider.clone(), id)));
         begin(&self.slow, "post");
-        let posted = NntpSession::post(self.client(), message_id, article).await;
+        let posted = NntpSession::post_observed(self.client(), message_id, article, written).await;
         let parked = self.park.borrow_mut().take();
         if let Some(release) = parked {
+            let deadline = Instant::now() + WAIT_TIMEOUT;
             while !release.get() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the parked POST was never released"
+                );
                 tokio::task::yield_now().await;
             }
         }
@@ -233,7 +245,21 @@ impl NntpSession for CountedSession {
     }
     async fn body(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<BodyOutcome> {
         begin(&self.slow, "body");
+        self.wait_before_body(message_id).await;
         let found = NntpSession::body(self.client(), message_id, out).await;
+        end(&self.slow);
+        found
+    }
+    async fn head_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
+        begin(&self.slow, "head");
+        let found = NntpSession::head_exists(self.client(), message_id).await;
+        end(&self.slow);
+        found
+    }
+    async fn body_exists(&mut self, message_id: &str) -> Result<Option<bool>> {
+        begin(&self.slow, "body");
+        self.wait_before_body(message_id).await;
+        let found = NntpSession::body_exists(self.client(), message_id).await;
         end(&self.slow);
         found
     }
@@ -249,7 +275,6 @@ impl NntpSession for CountedSession {
         how: Option<SizeCommand>,
     ) -> Result<Vec<SizeOutcome>> {
         note_event("ask_many");
-        // Counted as the calls they stand for.
         for _ in message_ids {
             begin(&self.slow, if how.is_some() { "size" } else { "stat" });
             end(&self.slow);
@@ -270,9 +295,6 @@ impl NntpConnector for TcpConnector {
         note_event("connect");
         self.dialed.borrow_mut().push(p.id.clone());
         if !p.proxies.is_empty() {
-            // This connector has no proxy to go through, and a provider
-            // with proxies is reached in no other way: what the Worker's
-            // connector answers when every proxy is down.
             return Err(BridgeError::Nntp(velmora::Error::Io(
                 velmora::socks5::proxy_failure(
                     std::io::ErrorKind::ConnectionRefused,
@@ -298,10 +320,6 @@ impl NntpConnector for TcpConnector {
     }
 }
 
-// ---------------------------------------------------------------------------
-// In-memory catalogue
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug)]
 pub struct OutboxRow {
     pub generation: GenerationId,
@@ -312,7 +330,6 @@ pub struct OutboxRow {
     pub lease_until: Option<UnixMs>,
     pub cursor: u32,
     pub last_error: Option<FailClass>,
-    /// When the row was last claimed (`outbox.updated_at` at a claim).
     pub claimed_at: UnixMs,
 }
 
@@ -320,51 +337,36 @@ pub struct Entry {
     pub job: JobExtent,
     pub outbox: OutboxRow,
     pub articles: Vec<ArticleRow>,
-    /// The packed form of the plan in `articles`, kept only for a plan
-    /// that was stored with a parity addendum: the addendum is read
-    /// beside it.
     pub packed: Option<Vec<u8>>,
-    /// The parity addendum of the plan, as it was stored.
     pub parity: Option<Vec<u8>>,
-    /// Per parity article that is marked posted, by `idx`: the provider.
     pub parity_posted: BTreeMap<u32, String>,
-    /// The `idx` of every parity article stamped as posted again.
     pub parity_reposted: Vec<u32>,
     pub verifications: Vec<VerificationRow>,
+    pub recorded_under: BTreeMap<(String, UnixMs), u64>,
 }
 
 #[derive(Clone, Default)]
 struct Slot {
     token: u64,
     until: i64,
-    /// The pool the slot was last taken under.
     pool: Option<String>,
-    /// Who took the slot last.
     holder: String,
-    /// Whether a background job took it.
     background: bool,
 }
 
-/// A provider's strikes, as `provider_health` keeps them.
 #[derive(Clone, Copy, Default)]
 struct Health {
     failures: u32,
     cooldowns: u32,
     until: i64,
     fault: Option<ProviderFault>,
-    /// The time of the last strike.
     at: i64,
 }
 
-/// A takeover injected at the catalogue write that marks one article
-/// index posted (alone or in a batch).
 #[derive(Clone, Copy, Debug)]
 pub enum Fault {
-    /// Another job takes the lease before the write: the write is fenced.
     StealLeaseBefore(u32),
-    /// Another job takes the lease right after the write.
     StealLeaseAfter(u32),
-    /// The permit slot is taken over right after the write.
     RevokePermitAfter(u32),
 }
 
@@ -373,52 +375,36 @@ pub struct MemCatalog {
     pub entries: RefCell<BTreeMap<ExtentId, Entry>>,
     slots: RefCell<BTreeMap<String, Vec<Slot>>>,
     health: RefCell<BTreeMap<String, Health>>,
-    /// The next `n` `mark_posted` calls fail before writing (a job that
-    /// dies between the POST and the catalogue write).
+    later_cooldown: RefCell<Option<(String, i64, i64)>>,
     pub fail_mark_posted: Cell<u32>,
-    /// The next `n` `mark_reposted_many` calls fail before writing.
     pub fail_mark_reposted: Cell<u32>,
     pub fault: Cell<Option<Fault>>,
-    /// `renew_all` calls so far (one per renewal tick of a post job).
     pub renewals: Cell<u32>,
-    /// The time of each `renew_all`.
     pub renewed_at: RefCell<Vec<UnixMs>>,
-    /// Permit renewals never come back.
     pub renew_hangs: Cell<bool>,
-    /// Every permit renewal takes this long on the clock.
     pub renew_takes: RefCell<Option<(FixedClock, i64)>>,
-    /// The time of each permit renewal that held.
     pub permit_renewed_at: RefCell<Vec<UnixMs>>,
-    /// The time of each lease renewal on its own (not in `renew_all`).
     pub lease_renewed_at: RefCell<Vec<UnixMs>>,
-    /// `mark_posted_many` calls so far.
     pub mark_batches: Cell<u32>,
-    /// Most permits ever held at once, per provider.
     pub permit_peak: RefCell<BTreeMap<String, u32>>,
-    /// Most holders ever live at once, per provider.
     pub holder_peak: RefCell<BTreeMap<String, u32>>,
-    /// Every slot handed out: the provider and the holder's name.
     pub granted: RefCell<Vec<(String, String)>>,
     pub permit_refusals: Cell<u32>,
-    /// Permits another holder gives back right after the next refusal.
     pub free_after_refusal: RefCell<Vec<Permit>>,
-    /// Each slot request waits for the runtime once before it is
-    /// answered, as a catalogue round trip does, so that requests made
-    /// together are seen in flight together (`acquire_peak`).
     pub acquire_takes_a_turn: Cell<bool>,
     acquire_in_flight: Cell<u32>,
-    /// Most slot requests ever in flight at once.
     pub acquire_peak: Cell<u32>,
-    /// The next `renew_all` takes this long on this clock.
+    pub slow_next_acquire: RefCell<Option<(FixedClock, i64)>>,
     pub slow_next_renewal: RefCell<Option<(FixedClock, i64)>>,
-    /// `provider_failed` calls so far (strikes reported).
     pub failures_reported: Cell<u32>,
-    /// The backbones read in full for a while, as `verify_escalations`.
+    loads: Cell<u32>,
+    acquires: Cell<u32>,
+    fail_asks: Cell<Option<(u32, bool)>>,
     pub escalations: RefCell<Vec<VerifyEscalation>>,
-    /// Extent, backbone and plan of each raise, as `verify_raises`.
     pub raises: RefCell<Vec<(ExtentId, String, u32)>>,
-    /// The next this many `escalate_verify` calls fail and store nothing.
     pub fail_escalations: Cell<u32>,
+    pub take_over_at_release: Cell<bool>,
+    pub releasing_at_release: Cell<bool>,
 }
 
 impl MemCatalog {
@@ -445,6 +431,7 @@ impl MemCatalog {
                 parity_posted: BTreeMap::new(),
                 parity_reposted: Vec::new(),
                 verifications: Vec::new(),
+                recorded_under: BTreeMap::new(),
             },
         );
     }
@@ -461,7 +448,18 @@ impl MemCatalog {
         self.entries.borrow()[extent].verifications.clone()
     }
 
-    /// Every held slot passes to someone else: its holder's permit is dead.
+    pub fn slot_asks(&self) -> (u32, u32) {
+        (self.loads.get(), self.acquires.get())
+    }
+
+    pub fn fail_slot_asks(&self, n: u32, acquire: bool) {
+        self.fail_asks.set(Some((n, acquire)));
+    }
+
+    pub fn cool_from(&self, id: &str, from: UnixMs, until: UnixMs) {
+        *self.later_cooldown.borrow_mut() = Some((id.to_string(), from.0, until.0));
+    }
+
     pub fn revoke_permits(&self) {
         for slot in self.slots.borrow_mut().values_mut().flatten() {
             slot.token += 1;
@@ -473,22 +471,17 @@ impl MemCatalog {
         f(self.entries.borrow_mut().get_mut(extent).expect("extent"));
     }
 
-    /// Every slot is taken away from its holder, as when it ran out and
-    /// was given to another job.
     pub fn drop_permits(&self) {
         for slot in self.slots.borrow_mut().values_mut().flatten() {
             slot.token += 1;
         }
     }
 
-    /// Another job takes the row over: every lease handed out before is
-    /// stale from here on.
     pub fn take_over(&self, extent: &ExtentId) {
         let mut entries = self.entries.borrow_mut();
         entries.get_mut(extent).expect("seeded").outbox.token += 1;
     }
 
-    /// Runs `f` on the entry only while the lease still holds.
     fn fenced<R>(&self, l: &Lease, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
         let mut entries = self.entries.borrow_mut();
         let e = entries.get_mut(&l.extent)?;
@@ -500,11 +493,6 @@ impl MemCatalog {
         Self::latest_rows(e, |_| true)
     }
 
-    /// As the SQL catalogue: per backbone, the latest full read, pass
-    /// or failure. `counts` only where it is a complete pass and no
-    /// later check of that backbone failed; a later `STAT` pass does not
-    /// hide it. Then the latest size check that found a wrong size, where
-    /// no full read came after it (never `counts`).
     fn body_checks(e: &Entry) -> Vec<BackboneStatus> {
         let deciding = |v: &VerificationRow| v.kind.is_full() || v.result != VerifyResult::Ok;
         let on_record = Self::latest_rows(e, deciding);
@@ -529,7 +517,7 @@ impl MemCatalog {
         rows
     }
 
-    /// The release guard, with the full check on record asked for or not.
+    #[allow(clippy::too_many_arguments)]
     fn release(
         &self,
         l: &Lease,
@@ -538,11 +526,27 @@ impl MemCatalog {
         evidence_json: &str,
         need_full: bool,
         light: bool,
-    ) -> Guard<()> {
+        whole: Option<UnixMs>,
+    ) -> Result<Guard<()>> {
+        let stage = match whole {
+            None => OutboxStage::Release,
+            Some(_) => OutboxStage::Verify,
+        };
+        if l.stage != stage || required == 0 {
+            return Err(BridgeError::Invalid(
+                "release under a lease of another stage",
+            ));
+        }
+        if self.take_over_at_release.take() {
+            self.take_over(&l.extent);
+        }
+        if self.releasing_at_release.take() {
+            let mut entries = self.entries.borrow_mut();
+            let e = entries.get_mut(&l.extent).expect("seeded");
+            e.job.extent.safety_state = SafetyState::Releasing;
+        }
         let raised = self.escalations.borrow().clone();
         let applied = self.fenced(l, |e| {
-            // As the SQL guard: under the light check, the escalations
-            // that had not ended when the extent was stored.
             let stored = e.job.extent.created_at;
             let escalated = |backbone: &str| {
                 light
@@ -551,17 +555,21 @@ impl MemCatalog {
                         .any(|r| r.backbone == backbone && r.until > stored)
             };
             let need_full = need_full || counting.iter().any(|name| escalated(name));
-            // As the SQL guard: only rows recorded under this claim.
-            let claimed = e.outbox.claimed_at;
+            let token = |s: &BackboneStatus| {
+                e.recorded_under
+                    .get(&(s.backbone.clone(), s.verified_at))
+                    .copied()
+            };
             let statuses = Self::statuses(e);
-            // A fresh pass is the full check only where a full read
-            // is on record, and counts for nothing where the last check
-            // of the bytes failed.
             let checks = Self::body_checks(e);
+            let total = e.job.extent.article_count;
+            let total = total.map(|data| data + e.job.parity_count.unwrap_or(0));
             let failed = |s: &BackboneStatus| {
                 checks.iter().any(|b| {
                     b.backbone == s.backbone
-                        && (b.result != VerifyResult::Ok || b.articles_ok != b.articles_total)
+                        && (b.result != VerifyResult::Ok
+                            || b.articles_ok != b.articles_total
+                            || Some(b.articles_total) != total)
                 })
             };
             let full = |s: &BackboneStatus| {
@@ -571,7 +579,7 @@ impl MemCatalog {
             };
             let passes = statuses
                 .iter()
-                .filter(|s| s.counts && s.verified_at >= claimed && !failed(s))
+                .filter(|s| s.counts && token(s) == Some(l.token) && !failed(s))
                 .filter(|s| !escalated(&s.backbone) || full(s))
                 .map(|s| match full(s) {
                     true => (s.backbone.as_str(), VerifyKind::Body),
@@ -580,18 +588,34 @@ impl MemCatalog {
             if !velmora_bridge::verify::release_rule(passes, counting, required, need_full) {
                 return false;
             }
-            e.job.extent.safety_state = SafetyState::Releasing;
+            let takes = matches!(
+                (whole, e.job.extent.safety_state),
+                (_, SafetyState::Held) | (None, SafetyState::Releasing)
+            );
+            if !takes {
+                return false;
+            }
             e.job.extent.release_evidence = Some(evidence_json.to_string());
+            match whole {
+                None => e.job.extent.safety_state = SafetyState::Releasing,
+                Some(now) => {
+                    e.job.extent.safety_state = SafetyState::Released;
+                    e.job.extent.released_at = Some(now);
+                    e.outbox.stage = OutboxStage::Done;
+                    e.outbox.lease_until = None;
+                    e.outbox.cursor = 0;
+                    e.outbox.last_error = None;
+                }
+            }
             true
         });
-        if applied == Some(true) {
+        Ok(if applied == Some(true) {
             Guard::Applied(())
         } else {
             Guard::Lost
-        }
+        })
     }
 
-    /// The latest row per backbone for the current plan among `rows`.
     fn latest_rows(e: &Entry, rows: impl Fn(&VerificationRow) -> bool) -> Vec<BackboneStatus> {
         let extent = &e.job.extent;
         let mut latest: BTreeMap<&str, &VerificationRow> = BTreeMap::new();
@@ -620,7 +644,10 @@ impl MemCatalog {
                 kind: v.kind,
                 counts: v.result == VerifyResult::Ok
                     && v.articles_ok == v.articles_total
-                    && Some(v.articles_total) == extent.article_count,
+                    && Some(v.articles_total)
+                        == extent
+                            .article_count
+                            .map(|data| data + e.job.parity_count.unwrap_or(0)),
             })
             .collect()
     }
@@ -631,6 +658,77 @@ fn unused<T>() -> Result<T> {
 }
 
 impl Catalog for MemCatalog {
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_create(
+        &self,
+        _recorded: &velmora_bridge::tenancy::TenantRecorded,
+    ) -> Result<Option<TenantCreate>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_get(&self, _id: &str) -> Result<Option<Tenant>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_by_external_ref(&self, _external_ref: &str) -> Result<Option<Tenant>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn buckets_by_owner(
+        &self,
+        _owner: &str,
+        _after_name: Option<&str>,
+        _limit: u32,
+    ) -> Result<Vec<Bucket>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_row_exists(&self, _sha256: &str) -> Result<bool> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, _sha256s: &[String]) -> Result<Vec<String>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, _ids: &[String]) -> Result<Vec<(String, String)>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_disable(
+        &self,
+        _recorded: &velmora_bridge::tenancy::DisableRecorded,
+    ) -> Result<()> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(
+        &self,
+        _scope: &velmora_bridge::idem::Scope,
+    ) -> Result<Option<velmora_bridge::idem::IdemRow>> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        _once: &velmora_bridge::idem::Once,
+        _effect: velmora_bridge::idem::Effect,
+    ) -> Result<velmora_bridge::idem::OnceOutcome> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        _once: &velmora_bridge::idem::Once,
+        _bucket: &Bucket,
+    ) -> Result<velmora_bridge::idem::OnceOutcome> {
+        unused()
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, _limit: u32) -> Result<u64> {
+        unused()
+    }
+
     async fn claim(
         &self,
         extent: &ExtentId,
@@ -684,7 +782,6 @@ impl Catalog for MemCatalog {
                 e.outbox.stage = to;
                 e.outbox.next_at = next_at;
                 e.outbox.lease_until = None;
-                // As the SQL catalogue: a new stage starts at its first step.
                 e.outbox.cursor = 0;
             })
             .is_some())
@@ -741,9 +838,6 @@ impl Catalog for MemCatalog {
         plan: &[u8],
         parity: Option<&[u8]>,
     ) -> Result<Option<velmora_bridge::plan::StoredPlan>> {
-        // This catalogue keeps every plan as rows. A plan with a parity
-        // addendum keeps its packed form too, and the addendum beside
-        // it: both are stored with the rows or not at all.
         let rows = velmora_bridge::plan::expand(&l.extent, cipher_size, plan, None, None)?;
         let count = match parity {
             Some(addendum) => {
@@ -830,24 +924,49 @@ impl Catalog for MemCatalog {
         Ok(written)
     }
 
-    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<bool> {
-        // One row per extent, backbone and instant, as in the real table.
+    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<VerifyRecord> {
         let stored = self.fenced(l, |e| {
             let taken =
                 |o: &VerificationRow| o.backbone == v.backbone && o.verified_at == v.verified_at;
-            if e.verifications.iter().any(taken) {
-                return false;
+            let stored = match e.verifications.iter_mut().find(|o| taken(o)) {
+                Some(old) => {
+                    let stays = old.result != VerifyResult::Ok
+                        || (old.kind.column() == "body"
+                            && v.kind.column() == "stat"
+                            && v.result == VerifyResult::Ok);
+                    if !stays {
+                        *old = v.clone();
+                    }
+                    !stays
+                }
+                None => {
+                    e.verifications.push(v.clone());
+                    true
+                }
+            };
+            if stored {
+                let at = (v.backbone.clone(), v.verified_at);
+                e.recorded_under.insert(at, l.token);
             }
-            e.verifications.push(v.clone());
-            if v.result == VerifyResult::Ok && v.kind.is_full() {
-                e.job.extent.last_verified_at = Some(v.verified_at);
+            let extent = &mut e.job.extent;
+            let total = extent.article_count;
+            let total = total.map(|data| data + e.job.parity_count.unwrap_or(0));
+            if v.result == VerifyResult::Ok
+                && v.kind.is_full()
+                && v.articles_ok == v.articles_total
+                && Some(v.articles_total) == total
+                && v.plan_rev == extent.plan_rev
+                && extent.last_verified_at.is_none_or(|at| at < v.verified_at)
+            {
+                extent.last_verified_at = Some(v.verified_at);
             }
-            true
+            stored
         });
-        match stored {
-            Some(false) => Err(BridgeError::Sql("duplicate verification row".into())),
-            other => Ok(other.is_some()),
-        }
+        Ok(match stored {
+            Some(true) => VerifyRecord::Stored,
+            Some(false) => VerifyRecord::Kept,
+            None => VerifyRecord::Fenced,
+        })
     }
 
     async fn backbone_status(&self, extent: &ExtentId) -> Result<Vec<BackboneStatus>> {
@@ -869,7 +988,7 @@ impl Catalog for MemCatalog {
         evidence_json: &str,
         _: UnixMs,
     ) -> Result<Guard<()>> {
-        Ok(self.release(l, required, counting, evidence_json, true, false))
+        self.release(l, required, counting, evidence_json, true, false, None)
     }
 
     async fn begin_release_light(
@@ -881,7 +1000,29 @@ impl Catalog for MemCatalog {
         _: UnixMs,
         need_full: bool,
     ) -> Result<Guard<()>> {
-        Ok(self.release(l, required, counting, evidence_json, need_full, true))
+        self.release(l, required, counting, evidence_json, need_full, true, None)
+    }
+
+    async fn release_at_verify(
+        &self,
+        l: &Lease,
+        required: u32,
+        counting: &[String],
+        evidence_json: &str,
+        now: UnixMs,
+        light: Option<bool>,
+    ) -> Result<Guard<()>> {
+        let need_full = light.unwrap_or(true);
+        let light = light.is_some();
+        self.release(
+            l,
+            required,
+            counting,
+            evidence_json,
+            need_full,
+            light,
+            Some(now),
+        )
     }
 
     async fn escalate_verify(&self, e: &VerifyEscalation, plan_rev: u32) -> Result<()> {
@@ -930,8 +1071,17 @@ impl Catalog for MemCatalog {
             .is_some())
     }
 
-    // The hot tier is tested on the SQL catalogue; here nothing is ever
-    // evictable.
+    async fn reopen_release(&self, l: &Lease, _: UnixMs) -> Result<bool> {
+        Ok(self
+            .fenced(l, |e| {
+                if e.job.extent.safety_state == SafetyState::Releasing {
+                    e.job.extent.safety_state = SafetyState::Held;
+                    e.job.extent.release_evidence = None;
+                }
+            })
+            .is_some())
+    }
+
     async fn usage_counters(&self) -> Result<velmora_bridge::types::UsageCounters> {
         unused()
     }
@@ -972,6 +1122,21 @@ impl Catalog for MemCatalog {
     async fn evictable_bytes(&self) -> Result<u64> {
         Ok(0)
     }
+    async fn hot_shape(&self) -> Result<velmora_bridge::HotShape> {
+        unused()
+    }
+    async fn hot_ghost(&self, _: &ExtentId, _: UnixMs) -> Result<()> {
+        unused()
+    }
+    async fn hot_counters_add(&self, _: u64) -> Result<()> {
+        unused()
+    }
+    async fn hot_ctl_load(&self, _: &[&str]) -> Result<Vec<Option<i64>>> {
+        unused()
+    }
+    async fn hot_ctl_store(&self, _: Option<UnixMs>, _: &[(&str, i64)]) -> Result<bool> {
+        unused()
+    }
     async fn evict_candidates(&self, _: u32) -> Result<Vec<EvictCandidate>> {
         Ok(Vec::new())
     }
@@ -986,6 +1151,9 @@ impl Catalog for MemCatalog {
     }
     async fn touch_read(&self, _: &ExtentId, now: UnixMs, _: i64, _: bool) -> Result<UnixMs> {
         Ok(now)
+    }
+    async fn last_read_at(&self, _: &ExtentId) -> Result<Option<UnixMs>> {
+        Ok(None)
     }
     async fn hot_check_due(&self, _: UnixMs, _: i64) -> Result<bool> {
         Ok(false)
@@ -1024,6 +1192,13 @@ impl Catalog for MemCatalog {
         now: UnixMs,
     ) -> Result<Option<Permit>> {
         note_event("acquire");
+        if let Some((clock, ms)) = self.slow_next_acquire.take() {
+            clock.advance_ms(ms);
+        }
+        self.acquires.set(self.acquires.get() + 1);
+        if matches!(self.fail_asks.get(), Some((n, true)) if self.loads.get() >= n) {
+            return Err(BridgeError::Sql("injected acquire_permit failure".into()));
+        }
         if self.acquire_takes_a_turn.get() {
             let in_flight = self.acquire_in_flight.get() + 1;
             self.acquire_in_flight.set(in_flight);
@@ -1033,8 +1208,6 @@ impl Catalog for MemCatalog {
             self.acquire_in_flight.set(self.acquire_in_flight.get() - 1);
         }
         if class == PermitClass::Drill {
-            // As in `sql::permits`: slots of their own, under another
-            // name, outside every count of the provider's.
             let mut all = self.slots.borrow_mut();
             let slots = all
                 .entry(p.drill_key())
@@ -1060,7 +1233,6 @@ impl Catalog for MemCatalog {
             PermitClass::Read | PermitClass::Drill => p.max_conns,
         };
         let mut all = self.slots.borrow_mut();
-        // Held slots of the whole pool count against its shared limit.
         let pool_full = match (&p.pool, p.pool_max_conns) {
             (Some(pool), Some(max)) => {
                 let held = all
@@ -1073,9 +1245,6 @@ impl Catalog for MemCatalog {
             _ => false,
         };
         let slots = all.get_mut(&p.id).expect("seeded");
-        // As in `sql::permits`: expired slots are freed first, a holder
-        // with a live slot adds no address, and background holders have
-        // a limit of their own.
         if p.max_ips.is_some() {
             for slot in slots.iter_mut().filter(|s| s.until < now.0) {
                 slot.until = 0;
@@ -1141,17 +1310,13 @@ impl Catalog for MemCatalog {
                 .set(self.fail_mark_reposted.get() - 1);
             return Err(BridgeError::Sql("injected mark_reposted failure".into()));
         }
-        // All or nothing, like the fenced SQL batch.
         let written = self.fenced(l, |e| {
             for idx in idxs {
-                // A parity article has no row: its `idx` is past them.
                 match e.articles.get_mut(*idx as usize) {
                     Some(a) => a.reposted_at = a.reposted_at.max(Some(now)),
                     None => e.parity_reposted.push(*idx),
                 }
             }
-            // Like the SQL: a packed plan has one stamp, on its extent, so
-            // a repost of any of its articles (parity too) stamps them all.
             if e.packed.is_some() && !idxs.is_empty() {
                 for a in &mut e.articles {
                     a.reposted_at = a.reposted_at.max(Some(now));
@@ -1182,9 +1347,6 @@ impl Catalog for MemCatalog {
             self.fault.set(None);
             self.edit(&l.extent, steal);
         }
-        // All or nothing, like the fenced SQL batch. A plan with a
-        // parity addendum is marked only as a whole, parity articles
-        // included, as a packed plan is in the real catalogue.
         let written = self.fenced(l, |e| {
             let whole = e.articles.len() + e.job.parity_count.unwrap_or(0) as usize;
             let listed: std::collections::BTreeSet<u32> = posted
@@ -1256,7 +1418,6 @@ impl Catalog for MemCatalog {
         }
         let mut slots = self.slots.borrow_mut();
         let slot = &mut slots.get_mut(&slot_key(p)).expect("seeded")[p.slot as usize];
-        // A freed or expired slot is not extended, as in `sql::permits`.
         if slot.token != p.token || slot.until < now.0 {
             return Ok(false);
         }
@@ -1264,7 +1425,6 @@ impl Catalog for MemCatalog {
         if let Some((clock, ms)) = self.renew_takes.borrow().as_ref() {
             clock.advance_ms(*ms);
         }
-        // By the class the slot was taken for, as in `sql::permits`.
         let class = match slot.background {
             true => PermitClass::Background,
             false => PermitClass::Read,
@@ -1282,7 +1442,6 @@ impl Catalog for MemCatalog {
         Ok(())
     }
 
-    // Not used by the post, verify, release or cold-read paths.
     async fn create_bucket(&self, _: &Bucket) -> Result<Guard<()>> {
         unused()
     }
@@ -1313,7 +1472,50 @@ impl Catalog for MemCatalog {
     async fn list_access_keys(&self, _: &str, _: u32) -> Result<Vec<AccessKeySummary>> {
         unused()
     }
-    async fn delete_access_keys(&self, _: &[String]) -> Result<u64> {
+    async fn delete_access_keys(&self, _: &[String], _: UnixMs) -> Result<u64> {
+        unused()
+    }
+    async fn access_key_owner(&self, _: &str) -> Result<Option<KeyOwnership>> {
+        unused()
+    }
+    async fn owner_change_seq(&self) -> Result<i64> {
+        unused()
+    }
+    async fn assign_owner(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: Option<u64>,
+    ) -> Result<Guard<()>> {
+        unused()
+    }
+    async fn owner_change_register(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: UnixMs,
+    ) -> Result<()> {
+        unused()
+    }
+    async fn owner_change_settle(
+        &self,
+        _: &reassign::OwnerChangeRecorded,
+        _: UnixMs,
+        _: Option<u64>,
+    ) -> Result<Option<bool>> {
+        unused()
+    }
+    async fn owner_change_logged(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
+        unused()
+    }
+    async fn owner_change_voids(&self, _: &str, _: u32) -> Result<Vec<(String, UnixMs)>> {
+        unused()
+    }
+    async fn owner_change_void_done(&self, _: &str) -> Result<()> {
+        unused()
+    }
+    async fn owner_change_forget(&self, _: &str, _: Option<u64>) -> Result<()> {
+        unused()
+    }
+    async fn replay_owner_change(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
         unused()
     }
     async fn live_object(
@@ -1446,6 +1648,15 @@ impl Catalog for MemCatalog {
     async fn upload_extents(&self, _: &UploadTarget<'_>, _: u32) -> Result<Vec<PartExtent>> {
         unused()
     }
+    async fn upload_extents_between(
+        &self,
+        _: &UploadTarget<'_>,
+        _: u16,
+        _: u16,
+        _: u32,
+    ) -> Result<Vec<PartExtent>> {
+        unused()
+    }
     async fn replay_probe(&self, _: &GenerationRow) -> Result<velmora_bridge::replay::ReplayProbe> {
         unused()
     }
@@ -1458,6 +1669,9 @@ impl Catalog for MemCatalog {
         unused()
     }
     async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
+        unused()
+    }
+    async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
         unused()
     }
     async fn restore_begin(
@@ -1490,6 +1704,9 @@ impl Catalog for MemCatalog {
         unused()
     }
     async fn restore_pending(&self) -> Result<bool> {
+        Ok(false)
+    }
+    async fn restore_import_incomplete(&self) -> Result<bool> {
         Ok(false)
     }
     async fn restore_progress(
@@ -1553,6 +1770,9 @@ impl Catalog for MemCatalog {
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         unused()
     }
+    async fn upload_status(&self, _: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
+        unused()
+    }
     async fn list_uploads(&self, _: &BucketId, _: &UploadListQuery) -> Result<Vec<OpenUpload>> {
         unused()
     }
@@ -1592,18 +1812,44 @@ impl Catalog for MemCatalog {
     ) -> Result<PublishOutcome> {
         unused()
     }
+    async fn complete_upload_parts(
+        &self,
+        _: &UploadTarget<'_>,
+        _: u64,
+        _: &[u8; 32],
+        _: &velmora_bridge::CompleteUploadParts,
+        _: Option<&velmora_bridge::Precondition>,
+        _: Recorded,
+    ) -> Result<PublishOutcome> {
+        unused()
+    }
     async fn abort_upload(&self, _: &UploadTarget<'_>, _: UnixMs) -> Result<Guard<()>> {
         unused()
     }
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
+        self.loads.set(self.loads.get() + 1);
+        if matches!(self.fail_asks.get(), Some((n, false)) if self.loads.get() >= n) {
+            return Err(BridgeError::Sql("injected provider_load failure".into()));
+        }
         let slots = self.slots.borrow();
         let health = self.health.borrow();
-        let ids: std::collections::BTreeSet<&String> = slots.keys().chain(health.keys()).collect();
+        let later = self.later_cooldown.borrow();
+        let ids: std::collections::BTreeSet<&String> = slots
+            .keys()
+            .chain(health.keys())
+            .chain(later.as_ref().map(|l| &l.0))
+            .collect();
         Ok(ids
             .into_iter()
             .map(|id| {
                 let s = slots.get(id).map(Vec::as_slice).unwrap_or_default();
-                let h = health.get(id).copied().unwrap_or_default();
+                let mut h = health.get(id).copied().unwrap_or_default();
+                if let Some((_, _, until)) = later
+                    .as_ref()
+                    .filter(|(p, from, _)| p == id.as_str() && *from <= now.0)
+                {
+                    h.until = *until;
+                }
                 ProviderLoad {
                     provider_id: id.clone(),
                     held: s.iter().filter(|s| s.until >= now.0).count() as u32,
@@ -1702,6 +1948,9 @@ impl Catalog for MemCatalog {
     async fn mark_sent(&self, _: &[ExtentId], _: UnixMs) -> Result<u64> {
         unused()
     }
+    async fn unmark_sent(&self, _: &[Job], _: UnixMs) -> Result<u64> {
+        Ok(0)
+    }
     async fn bury_exhausted(&self, _: u32, _: UnixMs) -> Result<u64> {
         unused()
     }
@@ -1714,6 +1963,9 @@ impl Catalog for MemCatalog {
     async fn guard_selftest(&self) -> Result<bool> {
         unused()
     }
+    async fn gc_enqueue_scrub_safety(&self, _: &ExtentId, _: UnixMs) -> Result<()> {
+        unused()
+    }
     async fn gc_due(&self, _: UnixMs, _: u32, _: bool) -> Result<Vec<GcRow>> {
         unused()
     }
@@ -1723,15 +1975,22 @@ impl Catalog for MemCatalog {
     async fn gc_done(&self, _: i64, _: UnixMs) -> Result<()> {
         unused()
     }
+    async fn gc_orphans_due(&self, _: UnixMs) -> Result<bool> {
+        unused()
+    }
+    async fn gc_orphans(&self, _: UnixMs, _: UnixMs, _: u32, _: u32) -> Result<Vec<GcRow>> {
+        unused()
+    }
+    async fn gc_orphan_claim(&self, _: &[GcRow], _: UnixMs, _: UnixMs) -> (Vec<bool>, Result<()>) {
+        (Vec::new(), unused())
+    }
+    async fn gc_orphan_done(&self, _: i64, _: UnixMs) -> Result<()> {
+        unused()
+    }
 }
-
-// ---------------------------------------------------------------------------
-// Rig
-// ---------------------------------------------------------------------------
 
 pub type TestBridge = Bridge<MemCatalog, MemBlobStore, TcpConnector, FakeJobs, TestKek, FixedClock>;
 
-/// One fake provider: its own server (its own spool) and backbone name.
 pub struct Spec {
     pub backbone: &'static str,
     pub post: bool,
@@ -1739,16 +1998,11 @@ pub struct Spec {
 }
 
 pub struct Rig {
-    /// One server per provider, in provider order (`p0`, `p1`, …).
     pub servers: Vec<TestNntpServer>,
     pub bridge: TestBridge,
-    /// The ports of the providers a test has unplugged, kept for as long
-    /// as the rig.
     pub dead_ports: Vec<DeadPort>,
 }
 
-/// A local port nothing listens on, for as long as this value lives.
-///
 /// The socket is bound and never listens: a connect to the port is refused
 /// at once, and the port stays taken, so no server or client of a test
 /// running at the same time can be given it. A listener that is bound and
@@ -1769,10 +2023,8 @@ impl DeadPort {
     }
 }
 
-/// A recognisable plaintext: any leak into an article is easy to find.
 pub const MARKER: &[u8] = b"PLAINTEXT-MARKER";
 
-/// A bucket name that cannot appear in an article by chance.
 pub const BUCKET_NAME: &str = "private-bucket-name";
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -1826,21 +2078,27 @@ pub async fn rig(specs: &[Spec]) -> Rig {
     let cfg = BridgeConfig {
         environment: Environment::Dev,
         s3_host: "s3.test".to_string(),
+        s3_hosts: Vec::new(),
         region: "auto".to_string(),
         max_extent_bytes: 16 * 1024 * 1024,
         max_put_bytes: 16 * 1024 * 1024,
+        max_object_bytes: velmora_bridge::config::MAX_OBJECT_BYTES_LIMIT,
         slice_bytes: 8 * 1024 * 1024,
+        multipart_slice_bytes: 8 * 1024 * 1024,
         max_object_extents: 10_000,
         intent_sweep: false,
+        gc_orphans: false,
+        defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
+        replay_read_ahead: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,
         safety_min_age_secs: 0,
+        release_at_verify: false,
         verify_delay_secs: 30,
         post_sockets: 4,
-        // One socket: the tests of the read path count connections and
-        // calls. A test of several sockets sets its own number.
+        post_batch_size: 1,
         cold_sockets: 1,
         propagation_grace_secs: 21_600,
         newsgroups: vec!["alt.binaries.test".to_string()],
@@ -1849,12 +2107,17 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         job_budget_bytes: 48 * 1024 * 1024,
         gc_mode: GcMode::Disposable,
         hot_cap_bytes: velmora_bridge::config::DEFAULT_HOT_CAP_BYTES,
+        hot_ctl: Default::default(),
         maintenance: Maintenance::Off,
         server_side_copy: true,
         get_fanout_bytes: None,
+        grant_refusal_reasons: false,
         catalogue_id: "main".to_string(),
         dev_trust_http: false,
         verify: Default::default(),
+        scrub: Default::default(),
+        eviction_paused: false,
+        cold_fill: velmora_bridge::config::ColdFill::Always,
         providers,
         admin_token: Secret::new("admin-token-fixture-admin-token-fixture".to_string()),
         admin_read_token: None,
@@ -1879,7 +2142,33 @@ pub async fn rig(specs: &[Spec]) -> Rig {
     }
 }
 
-/// A single provider that posts and reads, two connections.
+impl Rig {
+    pub fn with_timer(&mut self) {
+        let clock = self.bridge.clock.clone();
+        self.bridge.budget = ByteBudget::new(48 * 1024 * 1024).with_sleeper(Rc::new(move |ms| {
+            clock.advance_ms(i64::from(ms));
+            Box::pin(async {})
+        }));
+    }
+
+    pub async fn take_slots(&self, index: usize, at: UnixMs) -> Vec<Permit> {
+        let provider = &self.bridge.cfg.providers[index];
+        let class = PermitClass::Background;
+        let mut held = Vec::new();
+        while let Some(permit) = self
+            .bridge
+            .catalog
+            .acquire_permit(provider, class, "other", at)
+            .await
+            .unwrap()
+        {
+            held.push(permit);
+        }
+        assert!(!held.is_empty());
+        held
+    }
+}
+
 pub async fn simple_rig() -> Rig {
     rig(&[Spec {
         backbone: "bb0",
@@ -1889,9 +2178,6 @@ pub async fn simple_rig() -> Rig {
     .await
 }
 
-/// A well-formed article for `row` under its stored headers. With `flip`
-/// one payload bit is wrong: the yEnc checksum still matches, the planned
-/// SHA-256 does not.
 pub fn render(plan: &[ArticleRow], row: &ArticleRow, cipher: &[u8], flip: bool) -> Vec<u8> {
     let start = row.cipher_offset as usize;
     let mut payload = cipher[start..start + row.cipher_len as usize].to_vec();
@@ -1911,7 +2197,6 @@ pub fn render(plan: &[ArticleRow], row: &ArticleRow, cipher: &[u8], flip: bool) 
     assemble_article(&row.headers, &body).unwrap()
 }
 
-/// Two backbones: `p0` posts and reads, `p1` only reads.
 pub async fn two_backbone_rig() -> Rig {
     let mut rig = rig(&[
         Spec {
@@ -1930,7 +2215,6 @@ pub async fn two_backbone_rig() -> Rig {
     rig
 }
 
-/// Two providers on the same backbone: one copy, however many accounts.
 pub async fn shared_backbone_rig() -> Rig {
     let mut rig = rig(&[
         Spec {
@@ -1949,8 +2233,6 @@ pub async fn shared_backbone_rig() -> Rig {
     rig
 }
 
-/// A seeded extent: its ids and the sealed ciphertext held in the safety
-/// store.
 pub struct Seeded {
     pub extent: ExtentId,
     pub generation: GenerationId,
@@ -1962,8 +2244,6 @@ impl Rig {
         &self.servers[0]
     }
 
-    /// Seals `plain` as one media stream, stores it in the safety store and
-    /// adds the extent with an outbox row at the post stage.
     pub async fn seed(&self, n: u8, plain: &[u8]) -> Seeded {
         let key = FileKey::generate(&mut SystemRng).unwrap();
         let sealer = Sealer::random(&Profile::drive(), &key, &mut SystemRng).unwrap();
@@ -2050,15 +2330,12 @@ impl Rig {
         job.unwrap().expect("extent")
     }
 
-    /// Claims the post stage and runs it once.
     pub async fn run_post(&self, s: &Seeded) -> JobOutcome {
         let lease = self.claim(s, OutboxStage::Post).await;
         let job = self.job(s).await;
         self.bridge.post_stage(&lease, &job).await
     }
 
-    /// Claims the post stage and runs it; as soon as server `server`
-    /// holds `stored` articles, `then` runs in the middle of the job.
     pub async fn run_post_and(
         &self,
         s: &Seeded,
@@ -2068,8 +2345,6 @@ impl Rig {
     ) -> JobOutcome {
         let lease = self.claim(s, OutboxStage::Post).await;
         let job = self.job(s).await;
-        // A job that ends before `stored` articles are there is returned
-        // as it is: `then` does not run and nothing waits for ever.
         let done = Cell::new(false);
         let post = async {
             let outcome = self.bridge.post_stage(&lease, &job).await;
@@ -2077,8 +2352,6 @@ impl Rig {
             outcome
         };
         let mid = async {
-            // Bounded: a job that neither ends nor stores `stored`
-            // articles fails the test instead of hanging it.
             let started = std::time::Instant::now();
             while self.servers[server].posted_count().await < stored {
                 if done.get() {
@@ -2095,7 +2368,6 @@ impl Rig {
         tokio::join!(post, mid).0
     }
 
-    /// Claims `stage` and runs it once.
     pub async fn run(&self, s: &Seeded, stage: OutboxStage) -> JobOutcome {
         let lease = self.claim(s, stage).await;
         let job = self.job(s).await;
@@ -2107,7 +2379,6 @@ impl Rig {
         }
     }
 
-    /// Posts the extent and moves the clock to the start of verification.
     pub async fn post(&self, s: &Seeded) -> Vec<ArticleRow> {
         assert_eq!(self.run_post(s).await, JobOutcome::Ack);
         self.bridge
@@ -2117,10 +2388,6 @@ impl Rig {
         self.plan(s).await
     }
 
-    /// Plans the extent, plants a well-formed article with the wrong
-    /// payload under the planned message-id of article `idx`, then posts
-    /// the rest. The provider keeps the planted copy (the stage's own POST
-    /// of that id is answered as a duplicate).
     pub async fn post_with_planted_article(&self, s: &Seeded, idx: usize) -> Vec<ArticleRow> {
         self.server().set_posting_allowed(false).await;
         assert_ne!(self.run_post(s).await, JobOutcome::Ack);
@@ -2138,8 +2405,6 @@ impl Rig {
         self.post(s).await
     }
 
-    /// Copies every planned article from server `from` to server `to`
-    /// (what peering between backbones does).
     pub async fn propagate(&self, s: &Seeded, from: usize, to: usize) {
         let mut src = self.raw_client(from).await;
         let mut dst = self.raw_client(to).await;
@@ -2156,8 +2421,6 @@ impl Rig {
         self.bridge.catalog.articles(&s.extent).await.unwrap()
     }
 
-    /// A direct client on server `i`, outside the permit gate (a second
-    /// login, so it never competes for the provider's connection cap).
     pub async fn raw_client(&self, i: usize) -> NntpClient<NativeTlsTransport> {
         let addr = self.servers[i].addr();
         dial(&nntp_config(
@@ -2171,7 +2434,6 @@ impl Rig {
     }
 }
 
-/// The name a permit's slot is kept under, as in `sql::permits`.
 fn slot_key(p: &Permit) -> String {
     match p.class {
         PermitClass::Drill => format!("{}{}", p.provider, velmora_bridge::types::DRILL_KEY_SUFFIX),

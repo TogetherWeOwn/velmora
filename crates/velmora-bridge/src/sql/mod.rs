@@ -50,7 +50,6 @@ macro_rules! live_ref {
     };
 }
 
-/// True while a part of an open upload references the extent `$x`.
 macro_rules! part_ref {
     ($x:literal) => {
         concat!(
@@ -67,22 +66,59 @@ macro_rules! part_ref {
 }
 
 mod auth;
+mod cors;
 mod gc;
+mod gc_full;
 mod health;
 mod hot;
+mod hotctl;
+#[cfg(feature = "tenancy-catalogue")]
+mod idem;
 mod intents;
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) mod mgmt;
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) mod mgmt_keys;
+#[cfg(feature = "tenancy-catalogue")]
+mod mgmt_objects;
 mod objects;
 mod outbox;
 mod permits;
 mod publish;
+mod read;
+mod reassign;
 mod recovery;
 mod replay;
+mod scrub;
+#[cfg(feature = "tenancy-catalogue")]
+mod tenancy;
 mod uploads;
 pub mod usage;
+mod versioning;
 
 pub(crate) use health::LOGIN_REFUSED_COOLDOWN_MAX_MS;
-pub use hot::INDEX_ONLY as HOT_INDEX_ONLY;
+pub const HOT_EVICT_WINDOWS: [&str; 4] = [
+    hot::EVICT_WINDOW_SCRUB,
+    hot::EVICT_WINDOW_SCRUB_AFTER,
+    hot::EVICT_WINDOW_SCRUB_PG,
+    hot::EVICT_WINDOW_SCRUB_AFTER_PG,
+];
+pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
+    hot::INDEX_ONLY[0],
+    hot::INDEX_ONLY[1],
+    hot::INDEX_ONLY[2],
+    (hotctl::HOT_SHAPE, "extents_evictable"),
+];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
+#[doc(hidden)]
+pub const READ_LOOKUP_STATEMENTS: [&str; 4] = [
+    read::READ_LOOKUP,
+    read::READ_LOOKUP_PG,
+    read::READ_LOOKUP_VERSIONED,
+    read::READ_LOOKUP_VERSIONED_PG,
+];
+#[doc(hidden)]
+pub use reassign::statements_for_plan_check as reassign_statements;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -91,25 +127,28 @@ use crate::gate::PermitGate;
 use crate::plan::{PackReport, StoredPlan};
 use crate::ports::{
     Catalog, GrantPut, Guard, KeyHead, Lease, Permit, PermitClass, PublishOutcome, Sql, SqlValue,
-    UploadTarget,
+    UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
-use crate::types::Resend;
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
-    CommitGeneration, CompleteUpload, CopyGeneration, DueRow, EvictCandidate, ExtentId,
-    ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow, HotStats,
-    IntentFence, IntentStats, JobExtent, ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload,
-    OutboxStage, OutboxStats, PartExtent, Perm, Precondition, ProviderConfig, ProviderFault,
-    ProviderLoad, Result, SafetyState, UnixMs, UploadListQuery, UploadPartRow, UploadRow,
-    VerificationRow, VerifyEscalation, WriteId,
+    CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
+    ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow,
+    HotStats, IntentFence, IntentStats, JobExtent, ListEntry, ListPage, ListQuery, ObjectStatus,
+    OpenUpload, OutboxStage, OutboxStats, PartExtent, Perm, Precondition, ProviderConfig,
+    ProviderFault, ProviderLoad, Result, SafetyState, UnixMs, UploadListQuery, UploadPartRow,
+    UploadRow, VerificationRow, VerifyEscalation, WriteId,
 };
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{
+    ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
+    VersionStamp, VersioningStatus,
+};
+use crate::types::{R2Copies, Resend, UploadState};
 
-/// `meta` key the guard self-test writes inside its failing batch.
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
 /// Says that a publication batch failed its guard and wrote nothing.
@@ -119,48 +158,68 @@ const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 /// deletes it.
 pub(crate) struct GuardRefused(());
 
-/// Puts what the gates hold in place of what the slot rows say.
-fn overlay(load: &mut [ProviderLoad], held: &[crate::gate::GateLoad]) {
-    for l in load {
-        let g = held.iter().find(|g| g.provider == l.provider_id);
-        l.held = g.map_or(0, |g| g.held);
-        l.holders = g.map_or(0, |g| g.holders);
-        l.background_holders = g.map_or(0, |g| g.background_holders);
-        l.uses = g.map_or(0, |g| g.uses);
-    }
+#[doc(hidden)]
+pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
+    scrub::range_queries(dialect)
 }
 
-/// The catalogue over any [`Sql`] backend.
 pub struct SqlCatalog<S: Sql> {
     pub sql: S,
-    /// Hands out provider permits from memory instead of slot rows
-    /// while it is active ([`crate::gate`]).
     gate: Option<Rc<dyn PermitGate>>,
-    /// When this catalogue last ran the rollout step after an acquire
-    /// that found nothing.
     nudged: Cell<i64>,
+    cors_enabled: bool,
+    cors_cache: cors::Cache,
+    versioning_puts: bool,
 }
 
 impl<S: Sql> SqlCatalog<S> {
+    pub fn enable_bucket_cors(&mut self) -> Result<()> {
+        if !self.sql.supports_bucket_cors() {
+            return Err(BridgeError::Sql(
+                "bucket CORS requires PostgreSQL outside local tests".into(),
+            ));
+        }
+        self.cors_enabled = true;
+        Ok(())
+    }
+
+    /// Serve PutBucketVersioning (`BUCKET_VERSIONING=on`). Everything else
+    /// about versioning follows the catalogue's `bucket_versioning` rows
+    /// whether or not this is on: a Worker with it off still keeps the
+    /// versions of a bucket configured by another, so the first row can
+    /// only appear once a release that understands versioning serves.
+    pub fn enable_bucket_versioning(&mut self) -> Result<()> {
+        if !self.sql.supports_bucket_versioning() {
+            return Err(BridgeError::Sql(
+                "bucket versioning requires PostgreSQL outside local tests".into(),
+            ));
+        }
+        self.versioning_puts = true;
+        Ok(())
+    }
+
     pub fn new(sql: S) -> Self {
         SqlCatalog {
             sql,
             gate: None,
             nudged: Cell::new(0),
+            cors_enabled: false,
+            cors_cache: cors::Cache::default(),
+            versioning_puts: false,
         }
     }
 
-    /// The catalogue with a permit gate. Whether permits come from it
-    /// or from the slot rows is the gate's [`PermitGate::active`].
     pub fn with_gate(sql: S, gate: Rc<dyn PermitGate>) -> Self {
         SqlCatalog {
             sql,
             gate: Some(gate),
             nudged: Cell::new(0),
+            cors_enabled: false,
+            cors_cache: cors::Cache::default(),
+            versioning_puts: false,
         }
     }
 
-    /// The gate, while permits come from it.
     fn active_gate(&self) -> Option<&dyn PermitGate> {
         self.gate.as_deref().filter(|g| g.active())
     }
@@ -176,9 +235,161 @@ impl<S: Sql> SqlCatalog<S> {
 }
 
 impl<S: Sql> Catalog for SqlCatalog<S> {
-    // admin + auth
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        self.sql.with_read_connection(work).await
+    }
+
+    fn multipart_sha256_enabled(&self) -> bool {
+        self.sql.supports_multipart_sha256()
+    }
+
+    fn bucket_versioning_enabled(&self) -> bool {
+        self.sql.supports_bucket_versioning()
+    }
+    fn bucket_versioning_puts(&self) -> bool {
+        self.versioning_puts && self.sql.supports_bucket_versioning()
+    }
+    async fn bucket_versioning(&self, bucket: &BucketId) -> Result<Option<VersioningStatus>> {
+        versioning::status(self, bucket).await
+    }
+    async fn set_bucket_versioning(
+        &self,
+        bucket: &Bucket,
+        status: VersioningStatus,
+        now: UnixMs,
+    ) -> Result<Guard<()>> {
+        versioning::set_status(self, bucket, status, now).await
+    }
+    async fn object_head(&self, bucket: &BucketId, key: &str) -> Result<ObjectHead> {
+        versioning::object_head(self, bucket, key).await
+    }
+    async fn object_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+    ) -> Result<Option<ObjectVersion>> {
+        versioning::object_version(self, bucket, key, v).await
+    }
+    async fn generation_stamp(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+    ) -> Result<VersionStamp> {
+        versioning::generation_stamp(self, bucket, generation).await
+    }
+    async fn put_delete_marker(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        marker: &GenerationId,
+        now: UnixMs,
+    ) -> Result<Guard<VersionStamp>> {
+        versioning::put_marker(self, bucket, key, marker, now).await
+    }
+    async fn delete_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+        now: UnixMs,
+    ) -> Result<Guard<VersionDeleted>> {
+        versioning::delete_version(self, bucket, key, v, now).await
+    }
+    async fn list_versions(
+        &self,
+        bucket: &BucketId,
+        q: &VersionQuery,
+    ) -> Result<Vec<ListedVersion>> {
+        versioning::list_versions(self, bucket, q).await
+    }
+
+    fn is_frozen(&self) -> bool {
+        self.sql.is_frozen()
+    }
+
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_create(
+        &self,
+        recorded: &crate::tenancy::TenantRecorded,
+    ) -> Result<Option<crate::types::TenantCreate>> {
+        tenancy::tenant_create(self, recorded).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>> {
+        tenancy::tenant_get(self, id).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn smoke_tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>> {
+        tenancy::smoke_tenant_get(self, id).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_by_external_ref(
+        &self,
+        external_ref: &str,
+    ) -> Result<Option<crate::types::Tenant>> {
+        tenancy::tenant_by_external_ref(self, external_ref).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn buckets_by_owner(
+        &self,
+        owner: &str,
+        after_name: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Bucket>> {
+        tenancy::buckets_by_owner(self, owner, after_name, limit).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_row_exists(&self, sha256: &str) -> Result<bool> {
+        tenancy::mgmt_token_row_exists(self, sha256).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, sha256s: &[String]) -> Result<Vec<String>> {
+        tenancy::mgmt_token_rows_present(self, sha256s).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
+        tenancy::tenants_present(self, ids).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()> {
+        tenancy::mgmt_token_disable(self, recorded).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(&self, scope: &crate::idem::Scope) -> Result<Option<crate::idem::IdemRow>> {
+        idem::idem_find(self, scope).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        once: &crate::idem::Once,
+        effect: crate::idem::Effect,
+    ) -> Result<crate::idem::OnceOutcome> {
+        idem::create_once(self, once, effect).await
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        once: &crate::idem::Once,
+        bucket: &Bucket,
+    ) -> Result<crate::idem::OnceOutcome> {
+        let result = idem::create_once(self, once, idem::bucket_effect(self, bucket)).await;
+        if self.cors_enabled {
+            self.cors_cache.invalidate(&bucket.name);
+        }
+        result
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, limit: u32) -> Result<u64> {
+        idem::idem_sweep(self, limit).await
+    }
+
     async fn create_bucket(&self, b: &Bucket) -> Result<Guard<()>> {
-        auth::create_bucket(self, b).await
+        let result = auth::create_bucket(self, b).await;
+        if self.cors_enabled {
+            self.cors_cache.invalidate(&b.name);
+        }
+        result
     }
     async fn create_access_key(&self, k: &AccessKeyRow) -> Result<()> {
         auth::create_access_key(self, k).await
@@ -198,7 +409,34 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         auth::bucket_in_use(self, bucket).await
     }
     async fn delete_bucket(&self, bucket: &Bucket) -> Result<Guard<()>> {
-        auth::delete_bucket(self, bucket).await
+        let result = auth::delete_bucket(self, bucket).await;
+        if self.cors_enabled {
+            self.cors_cache.invalidate(&bucket.name);
+        }
+        result
+    }
+    fn bucket_cors_enabled(&self) -> bool {
+        self.cors_enabled
+    }
+    async fn bucket_cors(&self, id: &BucketId) -> Result<Option<String>> {
+        cors::document(self, id.as_str()).await
+    }
+    async fn cached_bucket_cors(
+        &self,
+        name: &str,
+        now: UnixMs,
+    ) -> Result<Option<Rc<velmora_s3_proto::mutation::CorsConfiguration>>> {
+        cors::cached(self, name, now).await
+    }
+    async fn set_bucket_cors(
+        &self,
+        bucket: &Bucket,
+        doc_and_rules: Option<(&str, usize)>,
+        now: UnixMs,
+    ) -> Result<Guard<()>> {
+        let result = cors::set(self, bucket, doc_and_rules, now).await;
+        self.cors_cache.invalidate(&bucket.name);
+        result
     }
     async fn bucket_by_name(&self, name: &str) -> Result<Option<Bucket>> {
         auth::bucket_by_name(self, name).await
@@ -212,17 +450,93 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn grant(&self, akid: &str, bucket: &BucketId) -> Result<Option<Perm>> {
         auth::grant(self, akid, bucket).await
     }
+    async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
+        auth::authority(self, akid, bucket).await
+    }
+    async fn write_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+    ) -> Result<(crate::ports::Authority, bool)> {
+        auth::write_authority(self, akid, bucket).await
+    }
+    async fn read_lookup(
+        &self,
+        akid: &str,
+        bucket: &str,
+        q: &crate::ports::ReadQuery<'_>,
+    ) -> Result<crate::ports::ReadLookup> {
+        read::read_lookup(self, akid, bucket, q).await
+    }
+    async fn pinned_read(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<(Bucket, GenerationRow, Vec<crate::ports::ReadExtent>)>> {
+        read::pinned_read(self, bucket, generation, start, end).await
+    }
     async fn access_key_exists(&self, akid: &str) -> Result<bool> {
         auth::access_key_exists(self, akid).await
     }
     async fn list_access_keys(&self, after: &str, limit: u32) -> Result<Vec<AccessKeySummary>> {
         auth::list_access_keys(self, after, limit).await
     }
-    async fn delete_access_keys(&self, akids: &[String]) -> Result<u64> {
-        auth::delete_access_keys(self, akids).await
+    async fn delete_access_keys(&self, akids: &[String], now: UnixMs) -> Result<u64> {
+        auth::delete_access_keys(self, akids, now).await
     }
 
-    // objects
+    async fn access_key_owner(&self, akid: &str) -> Result<Option<crate::ports::KeyOwnership>> {
+        reassign::access_key_owner(self, akid).await
+    }
+    async fn owner_change_seq(&self) -> Result<i64> {
+        reassign::owner_change_seq(self).await
+    }
+    async fn assign_owner(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        stamp: Option<u64>,
+    ) -> Result<Guard<()>> {
+        reassign::assign_owner(self, change, stamp).await
+    }
+    async fn owner_change_register(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+    ) -> Result<()> {
+        reassign::owner_change_register(self, change, now).await
+    }
+    async fn owner_change_settle(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<Option<bool>> {
+        reassign::owner_change_settle(self, change, now, stamp).await
+    }
+    async fn owner_change_logged(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
+        reassign::owner_change_logged(self, change).await
+    }
+    async fn owner_change_voids(&self, after: &str, limit: u32) -> Result<Vec<(String, UnixMs)>> {
+        reassign::owner_change_voids(self, after, limit).await
+    }
+    async fn owner_change_void_done(&self, name: &str) -> Result<()> {
+        reassign::owner_change_void_done(self, name).await
+    }
+    async fn owner_change_forget(&self, name: &str, stamp: Option<u64>) -> Result<()> {
+        reassign::owner_change_forget(self, name, stamp).await
+    }
+    async fn replay_owner_change(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
+        reassign::replay_owner_change(self, change).await
+    }
+
     async fn live_object(
         &self,
         bucket: &BucketId,
@@ -246,7 +560,20 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         start: u64,
         end: u64,
     ) -> Result<Vec<ExtentRow>> {
-        objects::extents_in(self, generation, start, end).await
+        let placed = objects::extents_in(self, generation, start, end).await?;
+        Ok(placed.into_iter().map(|(extent, _)| extent).collect())
+    }
+    async fn extents_to_serve(
+        &self,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+        let placed = objects::extents_in(self, generation, start, end).await?;
+        Ok(placed
+            .into_iter()
+            .map(|(extent, copies)| (extent, Some(copies)))
+            .collect())
     }
     async fn commit_generation(
         &self,
@@ -254,7 +581,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        objects::commit_generation(self, c, None, condition, record).await
+        objects::commit_generation(self, c, None, condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
     }
     async fn commit_sliced(
         &self,
@@ -263,6 +592,25 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
+        objects::commit_generation(self, c, Some(write), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn commit_generation_stamped(
+        &self,
+        c: &CommitGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        objects::commit_generation(self, c, None, condition, record).await
+    }
+    async fn commit_sliced_stamped(
+        &self,
+        c: &CommitGeneration,
+        write: &WriteId,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
         objects::commit_generation(self, c, Some(write), condition, record).await
     }
     async fn open_intents(
@@ -345,7 +693,18 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        objects::copy_generation(self, c, condition, record).await
+        objects::copy_generation(self, c, condition, record, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn copy_generation_stamped(
+        &self,
+        c: &CopyGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+        source_version: bool,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        objects::copy_generation(self, c, condition, record, source_version).await
     }
     async fn delete_object_before(
         &self,
@@ -395,6 +754,11 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         objects::raise_floor(self, bucket, key, id, false).await?;
         objects::settle_floor(self, bucket, key, id).await?;
+        // On a bucket with versioning configured (a restored branch) the
+        // tombstone is the delete marker it was written for.
+        if versioning::status(self, bucket).await?.is_some() {
+            return versioning::replay_marker(self, bucket, key, id, now).await;
+        }
         recovery::delete_object_before(self, bucket, key, id, None, now, false).await
     }
     async fn list(&self, bucket: &BucketId, q: &ListQuery) -> Result<ListPage> {
@@ -415,7 +779,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         objects::set_safety_state(self, extent, from, to).await
     }
 
-    // uploads
     async fn create_upload(&self, u: &UploadRow) -> Result<()> {
         uploads::create_upload(self, u).await
     }
@@ -424,6 +787,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         t: &UploadTarget<'_>,
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
+    }
+    async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
+        uploads::upload_status(self, t).await
     }
     async fn list_uploads(
         &self,
@@ -460,10 +826,56 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome> {
-        uploads::complete_upload(self, t, revision, digest, c, condition, record).await
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    async fn complete_upload_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUpload,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+    }
+    async fn complete_upload_parts_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+    }
+    async fn complete_upload_parts(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<PublishOutcome> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record)
+            .await
+            .map(|(outcome, _)| outcome)
     }
     async fn upload_extents(&self, t: &UploadTarget<'_>, limit: u32) -> Result<Vec<PartExtent>> {
-        recovery::upload_extents(self, t, limit).await
+        recovery::upload_extents(self, t, limit, None).await
+    }
+    async fn upload_extents_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtent>> {
+        recovery::upload_extents(self, t, limit, Some((first, last))).await
     }
     async fn upload_extents_held(
         &self,
@@ -476,7 +888,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         uploads::abort_upload(self, t, now).await
     }
 
-    // outbox
     async fn claim(
         &self,
         extent: &ExtentId,
@@ -566,12 +977,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         permits: &[Permit],
         now: UnixMs,
     ) -> Result<(bool, Vec<bool>)> {
-        // A job's permits, never a drill's: those are renewed one by
-        // one as slot rows (`renew_permit`), and a gate knows none.
         debug_assert!(permits.iter().all(|p| p.class != PermitClass::Drill));
         match self.active_gate() {
-            // The lease stays a fenced row; the permits are renewed at
-            // their gate in the same round.
             Some(gate) => {
                 let (lease, held) =
                     futures_util::future::join(outbox::renew(self, l, now), gate.renew(permits))
@@ -581,7 +988,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             None => outbox::renew_all(self, l, permits, now).await,
         }
     }
-    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<bool> {
+    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<VerifyRecord> {
         outbox::record_verification(self, l, v).await
     }
     async fn backbone_status(&self, extent: &ExtentId) -> Result<Vec<BackboneStatus>> {
@@ -598,7 +1005,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         evidence_json: &str,
         now: UnixMs,
     ) -> Result<Guard<()>> {
-        outbox::begin_release(self, l, required, counting, evidence_json, now, None).await
+        outbox::begin_release(self, l, required, counting, evidence_json, now, None, false).await
     }
     async fn begin_release_light(
         &self,
@@ -617,8 +1024,20 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             evidence_json,
             now,
             Some(need_full),
+            false,
         )
         .await
+    }
+    async fn release_at_verify(
+        &self,
+        l: &Lease,
+        required: u32,
+        counting: &[String],
+        evidence_json: &str,
+        now: UnixMs,
+        light: Option<bool>,
+    ) -> Result<Guard<()>> {
+        outbox::begin_release(self, l, required, counting, evidence_json, now, light, true).await
     }
     async fn escalate_verify(&self, e: &VerifyEscalation, plan_rev: u32) -> Result<()> {
         outbox::escalate_verify(self, e, plan_rev).await
@@ -637,11 +1056,17 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn finish_release(&self, l: &Lease, now: UnixMs) -> Result<bool> {
         outbox::finish_release(self, l, now).await
     }
+    async fn reopen_release(&self, l: &Lease, now: UnixMs) -> Result<bool> {
+        outbox::reopen_release(self, l, now).await
+    }
     async fn due(&self, now: UnixMs, resend: Resend, limit: u32) -> Result<Vec<DueRow>> {
         outbox::due(self, now, resend, limit).await
     }
     async fn mark_sent(&self, extents: &[ExtentId], now: UnixMs) -> Result<u64> {
         outbox::mark_sent(self, extents, now).await
+    }
+    async fn unmark_sent(&self, jobs: &[crate::types::Job], mark: UnixMs) -> Result<u64> {
+        outbox::unmark_sent(self, jobs, mark).await
     }
     async fn bury_exhausted(&self, max_attempts: u32, now: UnixMs) -> Result<u64> {
         outbox::bury_exhausted(self, max_attempts, now).await
@@ -653,15 +1078,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::outbox_stats(self).await
     }
 
-    /// Writes a marker, then fires the guard, in one batch. Rolled back
-    /// means: the batch reported `GuardFailed` and the marker is absent.
     async fn guard_selftest(&self) -> Result<bool> {
         let key = || vec![SqlValue::Text(GUARD_SELFTEST_KEY.to_string())];
         let outcome = self
             .sql
             .batch(vec![
-                ("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, 1)", key()),
-                ("INSERT INTO tx_guard(ok) SELECT 0", vec![]),
+                (
+                    self.sql.dialect().pick(SELFTEST_MARKER, SELFTEST_MARKER_PG),
+                    key(),
+                ),
+                (SELFTEST_FAIL, vec![]),
             ])
             .await;
         let guard_fired = match outcome {
@@ -669,20 +1095,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             Ok(_) => false,
             Err(e) => return Err(e),
         };
-        let marker = self
-            .sql
-            .query("SELECT 1 FROM meta WHERE k = ?1", &key())
-            .await?;
+        let marker = self.sql.query(SELFTEST_READ, &key()).await?;
         if !marker.is_empty() {
-            // Atomicity is broken; leave no residue for the next run.
-            self.sql
-                .exec("DELETE FROM meta WHERE k = ?1", &key())
-                .await?;
+            self.sql.exec(SELFTEST_CLEAN, &key()).await?;
         }
         Ok(guard_fired && marker.is_empty())
     }
 
-    // gc
+    async fn gc_enqueue_scrub_safety(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
+        gc::gc_enqueue_scrub_safety(self, extent, now).await
+    }
     async fn gc_due(&self, now: UnixMs, limit: u32, disposable_only: bool) -> Result<Vec<GcRow>> {
         gc::gc_due(self, now, limit, disposable_only).await
     }
@@ -692,8 +1114,70 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn gc_done(&self, id: i64, now: UnixMs) -> Result<()> {
         gc::gc_done(self, id, now).await
     }
+    async fn gc_full_window(
+        &self,
+        after: crate::gc_full::Position,
+        cutoff: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        gc_full::window(self, after, cutoff, limit).await
+    }
+    async fn gc_full_references(
+        &self,
+        extent: &ExtentId,
+    ) -> Result<Option<crate::gc_full::ExtentEvidence>> {
+        gc_full::references(self, extent).await
+    }
+    async fn gc_full_replay_blocks(&self, cutoff: UnixMs) -> Result<bool> {
+        gc_full::replay_blocks(self, cutoff).await
+    }
+    async fn gc_full_unpublished(&self) -> Result<bool> {
+        gc_full::unpublished(self).await
+    }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        gc_full::versioning(self).await
+    }
+    async fn gc_full_cursor(&self) -> Result<Option<String>> {
+        gc_full::cursor(self).await
+    }
+    async fn gc_full_save_cursor(&self, previous: Option<&str>, next: &str) -> Result<bool> {
+        gc_full::save_cursor(self, previous, next).await
+    }
+    async fn gc_full_claim(
+        &self,
+        claims: &[crate::gc_full::Claim],
+        cutoff: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<()> {
+        gc_full::claim(self, claims, cutoff, stamp).await
+    }
+    async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool> {
+        gc::gc_orphans_due(self, now).await
+    }
+    async fn dropped_parts(&self, ids: &[ExtentId]) -> Result<Vec<ExtentId>> {
+        gc::dropped_parts(self, ids).await
+    }
+    async fn gc_orphans(
+        &self,
+        now: UnixMs,
+        cutoff: UnixMs,
+        scan: u32,
+        limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        gc::gc_orphans(self, now, cutoff, scan, limit).await
+    }
+    async fn gc_orphan_claim(
+        &self,
+        rows: &[GcRow],
+        now: UnixMs,
+        cutoff: UnixMs,
+    ) -> (Vec<bool>, Result<()>) {
+        gc::gc_orphan_claim(self, rows, now, cutoff).await
+    }
+    async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()> {
+        gc::gc_orphan_done(self, id, now).await
+    }
 
-    // recovery replay
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe> {
         replay::replay_probe(self, g).await
     }
@@ -742,6 +1226,18 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+    async fn restore_import_incomplete(&self) -> Result<bool> {
+        let rows = self
+            .sql
+            .query(
+                self.sql
+                    .dialect()
+                    .pick(IMPORT_INCOMPLETE, IMPORT_INCOMPLETE_PG),
+                &[],
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>> {
         replay::restore_progress(self, run).await
     }
@@ -767,11 +1263,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         replay::replay_twin(self, g, placements).await
     }
 
-    // provider permits
     async fn seed_permits(&self, providers: &[ProviderConfig]) -> Result<()> {
         permits::seed_permits(self, providers).await?;
-        // A gate that cannot be reached is told again by the next call:
-        // the rest of the caller's work does not wait for it.
         let _ = permits::sweep_gates(self, self.gate.as_deref()).await;
         Ok(())
     }
@@ -786,12 +1279,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             Some(gate) => gate.acquire(p, class, holder).await?,
             None => permits::acquire_permit(self, p, class, holder, now).await?,
         };
-        // After a change of `PERMITS` the other side may still own the
-        // slots: the rollout step runs now, not at the next sweep. A
-        // gate says so itself when it is not in charge; the slot rows
-        // cannot, so there nothing free is taken for it. At most once
-        // per [`NUDGE_EVERY_MS`], and a failure of it is not a failure
-        // of the acquire.
         let gate = self.gate.as_deref().filter(|_| class != PermitClass::Drill);
         if let (None, Some(gate)) = (&permit, gate) {
             let due = match gate.active() {
@@ -828,24 +1315,19 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         }
     }
 
-    // provider pool
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
-        let mut load = health::provider_load(self, now).await?;
-        if let Some(gate) = self.active_gate() {
-            // The slot rows are the gate's as a whole; what is in use
-            // is what the gates have handed out, as they last told
-            // this caller: the order of providers is a preference, and
-            // not worth a request to every gate.
-            overlay(&mut load, &gate.hint(now));
-        }
-        Ok(load)
+        let Some(gate) = self.active_gate() else {
+            return health::provider_load(self, now).await;
+        };
+        let load = health::provider_health(self).await?;
+        Ok(health::merge_gate_load(load, gate.hint(now)))
     }
     async fn provider_status(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
-        let mut load = health::provider_load(self, now).await?;
-        if let Some(gate) = self.active_gate() {
-            overlay(&mut load, &gate.load().await?);
-        }
-        Ok(load)
+        let Some(gate) = self.active_gate() else {
+            return health::provider_load(self, now).await;
+        };
+        let load = health::provider_health(self).await?;
+        Ok(health::merge_gate_load(load, gate.load().await?))
     }
     async fn provider_failed(
         &self,
@@ -882,7 +1364,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::pack_plans(self, limit).await
     }
 
-    // usage counters
     async fn usage_counters(&self) -> Result<UsageCounters> {
         usage::counters(self).await
     }
@@ -911,21 +1392,208 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         usage::off(self).await
     }
 
-    // hot tier
+    async fn scrub_take(&self, now: UnixMs, until: UnixMs) -> Result<Option<u64>> {
+        scrub::take(self, now, until).await
+    }
+    async fn scrub_state(&self) -> Result<crate::types::ScrubState> {
+        scrub::state(self).await
+    }
+    async fn scrub_enroll(
+        &self,
+        token: u64,
+        backbones: &[String],
+        now: UnixMs,
+        intervals_ms: [i64; 2],
+    ) -> Result<bool> {
+        scrub::enroll(self, token, backbones, now, intervals_ms).await
+    }
+    async fn scrub_due(
+        &self,
+        backbones: &[String],
+        now: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<crate::types::ScrubCandidate>> {
+        scrub::due(self, backbones, now, limit).await
+    }
+    async fn scrub_sample_page(
+        &self,
+        backbone: &str,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(i64, bool, crate::types::ScrubCandidate)>> {
+        scrub::sample_page(self, backbone, after, limit).await
+    }
+    async fn scrub_sample_state(
+        &self,
+        backbone: &str,
+    ) -> Result<Option<crate::types::ScrubSampleState>> {
+        scrub::sample_state(self, backbone).await
+    }
+    async fn scrub_sample_unkeyed(&self, backbone: &str) -> Result<bool> {
+        scrub::sample_unkeyed(self, backbone).await
+    }
+    async fn scrub_sample_save(
+        &self,
+        token: u64,
+        backbone: &str,
+        state: &crate::types::ScrubSampleState,
+    ) -> Result<bool> {
+        scrub::sample_save(self, token, backbone, state).await
+    }
+    async fn scrub_advance(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        verified: Option<(UnixMs, u32)>,
+    ) -> Result<bool> {
+        scrub::advance(self, token, extent, updates, verified).await
+    }
+    async fn scrub_has_loss(&self, extent: &ExtentId, backbones: &[String]) -> Result<Vec<String>> {
+        scrub::has_loss(self, extent, backbones).await
+    }
+    async fn scrub_retire(&self, token: u64, extent: &ExtentId) -> Result<bool> {
+        scrub::retire(self, token, extent).await
+    }
+    async fn scrub_record(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        result: crate::types::ScrubResult,
+        now: UnixMs,
+        next_at: Option<UnixMs>,
+    ) -> Result<bool> {
+        scrub::record(self, token, extent, result, now, next_at).await
+    }
+    async fn scrub_live(&self, extent: &ExtentId) -> Result<bool> {
+        scrub::live(self, extent).await
+    }
+    async fn scrub_drop(&self, token: u64, extent: &ExtentId) -> Result<bool> {
+        scrub::drop_due(self, token, extent).await
+    }
+    async fn scrub_put_intent(&self, extent: &ExtentId, until: UnixMs) -> Result<()> {
+        scrub::put_intent(self, extent, until).await
+    }
+    async fn scrub_put_intents_due(
+        &self,
+        now: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<(String, ExtentId)>> {
+        scrub::put_intents_due(self, now, limit).await
+    }
+    async fn scrub_drop_put_intent(&self, key: &str) -> Result<()> {
+        scrub::drop_put_intent(self, key).await
+    }
+    async fn scrub_repin_landed(&self, extent: &ExtentId, at: UnixMs) -> Result<bool> {
+        scrub::repin_landed(self, extent, at).await
+    }
+    async fn scrub_repin(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        (now, next_at): (UnixMs, UnixMs),
+        unread: &[String],
+    ) -> Result<bool> {
+        scrub::repin(self, token, extent, (now, next_at), unread).await
+    }
+    async fn scrub_free(&self, token: u64, now: UnixMs) -> Result<bool> {
+        scrub::free(self, token, now).await
+    }
+    async fn scrub_block(&self, token: u64, blocked: &[String], body: &[String]) -> Result<bool> {
+        scrub::block(self, token, blocked, body).await
+    }
+    async fn scrub_defer(&self, token: u64, extent: &ExtentId, next_at: UnixMs) -> Result<bool> {
+        scrub::defer(self, token, extent, next_at).await
+    }
+    async fn scrub_end(
+        &self,
+        token: u64,
+        run: &crate::types::ScrubRun,
+        now: UnixMs,
+    ) -> Result<bool> {
+        scrub::end(self, token, run, now).await
+    }
+
     async fn hot_stats(&self) -> Result<HotStats> {
         hot::hot_stats(self).await
     }
     async fn evictable_bytes(&self) -> Result<u64> {
         hot::evictable_bytes(self).await
     }
+    async fn hot_shape(&self) -> Result<crate::types::HotShape> {
+        hotctl::shape(self).await
+    }
+    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
+        hotctl::ghost(self, extent, now).await
+    }
+    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()> {
+        hotctl::add(self, hit_bytes).await
+    }
+    async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>> {
+        hotctl::load(self, keys).await
+    }
+    async fn hot_ctl_store(
+        &self,
+        expected_at: Option<UnixMs>,
+        entries: &[(&str, i64)],
+    ) -> Result<bool> {
+        hotctl::store(self, expected_at, entries).await
+    }
     async fn evict_candidates(&self, limit: u32) -> Result<Vec<EvictCandidate>> {
         hot::evict_candidates(self, limit).await
+    }
+    async fn evict_window(
+        &self,
+        cursor: &crate::types::EvictCursor,
+        window: u32,
+        take: u32,
+        rule: &crate::types::EvictRule,
+    ) -> Result<crate::types::EvictWindow> {
+        hot::evict_window(self, cursor, window, take, rule).await
+    }
+    async fn scrub_watch_soon(&self, extents: &[ExtentId], at: UnixMs) -> Result<()> {
+        hot::scrub_watch_soon(self, extents, at).await
+    }
+    async fn extent_cipher(&self, extent: &ExtentId) -> Result<Option<crate::types::ExtentCipher>> {
+        hot::extent_cipher(self, extent).await
+    }
+    async fn evict_point(
+        &self,
+        extent: &ExtentId,
+        rule: &crate::types::EvictRule,
+    ) -> Result<Option<(u64, bool, crate::types::ExtentCipher)>> {
+        hot::evict_point(self, extent, rule).await
+    }
+    async fn safety_copy_written(&self, extent: &ExtentId) -> Result<()> {
+        hot::safety_copy_written(self, extent).await
+    }
+    async fn evict_rule_seen(&self) -> Result<Option<String>> {
+        hot::evict_rule_seen(self).await
+    }
+    async fn set_evict_rule_seen(&self, fingerprint: &str) -> Result<()> {
+        hot::set_evict_rule_seen(self, fingerprint).await
+    }
+    async fn evict_promoted(&self, x: &EvictCandidate) -> Result<bool> {
+        hot::evict_promoted(self, x).await
+    }
+    async fn evict_cursor(&self) -> Result<crate::types::EvictCursor> {
+        hot::evict_cursor(self).await
+    }
+    async fn set_evict_cursor(&self, cursor: &crate::types::EvictCursor) -> Result<()> {
+        hot::set_evict_cursor(self, cursor).await
     }
     async fn begin_evict(&self, x: &EvictCandidate) -> Result<bool> {
         hot::begin_evict(self, x).await
     }
     async fn finish_evict(&self, x: &EvictCandidate) -> Result<bool> {
         hot::finish_evict(self, x).await
+    }
+    async fn evict_safety_still_ok(
+        &self,
+        x: &EvictCandidate,
+        scrub: Option<&[String]>,
+    ) -> Result<crate::types::EvictCheck> {
+        hot::evict_safety_still_ok(self, x, scrub).await
     }
     async fn record_cache_fill(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
         hot::record_cache_fill(self, extent, now).await
@@ -938,6 +1606,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         from_cache: bool,
     ) -> Result<UnixMs> {
         hot::touch_read(self, extent, now, min_gap_ms, from_cache).await
+    }
+    async fn last_read_at(&self, extent: &ExtentId) -> Result<Option<UnixMs>> {
+        hot::last_read_at(self, extent).await
     }
     async fn hot_check_due(&self, now: UnixMs, every_ms: i64) -> Result<bool> {
         hot::hot_check_due(self, now, every_ms).await
@@ -963,4 +1634,144 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         hot::hot_forget(self, extent, seq, safety, cache).await
     }
+}
+
+const SELFTEST_MARKER_PG: &str = "INSERT INTO meta(k, v) VALUES (?1, 1) \
+                  ON CONFLICT (k) DO UPDATE SET v = excluded.v";
+
+const SELFTEST_MARKER: &str = "INSERT OR REPLACE INTO meta(k, v) VALUES (?1, 1)";
+
+const SELFTEST_FAIL: &str = "INSERT INTO tx_guard(ok) SELECT 0";
+
+const SELFTEST_READ: &str = "SELECT 1 FROM meta WHERE k = ?1";
+
+const SELFTEST_CLEAN: &str = "DELETE FROM meta WHERE k = ?1";
+
+const IMPORT_INCOMPLETE_PG: &str = "SELECT 1 FROM pg_catalog.pg_class c \
+                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                  WHERE n.nspname = current_schema() \
+                    AND c.relname = '_velmora_import_incomplete' AND c.relkind = 'r'";
+
+const IMPORT_INCOMPLETE: &str =
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_velmora_import_incomplete'";
+
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
+    self::pg_manifest(&[
+        (SELFTEST_MARKER_PG, "T"),
+        (SELFTEST_FAIL, ""),
+        (SELFTEST_READ, "T"),
+        (SELFTEST_CLEAN, "T"),
+        (IMPORT_INCOMPLETE_PG, ""),
+    ])
+}
+
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+fn pg_manifest(statements: &[(&'static str, &str)]) -> Vec<(&'static str, Vec<SqlValue>)> {
+    statements
+        .iter()
+        .map(|&(sql, kinds)| {
+            let params = kinds
+                .bytes()
+                .map(|kind| match kind {
+                    b'T' => SqlValue::Text(String::new()),
+                    b'I' => SqlValue::Int(0),
+                    b'B' => SqlValue::Blob(Vec::new()),
+                    b'N' => SqlValue::Null,
+                    _ => unreachable!("unknown PG statement parameter kind"),
+                })
+                .collect();
+            (sql, params)
+        })
+        .collect()
+}
+
+#[doc(hidden)]
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
+    [
+        pg_statements(),
+        auth::pg_statements(),
+        cors::pg_statements(),
+        intents::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        mgmt::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        mgmt_keys::pg_statements(),
+        objects::pg_statements(),
+        publish::pg_statements(),
+        read::pg_statements(),
+        reassign::pg_statements(),
+        recovery::pg_statements(),
+        versioning::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        idem::pg_statements(),
+        #[cfg(feature = "tenancy-catalogue")]
+        tenancy::pg_statements(),
+        uploads::pg_statements(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[cfg(all(test, feature = "pg-test-record", not(target_arch = "wasm32")))]
+mod pg_manifest_tests {
+    use super::{pg_background_statements, pg_datapath_statements};
+
+    fn assert_bind_arity(sql: &str, bind_count: usize) {
+        // A typed PREPARE alone may infer missing trailing types. Check
+        // arity after rewriting both anonymous and numbered bind markers.
+        let normalized = crate::pg::normalize_statement(sql).unwrap_or_else(|error| {
+            panic!("invalid PostgreSQL inventory statement: {sql}: {error}")
+        });
+        let highest = normalized
+            .split('\'')
+            .step_by(2)
+            .flat_map(|code| code.split('$').skip(1))
+            .filter_map(|tail| {
+                let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+                tail[..digits].parse::<usize>().ok()
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(bind_count, highest, "inventory bind count: {sql}");
+    }
+
+    #[test]
+    fn declared_binds_cover_every_statement_position() {
+        for (sql, params) in pg_datapath_statements() {
+            assert_bind_arity(sql, params.len());
+        }
+    }
+
+    #[test]
+    fn declared_background_binds_cover_every_statement_position() {
+        let statements = pg_background_statements();
+        assert_eq!(statements.len(), 412, "background inventory entry count");
+        for (sql, params) in statements {
+            assert_bind_arity(&sql, params.len());
+        }
+    }
+}
+
+#[doc(hidden)]
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
+    [
+        outbox::pg_statements(),
+        replay::pg_statements(),
+        gc::pg_statements(),
+        gc_full::pg_statements(),
+        usage::pg_statements(),
+        hot::pg_statements(),
+        hotctl::pg_statements(),
+        scrub::pg_statements(),
+        health::pg_statements(),
+        permits::pg_statements(),
+        crate::gate::pg_statements(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }

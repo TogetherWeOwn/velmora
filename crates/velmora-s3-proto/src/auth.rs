@@ -1,14 +1,9 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/auth.rs. License: MIT.
-// Copied verbatim except: test fixture path `../../tests/fixtures/published-crypto.json` -> `../tests/fixtures/published-crypto.json` (line 245); this header;
-// added (not from qerith): `SINGLE_VALUE_HEADERS` (with the copy-source conditions) and the
-// signed comma-value check in `verify`; a scope may name a region alias of the policy,
-// and a region outside them is `AuthorizationHeaderMalformed` (query: `AuthorizationQueryParametersError`);
-// the `STREAMING-*` (aws-chunked) payload values, the streaming seed in `VerifiedRequest`
-// and the `signing_key`/`sign` helpers.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::chunked::{Streaming, StreamingSeed};
 use super::{canonical_request, decimal, hex, unhex, ErrorCode, Headers, Policy, Result, Target};
@@ -24,7 +19,7 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// (`a, b` vs `a,b`) and fails closed with SignatureDoesNotMatch; where it does
 /// match (`public` plus an empty field merges to `public,`), the verified string
 /// is the one acted on, so nothing unsigned is ever accepted.
-pub const SINGLE_VALUE_HEADERS: [&str; 24] = [
+pub const SINGLE_VALUE_HEADERS: [&str; 25] = [
     "host",
     "content-type",
     "content-md5",
@@ -47,6 +42,7 @@ pub const SINGLE_VALUE_HEADERS: [&str; 24] = [
     "if-unmodified-since",
     "if-match",
     "if-none-match",
+    "if-range",
     "cache-control",
     "content-disposition",
     "content-encoding",
@@ -84,8 +80,6 @@ pub struct VerifiedRequest {
     pub access_key: String,
     pub mode: AuthMode,
     payload: String,
-    /// Set for the signed `STREAMING-*` payloads: chunk signatures chain
-    /// from this request's signature.
     streaming: Option<StreamingSeed>,
 }
 
@@ -94,7 +88,6 @@ impl VerifiedRequest {
         &self.payload
     }
 
-    /// The aws-chunked variant the signed payload value selected, if any.
     pub fn streaming(&self) -> Option<Streaming> {
         Streaming::from_payload(&self.payload)
     }
@@ -118,7 +111,6 @@ impl VerifiedRequest {
 
 /// Verify against a caller-supplied clock (Unix seconds). `https` must describe
 /// trusted ingress transport, never an untrusted Forwarded/X-Forwarded-Proto.
-/// Both signed and unsigned payload modes require HTTPS in this profile.
 pub fn verify(
     method: &str,
     target: &Target,
@@ -230,7 +222,6 @@ pub fn verify(
     }
 
     let names: Vec<_> = signed.split(';').collect();
-    // Possibly merged duplicates are refused before any signature work.
     if names.iter().any(|name| {
         !SINGLE_VALUE_HEADERS.contains(name) && headers.get(name).is_some_and(|v| v.contains(','))
     }) {
@@ -239,7 +230,20 @@ pub fn verify(
     if !presigned && !names.contains(&"x-amz-date") {
         return Err(ErrorCode::InvalidRequest);
     }
+    // A presigned GET or HEAD URL already grants the whole object, so an
+    // unsigned `Range` its holder adds narrows what it reads and widens
+    // nothing: browsers and media players seek and resume with one they
+    // did not sign. An unsigned `If-Range` can only turn such a range
+    // back into the whole object, so it is allowed only when the range is
+    // unsigned too: a URL that signs its range is held to it. Every other
+    // semantic header stays signed, and so do both under a header
+    // signature or on any other method.
+    let unsigned_range_ok = presigned && matches!(method, "GET" | "HEAD");
+    let range_signed = names.contains(&"range");
     for (key, _) in headers.iter() {
+        if unsigned_range_ok && (key == "range" || (key == "if-range" && !range_signed)) {
+            continue;
+        }
         // The content SHA is itself canonical request input. All other semantic
         // fields must be signed; transport/client headers may remain unsigned.
         if (key.starts_with("x-amz-") && key != "x-amz-content-sha256"
@@ -250,6 +254,7 @@ pub fn verify(
                     | "content-type"
                     | "content-encoding"
                     | "range"
+                    | "if-range"
                     | "if-match"
                     | "if-none-match"
                     | "if-modified-since"
@@ -277,7 +282,6 @@ pub fn verify(
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
     {
-        // Anything else (SigV4a `STREAMING-AWS4-ECDSA-*`) is not qualified.
         return Err(ErrorCode::InvalidRequest);
     }
     let canonical = canonical_request(method, target, headers, signed, payload, presigned)?;
@@ -317,9 +321,9 @@ pub fn verify(
     })
 }
 
-/// The SigV4 signing key for `s3` in `region` on `date` (`YYYYMMDD`).
 pub(crate) fn signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
-    let mut prefixed = b"AWS4".to_vec();
+    let mut prefixed = Zeroizing::new(Vec::with_capacity(4 + secret.len()));
+    prefixed.extend_from_slice(b"AWS4");
     prefixed.extend_from_slice(secret);
     let date_key = hmac(&prefixed, date.as_bytes());
     let region_key = hmac(&date_key, region.as_bytes());
@@ -329,14 +333,12 @@ pub(crate) fn signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
         .expect("HMAC-SHA256 is 32 bytes")
 }
 
-/// HMAC-SHA256 of a string to sign.
 #[cfg(test)]
 pub(crate) fn sign(key: &[u8; 32], string_to_sign: &str) -> Vec<u8> {
     hmac(key, string_to_sign.as_bytes())
 }
 
 fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
-    // HMAC accepts arbitrary key lengths, including the specified AWS4 prefix.
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(value);
     mac.finalize().into_bytes().to_vec()

@@ -1,22 +1,3 @@
-//! Acceptance tests: a broken `MODE READER` exchange must fail
-//! `NntpClient::connect`, while any well-formed reply stays tolerated.
-//!
-//! Contract for the implementation:
-//!
-//! - A `MODE READER` write error, read error, EOF, transport timeout or
-//!   malformed (non-`NNN`) reply makes `connect` return `Err` — it must
-//!   never hand back a client whose session state is unknown.
-//! - Any well-formed reply code to `MODE READER` (200, 480, 482, 500, …)
-//!   remains best-effort tolerated, exactly as today: no code is
-//!   required, and reply-code classification does not change.
-//! - After a failed `MODE READER` exchange, no further command
-//!   (`AUTHINFO` or anything else) is issued on the transport.
-//! - Existing successful `AUTHINFO` sequencing and error redaction are
-//!   preserved.
-//!
-//! All tests run over scripted in-memory transports: no sockets, no
-//! real credentials (the synthetic password below is a fixture).
-
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -31,24 +12,16 @@ const SYNTHETIC_PASSWORD: &str = "synthetic-fixture-password";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadFailure {
-    /// `read` returns `Ok(0)`: clean EOF.
     Eof,
-    /// `read` returns an error of this kind.
     Error(io::ErrorKind),
 }
 
-/// Scripted transport with a shared write log (so command sequencing can
-/// be asserted even when `connect` fails and consumes the transport)
-/// plus injectable read/write failures positioned after the greeting.
 struct Script {
     to_client: VecDeque<u8>,
     write_log: Arc<Mutex<Vec<String>>>,
-    /// Serve at most this many bytes in total, then apply `read_failure`
-    /// on the next read. `None` serves the whole script.
     read_cap: Option<usize>,
     served: usize,
     read_failure: ReadFailure,
-    /// 0-based index of the `write_all` call that fails, if any.
     fail_write_at: Option<usize>,
     write_error_kind: io::ErrorKind,
     writes: usize,
@@ -72,14 +45,12 @@ impl Script {
         )
     }
 
-    /// Greeting reads normally; the first read past it fails as given.
     fn fail_mode_reader_read(mut self, failure: ReadFailure) -> Self {
         self.read_cap = Some(GREETING.len());
         self.read_failure = failure;
         self
     }
 
-    /// The `MODE READER` write (the first write) fails with `kind`.
     fn fail_mode_reader_write(mut self, kind: io::ErrorKind) -> Self {
         self.fail_write_at = Some(0);
         self.write_error_kind = kind;
@@ -153,9 +124,6 @@ fn writes(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     log.lock().expect("write log").clone()
 }
 
-/// Runs a broken-MODE-READER scenario and asserts: `connect` fails,
-/// exactly `expected_writes` were attempted, and no `AUTHINFO` (or
-/// later command) ever reached the transport.
 async fn assert_connect_fails_without_further_commands(
     script: Script,
     log: Arc<Mutex<Vec<String>>>,
@@ -175,12 +143,6 @@ async fn assert_connect_fails_without_further_commands(
     );
     err
 }
-
-// ---------------------------------------------------------------------
-// Broken exchanges, no credentials configured. These are the sharpest
-// cases: with nothing after MODE READER, a discarded error returns a
-// seemingly usable client.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn mode_reader_write_failure_fails_connect_without_credentials() {
@@ -255,8 +217,6 @@ async fn mode_reader_reply_timeout_fails_connect_without_credentials() {
 
 #[tokio::test]
 async fn mode_reader_reply_eof_mid_line_fails_connect_without_credentials() {
-    // Partial reply line, then EOF before any CRLF: framing is broken,
-    // so session state is unknowable.
     let (script, log) = Script::new(&format!("{GREETING}200 mode rea"));
     assert_connect_fails_without_further_commands(script, log, &config_without_credentials()).await;
 }
@@ -293,7 +253,6 @@ async fn mode_reader_empty_reply_line_fails_connect_without_credentials() {
 
 #[tokio::test]
 async fn mode_reader_overlong_reply_line_fails_connect_without_credentials() {
-    // Exceeds the transport's per-line framing limit without a CRLF.
     let readable = format!("{GREETING}{}", "2".repeat(20 * 1024));
     let (script, log) = Script::new(&readable);
     let err =
@@ -304,14 +263,6 @@ async fn mode_reader_overlong_reply_line_fails_connect_without_credentials() {
         "framing-limit breach must surface as Io/InvalidData, got {err:?}"
     );
 }
-
-// ---------------------------------------------------------------------
-// Broken exchanges with credentials configured: connect must fail AND
-// AUTHINFO must not be issued into an unknown session state. Only the
-// malformed-reply case scripts waiting 381/281 replies (a desync case:
-// they answer a session whose framing already broke); the write-failure,
-// EOF, and timeout cases fail with nothing scripted after the greeting.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn mode_reader_malformed_reply_fails_connect_with_credentials() {
@@ -363,12 +314,6 @@ async fn mode_reader_reply_timeout_fails_connect_with_credentials() {
         "read timeout must surface as Io/TimedOut, got {err:?}"
     );
 }
-
-// ---------------------------------------------------------------------
-// Positive controls: well-formed replies of any code stay tolerated
-// under the existing best-effort contract, and successful AUTHINFO
-// sequencing is unchanged.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn mode_reader_200_succeeds_without_credentials() {
@@ -426,8 +371,6 @@ async fn mode_reader_482_stays_tolerated_then_authinfo_succeeds() {
 
 #[tokio::test]
 async fn mode_reader_480_stays_tolerated_then_authinfo_succeeds() {
-    // Provider demands authentication next: the well-formed 480 reply
-    // to MODE READER does not fail setup; AUTHINFO follows as usual.
     let (script, log) = Script::new(&format!(
         "{GREETING}480 authentication required\r\n381 more authentication required\r\n281 authentication accepted\r\n"
     ));

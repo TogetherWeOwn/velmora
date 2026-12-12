@@ -1,8 +1,11 @@
 build/
+/release/
 node_modules/
 .wrangler/
+/.wb/
 .dev.vars
 .dev.vars.*
 !.dev.vars.example
 symbols/
 __pycache__/
+wrangler.size.toml

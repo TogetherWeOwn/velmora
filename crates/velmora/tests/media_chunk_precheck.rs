@@ -1,5 +1,3 @@
-//! Public contract for opening an already-fetched sealed chunk with a precheck.
-
 use std::cell::Cell;
 
 use sha2::{Digest, Sha256};

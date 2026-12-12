@@ -15,11 +15,6 @@ use futures_util::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
-/// Result type of every port and service call.
 pub type Result<T> = core::result::Result<T, BridgeError>;
 
 /// Every failure a port or the service core reports. Messages are classes
@@ -31,28 +26,35 @@ pub enum BridgeError {
     /// The `tx_guard` CHECK of a guarded batch fired; the batch wrote
     /// nothing (`Catalog` maps this to [`crate::ports::Guard::Lost`]).
     GuardFailed,
-    /// A stub that a later lane implements.
+    /// The `tx_closed` CHECK of a batch fired: a replay of the recovery
+    /// records is under way, and the batch wrote nothing. A distinct
+    /// failure, so the caller knows the reason without reading it again.
+    CatalogueClosed,
     NotImplemented(&'static str),
-    /// Catalogue failure (statement error, constraint, decode of a row).
     Sql(String),
-    /// Blob store failure (R2 or another S3-compatible store).
     Blob(String),
     /// NNTP failure from the engine. Its `Debug` redacts auth reply text.
     Nntp(velmora::Error),
-    /// Queue send failure.
     Queue(String),
     /// Key wrap / unwrap / seal / open failure (class only).
     Crypto(&'static str),
-    /// Invalid or missing configuration.
     Config(crate::config::ConfigError),
-    /// Malformed input that is not an S3 protocol error (e.g. a bad job).
     Invalid(&'static str),
+}
+
+impl BridgeError {
+    pub fn is_pg_overloaded(&self) -> bool {
+        matches!(self, Self::Sql(class) if class == "pg: overloaded")
+    }
 }
 
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
+            BridgeError::CatalogueClosed => {
+                f.write_str("the catalogue takes no create while a replay is under way")
+            }
             BridgeError::NotImplemented(what) => write!(f, "not implemented: {what}"),
             BridgeError::Sql(m) => write!(f, "sql: {m}"),
             BridgeError::Blob(m) => write!(f, "blob: {m}"),
@@ -79,17 +81,10 @@ impl From<crate::config::ConfigError> for BridgeError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Time
-// ---------------------------------------------------------------------------
-
-/// Unix time in milliseconds: the only time unit stored in D1 or passed
-/// through a port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UnixMs(pub i64);
 
-/// Unix time in seconds: protocol edges only (SigV4, `Last-Modified`, NNTP).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UnixSecs(pub i64);
@@ -97,33 +92,34 @@ pub struct UnixSecs(pub i64);
 impl UnixMs {
     pub const ZERO: UnixMs = UnixMs(0);
 
-    /// Whole seconds, rounded toward negative infinity (so a time just
-    /// before an instant never formats as that instant).
     pub fn secs(self) -> UnixSecs {
         UnixSecs(self.0.div_euclid(1000))
     }
 
-    /// `self + secs` seconds, saturating.
     pub fn plus_secs(self, secs: u32) -> UnixMs {
         UnixMs(self.0.saturating_add(i64::from(secs) * 1000))
     }
 
-    /// `self + ms` milliseconds, saturating (negative moves back).
     pub fn plus_ms(self, ms: i64) -> UnixMs {
         UnixMs(self.0.saturating_add(ms))
+    }
+
+    /// The invocations of one isolate each read a clock of their own,
+    /// which stands still between that invocation's events, so `self`
+    /// can be a few milliseconds less than an `at` written a moment
+    /// before: a negative age is recent, not old. An `at` a whole
+    /// `window` or more ahead is no such reading order but a clock that
+    /// jumped, and counts as old, so it cannot be kept forever.
+    pub fn within(self, at: UnixMs, window: i64) -> bool {
+        self.0.saturating_sub(at.0).saturating_abs() < window
     }
 }
 
 impl UnixSecs {
-    /// The same instant in milliseconds, saturating.
     pub fn ms(self) -> UnixMs {
         UnixMs(self.0.saturating_mul(1000))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Identifiers
-// ---------------------------------------------------------------------------
 
 fn push_hex(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -209,12 +205,10 @@ impl ExtentId {
         ExtentId(s)
     }
 
-    /// Key of the pinned ciphertext in `SAFETY`.
     pub fn safety_key(&self) -> String {
         format!("x/{}", self.0)
     }
 
-    /// Key of the evictable ciphertext in `CACHE`.
     pub fn cache_key(&self) -> String {
         format!("c/{}", self.0)
     }
@@ -237,10 +231,6 @@ impl UploadId {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Column enums (strings = the D1 CHECK lists)
-// ---------------------------------------------------------------------------
-
 macro_rules! db_enum {
     ($(#[$doc:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
         $(#[$doc])*
@@ -250,15 +240,12 @@ macro_rules! db_enum {
         }
 
         impl $name {
-            /// Every variant, in DDL order.
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
 
-            /// The exact column string.
             pub fn as_str(self) -> &'static str {
                 match self { $($name::$variant => $s),+ }
             }
 
-            /// Parses the exact column string; anything else is `None`.
             pub fn parse(s: &str) -> Option<Self> {
                 match s { $($s => Some($name::$variant),)+ _ => None }
             }
@@ -273,35 +260,27 @@ macro_rules! db_enum {
 }
 
 db_enum!(
-    /// `outbox.stage`.
     OutboxStage { Post => "post", Verify => "verify", Release => "release", Done => "done", Cancelled => "cancelled", Dead => "dead" }
 );
 db_enum!(
-    /// `extents.safety_state`.
     SafetyState { Held => "held", Releasing => "releasing", Released => "released", Deleted => "deleted" }
 );
 db_enum!(
-    /// `grants.perm`.
     Perm { Rw => "rw", Ro => "ro" }
 );
 db_enum!(
-    /// `access_keys.status`.
     KeyStatus { Active => "active", Disabled => "disabled" }
 );
 db_enum!(
-    /// `generations.state`.
     GenerationState { Live => "live", Superseded => "superseded", Deleted => "deleted" }
 );
 db_enum!(
-    /// `extents.state`: `staged` = an upload part not yet in a generation.
     ExtentState { Staged => "staged", Committed => "committed" }
 );
 db_enum!(
-    /// `articles.state`.
     ArticleState { Planned => "planned", Posted => "posted" }
 );
 db_enum!(
-    /// `verifications.result`.
     VerifyResult { Ok => "ok", Missing => "missing", Corrupt => "corrupt", Error => "error" }
 );
 db_enum!(
@@ -330,12 +309,10 @@ db_enum!(
 );
 
 impl VerifyKind {
-    /// Whether every article was read and its payload hash compared.
     pub fn is_full(self) -> bool {
         matches!(self, VerifyKind::Body | VerifyKind::Sampled)
     }
 
-    /// The value of `verifications.kind`.
     pub fn column(self) -> &'static str {
         match self.is_full() {
             true => "body",
@@ -343,8 +320,6 @@ impl VerifyKind {
         }
     }
 
-    /// The value of `verifications.mode`; `None` = a row as from before
-    /// the column.
     pub fn mode_column(self) -> Option<&'static str> {
         match self {
             VerifyKind::Body | VerifyKind::Stat => None,
@@ -367,15 +342,11 @@ impl VerifyKind {
     }
 }
 
-/// A backbone that is read in full for every extent for a while
-/// (`verify_escalations`): a full read of a sampled extent failed there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyEscalation {
-    /// The label as it is compared: trimmed, lower case.
     pub backbone: String,
     pub until: UnixMs,
     pub raised_at: UnixMs,
-    /// The extent whose read failed, and how.
     pub extent_id: ExtentId,
     pub result: VerifyResult,
 }
@@ -399,17 +370,11 @@ db_enum!(
 );
 
 db_enum!(
-    /// `uploads.state`.
     UploadState { Open => "open", Completed => "completed", Aborted => "aborted" }
 );
 db_enum!(
-    /// `gc.action`.
     GcAction { DeleteCache => "delete_cache", DeleteSafety => "delete_safety", ShredKey => "shred_key", DropArticlesMeta => "drop_articles_meta" }
 );
-
-// ---------------------------------------------------------------------------
-// Secrets
-// ---------------------------------------------------------------------------
 
 /// One key-encryption key (32 bytes). Zeroed on drop; `Debug` is redacted.
 #[derive(Clone)]
@@ -463,11 +428,6 @@ impl fmt::Debug for Secret {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Provider configuration
-// ---------------------------------------------------------------------------
-
-/// What [`ProviderConfig::drill_key`] adds to a provider id.
 pub const DRILL_KEY_SUFFIX: &str = "/drill";
 
 /// One entry of the `NNTP_PROVIDERS` secret (JSON array). Deserialize
@@ -487,18 +447,15 @@ pub struct ProviderConfig {
     /// take `hosts` (and `host_select`) out of the secret first.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// How the endpoint is picked when `hosts` is set.
     #[serde(default)]
     pub host_select: HostSelect,
     pub port: u16,
     pub tls: bool,
     pub user: String,
     pub pass: String,
-    /// Backbone owner. Two providers with the same string count once.
     pub backbone: String,
     pub post: bool,
     pub read: bool,
-    /// Concurrent connections allowed; the number of permit slots.
     pub max_conns: u32,
     /// Source addresses the account may be connected from at once. One
     /// job or request (one Worker invocation) leaves from one address
@@ -528,19 +485,12 @@ pub struct ProviderConfig {
     /// [`PermitClass::Drill`]: crate::ports::PermitClass::Drill
     #[serde(default)]
     pub drill_conns: u32,
-    /// Tier, `0` = tried first. Providers of one tier share the load.
     #[serde(default)]
     pub priority: u8,
-    /// Days the provider keeps an article; `None` = no known limit. An
-    /// article older than this is not asked of the provider.
     #[serde(default)]
     pub retention_days: Option<u32>,
-    /// Accounts with the same pool name share one connection limit,
-    /// `pool_max_conns` (accounts sold as a bundle may).
     #[serde(default)]
     pub pool: Option<String>,
-    /// Connections all accounts of `pool` may hold together. Required on
-    /// every member of a pool, with one value; refused without `pool`.
     #[serde(default)]
     pub pool_max_conns: Option<u32>,
     /// SOCKS5 proxies every connection to this provider goes through,
@@ -566,7 +516,6 @@ pub struct ProviderConfig {
     /// secret that carries this field.
     #[serde(default, deserialize_with = "some_proxies")]
     pub proxies: Vec<ProxyConfig>,
-    /// `false` = configured but never used.
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
     /// Whether this provider's backbone counts toward the release of a
@@ -591,7 +540,6 @@ pub struct ProviderConfig {
     pub release: bool,
 }
 
-/// A `proxies` list as written: one entry at least.
 fn some_proxies<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> core::result::Result<Vec<ProxyConfig>, D::Error> {
@@ -621,18 +569,11 @@ impl fmt::Debug for ProxyConfig {
     }
 }
 
-/// How a provider with several endpoints (`host` and `hosts`) picks the
-/// one it connects to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostSelect {
-    /// The endpoint with the quickest TLS handshake and greeting, measured
-    /// once per isolate.
     #[default]
     Fastest,
-    /// The configuration order, with no measuring: `host` first, then
-    /// `hosts`, the next one when one cannot be reached. For a provider
-    /// whose nearest server is not its fastest one.
     Ordered,
 }
 
@@ -640,12 +581,9 @@ fn enabled_by_default() -> bool {
     true
 }
 
-/// Milliseconds in one day.
 const DAY_MS: i64 = 86_400_000;
 
 impl ProviderConfig {
-    /// Whether an article posted at `posted_at` is still inside this
-    /// provider's retention at `now`. An unknown age or limit is "yes".
     pub fn retains(&self, posted_at: Option<UnixMs>, now: UnixMs) -> bool {
         match (self.retention_days, posted_at) {
             (Some(days), Some(at)) => {
@@ -657,32 +595,21 @@ impl ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// Every host name of the account: `host`, then `hosts`, in order.
     pub fn endpoints(&self) -> Vec<&str> {
         core::iter::once(self.host.as_str())
             .chain(self.hosts.iter().map(String::as_str))
             .collect()
     }
 
-    /// Connections background jobs may hold together: one is left for a
-    /// cold read when the provider allows two or more. Not on an account
-    /// with one address, where a read cannot connect next to a job
-    /// anyway and a connection kept back would only be lost.
     pub fn background_conns(&self) -> u32 {
         let reserve = self.max_conns >= 2 && self.max_ips != Some(1);
         self.max_conns - u32::from(reserve)
     }
 
-    /// Addresses background jobs may use together: one is left for a
-    /// cold read when the provider allows two or more. `None` = the
-    /// provider has no address limit.
     pub fn background_ips(&self) -> Option<u32> {
         self.max_ips.map(|max| max - u32::from(max >= 2))
     }
 
-    /// The name the drill's slots are kept under in the permit table
-    /// (`drill_conns`): not a provider id, so nothing that counts a
-    /// provider's slots, holders or uses sees them.
     pub fn drill_key(&self) -> String {
         format!("{}{DRILL_KEY_SUFFIX}", self.id)
     }
@@ -693,20 +620,9 @@ impl ProviderConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderFault {
-    /// The provider refused the connection at its greeting, before any
-    /// login, and not for a connection limit: the service or the address
-    /// is turned away.
     ConnectRefused,
-    /// The provider refused the login, and not because the account was
-    /// at a connection limit: the account is denied, suspended, out of
-    /// quota, or its credentials are no longer taken.
     LoginRefused,
-    /// Any other failure of a session: no connection, a broken one, a
-    /// reply out of protocol.
     SessionFailed,
-    /// None of the provider's proxies (`proxies`) could be used: not
-    /// reached, or it refused the bridge or answered out of protocol.
-    /// The provider itself was not asked, and is not connected directly.
     ProxyFailed,
 }
 
@@ -727,14 +643,10 @@ impl ProviderFault {
         }
     }
 
-    /// The fault a stored code names; `None` for an unknown code.
     pub fn parse(code: &str) -> Option<ProviderFault> {
         Self::ALL.into_iter().find(|f| f.as_str() == code)
     }
 
-    /// The caller was turned away before any work: by the provider, at
-    /// the greeting or at the login, or by having no proxy to reach it
-    /// through. Asking again at once gets the same answer.
     pub fn is_refusal(self) -> bool {
         match self {
             ProviderFault::ConnectRefused
@@ -745,31 +657,20 @@ impl ProviderFault {
     }
 }
 
-/// One provider's connection load and health (`Catalog::provider_load`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProviderLoad {
     pub provider_id: String,
-    /// Connection slots held now.
     pub held: u32,
-    /// Jobs and requests that hold those slots: one source address each.
     pub holders: u32,
-    /// The background jobs among `holders`.
     pub background_holders: u32,
-    /// Slots ever handed out; the least-used provider wins a tie.
     pub uses: u64,
-    /// Failed sessions in a row since the last good one or cooldown.
     pub failures: u32,
-    /// Cooldowns in a row; each one doubles the next.
     pub cooldowns: u32,
-    /// The provider is skipped until this time (`0` = not cooling).
     pub cooldown_until: UnixMs,
-    /// Why the last strike was one; `None` once a good session cleared
-    /// the strikes.
     pub fault: Option<ProviderFault>,
 }
 
 impl ProviderLoad {
-    /// No strike and no cooldown on record since the last good session.
     pub fn healthy(&self) -> bool {
         self.failures == 0 && self.cooldowns == 0
     }
@@ -804,11 +705,6 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Catalogue rows
-// ---------------------------------------------------------------------------
-
-/// Half-open byte range `[start, start + len)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ByteSpan {
     pub start: u64,
@@ -816,19 +712,69 @@ pub struct ByteSpan {
 }
 
 impl ByteSpan {
-    /// Exclusive end, saturating.
     pub fn end(self) -> u64 {
         self.start.saturating_add(self.len)
     }
 }
 
-/// `buckets` row.
+/// State stored by the management catalogue. Enforcement is a caller concern.
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantState {
+    Active,
+    Suspended,
+    Deleting,
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantSuspensionMode {
+    ReadOnly,
+    Blocked,
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tenant {
+    pub id: String,
+    pub external_ref: String,
+    pub state: TenantState,
+    pub suspension_mode: Option<TenantSuspensionMode>,
+    pub display_name: Option<String>,
+    pub created_at: UnixMs,
+    pub updated_at: UnixMs,
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TenantCreate {
+    Created(Tenant),
+    Existing(Tenant),
+    Retired(Tenant),
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+impl TenantCreate {
+    pub fn tenant(&self) -> &Tenant {
+        match self {
+            TenantCreate::Created(t) | TenantCreate::Existing(t) | TenantCreate::Retired(t) => t,
+        }
+    }
+    pub fn into_tenant(self) -> Tenant {
+        match self {
+            TenantCreate::Created(t) | TenantCreate::Existing(t) | TenantCreate::Retired(t) => t,
+        }
+    }
+    pub fn created(&self) -> bool {
+        matches!(self, TenantCreate::Created(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bucket {
     pub id: BucketId,
     pub name: String,
     pub owner: String,
-    /// `WrappedKey` (73 B) of the bucket data key.
     pub bdk_wrapped: Vec<u8>,
     pub kek_version: u32,
     pub disposable: bool,
@@ -865,28 +811,34 @@ pub struct AccessKeySummary {
     pub access_key_id: String,
     pub status: KeyStatus,
     pub created_at: UnixMs,
-    /// Bucket name and permission, by bucket name.
     pub grants: Vec<(String, Perm)>,
 }
 
-/// `generations` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenerationRow {
     pub id: GenerationId,
     pub bucket_id: BucketId,
     pub key: String,
     pub state: GenerationState,
-    /// Plaintext bytes.
     pub size: u64,
-    /// Quoted S3 ETag.
     pub etag: String,
     pub checksum_json: Option<String>,
     pub content_json: String,
     pub user_meta_json: String,
     pub extent_count: u32,
-    /// `Last-Modified`.
     pub created_at: UnixMs,
     pub retired_at: Option<UnixMs>,
+}
+
+/// The R2 copies of an extent that the catalogue counts
+/// (`hot_cache_bytes`, `hot_safety_bytes`). A cache fill is counted
+/// before its write and a released safety copy from its release, so a
+/// counted copy can be gone (an eviction raced the read) but a copy
+/// that is not counted is rare (see `sql/hot.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R2Copies {
+    pub cache: bool,
+    pub safety: bool,
 }
 
 /// `extents` row. `Debug` hides the wrapped file key.
@@ -894,15 +846,12 @@ pub struct GenerationRow {
 pub struct ExtentRow {
     pub id: ExtentId,
     pub bucket_id: BucketId,
-    /// `None` while the extent is only an upload part.
     pub generation_id: Option<GenerationId>,
     pub state: ExtentState,
     pub seq: Option<u32>,
     pub plain_offset: Option<u64>,
     pub plain_size: u64,
-    /// `media::ciphertext_size(plain_size)`.
     pub cipher_size: u64,
-    /// 48-byte `media.v1` header.
     pub media_header: Vec<u8>,
     /// `1` = `KeyMode::Random`.
     pub key_mode: u8,
@@ -947,7 +896,6 @@ impl fmt::Debug for ExtentRow {
     }
 }
 
-/// `articles` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArticleRow {
     pub extent_id: ExtentId,
@@ -959,7 +907,6 @@ pub struct ArticleRow {
     pub headers: Vec<u8>,
     pub cipher_offset: u64,
     pub cipher_len: u64,
-    /// SHA-256 of the decoded article payload.
     pub payload_sha256: [u8; 32],
     /// The article's own random yEnc name: it is posted as one standalone
     /// single-part yEnc file. `None` is a row planned before standalone
@@ -970,20 +917,15 @@ pub struct ArticleRow {
     pub provider_id: Option<String>,
     /// The first post. The provider's retention counts from here.
     pub posted_at: Option<UnixMs>,
-    /// The last time the article was posted again (a repost to a
-    /// backbone that lacked it). `None` = never.
     pub reposted_at: Option<UnixMs>,
 }
 
 impl ArticleRow {
-    /// The newest time the article was posted anywhere: the first post or
-    /// a later repost. `None` = no post time is recorded.
     pub fn last_posted_at(&self) -> Option<UnixMs> {
         self.posted_at.max(self.reposted_at)
     }
 }
 
-/// Longest yEnc name an article row may carry (the catalogue's CHECK).
 pub const MAX_YENC_NAME_LEN: usize = 64;
 
 /// A stored yEnc name is 1 to [`MAX_YENC_NAME_LEN`] lowercase ASCII
@@ -998,7 +940,6 @@ pub fn valid_yenc_name(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
-/// `verifications` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationRow {
     pub extent_id: ExtentId,
@@ -1012,7 +953,6 @@ pub struct VerificationRow {
     pub kind: VerifyKind,
 }
 
-/// Latest verification per backbone for the extent's current `plan_rev`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BackboneStatus {
     pub backbone: String,
@@ -1022,15 +962,14 @@ pub struct BackboneStatus {
     pub articles_ok: u32,
     pub articles_total: u32,
     pub result: VerifyResult,
-    /// How the articles were checked. Only a `Body` pass is a full check.
     pub kind: VerifyKind,
-    /// `result = ok` and `articles_ok = articles_total = article_count`:
-    /// a complete pass of its `kind`. Whether that is enough for a
+    /// `result = ok` and `articles_ok = articles_total` = every article
+    /// of the plan (`article_count`, and `parity_count` when the plan has
+    /// parity articles): a complete pass of its `kind`. Whether that is enough for a
     /// release is `verify::releasable`'s decision, never this flag's.
     pub counts: bool,
 }
 
-/// `uploads` row (state, revision and completion receipt).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadRow {
     pub id: UploadId,
@@ -1041,26 +980,25 @@ pub struct UploadRow {
     pub state: UploadState,
     pub revision: u64,
     pub completed_generation_id: Option<GenerationId>,
-    /// SHA-256 of the canonical `(part_number, etag)` list.
     pub complete_digest: Option<[u8; 32]>,
     pub result_etag: Option<String>,
+    pub result_checksum_json: Option<String>,
+    pub sha256_composite: bool,
     pub initiated_at: UnixMs,
 }
 
-/// `upload_parts` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadPartRow {
     pub upload_id: UploadId,
-    /// 1..=10000.
     pub part_number: u16,
     pub extent_id: ExtentId,
     pub size: u64,
     pub etag: String,
+    /// Base64 SHA-256, present only when validated against the upload body.
+    pub checksum_sha256: Option<String>,
     pub uploaded_at: UnixMs,
 }
 
-/// One extent of a part of an open upload. A part body above one extent
-/// is stored as several, numbered in body order from 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartExtent {
     pub part_number: u16,
@@ -1068,7 +1006,6 @@ pub struct PartExtent {
     pub extent: ExtentRow,
 }
 
-/// `gc` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcRow {
     pub id: i64,
@@ -1078,14 +1015,12 @@ pub struct GcRow {
     pub done_at: Option<UnixMs>,
 }
 
-/// Which blob store a GC step addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobStoreKind {
     Safety,
     Cache,
 }
 
-/// What `Catalog::gc_begin` decided for one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GcStep {
     /// Delete this blob, then call `gc_done`.
@@ -1096,7 +1031,6 @@ pub enum GcStep {
     Skipped,
 }
 
-/// One due outbox row (dispatcher input).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueRow {
     pub extent_id: ExtentId,
@@ -1104,23 +1038,18 @@ pub struct DueRow {
     pub stage: OutboxStage,
 }
 
-/// What a queue job needs about its extent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobExtent {
     pub extent: ExtentRow,
     pub bucket: Bucket,
     pub generation_state: GenerationState,
-    /// How many parity articles the extent's plan has
-    /// (`extents.parity_count`). `None` = no parity.
     pub parity_count: Option<u32>,
 }
 
-/// Admin view of one extent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtentStatus {
     pub extent_id: ExtentId,
     pub seq: Option<u32>,
-    /// `None` when the extent has no outbox row.
     pub stage: Option<OutboxStage>,
     pub attempts: u32,
     pub safety_state: SafetyState,
@@ -1129,8 +1058,6 @@ pub struct ExtentStatus {
     pub backbones: Vec<BackboneStatus>,
 }
 
-/// Admin view of a live object (`GET /_admin/objects/<b>/<k>`). Cache
-/// presence is not catalogue state; the admin handler adds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectStatus {
     pub generation: GenerationRow,
@@ -1144,21 +1071,14 @@ pub struct ObjectStatus {
 /// and not against one read earlier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Precondition {
-    /// `If-None-Match: *`: the key has no live object.
     Absent,
-    /// `If-Match: *`: the key has a live object.
     Exists,
-    /// `If-Match: <etag>`: the key's live object has this ETag, stored
-    /// form (with its quotes).
     Etag(String),
 }
 
-/// Why a [`Precondition`] does not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreconditionError {
-    /// `412 PreconditionFailed`.
     Failed,
-    /// `404 NoSuchKey`: `If-Match`, and the key has no live object.
     NoSuchKey,
 }
 
@@ -1179,8 +1099,6 @@ impl Precondition {
     }
 }
 
-/// Input of a single-PUT publication batch: the new generation and its
-/// freshly sealed extents (inserted as `committed`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitGeneration {
     pub generation: GenerationRow,
@@ -1200,7 +1118,130 @@ pub struct CopyGeneration {
     pub now: UnixMs,
 }
 
-/// Where one staged part extent lands in the completed object.
+db_enum!(
+    /// `bucket_versioning.status`. A bucket without a row never had
+    /// versioning configured, and S3 never returns it to that state.
+    VersioningStatus { Enabled => "Enabled", Suspended => "Suspended" }
+);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionStamp {
+    Unversioned,
+    Null,
+    Id(GenerationId),
+}
+
+impl VersionStamp {
+    pub fn of(id: &GenerationId, versioned: bool, configured: bool) -> Self {
+        match (versioned, configured) {
+            (true, _) => Self::Id(id.clone()),
+            (false, true) => Self::Null,
+            (false, false) => Self::Unversioned,
+        }
+    }
+
+    pub fn header(&self) -> Option<&str> {
+        match self {
+            Self::Unversioned => None,
+            Self::Null => Some("null"),
+            Self::Id(id) => Some(id.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionRef {
+    Null,
+    Id(GenerationId),
+}
+
+impl VersionRef {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == "null" {
+            return Some(Self::Null);
+        }
+        let hex = value.strip_prefix("g_")?;
+        (hex.len() == 29 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self::Id(GenerationId::new(value)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Null => "null",
+            Self::Id(id) => id.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectVersion {
+    pub generation: GenerationRow,
+    pub versioned: bool,
+    pub delete_marker: bool,
+}
+
+impl ObjectVersion {
+    pub fn version_id(&self) -> &str {
+        if self.versioned {
+            self.generation.id.as_str()
+        } else {
+            "null"
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectHead {
+    pub status: Option<VersioningStatus>,
+    pub current: Option<GenerationRow>,
+    pub current_versioned: bool,
+    pub marker: Option<VersionStamp>,
+}
+
+impl ObjectHead {
+    pub fn current_stamp(&self) -> VersionStamp {
+        match &self.current {
+            Some(g) => VersionStamp::of(&g.id, self.current_versioned, self.status.is_some()),
+            None => VersionStamp::Unversioned,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedVersion {
+    pub id: GenerationId,
+    pub key: String,
+    pub versioned: bool,
+    pub delete_marker: bool,
+    pub size: u64,
+    pub etag: String,
+    pub created_at: UnixMs,
+}
+
+impl ListedVersion {
+    pub fn version_id(&self) -> &str {
+        if self.versioned {
+            self.id.as_str()
+        } else {
+            "null"
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionQuery {
+    pub prefix: String,
+    pub after: Option<(String, Option<GenerationId>)>,
+    pub skip_prefix: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionDeleted {
+    pub version: VersionStamp,
+    pub delete_marker: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtentPlacement {
     pub extent_id: ExtentId,
@@ -1215,23 +1256,36 @@ pub struct ExtentPlacement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompleteUpload {
     pub generation: GenerationRow,
-    /// In part order.
     pub placements: Vec<ExtentPlacement>,
     pub now: UnixMs,
+    /// The answer's headers were sent before the publication (a deferred
+    /// Complete) and carry no version id: the batch is refused where the
+    /// bucket has versioning configured, and the client tries again.
+    pub headers_sent: bool,
 }
 
-/// `GET /_admin/status` catalogue figures.
+#[derive(Debug)]
+pub struct PartPlacement {
+    pub number: u16,
+    pub first: ExtentId,
+    pub seq: u32,
+    pub plain_offset: u64,
+}
+
+pub struct CompleteUploadParts {
+    pub generation: GenerationRow,
+    pub parts: Vec<PartPlacement>,
+    pub now: UnixMs,
+    pub headers_sent: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OutboxStats {
-    /// Row count per stage; stages with no rows are omitted.
     pub by_stage: Vec<(OutboxStage, u64)>,
     pub dead: u64,
-    /// Last `Catalog::record_dispatch` (`meta.last_dispatch_at`).
     pub last_dispatch_at: Option<UnixMs>,
 }
 
-/// Hot-tier totals. Pinned bytes are safety copies that are not yet
-/// released; evictable bytes are released safety copies and cache fills.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct HotStats {
     pub pinned_bytes: u64,
@@ -1240,16 +1294,128 @@ pub struct HotStats {
     pub evictable_extents: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotShape {
+    pub evictable_bytes: u64,
+    pub never_read_bytes: u64,
+    pub oldest_read_at: Option<UnixMs>,
+}
+
+/// Where the eviction job's listing is in the eviction order, between the
+/// steps of one drain (`scan_cursors`, key `evict`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvictCursor {
+    Start,
+    After(i64, String),
+    /// Kept fills from this cursor on are still to be written to the
+    /// safety store: the next step does that first, even when the tier is
+    /// no longer over its cap.
+    Promote(Box<EvictCursor>),
+    /// A promote-only sweep of the whole eviction order under the rule
+    /// with this fingerprint, at this cursor: after a change of the
+    /// rule's inputs, every kept fill is written to the safety store,
+    /// whatever the cap.
+    Sweep(String, Box<EvictCursor>),
+}
+
+impl EvictCursor {
+    /// A value this code did not write reads as the start.
+    pub fn parse(v: &str) -> EvictCursor {
+        if let Some(rest) = v.strip_prefix("sweep:") {
+            return match rest.split_once(':') {
+                Some((fp, inner)) if !fp.is_empty() => match EvictCursor::parse(inner) {
+                    inner @ (EvictCursor::Start | EvictCursor::After(..)) => {
+                        EvictCursor::Sweep(fp.to_owned(), Box::new(inner))
+                    }
+                    _ => EvictCursor::Start,
+                },
+                _ => EvictCursor::Start,
+            };
+        }
+        if let Some(rest) = v.strip_prefix("promote:") {
+            return match EvictCursor::parse(rest) {
+                // Never nested: a value this code did not write.
+                EvictCursor::Promote(_) | EvictCursor::Sweep(..) => EvictCursor::Start,
+                inner => EvictCursor::Promote(Box::new(inner)),
+            };
+        }
+        match v.split_once(':') {
+            Some(("after", rest)) => match rest.split_once(':') {
+                Some((read, id)) => read
+                    .parse()
+                    .map(|read| EvictCursor::After(read, id.to_owned()))
+                    .unwrap_or(EvictCursor::Start),
+                None => EvictCursor::Start,
+            },
+            _ => EvictCursor::Start,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        match self {
+            EvictCursor::Start => "start".to_owned(),
+            EvictCursor::After(read, id) => format!("after:{read}:{id}"),
+            EvictCursor::Promote(inner) => format!("promote:{}", inner.encode()),
+            EvictCursor::Sweep(fp, inner) => format!("sweep:{fp}:{}", inner.encode()),
+        }
+    }
+}
+
+/// What lets a row of the eviction order go when it would delete the
+/// extent's last R2 copy: the release rule over its stored evidence
+/// ([`crate::verify::evidence_releasable`]) under the `counting`
+/// backbones, `required` and `mode`, and, with `scrub`, no scrub loss on
+/// record on them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictRule {
+    pub counting: Vec<String>,
+    pub required: u32,
+    pub scrub: bool,
+    pub mode: crate::config::VerifyMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictWindow {
+    pub rows: Vec<EvictCandidate>,
+    pub next: EvictCursor,
+    pub more: bool,
+    pub unproven: Vec<EvictKept>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictKept {
+    pub row: EvictCandidate,
+    pub resume: EvictCursor,
+    pub promote: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtentCipher {
+    pub bucket: BucketId,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub released: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictCheck {
+    Delete,
+    /// Unchanged since the begin, but the scrub has a loss of it on
+    /// record: both copies stay and the drain goes on past it.
+    Keep,
+    /// Its sequence moved since the begin (a re-pin, a refill, another
+    /// job): nothing is deleted, and the drain's target is no longer
+    /// known.
+    Moved,
+}
+
 /// An evictable extent as the catalogue listed it. `begin_evict` refuses
 /// it if anything here has changed since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvictCandidate {
     pub extent: ExtentId,
-    /// Bytes of the released safety copy still in R2.
     pub safety_bytes: u64,
-    /// Bytes of the cache fill in R2.
     pub cache_bytes: u64,
-    /// `extents.evict_seq` when listed.
     pub seq: u64,
     /// The safety copy was pinned when listed: only the cache fill may
     /// go, and the eviction must not touch the safety copy.
@@ -1257,7 +1423,6 @@ pub struct EvictCandidate {
 }
 
 impl EvictCandidate {
-    /// Bytes an eviction of this candidate frees.
     pub fn evictable_bytes(&self) -> u64 {
         match self.pinned {
             true => self.cache_bytes,
@@ -1282,33 +1447,23 @@ db_enum!(
     }
 );
 
-/// ListObjectsV2 catalogue query. The service turns a prefix into the
-/// `[prefix, successor(prefix))` range and folds delimiters in Rust.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListQuery {
     pub prefix: String,
     pub delimiter: Option<String>,
-    /// Exclusive lower bound (`start-after` or the token's `after`).
     pub after: Option<String>,
-    /// Common prefix already emitted; the scan resumes at its successor.
     pub skip_prefix: Option<String>,
     pub max_keys: u32,
 }
 
-/// ListMultipartUploads catalogue query: the open uploads of a bucket in
-/// `(key, upload id)` order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadListQuery {
     pub prefix: String,
-    /// Exclusive lower bound: every key after this one and, with an
-    /// upload id, also the later uploads of the key itself.
     pub after: Option<(String, Option<String>)>,
-    /// Common prefix already emitted; the scan resumes at its successor.
     pub skip_prefix: Option<String>,
     pub limit: u32,
 }
 
-/// One open multipart upload, as a listing shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenUpload {
     pub key: String,
@@ -1316,7 +1471,6 @@ pub struct OpenUpload {
     pub initiated_at: UnixMs,
 }
 
-/// One listed object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListEntry {
     pub key: String,
@@ -1325,14 +1479,12 @@ pub struct ListEntry {
     pub last_modified: UnixMs,
 }
 
-/// Where the next page starts (the service tags it into a token).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListCursor {
     pub after: String,
     pub skip_prefix: Option<String>,
 }
 
-/// One page of a listing; `next` is `Some` iff truncated.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ListPage {
     pub entries: Vec<ListEntry>,
@@ -1340,15 +1492,11 @@ pub struct ListPage {
     pub next: Option<ListCursor>,
 }
 
-// ---------------------------------------------------------------------------
-// Jobs
-// ---------------------------------------------------------------------------
-
-/// Current job message version.
 pub const JOB_VERSION: u8 = 1;
 
-/// Queue message: a reference only (under 200 bytes of JSON). The D1
-/// `outbox` row is the durable obligation.
+pub const MAX_POSTS_PER_MESSAGE: usize = 5;
+
+/// Queue message carrying references to durable catalogue obligations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Job {
@@ -1369,33 +1517,109 @@ pub enum Job {
         generation: GenerationId,
         stage: OutboxStage,
         at: UnixMs,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_extents: Vec<ExtentId>,
     },
     Gc {
         v: u8,
     },
-    /// Hot-tier eviction. `remaining` is the number of bytes a drain
-    /// still has to evict, carried from one step to the next so that only
-    /// its first step totals the evictable bytes. 0 starts a drain: the
-    /// job totals them and acts only if they exceed the cap.
     Evict {
         v: u8,
         remaining: u64,
     },
-    /// Sweep of one sliced write that was never published: its
-    /// `write_intents` rows name the safety blobs to delete.
     Sweep {
         v: u8,
         write: WriteId,
     },
-    /// One step of a pass of the recovery copy (`crate::copy`), from
-    /// `cursor`. `pass` is the time the pass started. Run by the adapter
-    /// that holds the recovery store, not by `run_job`: it needs no
-    /// catalogue and runs while the catalogue is closed.
     RecoveryCopy {
         v: u8,
         pass: UnixMs,
         cursor: String,
     },
+    Scrub {
+        v: u8,
+    },
+}
+
+impl Job {
+    pub fn extent(&self) -> Option<&ExtentId> {
+        match self {
+            Job::Extent { extent, .. } | Job::Wake { extent, .. } => Some(extent),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn groups_posts(&self) -> bool {
+        self.is_wake_group()
+            && matches!(
+                self,
+                Self::Wake {
+                    stage: OutboxStage::Post,
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn is_wake_group(&self) -> bool {
+        matches!(self, Self::Wake {
+            v: JOB_VERSION, stage: OutboxStage::Post | OutboxStage::Verify, additional_extents, ..
+        } if !additional_extents.is_empty() && additional_extents.len() < MAX_POSTS_PER_MESSAGE)
+    }
+
+    /// Runs the extents of a due wake in order, retaining the per-extent
+    /// lease, trace and recovery hint. A retry replays the envelope, so
+    /// completed extents are skipped by their outbox claims.
+    pub async fn deliver<F, Fut>(
+        &self,
+        mut can_start: impl FnMut() -> bool,
+        mut run: F,
+    ) -> JobOutcome
+    where
+        F: FnMut(Job) -> Fut,
+        Fut: core::future::Future<Output = JobOutcome>,
+    {
+        let Self::Wake {
+            v,
+            extent,
+            generation,
+            stage,
+            additional_extents,
+            ..
+        } = self
+        else {
+            return run(self.clone()).await;
+        };
+        if additional_extents.is_empty() {
+            return run(self.clone()).await;
+        }
+        if !matches!(stage, OutboxStage::Post | OutboxStage::Verify)
+            || *v != JOB_VERSION
+            || additional_extents.len() >= MAX_POSTS_PER_MESSAGE
+        {
+            return JobOutcome::Ack;
+        }
+        let mut retry = None::<u32>;
+        for extent in core::iter::once(extent).chain(additional_extents) {
+            if !can_start() {
+                let delay_secs = crate::jobs::INFRA_RETRY_SECS;
+                return JobOutcome::Retry {
+                    delay_secs: retry.map_or(delay_secs, |prev| prev.max(delay_secs)),
+                };
+            }
+            let job = Self::Extent {
+                v: *v,
+                extent: extent.clone(),
+                generation: generation.clone(),
+                stage: *stage,
+            };
+            if let JobOutcome::Retry { delay_secs } = run(job).await {
+                retry = Some(retry.map_or(delay_secs, |prev| prev.max(delay_secs)));
+            }
+        }
+        retry.map_or(JobOutcome::Ack, |delay_secs| JobOutcome::Retry {
+            delay_secs,
+        })
+    }
 }
 
 impl Job {
@@ -1409,103 +1633,252 @@ impl Job {
     }
 }
 
-/// What the queue consumer does with a message after `run_job`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobOutcome {
     Ack,
     Retry { delay_secs: u32 },
 }
 
-/// Result of one cron dispatcher run.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HotCtlMax {
+    Bytes(u64),
+    Unbounded(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HotCtlReport {
+    pub mode: &'static str,
+    pub cap_before: u64,
+    pub cap_after: u64,
+    pub target_before: u64,
+    pub target: u64,
+    pub max: HotCtlMax,
+    pub step: &'static str,
+    pub reason: &'static str,
+    pub cap_reason: &'static str,
+    pub at: Option<i64>,
+    pub actual_evictable_bytes: u64,
+    pub tau_h: Option<f64>,
+    pub rho_gib_h: Option<f64>,
+    #[serde(rename = "H")]
+    pub hit_ratio: Option<f64>,
+    pub hit_floor_breached: bool,
+    pub reads_day: Option<f64>,
+    pub save_usd_mo: Option<f64>,
+    pub input_rates: Option<HotCtlRates>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HotCtlRates {
+    pub hit_bytes_day: f64,
+    pub miss_bytes_day: [f64; crate::hotctl::MISS_BUCKETS],
+}
+
+impl HotCtlReport {
+    pub fn log_line(&self) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct LogLine<'a> {
+            hot_ctl: &'a HotCtlReport,
+        }
+        serde_json::to_string(&LogLine { hot_ctl: self })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DispatchReport {
     pub enqueued: u32,
     pub gc_enqueued: bool,
-    /// Evictable bytes exceeded the hot-tier cap: an eviction job was sent.
     pub evict_enqueued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_ctl: Option<HotCtlReport>,
     pub buried: u64,
     pub permits_seeded: bool,
-    /// `done` extents with too few verified backbones sent back to verify,
-    /// and cancelled postings of referenced extents re-armed.
     pub redriven: u64,
-    /// Marking sent rows failed: those rows are sent again by the next
-    /// run. The rest of the run went on.
     pub mark_failed: bool,
-    /// The re-drive failed; the rest of the run went on without it.
     pub redrive_failed: bool,
-    /// The hot-tier check failed; the rest of the run went on without it.
     pub evict_failed: bool,
-    /// The catalogue is behind its rollback stamp: nothing else was done.
     pub rolled_back: bool,
-    /// The rollback stamp was not raised; the rest of the run went on.
     pub stamp_failed: bool,
-    /// Sliced writes that were never published and were sent to the sweep.
     pub sweeps_enqueued: u32,
-    /// Listing those writes failed; the rest of the run went on without it.
     pub sweep_failed: bool,
-    /// Fewer backbones count toward a release than `REQUIRED_BACKBONES`:
-    /// nothing is released until the provider list is put right.
     pub release_paused: bool,
-    /// The backbones that are read in full for every extent just now,
-    /// because a full read of a sampled extent failed there
-    /// (`VERIFY_MODE=light`). Empty is the normal state.
     pub verify_escalated: Vec<String>,
-    /// Plans that were rows in `articles` and are packed now.
     pub plans_packed: u32,
-    /// Packing failed; the rest of the run went on without it.
     pub pack_failed: bool,
-    /// How long this run left a sent post row alone, in seconds: the
-    /// resend timeout, or longer while the post queues still held
-    /// messages from before the row's mark. 0: the run did not get as
-    /// far as the send.
     pub resend_post_secs: u32,
-    /// The same for a sent verify or release row and the verify queues.
     pub resend_verify_secs: u32,
-    /// Table rows this run counted for a recount of the usage counters.
     pub recount_rows: u64,
-    /// A recount ended in this run and found this many counters that
-    /// differed from the tables. 0 is the expected figure.
     pub recount_drift: Option<u64>,
-    /// The recount step failed; the rest of the run went on without it.
     pub recount_failed: bool,
+    pub scrub_enqueued: bool,
+    pub scrub_failed: bool,
 }
 
-/// The oldest message that waits in the queues of one kind, as far as
-/// the queues say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubResult {
+    Ok,
+    Suspect,
+    Repairing,
+    Stalled,
+    Unrecoverable,
+    Skipped,
+    Deferred,
+}
+
+impl ScrubResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScrubResult::Ok => "ok",
+            ScrubResult::Suspect => "suspect",
+            ScrubResult::Repairing => "repairing",
+            ScrubResult::Stalled => "stalled",
+            ScrubResult::Unrecoverable => "unrecoverable",
+            ScrubResult::Skipped => "skipped",
+            ScrubResult::Deferred => "deferred",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ScrubResult> {
+        Some(match s {
+            "ok" => ScrubResult::Ok,
+            "suspect" => ScrubResult::Suspect,
+            "repairing" => ScrubResult::Repairing,
+            "stalled" => ScrubResult::Stalled,
+            "unrecoverable" => ScrubResult::Unrecoverable,
+            "skipped" => ScrubResult::Skipped,
+            "deferred" => ScrubResult::Deferred,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrubCandidate {
+    pub extent: ExtentRow,
+    /// `None` = never checked, or a value this version does not know.
+    pub last: Option<ScrubResult>,
+    pub last_scrubbed_at: Option<UnixMs>,
+    pub watch_at: Option<UnixMs>,
+    pub checks: Vec<ScrubCheck>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubSampleState {
+    pub week: i64,
+    pub taken: u32,
+    pub after: Option<(i64, String)>,
+    pub ok: u32,
+    pub missing: u32,
+    pub oldest_ok_ms: Option<i64>,
+    pub youngest_missing_ms: Option<i64>,
+    #[serde(default)]
+    pub unknown_age: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrubCheck {
+    pub backbone: String,
+    pub full: bool,
+    pub due_at: UnixMs,
+    pub phase_at: UnixMs,
+    pub loss_at: Option<UnixMs>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrubRun {
+    pub checked: u32,
+    pub ok: u32,
+    pub suspect: u32,
+    pub repaired: u32,
+    pub unrecoverable: u32,
+    pub stalled: u32,
+    pub incident: Option<String>,
+    pub blocked: Vec<String>,
+    pub incident_clean: u64,
+    pub incident_clean_by: Vec<(String, u64)>,
+    pub incident_body_by: Vec<String>,
+    pub bytes_read: u64,
+    pub refetched: u32,
+    pub ended: ScrubEnd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrubEnd {
+    #[default]
+    Idle,
+    Quota,
+    Time,
+    Busy,
+    Incident,
+    Stopped,
+}
+
+impl ScrubEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScrubEnd::Idle => "idle",
+            ScrubEnd::Quota => "quota",
+            ScrubEnd::Time => "time",
+            ScrubEnd::Busy => "busy",
+            ScrubEnd::Incident => "incident",
+            ScrubEnd::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrubState {
+    pub lease_token: u64,
+    pub lease_until: Option<UnixMs>,
+    pub runs: u64,
+    pub checked: u64,
+    pub ok: u64,
+    pub suspect: u64,
+    pub repaired: u64,
+    pub unrecoverable: u64,
+    pub stalled: u64,
+    pub incidents: u64,
+    pub bytes_read: u64,
+    pub last_run_at: Option<UnixMs>,
+    pub last_unrecoverable_at: Option<UnixMs>,
+    pub last_incident_at: Option<UnixMs>,
+    pub last_incident: Option<String>,
+    pub incident_clean: u64,
+    pub incident_clean_by: Vec<(String, u64)>,
+    pub incident_body_by: Vec<String>,
+}
+
+impl ScrubState {
+    pub fn blocked(&self) -> Vec<String> {
+        match self.last_incident.as_deref() {
+            None => Vec::new(),
+            Some(text) => serde_json::from_str(text).unwrap_or_else(|_| vec![text.to_owned()]),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Oldest {
-    /// Not known: a queue of the kind did not say, or what it said
-    /// could not be used.
     #[default]
     Unknown,
-    /// No queue of the kind holds a message.
     Empty,
-    /// When the oldest message still in a queue of the kind was sent.
     At(UnixMs),
 }
 
-/// What waits in the queues the dispatcher sends an extent's jobs to
-/// (`JobSink::backlog`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Backlog {
-    /// The queues of the post jobs.
     pub post: Oldest,
-    /// The queues of the verify and release jobs.
     pub verify: Oldest,
 }
 
-/// How long the dispatcher leaves a row alone after it sent a job for
-/// it (`Catalog::due`), by the kind of queue the job went to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resend {
-    /// Seconds for a row in `post`.
     pub post_secs: u32,
-    /// Seconds for a row in `verify` or `release`.
     pub verify_secs: u32,
 }
 
 impl Resend {
-    /// The same wait for every stage.
     pub fn after(secs: u32) -> Self {
         Resend {
             post_secs: secs,
@@ -1514,11 +1887,6 @@ impl Resend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Write intents
-// ---------------------------------------------------------------------------
-
-/// What the fence of a sweep found (`Catalog::fence_intents`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntentFence {
     /// The rows are `sweeping`: no publication of this write can commit
@@ -1527,44 +1895,29 @@ pub enum IntentFence {
         generation: Option<GenerationId>,
         extents: Vec<ExtentId>,
     },
-    /// No row of the write is due: published, swept, kept or too young.
     Gone,
-    /// A replay is under way; nothing was changed.
     Refused,
     /// The write has a generation or an extent row: it was published
     /// after all. Its intent rows were deleted; no blob may be touched.
     Published,
 }
 
-/// `write_intents` as `GET /_admin/status` reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IntentStats {
     /// Writes whose blobs the sweep left in place because a recovery
     /// record of the write exists. Nothing reclaims them yet.
     pub kept_writes: u64,
-    /// Safety blobs of those writes, at most one slice each.
     pub kept_slices: u64,
     /// `created_at` of the oldest of them: its request began then, and
     /// its recovery record is not older. A replay that starts no later
     /// reads the record of every kept write.
     pub oldest_kept_at: Option<UnixMs>,
-    /// Writes the sweep has still to look at: given up by their request,
-    /// or older than the grace period.
     pub waiting_writes: u64,
-    /// `created_at` of the oldest of them.
     pub oldest_waiting_at: Option<UnixMs>,
-    /// Writes of requests that can still be running.
     pub open_writes: u64,
-    /// Times the sweep met a write it could not explain: one it kept, or
-    /// one that had catalogue rows next to its intents.
     pub anomalies: u64,
 }
 
-// ---------------------------------------------------------------------------
-// HTTP boundary
-// ---------------------------------------------------------------------------
-
-/// Request method as the router needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -1599,7 +1952,6 @@ impl Method {
     }
 }
 
-/// A streamed body chunk sequence. `!Send` (workers-rs streams are).
 pub type ByteStream = LocalBoxStream<'static, Result<Vec<u8>>>;
 
 /// Request body. The adapter never buffers it; only
@@ -1615,7 +1967,6 @@ pub enum Body {
     },
 }
 
-/// One S3 or admin request as the Worker received it.
 pub struct S3Request {
     pub method: Method,
     /// Origin-form target (path and query) exactly as received.
@@ -1626,7 +1977,6 @@ pub struct S3Request {
 }
 
 impl S3Request {
-    /// First header with this (lowercase) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -1646,29 +1996,20 @@ impl fmt::Debug for S3Request {
     }
 }
 
-/// Response body.
 pub enum RespBody {
     Empty,
     Bytes(Vec<u8>),
     Stream(ByteStream),
-    /// An XML document that is still being computed: buffered when it is
-    /// done soon, else streamed with keepalive whitespace (see
-    /// [`crate::keepalive`]).
     Deferred(crate::keepalive::Deferred),
-    /// A large GET body that the runtime fetches in sub-ranges, each from
-    /// an invocation of its own (see [`crate::fanout`]).
     Fanout(crate::fanout::Fanout),
 }
 
-/// One response.
 pub struct S3Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: RespBody,
 }
 
-/// Text as XML character data. Whatever XML 1.0 cannot carry becomes
-/// U+FFFD.
 fn xml_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -1686,7 +2027,6 @@ fn xml_text(value: &str) -> String {
     out
 }
 
-/// What an S3 XML error document starts with ([`S3Response::error`]).
 const ERROR_OPEN: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>";
 const ERROR_CLOSE: &str = "</Error>";
 
@@ -1703,14 +2043,35 @@ pub fn safe_request_id(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
-/// The ID of a request that came with no ray ID (a service binding):
-/// the time in milliseconds and 32 random bits, in hex, then `-local`.
-/// Always a [`safe_request_id`], so it reaches the header and the log.
 pub fn local_request_id(now_ms: u64, random: u32) -> String {
     format!("{now_ms:011x}{random:08x}-local")
 }
 
+fn written_ids(tail: &[u8]) -> bool {
+    let Ok(tail) = std::str::from_utf8(tail) else {
+        return false;
+    };
+    let Some(rest) = tail.strip_prefix("<RequestId>") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once("</RequestId><HostId>") else {
+        return false;
+    };
+    safe_request_id(id).is_some() && rest == format!("{id}</HostId>{ERROR_CLOSE}")
+}
+
 impl S3Response {
+    pub fn vary_on_origin(&mut self) {
+        if !self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("vary")
+                && value
+                    .split(',')
+                    .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case("Origin"))
+        }) {
+            self.headers.push(("vary".into(), "Origin".into()));
+        }
+    }
+
     /// S3 XML error document. `code` and `message` must be static text,
     /// never request data.
     pub fn error(status: u16, code: &str, message: &str) -> S3Response {
@@ -1765,26 +2126,45 @@ impl S3Response {
             n.eq_ignore_ascii_case("content-type") && v.eq_ignore_ascii_case("application/xml")
         });
         if let (true, true, RespBody::Bytes(body)) = (self.status >= 400, xml, &mut self.body) {
-            if body.starts_with(ERROR_OPEN.as_bytes())
-                && body.ends_with(ERROR_CLOSE.as_bytes())
-                && !body
+            if body.starts_with(ERROR_OPEN.as_bytes()) && body.ends_with(ERROR_CLOSE.as_bytes()) {
+                let end = match body
                     .windows(b"<RequestId>".len())
-                    .any(|w| w == b"<RequestId>")
-            {
-                body.truncate(body.len() - ERROR_CLOSE.len());
-                body.extend_from_slice(
-                    format!("<RequestId>{id}</RequestId><HostId>{id}</HostId>{ERROR_CLOSE}")
-                        .as_bytes(),
-                );
-                // A length set for the shorter document no longer holds.
-                self.headers
-                    .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                    .rposition(|w| w == b"<RequestId>")
+                {
+                    None => Some(body.len() - ERROR_CLOSE.len()),
+                    Some(at) if written_ids(&body[at..]) => Some(at),
+                    Some(_) => None,
+                };
+                if let Some(end) = end {
+                    body.truncate(end);
+                    body.extend_from_slice(
+                        format!("<RequestId>{id}</RequestId><HostId>{id}</HostId>{ERROR_CLOSE}")
+                            .as_bytes(),
+                    );
+                    self.headers
+                        .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                }
             }
         }
         self
     }
 
-    /// `501 NotImplemented`.
+    pub fn error_code(&self) -> Option<&str> {
+        let RespBody::Bytes(body) = &self.body else {
+            return None;
+        };
+        if self.status < 400 {
+            return None;
+        }
+        let rest = body.strip_prefix(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>".as_slice())?;
+        let rest = rest.strip_prefix(b"\n".as_slice()).unwrap_or(rest);
+        let rest = rest.strip_prefix(b"<Error><Code>".as_slice())?;
+        let end = rest.iter().position(|&b| b == b'<')?;
+        std::str::from_utf8(&rest[..end])
+            .ok()
+            .filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+
     pub fn not_implemented() -> S3Response {
         S3Response::error(
             501,
@@ -1803,20 +2183,9 @@ impl fmt::Debug for S3Response {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Usage counters
-// ---------------------------------------------------------------------------
-
-/// The catalogue-wide usage counters (`usage_global`, row 1). Signed: a
-/// counter that has drifted below zero is reported as it is, for the
-/// recount to explain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct UsageCounters {
-    /// `false` until a recount has switched the counters on. The figures
-    /// mean nothing before that.
     pub seeded: bool,
-    /// Extents whose safety copy is held or releasing, and their
-    /// ciphertext bytes: what R2 must keep.
     pub extents_unreleased: i64,
     pub unreleased_bytes: i64,
     pub extents_released: i64,
@@ -1828,18 +2197,15 @@ pub struct UsageCounters {
     pub outbox_done: i64,
     pub outbox_cancelled: i64,
     pub outbox_dead: i64,
-    /// Events since the counters were switched on.
     pub posts_total: i64,
     pub verifies_total: i64,
     pub releases_total: i64,
     pub dead_total: i64,
     pub failures_total: i64,
-    /// The hour still being counted, as `UnixMs / 3_600_000`.
     pub current: UsageHour,
 }
 
 impl UsageCounters {
-    /// Outbox rows of `stage`.
     pub fn outbox(&self, stage: OutboxStage) -> i64 {
         match stage {
             OutboxStage::Post => self.outbox_post,
@@ -1852,7 +2218,6 @@ impl UsageCounters {
     }
 }
 
-/// Events of one hour (`hour` = `UnixMs / 3_600_000`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct UsageHour {
     pub hour: i64,
@@ -1863,72 +2228,76 @@ pub struct UsageHour {
     pub failures: i64,
 }
 
-/// A finished recount of the usage counters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UsageRecount {
     pub started_at: UnixMs,
     pub finished_at: UnixMs,
-    /// Table rows it counted.
     pub rows: u64,
-    /// Whether its figures replaced the live counters.
     pub adopted: bool,
-    /// Counters (and buckets) whose live value differed from the count.
     pub drift: u64,
-    /// The live and the counted values, as JSON, when it compared them.
     pub detail: Option<String>,
 }
 
-/// A recount under way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RecountState {
     pub running: bool,
     pub started_at: UnixMs,
     pub rows_seen: u64,
-    /// The table being counted: `extents`, `outbox`, `generations`, or
-    /// `finish` when all three are counted.
     pub table: &'static str,
     pub adopt: bool,
 }
 
-/// What one step of a recount did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecountStep {
-    /// No recount is running; nothing was done.
     pub idle: bool,
-    /// Table rows counted while this step ran: this step's, and those
-    /// of a step that ran beside it. A progress figure; the record of
-    /// the recount has the exact total.
     pub rows: u64,
-    /// The recount ended with this step.
     pub finished: Option<UsageRecount>,
 }
 
-/// Everything the operations page reads, without a table scan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UsageSnapshot {
     pub counters: UsageCounters,
-    /// Live objects and their plaintext bytes, over all buckets.
     pub live_objects: i64,
     pub live_bytes: i64,
-    /// Bucket rows in the counters: buckets with a live object, and
-    /// those emptied since the last adopted recount.
     pub buckets_counted: u64,
-    /// The earliest `next_at` of the rows waiting in each stage.
     pub oldest_post: Option<UnixMs>,
     pub oldest_verify: Option<UnixMs>,
     pub oldest_release: Option<UnixMs>,
-    /// Completed hours that had an event, newest first: `hour` says
-    /// which, and an hour without events has no entry.
     pub hours: Vec<UsageHour>,
     pub recount: RecountState,
     pub last_recount: Option<UsageRecount>,
 }
 
-/// Live objects of one bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BucketUsage {
     pub bucket_id: String,
     pub name: String,
     pub live_objects: i64,
     pub live_bytes: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnixMs;
+
+    #[test]
+    fn a_stamp_a_moment_ahead_is_within_the_window() {
+        let now = UnixMs(1_000_000);
+        for ahead in [1, 2, 24, 5_000] {
+            assert!(now.within(now.plus_ms(ahead), 10_000), "{ahead} ms ahead");
+        }
+        assert!(now.within(now, 10_000));
+        assert!(now.within(now.plus_ms(-9_999), 10_000));
+        assert!(!now.within(now.plus_ms(-10_000), 10_000), "old");
+    }
+
+    #[test]
+    fn a_stamp_far_ahead_is_bounded() {
+        let now = UnixMs(1_000_000);
+        assert!(now.within(now.plus_ms(9_999), 10_000));
+        assert!(!now.within(now.plus_ms(10_000), 10_000));
+        assert!(!now.within(UnixMs(i64::MAX), 10_000));
+        assert!(!UnixMs(i64::MIN).within(UnixMs(i64::MAX), 10_000));
+        assert!(!UnixMs(i64::MAX).within(UnixMs(i64::MIN), 10_000));
+    }
 }

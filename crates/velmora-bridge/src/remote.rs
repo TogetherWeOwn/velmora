@@ -1,38 +1,10 @@
-//! The store of the recovery copy: a bucket at another S3-compatible
-//! provider, outside the account that holds everything else.
-//!
-//! This module can `PUT`, `HEAD` and list. It has no delete: a copy that
-//! could be removed from here would be lost together with its source.
-//!
-//! - Every request is signed (SigV4, signed payload hash) and sent over
-//!   the [`HttpSend`] port; the endpoint is `https` only.
-//! - A network error, a timeout, a 5xx or a 429 is tried again, four
-//!   tries in all with a growing pause. Every other status that is not
-//!   a 2xx (a 4xx, and also a redirect, which is never followed) is
-//!   [`RemoteError::Refused`] at once: a retry cannot help.
-//! - An answer is bounded: the request names the longest body that is
-//!   read ([`HttpRequest::max_answer`]).
-//! - A key is checked before it is signed: segments of letters, digits
-//!   and `-_.~`, none empty, `.` or `..`, so a request never leaves the
-//!   store's prefix. A listed key that does not pass the same check
-//!   is never taken for a copy.
-//! - A `PUT` carries `Content-MD5`, so the store refuses a body damaged
-//!   on the way, and is followed by a `HEAD` whose size and ETag must be
-//!   those of the bytes sent.
-//! - Neither key of the store nor an `Authorization` header is ever
-//!   formatted: [`RemoteConfig`]'s `Debug` shows `<redacted>` for the
-//!   access key and for the secret, and [`HttpRequest`]'s `Debug` shows
-//!   the method and the target only. [`HttpResponse`]'s `Debug` shows
-//!   the status and the length of the body, never the body or a header.
-
-// No `Send` bound is intended (see `ports`).
 #![allow(async_fn_in_trait)]
 
 use std::fmt;
 
 use base64::Engine;
+use quick_xml::{events::Event, Reader};
 use sha2::{Digest, Sha256};
-/// The longest list answer that is read.
 pub use velmora_s3_proto::sign::MAX_LIST_BYTES;
 use velmora_s3_proto::sign::{
     parse_list, sign_request, Listed, SigningKey, Unsigned, EMPTY_SHA256,
@@ -42,26 +14,17 @@ use crate::config::ConfigError;
 use crate::ports::Clock;
 use crate::types::Secret;
 
-/// Tries of one request, the first included.
 pub const TRIES: u32 = 4;
-/// Pause before the second try; each later pause is four times longer.
 pub const FIRST_PAUSE_MS: u64 = 200;
-/// Keys asked for in one list request.
 pub const LIST_LIMIT: u32 = 1000;
-/// The longest key a store may name. A listed key becomes the place a
-/// caller goes on from, so its length is bounded here.
 pub const MAX_KEY_BYTES: usize = 1024;
-/// The longest answer body that is read to a `HEAD` or a `PUT`: none is
-/// used, an error text is small.
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// A request for the [`HttpSend`] port. `Debug` leaves the headers out.
 pub struct HttpRequest {
     pub method: &'static str,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// The longest answer body to read, in bytes.
     pub max_answer: usize,
 }
 
@@ -71,9 +34,6 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// An answer. Header names are lowercase. `Debug` shows the status and
-/// the length of the body only: the error text of a store can name the
-/// access key.
 #[derive(Clone, Default)]
 pub struct HttpResponse {
     pub status: u16,
@@ -96,65 +56,152 @@ impl HttpResponse {
     }
 }
 
-/// No answer came: a network error or the adapter's timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoAnswer;
-
-/// Outbound HTTPS. An implementation:
-/// - bounds every request by a timeout;
-/// - never follows a redirect (the request is signed for one host): it
-///   returns the 3xx as the answer;
-/// - reads at most [`HttpRequest::max_answer`] bytes of the body, and
-///   returns [`NoAnswer`] when the body is longer.
-pub trait HttpSend {
-    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, NoAnswer>;
-    async fn pause(&self, ms: u64);
+pub enum TransportError {
+    NoAnswer,
+    BodyTooLong,
 }
 
-/// Why a request to the store did not do what was asked. Carries a
-/// status at most, never text from the store.
+pub trait HttpSend {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+    async fn pause(&self, ms: u64);
+    fn observe(&self, _: Problem) {}
+}
+
+/// Safe diagnostic fields only, never a key, URL, or provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub operation: &'static str,
+    pub kind: &'static str,
+    pub status: Option<u16>,
+    pub code: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Put,
+    Verify,
+    Plan,
+    List,
+    Get,
+}
+
+impl Operation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Put => "put",
+            Self::Verify => "verify",
+            Self::Plan => "plan",
+            Self::List => "list",
+            Self::Get => "get",
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Put => "PUT",
+            Self::Verify | Self::Plan => "HEAD",
+            Self::List | Self::Get => "GET",
+        }
+    }
+}
+
+pub const MAX_AUDIT_BYTES: usize = 1 << 20;
+
+fn known_s3_error_code(value: &str) -> Option<&'static str> {
+    [
+        "AccessDenied",
+        "AccountProblem",
+        "AllAccessDisabled",
+        "AuthorizationHeaderMalformed",
+        "BucketNotFound",
+        "ExpiredToken",
+        "InvalidAccessKeyId",
+        "InvalidArgument",
+        "InvalidBucketName",
+        "InvalidRequest",
+        "InvalidToken",
+        "MethodNotAllowed",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NotImplemented",
+        "QuotaExceeded",
+        "RequestTimeTooSkewed",
+        "ServiceUnavailable",
+        "SignatureDoesNotMatch",
+        "SlowDown",
+        "StorageQuotaExceeded",
+        "SubscriptionExpired",
+    ]
+    .into_iter()
+    .find(|code| *code == value)
+}
+
+pub fn s3_error_code(response: &HttpResponse) -> Option<&'static str> {
+    response
+        .header("x-amz-error-code")
+        .and_then(known_s3_error_code)
+        .or_else(|| {
+            let body = std::str::from_utf8(&response.body).ok()?;
+            let (_, error) = body.split_once("<Error>")?;
+            let (error, _) = error.split_once("</Error>")?;
+            let (_, code) = error.split_once("<Code>")?;
+            let (code, _) = code.split_once("</Code>")?;
+            known_s3_error_code(code.trim())
+        })
+}
+
+pub fn s3_audit_error_code(prefix: &[u8]) -> Option<&'static str> {
+    let mut xml = Reader::from_reader(prefix);
+    xml.config_mut().trim_text(true);
+    loop {
+        match xml.read_event().ok()? {
+            Event::Decl(_) | Event::Comment(_) => {}
+            Event::Start(tag) if tag.name().as_ref() == "Error" => break,
+            _ => return None,
+        }
+    }
+    loop {
+        match xml.read_event().ok()? {
+            Event::Start(tag) if tag.name().as_ref() == "Code" => {
+                let code = xml.read_text(tag.name()).ok()?;
+                return known_s3_error_code(code.trim());
+            }
+            Event::Start(tag) => {
+                xml.read_to_end(tag.name()).ok()?;
+            }
+            Event::Empty(tag) if tag.name().as_ref() == "Code" => return None,
+            Event::Empty(_) | Event::Comment(_) => {}
+            _ => return None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteError {
-    /// The request itself is refused (key, quota, permission): a 4xx,
-    /// or any other status that is neither a 2xx nor worth another try,
-    /// such as a redirect.
     Refused(u16),
-    /// No usable answer after every try.
     Unavailable,
-    /// The store answered, and what it holds is not what was sent.
     Mismatch,
-    /// The request cannot be signed: a key outside the safe alphabet, or
-    /// with an empty, `.` or `..` segment. Nothing was sent.
     Unsignable,
 }
 
-/// One page of what the store holds under the prefix, in key order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyPage {
-    /// The copies, named by their key here.
     pub objects: Vec<Listed>,
-    /// Keys that this module would not sign, so something else wrote
-    /// them (a console, another tool). None of them is a copy.
     pub foreign: Vec<String>,
-    /// There is more after this page.
     pub truncated: bool,
-    /// The last key of the page, of either kind: the next page starts
-    /// after it.
     pub last: Option<String>,
 }
 
-/// `RECOVERY_COPY` and the `E2_*` values, validated. `Debug` shows
-/// neither the access key nor the secret.
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
-    /// Host of the endpoint. A port is refused.
     pub host: String,
     pub region: String,
     pub bucket: String,
-    /// Put before every key; ends with `/`.
     pub prefix: String,
     pub access_key: Secret,
     pub secret_key: Secret,
+    parallel_fresh: bool,
 }
 
 fn safe(value: &str, extra: &[u8]) -> bool {
@@ -203,8 +250,6 @@ fn key_ok(key: &str) -> bool {
 }
 
 impl RemoteConfig {
-    /// `None` = the copy is off (`RECOVERY_COPY` unset or `off`). With
-    /// `on`, every other value is required and checked.
     pub fn from_vars(
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<RemoteConfig>, ConfigError> {
@@ -257,6 +302,7 @@ impl RemoteConfig {
             prefix,
             access_key,
             secret_key,
+            parallel_fresh: get("RECOVERY_COPY_PARALLEL_FRESH").is_some_and(|v| v.trim() == "on"),
         }))
     }
 }
@@ -270,7 +316,6 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     hex(&md5::compute(bytes).0)
 }
 
-/// The recovery store behind an [`HttpSend`].
 pub struct S3Remote<H: HttpSend> {
     cfg: RemoteConfig,
     http: H,
@@ -290,13 +335,49 @@ impl<H: HttpSend> S3Remote<H> {
         hex(&Sha256::digest(named.as_bytes())[..8])
     }
 
-    /// Signs and sends, with the retries of the module doc. A 2xx or a
-    /// 404 is returned; every other status is an error.
+    pub(crate) fn parallel_fresh(&self) -> bool {
+        self.cfg.parallel_fresh
+    }
+
+    pub fn transport(&self) -> &H {
+        &self.http
+    }
+
+    fn problem(
+        &self,
+        op: Operation,
+        kind: &'static str,
+        status: Option<u16>,
+        code: Option<&'static str>,
+    ) {
+        self.http.observe(Problem {
+            operation: op.name(),
+            kind,
+            status,
+            code,
+        });
+    }
+
+    fn mismatch(&self, op: Operation, status: u16) -> RemoteError {
+        self.problem(op, "mismatch", Some(status), None);
+        RemoteError::Mismatch
+    }
+
+    fn refused(&self, op: Operation, response: &HttpResponse) -> RemoteError {
+        self.problem(
+            op,
+            "refused",
+            Some(response.status),
+            s3_error_code(response),
+        );
+        RemoteError::Refused(response.status)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn call<T: Clock>(
         &self,
         clock: &T,
-        method: &'static str,
+        op: Operation,
         path: &str,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
@@ -313,6 +394,7 @@ impl<H: HttpSend> S3Remote<H> {
             secret: self.cfg.secret_key.expose().as_bytes(),
             region: &self.cfg.region,
         };
+        let method = op.method();
         let unsigned = Unsigned {
             method,
             path,
@@ -320,12 +402,16 @@ impl<H: HttpSend> S3Remote<H> {
             headers,
             payload_sha256: &payload_sha256,
         };
+        let tries = if op == Operation::Get { 1 } else { TRIES };
         let mut pause = FIRST_PAUSE_MS;
-        for attempt in 1..=TRIES {
+        for attempt in 1..=tries {
             // Signed anew for each try: the date is part of the signature.
             let now = clock.now().0;
             let signed = sign_request(&key, &self.cfg.host, now.div_euclid(1000), &unsigned)
-                .map_err(|_| RemoteError::Unsignable)?;
+                .map_err(|_| {
+                    self.problem(op, "unsignable", None, None);
+                    RemoteError::Unsignable
+                })?;
             let request = HttpRequest {
                 method,
                 url: format!("https://{}{}", self.cfg.host, signed.target),
@@ -333,44 +419,69 @@ impl<H: HttpSend> S3Remote<H> {
                 body: body.to_vec(),
                 max_answer,
             };
-            match self.http.send(&request).await {
-                // No answer, an answer longer than was asked for, a 5xx
-                // or a 429: tried again.
-                Err(NoAnswer) => {}
-                Ok(r) if r.body.len() > max_answer => {}
-                Ok(r) if (500..600).contains(&r.status) || r.status == 429 => {}
+            let exhausted = match self.http.send(&request).await {
+                Err(TransportError::BodyTooLong) if op == Operation::Get => {
+                    return Err(self.mismatch(op, 200));
+                }
+                Err(_) => None,
+                Ok(r) if r.body.len() > max_answer => {
+                    if op == Operation::Get && r.status == 200 {
+                        return Err(self.mismatch(op, r.status));
+                    }
+                    None
+                }
+                Ok(r) if (500..600).contains(&r.status) || r.status == 429 => Some(r),
+                Ok(r)
+                    if op == Operation::Get
+                        && (400..500).contains(&r.status)
+                        && r.status != 404
+                        && s3_error_code(&r) == Some("SlowDown") =>
+                {
+                    Some(r)
+                }
                 Ok(r) if (200..300).contains(&r.status) || r.status == 404 => return Ok(r),
-                Ok(r) => return Err(RemoteError::Refused(r.status)),
-            }
-            if attempt < TRIES {
-                // Up to half as long again, so that jobs do not retry in step.
+                Ok(r) => return Err(self.refused(op, &r)),
+            };
+            if attempt < tries {
                 let jitter = now.rem_euclid(1 + (pause / 2) as i64) as u64;
                 self.http.pause(pause + jitter).await;
                 pause *= 4;
+            } else if let Some(r) = exhausted {
+                self.problem(op, "retry_exhausted", Some(r.status), s3_error_code(&r));
+            } else {
+                self.problem(op, "no_answer", None, None);
             }
         }
         Err(RemoteError::Unavailable)
     }
 
-    /// The path of `key` in the store, under the bucket and the prefix.
-    fn path(&self, key: &str) -> Result<String, RemoteError> {
+    fn path(&self, op: Operation, key: &str) -> Result<String, RemoteError> {
         if !key_ok(key) {
+            self.problem(op, "unsignable", None, None);
             return Err(RemoteError::Unsignable);
         }
         Ok(format!("/{}/{}{key}", self.cfg.bucket, self.cfg.prefix))
     }
 
-    /// Size and ETag of the copy of `key`; `None` = there is none.
     pub async fn head<T: Clock>(
         &self,
         clock: &T,
         key: &str,
     ) -> Result<Option<Listed>, RemoteError> {
+        Ok(self.head_for(clock, key, Operation::Plan).await?.0)
+    }
+
+    async fn head_for<T: Clock>(
+        &self,
+        clock: &T,
+        key: &str,
+        op: Operation,
+    ) -> Result<(Option<Listed>, u16), RemoteError> {
         let r = self
             .call(
                 clock,
-                "HEAD",
-                &self.path(key)?,
+                op,
+                &self.path(op, key)?,
                 &[],
                 &[],
                 &[],
@@ -378,23 +489,58 @@ impl<H: HttpSend> S3Remote<H> {
             )
             .await?;
         if r.status == 404 {
-            return Ok(None);
+            return Ok((None, r.status));
         }
         let size = r.header("content-length").and_then(|v| v.parse().ok());
         let etag = r.header("etag").map(|v| v.trim_matches('"').to_string());
         match (size, etag) {
-            (Some(size), Some(etag)) => Ok(Some(Listed {
-                key: key.to_string(),
-                size,
-                etag,
-            })),
-            _ => Err(RemoteError::Mismatch),
+            (Some(size), Some(etag)) => Ok((
+                Some(Listed {
+                    key: key.to_string(),
+                    size,
+                    etag,
+                }),
+                r.status,
+            )),
+            _ => Err(self.mismatch(op, r.status)),
         }
     }
 
-    /// Stores `bytes` as the copy of `key` and proves that the store
-    /// holds exactly them: `Ok` only after a `HEAD` showed their size
-    /// and MD5.
+    pub async fn get<T: Clock>(
+        &self,
+        clock: &T,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        let op = Operation::Get;
+        let r = self
+            .call(
+                clock,
+                op,
+                &self.path(op, key)?,
+                &[],
+                &[],
+                &[],
+                MAX_AUDIT_BYTES,
+            )
+            .await?;
+        match r.status {
+            200 => Ok(Some(r.body)),
+            404 => {
+                let code = s3_error_code(&r);
+                if matches!(code, Some("NoSuchBucket" | "BucketNotFound")) {
+                    self.problem(op, "refused", Some(404), code);
+                    return Err(RemoteError::Refused(404));
+                }
+                self.problem(op, "missing", Some(404), code);
+                Ok(None)
+            }
+            status => {
+                self.problem(op, "unexpected_status", Some(status), None);
+                Err(RemoteError::Unavailable)
+            }
+        }
+    }
+
     pub async fn put<T: Clock>(
         &self,
         clock: &T,
@@ -408,32 +554,27 @@ impl<H: HttpSend> S3Remote<H> {
             ("content-md5", content_md5.as_str()),
             ("x-amz-meta-sha256", sha256.as_str()),
         ];
-        let path = self.path(key)?;
+        let op = Operation::Put;
+        let path = self.path(op, key)?;
         let r = self
-            .call(clock, "PUT", &path, &[], &headers, bytes, MAX_ANSWER_BYTES)
+            .call(clock, op, &path, &[], &headers, bytes, MAX_ANSWER_BYTES)
             .await?;
         if r.status == 404 {
-            // The bucket is not there.
-            return Err(RemoteError::Refused(404));
+            return Err(self.refused(op, &r));
         }
-        match self.head(clock, key).await? {
+        let (stored, status) = self.head_for(clock, key, Operation::Verify).await?;
+        match stored {
             Some(stored)
                 if stored.size == bytes.len() as u64
                     && stored.etag.eq_ignore_ascii_case(&hex(&md5)) =>
             {
                 Ok(())
             }
-            _ => Err(RemoteError::Mismatch),
+            _ => Err(self.mismatch(Operation::Verify, status)),
         }
     }
 
-    /// Up to [`LIST_LIMIT`] keys that start with `prefix` and sort after
-    /// `start_after`, in key order, named by their key here (without
-    /// the store's own prefix). An answer that is out of order or names
-    /// a key outside the range or longer than [`MAX_KEY_BYTES`] is an
-    /// error. A key this module would not
-    /// sign is no copy: it is given apart ([`CopyPage::foreign`]) and
-    /// the listing goes on. An object that is the store's prefix itself
+    /// An object that is the store's prefix itself
     /// (a "folder" made in a console) is left out altogether.
     pub async fn list<T: Clock>(
         &self,
@@ -453,14 +594,15 @@ impl<H: HttpSend> S3Remote<H> {
         if !start_after.is_empty() {
             query.push(("start-after", full_after.as_str()));
         }
+        let op = Operation::List;
         let path = format!("/{}", self.cfg.bucket);
         let r = self
-            .call(clock, "GET", &path, &query, &[], &[], MAX_LIST_BYTES)
+            .call(clock, op, &path, &query, &[], &[], MAX_LIST_BYTES)
             .await?;
         if r.status == 404 {
-            return Err(RemoteError::Refused(404));
+            return Err(self.refused(op, &r));
         }
-        let listed = parse_list(&r.body).map_err(|_| RemoteError::Mismatch)?;
+        let listed = parse_list(&r.body).map_err(|_| self.mismatch(op, r.status))?;
         let mut page = CopyPage {
             truncated: listed.truncated,
             ..CopyPage::default()
@@ -474,7 +616,7 @@ impl<H: HttpSend> S3Remote<H> {
                 .filter(|k| k.len() <= MAX_KEY_BYTES)
                 .and_then(|k| k.strip_prefix(own.as_str()))
                 .filter(|k| k.starts_with(prefix) && *k > last.as_str())
-                .ok_or(RemoteError::Mismatch)?
+                .ok_or_else(|| self.mismatch(op, r.status))?
                 .to_string();
             last.clone_from(&key);
             if key_ok(&key) {
@@ -484,10 +626,8 @@ impl<H: HttpSend> S3Remote<H> {
             }
             page.last = Some(last.clone());
         }
-        // The caller goes on from the last key, so a page that says
-        // "more" must name one.
         if page.truncated && page.last.is_none() {
-            return Err(RemoteError::Mismatch);
+            return Err(self.mismatch(op, r.status));
         }
         Ok(page)
     }

@@ -1,4 +1,3 @@
-// A D1-shaped adapter over node:sqlite, so tests run the real SQL.
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -17,10 +16,26 @@ export class FakeD1 {
     }
     return this;
   }
+  async batch(statements) {
+    this.db.exec("BEGIN");
+    try {
+      const results = statements.map((statement) => statement.runForBatch());
+      this.db.exec("COMMIT");
+      return results;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   prepare(sql) {
     const self = this;
     let params = [];
+    const runForBatch = () => {
+      self.log.push(sql);
+      return { results: self.db.prepare(sql).all(...params), success: true };
+    };
     const stmt = {
+      runForBatch,
       bind(...p) {
         params = p;
         return stmt;
@@ -30,8 +45,7 @@ export class FakeD1 {
         return self.db.prepare(sql).get(...params) ?? null;
       },
       async all() {
-        self.log.push(sql);
-        return { results: self.db.prepare(sql).all(...params), success: true };
+        return runForBatch();
       },
       async run() {
         self.log.push(sql);
@@ -43,7 +57,6 @@ export class FakeD1 {
   }
 }
 
-/** An R2-shaped bucket holding only keys. */
 export class FakeBucket {
   constructor(keys = []) {
     this.keys = [...keys].sort();

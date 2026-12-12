@@ -1,27 +1,3 @@
-//! Corpus-consistency regression for the in-memory generated NZBs.
-//!
-//! There are no checked-in NZB files anywhere: every NZB under test is built
-//! in memory with [`velmora_test_nntp::nzb_for`] from the served corpus. These
-//! tests close the gap the old checked-in staging fixture used to leave:
-//!
-//! * every generated segment ID and group must resolve in
-//!   `default_corpus()` (no invented/external provider data);
-//! * segment numbering must agree with yEnc part numbers; declared `bytes=`
-//!   counts encoded articles (headers + body, before NNTP dot-stuffing),
-//!   while decoded lengths agree with yEnc `=yend size=` / `=ypart` ranges;
-//! * fetching the segments from a live in-process fixture server and
-//!   yEnc-decoding them must reconstruct one complete canonical synthetic
-//!   WAV (a generated sine tone, byte-for-byte);
-//! * positive/negative controls prove the validator itself catches a
-//!   missing/renamed ID and accepts a known-good canonical NZB.
-//!
-//! * the production NZB parser accepts the generated document and the
-//!   production NNTP client + yEnc decoder reproduce the canonical WAV, so
-//!   a generated ingest itself would reject fails here.
-//!
-//! Offline and deterministic: loopback fixture server only, synthetic
-//! `@nntune.test` data only.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -32,15 +8,10 @@ use velmora::nntp::{NntpClient, NntpConfig};
 use velmora::transports::connect_native;
 use velmora_test_nntp::{default_corpus, generate_wav_bytes, Article, TestNntpServer};
 
-// ---------------------------------------------------------------------------
-// Minimal NZB parsing (shared by the controls and the corpus tests)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct Segment {
     bytes: u64,
     number: u32,
-    /// Normalized message-ID, angle brackets included.
     id: String,
 }
 
@@ -80,9 +51,6 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 }
 
 fn parse_nzb(text: &str) -> ParsedNzb {
-    // NZB groups/segments are scoped per <file>; segment numbering restarts
-    // at 1 for each file. Split into file blocks first (a document with no
-    // <file> is treated as one anonymous file).
     let mut blocks: Vec<&str> = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("<file") {
@@ -152,17 +120,11 @@ fn corpus_by_id() -> HashMap<String, Article> {
         .collect()
 }
 
-/// Build an in-memory NZB for the given corpus message-IDs, in order. The
-/// only NZB source under test: no file reads, no checked-in fixtures.
 fn generated_nzb(ids: &[&str]) -> String {
     let corpus = corpus_by_id();
     velmora_test_nntp::nzb_for(&corpus_articles(&corpus, ids), "alt.binaries.nntune.test")
 }
 
-/// Build an in-memory TRUE multipart NZB: one `<file>` element with the
-/// given corpus message-IDs as sequentially numbered segments. The shape
-/// the production parser must accept for multi-part posts (one file per
-/// segment never exercises it).
 fn generated_multipart_nzb(ids: &[&str]) -> String {
     let corpus = corpus_by_id();
     velmora_test_nntp::nzb_for_multipart(&corpus_articles(&corpus, ids), "alt.binaries.nntune.test")
@@ -178,9 +140,6 @@ fn corpus_articles<'a>(corpus: &'a HashMap<String, Article>, ids: &[&str]) -> Ve
         .collect()
 }
 
-/// Validate an NZB document against the default corpus. Returns every
-/// inconsistency found (empty = consistent) so controls can assert on the
-/// failure mode, not just on pass/fail.
 fn validate_nzb_against_corpus(text: &str) -> Vec<String> {
     let corpus = corpus_by_id();
     let parsed = parse_nzb(text);
@@ -196,9 +155,6 @@ fn validate_nzb_against_corpus(text: &str) -> Vec<String> {
         errors.push("NZB declares no <group>s".to_string());
     }
 
-    // Per file, segment numbers must be 1..=N, contiguous, each exactly
-    // once, in ascending document order (a reordered NZB would silently
-    // scramble the reconstructed payload for order-based consumers).
     for (fi, file) in parsed.files.iter().enumerate() {
         let numbers: Vec<u32> = file.segments.iter().map(|s| s.number).collect();
         let expected: Vec<u32> = (1..=file.segments.len() as u32).collect();
@@ -248,15 +204,8 @@ fn validate_nzb_against_corpus(text: &str) -> Vec<String> {
     errors
 }
 
-// ---------------------------------------------------------------------------
-// Controls: the validator accepts canonical in-memory NZBs and rejects drift
-// ---------------------------------------------------------------------------
-
 #[test]
 fn validator_accepts_canonical_generated_corpus_nzbs() {
-    // Positive control: in-memory NZBs built from the corpus are
-    // corpus-consistent, so a failure below is real drift, not a broken
-    // validator.
     for ids in [
         &["<single-yenc-001@nntune.test>"][..],
         &[
@@ -288,8 +237,6 @@ fn validator_accepts_canonical_two_file_nzb() {
 fn validator_rejects_wrong_or_missing_first_file_group() {
     let text = generated_nzb(&["<enc-rar-001@nntune.test>", "<enc-7z-001@nntune.test>"]);
     for replacement in ["<group>alt.binaries.nonexistent</group>", ""] {
-        // Leave the second file's valid group intact: its group must not
-        // satisfy the first file's article membership check.
         let drifted = text.replacen("<group>alt.binaries.nntune.test</group>", replacement, 1);
         let parsed = parse_nzb(&drifted);
         assert_eq!(parsed.files.len(), 2);
@@ -340,8 +287,6 @@ fn generated_nzb_sizes_distinguish_encoded_articles_from_decoded_payloads() {
 
 #[test]
 fn validator_rejects_unknown_and_renamed_ids() {
-    // Negative control standing in for fixture drift: plausible
-    // synthetic-looking IDs that the corpus simply does not serve.
     let stale = r#"<?xml version="1.0" encoding="UTF-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
   <file poster="e2e@nntune.test" date="1798761600" subject="stale">
@@ -360,8 +305,6 @@ fn validator_rejects_unknown_and_renamed_ids() {
         "stale ID not reported: {errors:?}"
     );
 
-    // A renamed canonical ID (one character off) and a wrong byte count on
-    // a real ID must both be caught too.
     let renamed = stale.replace(
         "synthetic-e2e-part1@nntune.test",
         "single-yenc-002@nntune.test",
@@ -391,10 +334,6 @@ fn validator_rejects_unknown_and_renamed_ids() {
 
 #[test]
 fn validator_rejects_reordered_segment_numbers() {
-    // A hand-built NZB listing the multipart segments as 3, 2, 1: every ID
-    // resolves, bytes agree, but the numbers are not contiguous 1..=N in
-    // document order. Order-based consumers would silently descramble the
-    // payload, so the validator must flag the document, not pass it.
     let text = generated_multipart_nzb(&[
         "<multi-660-part1-of-3@nntune.test>",
         "<multi-660-part2-of-3@nntune.test>",
@@ -410,10 +349,6 @@ fn validator_rejects_reordered_segment_numbers() {
         "reordered numbers not reported: {errors:?}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// The generated corpus itself
-// ---------------------------------------------------------------------------
 
 #[test]
 fn generated_nzb_every_segment_and_group_resolves_in_default_corpus() {
@@ -433,10 +368,6 @@ fn generated_nzb_every_segment_and_group_resolves_in_default_corpus() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Executable end-to-end (offline): fetch via NNTP, decode, reconstruct
-// ---------------------------------------------------------------------------
 
 struct Client {
     reader: BufReader<OwnedReadHalf>,
@@ -525,16 +456,10 @@ fn framing_param(body: &[u8], framing: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Fetch every segment of an in-memory generated NZB via NNTP, decode each
-/// article body, and place it by its advertised `=ypart` range (single-part
-/// framing has no `=ypart` and lands at offset 0). Returns the reassembled
-/// file bytes in `ids` order.
 async fn fetch_and_reassemble(ids: &[&str]) -> Vec<u8> {
     fetch_and_reassemble_doc(&generated_nzb(ids)).await
 }
 
-/// Document variant: reassemble a caller-built NZB (e.g. a true multipart
-/// document from [`generated_multipart_nzb`]) instead of a per-ID build.
 async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
     let parsed = parse_nzb(text);
     assert!(
@@ -549,16 +474,13 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
         assert!(g.starts_with("211"), "GROUP {group}: {g:?}");
     }
 
-    // The generated documents under test each carry one yEnc file per NZB
-    // `<file>`: shared name/size/total across its segments, checked in
-    // document order below after sorting by number.
     let mut ordered = parsed.segments();
     ordered.sort_by_key(|s| s.number);
 
     let mut file_name: Option<String> = None;
     let mut file_size: Option<u64> = None;
     let mut total_parts: Option<u32> = None;
-    let mut placed: Vec<(u64, Vec<u8>)> = Vec::new(); // (1-based begin, decoded)
+    let mut placed: Vec<(u64, Vec<u8>)> = Vec::new();
 
     for seg in &ordered {
         let (first, block) = c.cmd_block(&format!("ARTICLE {}", seg.id)).await;
@@ -571,7 +493,6 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
         assert_eq!(block.len() as u64, seg.bytes, "encoded article size");
         let body = article_body(&block);
 
-        // One NZB file = one yEnc file: shared name/size across segments.
         let name = framing_param(body, "=ybegin", "name")
             .unwrap_or_else(|| panic!("segment {} has no =ybegin name", seg.number));
         match &file_name {
@@ -587,8 +508,6 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
             Some(prev) => assert_eq!(size, prev, "=ybegin size changes across segments"),
         }
 
-        // NZB segment number must be the yEnc part number (single-part
-        // framing has no part=/total= and is part 1 of 1).
         let part: u32 = framing_param(body, "=ybegin", "part")
             .map(|p| p.parse().expect("=ybegin part"))
             .unwrap_or(1);
@@ -612,8 +531,6 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
             .expect("numeric =yend size");
         assert_eq!(decoded.len(), declared_decoded, "decoded part size");
 
-        // Placement comes from the advertised =ypart range, whose length
-        // must equal the decoded byte count, not the encoded NZB bytes.
         let (begin, end) = match (
             framing_param(body, "=ypart", "begin"),
             framing_param(body, "=ypart", "end"),
@@ -633,7 +550,6 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
         placed.push((begin, decoded));
     }
 
-    // The NZB must carry the *complete* file, not a subset of its parts.
     assert_eq!(
         total_parts,
         Some(ordered.len() as u32),
@@ -662,8 +578,6 @@ async fn fetch_and_reassemble_doc(text: &str) -> Vec<u8> {
 async fn generated_single_part_nzb_reconstructs_canonical_wav_via_nntp() {
     let reassembled = fetch_and_reassemble(&["<single-yenc-001@nntune.test>"]).await;
 
-    // The reconstructed payload is a real canonical synthetic tone, and long
-    // enough for short Range seeks over it.
     assert!(reassembled.len() >= 18, "payload too short for Range seeks");
     assert_eq!(&reassembled[0..4], b"RIFF", "payload is not a WAV");
     assert_eq!(&reassembled[8..12], b"WAVE", "payload is not a WAV");
@@ -676,9 +590,6 @@ async fn generated_single_part_nzb_reconstructs_canonical_wav_via_nntp() {
 
 #[tokio::test]
 async fn generated_multi_part_nzb_reconstructs_canonical_wav_via_nntp() {
-    // True multipart shape: ONE file, THREE numbered segments. One file
-    // per segment would pass even if the parser rejected multi-segment
-    // files, so the shape itself is asserted first.
     let text = generated_multipart_nzb(&[
         "<multi-660-part1-of-3@nntune.test>",
         "<multi-660-part2-of-3@nntune.test>",
@@ -702,10 +613,6 @@ async fn generated_multi_part_nzb_reconstructs_canonical_wav_via_nntp() {
         "reconstructed payload is not the canonical 660 Hz sine WAV"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Production path: the parser, NNTP client and yEnc decoder ingest uses
-// ---------------------------------------------------------------------------
 
 fn assert_xml_sensitive_ids_round_trip(render: fn(&[&Article], &str) -> String) {
     let bare_ids = [
@@ -775,15 +682,6 @@ fn generated_nzb_group_text_is_xml_escaped_in_both_shapes() {
 
 #[tokio::test]
 async fn generated_nzb_parses_fetches_and_decodes_via_production_pipeline() {
-    // Corpus consistency alone is not ingestability: the hand-rolled scanner
-    // above accepts documents the production parser rejects (it refuses every
-    // DOCTYPE as XXE hardening). This test runs the production components —
-    // `velmora::nzb::parse` (the parser the ingest upload handler calls),
-    // `NntpClient` and `yenc::decode_to` — so a generated document the upload
-    // would reject with a 400 fails here. The document is the true
-    // multipart shape (one file, three numbered segments): a production
-    // parser that rejected multi-segment files must fail this test, which
-    // a single-part document could never catch.
     let ids = [
         "<multi-660-part1-of-3@nntune.test>",
         "<multi-660-part2-of-3@nntune.test>",
@@ -805,8 +703,6 @@ async fn generated_nzb_parses_fetches_and_decodes_via_production_pipeline() {
         "production segments must number 1..=3 in order"
     );
 
-    // The production parse must agree with the corpus view: the same segment
-    // IDs (production IDs are bare, corpus IDs are bracketed), in order.
     let corpus_ids: Vec<String> = parse_nzb(&text)
         .segments()
         .into_iter()
@@ -843,8 +739,6 @@ async fn generated_nzb_parses_fetches_and_decodes_via_production_pipeline() {
     client.quit().await;
     assert_eq!(fetched.len(), file.segments.len());
 
-    // NZB bytes count the encoded article. Decode into a buffer sized by
-    // the yEnc part range instead; the production decoder also verifies CRC.
     let mut reassembled = Vec::new();
     for segment in &file.segments {
         let article = fetched

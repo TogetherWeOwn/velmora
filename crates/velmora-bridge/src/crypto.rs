@@ -7,6 +7,7 @@
 //!   ├─ wraps BDK (per bucket, 32 random bytes)   AAD "velmora/bdk/v1|<bucket_id>|<v>"
 //!   │    └─ wraps FileKey (per extent, random)   AAD "velmora/fk/v1|<bucket_id>|<extent_id>"
 //!   ├─ wraps S3 secret access keys               AAD "velmora/ak/v1|<access_key_id>|<v>"
+//!   ├─ wraps app password secrets (APVL… ids)    AAD "velmora/app-password/v1|<access_key_id>|<v>"
 //!   └─ HKDF-SHA256(info "velmora/list-token/v1") → HMAC key for list tokens
 //! ```
 //!
@@ -30,9 +31,12 @@
 //!    and a fresh 16-byte stream nonce; the payload key is
 //!    `HKDF(file key, nonce)`. Chunk nonces are a counter plus a final-chunk
 //!    flag under that one-use payload key. [`seal_extent`] builds the
-//!    sealer, consumes it and drops it in one call, so a sealer is never
-//!    resumed, shared or rewound, and re-sealing the same plaintext (a
-//!    client retry) yields an unrelated key and ciphertext. Wraps use
+//!    sealer, consumes it and drops it in one call. [`ExtentSealer`]
+//!    seals the same stream chunk by chunk while a body arrives: it
+//!    draws its key and nonce once, only moves forward, and is consumed
+//!    when the stream ends. So a sealer is never resumed, shared or
+//!    rewound, and re-sealing the same plaintext (a client retry) yields
+//!    an unrelated key and ciphertext. Wraps use
 //!    random 192-bit nonces, far below any collision bound for the number
 //!    of keys a deployment can hold.
 //! 2. **Truncation and reordering inside an extent** are caught by the
@@ -92,48 +96,38 @@ use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use velmora::media::{
     self, FileKey, Header, KeyMode, Profile, ReadAt, Sealer, VerifiedHeader, CIPHER_CHUNK_SIZE,
     HEADER_SIZE, PLAIN_CHUNK_SIZE,
 };
 use velmora::rng::FillRandom;
+use velmora_s3_proto::UploadSha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ports::Kek;
 use crate::types::{BridgeError, BucketId, ByteSpan, ExtentId, ExtentRow, KekBytes, Result};
 
-/// Context of the bridge's media profile. Distinct from every other
-/// product's context, so ciphertexts cannot be confused across products.
 pub const MEDIA_CTX: &str = "velmora-s3/media";
 
-/// Version byte that starts every wrap.
 pub const WRAP_VERSION: u8 = 0x01;
-/// Wrap nonce length (XChaCha20-Poly1305).
 pub const WRAP_NONCE_LEN: usize = 24;
-/// Wrap tag length (Poly1305).
 pub const WRAP_TAG_LEN: usize = 16;
-/// Bytes a wrap adds to its plaintext: version, nonce and tag.
 pub const WRAP_OVERHEAD: usize = 1 + WRAP_NONCE_LEN + WRAP_TAG_LEN;
-/// Length of every data key and file key.
 pub const KEY_LEN: usize = 32;
-/// Length of a wrapped 32-byte key: `0x01 ‖ nonce[24] ‖ ct[32] ‖ tag[16]`.
 pub const WRAPPED_KEY_LEN: usize = KEY_LEN + WRAP_OVERHEAD;
-/// Longest S3 secret access key [`wrap_secret`] accepts.
 pub const MAX_SECRET_LEN: usize = 1024;
 
 const BDK_DOMAIN: &str = "velmora/bdk/v1";
 const FILE_KEY_DOMAIN: &str = "velmora/fk/v1";
 const ACCESS_KEY_DOMAIN: &str = "velmora/ak/v1";
+const APP_PASSWORD_DOMAIN: &str = "velmora/app-password/v1";
 const LIST_TOKEN_INFO: &[u8] = b"velmora/list-token/v1";
 const MANIFEST_DOMAIN: &str = "velmora/manifest/v1";
-/// A sealed recovery record starts with the KEK version, big-endian.
 const MANIFEST_VERSION_LEN: usize = 4;
 const AAD_SEPARATOR: char = '|';
 
-// Every error below is a fixed string: no key, nonce, id or ciphertext byte
-// ever reaches an error value.
 const ERR_UNWRAP: BridgeError = BridgeError::Crypto("key unwrap failed");
 const ERR_WRAP: BridgeError = BridgeError::Crypto("key wrap failed");
 const ERR_RNG: BridgeError = BridgeError::Crypto("random source failed");
@@ -148,23 +142,14 @@ const ERR_SPAN: BridgeError = BridgeError::Crypto("ciphertext span does not cove
 const ERR_AUTH: BridgeError = BridgeError::Crypto("extent authentication failed");
 const ERR_MANIFEST: BridgeError = BridgeError::Crypto("recovery record authentication failed");
 
-// ---------------------------------------------------------------------------
-// Key types
-// ---------------------------------------------------------------------------
-
-/// A bucket data key (BDK): 32 random bytes that wrap the file keys of one
-/// bucket. Zeroed on drop; never rendered by `Debug`; the bytes cannot be
-/// read from outside this module.
 pub struct DataKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl DataKey {
-    /// Wraps existing key bytes (tests, recovery tooling). The caller's
-    /// copy is its own to wipe.
+    /// The caller's copy is its own to wipe.
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         DataKey(Zeroizing::new(bytes))
     }
 
-    /// A fresh random key.
     pub fn generate<R: FillRandom>(rng: &mut R) -> Result<Self> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         rng.fill_bytes(key.as_mut()).map_err(|_| ERR_RNG)?;
@@ -178,15 +163,10 @@ impl fmt::Debug for DataKey {
     }
 }
 
-/// A wrapped 32-byte key: `0x01 ‖ nonce[24] ‖ ct[32] ‖ tag[16]`, 73 bytes.
-/// Not secret (it opens only under the wrapping key and the right
-/// binding), but `Debug` still hides it so it stays out of logs.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WrappedKey([u8; WRAPPED_KEY_LEN]);
 
 impl WrappedKey {
-    /// Accepts exactly 73 bytes starting with the version byte. Says
-    /// nothing about whether the wrap will open.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         let bytes = <[u8; WRAPPED_KEY_LEN]>::try_from(bytes).map_err(|_| ERR_UNWRAP)?;
         if bytes[0] != WRAP_VERSION {
@@ -199,7 +179,6 @@ impl WrappedKey {
         &self.0
     }
 
-    /// The bytes to store in a catalogue column.
     pub fn to_vec(&self) -> Vec<u8> {
         self.0.to_vec()
     }
@@ -216,10 +195,6 @@ impl fmt::Debug for WrappedKey {
         f.write_str("WrappedKey(<redacted>)")
     }
 }
-
-// ---------------------------------------------------------------------------
-// AAD
-// ---------------------------------------------------------------------------
 
 fn binding_id(id: &str) -> Result<&str> {
     if id.is_empty() || id.contains(AAD_SEPARATOR) {
@@ -244,22 +219,21 @@ fn file_key_aad(bucket: &BucketId, extent: &ExtentId) -> Result<String> {
 }
 
 fn access_key_aad(access_key_id: &str, kek_version: u32) -> Result<String> {
+    let domain = match crate::entry::KeyKind::of(access_key_id) {
+        crate::entry::KeyKind::S3 => ACCESS_KEY_DOMAIN,
+        crate::entry::KeyKind::AppPassword => APP_PASSWORD_DOMAIN,
+    };
     Ok(format!(
-        "{ACCESS_KEY_DOMAIN}|{}|{kek_version}",
+        "{domain}|{}|{kek_version}",
         binding_id(access_key_id)?
     ))
 }
-
-// ---------------------------------------------------------------------------
-// Wrap primitive
-// ---------------------------------------------------------------------------
 
 fn wrap_cipher(key: &[u8; KEY_LEN]) -> XChaCha20Poly1305 {
     // The cipher wipes its key copy on drop (`zeroize` feature).
     XChaCha20Poly1305::new_from_slice(key).expect("XChaCha20-Poly1305 takes a 32-byte key")
 }
 
-/// `0x01 ‖ nonce ‖ ct ‖ tag` over `plaintext` with a fresh random nonce.
 fn wrap_bytes<R: FillRandom>(
     key: &[u8; KEY_LEN],
     aad: &str,
@@ -283,8 +257,6 @@ fn wrap_bytes<R: FillRandom>(
     Ok(core::mem::take(&mut *out))
 }
 
-/// Opens a wrap. Every failure (length, version byte, key, binding, any
-/// changed byte) is the same error.
 fn unwrap_bytes(key: &[u8; KEY_LEN], aad: &str, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if wrapped.len() < WRAP_OVERHEAD || wrapped[0] != WRAP_VERSION {
         return Err(ERR_UNWRAP);
@@ -332,12 +304,6 @@ fn kek_version<K: Kek>(kek: &K, version: u32) -> Result<&KekBytes> {
     kek.version(version).ok_or(ERR_KEK_VERSION)
 }
 
-// ---------------------------------------------------------------------------
-// Bucket data keys
-// ---------------------------------------------------------------------------
-
-/// Wraps a bucket data key under the **active** KEK. Returns the KEK
-/// version to store next to the wrap.
 pub fn wrap_bdk<K: Kek, R: FillRandom>(
     kek: &K,
     bucket: &BucketId,
@@ -349,8 +315,6 @@ pub fn wrap_bdk<K: Kek, R: FillRandom>(
     Ok((version, wrap_key(key.expose(), &aad, &bdk.0, rng)?))
 }
 
-/// Unwraps a bucket data key with the KEK version stored with it (which
-/// need not be the active one).
 pub fn unwrap_bdk<K: Kek>(
     kek: &K,
     kek_version_stored: u32,
@@ -362,12 +326,6 @@ pub fn unwrap_bdk<K: Kek>(
     unwrap_key(key.expose(), &aad, wrapped).map(DataKey)
 }
 
-// ---------------------------------------------------------------------------
-// File keys
-// ---------------------------------------------------------------------------
-
-/// Wraps an extent's file key under its bucket's data key, bound to the
-/// bucket id and the extent id.
 pub fn wrap_file_key<R: FillRandom>(
     bdk: &DataKey,
     bucket: &BucketId,
@@ -379,8 +337,6 @@ pub fn wrap_file_key<R: FillRandom>(
     wrap_key(&bdk.0, &aad, file_key.expose_secret(), rng)
 }
 
-/// Unwraps an extent's file key. Fails unless the wrap was made for this
-/// bucket and this extent under this data key.
 pub fn unwrap_file_key(
     bdk: &DataKey,
     bucket: &BucketId,
@@ -394,13 +350,6 @@ pub fn unwrap_file_key(
     Ok(file_key)
 }
 
-// ---------------------------------------------------------------------------
-// S3 secret access keys
-// ---------------------------------------------------------------------------
-
-/// Wraps an S3 secret access key under the **active** KEK, bound to its
-/// access key id. Returns the KEK version to store next to the wrap. The
-/// result is `secret.len() + 41` bytes.
 pub fn wrap_secret<K: Kek, R: FillRandom>(
     kek: &K,
     access_key_id: &str,
@@ -415,8 +364,6 @@ pub fn wrap_secret<K: Kek, R: FillRandom>(
     Ok((version, wrap_bytes(key.expose(), &aad, secret, rng)?))
 }
 
-/// Unwraps an S3 secret access key with the KEK version stored with it.
-/// The returned buffer is wiped on drop.
 pub fn unwrap_secret<K: Kek>(
     kek: &K,
     kek_version_stored: u32,
@@ -431,17 +378,8 @@ pub fn unwrap_secret<K: Kek>(
     unwrap_bytes(key.expose(), &aad, wrapped)
 }
 
-// ---------------------------------------------------------------------------
-// List-token MAC key
-// ---------------------------------------------------------------------------
-
-/// HMAC-SHA256 key for list continuation tokens, derived from one KEK
-/// with HKDF-SHA256 (no salt, info `velmora/list-token/v1`). Zeroed on
-/// drop; never rendered by `Debug`.
 pub struct ListTokenKey(Zeroizing<[u8; KEY_LEN]>);
 
-/// Derives the list-token MAC key from a KEK. Tokens signed under one KEK
-/// version do not verify under another.
 pub fn list_token_key(kek: &KekBytes) -> ListTokenKey {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     Hkdf::<Sha256>::new(None, kek.expose())
@@ -458,12 +396,10 @@ impl ListTokenKey {
         mac
     }
 
-    /// HMAC-SHA256 tag over `message`.
     pub fn mac(&self, message: &[u8]) -> [u8; 32] {
         self.mac_state(message).finalize().into_bytes().into()
     }
 
-    /// Constant-time check of a full 32-byte tag.
     pub fn verify(&self, message: &[u8], tag: &[u8]) -> bool {
         tag.len() == 32 && bool::from(self.mac(message)[..].ct_eq(tag))
     }
@@ -475,12 +411,6 @@ impl fmt::Debug for ListTokenKey {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Recovery records
-// ---------------------------------------------------------------------------
-
-/// The key that seals recovery records under one KEK version:
-/// `HKDF-SHA256(KEK, "velmora/manifest/v1")`.
 fn manifest_key(kek: &KekBytes) -> Zeroizing<[u8; KEY_LEN]> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     Hkdf::<Sha256>::new(None, kek.expose())
@@ -496,10 +426,6 @@ fn manifest_aad(name: &str, kek_version: u32) -> Result<String> {
     ))
 }
 
-/// Seals a catalogue recovery record under the **active** KEK:
-/// `kek_version (u32 BE) ‖ 0x01 ‖ nonce ‖ ct ‖ tag`. `name` is the blob
-/// key the record is stored under; a record moved to another name does
-/// not open.
 pub fn seal_manifest<K: Kek, R: FillRandom>(
     kek: &K,
     name: &str,
@@ -515,9 +441,6 @@ pub fn seal_manifest<K: Kek, R: FillRandom>(
     Ok(out)
 }
 
-/// Opens a record sealed by [`seal_manifest`] under `name`. Every failure
-/// (length, KEK version, name, any changed byte) is an error and returns
-/// no plaintext.
 pub fn open_manifest<K: Kek>(kek: &K, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let Some((version, body)) = sealed.split_first_chunk::<MANIFEST_VERSION_LEN>() else {
         return Err(ERR_MANIFEST);
@@ -528,26 +451,16 @@ pub fn open_manifest<K: Kek>(kek: &K, name: &str, sealed: &[u8]) -> Result<Zeroi
     unwrap_bytes(&manifest_key(key), &aad, body).map_err(|_| ERR_MANIFEST)
 }
 
-// ---------------------------------------------------------------------------
-// Extent sealing
-// ---------------------------------------------------------------------------
-
-/// The bridge's media profile: its own context, random file keys only.
 pub fn profile() -> Profile {
     Profile::new(MEDIA_CTX, &[KeyMode::Random]).expect("the bridge media context is valid")
 }
 
-/// One sealed extent: everything the catalogue and the blob store need.
 pub struct SealedExtent {
-    /// The 48-byte stream header (also the first 48 bytes of `ciphertext`).
     pub media_header: [u8; HEADER_SIZE as usize],
-    /// The complete stream: header, then every sealed chunk.
     pub ciphertext: Vec<u8>,
     pub plain_md5: [u8; 16],
     pub plain_sha256: [u8; 32],
-    /// SHA-256 of `ciphertext`.
     pub cipher_sha256: [u8; 32],
-    /// The extent's file key, wrapped for this bucket and extent.
     pub wrapped_file_key: WrappedKey,
 }
 
@@ -559,12 +472,8 @@ impl fmt::Debug for SealedExtent {
     }
 }
 
-/// Seals one request body as one independent media stream under a fresh
-/// file key, and wraps that key for `(bucket, extent)`.
-///
 /// `extent` must be a newly minted id that has never been sealed before:
-/// the wrap binds the id, not a version of it. The sealer lives only
-/// inside this call, so no stream is ever resumed or extended.
+/// the wrap binds the id, not a version of it.
 pub fn seal_extent<R: FillRandom>(
     bdk: &DataKey,
     bucket: &BucketId,
@@ -572,7 +481,6 @@ pub fn seal_extent<R: FillRandom>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<SealedExtent> {
-    // Refuse a bad binding before any key exists.
     file_key_aad(bucket, extent)?;
 
     let file_key = FileKey::generate(rng).map_err(|_| ERR_RNG)?;
@@ -584,20 +492,145 @@ pub fn seal_extent<R: FillRandom>(
     Ok(SealedExtent {
         media_header,
         plain_md5: md5::compute(plaintext).0,
-        plain_sha256: Sha256::digest(plaintext).into(),
-        cipher_sha256: Sha256::digest(&ciphertext).into(),
+        plain_sha256: UploadSha256::digest(plaintext).map_err(|_| ERR_SEAL)?,
+        cipher_sha256: UploadSha256::digest(&ciphertext).map_err(|_| ERR_SEAL)?,
         ciphertext,
         wrapped_file_key,
     })
 }
 
-// ---------------------------------------------------------------------------
-// Ranged open
-// ---------------------------------------------------------------------------
+pub struct SealedStream {
+    pub media_header: [u8; HEADER_SIZE as usize],
+    pub cipher_size: u64,
+    pub cipher_sha256: [u8; 32],
+    /// MD5 of the whole stream: what a blob store reports for an object
+    /// written by one put, so the stored copy can be checked against it.
+    pub cipher_md5: [u8; 16],
+    pub wrapped_file_key: WrappedKey,
+}
 
-/// A fetched slice of an extent's ciphertext: `bytes` holds the stream's
-/// bytes `[base, base + bytes.len())`. Reads outside the slice return
-/// end-of-source or an error, never bytes from another offset.
+impl fmt::Debug for SealedStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedStream")
+            .field("cipher_size", &self.cipher_size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `extent` must be a newly minted id, as for [`seal_extent`].
+pub struct ExtentSealer {
+    sealer: Sealer,
+    media_header: [u8; HEADER_SIZE as usize],
+    wrapped_file_key: WrappedKey,
+    plain_size: u64,
+    sealed: u64,
+    cipher_size: u64,
+    given: u64,
+    cipher_sha256: UploadSha256,
+    cipher_md5: md5::Context,
+}
+
+impl fmt::Debug for ExtentSealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtentSealer")
+            .field("plain_size", &self.plain_size)
+            .field("sealed", &self.sealed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtentSealer {
+    pub fn begin<R: FillRandom>(
+        bdk: &DataKey,
+        bucket: &BucketId,
+        extent: &ExtentId,
+        plain_size: u64,
+        rng: &mut R,
+    ) -> Result<Self> {
+        file_key_aad(bucket, extent)?;
+        let cipher_size = media::ciphertext_size(plain_size).ok_or(ERR_SEAL)?;
+
+        let file_key = FileKey::generate(rng).map_err(|_| ERR_RNG)?;
+        let sealer = Sealer::random(&profile(), &file_key, rng).map_err(|_| ERR_RNG)?;
+        let media_header = sealer.header().to_bytes();
+        let wrapped_file_key = wrap_file_key(bdk, bucket, extent, &file_key, rng)?;
+        Ok(ExtentSealer {
+            sealer,
+            media_header,
+            wrapped_file_key,
+            plain_size,
+            sealed: 0,
+            cipher_size,
+            given: 0,
+            cipher_sha256: UploadSha256::new().map_err(|_| ERR_SEAL)?,
+            cipher_md5: md5::Context::new(),
+        })
+    }
+
+    pub fn cipher_size(&self) -> u64 {
+        self.cipher_size
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.plain_size.saturating_sub(self.sealed)
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.given == 0 && self.sealed == 0 && !self.sealer.is_finished()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.sealer.is_finished() && self.given == self.cipher_size
+    }
+
+    pub fn seal_next(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let len = plaintext.len() as u64;
+        let remaining = self.remaining();
+        let last = len == remaining;
+        if self.sealer.is_finished()
+            || len > remaining
+            || (!last && len != PLAIN_CHUNK_SIZE)
+            || (last && len > PLAIN_CHUNK_SIZE)
+        {
+            let _ = self.sealer.seal_chunk(&[], false);
+            return Err(ERR_SEAL);
+        }
+        let chunk = self
+            .sealer
+            .seal_chunk(plaintext, last)
+            .map_err(|_| ERR_SEAL)?;
+        let piece = if self.given == 0 {
+            let mut piece = Vec::with_capacity(self.media_header.len() + chunk.len());
+            piece.extend_from_slice(&self.media_header);
+            piece.extend_from_slice(&chunk);
+            piece
+        } else {
+            chunk
+        };
+        if self.cipher_sha256.update(&piece).is_err() {
+            let _ = self.sealer.seal_chunk(&[], false);
+            return Err(ERR_SEAL);
+        }
+        self.cipher_md5.consume(&piece);
+        self.sealed = self.sealed.saturating_add(len);
+        self.given = self.given.saturating_add(piece.len() as u64);
+        Ok(piece)
+    }
+
+    pub fn finish(self) -> Result<SealedStream> {
+        if !self.is_complete() || self.sealed != self.plain_size {
+            return Err(ERR_SEAL);
+        }
+        Ok(SealedStream {
+            media_header: self.media_header,
+            cipher_size: self.cipher_size,
+            cipher_sha256: self.cipher_sha256.finish().map_err(|_| ERR_SEAL)?,
+            cipher_md5: self.cipher_md5.finalize().0,
+            wrapped_file_key: self.wrapped_file_key,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct OffsetBuf<'a> {
     pub base: u64,
@@ -632,10 +665,6 @@ impl ReadAt for OffsetBuf<'_> {
     }
 }
 
-/// The ciphertext bytes needed to decrypt the plaintext range
-/// `[plain_off, plain_off + len)` of a `plain_size`-byte extent: whole
-/// sealed chunks, clamped to the stream. `None` when the range is empty or
-/// starts at or past the end.
 pub fn cipher_span(plain_size: u64, plain_off: u64, len: u64) -> Option<ByteSpan> {
     if len == 0 || plain_off >= plain_size {
         return None;
@@ -653,19 +682,6 @@ pub fn cipher_span(plain_size: u64, plain_off: u64, len: u64) -> Option<ByteSpan
     })
 }
 
-/// Decrypts the plaintext range `[plain_off, plain_off + dst.len())` of one
-/// extent (clamped to its plaintext size) from a fetched ciphertext span.
-///
-/// - `bucket` is the bucket the request was authorized for; a row from
-///   another bucket is refused.
-/// - `src` holds the extent's ciphertext bytes starting at stream offset
-///   `src_base` and must cover every chunk the range touches
-///   ([`cipher_span`]).
-/// - Returns the number of bytes written to the front of `dst`.
-///
-/// Only bytes whose chunk authenticated are released, and on any error
-/// `dst` is zeroed. If `src` overlaps the stream header, those bytes must
-/// equal the catalogued header.
 pub fn open_range(
     bdk: &DataKey,
     bucket: &BucketId,
@@ -710,7 +726,6 @@ fn open_range_inner(
     )
     .map_err(|_| ERR_AUTH)?;
 
-    // Whatever part of the stream header was fetched must match the record.
     if src_base < HEADER_SIZE {
         let from = src_base as usize;
         let n = src.len().min(header_bytes.len() - from);

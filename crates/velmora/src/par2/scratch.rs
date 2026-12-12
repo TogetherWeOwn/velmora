@@ -27,10 +27,7 @@ use sha2::{Digest, Sha256};
 /// Root segment of every scratch prefix (matches the buckets' 7-day
 /// lifecycle rule prefix).
 pub const SCRATCH_ROOT: &str = "ingest-scratch";
-/// One repair round stages at most this many files (data + par2).
 pub const MAX_SCRATCH_FILES: usize = 1024;
-/// Aggregate staged bytes per round, aligned with the default
-/// `RepairLimits::max_workspace_bytes` ceiling.
 pub const MAX_SCRATCH_TOTAL_BYTES: u64 = 8 << 30;
 /// File names arrive from NZB/PAR2 metadata: one path component, bounded.
 pub const MAX_FILE_NAME_BYTES: usize = 255;
@@ -73,7 +70,6 @@ pub fn validate_file_name(name: &str) -> bool {
             .all(|b| b != b'/' && b != b'\\' && b != 0 && !b.is_ascii_control())
 }
 
-/// Lowercase hex sha256 of `bytes` (64 chars).
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -102,7 +98,6 @@ pub fn validate_staging_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// True for a 64-char lowercase hex object key.
 pub fn validate_object_key(key: &str) -> bool {
     key.len() == 64
         && key

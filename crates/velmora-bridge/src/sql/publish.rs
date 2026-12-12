@@ -9,9 +9,7 @@
 //! Everything else in the batch is unchanged: its guards, in their
 //! order, decide whether what was adopted is the object.
 //!
-//! The statements are plain SQLite (`json_each`, `UPDATE ... FROM`).
-//!
-//! Join order and the unary `+` are part of the statement, not style.
+//! Join order and the unary `+` are part of the SQLite statements, not style.
 //! The values are the outer loop (`CROSS JOIN`, and `FROM m` in the
 //! update), and the `+` keeps the filters on `extents` from being used
 //! as an index: the planner must find each extent by its primary key.
@@ -20,11 +18,11 @@
 //! value once per extent row. `tests/sql_publish.rs` asserts the plan.
 
 use super::objects::{text, Stmt};
-use crate::ports::{SqlLimits, SqlValue};
-use crate::types::{BridgeError, BucketId, ExtentPlacement, GenerationId, Result, UploadId};
+use crate::ports::{Dialect, SqlLimits, SqlValue};
+use crate::types::{
+    BridgeError, BucketId, ExtentPlacement, GenerationId, PartPlacement, Result, UploadId,
+};
 
-/// The placements of one statement as `m(extent_id, seq, off)`, read
-/// from the value bound as `?2`.
 macro_rules! placed {
     () => {
         "WITH m(extent_id, seq, off) AS (SELECT json_extract(value,'$[0]'), \
@@ -32,12 +30,10 @@ macro_rules! placed {
     };
 }
 
-/// Adopts the staged extents of the value into generation `?1` of bucket
-/// `?3`.
 macro_rules! adopt {
-    () => {
+    ($input:expr) => {
         concat!(
-            placed!(),
+            $input,
             "UPDATE extents SET generation_id = ?1, seq = m.seq, plain_offset = m.off, \
                state = 'committed' FROM m \
               WHERE extents.id = m.extent_id AND +extents.bucket_id = ?3 \
@@ -46,18 +42,130 @@ macro_rules! adopt {
     };
 }
 
-/// A replay adopts whatever staged extent of the bucket the record
-/// names: its extents were put there, staged, from the same record.
-const ADOPT_RECORD: &str = adopt!();
+const ADOPT_RECORD: &str = adopt!(placed!());
 
-/// A Complete adopts an extent only if a part of upload `?4` names it.
-const ADOPT_UPLOAD: &str = concat!(
-    adopt!(),
-    " AND (EXISTS (SELECT 1 FROM upload_parts \
+macro_rules! upload_source {
+    () => {
+        " AND (EXISTS (SELECT 1 FROM upload_parts \
                     WHERE extent_id = m.extent_id AND upload_id = ?4) \
            OR EXISTS (SELECT 1 FROM upload_part_extents \
                        WHERE extent_id = m.extent_id AND upload_id = ?4))"
+    };
+}
+
+/// A Complete adopts an extent only if a part of upload `?4` names it.
+const ADOPT_UPLOAD: &str = concat!(adopt!(placed!()), upload_source!());
+
+macro_rules! placed_pg {
+    () => {
+        "WITH m(extent_id, seq, off) AS (SELECT j->>0, (j->>1)::bigint, (j->>2)::bigint \
+           FROM jsonb_array_elements(?2::jsonb) j) "
+    };
+}
+
+macro_rules! adopt_pg {
+    ($input:expr) => {
+        concat!(
+            $input,
+            "UPDATE extents SET generation_id = ?1, seq = m.seq, plain_offset = m.off, \
+               state = 'committed' FROM m \
+              WHERE extents.id = m.extent_id AND extents.bucket_id = ?3 \
+                AND extents.state = 'staged' AND extents.generation_id IS NULL"
+        )
+    };
+}
+
+// Resolve each extent by primary key and update that tuple in this
+// statement. The replay guard excludes catalogue writers during the
+// restore. This avoids scanning or hashing the whole extent table
+// once per recovery placement chunk.
+const ADOPT_RECORD_PG: &str = concat!(
+    placed_pg!(),
+    " , staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
+        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL OFFSET 0) e) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
 );
+const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!());
+
+// Each selected part contributes its first extent and its later pieces.
+// The first id ties the statement to the exact part validated by Complete.
+// The upload revision guard runs before this statement in the same batch.
+macro_rules! placed_parts {
+    ($selected:literal) => {
+        concat!(
+            "WITH selected(number, first_id, seq, off) AS (", $selected, "), ",
+            "parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
+                JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
+                                   AND p.extent_id = s.first_id), \
+             pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
+                 UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
+                     JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
+             m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
+                     p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
+                        ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+                     FROM pieces p JOIN extents e ON e.id = p.extent_id) "
+        )
+    };
+}
+
+const ADOPT_PARTS: &str = adopt!(placed_parts!(
+    "SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), \
+            json_extract(value,'$[2]'), json_extract(value,'$[3]') FROM json_each(?2)"
+));
+
+// Each lookup is constrained by a primary key or its prefix. Keep the
+// lateral queries separate so PostgreSQL cannot replace the bounded
+// probes with scans of the whole upload or extent catalogue per chunk.
+const ADOPT_PARTS_PG: &str = adopt_pg!(
+    "WITH selected(number, first_id, seq, off) AS (SELECT (j->>0)::bigint, j->>1, \
+                (j->>2)::bigint, (j->>3)::bigint FROM jsonb_array_elements(?2::jsonb) j), \
+     parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
+               CROSS JOIN LATERAL (SELECT part_number, extent_id FROM upload_parts \
+                 WHERE upload_id = ?4 AND part_number = s.number AND extent_id = s.first_id OFFSET 0) p), \
+     pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
+                 UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
+                 CROSS JOIN LATERAL (SELECT extent_id, piece FROM upload_part_extents \
+                   WHERE upload_id = ?4 AND part_number = p.part_number OFFSET 0) x), \
+     m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
+               p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
+                  ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+           FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents WHERE id = p.extent_id OFFSET 0) e) "
+);
+
+pub(super) fn adopt_parts_in(
+    dialect: Dialect,
+    g: &GenerationId,
+    bucket: &BucketId,
+    upload: &UploadId,
+    parts: &[PartPlacement],
+) -> Result<Vec<Stmt>> {
+    let window = match dialect {
+        Dialect::Sqlite => 64,
+        Dialect::Postgres => 256,
+    };
+    parts
+        .chunks(window)
+        .map(|window| {
+            let parts: Vec<_> = window
+                .iter()
+                .map(|p| (p.number, p.first.as_str(), p.seq, p.plain_offset))
+                .collect();
+            let bound = serde_json::to_string(&parts)
+                .map_err(|_| BridgeError::Invalid("invalid part placement"))?;
+            Ok((
+                dialect.pick(ADOPT_PARTS, ADOPT_PARTS_PG),
+                vec![
+                    text(g.as_str()),
+                    SqlValue::Text(bound),
+                    text(bucket.as_str()),
+                    text(upload.as_str()),
+                ],
+            ))
+        })
+        .collect()
+}
 
 /// References the extents of the value that another generation of the
 /// bucket holds: the two share them through a copy. An extent this
@@ -70,12 +178,18 @@ const REFERENCE_SHARED: &str = concat!(
       WHERE +e.bucket_id = ?3 AND +e.state = 'committed' AND +e.generation_id <> ?1"
 );
 
-/// Whose extents a generation takes.
+const REFERENCE_SHARED_PG: &str = concat!(
+    placed_pg!(),
+    "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
+     SELECT ?1, m.seq, e.id, m.off FROM m CROSS JOIN LATERAL \
+      (SELECT id FROM extents WHERE id = m.extent_id AND bucket_id = ?3 \
+        AND state = 'committed' AND generation_id <> ?1 OFFSET 0) e \
+     ON CONFLICT (generation_id, seq) DO NOTHING"
+);
+
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
-    /// The parts of this upload, and nothing else.
     Upload(&'a UploadId),
-    /// The extents a recovery record names, shared ones included.
     Record,
 }
 
@@ -104,7 +218,6 @@ pub(super) fn placement_values(
         let offset = i64::try_from(p.plain_offset)
             .map_err(|_| BridgeError::Invalid("integer out of SQL range"))?;
         let entry = format!("[{id},{},{offset}]", p.seq);
-        // The brackets of the value and the comma before this entry.
         if entry.len().saturating_add(2) > limits.value_bytes {
             return Err(TOO_LARGE);
         }
@@ -133,7 +246,8 @@ pub(super) fn placement_values(
 ///
 /// Running them again changes nothing: an adopted extent is no longer
 /// staged, and a reference that exists is ignored.
-pub(super) fn adopt(
+pub(super) fn adopt_in(
+    dialect: Dialect,
     g: &GenerationId,
     bucket: &BucketId,
     source: Source<'_>,
@@ -152,15 +266,28 @@ pub(super) fn adopt(
             Source::Upload(upload) => {
                 let mut params = bound(value);
                 params.push(text(upload.as_str()));
-                stmts.push((ADOPT_UPLOAD, params));
+                stmts.push((dialect.pick(ADOPT_UPLOAD, ADOPT_UPLOAD_PG), params));
             }
             Source::Record => {
-                stmts.push((ADOPT_RECORD, bound(value)));
-                stmts.push((REFERENCE_SHARED, bound(value)));
+                stmts.push((dialect.pick(ADOPT_RECORD, ADOPT_RECORD_PG), bound(value)));
+                stmts.push((
+                    dialect.pick(REFERENCE_SHARED, REFERENCE_SHARED_PG),
+                    bound(value),
+                ));
             }
         }
     }
     stmts
+}
+
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+pub(super) fn pg_statements() -> Vec<Stmt> {
+    super::pg_manifest(&[
+        (ADOPT_RECORD_PG, "TTT"),
+        (ADOPT_UPLOAD_PG, "TTTT"),
+        (ADOPT_PARTS_PG, "TTTT"),
+        (REFERENCE_SHARED_PG, "TTT"),
+    ])
 }
 
 #[cfg(test)]
@@ -178,7 +305,6 @@ mod tests {
             .collect()
     }
 
-    /// The values, parsed and put end to end.
     fn parsed(values: &[String]) -> Vec<(String, u32, u64)> {
         values
             .iter()
@@ -213,9 +339,7 @@ mod tests {
             .collect();
         assert_eq!(rows, [100, 100, 50]);
         assert_eq!(parsed(&values), expected(&all));
-        // Nothing to place is no value, and so no statement.
         assert!(placement_values(&[], limits).unwrap().is_empty());
-        // A row limit of 0 is read as 1, never as "no rows".
         let one = SqlLimits {
             set_rows: 0,
             ..limits
@@ -229,8 +353,6 @@ mod tests {
         let whole = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(whole.len(), 1);
         let size = whole[0].len();
-        // At the border: the limit is the size of the whole list, then
-        // one byte less.
         let exact = SqlLimits {
             value_bytes: size,
             set_rows: 25_000,
@@ -247,7 +369,6 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert!(values.iter().all(|v| v.len() < size));
         assert_eq!(parsed(&values), expected(&all));
-        // Every limit below it holds as well.
         for value_bytes in [64, 65, 100, 1_000, 4_096, 50_000] {
             let limits = SqlLimits {
                 value_bytes,
@@ -265,7 +386,6 @@ mod tests {
 
     #[test]
     fn the_d1_limits_keep_a_value_under_what_d1_takes() {
-        // The largest object standard clients can send, at 8 MiB slices.
         let all = placements(131_072);
         let values = placement_values(&all, SqlLimits::D1).unwrap();
         assert_eq!(values.len(), 6);
@@ -290,7 +410,6 @@ mod tests {
             ..limits
         };
         assert_eq!(placement_values(&all[..1], limits).unwrap().len(), 1);
-        // An offset SQLite cannot hold is refused, not rounded.
         let mut far = placements(1);
         far[0].plain_offset = u64::MAX;
         assert!(placement_values(&far, SqlLimits::D1).is_err());
@@ -315,12 +434,12 @@ mod tests {
             UploadId::new("u_1".to_owned()),
         );
         let values = vec!["[]".to_owned(), "[]".to_owned(), "[]".to_owned()];
-        let live = adopt(&g, &b, Source::Upload(&u), &values);
+        let live = adopt_in(Dialect::Sqlite, &g, &b, Source::Upload(&u), &values);
         assert_eq!(live.len(), 3);
         assert!(live
             .iter()
             .all(|(sql, p)| *sql == ADOPT_UPLOAD && p.len() == 4));
-        let replay = adopt(&g, &b, Source::Record, &values);
+        let replay = adopt_in(Dialect::Sqlite, &g, &b, Source::Record, &values);
         assert_eq!(replay.len(), 6);
         for pair in replay.chunks(2) {
             assert_eq!((pair[0].0, pair[1].0), (ADOPT_RECORD, REFERENCE_SHARED));

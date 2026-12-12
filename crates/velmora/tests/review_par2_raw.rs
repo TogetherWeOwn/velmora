@@ -1,12 +1,3 @@
-//! Raw-byte filename acceptance tests for [`RecoverySet`].
-//!
-//! The display APIs (`*_by_name`, `verify`, `precheck`) key on lossy
-//! `String`s, so colliding invalid-byte names stay fail-closed there. The
-//! raw APIs (`protected_file_by_name_bytes`, `verify_bytes`,
-//! `precheck_bytes`) must select the original NUL-trimmed bytes without
-//! lossy conversion while keeping every length/MD5/CRC/protected-membership
-//! check identical.
-
 use velmora::par2::RecoverySet;
 
 const BLOCK_SIZE: u64 = 16;
@@ -77,7 +68,6 @@ fn recovery_set_with_recoverable(files: &[File<'_>], recoverable: u32) -> Vec<u8
 }
 
 fn segments_for(data: &[u8]) -> Vec<(u32, u64)> {
-    // Uneven cuts like a real fetch would record.
     let mut cuts = vec![0usize, data.len() / 3, 2 * data.len() / 3, data.len()];
     cuts.dedup();
     if cuts.len() < 2 {
@@ -109,15 +99,12 @@ fn raw_latin1_name_selects_nul_trimmed_bytes_without_lossy_conversion() {
     assert!(found.protected);
     assert!(found.has_file_desc);
     assert_eq!(found.length, 12);
-    // Display form is lossy and NUL-free, but the raw path never converts.
     assert!(!found.filename.ends_with('\0'));
     assert_eq!(found.filename, String::from_utf8_lossy(LATIN1_NAME));
 
-    // Healthy candidate passes; wrong candidate fails (same length, new bytes).
     set.verify_bytes(LATIN1_NAME, b"sample audio").unwrap();
     assert!(set.verify_bytes(LATIN1_NAME, b"sample audix").is_err());
 
-    // Precheck parity: healthy CRCs pass, a one-bit corruption fails closed.
     let segments = segments_for(b"sample audio");
     assert!(set.precheck_bytes(LATIN1_NAME, &segments).unwrap());
     let mut bad = segments.clone();
@@ -148,7 +135,6 @@ fn colliding_invalid_byte_names_select_correct_file() {
     let set = RecoverySet::parse(&recovery_set(&[a, b])).expect("raw names differ, must parse");
     assert_eq!(set.files.len(), 2);
 
-    // Each raw name selects its own file, never the colliding sibling.
     let fa = set
         .protected_file_by_name_bytes(first_raw.as_slice())
         .expect("first raw name missing");
@@ -159,13 +145,11 @@ fn colliding_invalid_byte_names_select_correct_file() {
         .expect("second raw name missing");
     assert_eq!(fb.file_id, ids[1]);
 
-    // Healthy candidates pass; cross-wired candidates fail.
     set.verify_bytes(first_raw, b"first-file-bytes").unwrap();
     set.verify_bytes(second_raw, b"other-file-bytes").unwrap();
     assert!(set.verify_bytes(first_raw, b"other-file-bytes").is_err());
     assert!(set.verify_bytes(second_raw, b"first-file-bytes").is_err());
 
-    // Precheck parity per file.
     let seg_a = segments_for(b"first-file-bytes");
     let seg_b = segments_for(b"other-file-bytes");
     assert!(set.precheck_bytes(first_raw, &seg_a).unwrap());
@@ -174,7 +158,6 @@ fn colliding_invalid_byte_names_select_correct_file() {
     bad_a[0].0 ^= 0x01;
     assert!(!set.precheck_bytes(first_raw, &bad_a).unwrap());
 
-    // Display-name ambiguity stays fail-closed: no selection, never a pass.
     assert!(set.protected_file_by_name(&display).is_none());
     assert!(set.verify(&display, b"first-file-bytes").is_err());
     assert!(set.verify(&display, b"other-file-bytes").is_err());
@@ -191,21 +174,17 @@ fn raw_verify_keeps_length_md5_crc_validation_identical_to_display() {
     };
     let set = RecoverySet::parse(&recovery_set(&[file])).unwrap();
 
-    // Byte and display APIs agree on UTF-8 names.
     set.verify(name, b"sample audio").unwrap();
     set.verify_bytes(name.as_bytes(), b"sample audio").unwrap();
 
-    // Wrong length never passes on either path.
     assert!(set.verify_bytes(name.as_bytes(), b"short").is_err());
     assert!(set.verify(name, b"short").is_err());
 
-    // Same-length damage (MD5 and CRC) never passes on either path.
     let mut damaged = b"sample audio".to_vec();
     damaged[3] ^= 0x01;
     assert!(set.verify_bytes(name.as_bytes(), &damaged).is_err());
     assert!(set.verify(name, &damaged).is_err());
 
-    // Missing entries never pass.
     assert!(set.protected_file_by_name_bytes(b"missing.flac").is_none());
     assert!(set.verify_bytes(b"missing.flac", b"sample audio").is_err());
     assert!(set
@@ -226,7 +205,6 @@ fn raw_precheck_wrong_lengths_are_errors_not_passes() {
     let segments = segments_for(data);
     assert!(set.precheck_bytes(name.as_bytes(), &segments).unwrap());
 
-    // Truncated segment lists disagree on length: error, never Ok(true).
     assert!(set.precheck_bytes(name.as_bytes(), &segments[..1]).is_err());
     assert!(set.precheck(name, &segments[..1]).is_err());
 }
@@ -243,8 +221,6 @@ fn raw_unprotected_or_missing_entries_never_pass() {
         id_name: b"unprotected.flac",
         data: b"unprotected-data",
     };
-    // Only the first file is recoverable: the second carries real metadata
-    // but no recovery blocks, so it must never vouch for bytes.
     let bytes = recovery_set_with_recoverable(
         &[
             File {
@@ -285,11 +261,9 @@ fn raw_precheck_u64_max_lengths_error_without_overflow() {
     };
     let set = RecoverySet::parse(&recovery_set(&[file])).unwrap();
 
-    // A single u64::MAX segment cannot sum to a 16-byte file: error, not panic.
     assert!(set
         .precheck_bytes(name.as_bytes(), &[(0, u64::MAX)])
         .is_err());
-    // Two huge lengths must not wrap around to a passing sum either.
     assert!(set
         .precheck_bytes(name.as_bytes(), &[(0, u64::MAX), (0, 1)])
         .is_err());

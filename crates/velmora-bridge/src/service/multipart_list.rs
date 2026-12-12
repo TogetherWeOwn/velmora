@@ -15,14 +15,12 @@ use std::rc::Rc;
 use velmora_s3_proto::multipart_listing::{ListParts, ListUploads, PartEntry, UploadEntry};
 use velmora_s3_proto::{ErrorCode, Target};
 
-use super::common::{authenticate, from_proto, internal, s3_error};
+use super::common::{authenticate_observed, from_proto, internal, s3_error};
+use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, UploadTarget};
 use crate::types::{S3Request, S3Response, UploadId, UploadListQuery, UploadState};
 
-/// Rows asked of the catalogue per query.
 const BATCH: u32 = 1000;
-/// Catalogue queries one page may spend. A listing that needs more ends
-/// as a valid truncated page.
 const QUERY_BUDGET: u32 = 20;
 
 pub(super) async fn list_uploads<
@@ -35,9 +33,10 @@ pub(super) async fn list_uploads<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
 ) -> S3Response {
-    match uploads(bridge, req).await {
+    match uploads(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -45,8 +44,9 @@ pub(super) async fn list_uploads<
 async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
@@ -84,8 +84,6 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             .map_err(s3_error)?;
         }
         if last_batch {
-            // Rows left unpushed make the page a full one, which is
-            // truncated whatever this says.
             exhausted = true;
             break;
         }
@@ -93,8 +91,6 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     page.finish(exhausted).map(from_proto).map_err(s3_error)
 }
 
-/// The `uploadId` of the request. One this service never issued (not 32
-/// lowercase hex digits) is an unknown upload.
 fn upload_id(target: &Target) -> Result<UploadId, S3Response> {
     let mut values = target
         .query()
@@ -111,7 +107,6 @@ fn upload_id(target: &Target) -> Result<UploadId, S3Response> {
     {
         return Err(s3_error(ErrorCode::NoSuchUpload));
     }
-    // Hex digits are ASCII.
     Ok(UploadId::new(String::from_utf8_lossy(raw).into_owned()))
 }
 
@@ -125,10 +120,11 @@ pub(super) async fn list_parts<
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
+    observed: &mut RequestObservation,
     _bucket: &str,
     _key: &str,
 ) -> S3Response {
-    match parts(bridge, req).await {
+    match parts(bridge, req, observed).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
@@ -136,8 +132,9 @@ pub(super) async fn list_parts<
 async fn parts<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: S3Request,
+    observed: &mut RequestObservation,
 ) -> Result<S3Response, S3Response> {
-    let authed = authenticate(bridge, &req).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     let (bucket, key) = authed.object()?;
     let id = upload_id(&authed.target)?;
     let paging = ListParts::parse(&authed.target).map_err(s3_error)?;
@@ -160,6 +157,7 @@ async fn parts<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             size: p.size,
             etag: p.etag,
             last_modified_ms: p.uploaded_at.0,
+            checksum_sha256: p.checksum_sha256,
         })
         .collect();
     paging

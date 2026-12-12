@@ -18,7 +18,6 @@ async function failure(res) {
   try {
     body = await res.text();
   } catch {
-    /* ignore */
   }
   let code = text(body, "Code");
   let message = text(body, "Message");
@@ -28,7 +27,6 @@ async function failure(res) {
       code = j.error;
       message = j.message;
     } catch {
-      /* not JSON */
     }
   }
   return new UpstreamError(res.status, code || `HTTP${res.status}`, message || "");
@@ -52,21 +50,15 @@ function assertPath(url, path) {
   if (new URL(url).pathname !== path) throw new UpstreamError(400, "InvalidKey", "The key does not map to a path.");
 }
 
-/**
- * @param {object} cfg
- * @param {{fetch: (req: Request) => Promise<Response>}} cfg.upstream service binding
- * @param {string} cfg.host       the S3 host velmora answers to
- * @param {string} cfg.region
- * @param {string} cfg.accessKeyId
- * @param {string} cfg.secretAccessKey
- * @param {string} cfg.adminToken
- * @param {() => number} [cfg.now]
- * @param {(len: number, body: ReadableStream) => ReadableStream} [cfg.fixedLength]
- */
 export function createClient(cfg) {
   const now = cfg.now ?? (() => Date.now());
 
-  async function send({ method, bucket, key, query = [], headers = {}, body, payloadHash }) {
+  function fetchUpstream(operation, request) {
+    const fetch = () => cfg.upstream.fetch(request);
+    return cfg.observation ? cfg.observation.upstream(operation, fetch) : fetch();
+  }
+
+  async function send({ operation, method, bucket, key, query = [], headers = {}, body, payloadHash }) {
     let path = "/";
     if (bucket) path += bucket;
     if (key !== undefined) path += "/" + encodeKey(key);
@@ -93,7 +85,7 @@ export function createClient(cfg) {
       init.body = body;
       if (body instanceof ReadableStream) init.duplex = "half";
     }
-    return cfg.upstream.fetch(new Request(url, init));
+    return fetchUpstream(operation, new Request(url, init));
   }
 
   async function ok(res) {
@@ -106,7 +98,7 @@ export function createClient(cfg) {
     return { body: bytes, payloadHash: await sha256Hex(bytes), checksum: await sha256Base64(bytes) };
   }
 
-  async function admin(method, path, json) {
+  async function admin(operation, method, path, json) {
     const headers = { authorization: `Bearer ${cfg.adminToken}` };
     let body;
     if (json !== undefined) {
@@ -115,12 +107,11 @@ export function createClient(cfg) {
     }
     const url = `https://${cfg.host}/_admin${path}`;
     assertPath(url, `/_admin${path}`);
-    const res = await cfg.upstream.fetch(new Request(url, { method, headers, body }));
+    const res = await fetchUpstream(operation, new Request(url, { method, headers, body }));
     if (!res.ok) throw await failure(res);
     return res.status === 204 ? null : res.json();
   }
 
-  /** A stream body with a declared length, so velmora gets Content-Length. */
   function sized(stream, len) {
     return cfg.fixedLength ? cfg.fixedLength(len, stream) : stream;
   }
@@ -129,7 +120,7 @@ export function createClient(cfg) {
     send,
 
     async listBuckets() {
-      const xml = await (await ok(await send({ method: "GET" }))).text();
+      const xml = await (await ok(await send({ operation: "list-buckets", method: "GET" }))).text();
       return blocks(xml, "Bucket").map((b) => ({ name: text(b, "Name"), created: text(b, "CreationDate") }));
     },
 
@@ -142,7 +133,7 @@ export function createClient(cfg) {
       ];
       if (delimiter) query.push(["delimiter", delimiter]);
       if (token) query.push(["continuation-token", token]);
-      const xml = await (await ok(await send({ method: "GET", bucket, query }))).text();
+      const xml = await (await ok(await send({ operation: "list", method: "GET", bucket, query }))).text();
       const encoded = text(xml, "EncodingType") === "url";
       const folders = blocks(xml, "CommonPrefixes").map((b) => urlDecode(text(b, "Prefix"), encoded));
       const files = blocks(xml, "Contents").map((b) => ({
@@ -161,7 +152,7 @@ export function createClient(cfg) {
     },
 
     async head(bucket, key) {
-      const res = await send({ method: "HEAD", bucket, key });
+      const res = await send({ operation: "head", method: "HEAD", bucket, key });
       if (!res.ok) throw new UpstreamError(res.status, res.status === 404 ? "NoSuchKey" : `HTTP${res.status}`, "");
       const h = res.headers;
       return {
@@ -172,21 +163,20 @@ export function createClient(cfg) {
       };
     },
 
-    /** The raw upstream response, streamed; the caller maps it. */
     get(bucket, key, range) {
       const headers = range ? { range } : {};
-      return send({ method: "GET", bucket, key, headers });
+      return send({ operation: "get", method: "GET", bucket, key, headers });
     },
 
     async put(bucket, key, stream, len, contentType, extra = {}) {
       const headers = { "content-type": contentType, ...extra };
-      const res = await ok(await send({ method: "PUT", bucket, key, headers, body: sized(stream, len) }));
+      const res = await ok(await send({ operation: "put", method: "PUT", bucket, key, headers, body: sized(stream, len) }));
       return { etag: res.headers.get("etag") };
     },
 
     async createUpload(bucket, key, contentType) {
       const res = await ok(
-        await send({ method: "POST", bucket, key, query: [["uploads", ""]], headers: { "content-type": contentType } }),
+        await send({ operation: "create-upload", method: "POST", bucket, key, query: [["uploads", ""]], headers: { "content-type": contentType } }),
       );
       return { uploadId: text(await res.text(), "UploadId") };
     },
@@ -196,7 +186,7 @@ export function createClient(cfg) {
         ["partNumber", String(partNumber)],
         ["uploadId", uploadId],
       ];
-      const res = await ok(await send({ method: "PUT", bucket, key, query, body: sized(stream, len) }));
+      const res = await ok(await send({ operation: "upload-part", method: "PUT", bucket, key, query, body: sized(stream, len) }));
       return { etag: res.headers.get("etag") };
     },
 
@@ -206,7 +196,7 @@ export function createClient(cfg) {
       for (let i = 0; i < 100; i++) {
         const query = [["uploadId", uploadId]];
         if (marker) query.push(["part-number-marker", marker]);
-        const xml = await (await ok(await send({ method: "GET", bucket, key, query }))).text();
+        const xml = await (await ok(await send({ operation: "list-parts", method: "GET", bucket, key, query }))).text();
         for (const b of blocks(xml, "Part")) {
           parts.push({ partNumber: Number(text(b, "PartNumber")), etag: text(b, "ETag"), size: Number(text(b, "Size")) });
         }
@@ -225,7 +215,7 @@ export function createClient(cfg) {
       for (let page = 0; page < 50; page++) {
         const query = [["uploads", ""]];
         if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker ?? ""]);
-        const xml = await (await ok(await send({ method: "GET", bucket, query }))).text();
+        const xml = await (await ok(await send({ operation: "list-uploads", method: "GET", bucket, query }))).text();
         for (const b of blocks(xml, "Upload")) {
           uploads.push({ key: text(b, "Key"), uploadId: text(b, "UploadId"), initiated: text(b, "Initiated") });
         }
@@ -248,6 +238,7 @@ export function createClient(cfg) {
       const b = await xmlBody(xml);
       const res = await ok(
         await send({
+          operation: "complete-upload",
           method: "POST",
           bucket,
           key,
@@ -264,7 +255,7 @@ export function createClient(cfg) {
     },
 
     async abortUpload(bucket, key, uploadId) {
-      await ok(await send({ method: "DELETE", bucket, key, query: [["uploadId", uploadId]] }));
+      await ok(await send({ operation: "abort-upload", method: "DELETE", bucket, key, query: [["uploadId", uploadId]] }));
     },
 
     /**
@@ -274,14 +265,14 @@ export function createClient(cfg) {
     async copy(bucket, from, to, sourceEtag) {
       const headers = { "x-amz-copy-source": `/${bucket}/${encodeKey(from)}`, "if-none-match": "*" };
       if (sourceEtag) headers["x-amz-copy-source-if-match"] = sourceEtag;
-      const res = await ok(await send({ method: "PUT", bucket, key: to, headers }));
+      const res = await ok(await send({ operation: "copy", method: "PUT", bucket, key: to, headers }));
       const out = await res.text();
       if (blocks(out, "Error").length) throw new UpstreamError(500, text(out, "Code") || "InternalError", text(out, "Message"));
     },
 
     /** With `ifMatch`, only that version is deleted (else 412). */
     async deleteObject(bucket, key, ifMatch) {
-      await ok(await send({ method: "DELETE", bucket, key, headers: ifMatch ? { "if-match": ifMatch } : {} }));
+      await ok(await send({ operation: "delete-object", method: "DELETE", bucket, key, headers: ifMatch ? { "if-match": ifMatch } : {} }));
     },
 
     async deleteObjects(bucket, keys) {
@@ -292,6 +283,7 @@ export function createClient(cfg) {
       const b = await xmlBody(xml);
       const res = await ok(
         await send({
+          operation: "delete-objects",
           method: "POST",
           bucket,
           query: [["delete", ""]],
@@ -307,16 +299,16 @@ export function createClient(cfg) {
     },
 
     createBucket(name) {
-      return admin("POST", "/buckets", { name, disposable: false });
+      return admin("create-bucket", "POST", "/buckets", { name, disposable: false });
     },
     grant(accessKeyId, bucket, perm) {
-      return admin("POST", `/keys/${encodeURIComponent(accessKeyId)}/grants`, { bucket, perm });
+      return admin("grant", "POST", `/keys/${encodeURIComponent(accessKeyId)}/grants`, { bucket, perm });
     },
     objectState(bucket, key) {
-      return admin("GET", `/objects/${bucket}/${encodeKey(key)}`);
+      return admin("object-state", "GET", `/objects/${bucket}/${encodeKey(key)}`);
     },
     status() {
-      return admin("GET", "/status");
+      return admin("status", "GET", "/status");
     },
   };
 }

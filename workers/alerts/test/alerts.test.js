@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import { FakeD1, FakeBucket, FakeEmail } from "./d1.js";
+import { pgCatalog } from "./pg.js";
 import { evaluate, DEFAULTS } from "../src/checks.js";
 import { SQL, newestExport, readSnapshot } from "../src/catalog.js";
 import * as store from "../src/store.js";
@@ -11,31 +12,31 @@ import worker, { tick, ingest, digest } from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MIG = join(here, "..", "migrations");
-// The S3 Worker's catalogue schema, from its own migrations.
-const CATALOG_MIG = join(here, "..", "..", "s3-bridge", "migrations");
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const T0 = Date.UTC(2026, 10, 19, 12, 0, 0);
 
-function catalog() {
-  const d = new FakeD1();
-  d.applyDir(CATALOG_MIG);
-  // Outbox rows here stand alone, without their extents.
-  d.db.exec("PRAGMA foreign_keys = OFF");
-  return d;
+function healthyRecovery(db, at) {
+  return db.query(`INSERT INTO recovery_copy_log (at, kind, pass, swept, checked)
+    VALUES ($1, 'job', $1, 1, 0), ($1, 'walk', $1, 0, 0), ($1, 'audit', $1, 0, 1)`, [at]);
 }
 
-function outbox(cat, id, stage, nextAt) {
-  cat.db
-    .prepare("INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at) VALUES (?, 'g', ?, ?, ?)")
-    .run(id, stage, nextAt, nextAt);
+function outbox(db, id, stage, nextAt) {
+  return db.query(
+    "INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at) VALUES ($1, 'g', $2, $3, $3)",
+    [id, stage, nextAt],
+  );
 }
 
-function env(over = {}) {
+async function env(over = {}) {
+  const { db, binding } = await pgCatalog();
+  await healthyRecovery(db, T0);
+  await healthyRecovery(db, T0 + store.DAY);
   return {
     STATE: new FakeD1().applyDir(MIG),
-    CATALOG: catalog(),
+    CATALOG_PG_R: binding,
+    db,
     ALERT_EMAIL: new FakeEmail(),
     ALERT_EMAIL_TO: "operator@example.invalid",
     ALERT_FROM: "alerts@example.invalid",
@@ -43,8 +44,6 @@ function env(over = {}) {
     ...over,
   };
 }
-
-// ---- checks.js (pure) ----
 
 test("no readings, no conditions", () => {
   assert.deepEqual(evaluate({ now: T0, providers: [], deadRows: 0, dlqLastHour: 0, errors: [] }), []);
@@ -83,25 +82,21 @@ test("verify backlog, DLQ, dead rows, cooldown and export thresholds", () => {
   assert.deepEqual(keys, ["catalog-export-stale", "dlq", "outbox-dead", "provider-cooldown:p1", "verify-backlog"]);
   const cool = evaluate(snap).find((c) => c.key === "provider-cooldown:p1");
   assert.equal(cool.forMs, 15 * MIN);
-  // Thresholds come from vars.
   const quiet = evaluate(snap, { VERIFY_BACKLOG_ALERT_SECS: "86400", DLQ_ALERT_MIN: "10", EXPORT_MAX_AGE_SECS: "200000" });
   assert.deepEqual(quiet.map((c) => c.key).sort(), ["outbox-dead", "provider-cooldown:p1"]);
-  // An export never checked (no binding) raises nothing; none found does.
   assert.equal(evaluate({ ...snap, exportNewestAt: undefined }).some((c) => c.key === "catalog-export-stale"), false);
   assert.equal(evaluate({ ...snap, exportNewestAt: null }).some((c) => c.key === "catalog-export-stale"), true);
 });
 
-// ---- catalog.js ----
-
 test("catalogue readings are SELECTs only, and read the oldest due rows", async () => {
   for (const s of Object.values(SQL)) assert.match(s, /^SELECT /);
-  const e = env();
-  outbox(e.CATALOG, "x_new", "post", T0 - 1 * MIN);
-  outbox(e.CATALOG, "x_old", "post", T0 - 40 * MIN);
-  outbox(e.CATALOG, "x_future", "post", T0 + 10 * MIN);
-  outbox(e.CATALOG, "v1", "verify", T0 - 2 * HOUR);
-  outbox(e.CATALOG, "d1", "dead", T0);
-  e.CATALOG.db.prepare("INSERT INTO provider_health(provider_id, cooldown_until, last_failure_reason) VALUES ('p1', ?, 'login')").run(T0 + HOUR);
+  const e = await env();
+  await outbox(e.db, "x_new", "post", T0 - 1 * MIN);
+  await outbox(e.db, "x_old", "post", T0 - 40 * MIN);
+  await outbox(e.db, "x_future", "post", T0 + 10 * MIN);
+  await outbox(e.db, "v1", "verify", T0 - 2 * HOUR);
+  await outbox(e.db, "d1", "dead", T0);
+  await e.db.query("INSERT INTO provider_health(provider_id, cooldown_until, last_failure_reason) VALUES ('p1', $1, 'login')", [T0 + HOUR]);
   const s = await readSnapshot(e, T0);
   assert.deepEqual(s.errors, []);
   assert.deepEqual(s.postHead, { id: "x_old", nextAt: T0 - 40 * MIN });
@@ -109,19 +104,30 @@ test("catalogue readings are SELECTs only, and read the oldest due rows", async 
   assert.equal(s.releaseHead, null);
   assert.equal(s.deadRows, 1);
   assert.deepEqual(s.providers, [{ id: "p1", coolingUntil: T0 + HOUR, reason: "login" }]);
-  for (const sql of e.CATALOG.log) assert.match(sql, /^SELECT /, "catalogue is never written");
-  // The head reading rides the outbox_due index.
-  const plan = e.CATALOG.db.prepare(`EXPLAIN QUERY PLAN ${SQL.head}`).all("post", T0);
-  assert.match(plan.map((r) => r.detail).join(" "), /USING (COVERING )?INDEX outbox_due/);
+  const { rows } = await e.db.query(`EXPLAIN ${SQL.head}`, ["post", T0]);
+  assert.match(rows.map((r) => r["QUERY PLAN"]).join(" "), /Index Scan using outbox_due/);
 });
 
 test("a failed reading is named, the others still count", async () => {
-  const e = env();
-  e.CATALOG.db.exec("DROP TABLE provider_health");
+  const e = await env();
+  await e.db.query("DROP TABLE provider_health");
   const s = await readSnapshot(e, T0);
   assert.equal(s.errors.length, 1);
   assert.match(s.errors[0], /^provider health/);
   assert.equal(s.deadRows, 0);
+});
+
+test("a PostgreSQL connection failure keeps the last catalogue observations", async () => {
+  const e = await env();
+  await outbox(e.db, "d", "dead", T0);
+  await tick(e, T0);
+  const invalid = new URL(e.CATALOG_PG_R.connectionString);
+  invalid.pathname = "/unavailable_catalogue";
+  e.CATALOG_PG_R.connectionString = invalid.toString();
+  const result = await tick(e, T0 + 5 * MIN);
+  assert.deepEqual(result.conditions, ["check-error"]);
+  const row = await e.STATE.prepare("SELECT active FROM alerts WHERE key = 'outbox-dead'").first();
+  assert.equal(row.active, 1);
 });
 
 test("newest export reads only manifests of the last three days", async () => {
@@ -129,18 +135,14 @@ test("newest export reads only manifests of the last three days", async () => {
   const b = new FakeBucket([
     `${p}${T0 - 10 * 86_400_000}.manifest.json`,
     `${p}${T0 - 30 * HOUR}.manifest.json`,
-    `${p}${T0 - 5 * HOUR}.sql.zst.part-000`, // no manifest: incomplete
+    `${p}${T0 - 5 * HOUR}.sql.zst.part-000`,
   ]);
   assert.equal(await newestExport(b, T0), T0 - 30 * HOUR);
   assert.equal(await newestExport(new FakeBucket([]), T0), null);
+  const objects = [{ key: `${p}${T0 - 30 * HOUR}.manifest.json` }];
+  const incomplete = { list: async () => ({ objects, truncated: true }) };
+  await assert.rejects(newestExport(incomplete, T0), /no cursor/);
 });
-
-test("an export listing that says more with no cursor is an error", async () => {
-  const torn = { list: async () => ({ objects: [], truncated: true }) };
-  await assert.rejects(newestExport(torn, T0), /more to come and no cursor/);
-});
-
-// ---- store.js ----
 
 test("one email per key per hour, then backing off while it holds", async () => {
   const db = new FakeD1().applyDir(MIG);
@@ -208,19 +210,17 @@ test("event alerts expire after two hours without a report, never before their e
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 1, "not emailed yet: kept");
   assert.ok(await store.claimSend(db, row, T0 + 3 * HOUR));
   await store.observe(db, { key: "host:a", source: "host", title: "t", detail: "d" }, T0 + 3 * HOUR);
-  await store.claimSend(db, row, T0 + 3 * HOUR); // held: inside the hour; seen_unsent stays 1
-  await db.prepare("UPDATE alerts SET seen_unsent = 0").run(); // as if its email went out
+  await store.claimSend(db, row, T0 + 3 * HOUR);
+  await db.prepare("UPDATE alerts SET seen_unsent = 0").run();
   await store.expireEvents(db, T0 + 4 * HOUR);
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 1, "reported an hour ago");
   await store.expireEvents(db, T0 + 6 * HOUR);
   assert.equal((await db.prepare("SELECT active FROM alerts").first()).active, 0);
 });
 
-// ---- index.js ----
-
 test("tick: a stalled post head emails once after 30 + 30 min, then clears", async () => {
-  const e = env();
-  outbox(e.CATALOG, "x1", "post", T0 - 31 * MIN);
+  const e = await env();
+  await outbox(e.db, "x1", "post", T0 - 31 * MIN);
   let r = await tick(e, T0);
   assert.deepEqual(r.conditions, [], "first reading has nothing to compare");
   r = await tick(e, T0 + 5 * MIN);
@@ -232,8 +232,7 @@ test("tick: a stalled post head emails once after 30 + 30 min, then clears", asy
   assert.equal(m.subject, "[velmora] Posting stalled");
   assert.equal(m.to, "operator@example.invalid");
   assert.equal(m.from.email, "alerts@example.invalid");
-  // The head moves: resolved, no more email.
-  e.CATALOG.db.exec("UPDATE outbox SET stage = 'verify', next_at = next_at + 99999999 WHERE extent_id = 'x1'");
+  await e.db.query("UPDATE outbox SET stage = 'verify', next_at = next_at + 99999999 WHERE extent_id = 'x1'");
   r = await tick(e, T0 + 40 * MIN);
   assert.deepEqual(r.conditions, []);
   const row = await e.STATE.prepare("SELECT active FROM alerts WHERE key = 'posting-stalled'").first();
@@ -241,18 +240,20 @@ test("tick: a stalled post head emails once after 30 + 30 min, then clears", asy
 });
 
 test("tick: dead-letter batches raise the DLQ alert; the queue handler acks", async () => {
-  const e = env();
+  const e = await env();
   let acked = false;
   await worker.queue({ queue: "velmora-dlq", messages: [{ body: { extent: "x1" } }, { body: "b" }], ackAll: () => (acked = true) }, e);
   assert.ok(acked);
-  const r = await tick(e, Date.now());
+  const now = Date.now();
+  await healthyRecovery(e.db, now);
+  const r = await tick(e, now);
   assert.ok(r.conditions.includes("dlq"));
   assert.match(e.ALERT_EMAIL.sent[0].text, /2 job message/);
 });
 
 test("tick: export bucket is listed hourly and its reading is kept between", async () => {
   const b = new FakeBucket([`d1/velmora-catalog/${T0 - 30 * HOUR}.manifest.json`]);
-  const e = env({ EXPORTS: b });
+  const e = await env({ EXPORTS: b });
   let r = await tick(e, T0);
   assert.ok(r.conditions.includes("catalog-export-stale"));
   r = await tick(e, T0 + 5 * MIN);
@@ -263,8 +264,8 @@ test("tick: export bucket is listed hourly and its reading is kept between", asy
 });
 
 test("tick: a failed email is retried on the next tick", async () => {
-  const e = env();
-  outbox(e.CATALOG, "d", "dead", T0);
+  const e = await env();
+  await outbox(e.db, "d", "dead", T0);
   e.ALERT_EMAIL.fail = "E_RECIPIENT_NOT_ALLOWED";
   await tick(e, T0);
   assert.equal(e.ALERT_EMAIL.sent.length, 0);
@@ -274,12 +275,12 @@ test("tick: a failed email is retried on the next tick", async () => {
 });
 
 test("tick: a failed reading keeps only its own keys, and alerts after 15 min", async () => {
-  const e = env();
-  outbox(e.CATALOG, "d", "dead", T0);
-  e.CATALOG.db.prepare("INSERT INTO provider_health(provider_id, cooldown_until) VALUES ('p1', ?)").run(T0 + 9 * HOUR);
+  const e = await env();
+  await outbox(e.db, "d", "dead", T0);
+  await e.db.query("INSERT INTO provider_health(provider_id, cooldown_until) VALUES ('p1', $1)", [T0 + 9 * HOUR]);
   await tick(e, T0);
-  e.CATALOG.db.exec("DROP TABLE provider_health");
-  e.CATALOG.db.exec("DELETE FROM outbox");
+  await e.db.query("DROP TABLE provider_health");
+  await e.db.query("DELETE FROM outbox");
   const r = await tick(e, T0 + 5 * MIN);
   assert.deepEqual(r.conditions, ["check-error"]);
   const get = async (k) => (await e.STATE.prepare("SELECT active FROM alerts WHERE key = ?1").bind(k).first()).active;
@@ -296,19 +297,19 @@ test("failing: most of the soonest rows with 3+ attempts, held 30 min", async ()
   const c = evaluate({ ...base, attempts: { post: [3, 7, 0, 4], verify: [9, 9, 9] } });
   assert.deepEqual(c.map((x) => x.key), ["post-failing", "verify-failing"]);
   assert.equal(c[0].forMs, 30 * MIN);
-  // End to end: post rows that fail cleanly move their next_at every time.
-  const e = env();
+  const e = await env();
   for (let i = 0; i < 5; i++) {
-    e.CATALOG.db
-      .prepare("INSERT INTO outbox(extent_id, generation_id, stage, next_at, attempts, updated_at) VALUES (?, 'g', 'post', ?, 6, 0)")
-      .run(`x${i}`, T0 + (i + 1) * MIN);
+    await e.db.query(
+      "INSERT INTO outbox(extent_id, generation_id, stage, next_at, attempts, updated_at) VALUES ($1, 'g', 'post', $2, 6, 0)",
+      [`x${i}`, T0 + (i + 1) * MIN],
+    );
   }
   for (let t = 0; t <= 30; t += 5) await tick(e, T0 + t * MIN);
   assert.ok(e.ALERT_EMAIL.sent.some((m) => m.subject === "[velmora] Posting keeps failing"));
 });
 
 test("a second event report inside the hour is emailed once the hour is up", async () => {
-  const e = env();
+  const e = await env();
   const a = { source: "ci", key: "deploy-failed", title: "Production deploy failed", detail: "commit a" };
   await ingest(req(a), e, T0);
   await ingest(req({ ...a, detail: "commit b" }), e, T0 + 10 * MIN);
@@ -323,7 +324,7 @@ test("a second event report inside the hour is emailed once the hour is up", asy
 });
 
 test("cap reached: one notice a day", async () => {
-  const e = env({ DAILY_EMAIL_CAP: "2" });
+  const e = await env({ DAILY_EMAIL_CAP: "2" });
   for (const k of ["a", "b", "c"]) await ingest(req({ source: "host", key: k, title: k }), e, T0);
   assert.equal(e.ALERT_EMAIL.sent.length, 2);
   await tick(e, T0 + MIN);
@@ -333,8 +334,8 @@ test("cap reached: one notice a day", async () => {
 });
 
 test("heartbeat reports failure when an email cannot be sent", async () => {
-  const e = env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
-  outbox(e.CATALOG, "d", "dead", T0);
+  const e = await env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
+  await outbox(e.db, "d", "dead", T0);
   e.ALERT_EMAIL.fail = "E_RECIPIENT_NOT_ALLOWED";
   const pinged = [];
   const realFetch = globalThis.fetch;
@@ -351,7 +352,7 @@ test("heartbeat reports failure when an email cannot be sent", async () => {
     console.error = realErr;
   }
   assert.deepEqual(pinged, ["https://hb.example.invalid/x/fail"]);
-  assert.ok(logged.every((m) => !m.includes("@")), "no address in logs");
+  assert.deepEqual(logged, ["alert email failed: E_RECIPIENT_NOT_ALLOWED"]);
 });
 
 function req(body, token = "test-ingest-token") {
@@ -363,7 +364,7 @@ function req(body, token = "test-ingest-token") {
 }
 
 test("ingest: auth, validation, dedupe", async () => {
-  const e = env();
+  const e = await env();
   const a = { source: "host", key: "run48:not-ok", title: "run48 check failed", detail: "x" };
   assert.equal((await ingest(req(a, "wrong"), e, T0)).status, 401);
   assert.equal((await ingest(req({ ...a, key: "Bad Key!" }), e, T0)).status, 400);
@@ -380,19 +381,19 @@ test("ingest: auth, validation, dedupe", async () => {
   r = await (await ingest(req({ ...a, key: "crlf", title: "a\r\nBcc: x" }), e, T0)).json();
   const row = await e.STATE.prepare("SELECT title FROM alerts WHERE key = 'host:crlf'").first();
   assert.equal(row.title, "a Bcc: x");
-  const none = env({ INGEST_TOKEN: undefined });
+  const none = await env({ INGEST_TOKEN: undefined });
   assert.equal((await ingest(req(a), none, T0)).status, 401, "no token configured: closed");
 });
 
 test("fetch: health and unknown paths", async () => {
-  const e = env();
+  const e = await env();
   assert.equal(await (await worker.fetch(new Request("https://a.invalid/"), e)).text(), "ok\n");
   assert.equal((await worker.fetch(new Request("https://a.invalid/x"), e)).status, 404);
 });
 
 test("digest lists what holds, what cleared and the figures", async () => {
-  const e = env();
-  outbox(e.CATALOG, "v", "verify", T0 - 20 * HOUR);
+  const e = await env();
+  await outbox(e.db, "v", "verify", T0 - 20 * HOUR);
   await tick(e, T0);
   await store.observe(e.STATE, { key: "host:n", source: "host", severity: "info", title: "Version changed outside CI", detail: "d" }, T0);
   await digest(e, T0 + MIN);
@@ -401,13 +402,13 @@ test("digest lists what holds, what cleared and the figures", async () => {
   assert.match(m.text, /Verify backlog is old/);
   assert.match(m.text, /Version changed outside CI/);
   assert.match(m.text, /oldest due verify row: 20\.0 h/);
-  const quiet = env();
+  const quiet = await env();
   await digest(quiet, T0);
   assert.equal(quiet.ALERT_EMAIL.sent[0].subject, "[velmora] Daily digest: all clear");
 });
 
 test("scheduled routes the digest cron and pings the heartbeat", async () => {
-  const e = env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
+  const e = await env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
   const pinged = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (u) => {
@@ -426,8 +427,6 @@ test("scheduled routes the digest cron and pings the heartbeat", async () => {
   }
 });
 
-// ---- regressions from review ----
-
 test("an export written as one .sql object counts; split parts alone do not", async () => {
   const p = "d1/velmora-catalog/";
   assert.equal(await newestExport(new FakeBucket([`${p}${T0 - 2 * HOUR}.sql`]), T0), T0 - 2 * HOUR);
@@ -435,18 +434,27 @@ test("an export written as one .sql object counts; split parts alone do not", as
 });
 
 test("a verify waiting for propagation (missing-pending) is not a failing job", async () => {
-  const e = env();
+  const e = await env();
   for (let i = 0; i < 5; i++) {
-    e.CATALOG.db
-      .prepare("INSERT INTO outbox(extent_id, generation_id, stage, next_at, attempts, last_error, updated_at) VALUES (?, 'g', 'verify', ?, 4, ?, 0)")
-      .run(`v${i}`, T0 + MIN, i < 3 ? "missing-pending" : "provider");
+    await e.db.query(
+      "INSERT INTO outbox(extent_id, generation_id, stage, next_at, attempts, last_error, updated_at) VALUES ($1, 'g', 'verify', $2, 4, $3, 0)",
+      [`v${i}`, T0 + MIN, i < 3 ? "missing-pending" : "provider"],
+    );
   }
   const s = await readSnapshot(e, T0);
   assert.deepEqual(s.attempts.verify, [0, 0, 0, 4, 4]);
   assert.equal(evaluate(s).some((c) => c.key === "verify-failing"), false);
-  const plan = e.CATALOG.db.prepare(`EXPLAIN QUERY PLAN ${SQL.attempts}`).all("verify");
-  assert.match(plan.map((r) => r.detail).join(" "), /INDEX outbox_due/, "ordered along the index, no sort");
-  assert.doesNotMatch(plan.map((r) => r.detail).join(" "), /TEMP B-TREE/);
+  await e.db.query(
+    `INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at)
+     SELECT 'backlog-' || n, 'g', 'verify', $1::bigint + n, 0 FROM generate_series(1, 2000) n`,
+    [T0 + MIN],
+  );
+  await e.db.query("ANALYZE outbox");
+  const { rows } = await e.db.query(`EXPLAIN ${SQL.attempts}`, ["verify"]);
+  const plan = rows.map((r) => r["QUERY PLAN"]).join(" ");
+  assert.match(plan, /Index Scan using outbox_due/);
+  assert.doesNotMatch(plan, /Sort/);
+
 });
 
 test("a cooldown with 15 min or more left alerts at once", () => {
@@ -476,15 +484,15 @@ test("reports email once an hour without backoff", async () => {
 });
 
 test("cap notice: sent when the cap held an email, even if the count dropped before the tick", async () => {
-  const e = env({ DAILY_EMAIL_CAP: "1" });
+  const e = await env({ DAILY_EMAIL_CAP: "1" });
   await ingest(req({ source: "host", key: "a", title: "a" }), e, T0);
-  await ingest(req({ source: "host", key: "b", title: "b" }), e, T0 + MIN); // held by the cap
-  await tick(e, T0 + store.DAY + 2 * MIN); // the first send has aged out of the window
+  await ingest(req({ source: "host", key: "b", title: "b" }), e, T0 + MIN);
+  await tick(e, T0 + store.DAY + 2 * MIN);
   assert.ok(e.ALERT_EMAIL.sent.some((m) => m.subject === "[velmora] Alert email cap reached"));
 });
 
 test("a redelivered dead-letter batch counts once", async () => {
-  const e = env();
+  const e = await env();
   const batch = { queue: "velmora-dlq", messages: [{ id: "m1", body: "x" }, { id: "m2", body: "y" }], ackAll() {} };
   await worker.queue(batch, e);
   await worker.queue(batch, e);
@@ -492,8 +500,8 @@ test("a redelivered dead-letter batch counts once", async () => {
 });
 
 test("digest: failed readings are said, not shown as all clear", async () => {
-  const e = env();
-  e.CATALOG.db.exec("DROP TABLE outbox");
+  const e = await env();
+  await e.db.query("DROP TABLE outbox");
   await digest(e, T0);
   const m = e.ALERT_EMAIL.sent[0];
   assert.equal(m.subject, "[velmora] Daily digest: checks could not read");
@@ -501,7 +509,7 @@ test("digest: failed readings are said, not shown as all clear", async () => {
 });
 
 test("a failed digest is sent again by a later tick, and the heartbeat fails until then", async () => {
-  const e = env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
+  const e = await env({ HEARTBEAT_URL: "https://hb.example.invalid/x" });
   const pinged = [];
   const realFetch = globalThis.fetch;
   const realErr = console.error;
@@ -512,18 +520,17 @@ test("a failed digest is sent again by a later tick, and the heartbeat fails unt
     try {
       await worker.scheduled({ cron, scheduledTime: t }, e, { waitUntil: (p) => waits.push(p) });
     } catch {
-      // the failed digest run throws
     }
     await Promise.all(waits);
   };
   try {
-    await run("30 7 * * *", T0); // first digest works
+    await run("30 7 * * *", T0);
     e.ALERT_EMAIL.fail = "E_DELIVERY_FAILED";
     await run("30 7 * * *", T0 + store.DAY);
-    await run("*/5 * * * *", T0 + store.DAY + 5 * MIN); // retried at once, fails again
+    await run("*/5 * * * *", T0 + store.DAY + 5 * MIN);
     e.ALERT_EMAIL.fail = null;
     await run("*/5 * * * *", T0 + store.DAY + 10 * MIN);
-    await run("*/5 * * * *", T0 + store.DAY + 15 * MIN); // sent: no more retries
+    await run("*/5 * * * *", T0 + store.DAY + 15 * MIN);
   } finally {
     globalThis.fetch = realFetch;
     console.error = realErr;
@@ -538,13 +545,19 @@ test("a failed digest is sent again by a later tick, and the heartbeat fails unt
 });
 
 test("a first digest that fails is retried by the next tick", async () => {
-  const e = env();
-  e.ALERT_EMAIL.fail = "E_DELIVERY_FAILED";
+  const e = await env();
+  const send = e.ALERT_EMAIL.send;
+  e.ALERT_EMAIL.send = async () => {
+    throw new Error(`Could not deliver to ${e.ALERT_EMAIL_TO}`);
+  };
   const realErr = console.error;
   console.error = () => {};
   try {
-    await assert.rejects(worker.scheduled({ cron: "30 7 * * *", scheduledTime: T0 }, e, { waitUntil() {} }));
-    e.ALERT_EMAIL.fail = null;
+    await assert.rejects(
+      worker.scheduled({ cron: "30 7 * * *", scheduledTime: T0 }, e, { waitUntil() {} }),
+      { message: "Alert digest failed" },
+    );
+    e.ALERT_EMAIL.send = send;
     await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: T0 + 5 * MIN }, e, { waitUntil() {} });
   } finally {
     console.error = realErr;
@@ -553,16 +566,16 @@ test("a first digest that fails is retried by the next tick", async () => {
 });
 
 test("at the cap, a condition not due for its own reminder holds nothing back", async () => {
-  const e = env({ DAILY_EMAIL_CAP: "1" });
-  outbox(e.CATALOG, "d", "dead", T0);
-  await tick(e, T0); // the one email of the day
-  await tick(e, T0 + 5 * MIN); // within the key's hour: not due, not held by the cap
+  const e = await env({ DAILY_EMAIL_CAP: "1" });
+  await outbox(e.db, "d", "dead", T0);
+  await tick(e, T0);
+  await tick(e, T0 + 5 * MIN);
   assert.equal(await store.getMeta(e.STATE, "cap_hit_at"), null);
   assert.equal(e.ALERT_EMAIL.sent.filter((m) => /cap reached/.test(m.subject)).length, 0);
 });
 
 test("a report's email states the one-hour wait", async () => {
-  const e = env();
+  const e = await env();
   const a = { source: "ci", key: "deploy-failed", title: "t" };
   for (let h = 0; h < 3; h++) await ingest(req(a), e, T0 + h * HOUR);
   assert.match(e.ALERT_EMAIL.sent[2].text, new RegExp(`not before ${new Date(T0 + 3 * HOUR).toISOString().replace(".000Z", "Z")}`));

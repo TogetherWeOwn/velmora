@@ -1,0 +1,215 @@
+# PostgreSQL catalogue schema
+
+The Worker uses the configured catalogue backend. These files apply only to
+PostgreSQL and do not select a Worker backend or change D1. Run the migration
+tool from a host with Python 3.11 or newer (with SQLite support) and `psql`.
+Connect directly rather than through a transaction pooler.
+
+## Roles and connection file
+
+Provision the login roles `kofra_migrate`, `kofra_app` and `kofra_ro` out of
+band. An administrator runs `psql -X -v ON_ERROR_STOP=1 -f pg/roles.sql`
+from `workers/s3-bridge` once for a new target. Use `-v schema=NAME` with an
+already created disposable schema. This bootstrap removes default PUBLIC
+schema access and refuses to run after app access has been explicitly granted.
+The migration login owns the schema
+and its objects. The app role gets DML, sequence access, and trigger function
+access, but cannot reach the schema until activation. Its sessions default to
+read-only transactions so writes cannot autocommit if a proxy rejects `BEGIN`.
+The adapter uses `BEGIN READ WRITE` and takes W1 before any write. The read-only login has
+`pg_read_all_data` and is for trusted host tooling, not application traffic.
+
+Pass the path of a regular, caller-owned `0600` file to `ops/pg-migrate.sh`.
+The syntax is one literal `NAME=value` per line, with blank lines and `#`
+comments allowed: no shell expansion, `export`, quote processing, or inline
+comments. Required keys are `PGHOST`, `PGDATABASE`, and `PGUSER`. Use
+`PGUSER=kofra_migrate` for direct PostgreSQL or `kofra_migrate.BRANCH_ID` for
+PlanetScale routing, with that exact literal branch id in `PGBRANCHID`.
+The server session must still identify as the bare SQL role `kofra_migrate`.
+Optional libpq keys are `PGPORT`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`,
+and `PGCONNECT_TIMEOUT`. Remote connections require `PGSSLMODE=verify-full`.
+No value is passed in command-line arguments. Keep the file outside the repo.
+
+`PGSCHEMA` defaults to `public`. The fixed public writer key (`PGLOCKKEY`, W1)
+is `7413000001`; the migrator-only session key (`PGMIGRATELOCKKEY`) is
+`7413000002`. For an isolated lane, set `PGSCHEMA` and a unique `PGLOCKKEY`
+(signed bigint); the default migration key is the writer key XOR `2^62`.
+If overriding a lane's migrator key, keep it distinct from all writer and
+other lane keys. Use the same schema and W1 key in every catalogue writer.
+To apply the SQL directly in standalone tests, set `search_path` to the test
+schema followed by `pg_temp` before
+applying the baseline. Seed `usage_global(id)` with `1, 2` only for fresh tests.
+
+## Fresh test databases
+
+```sh
+ops/pg-migrate.sh "$CONNECTION_FILE" --to 0001  # tables, constraints and fresh seeds
+ops/pg-migrate.sh "$CONNECTION_FILE"            # secondary indexes, triggers, later stages
+ops/pg-migrate.sh "$CONNECTION_FILE" --verify   # read-only, no writer lock
+ops/pg-migrate.sh "$CONNECTION_FILE" --test     # standalone fixture; rolls back
+ops/pg-migrate.sh "$CONNECTION_FILE" --activate # opt-in, never while an import marker exists
+```
+
+`--test` uses a fresh disposable schema only. It exercises trigger refusals,
+reference maintenance, usage counters and key floors, comparing the same
+fixture's checkpoints against SQLite. `--activate` is for fresh test
+DDL; it is not the import activation procedure.
+
+## Import path
+
+1. Run `ops/pg-migrate.sh "$CONNECTION_FILE" --to 0001 --import-mode`. The
+   pre-stage skips seeds and checks, under the writer lock, that no catalogue
+   table contains rows, the app cannot reach the schema, there is no import
+   marker, and the post-stage has not run.
+2. The importer takes the writer lock and independently checks/claims the
+   target, creates `_velmora_import_incomplete`, and copies all source rows,
+   including `usage_global` ids 1 and 2. Populate `outbox.seq` in source
+   `rowid` order. Copy foreign-key parents before children; constraints are
+   live, secondary indexes and triggers are not.
+3. Run `ops/pg-migrate.sh "$CONNECTION_FILE" --import-mode` after COPY has
+   committed. The post-stage requires the marker, both usage rows and an
+   inaccessible app schema. It restarts the `gc.id`, `usage_recounts.id` and
+   `outbox.seq` identities above the copied values in the same transaction.
+4. Verify source data counts and digests outside this tool. `--verify` also
+   works while the verifier holds the writer lock on another connection; it
+   checks identity positions without acquiring either advisory lock or
+   activating the app. The import verifier removes the marker and grants the
+   app schema `USAGE` in one locked transaction.
+
+## Adding migrations
+
+Each numbered PostgreSQL file is applied once and recorded with its SHA-256.
+Do not edit an applied migration. Ordinary files are atomic; leave transaction
+control and psql metacommands to the runner. Numbered PostgreSQL migrations
+allow only printable ASCII, tabs, and LF line endings, with no backslashes
+or unquoted psql variable references. Use dollar-quoted routine bodies
+and unqualified catalogue object names so the same DDL works in each target
+schema. A `55P03` lock timeout retries up to five times after the initial
+attempt, with backoff. A statement or transaction budget expiry is not retried.
+Use `--to NNNN` to stop
+at a shipped stage. Online migrations (app schema access granted) use a 3 s
+statement timeout and, on PostgreSQL 17+, a 3 s transaction timeout so an
+acquired exclusive lock cannot stall readers indefinitely. Split changes that
+cannot fit the budget, or run them with the app offline. Inactive/import
+migrations are not subject to the 3 s execution budget. Outside
+`--import-mode`, each transactional migration (fresh or online) and the
+activation reach the server as one message, so network round trips do not
+count against the budget; this needs psql 15 or newer and a batch under
+128 KiB. `--verify` and `--import-mode` keep the older transport.
+
+A file whose first line is `-- velmora: no-transaction` may contain only
+idempotent `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS` statements.
+Each statement travels through a separate SQL `psql -c` argument in the same
+session, not through the psql command interpreter on stdin. Concurrent SQL
+requires the exact first-line directive. Each argument must be under 128 KiB;
+concurrent commands also have a 256 KiB aggregate SQL argument limit.
+`--check-migrations` rejects oversized concurrent SQL without connecting.
+Only the migrator session lock is held through the index statements; short
+precheck and ledger transactions use W1. A competing migrator retries the
+session lock without waiting in PostgreSQL with a snapshot. The index statements run under a
+90 s `lock_timeout` instead of 3 s: a concurrent build waits out older
+transactions and takes only `SHARE UPDATE EXCLUSIVE`, which by itself blocks no
+reads or writes. An `ACCESS EXCLUSIVE` request queued behind it (other DDL on
+the table) would make later reads and writes wait; the migrator lock keeps
+other migrations out, so run no manual DDL on the table while a migration runs.
+The limit is 90 s per lock wait, and a lock timeout of the build itself is
+not retried: the runner refuses at once (`55P03`), naming the indexes of the
+file. Any of its indexes a cancelled build left invalid must be repaired as
+for `VL015` before retrying. The 3 s prepare and ledger waits, and
+`VL023`, are retried as before. The bound is per index build: 90 s for the
+table lock and up to 90 s per wait phase for each long-lived non-app session,
+plus build time, and about 26 s of prepare retries per file. With only app
+sessions (`transaction_timeout` 30 s, PostgreSQL 17+) a build waits about
+3 x 30 s. A caller's deadline covers every build applied in one invocation:
+the merge gate applies all pending versions of one PR in one run, within
+600 s. To stay inside it, land a migration with many concurrent builds in
+separate PRs (separate apply runs), not just separate files. Several non-app
+sessions (an operator, `kofra_ro`) holding transactions for minutes can still
+push one build past it: end such sessions before a migration merge.
+A failed concurrent index build can leave an invalid index (including after
+that lock timeout). The tool refuses
+to record the file or skip the invalid index on retry. Before reusing an
+existing index in a pending migration, the runner compares its PostgreSQL
+definition to the reviewed SQL, not just its name and validity. If the
+normalization cannot establish a match, inspect and reconcile the index
+before retrying.
+
+`ops/pg-migrate.sh --check-migrations` is offline. The D1 migration set is
+frozen at the PostgreSQL cutover baseline (`0003`); do not add D1 migrations
+for new PostgreSQL changes. The historical baseline marker fingerprints the
+exact D1 files as `<filename> <sha256 of raw file>\n`, sorted by filename.
+Missing coverage, renamed files and byte changes fail the gate.
+
+For each new PostgreSQL migration, put a SQLite test twin with the same
+four-digit version in `migrations-local/`. The runner replays these twins in
+memory and checks that they add the same tables, indexes and explicit column
+additions; they are not Wrangler migrations. If a feature needs the new SQL in
+Rust contract tests, update the relevant `testkit.rs` and `testkit_pg.rs`
+fixture lists in the same feature PR. A pre-merge change must be safe with
+old code still running. The post-cutover SQL allowlist is:
+
+- Create a new named table or index. Table constraints must refer only to
+  new tables. A historical table permits only non-unique indexes with plain
+  column keys; a partial predicate may combine column-to-literal comparisons
+  and `IS [NOT] NULL` with `AND` or `OR`. Declared table columns and names are
+  checked against the SQLite replay and live manifest.
+- Add a new nullable column, or a new `NOT NULL` column with a non-null
+  literal default. No other `ALTER` is allowed.
+- Seed a post-cutover table with `INSERT ... VALUES` containing only literals.
+  `INSERT ... SELECT`, `UPDATE`, and `DELETE` are refused.
+
+Defaults and check/index expressions accept only the supported literal,
+operator, and built-in cast syntax and the functions `now`, `lower`, `length`,
+and `coalesce`. `now` is not allowed in indexes. `least` and `greatest` are
+also allowed in index keys and checks on post-cutover tables. Escape strings and Unicode escape syntax are
+not allowed. Any other form needs review before it can be used.
+
+`ops/pg-migrate.sh "$CONNECTION_FILE" --pending` reads the SHA-256-checked
+ledger without taking either writer lock or changing the database. It prints
+one pending migration filename per line in version order and exits 3 if the
+list is nonempty, or 0 with no output if everything is applied. Missing or
+inconsistent ledger history is an error. Before deploying code that needs
+new objects, apply the reviewed migration and run `--verify`. Verification
+checks every ledger entry, checks for the declared PostgreSQL-only objects,
+and compares the historical schema to the frozen D1 replay. It still checks
+schema ownership and grants.
+
+The historical structural differences from D1 are PostgreSQL's mapped column
+types and non-null PKs, the three identities, the `yenc_name` regex,
+`tx_guard_ok`, documented index keys/null ordering, the translated trigger
+functions, and the statement-level usage triggers (`0003`). Source PKs that
+were nullable in SQLite require a copy census.
+
+## Bucket CORS
+
+Stage `0004` adds `bucket_cors`, keyed by bucket ID. Apply and verify it
+before deploying the Worker that supports bucket CORS. Its matching SQLite
+stage is for local development and tests, not the frozen D1 catalogue.
+The historical `pg-copy.py` import still requires the cutover checkout with
+exactly stages `0001`–`0003`.
+
+PostgreSQL backups include this table. CORS configuration is not part of
+object recovery records; after rebuilding from those records, submit the
+configuration again with `put-bucket-cors`. Turning `BUCKET_CORS` off leaves
+stored configurations in place, so use `delete-bucket-cors` first if you want
+to remove them.
+
+## Usage counters
+
+D1 moves the usage counters with per-row triggers (migrations 0020 and
+0025). PostgreSQL writes a new row version per UPDATE and a transaction
+cannot prune its own versions, so the same per-row triggers cost O(N^2) for
+N rows changed in one transaction. Stage 0003 replaces them with statement
+triggers over transition tables: each statement writes each `usage_global`
+row at most once, each `usage_buckets` key once and each `usage_hours` row
+once per rolled hour, with the same values at every statement boundary.
+No query joins the two transition tables. PostgreSQL has no statistics
+for them: a join may be cached with the first firing's (often one-row)
+size and run as a nested loop, and any join is estimated at about
+N*M/200 rows, which crosses the JIT thresholds. Deltas are summed over
+`new_rows UNION ALL old_rows`, and rows are paired by key with GROUP BY
+over the same union. `usage_outbox_failure` keeps its `last_error` column list to see SET
+targets; it marks the statement and `usage_outbox_stage` counts the
+failures in the same ascending-hour pass. `--test` compares the shared
+fixture with SQLite, including mixed-hour statements that SQLite applies in
+key order (checked with `EXPLAIN QUERY PLAN`).

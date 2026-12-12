@@ -8,8 +8,6 @@ license = "MIT"
 repository = "https://github.com/TogetherWeOwn/velmora"
 publish = false
 
-# `cdylib`: the wasm that `run.mjs` checks and times. `rlib`: the native
-# test that pins the fingerprint.
 [lib]
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"

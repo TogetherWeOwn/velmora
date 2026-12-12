@@ -1,10 +1,10 @@
-//! Client-side SigV4: signs a request this service sends to another
-//! S3-compatible store (header authorization, path style, signed
-//! payload hash). The counterpart of [`crate::verify`].
+//! Client-side SigV4 for header authorization and presigned object GETs.
+//! The counterpart of [`crate::verify`].
 //!
 //! Narrow on purpose: what is signed must be what is sent, byte for
 //! byte, whatever HTTP client sends it. So a request that a client or
 //! the store could write in another form is refused instead of signed:
+//! For header authorization:
 //! - the path holds only the characters this service uses in its own
 //!   blob keys, and no empty, `.` or `..` segment (a URL parser removes
 //!   those);
@@ -17,8 +17,10 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::auth::signing_key;
+use super::wire::{storable_key, valid_bucket};
 use super::{hex, ErrorCode, Result};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -30,14 +32,11 @@ pub struct SigningKey<'a> {
     pub region: &'a str,
 }
 
-/// A request ready to send: the origin-form target and every header to
-/// set besides `host`.
 pub struct SignedRequest {
     pub target: String,
     pub headers: Vec<(String, String)>,
 }
 
-/// SHA-256 of an empty body, in hex.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn unreserved(c: u8) -> bool {
@@ -110,17 +109,121 @@ fn valid_value(value: &str) -> bool {
         && !value.contains("  ")
 }
 
-/// `YYYYMMDDTHHMMSSZ` for a Unix time in seconds, of a year of four
-/// digits (a time in milliseconds is refused, not signed).
 fn amz_date(unix_secs: i64) -> Result<String> {
     crate::civil::amz_date(unix_secs).ok_or(ErrorCode::InvalidArgument)
 }
 
-/// What to sign. `query` keys and values are escaped by the signer.
-/// `headers` are extra headers to sign and send: lower-case names, of
-/// [`SIGNED_HEADERS`] or `x-amz-meta-*`; `host`, `x-amz-date` and
-/// `x-amz-content-sha256` are added. `payload_sha256` is the lower-case
-/// hex SHA-256 of the body ([`EMPTY_SHA256`] for none).
+/// Encodes a path-style object target. Encode every key slash when a
+/// segment is empty or a dot segment so clients preserve the key.
+pub fn object_path(bucket: &str, key: &str) -> Result<String> {
+    if !valid_bucket(bucket) || key.is_empty() || matches!(key, "." | "..") || !storable_key(key) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let key = if key.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        encode(key)
+    } else {
+        key.split('/').map(encode).collect::<Vec<_>>().join("/")
+    };
+    Ok(format!("/{bucket}/{key}"))
+}
+
+/// An authority that a client can use without rewriting the signed Host.
+/// Canonical IPv4 and explicit non-default ports are available for HTTP dev.
+pub fn valid_presign_host(host: &str, dev_host: bool) -> bool {
+    let (name, port) = host
+        .split_once(':')
+        .map_or((host, None), |(name, port)| (name, Some(port)));
+    let dns_name = name.len() <= 253
+        && valid_host(name)
+        && name
+            .split('.')
+            .all(|l| l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'));
+    let ipv4 = dev_host
+        && name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.to_string() == name);
+    (dns_name || ipv4)
+        && port.is_none_or(|p| {
+            dev_host
+                && p.parse::<u16>()
+                    .is_ok_and(|n| n != 0 && n != 80 && n.to_string() == p)
+        })
+}
+
+fn valid_presign_segment(segment: &str) -> bool {
+    if matches!(
+        segment,
+        "" | "." | ".." | "%2E" | "%2E." | ".%2E" | "%2E%2E"
+    ) {
+        return false;
+    }
+    let mut bytes = segment.bytes();
+    let upper_hex = |b: u8| b.is_ascii_digit() || (b'A'..=b'F').contains(&b);
+    while let Some(b) = bytes.next() {
+        if !unreserved(b)
+            && !(b == b'%'
+                && bytes.next().is_some_and(upper_hex)
+                && bytes.next().is_some_and(upper_hex))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn presign_get(
+    key: &SigningKey<'_>,
+    host: &str,
+    dev_host: bool,
+    unix_secs: i64,
+    expires_s: u32,
+    path: &str,
+) -> Result<String> {
+    if !valid_presign_host(host, dev_host)
+        || !path
+            .strip_prefix('/')
+            .is_some_and(|p| p.split('/').all(valid_presign_segment))
+        || !valid_credentials(key)
+        || !(1..=604_800).contains(&expires_s)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let date = amz_date(unix_secs)?;
+    let scope = format!("{}/{}/s3/aws4_request", &date[..8], key.region);
+    let credential = encode(&format!("{}/{scope}", key.access_key));
+    // These five names are in canonical query order.
+    let query = format!(
+        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={credential}&X-Amz-Date={date}\
+         &X-Amz-Expires={expires_s}&X-Amz-SignedHeaders=host"
+    );
+    let canonical = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let signature = request_signature(key, &date, &scope, &canonical)?;
+    Ok(format!("{path}?{query}&X-Amz-Signature={signature}"))
+}
+
+fn valid_credentials(key: &SigningKey<'_>) -> bool {
+    !key.access_key.is_empty()
+        && key.access_key.bytes().all(|c| c.is_ascii_alphanumeric())
+        && valid_name(key.region)
+}
+
+fn request_signature(
+    key: &SigningKey<'_>,
+    date: &str,
+    scope: &str,
+    canonical: &str,
+) -> Result<String> {
+    let string_to_sign = format!(
+        "{ALGORITHM}\n{date}\n{scope}\n{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    );
+    let derived = Zeroizing::new(signing_key(key.secret, &date[..8], key.region));
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(&derived[..]).map_err(|_| ErrorCode::InternalError)?;
+    mac.update(string_to_sign.as_bytes());
+    Ok(hex(&mac.finalize().into_bytes()))
+}
+
 pub struct Unsigned<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -129,7 +232,6 @@ pub struct Unsigned<'a> {
     pub payload_sha256: &'a str,
 }
 
-/// Signs `request` for `host` at `unix_secs`.
 pub fn sign_request(
     key: &SigningKey<'_>,
     host: &str,
@@ -146,16 +248,12 @@ pub fn sign_request(
     if !matches!(method, "GET" | "HEAD" | "PUT")
         || !valid_path(path)
         || !valid_host(host)
-        || key.access_key.is_empty()
-        || !key.access_key.bytes().all(|c| c.is_ascii_alphanumeric())
-        || !valid_name(key.region)
+        || !valid_credentials(key)
         || payload_sha256.len() != 64
         || !payload_sha256
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         || headers.iter().any(|(name, _)| !allowed_header(name))
-        // This crate's verifier reads a comma in such a value as two
-        // values that were merged, and refuses the request.
         || headers
             .iter()
             .any(|(name, value)| name.starts_with("x-amz-meta-") && value.contains(','))
@@ -205,14 +303,7 @@ pub fn sign_request(
 
     let day = &date[..8];
     let scope = format!("{day}/{}/s3/aws4_request", key.region);
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{date}\n{scope}\n{}",
-        hex(&Sha256::digest(canonical.as_bytes()))
-    );
-    let derived = signing_key(key.secret, day, key.region);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&derived).map_err(|_| ErrorCode::InternalError)?;
-    mac.update(string_to_sign.as_bytes());
-    let signature = hex(&mac.finalize().into_bytes());
+    let signature = request_signature(key, &date, &scope, &canonical)?;
 
     let authorization = format!(
         "{ALGORITHM} Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
@@ -235,14 +326,8 @@ pub fn sign_request(
     })
 }
 
-// ---------------------------------------------------------------------------
-// The answer to a ListObjectsV2 this service sent
-// ---------------------------------------------------------------------------
-
-/// Largest list answer that is parsed: 1,000 keys of the longest size.
 pub const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
-/// One object of a list answer. `etag` is as sent, without its quotes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Listed {
     pub key: String,
@@ -250,9 +335,6 @@ pub struct Listed {
     pub etag: String,
 }
 
-/// A page of a list answer. `truncated` = the store has more keys; the
-/// page then holds an object or `next_token` (`NextContinuationToken`),
-/// so a caller always has a point to go on from.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ListedPage {
     pub objects: Vec<Listed>,
@@ -268,7 +350,6 @@ fn reference(entity: &str) -> Result<char> {
         "quot" => '"',
         "apos" => '\'',
         s => {
-            // Digits only (no sign), and no control character.
             let code = match s.strip_prefix("#x") {
                 Some(hex) if hex.bytes().all(|c| c.is_ascii_hexdigit()) => {
                     u32::from_str_radix(hex, 16).ok()
@@ -286,19 +367,16 @@ fn reference(entity: &str) -> Result<char> {
     })
 }
 
-/// A number written in digits only, as `Size` is.
 fn digits(text: &str) -> Option<u64> {
     (!text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
 }
 
-/// The fields that are read, by the path of their element.
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
     Truncated,
     Token,
-    /// `EncodingType`: the keys of the answer are encoded.
     Encoded,
     Contents,
     Key,
@@ -320,7 +398,6 @@ fn field(at: &[String], name: &str) -> Option<Field> {
     })
 }
 
-/// Stores a field that must be given once.
 fn once<T>(slot: &mut Option<T>, value: T) -> Result<()> {
     match slot.replace(value) {
         None => Ok(()),
@@ -328,25 +405,6 @@ fn once<T>(slot: &mut Option<T>, value: T) -> Result<()> {
     }
 }
 
-/// Parses the body of a `ListObjectsV2` answer: `Key`, `Size` and `ETag`
-/// of every `Contents`, `IsTruncated` and `NextContinuationToken`. Other
-/// elements are skipped.
-///
-/// Strict where a lenient reading could give a shorter or another list:
-/// - one root, and nothing but white space around it; the fields are
-///   read under a root `ListBucketResult` only, so another root gives
-///   no `IsTruncated` and is an error;
-/// - no DTD, CDATA or processing instruction; a declaration only
-///   before the root; no comment inside a field;
-/// - no control character in a field, written as it is or as a
-///   reference (tab and line feed included). A key with one makes the
-///   whole page an error; the keys this is used for have none;
-/// - a field that is read is given once, is not empty and holds text
-///   only (no element inside it);
-/// - an entry that lacks one of its three fields is an error;
-/// - an answer with `EncodingType` (keys encoded by the store) is an
-///   error: none is asked for;
-/// - a truncated page has an object or a token.
 pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
     use quick_xml::{events::Event, Reader};
 
@@ -361,7 +419,6 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
     let mut truncated = None;
     let (mut key, mut size, mut etag) = (None, None, None);
     let mut rooted = false;
-    // The field whose text is being read. No element may open in it.
     let mut leaf = false;
     loop {
         match reader.read_event().map_err(|_| bad)? {
@@ -372,8 +429,6 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
                 rooted = true;
                 let name = e.local_name().as_ref().to_owned();
                 let field = field(&path, &name);
-                // Keys are asked for as they are. An answer that says it
-                // encoded them would be read as other keys.
                 if field == Some(Field::Encoded) {
                     return Err(bad);
                 }
@@ -382,21 +437,15 @@ pub fn parse_list(body: &[u8]) -> Result<ListedPage> {
                 text.clear();
             }
             Event::Empty(e) => {
-                // An empty element is never the root, never inside a
-                // field, and never a field that is read.
                 let name = e.local_name().as_ref().to_owned();
                 if path.is_empty() || leaf || field(&path, &name).is_some() {
                     return Err(bad);
                 }
             }
-            // A declaration comes before the root, and a comment is
-            // never inside a field: `fal<!-- -->se` is not `false`.
             Event::Decl(_) if !rooted => {}
             Event::Comment(_) if !leaf => {}
             Event::Text(e) => {
                 let part = e.xml10_content();
-                // Around the root, white space only. In a field, no
-                // control character, as for a reference.
                 if (path.is_empty() && !part.trim().is_empty())
                     || (leaf && part.chars().any(|c| c < ' '))
                 {
