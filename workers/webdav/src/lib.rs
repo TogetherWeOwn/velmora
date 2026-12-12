@@ -1,20 +1,7 @@
-//! The WebDAV gateway Worker: `fetch` -> `velmora_dav::Dav::handle`.
-//!
-//! Bindings:
-//! - `STORAGE`: a service binding to the storage Worker's named
-//!   entrypoint `DavEntry`, the one entry point that accepts app
-//!   passwords. Every S3 call goes there, signed with the caller's own
-//!   app password; the gateway holds no credential of its own.
-//! - `DAV_STATE`: the `DavState` Durable Object class, one object per
-//!   bucket: locks, write leases and dead properties.
-//! - vars `S3_HOST` (the storage Worker's `S3_HOST`, which every request
-//!   is signed for), `S3_REGION`, and `DAV_REALM` (the name clients show
-//!   at login; default `WebDAV`).
-//! - `DAV_ENABLED` is off by default. Only set it to `true` for an
-//!   approved gateway deployment; otherwise all gateway requests return 404.
-//!
-//! Logs carry the method, the status and the time taken; never a path,
-//! a header or a body (the Authorization header holds the password).
+//! Only `DavEntry` accepts S3 calls signed with the caller's app password.
+//! Leave `DAV_ENABLED` unset until storage checks generations and rollout
+//! is approved. Log only method, status and duration to keep credentials
+//! and paths private.
 
 use std::time::Duration;
 

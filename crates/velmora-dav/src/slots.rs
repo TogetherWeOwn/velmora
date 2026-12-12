@@ -1,11 +1,5 @@
-//! Part buffers of an isolate: a count shared by every upload in it.
-//!
-//! A part that goes up is held whole: its bytes in the gateway, plus the
-//! runtime's copy while the request carries them. At 16 MiB a part that
-//! is 32 MiB, and a Worker isolate has 128 MB for everything it runs. So
-//! the parts held at once are counted for the whole isolate, not per
-//! upload: two uploads in parallel share the slots instead of doubling
-//! the memory.
+//! A 16 MiB part costs 32 MiB while the runtime holds a copy.
+//! All uploads share slots to bound memory across the 128 MB isolate.
 
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;

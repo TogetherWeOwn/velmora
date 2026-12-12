@@ -1,8 +1,3 @@
-//! Provider permits from a gate (`velmora_bridge::gate`): the same rules
-//! as the catalogue's slot rows, a restart that loses the memory, old
-//! and new Workers side by side, and what it costs in requests and
-//! writes.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -11,7 +6,7 @@ use std::rc::Rc;
 use futures_util::future::join_all;
 use velmora_bridge::gate::*;
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::RusqliteSql;
+use velmora_bridge::testkit::TestSql;
 use velmora_bridge::*;
 
 const T0: i64 = 1_762_992_000_123;
@@ -39,23 +34,37 @@ fn pooled(id: &str, max_conns: u32, pool: &str, pool_max_conns: u32) -> Provider
     p
 }
 
-/// One database for the catalogue callers and the gates.
 #[derive(Clone)]
-struct Db(Rc<RusqliteSql>);
+struct Db(Rc<TestSql>, Rc<RefCell<Option<Vec<String>>>>);
+
+impl Db {
+    fn record(&self, sql: &str) {
+        if let Some(trace) = self.1.borrow_mut().as_mut() {
+            trace.push(sql.to_owned());
+        }
+    }
+}
 
 impl Sql for Db {
+    fn dialect(&self) -> Dialect {
+        self.0.dialect()
+    }
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.record(sql);
         self.0.query(sql, params).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.record(sql);
         self.0.exec(sql, params).await
     }
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        for (sql, _) in &stmts {
+            self.record(sql);
+        }
         self.0.batch(stmts).await
     }
 }
 
-/// The durable storage of one gate. It outlives the gate's memory.
 #[derive(Clone, Default)]
 struct Store {
     record: Rc<RefCell<Option<GateRecord>>>,
@@ -77,46 +86,33 @@ impl GateStore for Store {
     }
 }
 
-/// What the runtime keeps of a gate's open sessions while the object
-/// is out of memory: per session, what was attached to its connection.
 type Sockets = BTreeMap<String, BTreeMap<u64, SessionState>>;
 
 /// The most the runtime keeps with one connection, in bytes.
 const ATTACHMENT_MAX: usize = 16_384;
 
-/// The gates of a deployment: their storage, their open sessions, their
-/// memory (lost on [`World::hibernate`], [`World::restart`] and
-/// [`World::crash`]) and the clock they read.
 struct World {
     db: Db,
     now: Cell<i64>,
     stores: RefCell<BTreeMap<String, Store>>,
     gates: RefCell<BTreeMap<String, Rc<Gate<Db, Store>>>>,
     sockets: RefCell<Sockets>,
-    /// The version of the code the gates run.
     boot: Cell<u32>,
-    /// Every round trip to a gate: `opens + msgs + posts`.
     calls: Cell<u32>,
-    /// Sessions opened: each is one billed request.
     opens: Cell<u32>,
-    /// Messages on open sessions: each is billed as 1/20 request.
     msgs: Cell<u32>,
-    /// Requests without a session: each is one billed request.
     posts: Cell<u32>,
     ops: Cell<u32>,
-    /// No gate can be reached.
+    status_requests: RefCell<Vec<String>>,
     down: Cell<bool>,
-    /// Requests to a gate do not arrive while this is set.
     stall: Cell<bool>,
-    /// Replies on a session do not arrive while this is set; the gate
-    /// has answered.
     late: Cell<bool>,
 }
 
 impl World {
     fn new() -> Rc<Self> {
         Rc::new(World {
-            db: Db(Rc::new(RusqliteSql::with_schema().unwrap())),
+            db: Db(Rc::new(TestSql::with_schema().unwrap()), Rc::default()),
             now: Cell::new(T0),
             stores: RefCell::default(),
             gates: RefCell::default(),
@@ -127,6 +123,7 @@ impl World {
             msgs: Cell::new(0),
             posts: Cell::new(0),
             ops: Cell::new(0),
+            status_requests: RefCell::default(),
             down: Cell::new(false),
             late: Cell::new(false),
             stall: Cell::new(false),
@@ -149,8 +146,6 @@ impl World {
             .clone()
     }
 
-    /// The gate in memory, as the host brings it there for an event:
-    /// with the sessions whose connections are still open.
     async fn gate(&self, name: &str) -> Rc<Gate<Db, Store>> {
         let store = self.store(name);
         let gate = self
@@ -168,38 +163,29 @@ impl World {
         if !gate.started() {
             let open = self.sockets.borrow().get(name).cloned().unwrap_or_default();
             let sessions = open.into_values().collect();
-            // A start that fails is tried again at the next event.
             let _ = gate.resume(sessions, self.now()).await;
         }
         gate
     }
 
-    /// The objects leave memory between two events. Their sessions stay
-    /// open.
     fn hibernate(&self) {
         self.gates.borrow_mut().clear();
     }
 
-    /// New code that cuts every session: the objects lose their memory
-    /// and their connections, and start as another version.
     fn restart(&self) {
         self.boot.set(self.boot.get() + 1);
         self.crash();
     }
 
-    /// The objects are reset without a deploy: memory and connections
-    /// are gone, the version is the same.
     fn crash(&self) {
         self.gates.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
     }
 
-    /// Sessions open at the gate `name`.
     fn sessions(&self, name: &str) -> usize {
         self.sockets.borrow().get(name).map_or(0, BTreeMap::len)
     }
 
-    /// A catalogue as a Worker of `mode` has it.
     fn catalog(
         self: &Rc<Self>,
         mode: PermitMode,
@@ -209,7 +195,6 @@ impl World {
         self.catalog_of(mode, sharding, 1, providers)
     }
 
-    /// The same, with each account or pool divided over `shards` gates.
     fn catalog_of(
         self: &Rc<Self>,
         mode: PermitMode,
@@ -225,19 +210,17 @@ impl World {
         SqlCatalog::with_gate(self.db.clone(), client.into_gate())
     }
 
-    /// A catalogue as a Worker from before the gate has it.
     fn old_catalog(&self) -> SqlCatalog<Db> {
         SqlCatalog::new(self.db.clone())
     }
 
     async fn count(&self, sql: &str) -> i64 {
-        match self.db.query(sql, &[]).await.unwrap()[0][0] {
+        match self.db.0.fixture_query(sql, &[]).await.unwrap()[0][0] {
             SqlValue::Int(n) => n,
             ref other => panic!("not an integer: {other:?}"),
         }
     }
 
-    /// Slot rows of `provider` that a catalogue caller holds now.
     async fn rows_of_callers(&self, provider: &str) -> i64 {
         self.count(&format!(
             "SELECT COUNT(*) FROM provider_permits WHERE provider_id = '{provider}' \
@@ -247,7 +230,6 @@ impl World {
         .await
     }
 
-    /// Slot rows of `provider` that a gate has seized.
     async fn rows_of_gates(&self, provider: &str) -> i64 {
         self.count(&format!(
             "SELECT COUNT(*) FROM provider_permits WHERE provider_id = '{provider}' \
@@ -278,8 +260,6 @@ impl World {
         }
     }
 
-    /// Slots the gate `gate` has handed out on `provider` and that are
-    /// live.
     async fn held(&self, gate: &str, provider: &str) -> u32 {
         self.load(gate)
             .await
@@ -292,7 +272,6 @@ impl World {
 struct Wire(Rc<World>);
 
 impl Wire {
-    /// A request on its way: it may not arrive, or find no gate.
     async fn arrive(&self, request: &GateRequest) -> Result<GateRequest> {
         core::future::poll_fn(|_| match self.0.stall.get() {
             true => core::task::Poll::Pending,
@@ -304,7 +283,12 @@ impl Wire {
         }
         self.0.calls.set(self.0.calls.get() + 1);
         self.0.ops.set(self.0.ops.get() + request.ops.len() as u32);
-        // As on the wire: the request and the reply are JSON.
+        if request.ops.iter().any(|op| matches!(op, GateOp::Load)) {
+            self.0
+                .status_requests
+                .borrow_mut()
+                .push(request.gate.clone());
+        }
         Ok(serde_json::from_str(&serde_json::to_string(request).unwrap()).unwrap())
     }
 }
@@ -313,7 +297,6 @@ fn on_the_wire(reply: &GateReply) -> GateReply {
     serde_json::from_str(&serde_json::to_string(reply).unwrap()).unwrap()
 }
 
-/// The caller's end of a session.
 struct Line {
     world: Rc<World>,
     gate: String,
@@ -321,8 +304,6 @@ struct Line {
 }
 
 impl Line {
-    /// The session is kept with its connection, as the host does before
-    /// a reply leaves.
     fn attach(&self, gate: &Gate<Db, Store>) {
         let state = gate.session(self.id, self.world.now());
         let size = serde_json::to_string(&state).unwrap().len();
@@ -353,14 +334,11 @@ impl GateSession for Line {
         self.world.msgs.set(self.world.msgs.get() + 1);
         let gate = self.world.gate(&self.gate).await;
         let id = request.id;
-        // The host answers a request the gate failed at with no answers.
         let reply = gate
             .handle(Some(self.id), request, self.world.now())
             .await
             .unwrap_or(GateReply::failed(id));
         self.attach(&gate);
-        // A reply that was sent is read even if the session ended
-        // while it was on its way.
         core::future::poll_fn(|_| match self.world.late.get() {
             true => core::task::Poll::Pending,
             false => core::task::Poll::Ready(()),
@@ -376,8 +354,6 @@ impl GateSession for Line {
             .borrow_mut()
             .get_mut(&self.gate)
             .is_some_and(|s| s.remove(&self.id).is_some());
-        // An object in memory hears of the end at once; one that is not
-        // starts without the session.
         let gate = self.world.gates.borrow().get(&self.gate).cloned();
         if let (true, Some(gate)) = (was_open, gate) {
             gate.close(self.id);
@@ -419,8 +395,6 @@ impl GateTransport for Wire {
     }
 }
 
-/// The lease of a job whose outbox row is not there: its renewal
-/// changes nothing and says so.
 fn no_lease() -> Lease {
     Lease {
         extent: ExtentId::new("x_none"),
@@ -446,12 +420,6 @@ async fn take(
     c.acquire_permit(p, class, holder, w.now()).await.unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// The same rules as the catalogue
-// ---------------------------------------------------------------------------
-
-/// A small generator with a fixed seed: the schedule is the same on
-/// every run.
 struct Lcg(u64);
 
 impl Lcg {
@@ -464,9 +432,6 @@ impl Lcg {
     }
 }
 
-/// The slots in memory decide every acquire, renewal and release as the
-/// slot rows do, over a long schedule on providers with every kind of
-/// limit: the same answer and the same slot number each time.
 #[tokio::test]
 async fn memory_and_slot_rows_decide_alike() {
     let providers = [
@@ -481,12 +446,11 @@ async fn memory_and_slot_rows_decide_alike() {
         pooled("solo", 2, "alone", 1),
     ];
     for seed in 1..=6u64 {
-        let rows = SqlCatalog::new(RusqliteSql::with_schema().unwrap());
+        let rows = SqlCatalog::new(TestSql::with_schema().unwrap());
         rows.seed_permits(&providers).await.unwrap();
         let mut core = Core::new(UnixMs(T0));
         let mut rng = Lcg(seed);
         let mut now = T0;
-        // The same slot as each side knows it.
         let mut held: Vec<(Permit, GatePermit)> = Vec::new();
         let (mut granted, mut refused) = (0, 0);
         for step in 0..4000 {
@@ -539,8 +503,6 @@ async fn memory_and_slot_rows_decide_alike() {
     }
 }
 
-/// What the dispatcher reads to pick a provider is what the gate has
-/// handed out, not the seized rows.
 #[tokio::test]
 async fn load_is_what_the_gate_handed_out() {
     let w = World::new();
@@ -554,19 +516,131 @@ async fn load_is_what_the_gate_handed_out() {
     let p = load.iter().find(|l| l.provider_id == "p").unwrap();
     assert_eq!((p.held, p.holders, p.background_holders), (3, 2, 1));
     assert_eq!(p.uses, 3);
-    let q = load.iter().find(|l| l.provider_id == "q").unwrap();
-    assert_eq!((q.held, q.holders, q.background_holders), (0, 0, 0));
+    assert!(!load.iter().any(|l| l.provider_id == "q"));
     c.release_permit(&a).await.unwrap();
     let load = c.provider_load(w.now()).await.unwrap();
     assert_eq!(load.iter().find(|l| l.provider_id == "p").unwrap().held, 2);
 }
 
-// ---------------------------------------------------------------------------
-// Losing the memory
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn active_load_and_status_match_slot_overlay_where_it_has_rows() {
+    let w = World::new();
+    let providers = [
+        provider("slots-with-hint", 2),
+        provider("hint-only", 2),
+        provider("both", 2),
+        provider("slots-without-hint", 2),
+    ];
+    let old = w.old_catalog();
+    old.seed_permits(&providers).await.unwrap();
+    w.db.0
+        .fixture_script(
+            "INSERT INTO provider_health \
+        (provider_id, failures, cooldowns, cooldown_until, last_failure_reason) VALUES \
+        ('both', 2, 1, 1762992060123, 'connect_refused'), \
+        ('health-only', 1, 0, 0, 'session_failed'), \
+        ('stale-reason', 0, 0, 0, 'connect_refused');",
+        )
+        .unwrap();
+    let c = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    for p in &providers[..3] {
+        take(&c, &w, p, JOB, "job").await.unwrap();
+        take(&c, &w, p, READ, "reader").await.unwrap();
+    }
 
-/// New code that starts after the horizon of the old slots has passed
-/// waits for nothing.
+    let mut expected = old.provider_load(w.now()).await.unwrap();
+    let inactive = w.catalog(PermitMode::Catalog, GateSharding::One, &providers);
+    assert_eq!(inactive.provider_load(w.now()).await.unwrap(), expected);
+    assert_eq!(inactive.provider_status(w.now()).await.unwrap(), expected);
+    expected.retain(|l| l.provider_id != "slots-without-hint");
+    for l in &mut expected {
+        if providers[..3].iter().any(|p| p.id == l.provider_id) {
+            (l.held, l.holders, l.background_holders, l.uses) = (2, 2, 1, 2);
+        }
+    }
+    assert_eq!(
+        expected
+            .iter()
+            .map(|l| l.provider_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "both",
+            "health-only",
+            "hint-only",
+            "slots-with-hint",
+            "stale-reason"
+        ]
+    );
+    assert_eq!(expected[0].fault, Some(ProviderFault::ConnectRefused));
+    assert_eq!(expected[4].fault, None);
+
+    w.db.0
+        .fixture_script("DELETE FROM provider_permits WHERE provider_id = 'hint-only';")
+        .unwrap();
+    assert_eq!(c.provider_load(w.now()).await.unwrap(), expected);
+    assert_eq!(c.provider_status(w.now()).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn active_load_and_status_do_not_query_permit_slots() {
+    let w = World::new();
+    let providers = [provider("p", 4), provider("q", 3)];
+    let c = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    c.seed_permits(&providers).await.unwrap();
+    for (p, class, holder) in [
+        (&providers[0], JOB, "job"),
+        (&providers[0], JOB, "job"),
+        (&providers[0], READ, "reader"),
+        (&providers[1], READ, "reader"),
+    ] {
+        take(&c, &w, p, class, holder).await.unwrap();
+    }
+
+    let peer = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    take(&peer, &w, &providers[1], JOB, "peer-job")
+        .await
+        .unwrap();
+
+    let calls = w.calls.get();
+    *w.db.1.borrow_mut() = Some(Vec::new());
+    let load = c.provider_load(w.now()).await.unwrap();
+    let load_sql = w.db.1.replace(Some(Vec::new())).unwrap();
+    assert_eq!(w.calls.get(), calls, "provider_load should use its hint");
+    let status = c.provider_status(w.now()).await.unwrap();
+    let status_sql = w.db.1.borrow_mut().take().unwrap();
+    assert_eq!(&*w.status_requests.borrow(), &["permits:all:0"]);
+    assert!(
+        load_sql
+            .iter()
+            .chain(&status_sql)
+            .all(|sql| !sql.to_ascii_lowercase().contains("provider_permits")),
+        "active load/status read slot rows: load={load_sql:?}, status={status_sql:?}"
+    );
+    for (method, sql, rows, expected_q) in [
+        ("provider_load", load_sql, load, ("q", 1, 1, 0, 1)),
+        ("provider_status", status_sql, status, ("q", 2, 2, 1, 2)),
+    ] {
+        assert_eq!(sql.len(), 1, "{method} should read health once: {sql:?}");
+        assert!(
+            sql[0].to_ascii_lowercase().contains("from provider_health"),
+            "{method} should read provider health: {sql:?}"
+        );
+        let counters: Vec<_> = rows
+            .iter()
+            .map(|l| {
+                (
+                    l.provider_id.as_str(),
+                    l.held,
+                    l.holders,
+                    l.background_holders,
+                    l.uses,
+                )
+            })
+            .collect();
+        assert_eq!(counters, [("p", 3, 2, 1, 3), expected_q], "{method}");
+    }
+}
+
 #[tokio::test]
 async fn a_start_after_idle_hands_out_at_once() {
     let w = World::new();
@@ -583,10 +657,6 @@ async fn a_start_after_idle_hands_out_at_once() {
     assert!(take(&c, &w, &providers[0], READ, "read-2").await.is_some());
 }
 
-/// The object leaves memory between two messages of its sessions and
-/// comes back with every slot as it was: the holders renew and free
-/// them, nobody else gets them, and nothing waits. Nothing is written
-/// for it.
 #[tokio::test]
 async fn slots_outlive_the_memory_with_their_sessions() {
     let w = World::new();
@@ -611,20 +681,16 @@ async fn slots_outlive_the_memory_with_their_sessions() {
     }
     assert_eq!(store.saves.get(), saves, "no write for any of it");
 
-    // Freed at an object that has just come back: the place is free.
     w.hibernate();
     c.release_permit(&a).await.unwrap();
     let next = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     assert_eq!(next.slot, a.slot);
     assert!(next.token > r.token.max(b.token), "tokens never repeat");
-    // A slot not renewed ends on time, in or out of memory.
     w.hibernate();
     w.pass(READ_MS + 1);
     assert!(!c.renew_permit(&r, w.now()).await.unwrap());
 }
 
-/// The end of a session frees its slots at once, whether the object is
-/// in memory or not: a holder whose invocation ended holds nothing.
 #[tokio::test]
 async fn the_end_of_a_session_frees_its_slots() {
     let w = World::new();
@@ -639,7 +705,6 @@ async fn the_end_of_a_session_frees_its_slots() {
         if asleep {
             w.hibernate();
         }
-        // The invocation of job-1 ends: the runtime closes its socket.
         let ended: Vec<u64> = w.sockets.borrow()["permits:all:0"]
             .iter()
             .filter(|(_, s)| s.held.len() == 2)
@@ -660,10 +725,6 @@ async fn the_end_of_a_session_frees_its_slots() {
     }
 }
 
-/// What this design leaves open, pinned so that a change to it is
-/// seen: a reset that is not a deploy cuts the sessions and the gate
-/// starts with nothing to wait for. A holder from before learns at its
-/// next renewal that it holds nothing.
 #[tokio::test]
 async fn a_reset_without_a_deploy_is_not_waited_out() {
     let w = World::new();
@@ -678,9 +739,6 @@ async fn a_reset_without_a_deploy_is_not_waited_out() {
     assert!(!c.renew_permit(&old, w.now()).await.unwrap());
 }
 
-/// A permit from before a restart is worth nothing at the new object:
-/// it cannot be renewed, and giving it back frees nothing, even where
-/// the new object handed out the same slot number.
 #[tokio::test]
 async fn an_old_permit_neither_renews_nor_frees_after_a_restart() {
     let w = World::new();
@@ -692,7 +750,6 @@ async fn an_old_permit_neither_renews_nor_frees_after_a_restart() {
     w.restart();
     w.pass(1);
     assert!(!c.renew_permit(&old, w.now()).await.unwrap());
-    // The wait counts from the first request the new object sees.
     assert_eq!(w.held("permits:all:0", "p").await, 0);
     w.pass(JOB_MS + SKEW_MS);
     let new = take(&c, &w, &providers[0], JOB, "job-2").await.unwrap();
@@ -708,8 +765,6 @@ async fn an_old_permit_neither_renews_nor_frees_after_a_restart() {
     assert!(c.renew_permit(&new, w.now()).await.unwrap());
 }
 
-/// Tokens of a later start are above those of an earlier one even when
-/// the earlier one handed out many.
 #[test]
 fn tokens_of_a_later_start_are_higher() {
     let p = GateProvider::from(&provider("p", 1));
@@ -729,15 +784,9 @@ fn tokens_of_a_later_start_are_higher() {
     assert!(permit.token > last);
 }
 
-/// The worst case of a restart, step by step. Just before the object
-/// loses its memory every slot is taken and renewed, so the old holders
-/// keep their connections for a full lifetime. From the restart on, the
-/// old connections that may still be open plus the slots handed out
-/// anew never exceed `max_conns`, the jobs' share, or the addresses.
 #[tokio::test]
 async fn a_restart_under_load_never_exceeds_the_limits() {
     let w = World::new();
-    // 4 connections (3 for jobs), 3 addresses (2 for jobs).
     let p = with_ips(provider("p", 4), 3);
     let providers = [p.clone()];
     let c = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
@@ -760,8 +809,6 @@ async fn a_restart_under_load_never_exceeds_the_limits() {
     for second in 0..200 {
         w.pass(1000);
         let now = w.now.get();
-        // An old holder finds out at its next renewal; until then, and
-        // at worst until its slot would have expired, its socket is open.
         old.retain(|(_, class)| {
             let ttl = if *class == JOB { JOB_MS } else { READ_MS };
             now <= crashed + ttl
@@ -784,8 +831,6 @@ async fn a_restart_under_load_never_exceeds_the_limits() {
         let open = old.len() + new.len();
         assert!(open <= 4, "second {second}: {open} connections");
         assert!(jobs(&old, &new) <= 3, "second {second}: jobs");
-        // Addresses: each old holder may be one; the new ones are
-        // job-3, job-4 and read-3.
         let mut holders: Vec<&str> = Vec::new();
         if old.iter().any(|o| o.1 == JOB) {
             holders.extend(["job-1", "job-2"]);
@@ -798,22 +843,14 @@ async fn a_restart_under_load_never_exceeds_the_limits() {
         }
         holders.sort_unstable();
         holders.dedup();
-        // "job" stands for job-3 and job-4: at most 2 job addresses.
         assert!(holders.len() <= 3, "second {second}: {holders:?}");
-        // Slots that expire unrenewed are handed out again: the holders
-        // here take and let go.
         new.retain(|(_, class, until)| *class == JOB || now + 1000 <= *until);
     }
-    // Reads come back once old reads must be gone, on the slot and the
-    // address jobs cannot have; jobs once the old jobs must be gone.
     let (first_read, first_job) = (first_read.unwrap(), first_job.unwrap());
     assert!((35..=41).contains(&first_read), "read after {first_read} s");
     assert!((120..=126).contains(&first_job), "job after {first_job} s");
 }
 
-/// During the jobs' wait a read gets the slot kept back for reads and
-/// nothing else; where jobs may hold every slot or the only address, it
-/// waits as long as they do.
 #[tokio::test]
 async fn a_read_during_the_wait_uses_only_what_jobs_cannot_hold() {
     let w = World::new();
@@ -834,10 +871,7 @@ async fn a_read_during_the_wait_uses_only_what_jobs_cannot_hold() {
         let permit = take(&c, &w, p, JOB, "job-1").await.unwrap();
         c.release_permit(&permit).await.unwrap();
     }
-    // A job took a slot within the horizon, so a restart must assume
-    // jobs are still out there.
     w.restart();
-    // The wait counts from the first request the new object sees.
     assert_eq!(w.held("permits:all:0", "wide").await, 0);
     w.pass(READ_MS + SKEW_MS + 1);
 
@@ -847,7 +881,6 @@ async fn a_read_during_the_wait_uses_only_what_jobs_cannot_hold() {
     assert!(take(&c, &w, &wide, JOB, "job-2").await.is_none());
     assert!(take(&c, &w, &one_ip, READ, "read-1").await.is_none());
     assert!(take(&c, &w, &single, READ, "read-1").await.is_none());
-    // The pool keeps one connection back for reads, over both accounts.
     assert!(take(&c, &w, &a, READ, "read-1").await.is_some());
     assert!(take(&c, &w, &b, READ, "read-1").await.is_none());
 
@@ -857,9 +890,6 @@ async fn a_read_during_the_wait_uses_only_what_jobs_cannot_hold() {
     }
 }
 
-/// The horizon is in storage before a slot is promised: with storage
-/// down, nothing is handed out and nothing is renewed past what is
-/// stored.
 #[tokio::test]
 async fn nothing_is_promised_past_the_stored_horizon() {
     let w = World::new();
@@ -881,8 +911,6 @@ async fn nothing_is_promised_past_the_stored_horizon() {
     assert!(stored.jobs_until >= w.now.get() + JOB_MS);
     assert_eq!(stored.reads_until, 0, "no read took a slot");
 
-    // Renewals inside the stored horizon need no write; one that would
-    // pass it needs the write first.
     store.fail.set(true);
     let mut renewed = 0;
     while w.now.get() + 20_000 + JOB_MS <= stored.jobs_until {
@@ -892,9 +920,6 @@ async fn nothing_is_promised_past_the_stored_horizon() {
     }
     assert_eq!(renewed, HORIZON_STEP_MS / 20_000);
     w.pass(20_000);
-    // The slot is not extended, and the holder hears that the gate
-    // could not answer. Its session stands with what is held on it:
-    // one request that failed frees nothing behind a holder's back.
     assert!(c.renew_permit(&permit, w.now()).await.is_err());
     assert_eq!(w.sessions("permits:all:0"), 1);
     assert_eq!(w.held("permits:all:0", "p").await, 1);
@@ -905,8 +930,6 @@ async fn nothing_is_promised_past_the_stored_horizon() {
     assert_eq!(w.held("permits:all:0", "p").await, 0);
 }
 
-/// A class that is refused moves no horizon: nothing was promised, and
-/// a deploy has nothing of that class to wait out.
 #[tokio::test]
 async fn a_refused_class_stores_nothing() {
     let w = World::new();
@@ -926,9 +949,6 @@ async fn a_refused_class_stores_nothing() {
     assert_eq!(stored.reads_until, 0);
 }
 
-/// The cost in storage: one write when a class first takes a slot and
-/// one per [`HORIZON_STEP_MS`] while slots stay in use. Never one per
-/// permit, none when all is quiet again, none for leaving memory.
 #[tokio::test]
 async fn storage_is_written_per_horizon_step_not_per_permit() {
     let w = World::new();
@@ -938,11 +958,10 @@ async fn storage_is_written_per_horizon_step_not_per_permit() {
     let store = w.store("permits:all:0");
     let seized = store.saves.get();
     assert!(seized <= 2, "one write for the start, one for the seizure");
-    w.db.0.meter_writes().unwrap();
+    if !TestSql::postgres_selected() {
+        w.db.0.sqlite().meter_writes().unwrap();
+    }
 
-    // 30 minutes of jobs: 6 slots taken, renewed every 20 s, given
-    // back and taken again every minute. The object leaves memory
-    // between any two requests.
     let (mut permits, mut cycles) = (Vec::new(), 0);
     for second in (0..1800).step_by(20) {
         if second % 60 == 0 {
@@ -963,7 +982,6 @@ async fn storage_is_written_per_horizon_step_not_per_permit() {
     }
     assert_eq!(cycles, 180);
     let busy = store.saves.get() - seized;
-    // 30 minutes over a 10 minute step: the first write and 3 more.
     assert!((3..=4).contains(&busy), "{busy} writes in 30 minutes");
     for permit in permits.drain(..) {
         c.release_permit(&permit).await.unwrap();
@@ -972,17 +990,15 @@ async fn storage_is_written_per_horizon_step_not_per_permit() {
     w.hibernate();
     assert_eq!(w.held("permits:all:0", "p").await, 0);
     assert_eq!(store.saves.get() - seized, busy, "nothing to clear");
-    assert_eq!(
-        w.db.0.writes().billed(),
-        0,
-        "no catalogue row for any acquire, renewal or release"
-    );
+    if !TestSql::postgres_selected() {
+        assert_eq!(
+            w.db.0.sqlite().writes().billed(),
+            0,
+            "no catalogue row for any acquire, renewal or release"
+        );
+    }
 }
 
-/// New code is two writes per gate: the first start under it, and the
-/// slot rows it then finds to be its own still. Starts of the same code
-/// (the object left memory) write nothing and ask the catalogue
-/// nothing.
 #[tokio::test]
 async fn a_deploy_is_two_writes_and_a_start_is_none() {
     let w = World::new();
@@ -992,7 +1008,9 @@ async fn a_deploy_is_two_writes_and_a_start_is_none() {
     let a = take(&c, &w, &providers[0], JOB, "job-1").await.unwrap();
     let store = w.store("permits:all:0");
     let saves = store.saves.get();
-    w.db.0.meter_writes().unwrap();
+    if !TestSql::postgres_selected() {
+        w.db.0.sqlite().meter_writes().unwrap();
+    }
 
     for _ in 0..10 {
         w.hibernate();
@@ -1011,17 +1029,15 @@ async fn a_deploy_is_two_writes_and_a_start_is_none() {
         assert!(take(&c, &w, &providers[0], JOB, "job-2").await.is_none());
     }
     assert_eq!(store.saves.get(), saves + 2, "and the rows asked for once");
-    // The wait is not forgotten with the memory, nor begun again.
     w.pass(JOB_MS + SKEW_MS - 10_000);
     w.hibernate();
     assert!(take(&c, &w, &providers[0], JOB, "job-2").await.is_some());
-    assert_eq!(w.db.0.writes().billed(), 0, "no catalogue row");
+    if !TestSql::postgres_selected() {
+        assert_eq!(w.db.0.sqlite().writes().billed(), 0, "no catalogue row");
+    }
     assert_eq!(store.saves.get(), saves + 2);
 }
 
-/// A second deploy during the wait of the first does not cut the wait
-/// short. It begins one of its own: what the first handed out in
-/// between is not known to it.
 #[tokio::test]
 async fn a_deploy_during_the_wait_does_not_cut_it_short() {
     let w = World::new();
@@ -1041,14 +1057,6 @@ async fn a_deploy_during_the_wait_does_not_cut_it_short() {
     assert!(take(&c, &w, &p, JOB, "job-2").await.is_some());
 }
 
-// ---------------------------------------------------------------------------
-// Old and new side by side
-// ---------------------------------------------------------------------------
-
-/// A rollout: Workers that take slot rows and Workers that ask the gate
-/// run against one catalogue. The gate hands out nothing while a
-/// catalogue caller holds a row, the callers find no row the gate has
-/// seized, and the two together never exceed `max_conns`.
 #[tokio::test]
 async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     let w = World::new();
@@ -1061,19 +1069,16 @@ async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     let a = take(&old, &w, &p, JOB, "old-job").await.unwrap();
     let b = take(&old, &w, &p, READ, "old-read").await.unwrap();
 
-    // The gate seizes the one free row and hands out nothing.
     assert!(take(&new, &w, &p, JOB, "new-job").await.is_none());
     assert_eq!(w.rows_of_callers("p").await, 2);
     assert_eq!(w.rows_of_gates("p").await, 1);
     assert!(take(&old, &w, &p, JOB, "old-job-2").await.is_none());
 
-    // The callers keep what they hold for as long as they renew.
     w.pass(20_000);
     assert!(old.renew_permit(&a, w.now()).await.unwrap());
     assert!(old.renew_permit(&b, w.now()).await.unwrap());
     assert!(take(&new, &w, &p, READ, "new-read").await.is_none());
 
-    // One finishes, one goes away without a word.
     old.release_permit(&a).await.unwrap();
     w.pass(SEIZE_EVERY_MS);
     assert!(take(&new, &w, &p, JOB, "new-job").await.is_none());
@@ -1081,8 +1086,6 @@ async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     w.pass(READ_MS + 1);
     assert_eq!(w.rows_of_callers("p").await, 0);
 
-    // Every row is the gate's: it hands out, the callers get nothing,
-    // and a caller's late renewal or release of a seized row is void.
     let c1 = take(&new, &w, &p, JOB, "new-job").await.unwrap();
     assert_eq!(w.rows_of_gates("p").await, 3);
     assert!(!old.renew_permit(&b, w.now()).await.unwrap());
@@ -1098,8 +1101,6 @@ async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     assert!(new.renew_permit(&c1, w.now()).await.unwrap());
 }
 
-/// Accounts that share a pool limit change hands together: a caller on
-/// one account keeps the gate from handing out on any of them.
 #[tokio::test]
 async fn a_pool_changes_hands_as_a_whole() {
     let w = World::new();
@@ -1114,7 +1115,6 @@ async fn a_pool_changes_hands_as_a_whole() {
     let held = take(&old, &w, &b, JOB, "old-job").await.unwrap();
     assert!(take(&new, &w, &a, JOB, "new-job").await.is_none());
     assert!(take(&new, &w, &b, JOB, "new-job").await.is_none());
-    // An account outside the pool is not held up, and has its own gate.
     assert!(take(&new, &w, &other, JOB, "new-job").await.is_some());
     assert_eq!(w.held("permits:account.other:0", "other").await, 1);
 
@@ -1131,9 +1131,6 @@ async fn a_pool_changes_hands_as_a_whole() {
     );
 }
 
-/// Old and new Workers under an interleaved schedule, forwards and
-/// back: whoever asks, the connections in use on an account never
-/// exceed its limit, and no connection is ever counted by both sides.
 #[tokio::test]
 async fn both_sides_together_never_exceed_the_limits() {
     for seed in 1..=4u64 {
@@ -1148,7 +1145,6 @@ async fn both_sides_together_never_exceed_the_limits() {
         let gate = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
         rows.seed_permits(&providers).await.unwrap();
         let mut rng = Lcg(seed);
-        // (permit, from the gate, expiry, holder)
         let mut held: Vec<(Permit, bool, i64, String)> = Vec::new();
         let (mut by_rows, mut by_gate) = (0, 0);
         for step in 0..3000 {
@@ -1190,7 +1186,6 @@ async fn both_sides_together_never_exceed_the_limits() {
                     let c = if h.1 { &gate } else { &rows };
                     c.release_permit(&h.0).await.unwrap();
                 }
-                // The periodic step of either kind of Worker.
                 9 => c.seed_permits(&providers).await.unwrap(),
                 10 if rng.next(40) == 0 => w.restart(),
                 _ => {
@@ -1227,8 +1222,6 @@ async fn both_sides_together_never_exceed_the_limits() {
     }
 }
 
-/// Going back to the slot rows: the gate is told to retire, stops
-/// handing out, lets its holders finish, and only then frees the rows.
 #[tokio::test]
 async fn a_retired_gate_frees_the_rows_once_its_holders_are_done() {
     let w = World::new();
@@ -1238,11 +1231,8 @@ async fn a_retired_gate_frees_the_rows_once_its_holders_are_done() {
     new.seed_permits(&providers).await.unwrap();
     let job = take(&new, &w, &p, JOB, "new-job").await.unwrap();
 
-    // The deploy goes back to `d1`; some Workers of the gate kind are
-    // still finishing.
     let back = w.catalog(PermitMode::Catalog, GateSharding::One, &providers);
     assert!(take(&back, &w, &p, JOB, "back-job").await.is_none());
-    // That miss ran the rollout step: the gate is retired.
     assert_eq!(
         w.store("permits:all:0")
             .record
@@ -1255,7 +1245,6 @@ async fn a_retired_gate_frees_the_rows_once_its_holders_are_done() {
     assert!(take(&new, &w, &p, JOB, "new-job-2").await.is_none());
     assert_eq!(w.rows_of_gates("p").await, 3, "held until the job is done");
 
-    // The job keeps its slot for as long as it runs.
     w.pass(20_000);
     assert!(new.renew_permit(&job, w.now()).await.unwrap());
     back.seed_permits(&providers).await.unwrap();
@@ -1272,7 +1261,6 @@ async fn a_retired_gate_frees_the_rows_once_its_holders_are_done() {
     assert_eq!(got, 3);
     assert!(take(&new, &w, &p, JOB, "new-job-3").await.is_none());
 
-    // And forwards again: the gate takes charge once the rows are free.
     let stored = w.store("permits:all:0").record.borrow().clone().unwrap();
     assert!(stored.seized.is_empty());
     w.pass(READ_MS + 1);
@@ -1280,9 +1268,6 @@ async fn a_retired_gate_frees_the_rows_once_its_holders_are_done() {
     assert!(take(&new, &w, &p, JOB, "new-job-4").await.is_some());
 }
 
-/// Without the periodic step: after a change of `PERMITS` the first
-/// acquire that finds nothing runs the rollout step itself, so the
-/// other side lets go at once and not at the next sweep.
 #[tokio::test]
 async fn an_acquire_that_finds_nothing_moves_the_rollout_on() {
     let w = World::new();
@@ -1298,8 +1283,6 @@ async fn an_acquire_that_finds_nothing_moves_the_rollout_on() {
     assert_eq!(w.rows_of_gates("p").await, 0, "retired and freed");
     assert!(take(&back, &w, &p, READ, "back-read").await.is_some());
 
-    // Forwards: the gate is retired, and an acquire through it finds
-    // nothing once, then is served.
     let fresh = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
     w.pass(READ_MS + 1);
     assert!(take(&fresh, &w, &p, READ, "new-read").await.is_none());
@@ -1307,8 +1290,6 @@ async fn an_acquire_that_finds_nothing_moves_the_rollout_on() {
     assert!(take(&fresh, &w, &p, READ, "new-read").await.is_some());
 }
 
-/// A gate that lost its memory while it was retiring does not free the
-/// rows while holders from before may still be connected.
 #[tokio::test]
 async fn a_retiring_gate_that_restarted_waits_out_the_old_holders() {
     let w = World::new();
@@ -1331,8 +1312,6 @@ async fn a_retiring_gate_that_restarted_waits_out_the_old_holders() {
     assert!(take(&back, &w, &p, JOB, "back-job").await.is_some());
 }
 
-/// A change of how providers are spread over gates: the gates no longer
-/// in use are retired by the periodic step and the new ones take over.
 #[tokio::test]
 async fn a_gate_no_longer_in_use_is_retired() {
     let w = World::new();
@@ -1357,14 +1336,6 @@ async fn a_gate_no_longer_in_use_is_retired() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// An account divided over several gates
-// ---------------------------------------------------------------------------
-
-/// Workers of the given kinds (permit mode, `PERMIT_SHARDS`) take,
-/// renew and free permits at random, with restarts of the gates and
-/// the periodic step in between. After every step, what the callers
-/// hold together is under every limit.
 async fn storm(kinds: &[(PermitMode, u32)], seed: u64) -> Vec<u32> {
     let w = World::new();
     let providers = [
@@ -1379,7 +1350,6 @@ async fn storm(kinds: &[(PermitMode, u32)], seed: u64) -> Vec<u32> {
         .collect();
     sides[0].seed_permits(&providers).await.unwrap();
     let mut rng = Lcg(seed);
-    // (permit, side, expiry, holder)
     let mut held: Vec<(Permit, usize, i64, String)> = Vec::new();
     let mut taken = vec![0u32; sides.len()];
     for step in 0..3000 {
@@ -1458,8 +1428,6 @@ async fn storm(kinds: &[(PermitMode, u32)], seed: u64) -> Vec<u32> {
     taken
 }
 
-/// Three gates per account and per pool: together they keep the limits
-/// of the account and of the pool, through restarts.
 #[tokio::test]
 async fn the_gates_of_an_account_keep_its_limits_together() {
     for seed in 1..=4u64 {
@@ -1468,10 +1436,6 @@ async fn the_gates_of_an_account_keep_its_limits_together() {
     }
 }
 
-/// A rollout that changes the number of gates while they are in use,
-/// beside Workers that still use the slot rows: nobody's view of the
-/// division is the same, and the limits still hold, because a gate
-/// hands out a slot only while its row is the gate's own.
 #[tokio::test]
 async fn workers_that_divide_an_account_differently_keep_its_limits() {
     for seed in 1..=4u64 {
@@ -1488,9 +1452,6 @@ async fn workers_that_divide_an_account_differently_keep_its_limits() {
     }
 }
 
-/// Two gates on one account: each owns its own slot rows, a holder that
-/// finds its gate full is served by the other, and a renewal and a
-/// release reach the gate that handed the slot out.
 #[tokio::test]
 async fn a_holder_finds_room_in_the_other_gate_of_its_account() {
     let w = World::new();
@@ -1500,8 +1461,6 @@ async fn a_holder_finds_room_in_the_other_gate_of_its_account() {
     let mut jobs = Vec::new();
     for _ in 0..3 {
         jobs.push(take(&c, &w, &p, JOB, "job").await.unwrap());
-        // The gate asked first hands out once it has seen that the
-        // other has its rows: at its next look at the catalogue.
         w.pass(SEIZE_EVERY_MS);
     }
     let mut slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
@@ -1540,10 +1499,6 @@ async fn a_holder_finds_room_in_the_other_gate_of_its_account() {
     assert_eq!(w.held(even, "p").await + w.held(odd, "p").await, 0);
 }
 
-/// No more gates than the smallest limit of the account less what it
-/// keeps for reads: each of them has a connection and an address to
-/// hand out to a job. Two addresses, one of them kept for reads, are
-/// one gate: a second would hold the reads' address and serve no job.
 #[tokio::test]
 async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     let w = World::new();
@@ -1567,7 +1522,6 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
     assert_eq!(w.rows_of_gates("p").await, 8);
 
-    // Four addresses, one for reads: three gates, and each serves jobs.
     let w = World::new();
     let p = with_ips(provider("p", 9), 4);
     let providers = [p.clone()];
@@ -1592,10 +1546,6 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
 }
 
-/// Workers that use the slot rows beside Workers that divide each
-/// account over several gates: a gate hands out only while every row
-/// of the account is a gate's, so the address and pool limits, which
-/// the gates share out among themselves, are never counted twice.
 #[tokio::test]
 async fn slot_rows_and_several_gates_keep_the_limits_together() {
     let mut gates_took = 0;
@@ -1609,14 +1559,9 @@ async fn slot_rows_and_several_gates_keep_the_limits_together() {
             gates_took += taken[1];
         }
     }
-    // Both kinds ask all the time, so the rows keep changing hands only
-    // through the periodic step: the gates get their turns.
     assert!(gates_took > 0, "the gates never took charge");
 }
 
-/// One gate of two is retired and idle while the other still has a job
-/// running: the rows of both stay out of the catalogue callers' reach
-/// until the last gate is done, then all become free together.
 #[tokio::test]
 async fn the_gates_of_an_account_free_its_rows_together() {
     let w = World::new();
@@ -1646,15 +1591,12 @@ async fn the_gates_of_an_account_free_its_rows_together() {
         assert!(take(&back, &w, &p, JOB, holder).await.is_none());
     }
 
-    // Forwards again before the job is done: the idle gate takes its
-    // rows back and both hand out.
     new.seed_permits(&providers).await.unwrap();
     assert_eq!(rows(gate_holder(&idle)).await, 2);
     w.pass(SEIZE_EVERY_MS);
     let second = take(&new, &w, &p, JOB, "new-job-2").await.unwrap();
     new.release_permit(&second).await.unwrap();
 
-    // And back for good.
     back.seed_permits(&providers).await.unwrap();
     assert_eq!(rows(gate_idle_holder(&idle)).await, 2);
     new.release_permit(&job).await.unwrap();
@@ -1664,10 +1606,6 @@ async fn the_gates_of_an_account_free_its_rows_together() {
     assert!(take(&back, &w, &p, JOB, "back-1").await.is_some());
 }
 
-/// The rows are cleared by hand while the gate is not in memory, and
-/// catalogue callers take them. A gate under new code (a deploy is how
-/// `PERMITS` changes) does not rely on what it stored: its first
-/// acquire asks the catalogue, before any periodic step.
 #[tokio::test]
 async fn a_gate_does_not_trust_what_it_stored_about_the_rows() {
     let w = World::new();
@@ -1680,12 +1618,13 @@ async fn a_gate_does_not_trust_what_it_stored_about_the_rows() {
     assert_eq!(stored.seized.get("p"), Some(&2));
 
     w.restart();
-    w.db.exec(
-        "UPDATE provider_permits SET lease_until = 0, holder = NULL, pool = NULL",
-        &[],
-    )
-    .await
-    .unwrap();
+    w.db.0
+        .fixture_exec(
+            "UPDATE provider_permits SET lease_until = 0, holder = NULL, pool = NULL",
+            &[],
+        )
+        .await
+        .unwrap();
     w.pass(JOB_MS + SKEW_MS + 1);
     let old = w.old_catalog();
     assert!(take(&old, &w, &p, JOB, "old-job").await.is_some());
@@ -1699,8 +1638,6 @@ async fn a_gate_does_not_trust_what_it_stored_about_the_rows() {
     assert_eq!(w.held("permits:all:0", "p").await, 0);
 }
 
-/// The same for a gate that stays in memory through a retirement that
-/// someone else undid: back in charge, it asks the catalogue again.
 #[tokio::test]
 async fn a_gate_back_in_charge_asks_the_catalogue_again() {
     let w = World::new();
@@ -1721,8 +1658,6 @@ async fn a_gate_back_in_charge_asks_the_catalogue_again() {
     assert!(take(&new, &w, &p, READ, "new-read").await.is_none());
 }
 
-/// The write of a start under new code fails: nothing is handed out,
-/// and the next request tries the start again.
 #[tokio::test]
 async fn a_start_that_cannot_store_its_wait_hands_out_nothing() {
     let w = World::new();
@@ -1739,15 +1674,12 @@ async fn a_start_that_cannot_store_its_wait_hands_out_nothing() {
     assert_eq!(store.record.borrow().as_ref().unwrap().boot, "v1");
 
     store.fail.set(false);
-    // The wait counts from the start that could be stored.
     assert!(take(&c, &w, &p, JOB, "job-2").await.is_none());
     assert_eq!(store.record.borrow().as_ref().unwrap().boot, "v2");
     w.pass(JOB_MS + SKEW_MS + 1);
     assert!(take(&c, &w, &p, JOB, "job-2").await.is_some());
 }
 
-/// In slot-rows mode a gate that cannot be reached does not stop the
-/// periodic step, nor an acquire.
 #[tokio::test]
 async fn an_unreachable_gate_does_not_stop_the_slot_rows_mode() {
     let w = World::new();
@@ -1770,9 +1702,6 @@ async fn an_unreachable_gate_does_not_stop_the_slot_rows_mode() {
     assert!(take(&back, &w, &p, JOB, "back-job").await.is_some());
 }
 
-/// A drill's slots stay slot rows while a gate hands out the provider's
-/// own: a drill takes none of what reads and jobs have, the gate hears
-/// of no drill, and the drill slot is renewed and freed as a row.
 #[tokio::test]
 async fn a_drill_slot_is_not_the_gates() {
     let w = World::new();
@@ -1793,7 +1722,6 @@ async fn a_drill_slot_is_not_the_gates() {
     assert!(take(&c, &w, &p, PermitClass::Drill, "drill-2")
         .await
         .is_none());
-    // Everything of the provider's own is still there for production.
     let read = take(&c, &w, &p, READ, "read").await.unwrap();
     let job = take(&c, &w, &p, JOB, "job").await.unwrap();
     assert_eq!(w.held("permits:all:0", "p").await, 2);
@@ -1813,8 +1741,6 @@ async fn a_drill_slot_is_not_the_gates() {
     c.release_permit(&job).await.unwrap();
 }
 
-/// A request of several questions that fails at one of them hands out
-/// nothing: the caller hears of no slot, so none stays taken.
 #[tokio::test]
 async fn a_request_that_fails_keeps_no_slot() {
     let w = World::new();
@@ -1837,8 +1763,6 @@ async fn a_request_that_fails_keeps_no_slot() {
     assert_eq!(w.held("permits:all:0", "p").await, 0);
 }
 
-/// A renewal that arrives late, after a later one of the same permit,
-/// does not move the expiry back.
 #[test]
 fn a_late_renewal_does_not_shorten_a_permit() {
     let p = GateProvider::from(&provider("p", 2));
@@ -1849,12 +1773,9 @@ fn a_late_renewal_does_not_shorten_a_permit() {
         .unwrap();
     assert!(core.renew(&permit, 1, UnixMs(T0 + 60_000)));
     assert!(core.renew(&permit, 1, UnixMs(T0 + 30_000)));
-    // Still held where the later renewal put it.
     assert!(core.renew(&permit, 1, UnixMs(T0 + 60_000 + JOB_MS)));
 }
 
-/// A caller dropped before its question was sent is not asked for: the
-/// slot would be nobody's.
 #[tokio::test]
 async fn a_caller_that_has_gone_takes_no_slot() {
     let w = World::new();
@@ -1876,7 +1797,6 @@ async fn a_caller_that_has_gone_takes_no_slot() {
     assert_eq!(w.held("permits:all:0", "p").await, 1);
 }
 
-/// A gate asked for a part of an account that does not exist refuses.
 #[tokio::test]
 async fn a_part_outside_the_division_is_refused() {
     let w = World::new();
@@ -1897,12 +1817,6 @@ async fn a_part_outside_the_division_is_refused() {
     assert_eq!(w.rows_of_gates("p").await, 0);
 }
 
-// ---------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------
-
-/// The permits of a job's sockets, taken together, are one request; so
-/// are their renewals and their releases.
 #[tokio::test]
 async fn calls_made_together_are_one_request() {
     let w = World::new();
@@ -1931,7 +1845,6 @@ async fn calls_made_together_are_one_request() {
     slots.dedup();
     assert_eq!(slots.len(), 6, "six different slots");
 
-    // The lease is renewed in the catalogue, the permits in one request.
     let lease = no_lease();
     let (_, held) = c.renew_all(&lease, &permits, w.now()).await.unwrap();
     assert_eq!(held, vec![true; 6]);
@@ -1945,8 +1858,6 @@ async fn calls_made_together_are_one_request() {
     );
 }
 
-/// With one gate per account, a job with sockets on two accounts asks
-/// each gate once.
 #[tokio::test]
 async fn each_gate_is_asked_once() {
     let w = World::new();
@@ -1973,10 +1884,6 @@ async fn each_gate_is_asked_once() {
     assert_eq!(w.calls.get(), 4);
 }
 
-/// What a job costs at its gates, from its first slot to its last: one
-/// billed request per gate (the opening of its session), a message for
-/// everything after, no stored row and no catalogue row. A message is
-/// billed as a twentieth of a request.
 #[tokio::test]
 async fn a_job_is_one_request_per_gate_and_no_row() {
     for (sharding, shards, gates) in [
@@ -1987,12 +1894,9 @@ async fn a_job_is_one_request_per_gate_and_no_row() {
         let w = World::new();
         let providers = [provider("p", 8), provider("q", 8)];
         let c = w.catalog_of(PermitMode::Gate, sharding, shards, &providers);
-        // The gates of an account take it over in two periodic steps:
-        // each needs the others to have taken their part.
         c.seed_permits(&providers).await.unwrap();
         w.pass(SEIZE_EVERY_MS);
         c.seed_permits(&providers).await.unwrap();
-        // An earlier run of the job: the horizon of this step is stored.
         let first = take(&c, &w, &providers[0], JOB, "job-1").await.unwrap();
         let other = take(&c, &w, &providers[1], JOB, "job-1").await.unwrap();
         c.release_permit(&first).await.unwrap();
@@ -2000,12 +1904,13 @@ async fn a_job_is_one_request_per_gate_and_no_row() {
         w.pass(1000);
         let saves = || -> u32 { w.stores.borrow().values().map(|s| s.saves.get()).sum() };
         let saved = saves();
-        w.db.0.meter_writes().unwrap();
+        if !TestSql::postgres_selected() {
+            w.db.0.sqlite().meter_writes().unwrap();
+        }
         for counter in [&w.calls, &w.opens, &w.msgs, &w.posts] {
             counter.set(0);
         }
 
-        // Two sockets, one per account, held for 100 s.
         let now = w.now();
         let order = c.provider_load(now).await.unwrap();
         assert_eq!(order.len(), 2);
@@ -2030,18 +1935,20 @@ async fn a_job_is_one_request_per_gate_and_no_row() {
         let at = format!("{sharding:?} x{shards}");
         assert_eq!(w.opens.get(), gates, "{at}: one session per gate");
         assert_eq!(w.posts.get(), 0, "{at}: nothing asked without a session");
-        // Five renewals and the release, per gate.
         assert_eq!(w.msgs.get(), gates * 6, "{at}");
         assert_eq!(saves(), saved, "{at}: no stored row");
-        assert_eq!(w.db.0.writes().billed(), 0, "{at}: no catalogue row");
+        if !TestSql::postgres_selected() {
+            assert_eq!(
+                w.db.0.sqlite().writes().billed(),
+                0,
+                "{at}: no catalogue row"
+            );
+        }
         let open: usize = w.sockets.borrow().values().map(BTreeMap::len).sum();
         assert_eq!(open, 0, "{at}: the sessions ended with the job");
     }
 }
 
-/// A holder that finds every slot taken is left without a session (an
-/// open socket can keep its invocation from ending), and the gate in
-/// charge is not asked to take over: one request for each time it asks.
 #[tokio::test]
 async fn a_refused_holder_leaves_no_session_open() {
     let w = World::new();
@@ -2065,9 +1972,6 @@ async fn a_refused_holder_leaves_no_session_open() {
     assert_eq!(w.sessions("permits:all:0"), 1);
 }
 
-/// A permit is held on the session it was taken on and nowhere else:
-/// shown on another session, or on none, it is neither renewed nor
-/// freed.
 #[tokio::test]
 async fn a_permit_is_held_only_on_its_own_session() {
     let w = World::new();
@@ -2120,9 +2024,6 @@ fn step<F: Future>(f: core::pin::Pin<&mut F>) -> core::task::Poll<F::Output> {
     f.poll(&mut core::task::Context::from_waker(&waker))
 }
 
-/// Calls of one holder that cross the end of its session do not run
-/// beside each other: the one that waited and the one that came after
-/// share one session, and none is left open that nobody knows.
 #[tokio::test]
 async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     let w = World::new();
@@ -2134,21 +2035,20 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     let first = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     w.opens.set(0);
 
-    // The release is on its way and holds the turn.
     w.stall.set(true);
     let mut release = Box::pin(c.release_permit(&first));
     for _ in 0..4 {
         assert!(step(release.as_mut()).is_pending());
     }
-    // A second call waits for its turn.
     let mut one = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(one.as_mut()).is_pending());
     }
-    // The release arrives and ends the session; the waiter opens the
-    // next one, and that is on its way when a third call comes.
     w.stall.set(false);
-    assert!(step(release.as_mut()).is_ready());
+    tokio::time::timeout(std::time::Duration::from_secs(5), release.as_mut())
+        .await
+        .expect("release completes after the stall clears")
+        .unwrap();
     assert_eq!(w.sessions(name), 0);
     w.stall.set(true);
     assert!(step(one.as_mut()).is_pending());
@@ -2174,7 +2074,6 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!(done.len(), 2);
     assert_eq!((w.sessions(name), w.opens.get()), (1, 1), "one session");
     assert_eq!(w.held(name, "p").await, 2);
-    // Both are known to their holder: giving them back ends it.
     for permit in &done {
         assert!(c.renew_permit(permit, w.now()).await.unwrap());
     }
@@ -2184,9 +2083,6 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!((w.sessions(name), w.held(name, "p").await), (0, 0));
 }
 
-/// A holder that is gone without giving its slots back (a job that was
-/// abandoned) leaves no session open: it ends with the last permit
-/// that is forgotten, and the gate frees what was held on it.
 #[tokio::test]
 async fn an_abandoned_holder_leaves_no_session_open() {
     let w = World::new();
@@ -2205,15 +2101,10 @@ async fn an_abandoned_holder_leaves_no_session_open() {
     assert_eq!(w.calls.get(), calls, "nothing is asked");
     assert_eq!(w.sessions(name), 0);
     assert_eq!(w.held(name, "p").await, 0);
-    // Forgotten twice, or after its release, is nothing.
     c.forget_permit(&b);
     assert!(take(&c, &w, &p, JOB, "job-1").await.is_some());
 }
 
-/// A permit forgotten while another call of its holder is on its way
-/// ends the session under that call. The call is answered as on no
-/// session: what it asked for is taken on a new one, never counted on
-/// from the one that ended.
 #[tokio::test]
 async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     let w = World::new();
@@ -2223,8 +2114,6 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     c.seed_permits(&providers).await.unwrap();
     let name = "permits:all:0";
     let a = take(&c, &w, &p, JOB, "job-1").await.unwrap();
-    // The gate hands out a second slot on the session; its answer is
-    // on its way when the session ends.
     w.late.set(true);
     let mut more = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
@@ -2249,15 +2138,6 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     assert_eq!((w.sessions(name), w.held(name, "p").await), (0, 0));
 }
 
-/// The invocations of one isolate share its sessions and read the
-/// time each on a clock of its own, which stands still between two
-/// events of that invocation: one can read less than another wrote a
-/// moment before. A call whose clock is behind leaves the session of
-/// another holder alone: the holder renews on it and gives its slot
-/// back on it, and the gate hands the slot on at once. Were the session
-/// dropped there, the holder would find none to give its slot back on,
-/// the socket would stay open with the invocation that opened it, and
-/// the slot would be held until it ran out.
 #[tokio::test]
 async fn a_call_whose_clock_is_behind_leaves_the_sessions_of_others() {
     let w = World::new();
@@ -2288,10 +2168,6 @@ async fn a_call_whose_clock_is_behind_leaves_the_sessions_of_others() {
     }
 }
 
-/// A session nobody has used for the lifetime of a slot and the time a
-/// gate keeps an idle session holds nothing any more: it is forgotten
-/// when another holder next asks, and its holder is answered with no
-/// request. A millisecond earlier it is still known, and asked on.
 #[tokio::test]
 async fn a_session_unused_for_the_lifetime_of_a_slot_is_still_forgotten() {
     let w = World::new();
@@ -2315,10 +2191,6 @@ async fn a_session_unused_for_the_lifetime_of_a_slot_is_still_forgotten() {
     }
 }
 
-/// A session stamped by a clock a whole lifetime ahead is not a reading
-/// order but a clock that jumped: it is forgotten like an idle one, so
-/// a stamp from the future cannot keep a session known forever. A
-/// millisecond less ahead, it is still known, and asked on.
 #[tokio::test]
 async fn a_session_stamped_far_ahead_is_still_forgotten() {
     let w = World::new();
@@ -2348,9 +2220,6 @@ async fn a_session_stamped_far_ahead_is_still_forgotten() {
     }
 }
 
-/// What a gate said of its load is heard by one invocation and read by
-/// another, whose clock can be behind: it is used all the same, unless
-/// it is a whole hint's life ahead, which is a clock that jumped.
 #[tokio::test]
 async fn the_load_a_gate_told_is_used_by_a_call_whose_clock_is_behind() {
     let w = World::new();
@@ -2364,13 +2233,11 @@ async fn the_load_a_gate_told_is_used_by_a_call_whose_clock_is_behind() {
         assert_eq!(load[0].held, 1, "{behind} ms behind");
     }
     let load = c.provider_load(UnixMs(w.now().0 - HINT_MS)).await.unwrap();
-    assert_eq!(load[0].held, 0, "too far ahead to go by");
+    assert!(load.is_empty(), "too far ahead to go by");
     let load = c.provider_load(UnixMs(w.now().0 + HINT_MS)).await.unwrap();
-    assert_eq!(load[0].held, 0, "too old to go by");
+    assert!(load.is_empty(), "too old to go by");
 }
 
-/// Names that are not ASCII are counted at their stored size, and
-/// their providers are served like any other.
 #[tokio::test]
 async fn a_provider_with_a_name_beyond_ascii_gets_its_slots() {
     let w = World::new();
@@ -2383,9 +2250,6 @@ async fn a_provider_with_a_name_beyond_ascii_gets_its_slots() {
     c.release_permit(&a).await.unwrap();
 }
 
-/// A deploy is waited out whether or not a session is still listed at
-/// the first start under the new code: the sessions that are listed do
-/// not show that nothing else was held.
 #[tokio::test]
 async fn a_deploy_is_waited_out_with_a_session_still_listed() {
     let w = World::new();
@@ -2395,7 +2259,6 @@ async fn a_deploy_is_waited_out_with_a_session_still_listed() {
     c.seed_permits(&providers).await.unwrap();
     let name = "permits:all:0";
     let kept = take(&c, &w, &p, JOB, "job-1").await.unwrap();
-    // New code; this session's connection was not cut.
     w.boot.set(w.boot.get() + 1);
     w.hibernate();
     w.pass(1);
@@ -2408,8 +2271,6 @@ async fn a_deploy_is_waited_out_with_a_session_still_listed() {
     assert!(take(&c, &w, &p, JOB, "job-2").await.is_some());
 }
 
-/// The slots of one session fit with its connection: a session is
-/// refused a slot before what must be kept for it grows too large.
 #[tokio::test]
 async fn a_session_holds_no_more_than_fits_with_its_connection() {
     let w = World::new();
@@ -2426,7 +2287,6 @@ async fn a_session_holds_no_more_than_fits_with_its_connection() {
         .unwrap()
         .len();
     assert!(kept <= SESSION_STATE_MAX + 64, "{kept} bytes");
-    // Another holder has a session of its own.
     assert!(take(&c, &w, &p, JOB, "job-2").await.is_some());
 }
 
@@ -2441,9 +2301,6 @@ impl RenewPermits for SqlCatalog<Db> {
     }
 }
 
-/// A caller that gives up waiting (a read bounds its renewal with a
-/// timer) may be the one that carried the questions of others. They
-/// ask again and are answered.
 #[tokio::test]
 async fn a_dropped_call_does_not_strand_the_calls_it_carried() {
     let w = World::new();
@@ -2457,18 +2314,12 @@ async fn a_dropped_call_does_not_strand_the_calls_it_carried() {
     let mut second = Box::pin(c.renew_permit(&b, now));
     let waker = futures_util::task::noop_waker();
     let mut cx = core::task::Context::from_waker(&waker);
-    // Both are queued.
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
-    // The first is dropped while both still wait in the queue: the
-    // second sends both questions.
     drop(first);
     assert!(second.await.unwrap());
 }
 
-/// The same once the request is on its way: the caller that sent the
-/// questions of both is dropped before the answer comes. The other is
-/// told that its question was lost and asks again alone.
 #[tokio::test]
 async fn a_call_dropped_in_flight_does_not_strand_the_calls_it_carried() {
     let w = World::new();
@@ -2485,23 +2336,16 @@ async fn a_call_dropped_in_flight_does_not_strand_the_calls_it_carried() {
     let mut cx = core::task::Context::from_waker(&waker);
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
-    // The first sends both questions; the request does not arrive.
     w.stall.set(true);
     assert!(first.as_mut().poll(&mut cx).is_pending());
-    // The second finds the queue taken and waits for its answer.
     assert!(second.as_mut().poll(&mut cx).is_pending());
     assert_eq!(w.calls.get(), calls);
     drop(first);
     w.stall.set(false);
     assert!(second.await.unwrap());
-    // One request: that of the second, alone.
     assert_eq!(w.calls.get(), calls + 1);
     assert_eq!(c.provider_load(now).await.unwrap()[0].held, 2);
 }
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
 
 #[test]
 fn the_switch_defaults_to_the_slot_rows() {
@@ -2527,8 +2371,6 @@ fn the_switch_defaults_to_the_slot_rows() {
     assert!(shards_from_var(Some("two")).is_err());
 }
 
-/// With `PERMITS=d1` and no gate in the catalogue's way, nothing asks a
-/// gate: the switch costs one read at the periodic step.
 #[tokio::test]
 async fn the_slot_rows_mode_asks_no_gate() {
     let w = World::new();
@@ -2545,7 +2387,6 @@ async fn the_slot_rows_mode_asks_no_gate() {
     assert_eq!(w.rows_of_callers("p").await, 1);
 }
 
-/// A gate answers under one name only.
 #[tokio::test]
 async fn a_gate_asked_under_another_name_refuses() {
     let w = World::new();

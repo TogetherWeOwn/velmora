@@ -1,16 +1,12 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/upload.rs. License: MIT.
-// Changed (not from qerith): the CRC32C, CRC64NVME and SHA1 algorithms, the
-// aws-chunked framing (`push_body`, trailing checksums) and the
-// `decoded_length`/`chunked` accessors.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::checksum::Running;
 use super::chunked::{ChunkedDecoder, Streaming};
-use super::{decimal, unhex, ErrorCode, Headers, Policy, Result, VerifiedRequest};
+use super::{decimal, unhex, ErrorCode, Headers, Policy, Result, UploadSha256, VerifiedRequest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChecksumAlgorithm {
@@ -40,8 +36,6 @@ impl ChecksumAlgorithm {
         }
     }
 
-    /// The `x-amz-checksum-algorithm` value and the XML name suffix
-    /// (`Checksum<NAME>`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Sha256 => "SHA256",
@@ -76,13 +70,13 @@ pub(crate) fn digest_value(value: &str, size: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Running digests over the decoded body.
 struct Digests {
     expected_length: u64,
     length: u64,
-    sha256: Sha256,
+    sha256: Option<UploadSha256>,
     md5: md5::Context,
     checksum: Option<Running>,
+    checksum_algorithm: Option<ChecksumAlgorithm>,
 }
 
 impl Digests {
@@ -92,7 +86,9 @@ impl Digests {
             return Err(ErrorCode::InvalidRequest);
         }
         self.length = length.ok_or(ErrorCode::InvalidRequest)?;
-        self.sha256.update(bytes);
+        if let Some(sha256) = &mut self.sha256 {
+            sha256.update(bytes)?;
+        }
         self.md5.consume(bytes);
         if let Some(c) = &mut self.checksum {
             c.update(bytes);
@@ -123,13 +119,56 @@ pub struct UploadValidator {
     failed: bool,
 }
 
+type UploadChecksum = (ChecksumAlgorithm, String);
+
 /// A validation receipt, not proof of encryption, durability or archival success.
 #[derive(Clone, Debug)]
 pub struct DecodedUpload {
     length: u64,
     sha256: [u8; 32],
     md5: [u8; 16],
-    checksum: Option<(ChecksumAlgorithm, String)>,
+    checksum: Option<UploadChecksum>,
+}
+
+struct ValidatedUpload {
+    length: u64,
+    sha256: Option<[u8; 32]>,
+    md5: [u8; 16],
+    checksum: Option<UploadChecksum>,
+}
+
+/// A sliced part records SHA-256 per extent and uses only the whole
+/// part's MD5 for its ETag. Compute a whole-body SHA-256 when SigV4
+/// requires one. Chunk signatures and explicit checksums are still
+/// verified, including a SHA-256 checksum in a header or trailer.
+pub struct PartUploadValidator(UploadValidator);
+
+impl PartUploadValidator {
+    pub fn new(headers: &Headers, verified: &VerifiedRequest, policy: &Policy) -> Result<Self> {
+        let mut validator = UploadValidator::new(headers, verified, policy)?;
+        validator.skip_unrequested_sha256();
+        Ok(Self(validator))
+    }
+
+    pub fn decoded_length(&self) -> u64 {
+        self.0.decoded_length()
+    }
+
+    pub fn push_body(&mut self, bytes: &[u8], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
+        self.0.push_body(bytes, sink)
+    }
+
+    pub fn finish(self) -> Result<[u8; 16]> {
+        Ok(self.0.validate()?.md5)
+    }
+
+    pub fn finish_with_sha256(self) -> Result<([u8; 16], Option<String>)> {
+        let validated = self.0.validate()?;
+        let sha256 = validated.checksum.and_then(|(algorithm, value)| {
+            (algorithm == ChecksumAlgorithm::Sha256).then_some(value)
+        });
+        Ok((validated.md5, sha256))
+    }
 }
 
 impl DecodedUpload {
@@ -139,7 +178,6 @@ impl DecodedUpload {
     pub fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
-    /// MD5 of the decoded body: the ETag of an object stored from it.
     pub fn md5(&self) -> &[u8; 16] {
         &self.md5
     }
@@ -148,7 +186,6 @@ impl DecodedUpload {
     }
 }
 
-/// `true` when a `Content-Encoding` value lists the `aws-chunked` coding.
 pub fn is_aws_chunked(content_encoding: &str) -> bool {
     content_encoding
         .split(',')
@@ -219,8 +256,6 @@ impl UploadValidator {
                 Some(algorithm)
             }
         };
-        // The unsigned stream has no chunk signatures: a checksum (trailer
-        // or header) is its only integrity check, so one is required.
         if streaming == Some(Streaming::UnsignedTrailer) && trailer.is_none() && checksum.is_none()
         {
             return Err(ErrorCode::InvalidRequest);
@@ -256,9 +291,12 @@ impl UploadValidator {
             digests: Digests {
                 expected_length,
                 length: 0,
-                sha256: Sha256::new(),
+                sha256: Some(UploadSha256::new()?),
                 md5: md5::Context::new(),
-                checksum: algorithm.map(Running::new),
+                checksum: algorithm
+                    .filter(|a| *a != ChecksumAlgorithm::Sha256)
+                    .map(Running::new),
+                checksum_algorithm: algorithm,
             },
             payload,
             content_md5,
@@ -268,17 +306,25 @@ impl UploadValidator {
         })
     }
 
-    /// The decoded body length the request declared and the limit applied to.
     pub fn decoded_length(&self) -> u64 {
         self.digests.expected_length
     }
 
-    /// `true` when the body is aws-chunked encoded.
     pub fn chunked(&self) -> bool {
         self.decoder.is_some()
     }
 
-    /// Feeds decoded bytes of an identity-framed body.
+    /// Skip the whole-object SHA-256 when the caller stores independent
+    /// extent hashes and the request has no whole-object SHA-256 to check.
+    /// The caller must take the result through `finish_metadata`.
+    pub fn skip_unrequested_sha256(&mut self) {
+        if self.payload.is_none()
+            && self.digests.checksum_algorithm != Some(ChecksumAlgorithm::Sha256)
+        {
+            self.digests.sha256 = None;
+        }
+    }
+
     pub fn push_decoded(&mut self, bytes: &[u8]) -> Result<()> {
         if self.failed || self.decoder.is_some() {
             self.failed = true;
@@ -310,6 +356,21 @@ impl UploadValidator {
     }
 
     pub fn finish(self) -> Result<DecodedUpload> {
+        let validated = self.validate()?;
+        Ok(DecodedUpload {
+            length: validated.length,
+            sha256: validated.sha256.ok_or(ErrorCode::InternalError)?,
+            md5: validated.md5,
+            checksum: validated.checksum,
+        })
+    }
+
+    pub fn finish_metadata(self) -> Result<([u8; 16], Option<UploadChecksum>)> {
+        let output = self.validate()?;
+        Ok((output.md5, output.checksum))
+    }
+
+    fn validate(self) -> Result<ValidatedUpload> {
         if self.failed {
             return Err(ErrorCode::InvalidRequest);
         }
@@ -322,16 +383,16 @@ impl UploadValidator {
         if digests.length != digests.expected_length {
             return Err(ErrorCode::IncompleteBody);
         }
-        let sha256: [u8; 32] = digests.sha256.finalize().into();
+        let sha256 = digests.sha256.map(UploadSha256::finish).transpose()?;
         let md5 = digests.md5.finalize().0;
-        if self
-            .payload
-            .as_ref()
-            .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&sha256)))
-            || self
-                .content_md5
+        if self.payload.as_ref().is_some_and(|p| {
+            sha256
                 .as_ref()
-                .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&md5)))
+                .is_none_or(|hash| !bool::from(p.as_slice().ct_eq(hash)))
+        }) || self
+            .content_md5
+            .as_ref()
+            .is_some_and(|p| !bool::from(p.as_slice().ct_eq(&md5)))
         {
             return Err(ErrorCode::BadDigest);
         }
@@ -341,6 +402,13 @@ impl UploadValidator {
             (None, None) => None,
         };
         let checksum = match (expected, digests.checksum) {
+            (Some((ChecksumAlgorithm::Sha256, expected)), None) => {
+                let actual = sha256.as_ref().ok_or(ErrorCode::InternalError)?;
+                if !bool::from(expected.as_slice().ct_eq(actual)) {
+                    return Err(ErrorCode::BadDigest);
+                }
+                Some((ChecksumAlgorithm::Sha256, STANDARD.encode(actual)))
+            }
             (Some((algorithm, expected)), Some(running)) => {
                 let actual = running.finish();
                 if !bool::from(expected.ct_eq(&actual)) {
@@ -351,7 +419,7 @@ impl UploadValidator {
             (None, _) => None,
             (Some(_), None) => return Err(ErrorCode::InternalError),
         };
-        Ok(DecodedUpload {
+        Ok(ValidatedUpload {
             length: digests.length,
             sha256,
             md5,

@@ -1,18 +1,7 @@
-//! WebDAV URLs and S3 keys.
-//!
-//! `https://<host>/<bucket>/<path>`. The root lists the buckets the app
-//! password holds a grant on. Inside a bucket a path names a key, byte
-//! for byte in UTF-8, with no case folding and no Unicode normalisation.
-//!
-//! A collection is the prefix `<path>/`: it exists when its zero-byte
-//! marker object `<path>/` does, or when any key starts with it. A path
-//! with a trailing slash addresses the collection; one without it
-//! addresses the file of that name if there is one, and otherwise the
-//! collection.
-//!
-//! Keys that WebDAV cannot address are hidden, never changed: an empty
-//! segment (`a//b`), a `.` or `..` segment, and a non-empty object whose
-//! key ends in `/`.
+//! Preserve UTF-8 bytes in `/<bucket>/<path>`. A trailing slash selects
+//! a collection (empty marker or keys under the prefix). Otherwise a
+//! same-named file wins. Hide and never modify keys with empty or dot
+//! segments or nonempty objects whose keys end in a slash.
 
 /// Where a request points.
 #[derive(Clone, Debug, PartialEq, Eq)]

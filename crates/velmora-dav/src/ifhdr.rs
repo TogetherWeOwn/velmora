@@ -1,17 +1,6 @@
-//! The WebDAV `If` header (RFC 4918 §10.4): parsing and evaluation.
-//!
-//! ```text
-//! If = ( 1*No-tag-list | 1*Tagged-list )
-//! Tagged-list = Resource-Tag 1*List
-//! List = "(" 1*Condition ")"
-//! Condition = ["Not"] ( State-token | "[" entity-tag "]" )
-//! ```
-//!
-//! A list is true when all its conditions are; the header is true when
-//! any list is. A state token is true when it names a lock that covers
-//! the list's resource; an entity tag is true when it equals the
-//! resource's current one (strong comparison). Every state token named
-//! outside a `Not` counts as submitted for lock checks.
+//! WebDAV `If` (RFC 4918 §10.4) succeeds when any list matches all its
+//! conditions. Match locks by resource coverage and ETags by strong
+//! comparison. Every token outside `Not` counts as submitted.
 
 /// One condition of a list.
 #[derive(Clone, Debug, PartialEq, Eq)]

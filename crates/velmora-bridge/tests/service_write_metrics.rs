@@ -1,5 +1,3 @@
-//! Request metrics for Worker-answered HEAD and upload errors.
-
 mod service_support;
 
 use std::rc::Rc;
@@ -32,8 +30,6 @@ async fn observed(rig: &Rig, req: Req, method: &str, status: u16, tail: &[&str])
         },
         1,
     );
-    // Assert the entire serialized blob allowlist, not just the stage. The
-    // signed URL, bucket, key, upload ID, and injected SQL text are not blobs.
     let class = match status {
         200 => "2xx",
         404 => "4xx",
@@ -47,7 +43,7 @@ async fn observed(rig: &Rig, req: Req, method: &str, status: u16, tail: &[&str])
 
 #[tokio::test(flavor = "current_thread")]
 async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let request = || {
         signer.sign(
@@ -60,12 +56,12 @@ async fn put_failures_report_auth_lookup_r2_budget_and_commit() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
     *sql.fail_matching.borrow_mut() = Some(("FROM restore_state", 0));
-    observed(&rig, request(), "PUT", 500, &["lookup", "unknown"])
+    observed(&rig, request(), "PUT", 500, &["auth", "unknown"])
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
@@ -105,7 +101,7 @@ async fn a_sliced_put_reports_a_failed_rollback_stamp_separately_from_commit() {
     let mut cfg = config(Vec::new());
     cfg.max_extent_bytes = 4 * 1024;
     cfg.slice_bytes = 2 * 1024;
-    let rig = rig_with(NoNntp, cfg);
+    let rig = rig_with_selected(NoNntp, cfg);
     let (_, signer) = rig.standard(BUCKET).await;
     let req = signer.sign(
         rig.now(),
@@ -115,8 +111,6 @@ async fn a_sliced_put_reports_a_failed_rollback_stamp_separately_from_commit() {
         &[],
         vec![1; 5 * 1024],
     );
-    // Refuse only the stamp counter read; the follow-up restore-state
-    // check still succeeds and the caller gets its ordinary SlowDown.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() =
         Some(("SELECT counter, rolled_back_at IS NOT NULL", 0));
     observed(&rig, req, "PUT", 503, &["stamp", "le_1gib"])
@@ -127,10 +121,18 @@ async fn a_sliced_put_reports_a_failed_rollback_stamp_separately_from_commit() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn head_failures_stay_bodyless_and_report_stage_and_size() {
-    let rig = rig();
-    let (_, signer) = rig.standard(BUCKET).await;
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, KEY, b"payload").await.expect(200);
-    let request = || {
+    let cold = rig
+        .key(
+            "AKIDTESTCOLDKEY00001",
+            "secret-cold-key-secret-cold-key01",
+            KeyStatus::Active,
+        )
+        .await;
+    rig.grant(&cold.akid, &bucket, Perm::Rw).await;
+    let head = |signer: &Signer| {
         signer.sign(
             rig.now(),
             Method::Head,
@@ -141,26 +143,39 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    *sql.fail_matching.borrow_mut() = Some(("FROM access_keys WHERE access_key_id", 0));
-    assert!(observed(&rig, request(), "HEAD", 500, &["auth", "unknown"])
-        .await
-        .body
-        .is_empty());
-    *sql.fail_matching.borrow_mut() = Some(("FROM objects o JOIN generations g", 0));
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     assert!(
-        observed(&rig, request(), "HEAD", 500, &["lookup", "unknown"])
+        observed(&rig, head(&signer), "HEAD", 500, &["auth", "unknown"])
+            .await
+            .body
+            .is_empty()
+    );
+    *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN bucket_versioning v", 0));
+    assert!(
+        observed(&rig, head(&cold), "HEAD", 500, &["lookup", "unknown"])
             .await
             .body
             .is_empty()
     );
     sql.fail_matching.borrow_mut().take();
-    sql.with_conn(|conn| {
-        conn.execute(
+    sql.inner
+        .fixture_exec("UPDATE generations SET size = -1", &[])
+        .await
+        .unwrap();
+    assert!(
+        observed(&rig, head(&signer), "HEAD", 500, &["lookup", "unknown"])
+            .await
+            .body
+            .is_empty()
+    );
+    let request = || head(&signer);
+    sql.inner
+        .fixture_exec(
             "UPDATE generations SET size = ?1, content_json = 'null'",
-            [1_i64 << 31],
+            &[velmora_bridge::SqlValue::Int(1_i64 << 31)],
         )
-    })
-    .unwrap();
+        .await
+        .unwrap();
     let failed = observed(&rig, request(), "HEAD", 500, &["other", "gt_1gib"]).await;
     assert!(failed.body.is_empty());
     assert!(failed.header("content-type").is_none());
@@ -168,7 +183,7 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let target = path(BUCKET, KEY);
     let created = rig

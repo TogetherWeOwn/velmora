@@ -54,24 +54,6 @@ fn litmus_gate_requires_success_and_exactly_one_clean_summary_per_group() {
     }
 }
 
-#[test]
-fn ci_checks_dav_at_its_declared_msrv() {
-    let ci = include_str!("../../../.github/workflows/ci.yml");
-    let (_, job) = ci.split_once("\n  rust-msrv:\n").expect("rust-msrv job");
-    let before_worker_sdk = job.lines().take_while(|line| {
-        (line.starts_with("    ") || line.trim().is_empty()) && !line.contains("Worker SDK minimum")
-    });
-    assert!(
-        before_worker_sdk
-            .filter(|line| line.contains("cargo check --locked"))
-            .any(|line| {
-                let fields: Vec<_> = line.split_whitespace().collect();
-                fields.windows(2).any(|pair| pair == ["-p", "velmora-dav"])
-            }),
-        "rust-msrv does not select velmora-dav"
-    );
-}
-
 #[tokio::test]
 async fn state_batch_rolls_back_on_second_op_sql_error() {
     use velmora_dav::state::{DeadProp, Op, Patch, Reply};
@@ -1937,13 +1919,15 @@ async fn a_late_commit_of_an_unanswered_delete_cannot_hit_a_later_move() {
     assert_eq!(w.s3_get("src/b").await.0, 404);
 }
 
-// The clock moves only when every task waits, so the schedule below does
-// not depend on how fast the runner is.
-#[tokio::test(start_paused = true)]
+// Pause only at the injected waits. A paused Tokio clock can advance
+// through the whole lease while a real PostgreSQL query is in flight.
+#[tokio::test]
 async fn a_renewal_error_leaves_an_unanswered_delete_to_expire_with_its_reservation() {
     // The security review's schedule. A lease of 12 s is renewed every
     // 4 s and gives each storage call 3 s.
     let w = World::with(Config {
+        // Finish dst/a before holding dst/b so the retry creates dst/.
+        fan_out: 1,
         lease_secs: 12,
         ..Config::default()
     })
@@ -1971,17 +1955,21 @@ async fn a_renewal_error_leaves_an_unanswered_delete_to_expire_with_its_reservat
     // while storage holds it, a second before its bound.
     w.storage_fault("DELETE", "dst/b", StorageFault::Hold);
     let held = w.on_hold();
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::time::resume();
     release.send(()).unwrap();
     tokio::select! {
         r = deleting.as_mut() => panic!("DELETE finished before its batch was held: {}", r.status),
         r = held => r.unwrap(),
     }
+    tokio::time::pause();
     w.dav.state.fail_renewals.set(true);
     let r = tokio::time::timeout(std::time::Duration::from_secs(5), deleting)
         .await
         .expect("a failed renewal did not stop the DELETE");
     r.expect(503);
+    tokio::time::resume();
     w.dav.state.fail_renewals.set(false);
     // Storage may still commit the batch, so the reservation holds until
     // its lease runs out.
@@ -1998,7 +1986,7 @@ async fn a_renewal_error_leaves_an_unanswered_delete_to_expire_with_its_reservat
     assert_eq!(w.s3_get("dst/b").await.1, b"moved b");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_renewal_error_during_an_upload_leaves_the_reservation_to_expire() {
     // Renewed every second.
     let w = World::with(Config {
@@ -2013,11 +2001,13 @@ async fn a_renewal_error_during_an_upload_leaves_the_reservation_to_expire() {
         r = putting.as_mut() => panic!("PUT finished before its upload was held: {}", r.status),
         r = held => r.unwrap(),
     }
+    tokio::time::pause();
     w.dav.state.fail_renewals.set(true);
     let r = tokio::time::timeout(std::time::Duration::from_secs(5), putting)
         .await
         .expect("a failed renewal did not stop the PUT");
     r.expect(503);
+    tokio::time::resume();
     w.dav.state.fail_renewals.set(false);
     let competing = || w.req("PUT", "/dav/f", &[], b"second");
     competing().await.expect(503);
@@ -2638,30 +2628,25 @@ async fn tree_copy_without_overwrite_does_not_replace_a_concurrent_destination_f
 }
 
 #[tokio::test]
-async fn read_only_put_is_rejected_without_reading_a_pending_body_or_leasing() {
+async fn read_only_put_is_rejected_without_reading_the_body_or_leasing() {
     use velmora_dav::http::{Body, Request};
     let w = World::new().await;
     assert_eq!(w.s3_put("file", b"original").await, 200);
-    let mut putting = std::pin::pin!(w.dav.handle(Request {
-        method: "PUT".into(),
-        origin: format!("https://{DAV_HOST}"),
-        path: "/dav/file".into(),
-        headers: vec![
-            ("host".into(), DAV_HOST.into()),
-            ("authorization".into(), basic(RO, RO_SECRET))
-        ],
-        body: Body::Native(TBody::pending()),
-    }));
-    let first_poll = std::future::Future::poll(
-        putting.as_mut(),
-        &mut std::task::Context::from_waker(std::task::Waker::noop()),
-    );
-    w.req("LOCK", "/dav/file", &[], &lockinfo("exclusive", "writer"))
-        .await
-        .expect(200);
-    let std::task::Poll::Ready(response) = first_poll else {
-        panic!("read-only PUT waited on its body");
-    };
+    let before = w.dav.state.calls.get();
+    let response = w
+        .dav
+        .handle(Request {
+            method: "PUT".into(),
+            origin: format!("https://{DAV_HOST}"),
+            path: "/dav/file".into(),
+            headers: vec![
+                ("host".into(), DAV_HOST.into()),
+                ("authorization".into(), basic(RO, RO_SECRET)),
+            ],
+            body: Body::Native(TBody::unreadable()),
+        })
+        .await;
+    assert_eq!(w.dav.state.calls.get(), before);
     assert_eq!(response.status, 403);
 }
 

@@ -1,36 +1,20 @@
-//! `SqlCatalog` for buckets, access keys, grants, objects and listing,
-//! over SQLite with the D1 schema.
-//!
-//! Every statement goes through [`Probe`], which refuses more than 100
-//! bound parameters (the D1 limit), counts queries, and can make a batch
-//! lose its guard after all of its statements ran.
-
 use std::cell::{Cell, RefCell};
 
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::{PublishUnrecorded, RusqliteSql};
+use velmora_bridge::testkit::{PublishUnrecorded, TestSql};
 use velmora_bridge::*;
 
-/// 2025-11-13T00:00:00.123Z.
 const T0: UnixMs = UnixMs(1_762_992_000_123);
 const DAY_MS: i64 = 86_400_000;
 
-// ---------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------
-
 struct Probe {
-    db: RusqliteSql,
-    /// When set, every batch ends with a failing `tx_guard` insert.
+    db: TestSql,
     lose_guard: Cell<bool>,
     queries: Cell<u32>,
     execs: Cell<u32>,
     batches: Cell<u32>,
-    /// Statements of the most recent batch, in order.
     last_batch: RefCell<Vec<&'static str>>,
-    /// Every statement run on its own, in order.
     ran: RefCell<Vec<String>>,
-    /// Every query, in order.
     asked: RefCell<Vec<String>>,
 }
 
@@ -43,10 +27,12 @@ fn check_params(params: &[SqlValue]) {
 }
 
 impl Sql for Probe {
+    fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         check_params(params);
         self.queries.set(self.queries.get() + 1);
-        // A write that returns its rows is a statement that ran.
         if sql.starts_with("UPDATE ") {
             self.ran.borrow_mut().push(sql.to_owned());
         }
@@ -65,6 +51,7 @@ impl Sql for Probe {
         *self.last_batch.borrow_mut() = stmts.iter().map(|(sql, _)| *sql).collect();
         if self.lose_guard.get() {
             stmts.push(("INSERT INTO tx_guard(ok) VALUES (0)", vec![]));
+            return self.db.fixture_batch(stmts).await;
         }
         self.db.batch(stmts).await
     }
@@ -79,7 +66,7 @@ impl Fx {
     fn new() -> Fx {
         Fx {
             cat: SqlCatalog::new(Probe {
-                db: RusqliteSql::with_schema().unwrap(),
+                db: TestSql::with_schema().unwrap(),
                 lose_guard: Cell::new(false),
                 queries: Cell::new(0),
                 execs: Cell::new(0),
@@ -115,7 +102,6 @@ impl Fx {
         b
     }
 
-    /// A well-formed single-PUT commit of `extents` extents.
     fn commit(&self, bucket: &BucketId, key: &str, extents: u32, now: UnixMs) -> CommitGeneration {
         let seed = self.seed();
         let id = GenerationId::mint(now, [seed; 8]);
@@ -175,30 +161,37 @@ impl Fx {
     }
 
     fn int(&self, sql: &str) -> i64 {
-        self.cat
-            .sql
-            .db
-            .with_conn(|c| c.query_row(sql, [], |r| r.get(0)).unwrap())
+        let rows = self.cat.sql.db.fixture_query_now(sql, &[]).unwrap();
+        let [SqlValue::Int(n)] = rows[0].as_slice() else {
+            panic!("expected an integer")
+        };
+        *n
     }
 
     fn strings(&self, sql: &str) -> Vec<String> {
-        self.cat.sql.db.with_conn(|c| {
-            let mut stmt = c.prepare(sql).unwrap();
-            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
-            rows.map(|r| r.unwrap()).collect()
-        })
+        self.cat
+            .sql
+            .db
+            .fixture_query_now(sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let [SqlValue::Text(text)] = row.as_slice() else {
+                    panic!("expected text")
+                };
+                text.clone()
+            })
+            .collect()
     }
 
-    /// `(batch, exec)` calls since the last reading.
     fn writes(&self) -> (u32, u32) {
         (self.cat.sql.batches.take(), self.cat.sql.execs.take())
     }
 
     fn run(&self, sql: &str) {
-        self.cat.sql.db.apply(sql).unwrap();
+        self.cat.sql.db.fixture_script(sql).unwrap();
     }
 
-    /// Row counts of every table a publication or deletion writes.
     fn footprint(&self) -> [i64; 5] {
         ["generations", "extents", "outbox", "objects", "gc"]
             .map(|t| self.int(&format!("SELECT COUNT(*) FROM {t}")))
@@ -215,8 +208,6 @@ fn query(prefix: &str, delimiter: Option<&str>, max_keys: u32) -> ListQuery {
     }
 }
 
-/// Pages a listing to the end. Returns the keys, the common prefixes and
-/// the size of each page, checking the page invariants on the way.
 async fn page_all(
     fx: &Fx,
     bucket: &BucketId,
@@ -240,6 +231,85 @@ async fn page_all(
         }
     }
     panic!("listing did not terminate");
+}
+
+#[tokio::test]
+async fn listing_normalizes_nul_bounds_and_pages_multibyte_prefixes() {
+    let fx = Fx::new();
+    let b = fx.bucket("alpha").await;
+    for key in [
+        "foo",
+        "foo0",
+        "foo/bar",
+        "葉🙂/a",
+        "葉🙂/b/x",
+        "葉🙂/b/y",
+        "葉🙂/c",
+        "葉/other",
+    ] {
+        fx.put(&b.id, key, T0).await;
+    }
+    let page = fx
+        .cat
+        .list(&b.id, &query("foo\0bar", Some("/"), 1))
+        .await
+        .unwrap();
+    assert!(page.entries.is_empty() && page.common_prefixes.is_empty() && page.next.is_none());
+
+    let mut q = query("foo", Some("\0"), 1);
+    q.after = Some("foo\0bar".into());
+    let (keys, prefixes, _) = page_all(&fx, &b.id, q).await;
+    assert_eq!(keys, ["foo/bar", "foo0"]);
+    assert!(prefixes.is_empty());
+
+    let (keys, prefixes, pages) = page_all(&fx, &b.id, query("葉🙂/", Some("/"), 1)).await;
+    assert_eq!(keys, ["葉🙂/a", "葉🙂/c"]);
+    assert_eq!(prefixes, ["葉🙂/b/"]);
+    assert_eq!(pages, [1, 1, 1]);
+
+    for key in ["葉🙂/m§a", "葉🙂/m§b", "葉🙂/n§a", "葉🙂/n§b", "葉🙂/o"] {
+        fx.put(&b.id, key, T0).await;
+    }
+    let mut grouped = query("葉🙂/", Some("§"), 1);
+    grouped.after = Some("葉🙂/m".into());
+    let first = fx.cat.list_heads(&b.id, &grouped).await.unwrap();
+    assert_eq!(first[0].key, "葉🙂/m§a");
+    grouped.after = Some(first[0].key.clone());
+    grouped.skip_prefix = Some("葉🙂/m§".into());
+    let second = fx.cat.list_heads(&b.id, &grouped).await.unwrap();
+    assert_eq!(second[0].key, "葉🙂/n§a");
+}
+
+#[tokio::test]
+async fn list_heads_uses_each_bound_shape_with_and_without_a_delimiter() {
+    let fx = Fx::new();
+    let b = fx.bucket("alpha").await;
+    for prefix in ["p", "\u{10ffff}"] {
+        let first = format!("{prefix}a");
+        let next = format!("{prefix}b/one");
+        fx.put(&b.id, &first, T0).await;
+        fx.put(&b.id, &next, T0).await;
+        for delimiter in [None, Some("/")] {
+            let mut q = query(prefix, delimiter, 2);
+            let unbounded = fx.cat.list_heads(&b.id, &q).await.unwrap();
+            assert_eq!(
+                unbounded
+                    .iter()
+                    .map(|row| row.key.as_str())
+                    .collect::<Vec<_>>(),
+                [first.as_str(), next.as_str()]
+            );
+            q.after = Some(first.clone());
+            let exclusive = fx.cat.list_heads(&b.id, &q).await.unwrap();
+            assert_eq!(
+                exclusive
+                    .iter()
+                    .map(|row| row.key.as_str())
+                    .collect::<Vec<_>>(),
+                [next.as_str()]
+            );
+        }
+    }
 }
 
 /// What S3 says a complete listing holds: keys under the prefix in byte
@@ -266,10 +336,6 @@ fn model(all: &[&str], prefix: &str, delimiter: Option<&str>) -> (Vec<String>, V
     }
     (keys, prefixes)
 }
-
-// ---------------------------------------------------------------------------
-// Publication
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn commit_publishes_generation_extents_and_outbox() {
@@ -320,7 +386,6 @@ async fn commit_guard_failure_makes_nothing_visible() {
     let page = fx.cat.list(&b.id, &query("", None, 1000)).await.unwrap();
     assert_eq!(page, ListPage::default());
 
-    // The same commit succeeds afterwards: the failure left no residue.
     fx.cat.publish(&c).await.unwrap();
     assert_eq!(fx.footprint(), [1, 2, 2, 1, 0]);
 }
@@ -332,13 +397,11 @@ async fn failed_overwrite_keeps_the_old_generation_live() {
     let v1 = fx.put(&b.id, "k", T0).await;
     let before = fx.footprint();
 
-    // Guard lost after every statement ran.
     let v2 = fx.commit(&b.id, "k", 1, T0.plus_ms(10));
     fx.cat.sql.lose_guard.set(true);
     assert_eq!(fx.cat.publish(&v2).await.unwrap(), Guard::Lost);
     fx.cat.sql.lose_guard.set(false);
 
-    // A statement in the middle fails (extent id already taken).
     let mut v3 = fx.commit(&b.id, "k", 2, T0.plus_ms(20));
     v3.extents[1].id = v1.extents[0].id.clone();
     assert!(matches!(
@@ -346,7 +409,6 @@ async fn failed_overwrite_keeps_the_old_generation_live() {
         Err(BridgeError::Sql(_))
     ));
 
-    // A failed delete is all-or-nothing too.
     fx.cat.sql.lose_guard.set(true);
     assert!(!fx.cat.delete_now(&b.id, "k", T0.plus_ms(30)).await.unwrap());
     fx.cat.sql.lose_guard.set(false);
@@ -358,32 +420,31 @@ async fn failed_overwrite_keeps_the_old_generation_live() {
     assert_eq!(fx.strings("SELECT stage FROM outbox"), ["post"]);
 }
 
-/// The pointer move is the last statement of a publication and the
-/// pointer removal the last of a deletion. Failing exactly there proves
-/// everything before it was in the same transaction.
+fn pointer_move(fx: &Fx) -> Option<&'static str> {
+    fx.cat
+        .sql
+        .last_batch
+        .borrow()
+        .iter()
+        .rev()
+        .find(|s| !s.starts_with("UPDATE generations SET versioned"))
+        .cloned()
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
 
-    // One batch and nothing else per successful write.
     fx.writes();
     let v1 = fx.commit(&b.id, "k", 2, T0);
     fx.cat.publish_sent(&v1).await.unwrap();
     assert_eq!(fx.writes(), (1, 0), "first commit");
-    // The rows are marked as sent in that batch: the caller sends the
-    // jobs, and the dispatcher leaves the rows alone meanwhile.
     assert_eq!(
         fx.int("SELECT COUNT(*) FROM outbox WHERE sent_at = next_at AND sent_at = updated_at"),
         2
     );
-    assert!(fx
-        .cat
-        .sql
-        .last_batch
-        .borrow()
-        .last()
-        .is_some_and(|s| s.starts_with("INSERT INTO objects")));
+    assert!(pointer_move(&fx).is_some_and(|s| s.starts_with("INSERT INTO objects")));
     fx.cat
         .publish_sent(&fx.commit(&b.id, "k", 1, T0.plus_ms(1)))
         .await
@@ -391,19 +452,13 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     assert_eq!(fx.writes(), (1, 0), "overwrite");
     fx.cat.delete_now(&b.id, "k", T0.plus_ms(2)).await.unwrap();
     assert_eq!(fx.writes(), (1, 0), "delete");
-    assert!(fx
-        .cat
-        .sql
-        .last_batch
-        .borrow()
-        .last()
-        .is_some_and(|s| s.starts_with("DELETE FROM objects")));
+    assert!(pointer_move(&fx).is_some_and(|s| s.starts_with("DELETE FROM objects")));
 
     let live = fx.put(&b.id, "live", T0.plus_ms(3)).await;
     let before = fx.footprint();
     let rows = |fx: &Fx| {
         fx.strings(
-            "SELECT 'g:' || id || ':' || state || ':' || COALESCE(retired_at, '') FROM generations \
+            "SELECT 'g:' || id || ':' || state || ':' || COALESCE(CAST(retired_at AS TEXT), '') FROM generations \
              UNION ALL SELECT 'x:' || id || ':' || generation_id FROM extents \
              UNION ALL SELECT 'o:' || extent_id || ':' || stage || ':' || updated_at FROM outbox \
              UNION ALL SELECT 'p:' || key || ':' || generation_id FROM objects \
@@ -412,13 +467,16 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     };
     let snapshot = rows(&fx);
 
-    fx.run(
+    fx.run(fx.cat.sql.db.fixture(
         "CREATE TRIGGER fail_ins BEFORE INSERT ON objects BEGIN SELECT RAISE(ABORT, 'x'); END;
          CREATE TRIGGER fail_upd BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT, 'x'); END;
          CREATE TRIGGER fail_del BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT, 'x'); END;",
-    );
+        "CREATE FUNCTION fail_pointer() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'fixture pointer refused' USING ERRCODE = 'VL001'; END $$; \
+         CREATE TRIGGER fail_pointer BEFORE INSERT OR UPDATE OR DELETE ON objects \
+         FOR EACH ROW EXECUTE FUNCTION fail_pointer();",
+    ));
     fx.writes();
-    // New key: the pointer insert fails.
     let fresh = fx.commit(&b.id, "fresh", 2, T0.plus_ms(10));
     let err = fx.cat.publish(&fresh).await.unwrap_err();
     assert!(matches!(err, BridgeError::Sql(_)), "{err:?}");
@@ -428,8 +486,6 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
         (before, snapshot.clone()),
         "insert"
     );
-    // Overwrite: the pointer update fails after the old generation was
-    // retired, its outbox cancelled and its GC rows written.
     let over = fx.commit(&b.id, "live", 1, T0.plus_ms(11));
     let err = fx.cat.publish(&over).await.unwrap_err();
     assert!(matches!(err, BridgeError::Sql(_)), "{err:?}");
@@ -439,7 +495,6 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
         (before, snapshot.clone()),
         "update"
     );
-    // Delete: the pointer removal fails.
     let err = fx
         .cat
         .delete_now(&b.id, "live", T0.plus_ms(12))
@@ -453,8 +508,10 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
     assert_eq!((generation, extents), (live.generation, live.extents));
     assert!(fx.cat.live_object(&b.id, "fresh").await.unwrap().is_none());
 
-    // With the triggers gone the same writes go through.
-    fx.run("DROP TRIGGER fail_ins; DROP TRIGGER fail_upd; DROP TRIGGER fail_del;");
+    fx.run(fx.cat.sql.db.fixture(
+        "DROP TRIGGER fail_ins; DROP TRIGGER fail_upd; DROP TRIGGER fail_del;",
+        "DROP TRIGGER fail_pointer ON objects; DROP FUNCTION fail_pointer();",
+    ));
     fx.cat.publish(&fresh).await.unwrap();
     fx.cat.publish(&over).await.unwrap();
     fx.cat
@@ -463,10 +520,11 @@ async fn failure_on_the_last_statement_rolls_back_the_whole_batch() {
         .unwrap();
 }
 
-/// The periodic revival reads its window of the outbox by rowid. Through
-/// the stage index it would visit every cancelled row on every pass.
 #[tokio::test(flavor = "current_thread")]
 async fn revival_reads_only_its_window_of_the_outbox() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     fx.put(&b.id, "k", T0).await;
@@ -477,7 +535,7 @@ async fn revival_reads_only_its_window_of_the_outbox() {
         .filter(|s| s.starts_with("UPDATE outbox SET stage"))
         .collect();
     assert_eq!(revive.len(), 1, "{ran:?}");
-    let plan = fx.cat.sql.db.with_conn(|c| {
+    let plan = fx.cat.sql.db.sqlite().with_conn(|c| {
         let mut stmt = c
             .prepare(&format!("EXPLAIN QUERY PLAN {}", revive[0]))
             .unwrap();
@@ -498,10 +556,11 @@ async fn revival_reads_only_its_window_of_the_outbox() {
     );
 }
 
-/// Retiring a generation must not read the whole outbox: the cancel is
-/// driven from the live pointer through indexed lookups.
 #[tokio::test(flavor = "current_thread")]
 async fn outbox_cancel_does_not_scan_the_outbox() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     fx.put(&b.id, "k", T0).await;
@@ -513,7 +572,7 @@ async fn outbox_cancel_does_not_scan_the_outbox() {
 
     // Unbound parameters plan the same way as bound ones.
     let explain = |sql: &str| {
-        fx.cat.sql.db.with_conn(|c| {
+        fx.cat.sql.db.sqlite().with_conn(|c| {
             let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let mut rows = stmt.raw_query();
             let mut lines = vec![];
@@ -528,26 +587,33 @@ async fn outbox_cancel_does_not_scan_the_outbox() {
             .iter()
             .filter(|s| s.starts_with("UPDATE outbox"))
             .collect();
-        assert_eq!(cancel.len(), 1);
-        let plan = explain(cancel[0]);
-        assert!(plan.contains("SEARCH outbox USING"), "{plan}");
+        assert!((1..=2).contains(&cancel.len()), "{cancel:?}");
+        for sql in &cancel {
+            let plan = explain(sql);
+            assert!(plan.contains("SEARCH outbox USING"), "{plan}");
+            assert!(plan.contains("SEARCH ge USING"), "{plan}");
+        }
+        let plan = explain(cancel.last().unwrap());
         assert!(plan.contains("SEARCH o USING PRIMARY KEY"), "{plan}");
-        assert!(plan.contains("SEARCH ge USING"), "{plan}");
-        // No statement of a retirement reads a whole table.
         for sql in batch.iter() {
             let plan = explain(sql);
             let scans: Vec<_> = plan
                 .lines()
-                // `a` is the constant action list and `x` the retiring
-                // extents, themselves found through the live pointer.
                 // `SCAN objects` is the foreign-key recheck SQLite
                 // compiles into an insert of a parent row once the
                 // table has an insert trigger; it runs only while the
                 // statement has an open violation, which an insert of a
-                // generation never has (`usage` tests count its steps).
+                // generation never has.
                 .filter(|l| {
                     l.starts_with("SCAN")
-                        && !["SCAN CONSTANT ROW", "SCAN a", "SCAN x", "SCAN objects"].contains(l)
+                        && ![
+                            "SCAN CONSTANT ROW",
+                            "SCAN a",
+                            "SCAN r",
+                            "SCAN x",
+                            "SCAN objects",
+                        ]
+                        .contains(l)
                 })
                 .collect();
             assert!(scans.is_empty(), "{sql}\n{plan}");
@@ -576,7 +642,6 @@ async fn overwrite_supersedes_old_generation_and_adds_gc_rows() {
         )),
         [format!("superseded:{}", t1.0)]
     );
-    // Three GC rows per old extent: blobs now, key shred a day later.
     let mut expected = vec![];
     for e in &v1.extents {
         expected.push(format!("{}:delete_cache:{}", e.id, t1.0));
@@ -591,7 +656,6 @@ async fn overwrite_supersedes_old_generation_and_adds_gc_rows() {
         ),
         expected
     );
-    // The old posting obligations are cancelled; nothing else is touched.
     assert_eq!(
         fx.strings(&format!(
             "SELECT DISTINCT stage || ':' || updated_at FROM outbox WHERE generation_id = '{}'",
@@ -692,7 +756,6 @@ async fn commit_rejects_input_that_is_not_one_live_generation() {
     }
     assert_eq!(fx.footprint(), [0, 0, 0, 0, 0]);
 
-    // A commit into a bucket that does not exist writes nothing either.
     let ghost = fx.commit(&BucketId::new("b_missing"), "k", 1, T0);
     assert!(fx.cat.publish(&ghost).await.is_err());
     assert_eq!(fx.footprint(), [0, 0, 0, 0, 0]);
@@ -703,7 +766,6 @@ async fn commit_binds_fresh_extents_to_the_generation_as_committed() {
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     let want = fx.commit(&b.id, "k", 2, T0);
-    // Extents straight from sealing: not yet bound to a generation.
     let mut fresh = want.clone();
     for e in &mut fresh.extents {
         e.generation_id = None;
@@ -714,10 +776,6 @@ async fn commit_binds_fresh_extents_to_the_generation_as_committed() {
     assert_eq!(extents, want.extents);
 }
 
-// ---------------------------------------------------------------------------
-// Deletion
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
     let fx = Fx::new();
@@ -725,7 +783,6 @@ async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
     let v1 = fx.put(&b.id, "k", T0).await;
     let keep = fx.put(&b.id, "keep", T0).await;
 
-    // Deleting a key that does not exist changes nothing.
     let before = fx.footprint();
     fx.cat.delete_now(&b.id, "nope", T0).await.unwrap();
     assert_eq!(fx.footprint(), before);
@@ -755,7 +812,6 @@ async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
         fx.strings(&format!("SELECT stage FROM outbox WHERE extent_id = '{x}'")),
         ["cancelled"]
     );
-    // The extent row and its wrapped key survive until the shred is due.
     assert_eq!(
         fx.int(&format!(
             "SELECT COUNT(*) FROM extents WHERE id = '{x}' AND wrapped_file_key IS NOT NULL"
@@ -763,7 +819,6 @@ async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
         1
     );
 
-    // A second delete is a no-op: no second set of GC rows.
     fx.cat.delete_now(&b.id, "k", t1.plus_ms(1)).await.unwrap();
     assert_eq!(fx.int("SELECT COUNT(*) FROM gc"), 3);
 
@@ -775,7 +830,6 @@ async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
         "only the deleted key lost its pointer"
     );
 
-    // The key can be written again.
     let v2 = fx.put(&b.id, "k", t1.plus_ms(2)).await;
     assert_eq!(
         fx.cat.live_object(&b.id, "k").await.unwrap().unwrap().0,
@@ -788,7 +842,6 @@ async fn delete_retires_generation_cancels_outbox_and_adds_gc_rows() {
     );
 }
 
-/// A copy of `source` under `key`, as the service builds it.
 fn copy_of(fx: &Fx, source: &GenerationRow, key: &str, now: UnixMs) -> CopyGeneration {
     CopyGeneration {
         generation: GenerationRow {
@@ -803,7 +856,6 @@ fn copy_of(fx: &Fx, source: &GenerationRow, key: &str, now: UnixMs) -> CopyGener
     }
 }
 
-/// The copy is refused and writes nothing.
 async fn refused(fx: &Fx, c: CopyGeneration) {
     let before = fx.footprint();
     let references = fx.int("SELECT COUNT(*) FROM generation_extents");
@@ -831,7 +883,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
         Guard::Applied(())
     );
     let after = fx.footprint();
-    // One generation and one pointer; no extent, outbox or gc row.
     assert_eq!(
         after,
         [
@@ -846,7 +897,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
     assert_eq!(generation, copy.generation);
     assert_eq!(extents, src.extents);
 
-    // Every way the source can differ from what the copy was planned on.
     let mut wrong_key = copy_of(&fx, &src.generation, "x", t1);
     wrong_key.source_key = "dst".into();
     refused(&fx, wrong_key).await;
@@ -863,7 +913,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
     wrong_bucket.generation.bucket_id = other.id.clone();
     refused(&fx, wrong_bucket).await;
 
-    // A source that was overwritten or deleted since it was read.
     let stale = copy_of(&fx, &src.generation, "late", t1);
     fx.cat.delete_now(&b.id, "src", t1).await.unwrap();
     refused(&fx, stale).await;
@@ -873,7 +922,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
         "dst holds the extents"
     );
 
-    // The copy itself can be copied; a generation cannot copy itself.
     let mut own = copy_of(&fx, &copy.generation, "x", t1);
     own.generation.id = copy.generation.id.clone();
     assert!(fx.cat.publish_copy(&own).await.is_err());
@@ -883,8 +931,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
         Guard::Applied(())
     );
 
-    // A copy onto a key whose live generation it does not sort after: a
-    // replay would put that generation back over the copy.
     let newer = fx.commit(&b.id, "newer", 1, t1.plus_ms(60_000));
     fx.cat.publish(&newer).await.unwrap();
     refused(&fx, copy_of(&fx, &copy.generation, "newer", t1)).await;
@@ -899,8 +945,6 @@ async fn copy_references_the_extents_of_a_live_source_only() {
         Guard::Applied(())
     );
 
-    // A source that has fewer references than its row claims: the copy
-    // would read short, so it is not made.
     let whole = fx.commit(&b.id, "whole", 3, t1);
     fx.cat.publish(&whole).await.unwrap();
     fx.run(&format!(
@@ -920,7 +964,6 @@ async fn shared_extents_leave_service_with_their_last_reference() {
     fx.cat.publish_copy(&copy).await.unwrap();
     let ids: Vec<String> = src.extents.iter().map(|x| x.id.to_string()).collect();
 
-    // Overwrite the source: its extents stay, the job still sees them live.
     let t1 = T0.plus_ms(5_000);
     fx.put(&b.id, "src", t1).await;
     assert_eq!(fx.int("SELECT COUNT(*) FROM gc"), 0);
@@ -935,7 +978,6 @@ async fn shared_extents_leave_service_with_their_last_reference() {
         .unwrap()
         .unwrap();
     assert_eq!(job.generation_state, GenerationState::Live);
-    // A collection row for a referenced extent is refused when it runs.
     fx.run(&format!(
         "INSERT INTO gc(extent_id, action, due_at) VALUES ('{}', 'delete_safety', 0)",
         ids[0]
@@ -948,7 +990,6 @@ async fn shared_extents_leave_service_with_their_last_reference() {
     );
     fx.run("DELETE FROM gc");
 
-    // Overwrite the copy: nothing references the extents any more.
     let t2 = t1.plus_ms(5_000);
     fx.put(&b.id, "dst", t2).await;
     assert_eq!(
@@ -1008,10 +1049,6 @@ async fn same_key_in_two_buckets_is_independent() {
     assert_eq!(keys, ["k"]);
 }
 
-// ---------------------------------------------------------------------------
-// Listing
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn list_prefix_max_keys_and_continuation() {
     let fx = Fx::new();
@@ -1054,12 +1091,10 @@ async fn list_prefix_max_keys_and_continuation() {
         }
     }
 
-    // Exactly max-keys remaining: complete, not truncated.
     let page = fx.cat.list(&b.id, &query("a/", None, 3)).await.unwrap();
     assert_eq!(page.entries.len(), 3);
     assert_eq!(page.next, None);
 
-    // start-after is exclusive, and may name a key that does not exist.
     let mut q = query("a", None, 1000);
     q.after = Some("a/2".into());
     let (keys, _, _) = page_all(&fx, &b.id, q).await;
@@ -1097,17 +1132,12 @@ async fn list_delimiter_pages_each_common_prefix_once() {
     assert_eq!(two.common_prefixes, ["b/"]);
     assert_eq!(two.next, None);
 
-    // A last-key-only token (no skip state) is what repeats `a/`; the
-    // cursor this catalogue returns never does.
     let (keys, prefixes, sizes) = page_all(&fx, &b.id, query("", Some("/"), 1)).await;
     assert!(keys.is_empty());
     assert_eq!(prefixes, ["a/", "b/"]);
     assert_eq!(sizes, [1, 1]);
 }
 
-/// A caller that folds delimiters itself asks for plain rows and passes
-/// the common prefix it already emitted: the scan seeks past that prefix
-/// in the query instead of returning its rows.
 #[tokio::test(flavor = "current_thread")]
 async fn list_skip_prefix_seeks_past_the_prefix_without_scanning_it() {
     let fx = Fx::new();
@@ -1146,8 +1176,6 @@ async fn list_skip_prefix_seeks_past_the_prefix_without_scanning_it() {
         .await
         .unwrap();
     assert_eq!(keys(page), ["a0", "b/1"]);
-    // Both bounds hold: `after` beyond the skipped prefix still applies,
-    // and so does the listing prefix.
     let page = fx
         .cat
         .list(&b.id, &rows(Some("a0"), "a/", "", 1000))
@@ -1166,7 +1194,6 @@ async fn list_skip_prefix_seeks_past_the_prefix_without_scanning_it() {
         .await
         .unwrap();
     assert_eq!(keys(page), ["b/1"]);
-    // Nothing sorts after a prefix with no successor.
     let page = fx
         .cat
         .list(&b.id, &rows(None, "\u{10FFFF}", "", 1000))
@@ -1229,12 +1256,9 @@ async fn list_delimiter_matches_model_at_every_page_size() {
         }
     }
 
-    // An empty delimiter means no delimiter.
     let (keys, prefixes, _) = page_all(&fx, &b.id, query("a/", Some(""), 2)).await;
     assert_eq!((keys, prefixes), model(&all, "a/", None));
 
-    // A common prefix at or before start-after is not reported, at any
-    // page size, and the keys under it are not listed either.
     for after in ["a/", "a/1", "a/b/1", "a/zzz"] {
         for max_keys in [1, 2, 1000] {
             let mut q = query("", Some("/"), max_keys);
@@ -1245,12 +1269,10 @@ async fn list_delimiter_matches_model_at_every_page_size() {
             assert_eq!(keys, ["a0", "c", "z"], "{at}");
         }
     }
-    // start-after before the prefix string itself leaves it in.
     let mut q = query("", Some("/"), 1000);
     q.after = Some("a".into());
     let page = fx.cat.list(&b.id, &q).await.unwrap();
     assert_eq!(page.common_prefixes, ["a/", "b/", "d/", "photos/", "z/"]);
-    // Nested: only the prefix that contains start-after is dropped.
     let mut q = query("a/", Some("/"), 1000);
     q.after = Some("a/b/1".into());
     let page = fx.cat.list(&b.id, &q).await.unwrap();
@@ -1299,11 +1321,9 @@ async fn keys_with_reserved_characters_round_trip() {
         assert_eq!(generation, c.generation, "key {k:?}");
     }
 
-    // Byte order, exactly as stored.
     let (keys, _, _) = page_all(&fx, &b.id, query("", None, 4)).await;
     assert_eq!(keys, model(&all, "", None).0);
 
-    // The prefix is a range, not a pattern, and stops at the right key.
     for prefix in [
         "100%",
         "100%2",
@@ -1338,7 +1358,6 @@ async fn keys_with_reserved_characters_round_trip() {
         }
     }
 
-    // `dir//double` folds at the first delimiter after the prefix.
     let page = fx
         .cat
         .list(&b.id, &query("dir/", Some("/"), 1000))
@@ -1348,7 +1367,6 @@ async fn keys_with_reserved_characters_round_trip() {
     let keys: Vec<_> = page.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["dir/single"]);
 
-    // Delete addresses the exact key only.
     fx.cat.delete_now(&b.id, "a b/c d.txt", T0).await.unwrap();
     fx.cat.delete_now(&b.id, "dir/", T0).await.unwrap();
     let (keys, _, _) = page_all(&fx, &b.id, query("", None, 1000)).await;
@@ -1366,13 +1384,15 @@ async fn list_query_budget_returns_valid_partial_page() {
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     let seed = fx.put(&b.id, "zz-last", T0).await;
-    // 260 directories of 262 keys: more keys per directory than one
-    // query fetches at max-keys 250, so every common prefix costs a query.
+    let key = fx.cat.sql.db.fixture(
+        "printf('d%03d/f%03d', i, j)",
+        "'d' || lpad(i::text, 3, '0') || '/f' || lpad(j::text, 3, '0')",
+    );
     fx.run(&format!(
         "WITH RECURSIVE d(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM d WHERE i < 259), \
                         f(j) AS (SELECT 0 UNION ALL SELECT j + 1 FROM f WHERE j < 261) \
          INSERT INTO objects(bucket_id, key, generation_id) \
-         SELECT '{}', printf('d%03d/f%03d', i, j), '{}' FROM d, f",
+         SELECT '{}', {key}, '{}' FROM d, f",
         b.id, seed.generation.id
     ));
 
@@ -1387,17 +1407,12 @@ async fn list_query_budget_returns_valid_partial_page() {
     let cursor = page.next.clone().expect("a partial page is truncated");
     assert_eq!(cursor.skip_prefix.as_deref(), Some("d199/"));
 
-    // Resuming loses nothing and repeats nothing.
     let (keys, prefixes, sizes) = page_all(&fx, &b.id, q).await;
     assert_eq!(keys, ["zz-last"]);
     let want: Vec<String> = (0..260).map(|i| format!("d{i:03}/")).collect();
     assert_eq!(prefixes, want);
     assert_eq!(sizes, [200, 61]);
 }
-
-// ---------------------------------------------------------------------------
-// Buckets, access keys and grants
-// ---------------------------------------------------------------------------
 
 fn access_key(akid: &str, status: KeyStatus) -> AccessKeyRow {
     AccessKeyRow {
@@ -1439,6 +1454,44 @@ async fn create_bucket_loses_when_the_name_is_taken() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn authority_reads_what_the_lookups_read_in_turn() {
+    let fx = Fx::new();
+    let alpha = fx.bucket("alpha").await;
+    let beta = fx.bucket("beta").await;
+    let (key, off) = ("AKVL00000000000000AU", "AKVL00000000000000OF");
+    fx.cat
+        .create_access_key(&access_key(key, KeyStatus::Active))
+        .await
+        .unwrap();
+    fx.cat
+        .create_access_key(&access_key(off, KeyStatus::Disabled))
+        .await
+        .unwrap();
+    fx.cat.put_grant(key, &alpha.id, Perm::Rw).await.unwrap();
+    fx.cat.put_grant(off, &alpha.id, Perm::Rw).await.unwrap();
+
+    let found = fx.cat.authority(key, "alpha").await.unwrap();
+    assert!(found.key == fx.cat.access_key(key).await.unwrap());
+    assert_eq!(found.bucket, Some(alpha.clone()));
+    assert_eq!(found.perm, Some(Perm::Rw));
+
+    let found = fx.cat.authority(key, "beta").await.unwrap();
+    assert!(found.key.is_some());
+    assert_eq!((found.bucket, found.perm), (Some(beta), None));
+    let found = fx.cat.authority(key, "nosuch").await.unwrap();
+    assert!(found.key.is_some());
+    assert_eq!((found.bucket, found.perm), (None, None));
+    let found = fx.cat.authority(key, "").await.unwrap();
+    assert!(found.key.is_some() && found.bucket.is_none() && found.perm.is_none());
+
+    for akid in [off, "AKVL00000000000000NO"] {
+        let found = fx.cat.authority(akid, "alpha").await.unwrap();
+        assert!(found.key.is_none(), "{akid}");
+        assert_eq!((found.bucket, found.perm), (None, None), "{akid}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn grant_for_one_bucket_does_not_reach_another() {
     let fx = Fx::new();
     let a = fx.bucket("alpha").await;
@@ -1472,8 +1525,6 @@ async fn grant_for_one_bucket_does_not_reach_another() {
         std::slice::from_ref(&b)
     );
 
-    // A second grant widens exactly that key; replacing a grant changes
-    // the permission without adding a row.
     fx.cat.put_grant(key_a, &c.id, Perm::Ro).await.unwrap();
     fx.cat.put_grant(key_a, &a.id, Perm::Ro).await.unwrap();
     assert_eq!(fx.cat.grant(key_a, &a.id).await.unwrap(), Some(Perm::Ro));
@@ -1481,7 +1532,6 @@ async fn grant_for_one_bucket_does_not_reach_another() {
     assert_eq!(fx.cat.buckets_for(key_b).await.unwrap(), [b]);
     assert_eq!(fx.int("SELECT COUNT(*) FROM grants"), 3);
 
-    // Grants need an existing key and bucket; a key id is unique.
     assert!(fx
         .cat
         .put_grant("AKVL00000000000000ZZ", &c.id, Perm::Rw)
@@ -1526,7 +1576,6 @@ async fn disabled_key_behaves_like_an_unknown_key() {
     }
     assert!(fx.cat.access_key(live).await.unwrap().is_some());
 
-    // Disabling a key that was working takes effect on the next lookup.
     fx.run(&format!(
         "UPDATE access_keys SET status = 'disabled' WHERE access_key_id = '{live}'"
     ));
@@ -1534,10 +1583,6 @@ async fn disabled_key_behaves_like_an_unknown_key() {
     assert_eq!(fx.cat.grant(live, &a.id).await.unwrap(), None);
     assert_eq!(fx.cat.buckets_for(live).await.unwrap(), []);
 }
-
-// ---------------------------------------------------------------------------
-// Admin status and the safety compare-and-set
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn object_status_reports_stage_and_latest_verification_per_backbone() {
@@ -1588,11 +1633,8 @@ async fn object_status_reports_stage_and_latest_verification_per_backbone() {
     assert_eq!(
         seen,
         [
-            // A newer failure cancels the older pass.
             ("bb-a", 200, VerifyResult::Missing, false),
             ("bb-b", 300, VerifyResult::Ok, true),
-            // bb-c only has a row for an old plan: not reported.
-            // bb-d verified fewer articles than the plan holds.
             ("bb-d", 400, VerifyResult::Ok, false),
         ]
     );
@@ -1610,7 +1652,6 @@ async fn set_safety_state_is_a_compare_and_set() {
     use SafetyState::{Deleted, Held, Released};
 
     assert!(fx.cat.set_safety_state(x0, Held, Deleted).await.unwrap());
-    // The loser of a race, a wrong `from`, and an unknown extent write nothing.
     assert!(!fx.cat.set_safety_state(x0, Held, Deleted).await.unwrap());
     assert!(!fx
         .cat
@@ -1632,10 +1673,6 @@ async fn set_safety_state_is_a_compare_and_set() {
     assert_eq!(status.extents[0].safety_state, Deleted);
 }
 
-// ---------------------------------------------------------------------------
-// Ids on one key are in commit order
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_commit_under_an_older_or_equal_id_is_refused() {
     let fx = Fx::new();
@@ -1647,9 +1684,6 @@ async fn a_commit_under_an_older_or_equal_id_is_refused() {
         Some(v1.generation.id.clone())
     );
 
-    // Older by the clock; and in the same millisecond with random bytes
-    // that sort first (the fixture counts its seeds up, so a later one
-    // sorts after: build the smaller one by hand).
     let older = fx.commit(&b.id, "k", 1, T0);
     assert_eq!(fx.cat.publish(&older).await.unwrap(), Guard::Lost);
     let mut same_ms = fx.commit(&b.id, "k", 1, T0.plus_ms(10));
@@ -1658,26 +1692,20 @@ async fn a_commit_under_an_older_or_equal_id_is_refused() {
     same_ms.extents[0].generation_id = Some(id.clone());
     same_ms.generation.id = id;
     assert_eq!(fx.cat.publish(&same_ms).await.unwrap(), Guard::Lost);
-    // The id of the live generation itself: refused, not a key clash.
     let mut again = fx.commit(&b.id, "k", 1, T0.plus_ms(10));
     again.extents[0].generation_id = Some(v1.generation.id.clone());
     again.generation.id = v1.generation.id.clone();
     assert_eq!(fx.cat.publish(&again).await.unwrap(), Guard::Lost);
     assert_eq!(fx.footprint(), before);
 
-    // Another key and another bucket are not held back by this one.
     let other = fx.bucket("beta").await;
     fx.put(&b.id, "k2", T0).await;
     fx.put(&other.id, "k", T0).await;
-    // A later one in the same millisecond is in order.
     let later = fx.commit(&b.id, "k", 1, T0.plus_ms(10));
     assert!(later.generation.id > v1.generation.id);
     assert_eq!(fx.cat.publish(&later).await.unwrap(), Guard::Applied(()));
 }
 
-/// The mark for a generation record that may never have been published
-/// is set with the floor, kept by a tombstone below the floor, and
-/// cleared by one at or above it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tombstone_settles_only_the_records_below_it() {
     let fx = Fx::new();
@@ -1686,44 +1714,34 @@ async fn a_tombstone_settles_only_the_records_below_it() {
     let floor = || fx.cat.unpublished_floor(&b.id, "k");
     assert_eq!(floor().await.unwrap(), None);
 
-    // A tombstone alone leaves nothing to cover.
     fx.cat
         .raise_floor(&b.id, "k", &id(10), false)
         .await
         .unwrap();
     assert_eq!(floor().await.unwrap(), None);
-    // A generation record does, also one below the floor.
     fx.cat.raise_floor(&b.id, "k", &id(5), true).await.unwrap();
     assert_eq!(floor().await.unwrap(), Some(id(10)));
     fx.cat.raise_floor(&b.id, "k", &id(30), true).await.unwrap();
     assert_eq!(floor().await.unwrap(), Some(id(30)));
-    // Raising the floor for a tombstone does not cover it yet.
     fx.cat
         .raise_floor(&b.id, "k", &id(20), false)
         .await
         .unwrap();
     assert_eq!(floor().await.unwrap(), Some(id(30)));
 
-    // A tombstone below the newest record does not cover that record.
     fx.cat.settle_floor(&b.id, "k", &id(20)).await.unwrap();
     assert_eq!(floor().await.unwrap(), Some(id(30)));
     fx.cat.settle_floor(&b.id, "other", &id(40)).await.unwrap();
     assert_eq!(floor().await.unwrap(), Some(id(30)));
     fx.cat.settle_floor(&b.id, "k", &id(40)).await.unwrap();
     assert_eq!(floor().await.unwrap(), None);
-    // The floor itself stays where it was.
     assert_eq!(fx.cat.newest_id(&b.id, "k").await.unwrap(), Some(id(30)));
 }
 
-/// The floor is raised before a record is stored, by a statement of its
-/// own: it only goes up, it holds back every id below it, and the
-/// publication that raised it passes and takes it away.
 #[tokio::test(flavor = "current_thread")]
 async fn a_commit_must_not_sort_below_the_floor_of_the_key() {
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
-    // A bucket the catalogue does not have gets no floor, and the caller
-    // is told: it must not store a record for a bucket that is gone.
     let nowhere = BucketId::new("b_nowhere".to_owned());
     let stray = GenerationId::mint(T0, [1; 8]);
     assert!(fx
@@ -1733,7 +1751,6 @@ async fn a_commit_must_not_sort_below_the_floor_of_the_key() {
         .is_err());
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 0);
 
-    // The record of a write that was never published.
     let failed = fx.commit(&b.id, "k", 1, T0.plus_ms(50));
     let floor = failed.generation.id.clone();
     fx.cat.raise_floor(&b.id, "k", &floor, false).await.unwrap();
@@ -1741,7 +1758,6 @@ async fn a_commit_must_not_sort_below_the_floor_of_the_key() {
         fx.cat.newest_id(&b.id, "k").await.unwrap(),
         Some(floor.clone())
     );
-    // A lower id does not lower it, and is refused.
     let older = fx.commit(&b.id, "k", 1, T0.plus_ms(20));
     let id = &older.generation.id;
     fx.cat.raise_floor(&b.id, "k", id, false).await.unwrap();
@@ -1751,13 +1767,10 @@ async fn a_commit_must_not_sort_below_the_floor_of_the_key() {
     );
     assert_eq!(fx.cat.publish(&older).await.unwrap(), Guard::Lost);
     assert!(fx.cat.live_object(&b.id, "k").await.unwrap().is_none());
-    // Another key is not held back.
     fx.put(&b.id, "k2", T0).await;
 
-    // The id the floor was raised for passes, and the floor goes.
     assert_eq!(fx.cat.publish(&failed).await.unwrap(), Guard::Applied(()));
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 0);
-    // A floor under the live generation holds nothing back.
     fx.cat.raise_floor(&b.id, "k", id, false).await.unwrap();
     assert_eq!(fx.cat.newest_id(&b.id, "k").await.unwrap(), Some(floor));
     let newer = fx.commit(&b.id, "k", 1, T0.plus_ms(51));
@@ -1772,8 +1785,6 @@ async fn a_commit_must_sort_after_the_last_tombstone_of_the_key() {
     let v1 = fx.put(&b.id, "k", T0).await;
     assert_eq!(fx.cat.newest_id(&b.id, "nope").await.unwrap(), None);
 
-    // A tombstone that does not sort after the live generation deletes
-    // nothing and is not remembered.
     assert!(!fx
         .cat
         .delete_object_before(&b.id, "k", &v1.generation.id, T0.plus_ms(1))
@@ -1788,12 +1799,10 @@ async fn a_commit_must_sort_after_the_last_tombstone_of_the_key() {
         .await
         .unwrap());
     assert!(fx.cat.live_object(&b.id, "k").await.unwrap().is_none());
-    // The row holds the tombstone or a bound in its millisecond.
     let newest = fx.cat.newest_id(&b.id, "k").await.unwrap().unwrap();
     assert!(newest >= tombstone);
     assert_eq!(newest.as_str()[..15], tombstone.as_str()[..15]);
 
-    // Older than the tombstone, and the tombstone's own id: refused.
     let older = fx.commit(&b.id, "k", 1, T0.plus_ms(20));
     assert_eq!(fx.cat.publish(&older).await.unwrap(), Guard::Lost);
     let mut equal = fx.commit(&b.id, "k", 1, T0.plus_ms(50));
@@ -1803,7 +1812,6 @@ async fn a_commit_must_sort_after_the_last_tombstone_of_the_key() {
     assert!(fx.cat.live_object(&b.id, "k").await.unwrap().is_none());
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 1);
 
-    // After it: published, and the tombstone row has done its work.
     let newer = fx.commit(&b.id, "k", 1, T0.plus_ms(51));
     assert_eq!(fx.cat.publish(&newer).await.unwrap(), Guard::Applied(()));
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 0);
@@ -1815,8 +1823,6 @@ async fn a_commit_must_sort_after_the_last_tombstone_of_the_key() {
 
 const BEFORE_0007: &str = "DROP TRIGGER key_floors_on_delete; DROP TABLE key_floors;";
 
-/// What a Worker from before `key_floors` does for a delete: it
-/// retires the generation and writes no tombstone row.
 fn delete_like_an_older_worker(fx: &Fx, id: &GenerationId, now: UnixMs) {
     let sql = format!(
         "UPDATE generations SET state = 'deleted', retired_at = {} WHERE id = '{}'; \
@@ -1825,15 +1831,14 @@ fn delete_like_an_older_worker(fx: &Fx, id: &GenerationId, now: UnixMs) {
         id.as_str(),
         id.as_str()
     );
-    fx.cat.sql.db.apply(&sql).unwrap();
+    fx.cat.sql.db.fixture_script(&sql).unwrap();
 }
 
-/// A catalogue from before `key_floors`: its deletes are known only
-/// to the recovery records. The migration gives every deleted key a
-/// boundary above them, so that a publication from a clock that runs
-/// behind still sorts after the old tombstone.
 #[tokio::test]
 async fn the_migration_fences_keys_deleted_before_it() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     fx.put(&b.id, "kept", T0).await;
@@ -1845,10 +1850,10 @@ async fn the_migration_fences_keys_deleted_before_it() {
         .await
         .unwrap());
 
-    // Back to the schema before the migration, then the migration.
     let db = &fx.cat.sql.db;
-    db.apply(BEFORE_0007).unwrap();
-    db.apply(velmora_bridge::testkit::MIGRATION_0007).unwrap();
+    db.fixture_script(BEFORE_0007).unwrap();
+    db.fixture_script(velmora_bridge::testkit::MIGRATION_0007)
+        .unwrap();
 
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 1);
     assert!(fx.cat.newest_id(&b.id, "kept").await.unwrap().is_some());
@@ -1856,8 +1861,6 @@ async fn the_migration_fences_keys_deleted_before_it() {
     assert!(boundary > old_tombstone);
     assert_eq!(boundary.as_str().len(), old_tombstone.as_str().len());
 
-    // A clock 100 ms behind the old delete: refused under its own time,
-    // published under the id the PUT path mints from the boundary.
     let behind = fx.commit(&b.id, "gone", 1, T0.plus_ms(400));
     assert_eq!(fx.cat.publish(&behind).await.unwrap(), Guard::Lost);
     let id = recovery::id_after(T0.plus_ms(400), Some(&boundary), [1; 8]);
@@ -1869,16 +1872,11 @@ async fn the_migration_fences_keys_deleted_before_it() {
     assert!(fx.cat.live_object(&b.id, "gone").await.unwrap().is_some());
 }
 
-/// The older Worker keeps serving between the migration and its
-/// replacement. Its deletes write no row; the trigger does, with a bound
-/// at or above the tombstone the delete minted.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_that_writes_no_tombstone_row_is_fenced() {
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
 
-    // The generation is from a clock one hour ahead of the delete: the
-    // tombstone is one millisecond after the generation.
     let ahead = fx.put(&b.id, "ahead", T0.plus_ms(3_600_000)).await;
     let tombstone = recovery::tombstone_id(T0, &ahead.generation.id, [0xff; 8]);
     delete_like_an_older_worker(&fx, &ahead.generation.id, T0);
@@ -1886,8 +1884,6 @@ async fn a_delete_that_writes_no_tombstone_row_is_fenced() {
     assert!(bound >= tombstone, "{bound:?} {tombstone:?}");
     assert_eq!(bound.as_str().len(), tombstone.as_str().len());
 
-    // The delete is the later of the two: the tombstone is in its
-    // millisecond.
     let plain = fx.put(&b.id, "plain", T0).await;
     let now = T0.plus_ms(7_200_000);
     let tombstone = recovery::tombstone_id(now, &plain.generation.id, [0xff; 8]);
@@ -1896,9 +1892,6 @@ async fn a_delete_that_writes_no_tombstone_row_is_fenced() {
     assert!(bound >= tombstone, "{bound:?} {tombstone:?}");
     assert_eq!(fx.int("SELECT COUNT(*) FROM key_floors"), 2);
 
-    // Under an id below the bound nothing is published. (The bound
-    // itself is the one id of its millisecond that would pass: the
-    // suffix a tombstone has with 64 random bits all set.)
     let below = recovery::tombstone_id(now, &plain.generation.id, [0xfe; 8]);
     assert!(below < bound);
     let mut again = fx.commit(&b.id, "plain", 1, now);
@@ -1907,10 +1900,11 @@ async fn a_delete_that_writes_no_tombstone_row_is_fenced() {
     assert_eq!(fx.cat.publish(&again).await.unwrap(), Guard::Lost);
 }
 
-/// Ids from a clock that ran far ahead: the boundary of the migration is
-/// above their tombstones too, not only above its own time.
 #[tokio::test(flavor = "current_thread")]
 async fn the_migration_fences_deletes_with_ids_far_ahead() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1918,11 +1912,9 @@ async fn the_migration_fences_deletes_with_ids_far_ahead() {
     let wall = UnixMs(i64::try_from(wall).unwrap());
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
-    fx.cat.sql.db.apply(BEFORE_0007).unwrap();
+    fx.cat.sql.db.fixture_script(BEFORE_0007).unwrap();
 
-    // One hour ahead of this machine when the generation was minted.
     let ahead = fx.commit(&b.id, "ahead", 1, wall.plus_ms(3_600_000));
-    // One hour ahead when the delete ran.
     let plain = fx.commit(&b.id, "plain", 1, T0);
     let late = wall.plus_ms(3_600_000);
     let tombstones = [
@@ -1941,12 +1933,12 @@ async fn the_migration_fences_deletes_with_ids_far_ahead() {
             T0.0,
             now.0
         );
-        fx.cat.sql.db.apply(&sql).unwrap();
+        fx.cat.sql.db.fixture_script(&sql).unwrap();
     }
     fx.cat
         .sql
         .db
-        .apply(velmora_bridge::testkit::MIGRATION_0007)
+        .fixture_script(velmora_bridge::testkit::MIGRATION_0007)
         .unwrap();
 
     for (key, tombstone) in ["ahead", "plain"].into_iter().zip(tombstones) {
@@ -1956,15 +1948,10 @@ async fn the_migration_fences_deletes_with_ids_far_ahead() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Conditional writes: the batch that publishes judges the condition
-// ---------------------------------------------------------------------------
-
 fn etag_of(c: &CommitGeneration) -> Precondition {
     Precondition::Etag(c.generation.etag.clone())
 }
 
-/// The write is refused under `condition` and writes nothing.
 async fn refused_if(fx: &Fx, c: &CommitGeneration, condition: &Precondition) {
     let before = fx.footprint();
     assert_eq!(
@@ -1981,12 +1968,9 @@ async fn a_conditional_commit_is_judged_by_its_own_batch() {
     let b = fx.bucket("alpha").await;
     let other = fx.bucket("beta").await;
     let at = |s: i64| T0.plus_ms(s * 1_000);
-    // The same key in another bucket, and another key in this one, are
-    // not the object the condition is about.
     let elsewhere = fx.put(&other.id, "k", at(0)).await;
     fx.put(&b.id, "k2", at(0)).await;
 
-    // No live object: only `If-None-Match: *` holds.
     let first = fx.commit(&b.id, "k", 1, at(1));
     refused_if(&fx, &first, &Precondition::Exists).await;
     refused_if(&fx, &first, &etag_of(&elsewhere)).await;
@@ -1999,8 +1983,6 @@ async fn a_conditional_commit_is_judged_by_its_own_batch() {
         Guard::Applied(())
     );
 
-    // A live object: `If-None-Match: *` is refused, `If-Match` holds for
-    // its ETag alone.
     let second = fx.commit(&b.id, "k", 2, at(2));
     refused_if(&fx, &second, &Precondition::Absent).await;
     refused_if(&fx, &second, &etag_of(&second)).await;
@@ -2015,7 +1997,6 @@ async fn a_conditional_commit_is_judged_by_its_own_batch() {
     let live = fx.cat.live_object(&b.id, "k").await.unwrap().unwrap().0;
     assert_eq!(live.id, second.generation.id);
 
-    // The ETag of the generation that was overwritten no longer holds.
     let third = fx.commit(&b.id, "k", 1, at(3));
     refused_if(&fx, &third, &etag_of(&first)).await;
     assert_eq!(
@@ -2026,7 +2007,6 @@ async fn a_conditional_commit_is_judged_by_its_own_batch() {
         Guard::Applied(())
     );
 
-    // Deleted: the key is as if it never had an object.
     assert!(fx.cat.delete_now(&b.id, "k", at(4)).await.unwrap());
     let fourth = fx.commit(&b.id, "k", 1, at(5));
     refused_if(&fx, &fourth, &Precondition::Exists).await;
@@ -2060,15 +2040,12 @@ async fn a_conditional_copy_is_judged_on_its_destination() {
         }
     };
 
-    // A live destination: not absent, and not matched by the ETag of
-    // the source.
     lost(
         copy_of(&fx, &src.generation, "dst", t1),
         Precondition::Absent,
     )
     .await;
     lost(copy_of(&fx, &src.generation, "dst", t1), etag_of(&src)).await;
-    // No destination: nothing to match.
     lost(
         copy_of(&fx, &src.generation, "new", t1),
         Precondition::Exists,
@@ -2098,12 +2075,6 @@ async fn a_conditional_copy_is_judged_on_its_destination() {
     }
 }
 
-/// A floor above the tombstone is a write that began after the
-/// tombstone was chosen: its record would outlive the tombstone in a
-/// replay. The delete of a client changes nothing then, plain or
-/// conditional. A floor at or below the tombstone does not stand in the
-/// way, and the replay, which has every record in hand, is not held to
-/// it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_is_refused_under_a_floor_above_its_tombstone() {
     let fx = Fx::new();
@@ -2129,14 +2100,12 @@ async fn a_delete_is_refused_under_a_floor_above_its_tombstone() {
     let got = cat.live_object(&b.id, "k").await.unwrap();
     assert_eq!(got.map(|(g, _)| g.id), Some(live.generation.id.clone()));
 
-    // Above the floor, the same delete goes through.
     assert!(cat
         .delete_object_before(&b.id, "k", &above, at(5))
         .await
         .unwrap());
     assert!(cat.live_object(&b.id, "k").await.unwrap().is_none());
 
-    // A floor that is the tombstone itself is the delete's own.
     let live = fx.put(&b.id, "k2", at(0)).await;
     cat.raise_floor(&b.id, "k2", &tombstone, false)
         .await
@@ -2161,7 +2130,6 @@ async fn a_conditional_delete_is_judged_by_its_own_batch() {
         got.map(|(g, _)| g.id)
     };
 
-    // Another ETag: the one it had before, the one of another key.
     for wrong in [etag_of(&old), etag_of(&other)] {
         let before = fx.footprint();
         assert!(!fx
@@ -2172,8 +2140,6 @@ async fn a_conditional_delete_is_judged_by_its_own_batch() {
         assert_eq!(fx.footprint(), before);
         assert_eq!(still_live().await, Some(live.generation.id.clone()));
     }
-    // The right ETag, but the object is not older than the tombstone:
-    // the bound of an unconditional delete holds as well.
     assert!(!fx
         .cat
         .delete_object_if(&b.id, "k", &live.generation.id, &etag_of(&live), at(2))
@@ -2187,7 +2153,6 @@ async fn a_conditional_delete_is_judged_by_its_own_batch() {
         .await
         .unwrap());
     assert_eq!(still_live().await, None);
-    // Nothing live: nothing matches.
     for gone in [Precondition::Exists, etag_of(&live)] {
         assert!(!fx
             .cat
@@ -2195,7 +2160,6 @@ async fn a_conditional_delete_is_judged_by_its_own_batch() {
             .await
             .unwrap());
     }
-    // `If-Match: *` deletes whatever is live.
     assert!(fx
         .cat
         .delete_object_if(&b.id, "k2", &after, &Precondition::Exists, at(3))
@@ -2204,8 +2168,6 @@ async fn a_conditional_delete_is_judged_by_its_own_batch() {
     assert!(fx.cat.live_object(&b.id, "k2").await.unwrap().is_none());
 }
 
-/// Fewer heads than asked for means the range is exhausted, so asking for
-/// more than one statement returns is an error, never a short answer.
 #[tokio::test]
 async fn list_heads_refuses_more_than_one_batch() {
     let fx = Fx::new();
@@ -2223,14 +2185,6 @@ async fn list_heads_refuses_more_than_one_batch() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// The extents of a byte range
-// ---------------------------------------------------------------------------
-
-/// The statement `extents_in` ran before it bisected `seq`: both ends of
-/// the run found by reading the references of the generation backwards
-/// until one begins low enough. It is right at any size and slow at a
-/// large one, which makes it the model the new statement is held to.
 const EXTENTS_IN_BY_WALK: &str = "SELECT ge.seq \
      FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
      WHERE ge.generation_id = ?1 \
@@ -2257,7 +2211,6 @@ impl XorShift {
 }
 
 impl Fx {
-    /// Publishes an object whose extents have the given sizes.
     async fn uneven(&self, bucket: &BucketId, key: &str, sizes: &[u64]) -> GenerationRow {
         let mut c = self.commit(bucket, key, sizes.len() as u32, T0);
         let tag = self.seed();
@@ -2275,25 +2228,32 @@ impl Fx {
         c.generation
     }
 
-    fn by_walk(&self, generation: &GenerationId, start: u64, end: u64) -> Vec<u32> {
-        self.cat.sql.db.with_conn(|c| {
-            let mut stmt = c.prepare_cached(EXTENTS_IN_BY_WALK).unwrap();
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![generation.as_str(), start as i64, end as i64],
-                    |r| r.get::<_, u32>(0),
-                )
-                .unwrap();
-            rows.map(|r| r.unwrap()).collect()
-        })
+    async fn by_walk(&self, generation: &GenerationId, start: u64, end: u64) -> Vec<u32> {
+        let params = [
+            SqlValue::Text(generation.as_str().into()),
+            SqlValue::Int(start as i64),
+            SqlValue::Int(end as i64),
+        ];
+        self.cat
+            .sql
+            .db
+            .fixture_query(EXTENTS_IN_BY_WALK, &params)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let [SqlValue::Int(seq)] = row.as_slice() else {
+                    panic!("expected an extent sequence")
+                };
+                u32::try_from(*seq).unwrap()
+            })
+            .collect()
     }
 
-    /// Asks for a range both ways and holds the answers to each other
-    /// and to the sizes the object was written with.
     async fn same_run(&self, g: &GenerationRow, sizes: &[u64], start: u64, end: u64) {
         let got = self.cat.extents_in(&g.id, start, end).await.unwrap();
         let seqs: Vec<u32> = got.iter().map(|e| e.seq.unwrap()).collect();
-        let walked = self.by_walk(&g.id, start, end);
+        let walked = self.by_walk(&g.id, start, end).await;
         assert_eq!(seqs, walked, "range {start}..{end} of {sizes:?}");
         let mut offset = 0;
         let placed: Vec<(u64, u64)> = sizes
@@ -2307,7 +2267,6 @@ impl Fx {
             let (at, size) = placed[e.seq.unwrap() as usize];
             assert_eq!((e.plain_offset, e.plain_size), (Some(at), size));
         }
-        // Every byte of the range that the object has is in the run.
         let have = end.min(g.size);
         if start < have {
             let (first, last) = (got.first().unwrap(), got.last().unwrap());
@@ -2320,10 +2279,6 @@ impl Fx {
     }
 }
 
-/// The bisecting statement returns the rows the walking one did, for
-/// objects of uneven extents and the ranges a client can name: the first
-/// byte, the last, one byte on either side of every border, suffixes,
-/// ranges that end past the object and ranges that begin past it.
 #[tokio::test(flavor = "current_thread")]
 async fn extents_in_matches_the_statement_it_replaced() {
     let fx = Fx::new();
@@ -2331,7 +2286,6 @@ async fn extents_in_matches_the_statement_it_replaced() {
     let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
     let counts = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 100, 257];
     for (n, count) in counts.into_iter().enumerate() {
-        // Extents of no bytes share their offset with the one after.
         let mut sizes: Vec<u64> = (0..count)
             .map(|_| match rng.below(8) {
                 0 => 1,
@@ -2356,15 +2310,12 @@ async fn extents_in_matches_the_statement_it_replaced() {
             (size + 5, size + 9),
             (0, 0),
             (size, size),
-            // The largest end the database takes as a bound value.
             (0, MAX_SQL_INT as u64),
         ];
         let mut border = 0;
         for s in &sizes {
             border += s;
             for at in [border.saturating_sub(2), border.saturating_sub(1), border] {
-                // One byte at and next to the border, a range across
-                // it, and the suffix that begins there.
                 ranges.push((at, at + 1));
                 ranges.push((at, at + 3));
                 ranges.push((at, size));
@@ -2380,7 +2331,6 @@ async fn extents_in_matches_the_statement_it_replaced() {
             };
             ranges.push((start, start + len));
         }
-        // Suffix ranges: the last `n` bytes.
         for _ in 0..50 {
             let n = 1 + rng.below(size);
             ranges.push((size - n, size));
@@ -2390,7 +2340,6 @@ async fn extents_in_matches_the_statement_it_replaced() {
         }
     }
 
-    // Runs of empty extents at the start, in the middle and at the end.
     let sizes = [0, 0, 3, 0, 0, 5, 0, 0];
     let g = fx.uneven(&b.id, "zeros", &sizes).await;
     for start in 0..10 {
@@ -2399,21 +2348,15 @@ async fn extents_in_matches_the_statement_it_replaced() {
         }
     }
 
-    // An empty object is one extent of no bytes; an unknown generation
-    // has no rows.
     let empty = fx.uneven(&b.id, "empty", &[0]).await;
     for (start, end) in [(0, 0), (0, 1), (1, 2)] {
         fx.same_run(&empty, &[0], start, end).await;
     }
     let unknown = GenerationId::mint(T0, [0xEE; 8]);
     assert!(fx.cat.extents_in(&unknown, 0, 10).await.unwrap().is_empty());
-    assert!(fx.by_walk(&unknown, 0, 10).is_empty());
+    assert!(fx.by_walk(&unknown, 0, 10).await.is_empty());
 }
 
-/// Writers number the references of a generation from 0 without a gap,
-/// and nothing in the schema holds them to it. Where numbers are missing
-/// the bisection still returns what the walk returned: a missing number
-/// stands for the next reference that exists.
 #[tokio::test(flavor = "current_thread")]
 async fn extents_in_matches_the_walk_where_numbers_are_missing() {
     let fx = Fx::new();
@@ -2422,42 +2365,45 @@ async fn extents_in_matches_the_walk_where_numbers_are_missing() {
     for (n, count) in [2u64, 5, 16, 33, 100].into_iter().enumerate() {
         let sizes = vec![5u64; count as usize];
         let g = fx.uneven(&b.id, &format!("k{n}"), &sizes).await;
-        // Drop about a third of the references, in runs, at either end
-        // and in the middle; always keep one.
         let mut gone = vec![];
         for seq in 0..count {
             if rng.below(3) == 0 && gone.len() as u64 + 1 < count {
                 gone.push(seq);
             }
         }
-        fx.cat.sql.db.with_conn(|c| {
-            for seq in &gone {
-                let n = c
-                    .execute(
-                        "DELETE FROM generation_extents WHERE generation_id = ?1 AND seq = ?2",
-                        rusqlite::params![g.id.as_str(), *seq as i64],
-                    )
-                    .unwrap();
-                assert_eq!(n, 1);
-            }
-        });
+        for seq in &gone {
+            let n = fx
+                .cat
+                .sql
+                .db
+                .fixture_exec(
+                    "DELETE FROM generation_extents WHERE generation_id = ?1 AND seq = ?2",
+                    &[
+                        SqlValue::Text(g.id.as_str().into()),
+                        SqlValue::Int(*seq as i64),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        }
         let size = g.size;
         for start in 0..size + 2 {
             for end in [start, start + 1, start + 7, size, size + 3] {
                 let got = fx.cat.extents_in(&g.id, start, end).await.unwrap();
                 let seqs: Vec<u32> = got.iter().map(|e| e.seq.unwrap()).collect();
-                let walked = fx.by_walk(&g.id, start, end);
+                let walked = fx.by_walk(&g.id, start, end).await;
                 assert_eq!(seqs, walked, "{start}..{end} of {count} without {gone:?}");
             }
         }
     }
 }
 
-/// A range read reaches `generation_extents` through its primary key
-/// alone and `extents` by id: nothing in the plan walks the references
-/// of the object, whatever their number.
 #[tokio::test(flavor = "current_thread")]
 async fn extents_in_only_searches_the_primary_key() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let fx = Fx::new();
     let b = fx.bucket("alpha").await;
     let g = fx.uneven(&b.id, "k", &[5; 40]).await;
@@ -2470,7 +2416,7 @@ async fn extents_in_only_searches_the_primary_key() {
     );
     assert_eq!(fx.cat.sql.queries.get() - before, 1);
     let asked = fx.cat.sql.asked.borrow().clone();
-    let plan: Vec<String> = fx.cat.sql.db.with_conn(|c| {
+    let plan: Vec<String> = fx.cat.sql.db.sqlite().with_conn(|c| {
         let mut stmt = c
             .prepare(&format!("EXPLAIN QUERY PLAN {}", asked[0]))
             .unwrap();
@@ -2491,8 +2437,6 @@ async fn extents_in_only_searches_the_primary_key() {
                 "{line}\n{text}"
             );
         }
-        // The only rows read without a key are the steps of the two
-        // bisections, which are a handful each.
         if line.starts_with("SCAN") {
             assert!(
                 [
@@ -2507,7 +2451,6 @@ async fn extents_in_only_searches_the_primary_key() {
         }
         assert!(!line.contains("TEMP B-TREE"), "{line}\n{text}");
     }
-    // The count, the two probes of each bisection and the range itself.
     assert!(references >= 5, "{text}");
     assert!(
         text.contains("SEARCH e USING INDEX sqlite_autoindex_extents_1 (id=?)")

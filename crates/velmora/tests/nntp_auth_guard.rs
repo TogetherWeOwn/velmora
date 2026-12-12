@@ -1,24 +1,3 @@
-//! Acceptance tests: `NntpClient::connect_with_auth_guard` runs a
-//! synchronous guard immediately before each `AUTHINFO` command.
-//!
-//! Contract for the implementation:
-//!
-//! - The guard is called once before `AUTHINFO USER` and once before
-//!   `AUTHINFO PASS`, always after the greeting and the `MODE READER`
-//!   exchange have completed, so a proof that expires while those replies
-//!   are read is caught before any credential leaves the process.
-//! - A guard refusal fails `connect_with_auth_guard` with `Error::Io`
-//!   carrying the guard's original `ErrorKind` and a fixed, redacted
-//!   message: nothing from the guard's own diagnostic is retained. The
-//!   refused command is never written, and nothing is written after it.
-//! - The guard is never called when no username is configured, or when
-//!   setup fails before authentication (broken `MODE READER` exchange).
-//! - `connect` behaves as a guard that always allows.
-//!
-//! Timing is proven with a shared fake clock and revocation flag that the
-//! scripted transport advances on a chosen read: no real sleeps, no
-//! sockets, and the credentials are synthetic fixtures.
-
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -31,7 +10,6 @@ use velmora::transport::Transport;
 
 const USER: &str = "fixture-user";
 const PASS_SENTINEL: &str = "synthetic-nntp-password-5e2a";
-/// Marker placed in the guard's own refusal text; must never surface.
 const GUARD_SENTINEL: &str = "guard-diagnostic-sentinel-5e2a";
 
 const GREETING: &str = "200 fixture ready\r\n";
@@ -39,17 +17,13 @@ const MODE_REPLY: &str = "200 reader mode on\r\n";
 const PASS_REQUIRED: &str = "381 password required\r\n";
 const ACCEPTED: &str = "281 authentication accepted\r\n";
 
-/// The proof is valid while the fake clock is below this instant.
 const PROOF_EXPIRES_AT: u64 = 100;
 
-// Read indexes in a credentialed handshake; each scripted reply line is
-// served by exactly one `read`.
 const READ_GREETING: usize = 0;
 const READ_MODE_REPLY: usize = 1;
 const READ_USER_REPLY: usize = 2;
 const READ_PASS_REPLY: usize = 3;
 
-/// Shared fake clock and revocation switch, plus the guard's call count.
 #[derive(Clone, Default)]
 struct Proof {
     now: Arc<AtomicU64>,
@@ -85,21 +59,16 @@ impl Proof {
 
 #[derive(Clone, Copy)]
 enum Effect {
-    /// Advance the fake clock past the proof expiry.
     Expire,
-    /// Flip the revocation flag.
     Revoke,
 }
 
-/// Scripted transport: one reply line per `read`, a shared write log, and
-/// an optional effect applied to the shared proof when a given read runs.
 struct Script {
     replies: VecDeque<Vec<u8>>,
     write_log: Arc<Mutex<Vec<String>>>,
     reads: usize,
     effect: Option<(usize, Effect)>,
     proof: Proof,
-    /// Fail the read at this index with EOF instead of serving a line.
     eof_at: Option<usize>,
 }
 
@@ -198,8 +167,6 @@ fn auth_pass() -> String {
     format!("AUTHINFO PASS {PASS_SENTINEL}\r\n")
 }
 
-/// Asserts a guard refusal: `Error::Io` with the guard's kind, and no
-/// trace of the guard's diagnostic or any credential in any rendering.
 fn assert_redacted_refusal(err: &Error, kind: io::ErrorKind) {
     assert!(
         matches!(err, Error::Io(e) if e.kind() == kind),
@@ -214,10 +181,6 @@ fn assert_redacted_refusal(err: &Error, kind: io::ErrorKind) {
         }
     }
 }
-
-// ---------------------------------------------------------------------
-// Fresh proof: both gates open.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn fresh_proof_gates_user_and_pass() {
@@ -245,17 +208,12 @@ async fn fresh_proof_user_only_exchange_gates_once() {
 async fn expiry_after_last_gate_does_not_fail_connect() {
     let proof = Proof::default();
     let (script, _log) = Script::new(&[GREETING, MODE_REPLY, PASS_REQUIRED, ACCEPTED], &proof);
-    // Expiry lands on the PASS reply read, after both gates have passed.
     let script = script.effect_on_read(READ_PASS_REPLY, Effect::Expire);
     NntpClient::connect_with_auth_guard(script, &credentialed_config(), proof.guard())
         .await
         .expect("expiry after the last gate must not fail connect");
     assert_eq!(proof.calls(), 2);
 }
-
-// ---------------------------------------------------------------------
-// Proof lost before USER: nothing credential-bearing is written.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn expiry_while_reading_greeting_blocks_user() {
@@ -302,10 +260,6 @@ async fn already_revoked_blocks_user() {
     assert_eq!(writes(&log), vec![mode_reader()], "no USER when revoked");
 }
 
-// ---------------------------------------------------------------------
-// Proof lost between USER and PASS: the password is never written.
-// ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn expiry_after_user_reply_blocks_pass() {
     let proof = Proof::default();
@@ -336,14 +290,9 @@ async fn revocation_after_user_reply_blocks_pass() {
     assert_eq!(writes(&log), vec![mode_reader(), auth_user()], "no PASS");
 }
 
-// ---------------------------------------------------------------------
-// Guard is not consulted when there is nothing to gate.
-// ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn guard_not_called_without_credentials() {
     let proof = Proof::default();
-    // Even a revoked proof cannot matter: no AUTHINFO is ever sent.
     proof.revoked.store(true, Ordering::SeqCst);
     let (script, log) = Script::new(&[GREETING, MODE_REPLY], &proof);
     NntpClient::connect_with_auth_guard(script, &config(None, None), proof.guard())
@@ -367,7 +316,6 @@ async fn guard_not_called_for_password_without_username() {
 #[tokio::test]
 async fn guard_not_called_when_mode_reader_exchange_breaks() {
     let proof = Proof::default();
-    // EOF on the MODE READER reply read: setup fails before auth.
     let (script, log) = Script::new(&[GREETING], &proof);
     let script = script.eof_on_read(READ_MODE_REPLY);
     let Err(err) =
@@ -399,10 +347,6 @@ async fn guard_not_called_when_mode_reader_reply_is_malformed() {
     assert_eq!(proof.calls(), 0);
     assert_eq!(writes(&log), vec![mode_reader()]);
 }
-
-// ---------------------------------------------------------------------
-// Compatibility: plain `connect` is an always-allow guard.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn plain_connect_ignores_revoked_proof() {

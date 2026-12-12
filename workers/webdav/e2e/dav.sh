@@ -1,33 +1,7 @@
 #!/usr/bin/env bash
-# WebDAV end to end, local: e2e/dav.sh
-#
-# Starts fakesrv, the storage Worker (workers/s3-bridge, `wrangler dev
-# --env dev`) and this gateway (`wrangler dev --env dev`), bound through
-# the storage Worker's `DavEntry` entrypoint over wrangler's local dev
-# registry. Creates a bucket, an app password and an S3 key through the
-# admin API, then:
-#
-#   1. the kind binding at the storage Worker's own door: the app password
-#      is refused there, also with a forged entry marker; the S3 key is
-#      refused by the gateway;
-#   2. litmus (basic copymove props locks http), when LITMUS_ROOT points at
-#      an unpacked litmus (usr/bin/litmus, usr/libexec/litmus, the neon
-#      library under usr/lib);
-#   3. rclone's webdav backend (vendor other): upload 1 MiB and 40 MiB
-#      (40 MiB goes up in parts), list, check the bytes, server-side move
-#      of a folder, delete;
-#   4. the same bucket through S3 and WebDAV: the same names and sizes.
-#
-# Every result line goes to stdout; the run's numbers are in the last
-# lines. Nothing it starts or writes outlives it. The throwaway admin
-# token, KEK and keys exist for this run only and never reach the log.
-#
-# Environment:
-#   FAKESRV_BIN   fakesrv binary (default: <target>/debug/fakesrv)
-#   S3_PORT       storage Worker port (default 8787)
-#   DAV_PORT      gateway port (default 8790)
-#   LITMUS_ROOT   unpacked litmus (optional; litmus is skipped without it)
-#   READY_TIMEOUT_SECS  wait for each `wrangler dev` (default 1200)
+# Run both Workers locally with fakesrv and the bridge's pinned Wrangler.
+# Set LITMUS_ROOT to the package root to include the WebDAV conformance tests.
+# Override S3_PORT, DAV_PORT and FAKESRV_PORT on a shared host.
 
 set -euo pipefail
 set +x
@@ -80,9 +54,11 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   return 0
 fi
 
-for tool in curl jq openssl rclone python3 npx; do
+for tool in curl jq openssl rclone python3 bc; do
   command -v "$tool" >/dev/null || fail "prerequisite" "$tool on PATH" "not found"
 done
+WRANGLER="$S3_DIR/node_modules/.bin/wrangler"
+[[ -x $WRANGLER ]] || fail "prerequisite" "npm ci in workers/s3-bridge" "missing Wrangler"
 TARGET_DIR=${CARGO_TARGET_DIR:-$REPO_DIR/target}
 FAKESRV_BIN=${FAKESRV_BIN:-$TARGET_DIR/debug/fakesrv}
 [[ -x $FAKESRV_BIN ]] || fail "prerequisite" "an executable fakesrv (FAKESRV_BIN)" "$FAKESRV_BIN"
@@ -93,6 +69,7 @@ for p in "$S3_PORT" "$DAV_PORT" "${FAKESRV_PORT:-11129}"; do
 done
 
 T=$(mktemp -d /tmp/velmora-dav-e2e.XXXXXX)
+export WRANGLER_REGISTRY_PATH="$T/registry"
 PIDS=()
 SECRETS=()
 stop_group() {
@@ -157,19 +134,19 @@ printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" >"$T/admin.hdr"
 unset KEK NNTP_PASS
 
 log "applying D1 migrations to a throwaway local state"
-(cd "$S3_DIR" && npx --yes wrangler@4 d1 migrations apply velmora-catalog-dev --local --env dev \
+(cd "$S3_DIR" && "$WRANGLER" d1 migrations apply velmora-catalog-dev --local --env dev \
   --persist-to "$T/state" >"$T/migrate.log" 2>&1 </dev/null) ||
   { redacted_tail "$T/migrate.log"; fail "d1 migrations apply" "exit 0" "non-zero"; }
 
 log "starting the storage Worker on $S3_PORT (the first run compiles it)"
 # `exec setsid`: the background job itself leads the new process group, so
 # cleanup stops wrangler and workerd with it.
-(cd "$S3_DIR" && exec setsid npx --yes wrangler@4 dev --env dev --local --ip 127.0.0.1 --port "$S3_PORT" \
+(cd "$S3_DIR" && exec setsid "$WRANGLER" dev --env dev --local --ip 127.0.0.1 --port "$S3_PORT" \
   --persist-to "$T/state" --show-interactive-dev-session=false >"$T/s3.log" 2>&1 </dev/null) &
 PIDS+=($!)
 wait_port "$S3_PORT" "${PIDS[-1]}" "$T/s3.log"
 log "starting the gateway on $DAV_PORT"
-(cd "$DAV_DIR" && exec setsid npx --yes wrangler@4 dev --env dev --local --ip 127.0.0.1 --port "$DAV_PORT" \
+(cd "$DAV_DIR" && exec setsid "$WRANGLER" dev --env dev --local --ip 127.0.0.1 --port "$DAV_PORT" \
   --var DAV_ENABLED:true --var "S3_HOST:127.0.0.1:$S3_PORT" --persist-to "$T/state" --show-interactive-dev-session=false \
   >"$T/dav.log" 2>&1 </dev/null) &
 PIDS+=($!)

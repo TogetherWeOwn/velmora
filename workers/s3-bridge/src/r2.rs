@@ -11,51 +11,41 @@
 //! so the answer carries the size and the MD5 R2 reports (the etag of an
 //! object written by one put) and the caller compares them with what it
 //! sent. The custom metadata of such a blob has no `cipher-sha256`.
-//!
-//! Dev only: `DEV_TOMBSTONE_PUT_DELAY_MS` makes every put of a tombstone
-//! record to the safety store wait that long first (a slow store), so the
-//! local acceptance run can make a DeleteObjects outlast a client's read
-//! timeout. Outside `ENVIRONMENT=dev` the variable is ignored.
 
 use std::collections::HashMap;
 
 use futures_util::StreamExt;
 
+use velmora_bridge::metrics::download::{record, Operation, Tier};
 use velmora_bridge::recovery::{
     is_protected_key, record_name, RecordKind, Unpublished, ERR_RECORD_DELETE,
 };
 use velmora_bridge::{
-    BlobEntry, BlobMeta, BlobStore, BridgeError, ByteSpan, ByteStream, PutReceipt, Result,
-    StreamMeta,
+    BlobEntry, BlobIdentity, BlobMeta, BlobStore, BridgeError, ByteSpan, ByteStream, PutReceipt,
+    ReadAheadBlob, Result, StreamMeta,
 };
 use worker::js_sys::{ArrayBuffer, Object, Promise, Reflect, Uint8Array};
 use worker::wasm_bindgen::prelude::wasm_bindgen;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::web_sys::ReadableStream;
-use worker::{Bucket, FixedLengthStream, Range};
+use worker::{Bucket, Conditional, FixedLengthStream, Range};
 
 /// R2 range offsets travel as JS numbers (workers-rs panics above this).
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
 
-/// The most a `get` reserves up front; a larger body grows as it arrives.
 const MAX_PRESIZE: u64 = 32 * 1024 * 1024;
 
 pub struct R2Blobs {
     bucket: Bucket,
-    /// Dev only: the wait before a tombstone put, in milliseconds.
+    tier: Tier,
     tombstone_delay_ms: u32,
 }
 
-/// Name of the dev-only tombstone put delay variable.
 pub const DEV_TOMBSTONE_PUT_DELAY_MS: &str = "DEV_TOMBSTONE_PUT_DELAY_MS";
 
-/// Most a tombstone put may be held back.
 const MAX_TOMBSTONE_DELAY_MS: u32 = 60_000;
 
-/// `dev` is the validated environment. Outside dev the value is never
-/// read (0). In dev, absent or empty is 0, and anything other than an
-/// integer up to [`MAX_TOMBSTONE_DELAY_MS`] is refused.
 pub fn tombstone_delay_from_var(dev: bool, raw: Option<&str>) -> std::result::Result<u32, String> {
     if !dev {
         return Ok(0);
@@ -71,22 +61,62 @@ pub fn tombstone_delay_from_var(dev: bool, raw: Option<&str>) -> std::result::Re
 }
 
 impl R2Blobs {
-    pub fn new(bucket: Bucket) -> Self {
+    pub fn new(bucket: Bucket, tier: Tier) -> Self {
         R2Blobs {
             bucket,
+            tier,
             tombstone_delay_ms: 0,
         }
     }
 
-    /// Dev only (see the module docs).
     pub fn with_tombstone_delay(mut self, ms: u32) -> Self {
         self.tombstone_delay_ms = ms;
         self
     }
+
+    fn record_read(&self, result: &Result<Option<Vec<u8>>>) {
+        let op = match result {
+            Ok(Some(bytes)) => Operation::ReadBytes(bytes.len() as u64),
+            Ok(None) => Operation::Missing,
+            Err(_) => Operation::ReadError,
+        };
+        record(self.tier, op);
+    }
 }
 
-fn blob_err(class: &'static str) -> impl Fn(worker::Error) -> BridgeError {
-    move |_| BridgeError::Blob(format!("r2: {class} failed"))
+/// `r2: <op> failed[: <class>][ (<code>)]`. Of R2's message only a class
+/// from a fixed list and the code it ends with are kept (R2 ends its
+/// errors with one, e.g. `(10001)`), for the request log
+/// (`velmora_bridge::metrics::Fault`); never the text itself.
+fn blob_err(op: &'static str) -> impl Fn(worker::Error) -> BridgeError {
+    move |e| BridgeError::Blob(format!("r2: {op} failed{}", r2_detail(&e.to_string())))
+}
+
+fn r2_detail(text: &str) -> String {
+    let class = if text.contains("Network connection lost") {
+        ": network lost"
+    } else if text.contains("timed out") || text.contains("timeout") {
+        ": timeout"
+    } else if text.contains("internal error") {
+        ": internal"
+    } else if text.contains("stream") {
+        ": stream"
+    } else {
+        ""
+    };
+    match r2_code(text) {
+        Some(code) => format!("{class} ({code})"),
+        None => class.to_string(),
+    }
+}
+
+/// The number in parentheses that an R2 error ends with.
+fn r2_code(text: &str) -> Option<u32> {
+    let digits = text.trim_end().strip_suffix(')')?.rsplit_once('(')?.1;
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -108,7 +138,6 @@ fn stream_metadata(meta: &StreamMeta<'_>) -> HashMap<String, String> {
     ])
 }
 
-/// The MD5 an etag names: exactly 32 hex digits, or nothing.
 fn etag_md5(etag: &str) -> Option<[u8; 16]> {
     let raw = etag.as_bytes();
     if raw.len() != 32 {
@@ -123,7 +152,6 @@ fn etag_md5(etag: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The R2 range for a non-empty span; refuses offsets R2 cannot address.
 fn r2_range(span: ByteSpan) -> Result<Range> {
     if span
         .start
@@ -138,7 +166,6 @@ fn r2_range(span: ByteSpan) -> Result<Range> {
     })
 }
 
-/// An empty span is valid up to and including the end of the object.
 fn empty_span(span: ByteSpan, size: u64) -> Result<Vec<u8>> {
     if span.start > size {
         return Err(BridgeError::Blob("r2: range past end".into()));
@@ -146,19 +173,13 @@ fn empty_span(span: ByteSpan, size: u64) -> Result<Vec<u8>> {
     Ok(Vec::new())
 }
 
-/// Why a body read failed.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum BodyError {
-    /// The body ended before the expected length.
     Short,
-    /// The body went on past the expected length.
     Long,
-    /// The runtime failed the read.
     Read,
 }
 
-/// Plain reads of a body: `Ok(0)` is its end. A read never returns more
-/// than `dst.len()` bytes, and is never asked for 0.
 trait BodyReads {
     async fn read(&mut self, dst: &mut [u8]) -> std::result::Result<usize, BodyError>;
 }
@@ -173,12 +194,25 @@ async fn fill_body<R: BodyReads>(
     reads: &mut R,
     expected: u64,
 ) -> std::result::Result<Vec<u8>, BodyError> {
-    // Only a 32-bit target refuses here, and no extent comes near 4 GiB.
+    fill_body_with_capacity(reads, expected, false).await
+}
+
+async fn fill_body_with_capacity<R: BodyReads>(
+    reads: &mut R,
+    expected: u64,
+    exact_capacity: bool,
+) -> std::result::Result<Vec<u8>, BodyError> {
     let room = usize::try_from(expected)
         .ok()
         .and_then(|e| e.checked_add(1))
         .ok_or(BodyError::Read)?;
-    let mut bytes = Vec::new();
+    // A speculative caller already budgeted this capacity; do not let
+    // geometric Vec growth exceed it.
+    let mut bytes = if exact_capacity {
+        Vec::with_capacity(room)
+    } else {
+        Vec::new()
+    };
     let mut filled = 0;
     loop {
         if filled == bytes.len() {
@@ -199,32 +233,29 @@ async fn fill_body<R: BodyReads>(
     Ok(bytes)
 }
 
-/// Largest single read asked of R2, and so the most the runtime buffer
-/// holds. R2 fills about 64 KiB per read whatever the size (up to about
-/// 400 KiB measured), so 256 KiB loses nothing.
 const MAX_READ: u64 = 256 * 1024;
 
 /// A body read with a BYOB reader into one runtime buffer that every read
 /// reuses. The default reader hands R2 bodies out in 4 KiB chunks, each a
-/// new array that is copied twice on its way into the body; a BYOB read is
-/// about 64 KiB, copied once, into its place in the body.
+/// new array that is copied twice on its way into the body. Batched BYOB
+/// reads copy once, directly into their place in the body.
 struct ByobReads {
     reader: ByobReader,
-    /// The runtime buffer; a read transfers it and hands it back.
     buffer: Option<ArrayBuffer>,
 }
 
 #[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
 extern "C" {
-    /// A `ReadableStream` of bytes.
     type ByteBody;
-    /// A `ReadableStreamBYOBReader`.
     type ByobReader;
     #[wasm_bindgen(method, catch, js_name = getReader)]
     fn byob_reader(this: &ByteBody, options: &Object) -> std::result::Result<ByobReader, JsValue>;
-    #[wasm_bindgen(method, catch)]
-    fn read(this: &ByobReader, view: &Uint8Array) -> std::result::Result<Promise, JsValue>;
-    /// What a read resolves to.
+    #[wasm_bindgen(method, catch, js_name = readAtLeast)]
+    fn read_at_least(
+        this: &ByobReader,
+        min_bytes: u32,
+        view: &Uint8Array,
+    ) -> std::result::Result<Promise, JsValue>;
     type ReadResult;
     #[wasm_bindgen(method, getter)]
     fn done(this: &ReadResult) -> bool;
@@ -254,11 +285,13 @@ impl ByobReads {
 
 impl BodyReads for ByobReads {
     async fn read(&mut self, dst: &mut [u8]) -> std::result::Result<usize, BodyError> {
-        // The buffer is gone only after a read that failed or ended.
         let buffer = self.buffer.take().ok_or(BodyError::Read)?;
         let want = buffer.byte_length().min(dst.len() as u32);
         let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, want);
-        let promise = self.reader.read(&view).map_err(|_| BodyError::Read)?;
+        let promise = self
+            .reader
+            .read_at_least(want, &view)
+            .map_err(|_| BodyError::Read)?;
         let result: ReadResult = JsFuture::from(promise)
             .await
             .map_err(|_| BodyError::Read)?
@@ -272,12 +305,93 @@ impl BodyReads for ByobReads {
             return Ok(0);
         }
         let n = filled.length() as usize;
-        if n > dst.len() {
+        if n == 0 || n > dst.len() {
             return Err(BodyError::Read);
         }
         filled.copy_to(&mut dst[..n]);
         self.buffer = Some(filled.buffer());
         Ok(n)
+    }
+}
+
+async fn read_body(object: worker::Object, span: Option<ByteSpan>) -> Result<Vec<u8>> {
+    read_body_with_capacity(object, span, false).await
+}
+
+async fn read_body_with_capacity(
+    object: worker::Object,
+    span: Option<ByteSpan>,
+    exact_capacity: bool,
+) -> Result<Vec<u8>> {
+    let body = object
+        .body()
+        .ok_or_else(|| BridgeError::Blob("r2: get returned no body".into()))?;
+    let expected = span.map_or_else(|| object.size(), |s| s.len);
+    let stream = match body.response_body().map_err(blob_err("get body"))? {
+        worker::ResponseBody::Stream(stream) => stream,
+        _ => return Err(BridgeError::Blob("r2: get returned no body".into())),
+    };
+    let Some(mut reads) = ByobReads::new(&stream, expected) else {
+        return Err(BridgeError::Blob("r2: get body failed".into()));
+    };
+    let result = if exact_capacity {
+        fill_body_with_capacity(&mut reads, expected, true).await
+    } else {
+        fill_body(&mut reads, expected).await
+    };
+    result.map_err(|e| {
+        BridgeError::Blob(
+            match (e, span) {
+                (BodyError::Short, Some(_)) => "r2: short range",
+                (BodyError::Short, None) => "r2: short body",
+                (BodyError::Long, _) => "r2: long body",
+                (BodyError::Read, _) => "r2: get body failed",
+            }
+            .into(),
+        )
+    })
+}
+
+impl velmora_bridge::audit::AuditSource for R2Blobs {
+    async fn page(&self, prefix: &str, after: &str) -> Result<velmora_bridge::audit::AuditPage> {
+        use velmora_bridge::audit::{AuditEntry, AuditPage, PAGE_SIZE};
+        let page = self
+            .bucket
+            .list()
+            .prefix(prefix)
+            .start_after(after)
+            .limit(PAGE_SIZE)
+            .execute()
+            .await
+            .map_err(blob_err("audit list"))?;
+        Ok(AuditPage {
+            objects: page
+                .objects()
+                .iter()
+                .map(|o| AuditEntry {
+                    key: o.key(),
+                    size: o.size(),
+                    uploaded: velmora_bridge::UnixMs(o.uploaded().as_millis() as i64),
+                })
+                .collect(),
+            truncated: page.truncated(),
+        })
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let Some(object) = self
+            .bucket
+            .get(key)
+            .execute()
+            .await
+            .map_err(blob_err("audit get"))?
+        else {
+            return Ok(None);
+        };
+        if object.size() > velmora_bridge::remote::MAX_AUDIT_BYTES as u64 {
+            return Ok(None);
+        }
+        read_body(object, None).await.map(Some)
     }
 }
 
@@ -289,14 +403,44 @@ impl BlobStore for R2Blobs {
             let wait = std::time::Duration::from_millis(u64::from(self.tombstone_delay_ms));
             worker::Delay::from(wait).await;
         }
-        self.bucket
+        let expected = bytes.len() as u64;
+        record(self.tier, Operation::Put);
+        let stored = self
+            .bucket
             .put(key, bytes)
             .custom_metadata(custom_metadata(meta))
             .sha256(meta.cipher_sha256.to_vec())
             .execute()
             .await
-            .map_err(blob_err("put"))?;
+            .map_err(blob_err("put"))?
+            .ok_or_else(|| BridgeError::Blob("r2: put returned no object".into()))?;
+        if stored.size() != expected || stored.etag().is_empty() {
+            return Err(BridgeError::Blob("r2: invalid put receipt".into()));
+        }
         Ok(())
+    }
+
+    /// R2's own condition: the put runs only if no object has the key
+    /// (`etagDoesNotMatch: "*"`, `If-None-Match: *`), and answers no
+    /// object when one has it. Drilled on live R2 through the binding
+    /// (2026-11-28): a second put under the condition answered `null`
+    /// and left the first object as it was, and of ten concurrent puts
+    /// exactly one stored, in every round.
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        record(self.tier, Operation::Put);
+        let stored = self
+            .bucket
+            .put(key, bytes)
+            .custom_metadata(custom_metadata(meta))
+            .sha256(meta.cipher_sha256.to_vec())
+            .only_if(Conditional {
+                etag_does_not_match: Some("*".to_string()),
+                ..Conditional::default()
+            })
+            .execute()
+            .await
+            .map_err(blob_err("put"))?;
+        Ok(stored.is_some())
     }
 
     async fn put_stream(
@@ -306,9 +450,8 @@ impl BlobStore for R2Blobs {
         body: ByteStream,
         meta: &StreamMeta<'_>,
     ) -> Result<PutReceipt> {
-        // The cause of a failed piece stays with the caller; R2 only has
-        // to see that the stream failed.
         let pieces = body.map(|piece| piece.map_err(|_| worker::Error::from("stream failed")));
+        record(self.tier, Operation::Put);
         let object = self
             .bucket
             .put(key, FixedLengthStream::wrap(pieces, len))
@@ -339,47 +482,93 @@ impl BlobStore for R2Blobs {
             Some(s) => req = req.range(r2_range(s)?),
             None => {}
         }
-        let Some(object) = req.execute().await.map_err(blob_err("get"))? else {
-            return Ok(None);
+        record(
+            self.tier,
+            Operation::Get {
+                range_bytes: span.map_or(0, |span| span.len),
+            },
+        );
+        let result = match req.execute().await.map_err(blob_err("get")) {
+            Ok(Some(object)) => read_body(object, span).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
         };
-        let body = object
-            .body()
-            .ok_or_else(|| BridgeError::Blob("r2: get returned no body".into()))?;
-        let expected = span.map_or_else(|| object.size(), |s| s.len);
-        let stream = match body.response_body().map_err(blob_err("get body"))? {
-            worker::ResponseBody::Stream(stream) => stream,
-            _ => return Err(BridgeError::Blob("r2: get returned no body".into())),
+        self.record_read(&result);
+        result
+    }
+
+    async fn get_for_read_ahead(
+        &self,
+        key: &str,
+        reserve: impl FnOnce(u64) -> bool,
+    ) -> Result<ReadAheadBlob> {
+        record(self.tier, Operation::Get { range_bytes: 0 });
+        let object = match self
+            .bucket
+            .get(key)
+            .execute()
+            .await
+            .map_err(blob_err("get"))
+        {
+            Ok(Some(object)) => object,
+            Ok(None) => {
+                record(self.tier, Operation::Missing);
+                return Ok(ReadAheadBlob::Missing);
+            }
+            Err(error) => {
+                record(self.tier, Operation::ReadError);
+                return Err(error);
+            }
         };
-        let Some(mut reads) = ByobReads::new(&stream, expected) else {
-            return Err(BridgeError::Blob("r2: get body failed".into()));
-        };
-        let bytes = fill_body(&mut reads, expected).await;
-        bytes.map(Some).map_err(|e| {
-            BridgeError::Blob(
-                match (e, span) {
-                    (BodyError::Short, Some(_)) => "r2: short range",
-                    (BodyError::Short, None) => "r2: short body",
-                    (BodyError::Long, _) => "r2: long body",
-                    (BodyError::Read, _) => "r2: get body failed",
+        if !reserve(object.size()) {
+            // No body bytes have been copied out of the binding. Cancel the
+            // unread stream so a rejected prefetch does not hold a slot.
+            if let Some(body) = object.body() {
+                if let Ok(worker::ResponseBody::Stream(stream)) = body.response_body() {
+                    let _ = JsFuture::from(stream.cancel()).await;
                 }
-                .into(),
-            )
-        })
+            }
+            return Ok(ReadAheadBlob::Skipped);
+        }
+        let result = read_body_with_capacity(object, None, true).await;
+        match &result {
+            Ok(bytes) => record(self.tier, Operation::ReadBytes(bytes.len() as u64)),
+            Err(_) => record(self.tier, Operation::ReadError),
+        }
+        result.map(ReadAheadBlob::Body)
     }
 
     async fn head(&self, key: &str) -> Result<Option<u64>> {
+        record(self.tier, Operation::Head);
         let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
         Ok(object.map(|o| o.size()))
+    }
+
+    /// The SHA-256 R2 checked the body against at a `put` (the digest
+    /// `put` hands it), from the object's checksums. A blob written by
+    /// `put_stream` has none.
+    async fn head_identity(&self, key: &str) -> Result<Option<BlobIdentity>> {
+        record(self.tier, Operation::Head);
+        let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
+        Ok(object.map(|o| BlobIdentity {
+            size: o.size(),
+            sha256: o
+                .checksum()
+                .sha256
+                .and_then(|digest| <[u8; 32]>::try_from(digest.as_slice()).ok()),
+        }))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
         if is_protected_key(key) {
             return Err(ERR_RECORD_DELETE);
         }
+        record(self.tier, Operation::Delete);
         self.bucket.delete(key).await.map_err(blob_err("delete"))
     }
 
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
+        record(self.tier, Operation::Delete);
         self.bucket
             .delete(refused.key())
             .await
@@ -397,6 +586,7 @@ impl BlobStore for R2Blobs {
                 Some(c) => req.cursor(c.clone()),
                 None => req.start_after(start_after),
             };
+            record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             keys.extend(page.objects().iter().map(worker::Object::key));
             cursor = match (page.truncated(), page.cursor()) {
@@ -428,6 +618,7 @@ impl BlobStore for R2Blobs {
                 Some(c) => req.cursor(c.clone()),
                 None => req.start_after(start_after),
             };
+            record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             entries.extend(page.objects().iter().map(|o| BlobEntry {
                 key: o.key(),
@@ -450,6 +641,37 @@ impl BlobStore for R2Blobs {
 mod tests {
     use super::*;
     use velmora_bridge::{BucketId, ExtentId};
+
+    #[test]
+    fn an_r2_error_keeps_its_class_and_code_only() {
+        let err = |text: &str| match blob_err("put")(worker::Error::RustError(text.into())) {
+            BridgeError::Blob(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            err("put: We encountered an internal error. Please try again. (10001)"),
+            "r2: put failed: internal (10001)"
+        );
+        assert_eq!(
+            err("Network connection lost."),
+            "r2: put failed: network lost"
+        );
+        assert_eq!(
+            err("put: The specified object name is not valid. (10020)"),
+            "r2: put failed (10020)"
+        );
+        assert_eq!(err("put: photos/2024 (secret)"), "r2: put failed");
+        assert_eq!(err("put: (1234567)"), "r2: put failed");
+        for text in [
+            "put: We encountered an internal error. Please try again. (10001)",
+            "Network connection lost.",
+            "put: (10058)",
+        ] {
+            let fault = velmora_bridge::metrics::Fault::of(&BridgeError::Blob(err(text)));
+            assert_eq!(fault.variant(), "Blob");
+            assert!(fault.code().starts_with("r2_put"), "{}", fault.code());
+        }
+    }
 
     #[test]
     fn metadata_names_bucket_extent_and_digest() {
@@ -518,8 +740,6 @@ mod tests {
         .is_err());
     }
 
-    /// Reads from a script: each step is how many bytes the next read
-    /// gives at most (or a failure), out of `body`.
     struct Scripted {
         body: Vec<u8>,
         at: usize,
@@ -601,7 +821,6 @@ mod tests {
             run(fill_body(&mut scripted(100, failing), 100)),
             Err(BodyError::Read)
         );
-        // A body that fails at its end is not taken as complete.
         let failing_end = vec![Some(100), None];
         assert_eq!(
             run(fill_body(&mut scripted(100, failing_end), 100)),

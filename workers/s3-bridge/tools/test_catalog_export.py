@@ -631,8 +631,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assertEqual(manifest["sql_bytes"], self.fixture.stat().st_size)
 
     def oversized_multiline_dump(self):
-        # Neither physical line is over the 100,000-byte limit; together
-        # they are one statement with an embedded semicolon and newline.
         self.fixture.write_text("CREATE TABLE fixture (value TEXT);\n"
                                 "INSERT INTO fixture VALUES ('" + "a" * 55_000 + ";\n" +
                                 "b" * 55_989 + "');\n", encoding="utf-8")
@@ -646,8 +644,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assertEqual(list(self.bucket.rglob("*")), [])
 
     def test_export_and_import_allow_multiline_statement_at_byte_limit(self):
-        # SQL bytes count both the embedded and final newlines, and the
-        # multibyte characters. Neither the first ';' nor newline ends it.
         self.fixture.write_bytes("CREATE TABLE t (x);\r\nINSERT INTO t VALUES ('é;\r\n雪');\r\n"
                                  .encode("utf-8"))
         self.env["VELMORA_TEST_SQL_FILE_BYTES"] = str(self.fixture.stat().st_size)
@@ -776,7 +772,6 @@ class CatalogueScripts(unittest.TestCase):
             with os.fdopen(os.open(work / "winner-checked", os.O_RDWR), "rb") as gate:
                 self.assertTrue(select.select([gate], [], [], 10)[0], "winner did not check manifest")
                 self.assertEqual(gate.read(2), b"go")
-            # Simulate another host (different lock directory, same R2 store).
             other_host = work / "other-host"
             other_host.mkdir()
             loser = self.call_script("export", FAKE_RACE="loser", FAKE_FIXTURE=str(loser_sql),
@@ -809,7 +804,6 @@ class CatalogueScripts(unittest.TestCase):
         for size in (len(compressed), 1):
             with self.subTest(part_bytes=size):
                 if size == 1:
-                    # Use a small fixture so one-byte parts stay within the suffix limit.
                     self.fixture.write_text("CREATE TABLE fixture (value TEXT);\n")
                     self.env["FAKE_DATE"] = "1760000000124"
                 self.env["VELMORA_EXPORT_PART_BYTES"] = str(size)
@@ -893,7 +887,6 @@ class CatalogueScripts(unittest.TestCase):
             thread = threading.Thread(target=api.serve_forever, daemon=True)
             thread.start()
             try:
-                # Isolate Wrangler from host credentials, profiles, proxies and metrics.
                 result = self.call_script("import", "TARGET", MS, wrangler_args=args,
                                           PATH=f"{work}{os.pathsep}{os.environ['PATH']}", HOME=str(work),
                                           CI="true", WRANGLER_SEND_METRICS="false", NO_PROXY="127.0.0.1",
@@ -911,16 +904,14 @@ class CatalogueScripts(unittest.TestCase):
     def test_real_wrangler_uuid_name_collision_cannot_redirect_import(self):
         result, requests, r2_requests = self.loopback_import(ACCOUNT_ID)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Real Wrangler: the missing manifest's --pipe diagnostic permits the
-        # legacy fallback, and the SQL stream contains data rather than CLI logs.
         prefix = f"/client/v4/accounts/{ACCOUNT_ID}/r2/buckets/{BUCKET}/objects/d1/{SOURCE}/{MS}"
         self.assertEqual(r2_requests, [f"{prefix}.manifest.json", f"{prefix}.sql"])
         self.assertIn("legacy export without a manifest", result.stdout)
         path = f"/client/v4/accounts/{ACCOUNT_ID}/d1/database/{DATABASE_ID}"
-        self.assertEqual(requests[0][:2], ("GET", path))  # operator's TARGET binding
+        self.assertEqual(requests[0][:2], ("GET", path))
         self.assertTrue(all(url in (path, f"{path}/query", f"{path}/import") for _, url, _ in requests[1:]),
                         [url for _, url, _ in requests])
-        self.assertEqual(sum(url == f"{path}/import" for _, url, _ in requests), 3)  # claim and two batches
+        self.assertEqual(sum(url == f"{path}/import" for _, url, _ in requests), 3)
         queries = [body["sql"] for _, url, body in requests if url == f"{path}/query"]
         self.assertTrue(any(sql.startswith("WITH ") for sql in queries), queries)
         self.assertEqual(queries[-1], "DROP TABLE _velmora_import_incomplete")
@@ -966,7 +957,7 @@ class CatalogueScripts(unittest.TestCase):
         self.assert_refused(result, f"the SQL export is {manifest['sql_bytes']} bytes, "
                                     "over the 100 bytes allowed for this test; "
                                     "this export could not be restored by catalog-import.sh")
-        self.assertEqual(len(self.calls()) - before, 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()) - before, 4)
 
     def test_import_stops_decompression_one_byte_past_the_bound(self):
         ms, prefix, manifest, _ = self.export()
@@ -1035,7 +1026,6 @@ class CatalogueScripts(unittest.TestCase):
                             f"decompression failed for {prefix}.sql.zst")
 
     def test_import_rejects_oversized_reassembled_statement_before_loading(self):
-        # Simulate a manifest made by an exporter that had no statement cap.
         self.oversized_multiline_dump()
         sql = self.fixture.read_bytes()
         compressed = subprocess.run(["zstd", "-q", "-c"], input=sql,
@@ -1364,7 +1354,6 @@ class CatalogueScripts(unittest.TestCase):
     def test_integer_cursor_is_text_even_on_older_sqlite_json(self):
         make_query = runpy.run_path(str(ROOT / "ops" / "sql_longest_statement.py"))["verification_query"]
         with sqlite3.connect(":memory:") as target:
-            # Emulate SQLite 3.37.2's numeric quote() output inside JSON.
             target.create_function("quote", 1, lambda value: value)
             target.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
             target.execute("INSERT INTO t VALUES (9007199254740993)")
@@ -1460,8 +1449,6 @@ class CatalogueScripts(unittest.TestCase):
             self.assertEqual(next_id, 21)
 
     def test_split_works_without_python311_authorizer_clearing(self):
-        # Python 3.10's sqlite binding registers None as the callback instead
-        # of removing it; any authorized operation then gets SQLITE_DENY.
         connect = sqlite3.connect
 
         class Python310Connection:
@@ -1560,7 +1547,6 @@ class CatalogueScripts(unittest.TestCase):
         self.assert_refused(self.run_script("import", "scratch-db", ms), f"invalid manifest {key}")
 
     def test_manifest_without_format_is_format_1(self):
-        # Both formats used before attempt IDs had the same part keys.
         ms, prefix, manifest, _ = self.export()
         key = f"{prefix}.manifest.json"
         del manifest["format"]
@@ -1601,7 +1587,7 @@ class CatalogueScripts(unittest.TestCase):
         self.object_path(key).write_text(json.dumps(manifest))
         before = len(self.calls())
         self.assert_refused(self.run_script("import", "scratch-db", ms), f"invalid manifest {key}")
-        self.assertEqual(len(self.calls()) - before, 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()) - before, 4)
 
     def test_nonempty_target(self):
         ms, _, _, _ = self.export()
@@ -1663,7 +1649,7 @@ class CatalogueScripts(unittest.TestCase):
         result = self.run_script("import", "scratch-db", MS)
         log = self.assert_kept_log(result, f"catalog-import: could not read {prefix}.manifest.json, see ")
         self.assertEqual(log.read_text().strip(), self.env["FAKE_MISSING"])
-        self.assertEqual(len(self.calls()), 4)  # resolve, confirm account, preflight, GET
+        self.assertEqual(len(self.calls()), 4)
 
     def test_manifest_get_failure_does_not_load_legacy(self):
         prefix = f"d1/{SOURCE}/{MS}"
@@ -1682,7 +1668,7 @@ class CatalogueScripts(unittest.TestCase):
                 self.assertEqual(log.read_text().splitlines(),
                                  [f"stub manifest error line {line:02d}" for line in range(25)])
                 self.assertNotIn("stub manifest error", result.stderr)
-                self.assertEqual(len(self.calls()) - before, 5 if remote else 4)  # rclone also lists
+                self.assertEqual(len(self.calls()) - before, 5 if remote else 4)
 
     def test_empty_downloads(self):
         ms, prefix, manifest, _ = self.export()
@@ -1745,6 +1731,197 @@ class CatalogueScripts(unittest.TestCase):
         for action in ("export", "import"):
             with self.subTest(action=action):
                 subprocess.run(["bash", "-n", ROOT / "ops" / f"catalog-{action}.sh"], check=True)
+
+
+class CatalogueReplayScript(unittest.TestCase):
+    def test_lost_damage_response_does_not_exit_clean(self):
+        requests = []
+        lost = dict(manifests=2, published=1, present=0,
+                    damaged_unpublished=["generation-a"])
+        retry = dict(lost, published=0, present=1, damaged_unpublished=[])
+        for report in (lost, retry):
+            report.update(damaged_total=0, damaged=[], held_missing_total=0,
+                          unpublishable=[], unreadable=[], twins=[], held_missing=[],
+                          other_bucket_total=0, other_bucket=[], next=None)
+
+        class RestoreHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                if len(requests) == 1:
+                    self.close_connection = True
+                    return
+                data = json.dumps(retry).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            token = tmp / "admin"
+            token.write_text("local-fixture-not-a-secret\n")
+            token.chmod(0o600)
+            sleep = tmp / "sleep"
+            sleep.write_text("#!/bin/sh\nexit 0\n")
+            sleep.chmod(0o700)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}",
+                       VELMORA_ADMIN_TOKEN_FILE=str(token), VELMORA_REPLAY_RETRIES="1",
+                       NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            with ThreadingHTTPServer(("127.0.0.1", 0), RestoreHandler) as server:
+                worker = threading.Thread(target=server.serve_forever)
+                worker.start()
+                try:
+                    result = subprocess.run(
+                        ["bash", ROOT / "ops" / "catalog-replay.sh",
+                         f"http://127.0.0.1:{server.server_port}", "0"],
+                        capture_output=True, text=True, env=env, timeout=10,
+                    )
+                finally:
+                    server.shutdown()
+                    worker.join()
+        self.assertEqual(requests, [("/_admin/restore", {"since_ms": 0})] * 2)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("damage diagnostics may be incomplete", result.stderr)
+        self.assertEqual(json.loads(result.stdout.split("\n", 1)[1])["damaged_unpublished"], [])
+
+    def run_replay(self, handler, retries="1"):
+        """Runs the real script against `handler` on loopback; `sleep` is a
+        stub that records each call."""
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            token = tmp / "admin"
+            token.write_text("local-fixture-not-a-secret\n")
+            token.chmod(0o600)
+            slept = tmp / "slept"
+            sleep = tmp / "sleep"
+            sleep.write_text(f"#!/bin/sh\necho \"$1\" >>{slept}\nexit 0\n")
+            sleep.chmod(0o700)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}",
+                       VELMORA_ADMIN_TOKEN_FILE=str(token), VELMORA_REPLAY_RETRIES=retries,
+                       NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                worker = threading.Thread(target=server.serve_forever)
+                worker.start()
+                try:
+                    result = subprocess.run(
+                        ["bash", ROOT / "ops" / "catalog-replay.sh",
+                         f"http://127.0.0.1:{server.server_port}", "0"],
+                        capture_output=True, text=True, env=env, timeout=120,
+                    )
+                finally:
+                    server.shutdown()
+                    worker.join()
+            return result, (slept.read_text().split() if slept.exists() else [])
+
+    @staticmethod
+    def tenant_state_worker(missing_disables, missing_tenants, page=50, conflict=None):
+        """The restore route's answers for a replay that begins with the
+        tenant state: one page of names per call, `next` to go on from,
+        then one step of objects that ends the replay."""
+        bodies = []
+
+        def report(**fields):
+            base = dict(disables=0, tenants=0, tenant_conflicts=[], manifests=0, published=0,
+                        present=0, superseded=0, extents=0, article_plans=0, safety_missing=0,
+                        tombstones=0, deleted=0, duplicate=0, unpublishable=[],
+                        damaged_unpublished=[], other_bucket_total=0, other_bucket=[],
+                        held_checked=0, held_missing_total=0, held_missing=[],
+                        damaged_total=0, damaged=[], twins=[], unreadable=[], next=None)
+            base.update(fields)
+            return base
+
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                bodies.append(body)
+                cursor = body.get("cursor") or {"phase": "disables", "after": 0}
+                status = 200
+                if cursor["phase"] == "disables":
+                    at = cursor["after"]
+                    done = max(0, min(page, missing_disables - at))
+                    nxt = ({"phase": "disables", "after": at + page}
+                           if at + page < missing_disables else {"phase": "tenants", "after": 0})
+                    out = report(disables=done, next=nxt)
+                elif cursor["phase"] == "tenants":
+                    at = cursor["after"]
+                    if conflict is not None and conflict < at + page:
+                        status, out = 409, {"error": "OperationAborted", "message": "conflict",
+                                            "tenant_conflicts": ["t_00000000000000aa"]}
+                    else:
+                        done = max(0, min(page, missing_tenants - at))
+                        nxt = ({"phase": "tenants", "after": at + page}
+                               if at + page < missing_tenants else {"phase": "manifests", "after": 0})
+                        out = report(tenants=done, next=nxt)
+                else:
+                    out = report(manifests=1, published=1)
+                data = json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        return Worker, bodies
+
+    def test_tenant_state_pages_are_progress_not_retries(self):
+        for missing in (0, 1, 6, 12_050):
+            with self.subTest(missing=missing):
+                worker, bodies = self.tenant_state_worker(missing, missing // 2)
+                result, slept = self.run_replay(worker)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(slept, [])
+                self.assertNotIn("sent again", result.stderr)
+                total = json.loads(result.stdout.split("\n", 1)[1])
+                self.assertEqual(total["disables"], missing)
+                self.assertEqual(total["tenants"], missing // 2)
+                pages = (missing // 50 + 1) + (max(missing // 2 - 1, 0) // 50 + 1) + 1
+                self.assertGreaterEqual(len(bodies), 2)
+                self.assertLessEqual(len(bodies), pages)
+                self.assertEqual(bodies[0], {"since_ms": 0})
+                self.assertTrue(all("cursor" in b for b in bodies[1:]))
+
+    def test_a_tenant_conflict_stops_the_replay_and_names_the_ids(self):
+        worker, bodies = self.tenant_state_worker(3, 120, conflict=60)
+        result, slept = self.run_replay(worker)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(slept, [])
+        self.assertIn("tenant records conflict with the catalogue: t_00000000000000aa",
+                      result.stderr)
+        self.assertIn("keep maintenance on", result.stderr)
+
+    def test_a_real_5xx_is_still_sent_again_after_a_wait(self):
+        calls = []
+
+        class Flaky(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                calls.append(1)
+                if len(calls) == 1:
+                    data, status = b'{"error":"InternalError"}', 500
+                else:
+                    data, status = json.dumps(dict(
+                        disables=0, tenants=0, tenant_conflicts=[], manifests=0, published=0,
+                        present=0, superseded=0, extents=0, article_plans=0, safety_missing=0,
+                        tombstones=0, deleted=0, duplicate=0, unpublishable=[],
+                        damaged_unpublished=[], other_bucket_total=0, other_bucket=[],
+                        held_checked=0, held_missing_total=0, held_missing=[], damaged_total=0,
+                        damaged=[], twins=[], unreadable=[], next=None)).encode(), 200
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        result, slept = self.run_replay(Flaky)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(slept, ["35"])
 
 
 if __name__ == "__main__":

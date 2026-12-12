@@ -1,9 +1,5 @@
-//! Requests, responses and bodies, independent of the runtime.
-//!
-//! `B` is the runtime's own body (a JavaScript stream in the Worker, a
-//! buffer in tests). A body the gateway passes through, such as a
-//! download or an upload, stays a `B` from end to end and is never read
-//! by the gateway.
+//! Pass-through bodies stay in their runtime type `B` so the gateway
+//! can forward streams without reading them.
 
 /// A body: nothing, bytes the gateway made, bytes it keeps (a part that
 /// may be sent again), or a body of the runtime.

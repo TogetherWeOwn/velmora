@@ -17,6 +17,13 @@
 ))]
 pub mod peer_tls;
 
+#[cfg(any(
+    feature = "native-tls",
+    feature = "worker-pinned-tls",
+    feature = "worker-socks5-tls"
+))]
+pub mod x25519_mlkem768;
+
 #[cfg(all(feature = "worker-pinned-tls", target_arch = "wasm32"))]
 pub mod worker_pinned_tls;
 

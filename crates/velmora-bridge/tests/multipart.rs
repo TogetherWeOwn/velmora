@@ -1,17 +1,9 @@
-//! Multipart uploads through `Bridge::handle`: SigV4-signed requests over
-//! the SQLite catalogue with the D1 schema and in-memory blob stores.
-//!
-//! The catalogue is single-writer per statement batch, so a race is two
-//! batches in either order. [`Probe`] can yield to the other request right
-//! before every batch; joining two requests then runs both up to their
-//! write and lets them commit in join order, each way round.
-//!
-//! Objects are checked through the catalogue and the safety store: the
-//! committed extents are decrypted and compared with the uploaded bytes.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 use base64::Engine as _;
 use futures_util::future::join;
@@ -24,39 +16,105 @@ use velmora_bridge::config::BridgeConfig;
 use velmora_bridge::crypto::{open_range, unwrap_bdk, wrap_bdk, wrap_secret, DataKey};
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::sql::SqlCatalog;
-use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, RusqliteSql, TestKek};
+use velmora_bridge::testkit::{FakeJobs, FixedClock, MemBlobStore, RusqliteSql, TestKek, TestSql};
 use velmora_bridge::*;
 
-// None of these values is a secret: they exist only inside this test.
-/// 2026-11-13T00:00:00Z.
 const T0: UnixMs = UnixMs(1_794_528_000_000);
 const S3_HOST: &str = "127.0.0.1:8798";
 const REGION: &str = "auto";
 const RW_KEY: &str = "AKIDMULTIPARTRW00001";
-/// `rw` on bucket `alpha` only.
 const ALPHA_KEY: &str = "AKIDMULTIPARTALPHA01";
-/// `ro` on bucket `alpha`.
 const RO_KEY: &str = "AKIDMULTIPARTRO00001";
 const SIGNING_SECRET: &str = "multipart-test-signing-secret-0123456789";
 const MIB: usize = 1024 * 1024;
 const KEY: &str = "dir/big file+@.bin";
 
-// ---------------------------------------------------------------------------
-// Catalogue probe and unused NNTP
-// ---------------------------------------------------------------------------
-
-/// One statement and its parameters.
 type Recorded = (String, Vec<SqlValue>);
 
+#[derive(Clone, Copy)]
+enum RaceWrite {
+    Complete,
+    Abort,
+    UploadPart,
+}
+
+impl RaceWrite {
+    fn matches(self, sql: &str) -> bool {
+        let prefix = match self {
+            Self::Complete => "UPDATE uploads SET state = 'completed',",
+            Self::Abort => "UPDATE uploads SET state = 'aborted',",
+            Self::UploadPart => "UPDATE uploads SET revision = revision + 1",
+        };
+        sql.starts_with(prefix)
+    }
+}
+
+struct BatchPause {
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+    finished: oneshot::Sender<()>,
+}
+
+struct RaceBatch {
+    write: RaceWrite,
+    pause: RefCell<Option<BatchPause>>,
+}
+
+tokio::task_local! {
+    static RACE_BATCH: RaceBatch;
+}
+
+struct BatchControl {
+    arrived: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+    finished: oneshot::Receiver<()>,
+}
+
+fn batch_gate(write: RaceWrite) -> (RaceBatch, BatchControl) {
+    let (arrived, ready) = oneshot::channel();
+    let (allow, release) = oneshot::channel();
+    let (finished, done) = oneshot::channel();
+    (
+        RaceBatch {
+            write,
+            pause: RefCell::new(Some(BatchPause {
+                arrived,
+                release,
+                finished,
+            })),
+        },
+        BatchControl {
+            arrived: ready,
+            release: allow,
+            finished: done,
+        },
+    )
+}
+
 struct Probe {
-    db: RusqliteSql,
-    /// When set, every batch first yields to the other request.
-    yield_before_batch: Cell<bool>,
-    /// When set, every statement is kept here with its parameters.
+    db: TestSql,
+    multipart_sha256: bool,
+    simulate_large_upload: Cell<bool>,
+    simulate_large_once: Cell<bool>,
     recorded: RefCell<Option<Vec<Recorded>>>,
+    overload: Cell<Option<(&'static str, Option<&'static str>)>>,
 }
 
 impl Probe {
+    fn fault(&self, sql: &str, args: &[SqlValue]) -> Result<()> {
+        if self.overload.get().is_some_and(|(needle, key)| {
+            sql.contains(needle)
+                && key.is_none_or(|key| {
+                    args.iter()
+                        .any(|arg| matches!(arg,SqlValue::Text(s) if s==key))
+                })
+        }) {
+            self.overload.set(None);
+            Err(BridgeError::Sql("pg: overloaded".into()))
+        } else {
+            Ok(())
+        }
+    }
     fn record(&self, sql: &str, params: &[SqlValue]) {
         if let Some(log) = self.recorded.borrow_mut().as_mut() {
             log.push((sql.to_string(), params.to_vec()));
@@ -65,24 +123,66 @@ impl Probe {
 }
 
 impl Sql for Probe {
+    fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
+    fn supports_multipart_sha256(&self) -> bool {
+        self.multipart_sha256
+    }
+    fn supports_bucket_versioning(&self) -> bool {
+        self.multipart_sha256
+    }
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         self.record(sql, params);
+        self.fault(sql, params)?;
+        if sql.starts_with("SELECT (SELECT COUNT(*) FROM upload_parts")
+            && (self.simulate_large_upload.get() || self.simulate_large_once.take())
+        {
+            return Ok(vec![vec![SqlValue::Int(i64::from(
+                velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1,
+            ))]]);
+        }
         self.db.query(sql, params).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.record(sql, params);
+        self.fault(sql, params)?;
         self.db.exec(sql, params).await
     }
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        stmts.iter().for_each(|(q, p)| self.record(q, p));
-        if self.yield_before_batch.get() {
-            tokio::task::yield_now().await;
+        for (q, p) in &stmts {
+            self.record(q, p);
+            self.fault(q, p)?;
         }
-        self.db.batch(stmts).await
+        let pause = RACE_BATCH
+            .try_with(|gate| {
+                if stmts.iter().any(|(sql, _)| gate.write.matches(sql)) {
+                    gate.pause.borrow_mut().take()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(BatchPause {
+            arrived,
+            release,
+            finished,
+        }) = pause
+        {
+            arrived.send(()).expect("race controller watches arrivals");
+            release.await.expect("race controller releases the batch");
+            let result = self.db.batch(stmts).await;
+            finished
+                .send(())
+                .expect("race controller watches database results");
+            result
+        } else {
+            self.db.batch(stmts).await
+        }
     }
 }
 
-/// Multipart handlers never open an NNTP session.
 struct NoNntp;
 struct NoSession;
 
@@ -108,10 +208,6 @@ impl NntpConnector for NoNntp {
 
 type TestBridge = Bridge<SqlCatalog<Probe>, MemBlobStore, NoNntp, FakeJobs, TestKek, FixedClock>;
 
-// ---------------------------------------------------------------------------
-// Bytes, hashes, SigV4
-// ---------------------------------------------------------------------------
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -120,7 +216,6 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Deterministic incompressible test bytes.
 fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 32);
     let mut block = sha256(&[seed]);
@@ -132,13 +227,11 @@ fn test_bytes(seed: u8, len: usize) -> Vec<u8> {
     out
 }
 
-/// `"<md5 of the concatenated part MD5s>-<parts>"`.
 fn multipart_etag(parts: &[&[u8]]) -> String {
     let md5s: Vec<u8> = parts.iter().flat_map(|p| md5::compute(p).0).collect();
     format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), parts.len())
 }
 
-/// RFC 3986 unreserved bytes stay; everything else is `%XX` (uppercase).
 fn uri_encode(s: &str, keep_slash: bool) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -151,7 +244,6 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -177,8 +269,6 @@ struct Req {
     body: Vec<u8>,
 }
 
-/// Signs `method path?query` with header auth, independent of the server's
-/// verifier. `path` and `query` are decoded; extra headers are signed.
 fn sign(
     akid: &str,
     method: Method,
@@ -190,9 +280,6 @@ fn sign(
     sign_as(akid, method, path, query, extra, body, None).0
 }
 
-/// [`sign`] with an explicit `x-amz-content-sha256` (a `STREAMING-*`
-/// value): no `Content-Length` is added. Returns the request and its
-/// signature, the seed of a chunk-signature chain.
 fn sign_as(
     akid: &str,
     method: Method,
@@ -284,10 +371,6 @@ fn sign_as(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Responses
-// ---------------------------------------------------------------------------
-
 struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
@@ -302,7 +385,17 @@ impl Resp {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `"<status> <S3 error code>"`, e.g. `404 NoSuchUpload`.
+    fn expect_slow_down(&self) {
+        assert_eq!(self.outcome(), "503 SlowDown");
+        let retry_after: Vec<_> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(retry_after, ["1"], "expected exactly one Retry-After");
+    }
+
     fn outcome(&self) -> String {
         match xml_value(&self.body, "Code") {
             Some(code) => format!("{} {code}", self.status),
@@ -323,10 +416,6 @@ fn xml_value(xml: &str, tag: &str) -> Option<String> {
             .replace("&amp;", "&"),
     )
 }
-
-// ---------------------------------------------------------------------------
-// The rig
-// ---------------------------------------------------------------------------
 
 struct Rig {
     bridge: Rc<TestBridge>,
@@ -377,12 +466,22 @@ impl Rig {
     }
 
     async fn with_maintenance(maintenance: &str) -> Rig {
-        let cfg = config(maintenance);
+        Self::with_config(config(maintenance)).await
+    }
+
+    async fn with_config(cfg: BridgeConfig) -> Rig {
+        Self::with_catalogue(cfg, TestSql::with_schema().expect("schema applies"), true).await
+    }
+
+    async fn with_catalogue(cfg: BridgeConfig, db: TestSql, multipart_sha256: bool) -> Rig {
         let kek = TestKek::new();
         let catalog = SqlCatalog::new(Probe {
-            db: RusqliteSql::with_schema().expect("schema applies"),
-            yield_before_batch: Cell::new(false),
+            db,
+            multipart_sha256,
+            simulate_large_upload: Cell::new(false),
+            simulate_large_once: Cell::new(false),
             recorded: RefCell::new(None),
+            overload: Cell::new(None),
         });
         let mut buckets = Vec::new();
         for (name, seed) in [("alpha", 0xa1u8), ("beta", 0xb2)] {
@@ -392,7 +491,7 @@ impl Rig {
             let bucket = Bucket {
                 id,
                 name: name.to_string(),
-                owner: "owner".to_string(),
+                owner: "admin".to_string(),
                 bdk_wrapped: wrapped.to_vec(),
                 kek_version,
                 disposable: true,
@@ -416,7 +515,7 @@ impl Rig {
             catalog
                 .create_access_key(&AccessKeyRow {
                     access_key_id: akid.to_string(),
-                    principal: format!("principal-{akid}"),
+                    principal: "admin".to_string(),
                     secret_wrapped,
                     kek_version,
                     status: KeyStatus::Active,
@@ -447,7 +546,6 @@ impl Rig {
     }
 
     async fn send(&self, r: Req) -> Resp {
-        // Arrives in 1 MiB chunks, like a streamed request body.
         self.send_in(r, MIB).await
     }
 
@@ -474,9 +572,11 @@ impl Rig {
         let body = match resp.body {
             RespBody::Empty => Vec::new(),
             RespBody::Bytes(b) => b,
-            RespBody::Stream(_) | RespBody::Deferred(_) | RespBody::Fanout(_) => {
-                panic!("multipart responses are never streamed")
-            }
+            RespBody::Deferred(body) => match body.settle(Box::pin(std::future::pending())).await {
+                Ok(doc) => doc,
+                Err(_) => unreachable!("the test window does not expire"),
+            },
+            RespBody::Stream(_) | RespBody::Fanout(_) => panic!("unexpected streamed response"),
         };
         Resp {
             status: resp.status,
@@ -495,7 +595,6 @@ impl Rig {
         id
     }
 
-    /// Uploads one part and returns its ETag (quoted).
     async fn part(&self, bucket: &str, key: &str, id: &str, n: u16, bytes: &[u8]) -> String {
         let r = self.send(part_req(RW_KEY, bucket, key, id, n, bytes)).await;
         assert_eq!(r.outcome(), "200", "UploadPart {n}: {}", r.body);
@@ -513,10 +612,15 @@ impl Rig {
         self.send(abort_req(RW_KEY, bucket, key, id)).await
     }
 
-    // -- catalogue and store views --------------------------------------------
-
     async fn count(&self, sql: &str) -> i64 {
-        let rows = self.bridge.catalog.sql.query(sql, &[]).await.unwrap();
+        let rows = self
+            .bridge
+            .catalog
+            .sql
+            .db
+            .fixture_query(sql, &[])
+            .await
+            .unwrap();
         match rows[0][0] {
             SqlValue::Int(n) => n,
             ref other => panic!("{sql}: not a count: {other:?}"),
@@ -534,8 +638,6 @@ impl Rig {
         found.map(|(upload, _)| upload.state)
     }
 
-    /// The live object of `key`: its generation and decrypted bytes, read
-    /// from the catalogue and the safety store.
     async fn object(&self, bucket: &Bucket, key: &str) -> Option<(GenerationRow, Vec<u8>)> {
         let (generation, extents) = self
             .bridge
@@ -575,13 +677,36 @@ impl Rig {
         Some((generation, plain))
     }
 
-    /// Runs two requests with every catalogue batch yielding first, so
-    /// both reach their write before either commits; `first` commits first.
-    async fn race(&self, first: Req, second: Req) -> (Resp, Resp) {
-        self.bridge.catalog.sql.yield_before_batch.set(true);
-        let out = join(self.send(first), self.send(second)).await;
-        self.bridge.catalog.sql.yield_before_batch.set(false);
-        out
+    async fn race(&self, first: (RaceWrite, Req), second: (RaceWrite, Req)) -> (Resp, Resp) {
+        let (first_gate, first_control) = batch_gate(first.0);
+        let (second_gate, second_control) = batch_gate(second.0);
+        let requests = join(
+            RACE_BATCH.scope(first_gate, self.send(first.1)),
+            RACE_BATCH.scope(second_gate, self.send(second.1)),
+        );
+        let order = async {
+            let (ready_first, ready_second) =
+                join(first_control.arrived, second_control.arrived).await;
+            ready_first.expect("first request reached its write batch");
+            ready_second.expect("second request reached its write batch");
+            first_control
+                .release
+                .send(())
+                .expect("first batch is waiting");
+            first_control.finished.await.expect("first batch finished");
+            second_control
+                .release
+                .send(())
+                .expect("second batch is waiting");
+            second_control
+                .finished
+                .await
+                .expect("second batch finished");
+        };
+        tokio::time::timeout(Duration::from_secs(20), join(requests, order))
+            .await
+            .expect("multipart requests did not reach and finish their gated batches")
+            .0
     }
 }
 
@@ -652,10 +777,6 @@ fn abort_req(akid: &str, bucket: &str, key: &str, id: &str) -> Req {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn forty_mib_in_five_parts_round_trips() {
     let rig = Rig::new().await;
@@ -665,8 +786,6 @@ async fn forty_mib_in_five_parts_round_trips() {
     for (i, bytes) in parts.iter().enumerate() {
         etags.push(rig.part("alpha", KEY, &id, i as u16 + 1, bytes).await);
     }
-    // Parts are sealed into the safety store; nothing is published or
-    // queued for posting before Complete.
     assert_eq!(rig.bridge.safety.keys().len(), 5);
     assert!(rig.bridge.cache.keys().is_empty());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
@@ -701,7 +820,6 @@ async fn forty_mib_in_five_parts_round_trips() {
     assert_eq!(generation.extent_count, 5);
     assert!(plain == parts.concat(), "object bytes differ");
 
-    // One outbox row and one notification per extent.
     assert_eq!(
         rig.count("SELECT COUNT(*) FROM outbox WHERE stage = 'post'")
             .await,
@@ -718,7 +836,6 @@ async fn forty_mib_in_five_parts_round_trips() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Completed)
     );
-    // The same key in the other bucket is untouched.
     assert!(rig.object(&rig.beta, KEY).await.is_none());
 }
 
@@ -733,6 +850,8 @@ async fn create_stores_metadata_for_the_object() {
             &[
                 ("content-type", "text/plain"),
                 ("x-amz-meta-colour", "blue"),
+                ("cache-control", "max-age=120"),
+                ("x-amz-meta-comment", "a \"quoted\" value"),
             ],
         ))
         .await;
@@ -743,15 +862,13 @@ async fn create_stores_metadata_for_the_object() {
     assert_eq!(r.outcome(), "200", "{}", r.body);
     let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
     assert_eq!(plain, b"hello");
-    let content: BTreeMap<String, String> = serde_json::from_str(&generation.content_json).unwrap();
-    let user: BTreeMap<String, String> = serde_json::from_str(&generation.user_meta_json).unwrap();
     assert_eq!(
-        content.get("content-type").map(String::as_str),
-        Some("text/plain")
+        generation.content_json,
+        r#"{"cache-control":"max-age=120","content-type":"text/plain"}"#
     );
     assert_eq!(
-        user.get("x-amz-meta-colour").map(String::as_str),
-        Some("blue")
+        generation.user_meta_json,
+        r#"{"x-amz-meta-colour":"blue","x-amz-meta-comment":"a \"quoted\" value"}"#
     );
 }
 
@@ -768,13 +885,11 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     let tail_etag = rig.part("alpha", KEY, &id, 2, &tail).await;
     rig.part("alpha", KEY, &id, 7, &unlisted).await;
     assert_ne!(old_etag, new_etag);
-    // The replaced extent is queued for collection at once.
     assert_eq!(
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         1
     );
 
-    // The ETag of the replaced part no longer names a part.
     let r = rig
         .complete("alpha", KEY, &id, &[(1, &old_etag), (2, &tail_etag)])
         .await;
@@ -782,7 +897,6 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
 
-    // ETags are accepted with or without quotes.
     let r = rig
         .complete(
             "alpha",
@@ -796,8 +910,6 @@ async fn part_replace_before_complete_and_unlisted_parts_are_collected() {
     assert_eq!(generation.etag, multipart_etag(&[&new, &tail]));
     assert!(plain == [new.as_slice(), tail.as_slice()].concat());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 2);
-    // The replaced part and the unlisted part 7 are collected; the two
-    // published extents are not.
     assert_eq!(
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         2
@@ -822,9 +934,12 @@ async fn complete_vs_abort_race() {
         let complete = complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
         let abort = abort_req(RW_KEY, "alpha", KEY, &id);
         let (completed, aborted) = if complete_first {
-            rig.race(complete, abort).await
+            rig.race((RaceWrite::Complete, complete), (RaceWrite::Abort, abort))
+                .await
         } else {
-            let (a, c) = rig.race(abort, complete).await;
+            let (a, c) = rig
+                .race((RaceWrite::Abort, abort), (RaceWrite::Complete, complete))
+                .await;
             (c, a)
         };
         let object = rig.object(&rig.alpha, KEY).await;
@@ -853,52 +968,56 @@ async fn complete_vs_abort_race() {
 
 #[tokio::test]
 async fn complete_vs_upload_part_race() {
-    // UploadPart commits first: Complete validated the old part 1, loses
-    // its guard, re-reads and refuses the stale ETag. Nothing is published.
-    let rig = Rig::new().await;
-    let id = rig.create("alpha", KEY).await;
     let old = test_bytes(1, 4096);
     let new = test_bytes(2, 8192);
-    let old_etag = rig.part("alpha", KEY, &id, 1, &old).await;
-    let (part, complete) = rig
-        .race(
-            part_req(RW_KEY, "alpha", KEY, &id, 1, &new),
-            complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &old_etag)], &[]),
-        )
-        .await;
-    assert_eq!(part.outcome(), "200", "{}", part.body);
-    assert_eq!(complete.outcome(), "400 InvalidPart");
-    assert!(rig.object(&rig.alpha, KEY).await.is_none());
-    assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
-    assert_eq!(
-        rig.upload_state(&rig.alpha, KEY, &id).await,
-        Some(UploadState::Open)
-    );
-    let new_etag = part.header("etag").unwrap().to_string();
-    let r = rig.complete("alpha", KEY, &id, &[(1, &new_etag)]).await;
-    assert_eq!(r.outcome(), "200", "{}", r.body);
-    assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == new);
-
-    // Complete commits first: the part arrives at a closed upload and is
-    // refused.
-    let rig = Rig::new().await;
-    let id = rig.create("alpha", KEY).await;
-    let old_etag = rig.part("alpha", KEY, &id, 1, &old).await;
-    let (complete, part) = rig
-        .race(
-            complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &old_etag)], &[]),
-            part_req(RW_KEY, "alpha", KEY, &id, 1, &new),
-        )
-        .await;
-    assert_eq!(complete.outcome(), "200", "{}", complete.body);
-    assert_eq!(part.outcome(), "404 NoSuchUpload");
-    assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == old);
-    // The refused part's blob stays as an orphan for garbage collection:
-    // the handler never deletes from the safety store. No row names it.
-    let pinned = rig.bridge.safety.keys();
-    assert_eq!(pinned.iter().filter(|k| k.starts_with("x/")).count(), 2);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 1);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 1);
+    for complete_first in [false, true] {
+        let rig = Rig::new().await;
+        let id = rig.create("alpha", KEY).await;
+        let old_etag = rig.part("alpha", KEY, &id, 1, &old).await;
+        let complete = complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &old_etag)], &[]);
+        let part = part_req(RW_KEY, "alpha", KEY, &id, 1, &new);
+        let (complete, part) = if complete_first {
+            rig.race(
+                (RaceWrite::Complete, complete),
+                (RaceWrite::UploadPart, part),
+            )
+            .await
+        } else {
+            let (part, complete) = rig
+                .race(
+                    (RaceWrite::UploadPart, part),
+                    (RaceWrite::Complete, complete),
+                )
+                .await;
+            (complete, part)
+        };
+        if complete_first {
+            assert_eq!(complete.outcome(), "200", "{}", complete.body);
+            assert_eq!(part.outcome(), "404 NoSuchUpload");
+            assert_eq!(
+                rig.upload_state(&rig.alpha, KEY, &id).await,
+                Some(UploadState::Completed)
+            );
+            assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == old);
+            assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 1);
+            assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 1);
+            let pinned = rig.bridge.safety.keys();
+            assert_eq!(pinned.iter().filter(|k| k.starts_with("x/")).count(), 2);
+        } else {
+            assert_eq!(part.outcome(), "200", "{}", part.body);
+            assert_eq!(complete.outcome(), "400 InvalidPart");
+            assert!(rig.object(&rig.alpha, KEY).await.is_none());
+            assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
+            assert_eq!(
+                rig.upload_state(&rig.alpha, KEY, &id).await,
+                Some(UploadState::Open)
+            );
+            let new_etag = part.header("etag").unwrap().to_string();
+            let retry = rig.complete("alpha", KEY, &id, &[(1, &new_etag)]).await;
+            assert_eq!(retry.outcome(), "200", "{}", retry.body);
+            assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == new);
+        }
+    }
 }
 
 #[tokio::test]
@@ -911,7 +1030,6 @@ async fn complete_retry_returns_receipt() {
     assert_eq!(r.outcome(), "200", "{}", r.body);
     let first_etag = xml_value(&r.body, "ETag").unwrap();
 
-    // A later write to the same key.
     let later = test_bytes(2, 5000);
     let id2 = rig.create("alpha", KEY).await;
     let etag2 = rig.part("alpha", KEY, &id2, 1, &later).await;
@@ -922,8 +1040,6 @@ async fn complete_retry_returns_receipt() {
     let generations = rig.count("SELECT COUNT(*) FROM generations").await;
     let sent = rig.bridge.jobs.sent().len();
 
-    // The retried Complete answers from its receipt and publishes nothing:
-    // the later object stays live.
     rig.bridge.clock.advance_secs(30);
     let retry = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(retry.outcome(), "200", "{}", retry.body);
@@ -941,12 +1057,10 @@ async fn complete_retry_returns_receipt() {
     );
     assert_eq!(rig.bridge.jobs.sent().len(), sent);
 
-    // A different part list is not that Complete.
     let other = rig
         .complete("alpha", KEY, &id, &[(1, &etag), (2, &etag)])
         .await;
     assert_eq!(other.outcome(), "404 NoSuchUpload");
-    // A completed upload takes no parts and cannot be aborted.
     let r = rig
         .send(part_req(RW_KEY, "alpha", KEY, &id, 2, b"late"))
         .await;
@@ -969,8 +1083,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
     let etag = rig.part("alpha", KEY, &id, 1, &bytes).await;
     let blobs = rig.bridge.safety.keys();
 
-    // A key that may write to both buckets presents alpha's upload id
-    // under beta.
     let r = rig
         .send(part_req(RW_KEY, "beta", KEY, &id, 2, &bytes))
         .await;
@@ -980,8 +1092,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
     let r = rig.abort("beta", KEY, &id).await;
     assert_eq!(r.outcome(), "404 NoSuchUpload");
 
-    // A key without a grant on beta is refused before the id is looked at;
-    // so is a read-only key on its own bucket.
     let beta_id = rig.create("beta", KEY).await;
     for req in [
         part_req(ALPHA_KEY, "beta", KEY, &beta_id, 1, &bytes),
@@ -1009,7 +1119,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
         );
     }
 
-    // Nothing was stored, published or closed by any of it.
     assert_eq!(rig.bridge.safety.keys(), blobs);
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert!(rig.object(&rig.beta, KEY).await.is_none());
@@ -1023,7 +1132,6 @@ async fn upload_id_cross_bucket_is_nosuchupload() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Open)
     );
-    // The upload still completes where it belongs.
     let r = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == bytes);
@@ -1045,7 +1153,6 @@ async fn upload_id_cross_key_is_nosuchupload() {
     assert_eq!(r.outcome(), "404 NoSuchUpload");
     let r = rig.abort("alpha", other, &id).await;
     assert_eq!(r.outcome(), "404 NoSuchUpload");
-    // An id this service never issued, and one that is not an id at all.
     for bad in ["00000000000000000000000000000000", "nope", "' OR 1=1 --"] {
         let r = rig.complete("alpha", KEY, bad, &[(1, &etag)]).await;
         assert_eq!(r.outcome(), "404 NoSuchUpload", "{bad}");
@@ -1069,9 +1176,6 @@ async fn refused_conditional_write_stores_nothing() {
     let bytes = test_bytes(1, 2048);
     let etag = rig.part("alpha", KEY, &id, 1, &bytes).await;
 
-    // A Complete is held to `If-None-Match: *` and to `If-Match` (here:
-    // on a key without an object). A condition it does not evaluate is
-    // refused, not skipped.
     for (header, outcome) in [
         (
             ("if-match", "\"0123456789abcdef0123456789abcdef\""),
@@ -1111,7 +1215,6 @@ async fn refused_conditional_write_stores_nothing() {
         Some(UploadState::Open)
     );
 
-    // Create with a condition opens no upload.
     let r = rig
         .send(create_req(
             RW_KEY,
@@ -1123,7 +1226,6 @@ async fn refused_conditional_write_stores_nothing() {
     assert_eq!(r.outcome(), "501 NotImplemented");
     assert_eq!(rig.count("SELECT COUNT(*) FROM uploads").await, 1);
 
-    // The upload is unharmed.
     let r = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
 }
@@ -1137,12 +1239,10 @@ async fn complete_validates_the_part_list() {
     let small_etag = rig.part("alpha", KEY, &id, 1, &small).await;
     let tail_etag = rig.part("alpha", KEY, &id, 2, &tail).await;
 
-    // A non-final part under 5 MiB.
     let r = rig
         .complete("alpha", KEY, &id, &[(1, &small_etag), (2, &tail_etag)])
         .await;
     assert_eq!(r.outcome(), "400 EntityTooSmall");
-    // Parts out of order, and a repeated part.
     let r = rig
         .complete("alpha", KEY, &id, &[(2, &tail_etag), (1, &small_etag)])
         .await;
@@ -1151,14 +1251,12 @@ async fn complete_validates_the_part_list() {
         .complete("alpha", KEY, &id, &[(1, &small_etag), (1, &small_etag)])
         .await;
     assert_eq!(r.outcome(), "400 InvalidPartOrder");
-    // A part that was never uploaded, and a wrong ETag.
     let r = rig
         .complete("alpha", KEY, &id, &[(2, &tail_etag), (3, &tail_etag)])
         .await;
     assert_eq!(r.outcome(), "400 InvalidPart");
     let r = rig.complete("alpha", KEY, &id, &[(2, &small_etag)]).await;
     assert_eq!(r.outcome(), "400 InvalidPart");
-    // Not a part list.
     let r = rig
         .send(sign(
             RW_KEY,
@@ -1170,7 +1268,6 @@ async fn complete_validates_the_part_list() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 MalformedXML");
-    // A part list without parts.
     for empty in [
         "<CompleteMultipartUpload/>",
         "<CompleteMultipartUpload></CompleteMultipartUpload>",
@@ -1188,7 +1285,6 @@ async fn complete_validates_the_part_list() {
         assert_eq!(r.outcome(), "400 MalformedXML", "{empty}");
     }
 
-    // None of the refusals published or closed anything.
     assert!(rig.object(&rig.alpha, KEY).await.is_none());
     assert_eq!(rig.count("SELECT COUNT(*) FROM outbox").await, 0);
     assert_eq!(rig.count("SELECT COUNT(*) FROM gc").await, 0);
@@ -1196,10 +1292,65 @@ async fn complete_validates_the_part_list() {
         rig.upload_state(&rig.alpha, KEY, &id).await,
         Some(UploadState::Open)
     );
-    // The small part alone is a valid (final) part.
     let r = rig.complete("alpha", KEY, &id, &[(1, &small_etag)]).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == small);
+}
+
+#[tokio::test]
+async fn multipart_part_count_includes_part_10000() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 10_000, b"last part").await;
+    let mut parts = (1..=10_001).map(|n| (n, etag.as_str())).collect::<Vec<_>>();
+
+    let response = rig.complete("alpha", KEY, &id, &parts).await;
+    assert_eq!(response.outcome(), "400 InvalidArgument");
+    assert!(response.body.contains("at most 10000 parts"));
+    assert!(response.body.contains("16777216 decoded bytes per part"));
+
+    parts.pop();
+    let response = rig.complete("alpha", KEY, &id, &parts).await;
+    assert_eq!(response.outcome(), "400 InvalidPart");
+    let response = rig.complete("alpha", KEY, &id, &parts[9_999..]).await;
+    assert_eq!(response.outcome(), "200", "{}", response.body);
+}
+
+#[tokio::test]
+async fn multipart_object_cap_preserves_the_open_upload_and_completion_receipt() {
+    let mut rig = Rig::new().await;
+    let cap = 16 * MIB;
+    Rc::get_mut(&mut rig.bridge).unwrap().cfg.max_object_bytes = cap as u64;
+    let id = rig.create("alpha", KEY).await;
+    let part = test_bytes(1, cap / 2);
+    let first = rig.part("alpha", KEY, &id, 1, &part).await;
+    let second = rig.part("alpha", KEY, &id, 2, &part).await;
+    let last = rig.part("alpha", KEY, &id, 3, b"x").await;
+
+    let all = [
+        (1, first.as_str()),
+        (2, second.as_str()),
+        (3, last.as_str()),
+    ];
+    let response = rig.complete("alpha", KEY, &id, &all).await;
+    assert_eq!(response.outcome(), "400 EntityTooLarge");
+    assert!(response.body.contains(&format!(
+        "<Message>This endpoint accepts objects up to {cap} bytes. \
+         Split larger files into multiple objects.</Message>"
+    )));
+    assert_eq!(
+        rig.upload_state(&rig.alpha, KEY, &id).await,
+        Some(UploadState::Open)
+    );
+    assert!(rig.object(&rig.alpha, KEY).await.is_none());
+
+    let response = rig.complete("alpha", KEY, &id, &all[..2]).await;
+    assert_eq!(response.outcome(), "200", "{}", response.body);
+    Rc::get_mut(&mut rig.bridge).unwrap().cfg.max_object_bytes = (cap - 1) as u64;
+    assert_eq!(
+        rig.complete("alpha", KEY, &id, &all[..2]).await.body,
+        response.body
+    );
 }
 
 #[tokio::test]
@@ -1222,11 +1373,9 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
             .await;
         assert_eq!(r.outcome(), "400 InvalidArgument", "partNumber={number}");
     }
-    // Body does not match the signed payload hash.
     let mut tampered = part_req(RW_KEY, "alpha", KEY, &id, 1, &bytes);
     tampered.body[0] ^= 1;
     assert_eq!(rig.send(tampered).await.outcome(), "400 BadDigest");
-    // Wrong Content-MD5.
     let wrong_md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(b"other").0);
     let r = rig
         .send(sign(
@@ -1239,7 +1388,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 BadDigest");
-    // A forged signature.
     let mut forged = part_req(RW_KEY, "alpha", KEY, &id, 1, &bytes);
     for (name, value) in &mut forged.headers {
         if name == "authorization" {
@@ -1251,7 +1399,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         rig.send(forged).await.outcome(),
         "403 SignatureDoesNotMatch"
     );
-    // Larger than one extent: refused from the declared length.
     let r = rig
         .send(part_req(
             RW_KEY,
@@ -1263,7 +1410,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
         ))
         .await;
     assert_eq!(r.outcome(), "400 EntityTooLarge");
-    // UploadPartCopy from a key that does not exist.
     let r = rig
         .send(sign(
             RW_KEY,
@@ -1279,7 +1425,6 @@ async fn upload_part_refuses_bad_input_and_stores_nothing() {
     assert!(rig.bridge.safety.keys().is_empty());
     assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 0);
     assert_eq!(rig.count("SELECT COUNT(*) FROM upload_parts").await, 0);
-    // All in-flight bytes were released.
     let r = rig
         .send(part_req(
             RW_KEY,
@@ -1310,7 +1455,6 @@ async fn abort_collects_parts_and_closes_the_upload() {
         rig.count("SELECT COUNT(DISTINCT extent_id) FROM gc").await,
         2
     );
-    // Aborting again is harmless; everything else finds no upload.
     assert_eq!(rig.abort("alpha", KEY, &id).await.outcome(), "204");
     let r = rig
         .send(part_req(RW_KEY, "alpha", KEY, &id, 3, &bytes))
@@ -1340,10 +1484,6 @@ async fn restore_maintenance_refuses_every_call() {
     assert!(rig.bridge.safety.keys().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// aws-chunked bodies (PutObject and UploadPart)
-// ---------------------------------------------------------------------------
-
 const SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 const SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
 const UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
@@ -1372,7 +1512,6 @@ fn crc32c(data: &[u8]) -> [u8; 4] {
     (!c).to_be_bytes()
 }
 
-/// The scope and timestamp `sign_as` uses.
 fn stamp_scope() -> (String, String) {
     let secs = T0.0.div_euclid(1000);
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
@@ -1395,8 +1534,6 @@ fn signing_key() -> Vec<u8> {
     hmac(&k, b"aws4_request")
 }
 
-/// A signed aws-chunked body chained from `seed`, with an optional signed
-/// trailer.
 fn signed_chunks(
     seed: &str,
     data: &[u8],
@@ -1450,8 +1587,6 @@ fn unsigned_chunks(data: &[u8], chunk: usize, trailer: &str) -> Vec<u8> {
     out
 }
 
-/// A streaming request: `extra` plus the aws-chunked headers, signed with
-/// `payload`. Returns the request without a body and the seed signature.
 fn chunked_req(
     path: &str,
     query: &[(&str, &str)],
@@ -1512,16 +1647,12 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
     assert_eq!(r.header("x-amz-checksum-crc64nvme"), Some("bgGah9vCkZ4="));
     let (generation, plain) = rig.object(&rig.alpha, "small.txt").await.unwrap();
     assert_eq!(plain, small);
-    // The trailer checksum is stored for GET/HEAD with checksum mode, and
-    // aws-chunked is not stored as a content coding.
     let stored: serde_json::Value =
         serde_json::from_str(generation.checksum_json.as_deref().unwrap()).unwrap();
     assert_eq!(stored["algorithm"], "CRC64NVME");
     assert_eq!(stored["value"], "bgGah9vCkZ4=");
     assert!(!generation.content_json.contains("aws-chunked"));
 
-    // A full 16 MiB extent: the encoded body is larger than the cap, the
-    // decoded body is not. Signed chunks, with Content-Length.
     let full = test_bytes(7, 16 * MIB);
     let path = object_path("alpha", "full.bin");
     let (r, seed) = chunked_req(&path, &[], SIGNED, full.len(), &[]);
@@ -1530,8 +1661,6 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
     let r = rig.send_in(with_body(r, body, true), 100_003).await;
     assert_eq!(r.outcome(), "200", "{}", r.body);
     assert_eq!(rig.object(&rig.alpha, "full.bin").await.unwrap().1, full);
-    // Sealed and stored while it arrives: charged for a window of the
-    // body, whatever its length.
     assert_eq!(rig.bridge.budget.peak(), ingress::STREAM_CHARGE_BYTES);
 
     // Multipart, as s3transfer sends it: Create names an algorithm.
@@ -1597,6 +1726,261 @@ async fn aws_chunked_put_and_upload_part_round_trip() {
 }
 
 #[tokio::test]
+async fn frozen_d1_schema_keeps_legacy_sha256_multipart_transfers() {
+    let db = RusqliteSql::with_frozen_schema().unwrap();
+    let rig = Rig::with_catalogue(config("off"), TestSql::Sqlite(Box::new(db)), false).await;
+    let algorithm = ("x-amz-checksum-algorithm", "SHA256");
+    let composite = ("x-amz-checksum-type", "COMPOSITE");
+    let create = |headers: &[(&str, &str)]| create_req(RW_KEY, "alpha", KEY, headers);
+    assert_eq!(
+        rig.send(create(&[algorithm, composite])).await.outcome(),
+        "501 NotImplemented"
+    );
+    let created = rig.send(create(&[algorithm])).await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    let bytes = b"legacy part";
+    let checksum = b64(&sha256(bytes));
+    let put = |checksum: &str| {
+        sign(
+            RW_KEY,
+            Method::Put,
+            &path,
+            &[("partNumber", "1"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", checksum)],
+            bytes.to_vec(),
+        )
+    };
+    assert_eq!(
+        rig.send(put(&b64(&sha256(b"wrong")))).await.outcome(),
+        "400 BadDigest"
+    );
+    let part = rig.send(put(&checksum)).await;
+    assert_eq!(part.outcome(), "200");
+    assert_eq!(part.header("x-amz-checksum-sha256"), None);
+
+    let list = rig
+        .send(sign(
+            RW_KEY,
+            Method::Get,
+            &path,
+            &[("uploadId", &id)],
+            &[],
+            vec![],
+        ))
+        .await;
+    assert_eq!(list.outcome(), "200");
+    assert_eq!(xml_value(&list.body, "ChecksumSHA256"), None);
+    let parts = [(1, part.header("etag").unwrap())];
+    let completed = rig.complete("alpha", KEY, &id, &parts).await;
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(completed.header("x-amz-checksum-sha256"), None);
+    assert_eq!(
+        rig.complete("alpha", KEY, &id, &parts).await.body,
+        completed.body
+    );
+    assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, bytes);
+}
+
+#[tokio::test]
+async fn sha256_composite_survives_part_replacement_and_completion_retry() {
+    let mut cfg = config("off");
+    cfg.max_put_bytes = 32 * MIB as u64;
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+    let rig = Rig::with_config(cfg).await;
+    let created = rig
+        .send(create_req(
+            RW_KEY,
+            "alpha",
+            KEY,
+            &[
+                ("x-amz-checksum-algorithm", "SHA256"),
+                ("x-amz-checksum-type", "COMPOSITE"),
+            ],
+        ))
+        .await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    let first = test_bytes(1, 16 * MIB + 1);
+    let first_sha = sha256(&first);
+    let first_sum = b64(&first_sha);
+    let (request, _) = chunked_req(
+        &path,
+        &[("partNumber", "1"), ("uploadId", &id)],
+        UNSIGNED_TRAILER,
+        first.len(),
+        &[("x-amz-trailer", "x-amz-checksum-sha256")],
+    );
+    let wire = unsigned_chunks(
+        &first,
+        64 * 1024,
+        &format!("x-amz-checksum-sha256:{first_sum}"),
+    );
+    let first_part = rig.send(with_body(request, wire, false)).await;
+    assert_eq!(first_part.outcome(), "200");
+    assert_eq!(
+        first_part.header("x-amz-checksum-sha256"),
+        Some(first_sum.as_str())
+    );
+
+    let old = b"old part";
+    let old_sum = b64(&sha256(old));
+    let latest = b"latest part";
+    let latest_sha = sha256(latest);
+    let latest_sum = b64(&latest_sha);
+    let part = |data: &[u8], checksum: &str| {
+        sign(
+            RW_KEY,
+            Method::Put,
+            &path,
+            &[("partNumber", "2"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", checksum)],
+            data.to_vec(),
+        )
+    };
+    assert_eq!(rig.send(part(old, &old_sum)).await.outcome(), "200");
+    let latest_part = rig.send(part(latest, &latest_sum)).await;
+    assert_eq!(latest_part.outcome(), "200");
+    assert_eq!(
+        latest_part.header("x-amz-checksum-sha256"),
+        Some(latest_sum.as_str())
+    );
+    assert_eq!(
+        rig.send(part(old, &latest_sum)).await.outcome(),
+        "400 BadDigest"
+    );
+
+    let list = rig
+        .send(sign(
+            RW_KEY,
+            Method::Get,
+            &path,
+            &[("uploadId", &id)],
+            &[],
+            vec![],
+        ))
+        .await;
+    assert_eq!(list.outcome(), "200");
+    for sum in [&first_sum, &latest_sum] {
+        assert!(list
+            .body
+            .contains(&format!("<ChecksumSHA256>{sum}</ChecksumSHA256>")));
+    }
+    assert!(!list.body.contains(&old_sum));
+
+    let complete = |checksum: &str| {
+        let xml = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag>\
+             <ChecksumSHA256>{first_sum}</ChecksumSHA256></Part><Part><PartNumber>2</PartNumber>\
+             <ETag>{}</ETag><ChecksumSHA256>{checksum}</ChecksumSHA256></Part></CompleteMultipartUpload>",
+            first_part.header("etag").unwrap(),
+            latest_part.header("etag").unwrap(),
+        );
+        sign(
+            RW_KEY,
+            Method::Post,
+            &path,
+            &[("uploadId", &id)],
+            &[("x-amz-checksum-type", "COMPOSITE")],
+            xml.into_bytes(),
+        )
+    };
+    assert_eq!(
+        rig.send(complete(&old_sum)).await.outcome(),
+        "400 InvalidPart"
+    );
+    let expected = format!("{}-2", b64(&sha256(&[first_sha, latest_sha].concat())));
+    rig.bridge.catalog.sql.simulate_large_upload.set(true);
+    let completed = rig.send(complete(&latest_sum)).await;
+    rig.bridge.catalog.sql.simulate_large_upload.set(false);
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(
+        completed.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        xml_value(&completed.body, "ChecksumSHA256").as_deref(),
+        Some(expected.as_str())
+    );
+    let generation = rig
+        .bridge
+        .catalog
+        .live_generation(&rig.alpha.id, KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(generation.checksum_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"algorithm": "SHA256", "type": "COMPOSITE", "value": expected})
+    );
+    let head = rig
+        .send(sign(
+            RW_KEY,
+            Method::Head,
+            &path,
+            &[],
+            &[("x-amz-checksum-mode", "ENABLED")],
+            vec![],
+        ))
+        .await;
+    assert_eq!(head.outcome(), "200");
+    assert_eq!(
+        head.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+
+    let next = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &next, 1, b"overwrite").await;
+    assert_eq!(
+        rig.complete("alpha", KEY, &next, &[(1, &etag)])
+            .await
+            .outcome(),
+        "200"
+    );
+    let retry = rig.send(complete(&latest_sum)).await;
+    assert_eq!(retry.outcome(), "200");
+    assert_eq!(retry.body, completed.body);
+    assert_eq!(
+        retry.header("x-amz-checksum-sha256"),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        rig.send(complete(&old_sum)).await.outcome(),
+        "404 NoSuchUpload"
+    );
+    assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, b"overwrite");
+}
+
+#[tokio::test]
+async fn sparse_legacy_completion_accepts_sha256_on_an_individual_part() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let bytes = b"part three";
+    let checksum = b64(&sha256(bytes));
+    let uploaded = rig
+        .send(sign(
+            RW_KEY,
+            Method::Put,
+            &object_path("alpha", KEY),
+            &[("partNumber", "3"), ("uploadId", &id)],
+            &[("x-amz-checksum-sha256", &checksum)],
+            bytes.to_vec(),
+        ))
+        .await;
+    assert_eq!(uploaded.outcome(), "200");
+    let completed = rig
+        .complete("alpha", KEY, &id, &[(3, uploaded.header("etag").unwrap())])
+        .await;
+    assert_eq!(completed.outcome(), "200");
+    assert_eq!(completed.header("x-amz-checksum-sha256"), None);
+}
+
+#[tokio::test]
 async fn aws_chunked_refusals_store_nothing() {
     let rig = Rig::new().await;
     let id = rig.create("alpha", KEY).await;
@@ -1604,7 +1988,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let q = [("partNumber", "1"), ("uploadId", id.as_str())];
     let data = test_bytes(4, 20_000);
 
-    // A tampered chunk signature.
     let (r, seed) = chunked_req(&path, &q, SIGNED, data.len(), &[]);
     let mut body = signed_chunks(&seed, &data, 8192, None);
     let at = body.iter().position(|&b| b == b'=').unwrap() + 1;
@@ -1612,13 +1995,11 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, true)).await;
     assert_eq!(r.outcome(), "403 SignatureDoesNotMatch");
 
-    // A decoded length that does not match the chunks.
     let (r, seed) = chunked_req(&path, &q, SIGNED, data.len() + 1, &[]);
     let body = signed_chunks(&seed, &data, 8192, None);
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 IncompleteBody");
 
-    // A trailer checksum that does not match the data.
     let (r, _) = chunked_req(
         &path,
         &q,
@@ -1634,12 +2015,9 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 BadDigest");
 
-    // Unsigned streams must declare a checksum; these cases declare a
-    // correct one so they fail for their own reason.
     let crc = [("x-amz-trailer", "x-amz-checksum-crc32c")];
     let good_trailer = format!("x-amz-checksum-crc32c:{}", b64(&crc32c(&data)));
 
-    // The final 0-chunk never arrives.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &crc);
     let mut body = unsigned_chunks(&data, 4096, &good_trailer);
     let end = body.windows(5).rposition(|w| w == b"\r\n0\r\n").unwrap() + 2;
@@ -1647,7 +2025,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, body, false)).await;
     assert_eq!(r.outcome(), "400 IncompleteBody");
 
-    // Content-Length longer than what is sent.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &crc);
     let body = unsigned_chunks(&data, 4096, &good_trailer);
     let mut r = with_body(r, body, true);
@@ -1658,8 +2035,6 @@ async fn aws_chunked_refusals_store_nothing() {
     }
     assert_eq!(rig.send(r).await.outcome(), "400 IncompleteBody");
 
-    // Over the cap by the decoded length, and no decoded length at all:
-    // refused before any byte is read.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, 16 * MIB + 1, &crc);
     let r = rig.send(with_body(r, b"0\r\n\r\n".to_vec(), false)).await;
     assert_eq!(r.outcome(), "400 EntityTooLarge");
@@ -1678,7 +2053,6 @@ async fn aws_chunked_refusals_store_nothing() {
     let r = rig.send(with_body(r, b"0\r\n\r\n".to_vec(), false)).await;
     assert_eq!(r.outcome(), "411 MissingContentLength");
 
-    // Complete with an object checksum, Create with COMPOSITE: 501.
     let r = rig
         .send(complete_req(
             RW_KEY,
@@ -1703,7 +2077,6 @@ async fn aws_chunked_refusals_store_nothing() {
         .await;
     assert_eq!(r.outcome(), "501 NotImplemented");
 
-    // An unsigned stream that declares no checksum at all is refused.
     let (r, _) = chunked_req(&path, &q, UNSIGNED_TRAILER, data.len(), &[]);
     let body = unsigned_chunks(&data, 4096, "");
     let r = rig.send(with_body(r, body, false)).await;
@@ -1715,12 +2088,11 @@ async fn aws_chunked_refusals_store_nothing() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// No statement an UploadPart runs, the check before the body included,
-/// walks the parts of the upload: the part tables are sought on
-/// (upload, part number) or on an extent id, so the rows read do not grow
-/// with the parts already uploaded.
 #[tokio::test]
 async fn upload_part_reads_no_other_part_of_the_upload() {
+    if TestSql::postgres_selected() {
+        return;
+    }
     let rig = Rig::new().await;
     let id = rig.create("alpha", KEY).await;
     for n in 1..=6u8 {
@@ -1737,20 +2109,21 @@ async fn upload_part_reads_no_other_part_of_the_upload() {
         for (q, params) in &ran {
             let plan = sql
                 .db
-                .query(&format!("EXPLAIN QUERY PLAN {q}"), params)
+                .fixture_query(&format!("EXPLAIN QUERY PLAN {q}"), params)
                 .await
                 .unwrap();
             for row in plan {
                 let SqlValue::Text(step) = &row[3] else {
                     panic!("unexpected {row:?}")
                 };
-                // Whatever the alias: only the part tables have an
-                // `upload_id` column, so `(upload_id=?)` alone is a walk of
-                // the upload's parts; and nothing is scanned but constant
-                // rows and the one-row `restore_state`.
                 by_part += usize::from(step.contains("(upload_id=? AND part_number=?)"));
-                let scan_ok =
-                    ["SCAN CONSTANT ROW", "SCAN a", "SCAN restore_state"].contains(&step.as_str());
+                let scan_ok = [
+                    "SCAN CONSTANT ROW",
+                    "SCAN a",
+                    "SCAN q",
+                    "SCAN restore_state",
+                ]
+                .contains(&step.as_str());
                 assert!(
                     !step.contains("(upload_id=?)") && (!step.starts_with("SCAN ") || scan_ok),
                     "part {n}: {q}\n{step}"
@@ -1759,4 +2132,440 @@ async fn upload_part_reads_no_other_part_of_the_upload() {
         }
         assert!(by_part >= 3, "part {n}: the GC select and the piece delete");
     }
+}
+
+#[tokio::test]
+async fn nul_upload_id_is_unknown_on_all_multipart_paths() {
+    let rig = Rig::new().await;
+    let id = concat!("0000000000000000", "\0", "000000000000000");
+    assert_eq!(id.len(), 32);
+    let path = object_path("alpha", KEY);
+    let requests = [
+        ("UploadPart", part_req(RW_KEY, "alpha", KEY, id, 1, b"part")),
+        (
+            "UploadPartCopy",
+            sign(
+                RW_KEY,
+                Method::Put,
+                &path,
+                &[("partNumber", "1"), ("uploadId", id)],
+                &[("x-amz-copy-source", "/alpha/src")],
+                Vec::new(),
+            ),
+        ),
+        (
+            "CompleteMultipartUpload",
+            complete_req(RW_KEY, "alpha", KEY, id, &[(1, "part")], &[]),
+        ),
+        ("AbortMultipartUpload", abort_req(RW_KEY, "alpha", KEY, id)),
+        (
+            "ListParts",
+            sign(
+                RW_KEY,
+                Method::Get,
+                &path,
+                &[("uploadId", id)],
+                &[],
+                Vec::new(),
+            ),
+        ),
+    ];
+    let sql = &rig.bridge.catalog.sql;
+    for (operation, request) in requests {
+        *sql.recorded.borrow_mut() = Some(Vec::new());
+        let response = rig.send(request).await;
+        assert_eq!(response.outcome(), "404 NoSuchUpload", "{operation}");
+        let statements = sql.recorded.borrow_mut().take().unwrap();
+        assert!(
+            statements
+                .iter()
+                .flat_map(|(_, args)| args)
+                .all(|p| !matches!(p,SqlValue::Text(s) if s.contains('\0'))),
+            "{operation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nul_in_presigned_access_key_is_rejected_before_lookup() {
+    let rig = Rig::new().await;
+    let sql = &rig.bridge.catalog.sql;
+    *sql.recorded.borrow_mut() = Some(Vec::new());
+    let sig = "0".repeat(64);
+    let response = rig.send(Req {
+        method: Method::Get,
+        target: format!("/alpha/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%00B%2F20260412%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260412T000000Z&X-Amz-Expires=30&X-Amz-SignedHeaders=host&X-Amz-Signature={sig}"),
+        headers: vec![("host".into(), S3_HOST.into())],
+        body: Vec::new(),
+    }).await;
+    assert_eq!(response.outcome(), "400 AuthorizationQueryParametersError");
+    assert!(sql.recorded.borrow_mut().take().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_well_formed_signature_with_an_unknown_access_key_is_forbidden() {
+    let rig = Rig::new().await;
+    for id in ["UnknownKey", "Unknown-Key"] {
+        let response = rig
+            .send(sign(id, Method::Get, "/alpha/key", &[], &[], Vec::new()))
+            .await;
+        assert_eq!(response.outcome(), "403 InvalidAccessKeyId", "{id}");
+    }
+}
+
+fn plain_put(key: &str) -> Req {
+    sign(
+        RW_KEY,
+        Method::Put,
+        &object_path("alpha", key),
+        &[],
+        &[],
+        b"bytes".to_vec(),
+    )
+}
+
+async fn assert_no_publication(rig: &Rig) {
+    for table in [
+        "generations",
+        "objects",
+        "generation_extents",
+        "outbox",
+        "gc",
+    ] {
+        assert_eq!(
+            rig.count(&format!("SELECT COUNT(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pg_overload_fences_complete_and_discards_its_record() {
+    let rig = Rig::new().await;
+    let catalog = &rig.bridge.catalog;
+    let sql = &catalog.sql;
+    let id = rig.create("alpha", KEY).await;
+    let part = b"staged part";
+    let etag = rig.part("alpha", KEY, &id, 1, part).await;
+    let upload = UploadId::new(&id);
+    let target = UploadTarget {
+        bucket: &rig.alpha.id,
+        key: KEY,
+        id: &upload,
+    };
+    let (mut expected_upload, expected_parts) = catalog.upload(&target).await.unwrap().unwrap();
+    let extents = sql
+        .db
+        .fixture_query("SELECT * FROM extents", &[])
+        .await
+        .unwrap();
+    let pieces = sql
+        .db
+        .fixture_query("SELECT * FROM upload_part_extents", &[])
+        .await
+        .unwrap();
+    let safety_before = rig.bridge.safety.keys();
+
+    sql.overload.set(Some(("INSERT INTO generations", None)));
+    let response = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
+    assert!(sql.overload.get().is_none(), "publish fault not reached");
+    response.expect_slow_down();
+    assert_eq!(
+        rig.bridge.safety.keys(),
+        safety_before,
+        "the fenced recovery record must be discarded"
+    );
+    assert_no_publication(&rig).await;
+    expected_upload.revision += 1;
+    assert_eq!(
+        catalog.upload(&target).await.unwrap().unwrap(),
+        (expected_upload, expected_parts),
+        "only the revision fence should change the upload"
+    );
+    assert_eq!(
+        sql.db
+            .fixture_query("SELECT * FROM extents", &[])
+            .await
+            .unwrap(),
+        extents
+    );
+    assert_eq!(
+        sql.db
+            .fixture_query("SELECT * FROM upload_part_extents", &[])
+            .await
+            .unwrap(),
+        pieces
+    );
+
+    let retry = rig.complete("alpha", KEY, &id, &[(1, &etag)]).await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, part);
+    assert_eq!(rig.count("SELECT COUNT(*) FROM generations").await, 1);
+}
+
+#[tokio::test]
+async fn pg_overload_during_put_publication_leaves_no_catalogue_rows() {
+    let rig = Rig::new().await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.overload.set(Some(("INSERT INTO generations", None)));
+    let response = rig.send(plain_put(KEY)).await;
+    assert!(sql.overload.get().is_none(), "publish fault not reached");
+    response.expect_slow_down();
+    assert_no_publication(&rig).await;
+    assert_eq!(rig.count("SELECT COUNT(*) FROM extents").await, 0);
+
+    assert_eq!(
+        rig.bridge
+            .safety
+            .keys()
+            .iter()
+            .filter(|key| key.starts_with(velmora_bridge::recovery::GENERATION_PREFIX))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pg_overload_reaches_each_single_write_as_slow_down() {
+    let rig = Rig::new().await;
+    let sql = &rig.bridge.catalog.sql;
+    assert_eq!(rig.send(plain_put("source")).await.outcome(), "200");
+    let id = rig.create("alpha", KEY).await;
+    let cases = [
+        ("put", "INSERT INTO generations", plain_put("put")),
+        (
+            "copy",
+            "INSERT INTO generations",
+            sign(
+                RW_KEY,
+                Method::Put,
+                "/alpha/copy",
+                &[],
+                &[("x-amz-copy-source", "/alpha/source")],
+                Vec::new(),
+            ),
+        ),
+        (
+            "part",
+            "INSERT INTO upload_parts",
+            part_req(RW_KEY, "alpha", KEY, &id, 1, b"part"),
+        ),
+        (
+            "delete",
+            "DELETE FROM objects",
+            sign(
+                RW_KEY,
+                Method::Delete,
+                "/alpha/source",
+                &[],
+                &[],
+                Vec::new(),
+            ),
+        ),
+    ];
+    let mut codes = Vec::new();
+    for (op, needle, request) in cases {
+        sql.overload.set(Some((needle, None)));
+        codes.push((op, rig.send(request).await.outcome()));
+        assert!(sql.overload.get().is_none(), "fault not reached for {op}");
+    }
+    for (op, code) in codes {
+        assert_eq!(code, "503 SlowDown", "{op}");
+    }
+}
+
+fn delete_many_req(keys: &[String]) -> Req {
+    let mut xml = String::from("<Delete>");
+    for key in keys {
+        xml.push_str(&format!("<Object><Key>{key}</Key></Object>"));
+    }
+    xml.push_str("</Delete>");
+    let digest = base64::engine::general_purpose::STANDARD.encode(md5::compute(xml.as_bytes()).0);
+    sign(
+        RW_KEY,
+        Method::Post,
+        "/alpha",
+        &[("delete", "")],
+        &[("content-md5", &digest)],
+        xml.into_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn pg_overload_before_delete_many_work_is_a_request_failure() {
+    let rig = Rig::new().await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.overload
+        .set(Some(("FROM restore_state WHERE state <> 'complete'", None)));
+    let resp = rig.send(delete_many_req(&["first".into()])).await;
+    assert!(sql.overload.get().is_none());
+    assert_eq!(resp.outcome(), "503 SlowDown");
+    let retry_after = resp
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(retry_after, ["1"]);
+}
+
+#[tokio::test]
+async fn pg_overload_during_delete_many_preserves_other_key_results() {
+    let rig = Rig::new().await;
+    assert_eq!(rig.send(plain_put("first")).await.outcome(), "200");
+    assert_eq!(rig.send(plain_put("second")).await.outcome(), "200");
+    let keys = std::iter::once("first".to_owned())
+        .chain((1..50).map(|i| format!("missing-{i}")))
+        .chain(std::iter::once("second".to_owned()))
+        .collect::<Vec<_>>();
+    let sql = &rig.bridge.catalog.sql;
+    sql.overload
+        .set(Some(("DELETE FROM objects", Some("second"))));
+    let resp = rig.send(delete_many_req(&keys)).await;
+    assert!(sql.overload.get().is_none());
+    assert_eq!(resp.status, 200);
+    assert!(
+        resp.body.contains("<Deleted><Key>first</Key></Deleted>"),
+        "{}",
+        resp.body
+    );
+    assert!(
+        resp.body
+            .contains("<Error><Key>second</Key><Code>SlowDown</Code>"),
+        "{}",
+        resp.body
+    );
+}
+
+#[tokio::test]
+async fn pg_overload_during_write_preflight_is_consistent() {
+    let rig = Rig::new().await;
+    assert_eq!(rig.send(plain_put("source")).await.outcome(), "200");
+    let sql = &rig.bridge.catalog.sql;
+    let preflight = [
+        ("LEFT JOIN access_keys k", plain_put("preflight")),
+        (
+            "SELECT max(id) FROM",
+            sign(
+                RW_KEY,
+                Method::Put,
+                "/alpha/dest",
+                &[],
+                &[("x-amz-copy-source", "/alpha/source")],
+                Vec::new(),
+            ),
+        ),
+    ];
+    for (needle, request) in preflight {
+        sql.overload.set(Some((needle, None)));
+        let response = rig.send(request).await;
+        assert!(sql.overload.get().is_none(), "fault not reached: {needle}");
+        assert_eq!(response.outcome(), "503 SlowDown", "{needle}");
+        let retry: Vec<_> = response
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(retry, ["1"], "{needle}");
+    }
+}
+
+#[tokio::test]
+async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
+    let mut cfg = config("off");
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    let rig = Rig::with_config(cfg).await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"versioned").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.simulate_large_once.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let deferred = RACE_BATCH.scope(gate, rig.send(complete()));
+    let enable = async {
+        control
+            .arrived
+            .await
+            .expect("the deferred Complete reached its batch");
+        rig.bridge
+            .catalog
+            .sql
+            .db
+            .fixture_exec(
+                "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) \
+                 VALUES (?1, 'Enabled', 1)",
+                &[SqlValue::Text(rig.alpha.id.as_str().into())],
+            )
+            .await
+            .unwrap();
+        control.release.send(()).expect("the deferred batch waits");
+        control.finished.await.expect("the deferred batch finished");
+    };
+    let (deferred, ()) = tokio::time::timeout(Duration::from_secs(20), join(deferred, enable))
+        .await
+        .expect("the deferred Complete reached and finished its batch");
+    assert_eq!(deferred.header("x-amz-version-id"), None);
+    assert!(
+        deferred.body.contains("<Code>SlowDown</Code>"),
+        "{}",
+        deferred.body
+    );
+    let retry = rig.send(complete()).await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    let version = retry.header("x-amz-version-id").unwrap();
+    assert_ne!(version, "null");
+}
+
+#[tokio::test]
+async fn a_deferred_complete_refuses_a_versioned_receipt() {
+    let mut cfg = config("off");
+    cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+    let rig = Rig::with_config(cfg).await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"versioned").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    let configure = |sql: &'static str| async {
+        rig.bridge
+            .catalog
+            .sql
+            .db
+            .fixture_exec(sql, &[SqlValue::Text(rig.alpha.id.as_str().into())])
+            .await
+            .unwrap()
+    };
+    const ENABLE: &str = "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) \
+                          VALUES (?1, 'Enabled', 1)";
+    rig.bridge.catalog.sql.simulate_large_once.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let deferred = RACE_BATCH.scope(gate, rig.send(complete()));
+    let winner = async {
+        control
+            .arrived
+            .await
+            .expect("the deferred Complete reached its batch");
+        configure(ENABLE).await;
+        let won = rig.send(complete()).await;
+        configure("DELETE FROM bucket_versioning WHERE bucket_id = ?1").await;
+        control.release.send(()).expect("the deferred batch waits");
+        control.finished.await.expect("the deferred batch finished");
+        won
+    };
+    let (deferred, won) = tokio::time::timeout(Duration::from_secs(20), join(deferred, winner))
+        .await
+        .expect("the deferred Complete reached and finished its batch");
+    configure(ENABLE).await;
+    assert_eq!(won.outcome(), "200", "{}", won.body);
+    let version = won.header("x-amz-version-id").unwrap().to_owned();
+    assert_ne!(version, "null");
+    assert_eq!(deferred.header("x-amz-version-id"), None);
+    assert!(
+        deferred.body.contains("<Code>SlowDown</Code>"),
+        "{}",
+        deferred.body
+    );
+    let retry = rig.send(complete()).await;
+    assert_eq!(retry.outcome(), "200");
+    assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
+    assert_eq!(retry.body, won.body);
 }

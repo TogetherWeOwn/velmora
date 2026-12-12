@@ -1,15 +1,6 @@
-//! Core of the WebDAV gateway (RFC 4918 classes 1, 2 and 3), independent
-//! of the runtime.
-//!
-//! The gateway stores no file data and no credential. A client logs in
-//! with HTTP Basic: the user name is an app password's id, the password
-//! its secret. Every request becomes S3 calls signed with that pair and
-//! sent to the storage Worker through its WebDAV entry point, which
-//! accepts app passwords and nothing else. Locks and dead properties
-//! live in one `DavState` object per bucket ([`state`]).
-//!
-//! Ports: [`s3::Upstream`] (the storage Worker, the clock, randomness)
-//! and [`handler::StatePort`] (the state objects).
+//! WebDAV classes 1, 2 and 3 over S3. The gateway signs S3 calls with
+//! the caller's Basic credentials and stores neither credentials nor
+//! file data. One `DavState` per bucket holds locks and dead properties.
 
 pub mod handler;
 pub mod http;

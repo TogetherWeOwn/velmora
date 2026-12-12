@@ -1,9 +1,6 @@
-//! The gateway over the real storage core, in process: every WebDAV
-//! request becomes S3 requests that the bridge authenticates (SigV4 with
-//! the app password, through the WebDAV entry point), authorises and
-//! serves from an in-memory catalogue and blob store. Bucket state
-//! objects are in-memory SQLite databases running the same SQL as the
-//! Durable Object.
+//! The real bridge verifies SigV4 and enforces grants in process.
+//! The catalogue uses SQLite or the selected PostgreSQL fixture. State uses
+//! the Durable Object's SQL with in-memory SQLite.
 
 #![allow(dead_code)]
 
@@ -16,7 +13,7 @@ use std::rc::Rc;
 
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{self, StreamExt};
-use service_support::{rig, Resp, Rig, Signer, HOST};
+use service_support::{rig_selected, Resp, Rig, Signer, HOST};
 use velmora_bridge::entry::{ENTRY_HEADER, WEBDAV};
 use velmora_bridge::{Body as BBody, KeyStatus, Method, Perm, S3Request};
 use velmora_dav::handler::{Config, Dav, StatePort};
@@ -40,7 +37,7 @@ pub const MIB: usize = 1024 * 1024;
 pub struct TBody {
     bytes: Vec<u8>,
     pos: usize,
-    pending: bool,
+    unreadable: bool,
 }
 
 impl TBody {
@@ -48,13 +45,13 @@ impl TBody {
         TBody {
             bytes,
             pos: 0,
-            pending: false,
+            unreadable: false,
         }
     }
 
-    pub fn pending() -> Self {
+    pub fn unreadable() -> Self {
         Self {
-            pending: true,
+            unreadable: true,
             ..Self::new(Vec::new())
         }
     }
@@ -118,7 +115,10 @@ impl Upstream for Up {
             Body::Empty => Vec::new(),
             Body::Bytes(b) => b,
             Body::Shared(b) => b.to_vec(),
-            Body::Native(b) => b.bytes[b.pos..].to_vec(),
+            Body::Native(b) => {
+                assert!(!b.unreadable, "read-only PUT forwarded the body");
+                b.bytes[b.pos..].to_vec()
+            }
         };
         let body = if bytes.is_empty() && len.is_none() {
             BBody::Empty
@@ -190,9 +190,7 @@ impl Upstream for Up {
         body: &'a mut TBody,
         max: usize,
     ) -> LocalBoxFuture<'a, Result<Vec<u8>, S3Error>> {
-        if body.pending {
-            return Box::pin(std::future::pending());
-        }
+        assert!(!body.unreadable, "read-only PUT read the body");
         // Hands out at most 1 MiB at a time, as a stream would.
         let n = max.min(MIB).min(body.bytes.len() - body.pos);
         let out = body.bytes[body.pos..body.pos + n].to_vec();
@@ -374,7 +372,7 @@ impl World {
     }
 
     pub async fn with(mut cfg: Config) -> World {
-        let rig = rig();
+        let rig = rig_selected();
         let b = rig.bucket(BUCKET, true).await;
         let other = rig.bucket("other", true).await;
         for (akid, secret, perm) in [

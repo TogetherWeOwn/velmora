@@ -1,14 +1,3 @@
-//! Minimal yEnc encode/decode helpers for fixtures and tests.
-//!
-//! yEnc (http://www.yenc.org): each source byte `b` is emitted as
-//! `(b + 42) % 256`, with `0x00`, `0x0A`, `0x0D`, `0x3D` escaped as
-//! `=`, followed by `(c + 64) % 256`.
-//!
-//! All functions are byte-oriented: yEnc output is raw bytes 0-255, not
-//! UTF-8 text, so `encode` returns `Vec<u8>`.
-
-/// Encode raw bytes into a yEnc body (no framing), wrapped at `line_len`.
-///
 /// Escape pairs are written atomically: `=` and its escaped byte never split
 /// across a line break. A line may therefore run to `line_len + 1` bytes,
 /// per the yEnc spec (the line grows by one for the escape).
@@ -40,10 +29,6 @@ pub fn encode(data: &[u8], line_len: usize) -> Vec<u8> {
     out
 }
 
-/// Decode a yEnc body (framing lines ignored) back to raw bytes.
-///
-/// Decodes line by line: an escape pair never spans lines from our encoder,
-/// so a trailing `=` is a dangling (non-standard) escape and is ignored.
 pub fn decode(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for line in body.split(|&b| b == b'\n') {
@@ -61,7 +46,6 @@ pub fn decode(body: &[u8]) -> Vec<u8> {
                 if let Some(&n) = it.next() {
                     out.push(n.wrapping_sub(64).wrapping_sub(42));
                 }
-                // Dangling '=' at end of line: ignore (non-standard input).
             } else {
                 out.push(b.wrapping_sub(42));
             }
@@ -70,9 +54,6 @@ pub fn decode(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// CRC-32 (IEEE, polynomial 0xEDB88320) over raw bytes.
-///
-/// Used for `=yend crc32=` / `pcrc32=` framing without pulling a `crc` crate.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -107,8 +88,6 @@ mod tests {
 
     #[test]
     fn encoder_never_splits_escape_pair() {
-        // Exhaustive byte range plus pseudo-random blobs: no line may end
-        // with a dangling '=' (the escape pair stays on one line).
         let data: Vec<u8> = (0u8..=255u8).collect();
         for payload in [
             data.clone(),
@@ -129,7 +108,6 @@ mod tests {
 
     #[test]
     fn crc32_matches_reference_vector() {
-        // Standard IEEE check value for "123456789".
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 }

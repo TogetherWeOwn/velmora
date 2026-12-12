@@ -1,25 +1,18 @@
 name = "velmora-webdav"
-main = "build/worker/shim.mjs"
+main = "build/index.js"
 compatibility_date = "2026-11-01"
 
-# The account id comes from the deploy environment (CLOUDFLARE_ACCOUNT_ID),
-# never from this file.
-#
-# No route and no custom domain here: the WebDAV hostname is attached by
-# the operator once this Worker is approved for use. No workers.dev URL
-# and no preview URLs: WebDAV clients log in with Basic, and the only
-# place they may send it is the WebDAV hostname.
+# Keep the gateway unrouted and DAV_ENABLED unset until storage fences
+# mutations by generation. An ETag cannot distinguish identical replacements.
 workers_dev = false
 preview_urls = false
 
 [build]
 # worker-build 0.8.7 matches the locked workers-rs 0.8.7.
-command = "cargo install -q --locked worker-build@0.8.7 && worker-build --release"
+command = "bash bundle.sh"
 
-# Run next to the storage Worker (placed in aws:us-east-1, next to D1 and
-# R2): a WebDAV request is several S3 calls in a row, and each one then
-# stays inside the region. The state objects are created from here and
-# so live there too.
+# Keep the gateway close to the storage Worker. A single WebDAV request
+# can make several sequential S3 calls.
 [placement]
 mode = "targeted"
 region = "aws:us-east-1"

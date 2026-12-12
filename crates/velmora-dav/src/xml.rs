@@ -1,11 +1,5 @@
-//! A small namespace-aware XML tree for WebDAV request bodies, and the
-//! escaping used to write responses.
-//!
-//! Request bodies are small (PROPFIND, PROPPATCH, LOCK), so they are read
-//! whole into a tree with every element and attribute name resolved to
-//! its namespace. A body that is not well-formed XML, not UTF-8, uses an
-//! undeclared prefix, declares a DTD, or is deeper or larger than the
-//! limits below is refused.
+//! Parse bounded UTF-8 request bodies into a namespace-aware tree.
+//! Reject malformed XML, undeclared prefixes, DTDs and excess depth.
 
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;

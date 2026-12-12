@@ -1,18 +1,7 @@
-//! Locks, write leases and dead properties of one bucket: the rules of
-//! the `DavState` Durable Object, over a SQL port.
-//!
-//! One object per bucket. Its requests run one at a time and each runs
-//! to its end without waiting (the port is synchronous), so every batch
-//! of operations is atomic: a lock check and the lease that follows it
-//! see the same state, and a property update is all or nothing.
-//!
-//! Paths are keys inside the bucket: a file is `a/b.txt`, a collection
-//! `a/` (with its slash), the bucket itself `""`. A lock with depth
-//! infinity on a collection covers every path under it, members added
-//! later included.
-//!
-//! Expired locks, leases and reservations are deleted at the start of
-//! the next batch, so no alarm is needed.
+//! Each bucket's `DavState` runs a batch in one synchronous transaction
+//! so lock checks and leases see the same state. The next batch clears
+//! expired records. Collection paths end in a slash except the bucket
+//! root, which uses the empty string.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -84,11 +73,8 @@ pub const SCHEMA: &[&str] = &[
 // Keep even JSON-escaped maximum-length keys well below the SQL value limit.
 const MOVED_MEMBER_SQL_BATCH: usize = 32;
 
-/// Caps. A dead property is stored as one row of the object's SQLite
-/// storage, read whole on every PROPFIND that asks for it: 64 KiB a value
-/// and 256 KiB a resource keep such a read small. Locks are few by
-/// nature; the caps stop a client that never unlocks from filling the
-/// object.
+/// PROPFIND reads each requested value in full. Bound the bytes per
+/// value and resource, and cap locks in case clients never unlock.
 pub const MAX_PROP_BYTES: usize = 64 * 1024;
 pub const MAX_PROPS_PER_RESOURCE: usize = 256 * 1024;
 const MAX_PROPFIND_PROP_BYTES: usize = 16 * 1024 * 1024;

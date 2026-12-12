@@ -1,6 +1,3 @@
-//! Ingress: raw target, headers-only precheck, counted read, byte budget,
-//! redacted log line, and the `VELMORA_KEK_ACTIVE` bound.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -19,10 +16,6 @@ use velmora_bridge::{Body, BridgeError, Method, S3Request};
 const HOST: &str = "https://velmora-s3.example.workers.dev";
 const ADMIN: &str = "admin-token-fixture-admin-token-fixture";
 const MAX: u64 = 16 * 1024 * 1024;
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 fn vars(dev_trust_http: bool) -> BTreeMap<String, String> {
     let mut v = BTreeMap::new();
@@ -63,7 +56,6 @@ fn cfg(dev_trust_http: bool) -> BridgeConfig {
     BridgeConfig::from_vars(|k| v.get(k).cloned()).expect("fixture config")
 }
 
-/// A body stream that records whether anyone polled it.
 fn watched_body(declared_len: Option<u64>, chunks: Vec<Vec<u8>>, polled: Rc<Cell<u32>>) -> Body {
     let s = stream::iter(chunks).map(move |c| {
         polled.set(polled.get() + 1);
@@ -93,10 +85,6 @@ fn check(req: &S3Request, cfg: &BridgeConfig, https: bool) -> Result<(), Ingress
     let route = classify(&req.method, &req.raw_target);
     precheck(&route, req, cfg, https)
 }
-
-// ---------------------------------------------------------------------------
-// Raw target
-// ---------------------------------------------------------------------------
 
 /// The measured workers.dev table: what `req.inner().url()` delivered for
 /// each target sent. `origin_form` must return the path and query byte for
@@ -134,7 +122,6 @@ fn raw_target_vectors() {
             "sent {sent:?}, runtime url {url:?}"
         );
     }
-    // Other URL shapes the runtime can produce.
     assert_eq!(origin_form("http://127.0.0.1:8798/b/k?x"), Ok("/b/k?x"));
     assert_eq!(origin_form("https://h/"), Ok("/"));
     assert_eq!(
@@ -143,8 +130,6 @@ fn raw_target_vectors() {
     );
 }
 
-/// `%00` is refused by the edge; the parser still refuses raw NUL, other
-/// controls, space, DEL, raw non-ASCII, fragments and non-absolute input.
 #[test]
 fn origin_form_refuses_malformed_urls() {
     for bad in [
@@ -182,14 +167,9 @@ fn https_comes_from_the_runtime_scheme() {
     assert!(ingress::is_https("HTTPS://h/b"));
     assert!(!ingress::is_https("http://h/b"));
     assert!(!ingress::is_https("http"));
-    // Never panics on a multi-byte character across byte 8.
     assert!(!ingress::is_https("https:/€/h"));
     assert!(!ingress::is_https("httpsé://h/"));
 }
-
-// ---------------------------------------------------------------------------
-// Headers-only precheck
-// ---------------------------------------------------------------------------
 
 #[test]
 fn declared_length_is_strict() {
@@ -240,7 +220,6 @@ fn unauthenticated_body_never_read() {
     assert_eq!(resp.status, 403);
     assert_eq!(polled.get(), 0, "body must not be read");
 
-    // Every unsigned S3 shape is AccessDenied, not NotImplemented.
     for (m, t) in [
         (Method::Get, "/"),
         (Method::Get, "/bucket"),
@@ -258,8 +237,6 @@ fn unauthenticated_body_never_read() {
         );
     }
 
-    // A credential (header or presigned query) passes the presence gate;
-    // the handler verifies it.
     let signed = request(
         Method::Get,
         "/bucket/key",
@@ -274,7 +251,6 @@ fn unauthenticated_body_never_read() {
         Body::Empty,
     );
     assert_eq!(check(&presigned, &cfg, true), Ok(()));
-    // Names are matched decoded, as the SigV4 target parser reads them.
     let encoded = request(
         Method::Get,
         "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signatur%65=00",
@@ -309,8 +285,6 @@ fn a_raised_put_limit_covers_parts_and_leaves_every_other_body_at_one_extent() {
     };
     let too_large = Err(IngressError::EntityTooLarge);
 
-    // PutObject and UploadPart, and nothing else, take up to the raised
-    // limit.
     let part = "/bucket/key?partNumber=1&uploadId=u";
     let chunked = |target: &str, decoded: u64| {
         let decoded = decoded.to_string();
@@ -322,15 +296,16 @@ fn a_raised_put_limit_covers_parts_and_leaves_every_other_body_at_one_extent() {
         let req = request(Method::Put, target, &headers, Body::Empty);
         check(&req, &cfg, true)
     };
-    for target in ["/bucket/key", part] {
+    for (target, oversized) in [
+        ("/bucket/key", too_large),
+        (part, Err(IngressError::UploadPartTooLarge(PUT))),
+    ] {
         assert_eq!(decide(Method::Put, target, PUT, &[]), Ok(()), "{target}");
-        assert_eq!(decide(Method::Put, target, PUT + 1, &[]), too_large);
+        assert_eq!(decide(Method::Put, target, PUT + 1, &[]), oversized);
         assert_eq!(chunked(target, PUT), Ok(()), "{target}");
-        assert_eq!(chunked(target, PUT + 1), too_large, "{target}");
+        assert_eq!(chunked(target, PUT + 1), oversized, "{target}");
     }
 
-    // A copy that declares a length, and a body of any other operation,
-    // stay at one extent.
     let copy = [("x-amz-copy-source", "/bucket/src")];
     assert_eq!(
         decide(Method::Put, "/bucket/key", MAX + 1, &copy),
@@ -351,10 +326,18 @@ fn a_raised_put_limit_covers_parts_and_leaves_every_other_body_at_one_extent() {
 fn oversized_declared_length_rejected_unread() {
     let cfg = cfg(true);
     let over = (MAX + 1).to_string();
-    for (method, target) in [
-        (Method::Put, "/bucket/key"),
-        (Method::Put, "/bucket/key?partNumber=1&uploadId=u"),
-        (Method::Post, "/bucket/key?uploadId=u"),
+    for (method, target, expected) in [
+        (Method::Put, "/bucket/key", IngressError::EntityTooLarge),
+        (
+            Method::Put,
+            "/bucket/key?partNumber=1&uploadId=u",
+            IngressError::UploadPartTooLarge(MAX),
+        ),
+        (
+            Method::Post,
+            "/bucket/key?uploadId=u",
+            IngressError::EntityTooLarge,
+        ),
     ] {
         let polled = Rc::new(Cell::new(0));
         let req = request(
@@ -364,12 +347,22 @@ fn oversized_declared_length_rejected_unread() {
             watched_body(Some(MAX + 1), vec![vec![0; 8]], polled.clone()),
         );
         let err = check(&req, &cfg, true).unwrap_err();
-        assert_eq!(err, IngressError::EntityTooLarge, "{method:?} {target}");
-        assert_eq!(err.response().status, 400);
+        assert_eq!(err, expected, "{method:?} {target}");
+        let response = err.response();
+        assert_eq!(response.status, 400);
+        if err == IngressError::UploadPartTooLarge(MAX) {
+            let velmora_bridge::RespBody::Bytes(body) = response.body else {
+                panic!("S3 error response must contain XML");
+            };
+            let xml = std::str::from_utf8(&body).unwrap();
+            assert!(xml.contains("<Code>EntityTooLarge</Code>"));
+            assert!(xml.contains(&format!(
+                "<Message>UploadPart accepts up to {MAX} decoded bytes per part. Use smaller parts.</Message>"
+            )));
+        }
         assert_eq!(polled.get(), 0, "body must not be read");
     }
 
-    // At the cap is fine.
     let at = MAX.to_string();
     let req = request(
         Method::Put,
@@ -392,7 +385,6 @@ fn aws_chunked_uploads_are_capped_by_the_decoded_length() {
     let max = MAX.to_string();
     let over = (MAX + 1).to_string();
     let encoded = (MAX + 4096).to_string();
-    // Decoded at the cap, encoded above it or absent: accepted.
     for pairs in [
         vec![
             ("content-encoding", "aws-chunked"),
@@ -441,7 +433,6 @@ fn aws_chunked_uploads_are_capped_by_the_decoded_length() {
             ],
             IngressError::InvalidContentLength,
         ),
-        // Without aws-chunked the decoded-length header does not count.
         (
             vec![("x-amz-decoded-content-length", "10")],
             IngressError::MissingContentLength,
@@ -460,13 +451,14 @@ fn aws_chunked_uploads_are_capped_by_the_decoded_length() {
             &all,
             Body::Empty,
         );
-        assert_eq!(check(&req, &cfg, true), Err(err), "{pairs:?}");
+        let part_error = match err {
+            IngressError::EntityTooLarge => IngressError::UploadPartTooLarge(MAX),
+            error => error,
+        };
+        assert_eq!(check(&req, &cfg, true), Err(part_error), "{pairs:?}");
     }
 }
 
-/// A copy names its source in a header and sends no body, so it passes
-/// without a declared length. One that declares a body is the handler's
-/// to refuse; a declared body over the cap is still refused here.
 #[test]
 fn a_copy_needs_no_declared_length() {
     let cfg = cfg(false);
@@ -515,7 +507,6 @@ fn upload_without_content_length_is_411() {
         assert_eq!(err.response().status, 411);
         assert_eq!(polled.get(), 0);
     }
-    // A merged duplicate is refused rather than guessed.
     let req = request(
         Method::Put,
         "/bucket/key",
@@ -586,7 +577,6 @@ fn plain_http_needs_dev_trust() {
     );
     assert_eq!(check(&req, &cfg(false), true), Ok(()));
     assert_eq!(check(&req, &cfg(true), false), Ok(()));
-    // Admin too.
     let right = format!("Bearer {ADMIN}");
     let admin = request(
         Method::Get,
@@ -631,10 +621,6 @@ fn error_responses_never_echo_request_data() {
     assert!(slow.headers.iter().any(|(n, _)| n == "retry-after"));
 }
 
-// ---------------------------------------------------------------------------
-// Counted read
-// ---------------------------------------------------------------------------
-
 fn charge_for(budget: &ByteBudget, len: u64) -> Charge {
     budget.try_charge(len * 2).expect("fits")
 }
@@ -658,14 +644,11 @@ async fn read_capped_reads_exactly_the_declared_length() {
     assert_eq!(read_capped(empty_stream, 0, &charge).await.unwrap(), b"");
 }
 
-/// The cap holds whatever the header (or its absence) says: the read stops
-/// at the first byte past `declared_len`, and the surplus is not kept.
 #[tokio::test]
 async fn read_capped_enforces_the_cap_with_and_without_content_length() {
     let budget = ByteBudget::new(1 << 20);
     let charge = charge_for(&budget, 8);
     for header in [Some(8), None, Some(4), Some(1 << 30)] {
-        // Long: an endless stream is cut on the chunk that crosses the cap.
         let polled = Rc::new(Cell::new(0u32));
         let p = polled.clone();
         let endless = stream::repeat_with(move || {
@@ -683,14 +666,12 @@ async fn read_capped_enforces_the_cap_with_and_without_content_length() {
         );
         assert_eq!(polled.get(), 3, "stops at the chunk crossing the cap");
 
-        // One byte over in a single chunk.
         let body = watched_body(header, vec![vec![1; 9]], Rc::new(Cell::new(0)));
         assert_eq!(
             read_capped(body, 8, &charge).await,
             Err(IngressError::EntityTooLarge)
         );
 
-        // Short.
         let body = watched_body(header, vec![vec![1; 7]], Rc::new(Cell::new(0)));
         assert_eq!(
             read_capped(body, 8, &charge).await,
@@ -720,7 +701,6 @@ async fn read_capped_maps_stream_failure_and_needs_a_covering_charge() {
         Err(IngressError::IncompleteBody)
     );
 
-    // A charge smaller than the body is a caller bug: refuse, read nothing.
     let small = budget.try_charge(4).unwrap();
     let polled = Rc::new(Cell::new(0));
     let body = watched_body(Some(8), vec![vec![1; 8]], polled.clone());
@@ -731,33 +711,25 @@ async fn read_capped_maps_stream_failure_and_needs_a_covering_charge() {
     assert_eq!(polled.get(), 0);
 }
 
-// ---------------------------------------------------------------------------
-// Byte budget
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn byte_budget_caps_inflight() {
     const MIB: u64 = 1024 * 1024;
     let budget = ByteBudget::new(48 * MIB);
-    // Three 8 MiB parts (2 x 8 MiB each) fill it.
     let a = budget.charge_body(8 * MIB).await.unwrap();
     let b = budget.charge_body(8 * MIB).await.unwrap();
     let c = budget.charge_body(8 * MIB).await.unwrap();
     assert_eq!(budget.in_use(), 48 * MIB);
-    // A fourth is refused without waiting (no sleeper): 503 SlowDown.
     let err = budget.charge_body(8 * MIB).await.unwrap_err();
     assert_eq!(err, IngressError::SlowDown);
     assert_eq!(err.response().status, 503);
     assert!(budget.try_charge(1).is_none());
     assert_eq!(budget.in_use(), 48 * MIB);
     drop((a, b, c));
-    // One 16 MiB plus one 8 MiB body also fits.
     let big = budget.charge_body(16 * MIB).await.unwrap();
     let part = budget.charge_body(8 * MIB).await.unwrap();
     assert_eq!(budget.in_use(), 48 * MIB);
     assert_eq!(budget.peak(), 48 * MIB);
     drop((big, part));
-    // A charge over the whole capacity can never fit.
     assert_eq!(
         budget.charge(48 * MIB + 1).await.unwrap_err(),
         IngressError::SlowDown
@@ -765,8 +737,6 @@ async fn byte_budget_caps_inflight() {
     assert!(budget.try_charge(u64::MAX).is_none());
 }
 
-/// Requests charge against the capacity, jobs against the job capacity,
-/// and a charge fits while the two shares sum to at most one.
 #[tokio::test]
 async fn byte_budget_weighs_requests_and_jobs() {
     const MIB: u64 = 1024 * 1024;
@@ -776,8 +746,6 @@ async fn byte_budget_weighs_requests_and_jobs() {
         (48 * MIB, 72 * MIB)
     );
 
-    // Jobs alone: three 22 MiB jobs and a 2 MiB job fit, a fourth 22 MiB
-    // job does not; the limit is 72 MiB exactly.
     let jobs: Vec<_> = (0..3)
         .map(|_| budget.try_charge_job(22 * MIB).unwrap())
         .collect();
@@ -786,7 +754,6 @@ async fn byte_budget_weighs_requests_and_jobs() {
     let rest = budget.try_charge_job(4 * MIB).unwrap();
     assert_eq!(budget.in_use(), 72 * MIB);
     assert!(budget.try_charge_job(1).is_none());
-    // No request fits beside a full job limit.
     assert!(budget.try_charge(1).is_none());
     assert_eq!(
         budget.charge_job(1).await.unwrap_err(),
@@ -796,35 +763,28 @@ async fn byte_budget_weighs_requests_and_jobs() {
     assert_eq!(budget.in_use(), 0);
     assert_eq!(budget.peak(), 72 * MIB);
 
-    // Requests alone keep the capacity: 48 MiB and not a byte more.
     let requests = budget.charge_body(24 * MIB).await.unwrap();
     assert!(budget.try_charge(1).is_none());
-    // No job fits beside a full capacity.
     assert!(budget.try_charge_job(1).is_none());
     drop(requests);
 
-    // A mix: a request byte weighs 1.5 job bytes. 16 MiB of requests
-    // (a third of the capacity) leave jobs two thirds of theirs, 48 MiB.
     let request = budget.try_charge(16 * MIB).unwrap();
     let jobs = budget.try_charge_job(48 * MIB).unwrap();
     assert!(budget.try_charge_job(1).is_none());
     assert!(budget.try_charge(1).is_none());
     assert_eq!(budget.in_use(), 64 * MIB);
-    // One job fewer leaves room for 2/3 as many request bytes.
     drop(jobs);
     let jobs = budget.try_charge_job(24 * MIB).unwrap();
     let more = budget.try_charge(16 * MIB).unwrap();
     assert!(budget.try_charge(1).is_none());
     assert!(budget.try_charge_job(1).is_none());
 
-    // One charge that took over another gives both kinds back.
     let mut request = request;
     request.absorb(jobs);
     assert_eq!(request.bytes(), 40 * MIB);
     drop((request, more));
     assert_eq!(budget.in_use(), 0);
 
-    // A charge over its own limit can never fit and fails at once.
     assert_eq!(
         budget.charge(48 * MIB + 1).await.unwrap_err(),
         IngressError::SlowDown
@@ -836,8 +796,6 @@ async fn byte_budget_weighs_requests_and_jobs() {
     assert!(budget.try_charge_job(u64::MAX).is_none());
     assert!(budget.charge_job(72 * MIB).await.is_ok());
 
-    // Without a job capacity the two kinds share the one limit, and a
-    // job capacity under the capacity is raised to it.
     for budget in [
         ByteBudget::new(48 * MIB),
         ByteBudget::new(48 * MIB).with_job_capacity(MIB),
@@ -851,29 +809,20 @@ async fn byte_budget_weighs_requests_and_jobs() {
     }
 }
 
-/// With the job limit above 1.5 times the request limit (90 MiB beside
-/// 48 MiB, as shipped), a request byte weighs more than the 1.5 bytes a
-/// request holds, so whatever the mix, 1.5 times what requests charge
-/// plus what jobs charge stays within the job limit, and requests alone
-/// still stop at their own limit.
 #[test]
 fn byte_budget_above_three_halves_bounds_every_mix() {
     const MIB: u64 = 1024 * 1024;
     let request_capacity = 48 * MIB;
     let job_capacity = 90 * MIB;
     let budget = ByteBudget::new(request_capacity).with_job_capacity(job_capacity);
-    // Requests alone: 48 MiB.
     let all = budget.try_charge(request_capacity).unwrap();
     assert!(budget.try_charge(1).is_none());
     drop(all);
-    // Jobs alone: 90 MiB.
     let all = budget.try_charge_job(job_capacity).unwrap();
     assert!(budget.try_charge_job(1).is_none());
     drop(all);
-    // Include a one-byte request to exercise rounding down job room.
     for requests in (0..=request_capacity).step_by(MIB as usize / 2).chain([1]) {
         let held = (requests > 0).then(|| budget.try_charge(requests).unwrap());
-        // The most a job may charge beside them.
         let (mut lo, mut hi) = (0, job_capacity + 1);
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
@@ -882,7 +831,6 @@ fn byte_budget_above_three_halves_bounds_every_mix() {
                 None => hi = mid,
             }
         }
-        // Jobs can use the remaining request share, rounded down to whole bytes.
         let expected = (request_capacity - requests) * job_capacity / request_capacity;
         assert_eq!(
             lo, expected,
@@ -914,7 +862,6 @@ async fn byte_budget_releases_on_drop() {
     assert_eq!(budget.in_use(), 0);
     assert_eq!(budget.peak(), 100);
 
-    // Released on an early return / error path too.
     async fn fails_after_charging(budget: &ByteBudget) -> Result<(), IngressError> {
         let charge = budget.charge(50).await?;
         let body = watched_body(Some(10), vec![vec![0; 3]], Rc::new(Cell::new(0)));
@@ -928,7 +875,6 @@ async fn byte_budget_releases_on_drop() {
     assert_eq!(budget.in_use(), 0);
 }
 
-/// Sleeper that records each wait and runs a hook (no real time passes).
 fn fake_sleeper(calls: Rc<Cell<u32>>, on_sleep: Rc<dyn Fn(u32)>) -> Sleeper {
     Rc::new(move |ms| {
         assert_eq!(ms, CHARGE_POLL_MS);
@@ -968,15 +914,10 @@ async fn byte_budget_waiter_gets_released_bytes() {
     assert_eq!(budget.in_use(), 0);
 }
 
-/// Sleeper whose wait is one turn of the executor.
 fn turn_sleeper() -> Sleeper {
     Rc::new(|_| Box::pin(tokio::task::yield_now()))
 }
 
-/// A charge that takes its turn is not served while one that waited
-/// before it, and that only its request keeps out, is not: even when it
-/// would fit. A request that charges again and again cannot keep taking
-/// the room a waiting request needs. A plain charge is not held back.
 #[tokio::test]
 async fn a_charge_in_turn_is_served_after_those_that_waited_before_it() {
     let budget = ByteBudget::new(100).with_sleeper(turn_sleeper());
@@ -991,7 +932,6 @@ async fn a_charge_in_turn_is_served_after_those_that_waited_before_it() {
         drop(charge);
     };
     let second = async {
-        // The first one is waiting by now.
         tokio::task::yield_now().await;
         assert!(request.try_charge_in_turn(40).is_none(), "someone waits");
         assert!(budget.try_charge(40).is_some(), "a plain charge fits");
@@ -1013,11 +953,6 @@ async fn a_charge_in_turn_is_served_after_those_that_waited_before_it() {
     assert!(request.try_charge_in_turn(100).is_some(), "nobody waits");
 }
 
-/// A charge in turn is held back only by a waiting charge that its
-/// request alone keeps out. One that others keep out is not waited
-/// for, nor one that fits beside the request: a small read goes on
-/// while a large upload waits. What the request holds already is
-/// weighed with the charge.
 #[tokio::test]
 async fn a_charge_in_turn_is_not_held_back_by_one_it_does_not_keep_out() {
     use futures_util::FutureExt;
@@ -1026,33 +961,25 @@ async fn a_charge_in_turn_is_not_held_back_by_one_it_does_not_keep_out() {
     let other = budget.try_charge(60).unwrap();
     let mut waiting = Box::pin(budget.charge(80));
     assert!(waiting.as_mut().now_or_never().is_none());
-    // The other one keeps it out, whatever this request does.
     assert!(request.try_charge_in_turn(40).is_some(), "not in its way");
     let free = request.charge_in_turn(40).now_or_never();
     assert!(free.is_some_and(|c| c.is_ok()), "served at once");
     drop(other);
-    // Now 80 and 20 fit together, and no more.
     assert!(request.try_charge_in_turn(20).is_some(), "leaves room");
     assert!(request.try_charge_in_turn(21).is_none(), "leaves none");
     let small = request.charge_in_turn(20).now_or_never();
     assert!(small.is_some_and(|c| c.is_ok()), "served at once");
 
-    // A request that holds 15 already keeps the waiting one out with
-    // 10 more, and not once it holds nothing.
     let mut first = request.try_charge(10).unwrap();
     first.absorb(request.try_charge(5).unwrap());
     assert_eq!(first.bytes(), 15);
     assert!(request.try_charge_in_turn(10).is_none(), "holds 15");
     assert!(request.try_charge_in_turn(5).is_some(), "80 + 15 + 5");
-    // So would another request: the waiting one has room beside the
-    // 15, and none beside 10 more.
     assert!(budget.for_request().try_charge_in_turn(10).is_none());
     assert!(budget.for_request().try_charge_in_turn(5).is_some());
     drop(first);
     assert!(request.try_charge_in_turn(10).is_some(), "holds nothing");
 
-    // A charge taken over by one of another request is counted there:
-    // the others then hold 26 and keep the waiting one out themselves.
     let mut theirs = budget.for_request().try_charge(11).unwrap();
     let mine = request.try_charge(15).unwrap();
     assert!(request.try_charge_in_turn(20).is_none(), "holds 15");
@@ -1064,12 +991,9 @@ async fn a_charge_in_turn_is_not_held_back_by_one_it_does_not_keep_out() {
     assert_eq!((served.bytes(), budget.in_use()), (80, 80));
 }
 
-/// A charge that is listed as waiting but is not polled any more holds
-/// a charge in turn back for `TURN_WAIT_MS` and no longer.
 #[tokio::test]
 async fn a_charge_in_turn_waits_no_longer_than_its_turn() {
     use futures_util::FutureExt;
-    // The first sleep never ends, the others end at once.
     let calls = Rc::new(Cell::new(0u32));
     let c = calls.clone();
     let budget = ByteBudget::new(100).with_sleeper(Rc::new(move |_| {
@@ -1081,7 +1005,6 @@ async fn a_charge_in_turn_waits_no_longer_than_its_turn() {
     }));
     let request = budget.for_request();
     let held = request.try_charge(50).unwrap();
-    // Polled once, then left: it stays listed.
     let mut stale = Box::pin(budget.charge(70));
     assert!(stale.as_mut().now_or_never().is_none());
     let before = calls.get();
@@ -1094,8 +1017,6 @@ async fn a_charge_in_turn_waits_no_longer_than_its_turn() {
     drop((held, stale));
 }
 
-/// A charge that gave up waiting, or was dropped while it waited, holds
-/// nobody back.
 #[tokio::test]
 async fn a_charge_that_no_longer_waits_holds_nobody_back() {
     use futures_util::FutureExt;
@@ -1110,7 +1031,6 @@ async fn a_charge_that_no_longer_waits_holds_nobody_back() {
 
     assert_eq!(budget.charge(90).await.unwrap_err(), IngressError::SlowDown);
     assert!(request.try_charge_in_turn(20).is_some(), "gave up");
-    // One that takes its turn does not wait for itself.
     drop(held);
     let all = budget.try_charge(100).unwrap();
     let mut own = Box::pin(request.charge_in_turn(50));
@@ -1118,10 +1038,6 @@ async fn a_charge_that_no_longer_waits_holds_nobody_back() {
     drop(all);
     assert_eq!(own.await.unwrap().bytes(), 50);
 }
-
-// ---------------------------------------------------------------------------
-// Log redaction
-// ---------------------------------------------------------------------------
 
 #[test]
 fn log_redacts_credentials() {
@@ -1146,12 +1062,10 @@ fn log_redacts_credentials() {
     ] {
         assert!(!line.contains(leak), "{leak} leaked: {line}");
     }
-    // Same key, same hash; different key, different hash.
     let a = ingress::log_line("PUT", "/b/k1", 200, "-");
     assert_eq!(a, ingress::log_line("PUT", "/b/k1?x=1", 200, "-"));
     assert_ne!(a, ingress::log_line("PUT", "/b/k2", 200, "-"));
 
-    // Hostile bucket, method or request id never reach the log verbatim.
     let line = ingress::log_line("G\nET", "/b%0A=evil/k", 403, "id\r\nx");
     assert_eq!(line, {
         let key = ingress::log_line("GET", "/b/k", 403, "-");
@@ -1169,9 +1083,42 @@ fn log_redacts_credentials() {
     assert!(admin.contains("bucket=_admin"), "{admin}");
 }
 
-// ---------------------------------------------------------------------------
-// Config bound
-// ---------------------------------------------------------------------------
+#[test]
+fn a_server_error_line_names_what_failed_and_nothing_else() {
+    use velmora_bridge::metrics::{FailureStage, RequestObservation};
+    let mut observed = RequestObservation::default();
+    observed.mark_error(
+        FailureStage::Commit,
+        &BridgeError::Sql("d1: overloaded".into()),
+    );
+    let target = "/photos/holiday/secret.jpg?X-Amz-Signature=abc";
+    let line = ingress::log_line_with("PUT", target, 500, "ray-1", Some(&observed));
+    assert!(
+        line.ends_with(" status=500 id=ray-1 stage=commit err=Sql code=d1_overloaded"),
+        "{line}"
+    );
+    for leak in ["holiday", "secret", "Signature"] {
+        assert!(!line.contains(leak), "{leak} leaked: {line}");
+    }
+    assert!(
+        !line.contains("stage=-") && !line.contains("err=-"),
+        "{line}"
+    );
+    let mut early = RequestObservation::default();
+    early.mark_fault(
+        FailureStage::Other,
+        velmora_bridge::metrics::Fault::named("RequestConversion"),
+    );
+    let (_, line) = ingress::settled_log_line("GET", "-", "ray-1", false, 500, 500, &mut early);
+    assert!(
+        line.ends_with(" status=500 id=ray-1 stage=other err=RequestConversion code=-"),
+        "{line}"
+    );
+    assert_eq!(
+        ingress::log_line_with("PUT", target, 404, "ray-1", Some(&observed)),
+        ingress::log_line("PUT", target, 404, "ray-1")
+    );
+}
 
 #[test]
 fn kek_active_is_bounded() {
@@ -1195,7 +1142,6 @@ fn kek_active_is_bounded() {
     assert_eq!(err, ConfigError::Invalid("VELMORA_KEK_ACTIVE".into()));
     assert_eq!(probes.get(), 0, "no lookups for an out-of-range version");
 
-    // The highest allowed version loads.
     let mut v = vars(true);
     v.insert("VELMORA_KEK_ACTIVE".into(), MAX_KEK_VERSION.to_string());
     v.insert(format!("VELMORA_KEK_{MAX_KEK_VERSION}"), key.clone());
@@ -1230,12 +1176,9 @@ fn tls_provider_port_must_be_119_or_563() {
             "tls port {port}"
         );
     }
-    // Plaintext (dev only) is not bound by the TLS policy.
     assert!(load(provider(11119, false)).is_ok());
 }
 
-/// DeleteObjects carries a control document with a limit of its own: the
-/// extent limit does not apply to it, in either direction.
 #[test]
 fn a_delete_objects_body_has_its_own_limit() {
     let mut cfg = cfg(false);
@@ -1270,7 +1213,6 @@ fn a_delete_objects_body_has_its_own_limit() {
     }
 }
 
-/// A budget of nothing admits nothing, for requests and for jobs.
 #[test]
 fn an_empty_budget_takes_no_charge() {
     let budget = ByteBudget::new(0);
@@ -1281,12 +1223,6 @@ fn an_empty_budget_takes_no_charge() {
     assert!(jobs_only.try_charge_job(1).is_none());
 }
 
-// ---------------------------------------------------------------------------
-// The budget counts what waiting for room costs
-// ---------------------------------------------------------------------------
-
-/// A budget whose sleeps return at once and drop `held` at the
-/// `release_at`-th sleep (never, for 0).
 fn budget_that_frees(
     capacity: u64,
     held: &std::rc::Rc<std::cell::RefCell<Option<Charge>>>,
@@ -1312,13 +1248,11 @@ async fn the_budget_counts_waits_and_refusals_of_requests_and_jobs_apart() {
     let poll = u64::from(CHARGE_POLL_MS);
     let full_wait = u64::from(CHARGE_WAIT_MS);
 
-    // Room at once: nothing is counted.
     let held = std::rc::Rc::new(std::cell::RefCell::new(None));
     let budget = budget_that_frees(10, &held, 3);
     let first = budget.charge(4).await.unwrap();
     assert_eq!(budget.pressure(), Pressure::default());
 
-    // A request that waits three sleeps for a job to end, and is served.
     *held.borrow_mut() = Some(budget.try_charge_job(6).unwrap());
     let served = budget.charge(6).await.unwrap();
     assert_eq!(
@@ -1330,14 +1264,11 @@ async fn the_budget_counts_waits_and_refusals_of_requests_and_jobs_apart() {
         }
     );
 
-    // A job that waits the full time behind the requests, and is refused.
     assert_eq!(
         budget.charge_job(1).await.unwrap_err(),
         IngressError::SlowDown
     );
-    // And a request likewise.
     assert_eq!(budget.charge(1).await.unwrap_err(), IngressError::SlowDown);
-    // More than the whole budget is refused without a wait.
     assert_eq!(budget.charge(11).await.unwrap_err(), IngressError::SlowDown);
     assert_eq!(
         budget.pressure(),
@@ -1351,10 +1282,238 @@ async fn the_budget_counts_waits_and_refusals_of_requests_and_jobs_apart() {
             too_large: 1,
         }
     );
-    // The total that was counted before says the same.
     assert_eq!(budget.refused(), 2);
-    // Counting changed nothing of what is held.
     assert_eq!(budget.in_use(), 10);
     drop((first, served));
     assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn the_settled_line_has_the_wire_status_and_its_reason() {
+    use velmora_bridge::metrics::{FailureStage, RequestObservation};
+    let mut observed = RequestObservation::default();
+    let (counted, line) = ingress::settled_log_line(
+        "GET",
+        "/b/secret-key",
+        "ray-1",
+        false,
+        200,
+        500,
+        &mut observed,
+    );
+    assert_eq!(counted, 500);
+    assert!(
+        line.ends_with(" status=500 id=ray-1 stage=other err=ResponseConversion code=-"),
+        "{line}"
+    );
+    assert!(!line.contains("secret-key"), "{line}");
+
+    let mut observed = RequestObservation::default();
+    observed.mark_error(
+        FailureStage::R2,
+        &BridgeError::Blob("r2: put failed: internal (10001)".into()),
+    );
+    let (counted, line) =
+        ingress::settled_log_line("PUT", "/b/k", "ray-1", false, 500, 500, &mut observed);
+    assert_eq!(counted, 500);
+    assert!(
+        line.ends_with(" status=500 id=ray-1 stage=r2 err=Blob code=r2_put_internal_10001"),
+        "{line}"
+    );
+    assert!(!line.contains("err=- code=-"), "{line}");
+
+    let (_, line) =
+        ingress::settled_log_line("PUT", "/b/k", "ray-1", false, 404, 404, &mut observed);
+    assert!(line.ends_with(" status=404 id=ray-1"), "{line}");
+}
+
+fn record_json(
+    method: &str,
+    target: &str,
+    id: &str,
+    status: u16,
+    answer: &ingress::Answer<'_>,
+) -> serde_json::Value {
+    let line = ingress::record(method, target, id, status, answer, None);
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+}
+
+#[test]
+fn record_names_the_operation_and_hashes_the_bucket() {
+    let presigned = "/photos/2026/a.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKVLSECRETID0000000%2F20261113%2Fauto%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafe&x-amz-security-token=tok";
+    let answer = ingress::Answer {
+        colo: "AMS",
+        elapsed_ms: 42,
+        bytes_in: 0,
+        bytes_out: 1234,
+        s3_code: None,
+        copy: false,
+    };
+    let line = ingress::record("GET", presigned, "8f1c2a3b4c5d6e7f", 200, &answer, None);
+    for fragment in [
+        "photos", "2026", "a.jpg", "AKVL", "deadbeef", "tok", "X-Amz",
+    ] {
+        assert!(
+            !line.contains(fragment),
+            "a target fragment is in the record"
+        );
+    }
+    let r: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r["msg"], "req");
+    assert_eq!(r["requestId"], "8f1c2a3b4c5d6e7f");
+    assert_eq!(r["cfRay"], "8f1c2a3b4c5d6e7f-AMS");
+    assert_eq!(r["op"], "GetObject");
+    assert_eq!(r["method"], "GET");
+    assert_eq!(r["status"], 200);
+    assert_eq!(r["durationMs"], 42);
+    assert_eq!(r["bytesOut"], 1234);
+    assert_eq!(r["errorClass"], serde_json::Value::Null);
+    let hash = r["bucketHash"].as_str().unwrap().to_owned();
+    assert_eq!(hash.len(), 16);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        record_json("PUT", "/photos/other", "-", 200, &answer)["bucketHash"],
+        hash.as_str()
+    );
+    assert_ne!(
+        record_json("PUT", "/videos/a.jpg", "-", 200, &answer)["bucketHash"],
+        hash.as_str()
+    );
+
+    for (method, target, op) in [
+        ("GET", "/", "ListBuckets"),
+        ("GET", "/b?list-type=2", "ListObjectsV2"),
+        ("GET", "/b?list-type=%32", "ListObjectsV2"),
+        ("GET", "/b?%6cist-type=2", "ListObjectsV2"),
+        ("GET", "/b?list-type=2&list-type=2", "ListObjects"),
+        ("GET", "/_fanout/sub?x=1", "FanoutSubrange"),
+        ("GET", "/b", "ListObjects"),
+        ("PUT", "/b/k", "PutObject"),
+        ("HEAD", "/b/k", "HeadObject"),
+        ("DELETE", "/b/k", "DeleteObject"),
+        ("POST", "/b/k?uploads", "CreateMultipartUpload"),
+        ("PUT", "/b/k?partNumber=1&uploadId=x", "UploadPart"),
+        ("POST", "/b/k?uploadId=x", "CompleteMultipartUpload"),
+        ("POST", "/b?delete", "DeleteObjects"),
+        ("OPTIONS", "/b/k", "PreflightRequest"),
+        ("GET", "/b/k?acl", "NotImplemented"),
+        ("PUT", "-", "unrouted"),
+    ] {
+        assert_eq!(
+            record_json(method, target, "-", 200, &answer)["op"],
+            op,
+            "{method} {target}"
+        );
+    }
+    let copy = ingress::Answer {
+        copy: true,
+        ..answer
+    };
+    assert_eq!(
+        record_json("PUT", "/b/k", "-", 200, &copy)["op"],
+        "CopyObject"
+    );
+    assert_eq!(
+        record_json("PUT", "/b/k?partNumber=1&uploadId=x", "-", 200, &copy)["op"],
+        "UploadPartCopy"
+    );
+}
+
+#[test]
+fn record_error_class_is_the_s3_code_or_the_status() {
+    let mut answer = ingress::Answer {
+        s3_code: Some("NoSuchKey"),
+        ..Default::default()
+    };
+    assert_eq!(
+        record_json("GET", "/b/k", "-", 404, &answer)["errorClass"],
+        "NoSuchKey"
+    );
+    answer.s3_code = Some("No Such<Key>");
+    assert_eq!(
+        record_json("GET", "/b/k", "-", 404, &answer)["errorClass"],
+        "http_404"
+    );
+    answer.s3_code = None;
+    assert_eq!(
+        record_json("HEAD", "/b/k", "-", 403, &answer)["errorClass"],
+        "http_403"
+    );
+    let r = record_json("GET", "/b/k", "-", 503, &answer);
+    assert_eq!(
+        (&r["stage"], &r["err"], &r["code"]),
+        (&"-".into(), &"-".into(), &"-".into())
+    );
+}
+
+#[test]
+fn record_keeps_request_data_out() {
+    let answer = ingress::Answer {
+        colo: "A\"B",
+        ..Default::default()
+    };
+    let r = record_json("G\nET", "/b%0A=evil/k", "id\r\nx", 403, &answer);
+    assert_eq!(r["method"], "-");
+    assert_eq!(r["requestId"], serde_json::Value::Null);
+    assert_eq!(r["cfRay"], serde_json::Value::Null);
+    assert!(!r.to_string().contains("evil"), "{r}");
+    assert_eq!(
+        record_json("GET", "/b/k", "18f1c2a3b4c5d6e7f0-local", 200, &answer)["cfRay"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        record_json("GET", "/b/k", "8f1c2a3b4c5d6e7f", 200, &answer)["cfRay"],
+        "8f1c2a3b4c5d6e7f"
+    );
+    let r = record_json("GET", "/_fanout/x", "-", 200, &answer);
+    assert_eq!(r["bucket"], "_fanout");
+    assert_eq!(r["bucketHash"], serde_json::Value::Null);
+    let r = record_json("GET", "/_secret-text/x", "-", 403, &answer);
+    assert_eq!(r.get("bucket"), None, "{r}");
+    assert!(!r.to_string().contains("secret"), "{r}");
+    assert_eq!(r["bucketHash"].as_str().map(str::len), Some(16));
+}
+
+#[test]
+fn error_code_reads_only_error_documents() {
+    let doc = velmora_bridge::S3Response::error(404, "NoSuchKey", "The key <k> does not exist");
+    assert_eq!(doc.error_code(), Some("NoSuchKey"));
+    let with_id = doc.with_request_id("8f1c2a3b4c5d6e7f");
+    assert_eq!(with_id.error_code(), Some("NoSuchKey"));
+    let ok = velmora_bridge::S3Response::error(200, "NoSuchKey", "m");
+    assert_eq!(ok.error_code(), None);
+}
+
+#[test]
+fn a_passed_on_error_names_this_request_id_only() {
+    let child =
+        velmora_bridge::S3Response::error(503, "SlowDown", "Please reduce your request rate.")
+            .with_request_id("18f1c2a3b4c5d6e7f0-local");
+    let parent = child.with_request_id("8f1c2a3b4c5d6e7f");
+    let velmora_bridge::RespBody::Bytes(body) = &parent.body else {
+        panic!("an error has a body")
+    };
+    let text = String::from_utf8_lossy(body).into_owned();
+    assert!(!text.contains("-local"), "{text}");
+    assert!(
+        text.ends_with("<Message>Please reduce your request rate.</Message><RequestId>8f1c2a3b4c5d6e7f</RequestId><HostId>8f1c2a3b4c5d6e7f</HostId></Error>"),
+        "{text}"
+    );
+    assert_eq!(parent.error_code(), Some("SlowDown"));
+
+    let foreign = velmora_bridge::S3Response::error_with(
+        400,
+        "AuthorizationHeaderMalformed",
+        "m",
+        &[("RequestId", "r-1"), ("Region", "auto")],
+    );
+    let velmora_bridge::RespBody::Bytes(before) = &foreign.body else {
+        panic!("an error has a body")
+    };
+    let before = before.clone();
+    let after = foreign.with_request_id("8f1c2a3b4c5d6e7f");
+    let velmora_bridge::RespBody::Bytes(after) = &after.body else {
+        panic!("an error has a body")
+    };
+    assert_eq!(after, &before);
 }

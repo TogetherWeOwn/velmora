@@ -1,14 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/wire.rs. License: MIT.
-// Copied verbatim except: this header; the `restore` subresource is removed from the
-// accepted query keys (S3 STANDARD semantics); object keys over 1024 bytes or with C0
-// controls / U+FFFE / U+FFFF (not representable in XML 1.0) are rejected; the
-// CRC32C/CRC64NVME/SHA1 checksum headers and the aws-chunked headers are accepted;
-// the SDK's `x-id` operation hint is accepted as a query parameter;
-// `x-amz-bucket-object-lock-enabled: false` is accepted (Object Lock is not offered);
-// the ListObjects V1 `marker` and the V2 `fetch-owner` query keys are accepted;
-// `Headers::validate_features` is replaced by `Headers::check_features`, which names
-// the header it refuses and accepts the no-op headers listed there.
 
 use super::{ErrorCode, Policy, Result};
 
@@ -35,6 +26,17 @@ pub fn storable_key(key: &str) -> bool {
             .any(|c| c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}'))
 }
 
+pub(crate) fn valid_bucket(bucket: &str) -> bool {
+    (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
+        && bucket.as_bytes()[0].is_ascii_alphanumeric()
+        && bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
+        && !bucket.contains("..")
+        && bucket.parse::<std::net::Ipv4Addr>().is_err()
+}
+
 impl Target {
     pub fn parse(raw: &str, policy: &Policy) -> Result<Self> {
         if raw.len() > policy.limits.target_bytes
@@ -48,17 +50,7 @@ impl Target {
             .split_once('/')
             .map_or((&path[1..], None), |(b, k)| (b, Some(k)));
         // Explicit path-style addressing; a bucket cannot be percent-aliased.
-        if (!bucket.is_empty() || key.is_some())
-            && (bucket.len() < 3
-                || bucket.len() > 63
-                || !bucket
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
-                || !bucket.as_bytes()[0].is_ascii_alphanumeric()
-                || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-                || bucket.contains("..")
-                || bucket.parse::<std::net::Ipv4Addr>().is_ok())
-        {
+        if (!bucket.is_empty() || key.is_some()) && !valid_bucket(bucket) {
             return Err(ErrorCode::InvalidRequest);
         }
         let key = key
@@ -132,7 +124,6 @@ impl Target {
     pub(crate) fn validate_features(&self) -> Result<()> {
         for (key, _) in &self.query {
             let key = std::str::from_utf8(key).map_err(|_| ErrorCode::InvalidRequest)?;
-            // No STS/session, policy/ACL/object-lock/encryption or unknown knobs.
             if !matches!(
                 key,
                 "X-Amz-Algorithm"
@@ -145,6 +136,7 @@ impl Target {
                     | "uploadId"
                     | "partNumber"
                     | "location"
+                    | "cors"
                     | "delete"
                     | "list-type"
                     | "prefix"
@@ -160,6 +152,10 @@ impl Target {
                     | "part-number-marker"
                     | "max-parts"
                     | "max-uploads"
+                    | "versioning"
+                    | "versions"
+                    | "versionId"
+                    | "version-id-marker"
                     // The AWS SDKs (Go v2, JS v3) append `x-id=<Operation>`.
                     // S3 ignores it for routing and so does the router; like
                     // every query pair it stays in the canonical query, so it
@@ -405,8 +401,6 @@ impl Headers {
     }
 }
 
-/// `x-amz-*` headers some handler or the verifier acts on, beyond those
-/// [`Headers::check_features`] holds to a value.
 const UNDERSTOOD_HEADERS: [&str; 17] = [
     "x-amz-date",
     "x-amz-content-sha256",

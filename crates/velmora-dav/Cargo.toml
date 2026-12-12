@@ -12,6 +12,9 @@ publish = false
 name = "velmora_dav"
 path = "src/lib.rs"
 
+[features]
+testkit-pg = ["velmora-bridge/testkit-pg"]
+
 [dependencies]
 quick-xml = "=0.42.0"
 hmac = "=0.13.0"

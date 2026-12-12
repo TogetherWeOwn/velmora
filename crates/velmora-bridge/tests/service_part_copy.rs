@@ -1,10 +1,6 @@
-//! UploadPartCopy: a part whose bytes are a range of a live object in the
-//! same bucket. The range is read the way a GET reads it and sealed as a
-//! new extent of the upload, so the part does not depend on the source
-//! afterwards.
-
 mod service_support;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use service_support::*;
 use velmora_bridge::*;
 
@@ -69,7 +65,6 @@ async fn part_copy(
     .await
 }
 
-/// The ETag in a `CopyPartResult` body.
 fn copied_etag(resp: &Resp) -> String {
     resp.values("ETag").remove(0).replace("&quot;", "\"")
 }
@@ -99,7 +94,6 @@ async fn get(rig: &Rig, signer: &Signer, key: &str) -> Resp {
         .await
 }
 
-/// A two-extent source (`5 MiB` + `70 000` bytes) and a one-extent one.
 async fn sources(rig: &Rig, signer: &Signer) -> (Vec<u8>, Vec<u8>) {
     let a = pattern(1, 5 * MIB);
     let b = pattern(2, 70_000);
@@ -115,17 +109,54 @@ async fn sources(rig: &Rig, signer: &Signer) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn copied_part_in_a_sha256_upload_returns_and_completes_with_checksum() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let bytes = b"copied part";
+    rig.put(&signer, BUCKET, "src", bytes).await.expect(200);
+    let created = rig
+        .call(
+            &signer,
+            Method::Post,
+            &path(BUCKET, "dst"),
+            &[("uploads", "")],
+            &[("x-amz-checksum-algorithm", "SHA256")],
+            b"",
+        )
+        .await;
+    created.expect(200);
+    let id = created.values("UploadId").remove(0);
+    let part = part_copy(
+        &rig,
+        &signer,
+        "dst",
+        &id,
+        1,
+        &[("x-amz-copy-source", &source("src"))],
+    )
+    .await;
+    part.expect(200);
+    let digest = sha256(bytes);
+    assert_eq!(part.values("ChecksumSHA256"), vec![STANDARD.encode(digest)]);
+    let result = complete(&rig, &signer, "dst", &id, &[copied_etag(&part)]).await;
+    result.expect(200);
+    let composite = format!("{}-1", STANDARD.encode(sha256(&digest)));
+    assert_eq!(
+        result.header("x-amz-checksum-sha256"),
+        Some(composite.as_str())
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn parts_copied_by_range_read_back_and_outlive_the_source() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let (big, one) = sources(&rig, &signer).await;
     let (_, big_extents) = rig.live(&bucket, "big").await.unwrap();
     assert_eq!(rig.count("extents"), 3);
 
     let id = create(&rig, &signer, "dst").await;
-    // 1: exactly the first extent of the source.
     let aligned = format!("bytes=0-{}", 5 * MIB - 1);
-    // 2: starts inside the first extent and ends inside the second.
     let (from, to) = (1000, 5 * MIB + 60_000);
     let unaligned = format!("bytes={from}-{}", to - 1);
     let src_big = source("big");
@@ -139,7 +170,6 @@ async fn parts_copied_by_range_read_back_and_outlive_the_source() {
             ("x-amz-copy-source", &src_big),
             ("x-amz-copy-source-range", &unaligned),
         ],
-        // 3: no range is the whole object.
         vec![("x-amz-copy-source", &src_one)],
     ];
     let expected = [&big[..5 * MIB], &big[from..to], &one[..]];
@@ -152,20 +182,21 @@ async fn parts_copied_by_range_read_back_and_outlive_the_source() {
         assert_eq!(etag, format!("\"{}\"", md5_hex(expected[i])));
         etags.push(etag);
     }
-    // Each part is an extent of its own, never one of the source's.
     assert_eq!(rig.count("extents"), 6);
-    // Two rows are the parts the source was uploaded in.
     assert_eq!(rig.count("upload_parts"), 2 + 3);
-    let reused: i64 = rig.bridge.catalog.sql.with_conn(|c| {
-        c.query_row(
+    let reused = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query(
             "SELECT COUNT(*) FROM upload_parts p JOIN generation_extents g \
-               ON g.extent_id = p.extent_id WHERE p.upload_id = ?1",
-            [id.as_str()],
-            |r| r.get(0),
+         ON g.extent_id = p.extent_id WHERE p.upload_id = ?1",
+            &[velmora_bridge::SqlValue::Text(id.as_str().into())],
         )
-        .unwrap()
-    });
-    assert_eq!(reused, 0);
+        .await
+        .unwrap();
+    assert_eq!(reused, [vec![velmora_bridge::SqlValue::Int(0)]]);
 
     complete(&rig, &signer, "dst", &id, &etags)
         .await
@@ -178,7 +209,6 @@ async fn parts_copied_by_range_read_back_and_outlive_the_source() {
         .iter()
         .all(|e| big_extents.iter().all(|s| s.id != e.id)));
 
-    // The sources go away, cache and safety copies included.
     for key in ["big", "one"] {
         rig.call(&signer, Method::Delete, &path(BUCKET, key), &[], &[], b"")
             .await
@@ -195,7 +225,7 @@ async fn parts_copied_by_range_read_back_and_outlive_the_source() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_copied_part_can_replace_an_uploaded_one() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let (_, one) = sources(&rig, &signer).await;
     let id = create(&rig, &signer, "dst").await;
@@ -223,7 +253,7 @@ async fn a_copied_part_can_replace_an_uploaded_one() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn requests_the_part_copy_cannot_honour_store_nothing() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.bucket("bkt-other", true).await;
     let (big, _) = sources(&rig, &signer).await;
@@ -240,7 +270,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
     };
     let range = |value: &str| vec![("x-amz-copy-source-range", value.to_owned())];
 
-    // Ranges that are not `bytes=first-last` inside the object.
     for bad in [
         format!("bytes=0-{size}"),
         format!("bytes={size}-{size}"),
@@ -252,7 +281,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
     ] {
         copy(range(&bad)).await.expect_error(400, "InvalidArgument");
     }
-    // A body, with or without a declared length (chunked transfer).
     for declared in [true, false] {
         let mut sent = signer.sign(
             rig.now(),
@@ -267,7 +295,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
         }
         rig.send(sent).await.expect_error(400, "InvalidRequest");
     }
-    // Source conditions that do not hold.
     copy(vec![(
         "x-amz-copy-source-if-match",
         "\"00000000000000000000000000000000\"".to_owned(),
@@ -297,7 +324,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
         .await
         .expect_error(status, code);
     }
-    // A body, or a range without a source.
     let query = [("partNumber", "1"), ("uploadId", id.as_str())];
     rig.call(
         &signer,
@@ -319,7 +345,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
     )
     .await
     .expect_error(400, "InvalidRequest");
-    // A checksum value has no bytes to be checked against.
     part_copy(
         &rig,
         &signer,
@@ -336,7 +361,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
     )
     .await
     .expect_error(400, "InvalidRequest");
-    // An upload that does not exist.
     part_copy(
         &rig,
         &signer,
@@ -347,7 +371,6 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
     )
     .await
     .expect_error(404, "NoSuchUpload");
-    // A read-only grant cannot write a part.
     let reader = rig
         .key("AKIDTESTKEY000000002", secret(), KeyStatus::Active)
         .await;
@@ -356,26 +379,22 @@ async fn requests_the_part_copy_cannot_honour_store_nothing() {
         .await
         .expect_error(403, "AccessDenied");
 
-    // Only what the sources were stored as.
     assert_eq!(rig.count("upload_parts"), 2);
     assert_eq!(rig.count("extents"), 3);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// A part is one extent, so a range larger than one extent is refused
-/// before anything is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_range_larger_than_one_extent_is_refused() {
     let mut cfg = config(Vec::new());
     cfg.max_extent_bytes = 6 * MIB as u64;
-    let rig = rig_with(NoNntp, cfg);
+    let rig = rig_with_selected(NoNntp, cfg);
     let (_, signer) = rig.standard(BUCKET).await;
     let a = pattern(1, 6 * MIB);
     let b = pattern(2, 100);
     for (key, bytes) in [("a", &a), ("b", &b)] {
         rig.put(&signer, BUCKET, key, bytes).await.expect(200);
     }
-    // "ab": 6 MiB + 100 bytes in two extents.
     let id = create(&rig, &signer, "ab").await;
     let mut etags = Vec::new();
     for (n, key) in [(1, "a"), (2, "b")] {
@@ -412,7 +431,6 @@ async fn a_range_larger_than_one_extent_is_refused() {
     )
     .await
     .expect_error(400, "EntityTooLarge");
-    // Exactly the cap, across the extent boundary, is fine.
     let most = format!("bytes=100-{}", 6 * MIB + 99);
     let r = part_copy(
         &rig,
@@ -437,12 +455,9 @@ async fn a_range_larger_than_one_extent_is_refused() {
     );
 }
 
-/// A part as large as an extent can be: the read and the seal each need
-/// twice its size, one after the other, and the isolate's budget holds
-/// only three times.
 #[tokio::test(flavor = "current_thread")]
 async fn a_full_size_extent_is_copied_within_the_byte_budget() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let cap = rig.bridge.cfg.max_extent_bytes;
     assert_eq!(rig.bridge.budget.capacity(), 3 * cap);
@@ -454,8 +469,6 @@ async fn a_full_size_extent_is_copied_within_the_byte_budget() {
     let whole = part_copy(&rig, &signer, "dst", &id, 1, &[("x-amz-copy-source", &src)]).await;
     whole.expect(200);
     assert_eq!(rig.bridge.budget.in_use(), 0);
-    // Two pieces of one source extent each would not be a full part; a
-    // range that ends at the last byte is.
     let range = format!("bytes=1-{}", cap - 1);
     let tail = part_copy(
         &rig,

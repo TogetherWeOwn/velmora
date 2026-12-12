@@ -1,39 +1,40 @@
 name = "velmora-s3"
-# entry.mjs wraps the Rust Worker (build/index.js): the default
-# entrypoint deletes the entry marker a client may send, and the named
-# entrypoint `DavEntry` (no route; reached only through a service binding
-# that names it) marks a request as the WebDAV gateway's. See entry.mjs
-# and crates/velmora-bridge/src/entry.rs.
 main = "entry.mjs"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["enable_request_signal"]
+logpush = false
 
 # The account id comes from the deploy environment (CLOUDFLARE_ACCOUNT_ID),
 # never from this file. Binding ids below are placeholders until the
 # resources are created.
 
 [build]
-# worker-build 0.8.7 matches the locked workers-rs 0.8.7 (the 0.7 line does
-# not). `--locked` installs it from its own lockfile.
-command = "cargo install -q --locked worker-build@0.8.7 && bash bundle.sh"
+command = "bash bundle.sh"
 
 [limits]
-cpu_ms = 300000              # crypto-heavy fetch + queue handlers; measure, then lower
+cpu_ms = 300000
 
 # Run the fetch handler next to the catalogue and the buckets. The
 # production D1 and both R2 buckets are in ENAM; aws:us-east-1 serves
 # from IAD. A request is mostly D1 and R2 round trips, so this cuts its
 # time for a client anywhere. Placement moves fetch handlers only:
 # queue consumers, cron and the Durable Object are where they were.
-# Measured on a throwaway deployment with an ENAM D1, placed against
-# unplaced (client in Europe): PutObject 1 MiB p50 -30%, hot GET TTFB
-# -25%, cold GET MiB/s +82%, cold 1 MiB TTFB -71%. Rollback: remove
-# this table (or set mode = "off") and deploy; a version without it
-# runs unplaced again.
 [placement]
 mode = "targeted"
 region = "aws:us-east-1"
 
+# Only the private collector may retain telemetry from S3.
+[observability]
+enabled = false
+[observability.logs]
+enabled = false
+[observability.traces]
+enabled = false
+
 [vars]
+TELEMETRY_SAMPLE_PERCENT = "5"
+CATALOG_BACKEND = "pg"
+PG_WRITE_TX = "single-sync"
 ENVIRONMENT = "prod"
 S3_HOST = "velmora-s3.<account>.workers.dev"
 S3_REGION = "auto"
@@ -52,6 +53,23 @@ REQUIRED_BACKBONES = "2"
 # released before it.
 SAFETY_MIN_AGE_SECS = "0"
 VERIFY_DELAY_SECS = "120"
+# RELEASE_AT_VERIFY (off): off | on. Who releases a copy whose verify round
+# passed when SAFETY_MIN_AGE_SECS is already over (always, when it is 0).
+# off: the release job, which asks every backbone that counts again (STAT).
+# on: the verify job itself, on the checks it has just recorded under its
+# own claim: one round of questions for an extent instead of two, and one
+# job instead of two. A backbone that job did not ask itself (it resumed
+# an earlier round, or its check began before the minimum age was over)
+# is asked (STAT) before the release. The rule is the same either way:
+# REQUIRED_BACKBONES backbones that count hold every article, by checks
+# made under the claim that releases, and the full read is on record.
+# A round that ends before the minimum age is over (counted from the
+# newest post, a repost included) goes to the release job as before,
+# whatever this says. The release by a verify job is one
+# write (copy released and row done together), so Workers of both values
+# and older Workers may run side by side. Its count in the release
+# totals needs migration 0025.
+RELEASE_AT_VERIFY = "off"
 # How the verify stage checks an extent: body | light.
 # body: every article is read in full (BODY) on one backbone that counts
 # and asked for (STAT) on the others.
@@ -64,7 +82,8 @@ VERIFY_DELAY_SECS = "120"
 # under full reads for every extent for VERIFY_ESCALATE_SECS, logs an
 # alert, and shows in the cron report as `verify_escalated`.
 # Both ways keep REQUIRED_BACKBONES, SAFETY_MIN_AGE_SECS and the STAT of
-# every article at release. The value is read by the job that runs, so
+# every article at release (under RELEASE_AT_VERIFY on, the check of the
+# verify job that releases is that one). The value is read by the job that runs, so
 # Workers of both values may run side by side: an extent verified under
 # body is released by either, one verified under light is read in full
 # before a Worker under body releases it.
@@ -83,6 +102,9 @@ VERIFY_DELAY_SECS = "120"
 #                          presence. A provider without an entry, or an
 #                          answer without a size, is checked with STAT
 #                          alone. The verification row says which it was.
+#   VERIFY_OVERLAP         off | on, default off: a round that only asks
+#                          for presence or size asks its backbones at
+#                          once instead of one after the other.
 # Under light the articles of an extent are asked for together on each
 # provider (the commands written ahead of their replies): a round trip
 # for an extent instead of one per article, at verify and at release.
@@ -115,7 +137,7 @@ INFLIGHT_BUDGET_BYTES = "50331648"   # 48 MiB per isolate: what requests may cha
 # 119 MiB and none ran out of memory
 # (MAX_JOB_BUDGET_BYTES in config.rs).
 JOB_BUDGET_BYTES = "94371840"        # 90 MiB per isolate
-GC_MODE = "off"                      # off | disposable
+GC_MODE = "off"                      # off | disposable | full (see ops/README.md)
 HOT_CAP_BYTES = "107374182400"       # 100 GiB of evictable R2 bytes; pinned (unverified) bytes are never counted or evicted
 MAINTENANCE = "off"                  # off | restore
 # Sockets per post job, spread over the posting tier. A post job charges
@@ -126,6 +148,7 @@ MAINTENANCE = "off"                  # off | restore
 # post job waits; at 8 only two post jobs with parity fit beside a verify
 # job and the third waits.
 POST_SOCKETS = "6"
+POST_BATCH_SIZE = "5"
 # Connections one GET reads extents from Usenet over, 1 to 8. They leave
 # from one address and each is one provider permit; a read that gets
 # fewer permits reads over fewer. At 8 an invocation holds one extent,
@@ -133,12 +156,8 @@ POST_SOCKETS = "6"
 # within the 48 MiB above. See "A GET above GET_FANOUT_BYTES" in
 # ops/README.md for what was measured.
 COLD_SOCKETS = "8"
-# The largest body of a PutObject or an UploadPart: 99 MiB, the most this
-# build takes. A request body above 100 MiB is refused before it reaches
-# the Worker, and the margin is for chunked framing. A body above
-# MAX_EXTENT_BYTES is stored as slices of SLICE_BYTES, one in memory at a
-# time. Without the variable the limit is MAX_EXTENT_BYTES. A part made
-# by UploadPartCopy stays at MAX_EXTENT_BYTES.
+# The largest decoded body of a PutObject or an UploadPart on this
+# endpoint. Set below the zone upload limit to leave room for framing.
 MAX_PUT_BYTES = "103809024"
 # off | on. On: the cron tick removes the slices of a sliced PutObject
 # that was never published, or of a sliced UploadPart that was never
@@ -187,17 +206,19 @@ PERMITS = "do"
 #     S3_HOST is always legacy. Production takes its extra hosts from VELMORA_S3_HOSTS.
 #     Attach each host to the Worker as a Custom Domain before naming it in the variable,
 #     or the smoke test fails and the deploy rolls back.
-#   SLICE_BYTES (8388608, 8 MiB): the slice of a PutObject or UploadPart body above MAX_EXTENT_BYTES; at most MAX_EXTENT_BYTES.
-#   MAX_OBJECT_EXTENTS (10000): most extents one object is made of, 1 to 10000. CompleteMultipartUpload, and an UploadPart
-#     above MAX_EXTENT_BYTES, answer 400 EntityTooLarge for an upload that would hold more. With slices of 8 MiB that is 78 GiB in parts above
-#     MAX_EXTENT_BYTES, and 156 GiB in parts of exactly MAX_EXTENT_BYTES.
+#   SLICE_BYTES: slice size capped at MAX_EXTENT_BYTES. Defaults to 8 MiB for PutObject and MAX_EXTENT_BYTES for streamed UploadPart.
+#   MAX_OBJECT_EXTENTS (10000): most extents one upload may hold, up to 786432. A value above 10000 requires tenant RECORD_LAYOUT
+#     and allows CompleteMultipartUpload to write segmented recovery records.
+#     Check the capacity and rollback steps in ops/README.md.
 #   MAX_PUT_BYTES (MAX_EXTENT_BYTES): see above. INTENT_SWEEP (off): see above.
 #   GC_ORPHANS (off): off | on. On: the cron deletes the pinned copy of an upload part that left its upload (uploaded again under
 #     its number, aborted, or left out of the part list of a completion) 31 days after it left, in every bucket and whatever
 #     GC_MODE says. It takes nothing an object, a server-side copy or an open upload refers to, nothing of a key that has a
 #     write whose outcome is not known, and nothing while a replay is under way, for 31 days after one ended, or while the
 #     catalogue is behind its rollback stamp.
-#     Not set here: read "Upload parts that left their upload" in ops/README.md before turning it on.
+#     On since the hosted drill on PostgreSQL passed (ops/README.md, "Before turning it on"). Ship it "off" before any catalogue
+#     restore and keep it off for 31 days after one ("After a restore").
+GC_ORPHANS = "on"
 #   CATALOGUE_ID (main): names this catalogue in its rollback stamp keys in SAFETY (rs/<id>/<counter>). Never change it for a catalogue in use.
 #   POST_SOCKETS (4): connections one post job opens, 1 to 8, each on its own provider permit.
 #     A job is one source address to a provider, however many connections it holds there.
@@ -222,19 +243,40 @@ PERMITS = "do"
 #     PACKED_PLANS on: on without it, the Worker refuses its configuration. An addendum that is stored is posted and read whatever the switch says. A Worker from before
 #     this switch ignores an addendum: it reads every plan as before, and an extent it posts or releases is left
 #     without its parity articles. Not set here: production posts no parity yet.
-
+#   SCRUB (off): off | on. On: every cron run sends one scrub run to the aux queue while no run holds the scrub's lease.
+#     Released extents have independent STAT and full read-back deadlines on each counting backbone. The first passes
+#     are staggered across each interval from activation or release, whichever is later. New intervals apply to new deadlines.
+#     A loss confirmed by the same check after SCRUB_CONFIRM_SECS re-pins the extent from verified bytes and sends
+#     it back to verify. Repair-source reads do not complete any scheduled check. See src/scrub.rs.
+#     Turning it on or off, or changing which backbones count, follows the durability fence in ops/README.md
+#     (Scrub): EVICTION paused and SCRUB_REPAIRS_PER_RUN at 0, a 16-minute wait, the change, then both back. Not set here.
+#   EVICTION (on): on | paused. Paused: the dispatcher starts no hot-tier drain and a queued eviction step does
+#     nothing, and /_admin/evict is refused. For the durability fence only; the tier may sit over its cap
+#     meanwhile. Not set here.
+#   SCRUB_EXTENTS_PER_RUN (96, 8 to 10000): extents one run checks at most; at least what the breaker needs.
+#   SCRUB_SOCKETS (2, 1 to COLD_SOCKETS): drill connections the repair-source reader can use.
+#   SCRUB_INTERVAL_DAYS (30): days between STAT checks of a copy.
+#   SCRUB_FULL_INTERVAL_DAYS (90, 1 to 3650, or off): days between full read-backs of a copy. off: none on a
+#     schedule; a loss still gets its confirming read, and the age sample still reads its extents in full.
+#   SCRUB_AGE_SAMPLE_PER_WEEK (16, 0 to 1000): each week, the oldest live released extents by post time read in full on each
+#     counting backbone, with the articles' posted age logged (scrub: sample ...). A copy found lacking is an alert
+#     (scrub-sample-miss) and a loss, confirmed and repaired as any other. 0: no sample.
+#   SCRUB_CONFIRM_SECS (3600, at least 3600 outside dev): wait before a loss is looked at again, and repaired only if it is still there.
+#   SCRUB_RUN_SECS (240, 30 to 290): wall time a run takes new extents for; under the cron interval, so runs never overlap.
+#   SCRUB_REPAIRS_PER_RUN (8): extents one run re-pins at most; 0 means detect only.
+#   D1_ROLLBACK_RETIRED (unset): 1 once the frozen D1 is no longer a rollback target of a PostgreSQL catalogue. With
+#     CATALOG_BACKEND pg or pg-frozen, SCRUB on without it makes the Worker refuse its configuration: a scrub repair on
+#     PostgreSQL is not replayed into D1 by a rollback. See ops/README.md, Scrub. Not set here.
+TENANT_STORAGE_LIMIT_BYTES = "1099511627776"
 # off | on (CopyObject only; UploadPartCopy does not read it). On only in a
 # release after the one that added extent references (migration 0005): a
 # rollback must never land on a Worker that cannot read a copy or would
 # collect the extents it shares. See "Rollback floor" in ops/README.md.
 SERVER_SIDE_COPY = "on"
-# Packed article plans (see PACKED_PLANS above). On from the second deploy that
-# knows the switch; from then on, never roll back below the first one that knows
-# it ("Rollback floor" in ops/README.md).
 PACKED_PLANS = "on"
 # A GET (or ranged GET) of more plaintext bytes than this is served in
-# sub-ranges of this size: the invocation that answers the client asks
-# this Worker for each sub-range in turn through the SELF binding below,
+# sub-ranges of this size: the invocation that answers the client opens
+# at most one sub-range ahead through the SELF binding below,
 # and each of those runs under its own CPU limit. One invocation reads
 # about 9 GiB from the cache within cpu_ms, and 4 to 7 GiB from Usenet,
 # so 1 GiB leaves a wide margin. From 1 MiB to 2 GiB; unset or "0"
@@ -242,6 +284,7 @@ PACKED_PLANS = "on"
 # sub-ranges (8 TiB at 1 GiB) is refused. See "A GET above
 # GET_FANOUT_BYTES" in ops/README.md.
 GET_FANOUT_BYTES = "1073741824"
+GRANT_REFUSAL_REASONS = "on"
 
 # Request metrics: one request in METRICS_SAMPLE (default 10) and every
 # 5xx is a data point with method, status, latency, bytes and colo; a
@@ -259,9 +302,19 @@ dataset = "velmora_requests"
 binding = "SELF"
 service = "velmora-s3"
 
-# The permit gate (src/gate.rs, class PermitGate) is declared and bound
-# here, and this Worker takes its permits from it (PERMITS = "do" above,
-# deploy 4 below, shipped in a deploy of its own).
+[[services]]
+binding = "TELEMETRY"
+service = "velmora-telemetry"
+entrypoint = "S3Observation"
+
+[[hyperdrive]]
+binding = "CATALOG_PG_W"
+id = "<write Hyperdrive config ID>"
+
+[[hyperdrive]]
+binding = "CATALOG_PG_R"
+id = "<read Hyperdrive config ID>"
+
 # Declaring a Durable Object class is a deploy that can never be rolled
 # back past, so the class, its binding and PERMITS = "do" each come in a
 # deploy of their own, in this order (see "Shipping the gate" in
@@ -288,6 +341,14 @@ binding = "CATALOG"
 database_name = "velmora-catalog"
 database_id = "<from wrangler d1 create>"
 migrations_dir = "migrations"
+
+# Hyperdrive origin for CATALOG_PG_W and CATALOG_PG_R (declared above): use
+# direct PostgreSQL (5432); configure host/port on Hyperdrive and disable
+# caching. The app role must default to read-only.
+# Do not use the pooled origin (6432): it did not preserve the role default.
+# Initial origin limits: writes 5, reads 8. Direct origin on 25 connections:
+# 3 superuser-reserved; 5 write + 8 read + 5 temporary drill + 4 ops = 22.
+# Without the drill there are 5 spare. Do not reuse a drill ID in production.
 
 # Production data lives in US East (ENAM). R2 honours a location hint only the
 # first time a bucket name is created, so the region is part of the name.
@@ -346,6 +407,22 @@ binding = "POST_Q4"
 queue = "velmora-post4"
 
 [[queues.producers]]
+binding = "POST_Q5"
+queue = "velmora-post5"
+
+[[queues.producers]]
+binding = "POST_Q6"
+queue = "velmora-post6"
+
+[[queues.producers]]
+binding = "POST_Q7"
+queue = "velmora-post7"
+
+[[queues.producers]]
+binding = "POST_Q8"
+queue = "velmora-post8"
+
+[[queues.producers]]
 binding = "VERIFY_Q"
 queue = "velmora-verify"
 
@@ -361,8 +438,6 @@ queue = "velmora-verify3"
 binding = "VERIFY_Q4"
 queue = "velmora-verify4"
 
-# Create this queue before the deploy that binds it:
-#   npx wrangler queues create velmora-aux
 [[queues.producers]]
 binding = "AUX_Q"
 queue = "velmora-aux"
@@ -402,6 +477,38 @@ dead_letter_queue = "velmora-dlq"
 
 [[queues.consumers]]
 queue = "velmora-post4"
+max_batch_size = 1
+max_concurrency = 3
+max_retries = 20
+retry_delay = 60
+dead_letter_queue = "velmora-dlq"
+
+[[queues.consumers]]
+queue = "velmora-post5"
+max_batch_size = 1
+max_concurrency = 3
+max_retries = 20
+retry_delay = 60
+dead_letter_queue = "velmora-dlq"
+
+[[queues.consumers]]
+queue = "velmora-post6"
+max_batch_size = 1
+max_concurrency = 3
+max_retries = 20
+retry_delay = 60
+dead_letter_queue = "velmora-dlq"
+
+[[queues.consumers]]
+queue = "velmora-post7"
+max_batch_size = 1
+max_concurrency = 3
+max_retries = 20
+retry_delay = 60
+dead_letter_queue = "velmora-dlq"
+
+[[queues.consumers]]
+queue = "velmora-post8"
 max_batch_size = 1
 max_concurrency = 3
 max_retries = 20
@@ -455,8 +562,6 @@ max_retries = 20
 retry_delay = 120
 dead_letter_queue = "velmora-dlq"
 
-# The queue of the jobs without an extent. They hold no extent bytes and
-# most take under a second, so one queue is enough.
 [[queues.consumers]]
 queue = "velmora-aux"
 max_batch_size = 1
@@ -524,7 +629,7 @@ crons = ["*/5 * * * *"]
 # this Worker refuses a list with such an id, with or without the field.
 
 [env.dev]
-vars = { ENVIRONMENT = "dev", S3_HOST = "127.0.0.1:8787", REQUIRED_BACKBONES = "1", SAFETY_MIN_AGE_SECS = "0", VERIFY_DELAY_SECS = "1", DEV_TRUST_HTTP = "1", NEWSGROUPS = "alt.binaries.test", MAX_EXTENT_BYTES = "16777216", S3_REGION = "auto", VELMORA_KEK_ACTIVE = "1", INFLIGHT_BUDGET_BYTES = "50331648", GC_MODE = "disposable", MAINTENANCE = "off", SERVER_SIDE_COPY = "on", PACKED_PLANS = "on", MAX_PUT_BYTES = "103809024", INTENT_SWEEP = "on", GET_FANOUT_BYTES = "8388608", PERMITS = "d1" }
+vars = { ENVIRONMENT = "dev", S3_HOST = "127.0.0.1:8787", REQUIRED_BACKBONES = "1", SAFETY_MIN_AGE_SECS = "0", RELEASE_AT_VERIFY = "on", VERIFY_DELAY_SECS = "1", DEV_TRUST_HTTP = "1", NEWSGROUPS = "alt.binaries.test", MAX_EXTENT_BYTES = "16777216", S3_REGION = "auto", VELMORA_KEK_ACTIVE = "1", INFLIGHT_BUDGET_BYTES = "50331648", GC_MODE = "disposable", MAINTENANCE = "off", SERVER_SIDE_COPY = "on", PACKED_PLANS = "on", MAX_PUT_BYTES = "103809024", INTENT_SWEEP = "on", GET_FANOUT_BYTES = "8388608", PERMITS = "d1", TENANT_STORAGE_LIMIT_BYTES = "1099511627776" }
 # dev secrets come from workers/s3-bridge/.dev.vars (gitignored; see .dev.vars.example).
 
 # An environment inherits [placement]; dev runs where it is called.
@@ -541,9 +646,14 @@ dataset = "velmora_requests_dev"
 binding = "SELF"
 service = "velmora-s3-dev"
 
-# The permit gate, declared and bound in dev (the CI end-to-end run
-# takes its permits from it with PERMITS = "do"). Production declares
-# and binds the class above [[d1_databases]] (see the comment there).
+# Local slice only (e2e/body-probe.mjs, step 0-mgmt): the management entry
+# point as a caller's binding reaches it. Nothing else reads this binding,
+# and no production table binds MgmtEntry.
+[[env.dev.services]]
+binding = "MGMT_PROBE"
+service = "velmora-s3-dev"
+entrypoint = "MgmtEntry"
+
 [env.dev.exports.PermitGate]
 type = "durable-object"
 storage = "sqlite"

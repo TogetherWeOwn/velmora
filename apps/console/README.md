@@ -24,8 +24,8 @@ only on demand.
 - `public/`: the page. It is plain HTML, CSS and JavaScript, with no build
   step.
 
-The browser only ever talks to this Worker. The Worker calls velmora
-through a service binding. It signs S3 requests with its own access key
+The browser sends console operations to this Worker. The Worker calls
+velmora through a service binding. It signs S3 requests with its own access key
 and calls the admin API with the admin token. Both are Worker secrets and
 never reach the browser.
 
@@ -39,10 +39,17 @@ never reach the browser.
 - **Same origin only.** Mutations need an `Origin` equal to the page's own
   origin, and JSON routes need a JSON content type. There are no CORS
   headers at all.
-- **CSP.** The page gets a strict CSP (`default-src 'none'`, scripts and
-  styles from `'self'` only, `frame-ancestors 'none'`).
+- **CSP.** The page gets a strict CSP (`default-src 'none'` and
+  `frame-ancestors 'none'`). When Web Analytics is configured, authenticated
+  HTML allows the Cloudflare beacon script and its collector endpoint.
 - **Downloads.** Downloads are always attachments, with a sandbox CSP, so
   object bytes never run as this origin.
+
+The console links to the [Kofra analytics privacy notice](https://kofra.app/legal/privacy).
+The manual Cloudflare Web Analytics beacon measures page loads and performance.
+It uses a no-referrer policy and disables SPA tracking, so moving between folders
+does not count as a page view. The beacon strips query strings and fragments
+from reported page URLs.
 
 ## Buckets and the console key
 
@@ -69,15 +76,59 @@ the access away.
 
 ## Deploy
 
-1. Copy `wrangler.example.toml` outside the repo and fill it in.
-2. Set the three secrets with `npx wrangler secret put <NAME> -c <copy>`,
-   value on stdin.
-3. Run `npx wrangler deploy -c <copy>`.
-4. Attach the hostname as a Workers custom domain, and put it behind
-   Access.
+Every push to `main` promotes the console to production in the
+`deploy-console` job of `.github/workflows/deploy-production.yml`, after the
+S3 Worker has deployed. There is no staging stage and no manual approval.
 
-At idle it costs nothing beyond the Workers plan. It uses no KV, no
-Durable Objects and no Logs.
+A pull request labeled `preview` runs `.github/workflows/preview.yml`. It
+tests the console, deploys the PR head to an isolated `*.workers.dev`
+Worker and checks that unauthenticated requests are denied, including the
+static files and API. The preview uses an isolated private collector and no
+credentials or storage bindings. The job deletes both Workers and verifies
+deletion. The hourly `test-site-sweep` workflow cleans up any site left after
+an interrupted run.
+
+Both deploys use the same lockfile-pinned Wrangler and the same Worker source
+and assets. Configure a `console-staging` GitHub environment with
+`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` secrets for previews. The
+token must allow Worker deployment, inventory and cleanup of tagged test sites.
+
+Native Workers Logs, Traces and Logpush stay off on the console. The
+private collector retains fixed route and S3 operation labels, status
+classes, outcomes, and durations rounded to 10 ms. A random ID joins
+the request and its S3 calls. The console sends one bounded record per
+request after it completes. Set `TELEMETRY_DISABLED=1` on a release to
+disable export.
+
+### Production
+
+The `production` GitHub environment (main only, no reviewers) holds
+`VELMORA_WEB_ANALYTICS_TOKEN`, the manual Cloudflare Web Analytics site token
+for the console hostname (keep automatic injection disabled for the site so it
+serves one beacon), and `CONSOLE_SMOKE_ACCESS_JWT`, the `CF_Authorization`
+cookie value of an Access session for a console smoke identity. While either
+is unset, `deploy-console` skips with a warning and the S3 Worker still
+deploys. The job checks the workflow's version and Access smoke readback before
+and after promotion and rolls back automatically if verification of the new
+version fails. After a deploy, watch production errors and health; on a
+regression, fix forward or merge a revert, which deploys the same way.
+
+The smoke session cookie expires. Once it has, the console smoke fails and
+`deploy-console` fails and alerts. Renew `CONSOLE_SMOKE_ACCESS_JWT`; a service
+token (the direction of PR #466) is the durable fix. While either secret is
+empty, the deploy skips the console and the `deploy / production` status says so.
+
+Production expects an existing `velmora-console` Worker on its custom
+domain behind Access. Its Access settings, S3 host and credentials
+(`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ADMIN_TOKEN`) are provisioned
+on that Worker. Production promotion preserves those bindings. The smoke
+checks the anonymous Access redirect, an authenticated session response,
+an authenticated static asset, and an authenticated read-only bucket
+listing before and after deployment. After promotion it also checks the
+beacon binding, HTML and CSP. Check that the retained collector records
+include the console request and its S3 call. The S3 release workflow
+deploys the private collector before console promotion. Workers Logs and
+Traces are disabled in both environments.
 
 ## Tests
 

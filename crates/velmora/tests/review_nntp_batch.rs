@@ -1,5 +1,3 @@
-//! A failed pipelined ARTICLE must not lend its queued reply to the next call.
-
 #[path = "review_support/nntp.rs"]
 mod support;
 
@@ -8,7 +6,6 @@ use velmora::nntp::NntpConfig;
 
 #[tokio::test]
 async fn failed_batch_drains_queued_replies_or_permanently_closes_client() {
-    // Exercise both replies already buffered together and fragmented reads.
     for chunk in [1, 7, 4096] {
         let (mut client, trace) = support::connect(
             b"430 a missing\r\n220 2 <b@x>\r\nB\r\n.\r\n\

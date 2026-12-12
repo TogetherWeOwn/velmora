@@ -15,8 +15,11 @@
 //! - a source in another bucket. Its file keys are wrapped under that
 //!   bucket's data key, so the copy would need a second wrapped key per
 //!   extent;
-//! - a source `versionId`. There is no versioning;
+//! - a source `versionId` where the catalogue has no versioning, and in
+//!   UploadPartCopy;
 //! - a checksum algorithm other than the one stored with the source.
+
+use std::cell::Cell;
 
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_s3_proto::mutation::{CommitResult, UploadMetadata};
@@ -25,32 +28,40 @@ use velmora_s3_proto::{
 };
 
 use super::common::{
-    check_precondition, discard_before_retry, hold_precondition, internal, metadata_json,
-    restore_failure, restore_gate, s3_error, stored_checksum, stored_headers, unavailable, Authed,
+    catalog_error, check_precondition_observed, discard_before_retry, hold_precondition, internal,
+    mark_noted, metadata_json, noted, object_too_large, restore_gate_observed, s3_error,
+    stored_checksum, stored_headers, unavailable, Authed,
 };
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::metrics::{FailureStage as Stage, RequestObservation};
+use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
     BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, PublishOutcome,
 };
 use crate::recovery::{id_after, write_generation};
 use crate::types::{
-    Body, Bucket, CopyGeneration, ExtentRow, GenerationRow, GenerationState, Precondition,
-    S3Response,
+    Body, Bucket, CopyGeneration, ExtentRow, GenerationId, GenerationRow, GenerationState,
+    Precondition, S3Response, VersionRef, VersionStamp,
 };
 
-/// Times the copy is re-planned when the source changes under it.
 const ATTEMPTS: usize = 3;
 
-/// The key `x-amz-copy-source` names, in the request's own bucket.
-///
-/// The value is `/bucket/key` or `bucket/key`, percent-encoded like a
-/// request path, so it is parsed by the same rules.
 pub(super) fn source_key(
     headers: &Headers,
     policy: &Policy,
     bucket: &Bucket,
 ) -> Result<String, S3Response> {
+    match source_version(headers, policy, bucket, false)? {
+        (key, None) => Ok(key),
+        (_, Some(_)) => Err(S3Response::not_implemented()),
+    }
+}
+
+fn source_version(
+    headers: &Headers,
+    policy: &Policy,
+    bucket: &Bucket,
+    versions: bool,
+) -> Result<(String, Option<VersionRef>), S3Response> {
     let value = headers
         .get("x-amz-copy-source")
         .ok_or_else(|| s3_error(ErrorCode::InvalidRequest))?;
@@ -60,13 +71,19 @@ pub(super) fn source_key(
         format!("/{value}")
     };
     let source = Target::parse(&raw, policy).map_err(s3_error)?;
-    if let Some((name, _)) = source.query().first() {
-        return Err(if name == b"versionId" {
-            S3Response::not_implemented()
-        } else {
-            s3_error(ErrorCode::InvalidArgument)
-        });
-    }
+    let version = match source.query() {
+        [] => None,
+        [(name, _)] if name == b"versionId" && !versions => {
+            return Err(S3Response::not_implemented())
+        }
+        [(name, value)] if name == b"versionId" => Some(
+            std::str::from_utf8(value)
+                .ok()
+                .and_then(VersionRef::parse)
+                .ok_or_else(|| s3_error(ErrorCode::InvalidArgument))?,
+        ),
+        _ => return Err(s3_error(ErrorCode::InvalidArgument)),
+    };
     let key = source
         .key
         .filter(|k| !k.is_empty())
@@ -81,11 +98,9 @@ pub(super) fn source_key(
             "Copying from another bucket is not implemented.",
         ));
     }
-    Ok(key)
+    Ok((key, version))
 }
 
-/// Judges the `x-amz-copy-source-if-*` conditions of a copy on the
-/// generation it reads from.
 fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3Response> {
     let metadata = ObjectMetadata::new(
         generation.id.as_str().to_owned(),
@@ -101,15 +116,12 @@ fn check_source(headers: &Headers, generation: &GenerationRow) -> Result<(), S3R
         .map_err(s3_error)
 }
 
-/// The live generation a copy reads from, after its
-/// `x-amz-copy-source-if-*` conditions held: the generation row alone.
-/// UploadPartCopy reads the extents of its range by the id of this
-/// generation, as a GET does.
 pub(super) async fn source_generation<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     headers: &Headers,
     bucket: &Bucket,
     key: &str,
+    fault: &Cell<Option<Fault>>,
 ) -> Result<GenerationRow, S3Response>
 where
     C: Catalog,
@@ -123,7 +135,7 @@ where
         .catalog
         .live_generation(&bucket.id, key)
         .await
-        .map_err(|_| internal())?
+        .map_err(|e| noted(fault, e))?
     else {
         return Err(s3_error(ErrorCode::NoSuchKey));
     };
@@ -160,7 +172,9 @@ async fn source_object<C, B, N, J, K, T>(
     headers: &Headers,
     bucket: &Bucket,
     key: &str,
-) -> Result<(GenerationRow, Vec<ExtentRow>), S3Response>
+    version: Option<&VersionRef>,
+    fault: &Cell<Option<Fault>>,
+) -> Result<(GenerationRow, Vec<ExtentRow>, VersionStamp), S3Response>
 where
     C: Catalog,
     B: BlobStore,
@@ -169,7 +183,14 @@ where
     K: Kek,
     T: Clock,
 {
-    let seen = source_generation(bridge, headers, bucket, key).await?;
+    if let Some(version) = version {
+        return source_by_version(bridge, headers, bucket, key, version, fault).await;
+    }
+    let seen = source_generation(bridge, headers, bucket, key, fault).await?;
+    let max = bridge.cfg.max_object_bytes;
+    if seen.size > max {
+        return Err(object_too_large(max));
+    }
     if seen.extent_count > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
@@ -177,22 +198,113 @@ where
         .catalog
         .live_object(&bucket.id, key)
         .await
-        .map_err(|_| internal())?
+        .map_err(|e| noted(fault, e))?
     else {
         return Err(s3_error(ErrorCode::NoSuchKey));
     };
     if generation.id != seen.id {
         check_source(headers, &generation)?;
+        if generation.size > max {
+            return Err(object_too_large(max));
+        }
     }
     let count = u32::try_from(extents.len()).unwrap_or(u32::MAX);
     if generation.extent_count.max(count) > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
-    Ok((generation, extents))
+    let stamp = current_stamp(bridge, bucket, &generation.id, fault).await?;
+    Ok((generation, extents, stamp))
 }
 
-/// `PUT /bucket/key` with `x-amz-copy-source`. The caller authenticated
-/// the request and passed the mutation gates.
+async fn current_stamp<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    id: &GenerationId,
+    fault: &Cell<Option<Fault>>,
+) -> Result<VersionStamp, S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if !bridge.catalog.bucket_versioning_enabled()
+        || bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(|e| noted(fault, e))?
+            .is_none()
+    {
+        return Ok(VersionStamp::Unversioned);
+    }
+    let stamp = bridge
+        .catalog
+        .generation_stamp(&bucket.id, id)
+        .await
+        .map_err(|e| noted(fault, e))?;
+    Ok(match stamp {
+        VersionStamp::Id(_) => stamp,
+        VersionStamp::Null | VersionStamp::Unversioned => VersionStamp::Null,
+    })
+}
+
+/// The version a CopyObject names with `?versionId=` in its source, with
+/// every extent row of it. A delete marker is `InvalidRequest`, as S3
+/// answers a copy from one; a version that is not there,
+/// `NoSuchVersion`. The batch holds the copy to the version still being
+/// there ([`Catalog::copy_generation_stamped`]).
+async fn source_by_version<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    headers: &Headers,
+    bucket: &Bucket,
+    key: &str,
+    version: &VersionRef,
+    fault: &Cell<Option<Fault>>,
+) -> Result<(GenerationRow, Vec<ExtentRow>, VersionStamp), S3Response>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let found = bridge
+        .catalog
+        .object_version(&bucket.id, key, version)
+        .await
+        .map_err(|e| noted(fault, e))?
+        .ok_or_else(super::versioning::no_such_version)?;
+    if found.delete_marker {
+        return Err(S3Response::error(
+            400,
+            "InvalidRequest",
+            "The source of a copy request may not specifically refer to a delete marker by \
+             version id.",
+        ));
+    }
+    let stamp = super::versioning::stamp_of(found.versioned, &found.generation.id);
+    let generation = found.generation;
+    check_source(headers, &generation)?;
+    if generation.extent_count > SINGLE_RECORD_EXTENTS {
+        return Err(source_too_large());
+    }
+    // Every extent, by the range of the whole object. An empty object's
+    // one empty extent begins at 0, where a range of one byte looks.
+    let extents = bridge
+        .catalog
+        .extents_in(&generation.id, 0, generation.size.max(1))
+        .await
+        .map_err(|e| noted(fault, e))?;
+    if u32::try_from(extents.len()).ok() != Some(generation.extent_count) {
+        return Err(super::versioning::no_such_version());
+    }
+    Ok((generation, extents, stamp))
+}
+
 pub(super) async fn copy_object<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     authed: &Authed,
@@ -211,22 +323,19 @@ where
 {
     let (bucket, key) = authed.object()?;
     if !bridge.cfg.server_side_copy {
+        observed.mark_fault(Stage::Other, Fault::named("CopyDisabled"));
         return Err(S3Response::error(
             501,
             "NotImplemented",
             "Server-side copy is not enabled.",
         ));
     }
-    // A copy has no body; one that was sent would be silently dropped.
-    // It can come without a declared length, so the stream is asked too.
     if declared.is_some_and(|len| len != 0) || !crate::ingress::body_is_empty(body).await {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
     if authed.headers.get("x-amz-copy-source-range").is_some() {
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
-    // No bytes arrive, so there is nothing a checksum value could be
-    // checked against.
     if ChecksumAlgorithm::ALL
         .iter()
         .any(|a| authed.headers.get(a.header()).is_some())
@@ -247,8 +356,14 @@ where
         Some("REPLACE") => true,
         Some(_) => return Err(s3_error(ErrorCode::InvalidArgument)),
     };
-    let source = source_key(&authed.headers, &authed.policy, bucket)?;
-    if source == key && !replace {
+    let (source, source_version) = source_version(
+        &authed.headers,
+        &authed.policy,
+        bucket,
+        bridge.catalog.bucket_versioning_enabled(),
+    )?;
+    // Copying a version of the key onto the key restores it, as in S3.
+    if source == key && !replace && source_version.is_none() {
         return Err(S3Response::error(
             400,
             "InvalidRequest",
@@ -262,16 +377,20 @@ where
         // answered before anything is written for the copy, the floor of
         // the key included.
         if let Some(condition) = &condition {
-            check_precondition(bridge, &bucket.id, key, condition)
-                .await
-                .inspect_err(observed.on_error(Stage::Lookup))?;
+            check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
         }
-        let (from, extents) = source_object(bridge, &authed.headers, bucket, &source)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?;
+        let fault = Cell::new(None);
+        let (from, extents, from_version) = source_object(
+            bridge,
+            &authed.headers,
+            bucket,
+            &source,
+            source_version.as_ref(),
+            &fault,
+        )
+        .await
+        .inspect_err(|_| mark_noted(observed, Stage::Lookup, &fault))?;
         observed.record_size(from.size);
-        // The copy keeps the checksum stored with the source. Computing
-        // another one would mean reading every byte.
         if wanted.is_some_and(|a| stored_checksum(&from).map(|c| c.algorithm()) != Some(a)) {
             return Err(S3Response::error(
                 501,
@@ -291,7 +410,7 @@ where
             .newest_id(&bucket.id, key)
             .await
             .inspect_err(observed.on_error(Stage::Lookup))
-            .map_err(|_| internal())?;
+            .map_err(catalog_error)?;
         let now = bridge.clock.now();
         let mut rand = [0u8; 8];
         SystemRng.fill_bytes(&mut rand).map_err(|_| internal())?;
@@ -307,7 +426,6 @@ where
             state: GenerationState::Live,
             size: from.size,
             etag: from.etag.clone(),
-            // The bytes are the source's, whatever the directive says.
             checksum_json: from.checksum_json.clone(),
             content_json,
             user_meta_json,
@@ -348,8 +466,8 @@ where
         )
         .await
         .map_err(|error| {
-            observed.mark_stage(Stage::storage(&error));
-            internal()
+            observed.mark_error(Stage::storage(&error), &error);
+            catalog_error(error)
         })?;
         drop(extents);
         let copy = CopyGeneration {
@@ -360,18 +478,29 @@ where
         };
         let refused = match bridge
             .catalog
-            .copy_generation(&copy, condition.as_ref(), record)
+            .copy_generation_stamped(&copy, condition.as_ref(), record, source_version.is_some())
             .await
             .inspect_err(observed.on_error(Stage::Commit))
-            .map_err(|_| internal())?
+            .map_err(catalog_error)?
         {
-            PublishOutcome::Applied => {
-                return result
+            (PublishOutcome::Applied, version) => {
+                let mut response = result
                     .copy_response()
                     .map(super::common::from_proto)
-                    .map_err(|_| internal());
+                    .map_err(|_| internal())?;
+                super::versioning::with_version(&mut response, &version);
+                if let Some(id) = from_version.header() {
+                    response
+                        .headers
+                        .push(("x-amz-copy-source-version-id".into(), id.to_owned()));
+                }
+                return Ok(response);
             }
-            PublishOutcome::Refused(record) | PublishOutcome::Fenced(record) => record,
+            (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::FencedOverloaded(_), _) => {
+                observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
+                return Err(s3_error(ErrorCode::SlowDown));
+            }
         };
         // The source was overwritten or deleted since it was read, the
         // destination got a generation this id does not sort after, or
@@ -389,11 +518,8 @@ where
         .await?;
         // Refused as well when a replay started after this request
         // passed the gate.
-        restore_gate(bridge)
-            .await
-            .map_err(|resp| restore_failure(observed, resp))?;
-        // Plan again against what is live now.
+        restore_gate_observed(bridge, observed).await?;
     }
-    observed.mark_stage(Stage::Commit);
+    observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(unavailable())
 }

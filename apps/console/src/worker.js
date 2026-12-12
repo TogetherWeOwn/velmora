@@ -8,14 +8,20 @@
 
 import { AccessDenied, createAccessVerifier, parseEmails } from "./access.js";
 import { UpstreamError, createClient } from "./s3.js";
+import { observeConsole } from "./telemetry.js";
 
 export const PART_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_DELETE_KEYS = 1000;
 
+const BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js";
+const BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum";
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
   "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+const ANALYTICS_CSP = CSP
+  .replace("script-src 'self'", `script-src 'self' ${BEACON_SCRIPT}`)
+  .replace("connect-src 'self'", `connect-src 'self' ${BEACON_COLLECTOR}`);
 
 function secure(headers, csp = CSP) {
   headers.set("content-security-policy", csp);
@@ -61,9 +67,7 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
   if (typeof v !== "string" || v.length === 0 || !v.isWellFormed()) throw new BadRequest("key");
   if (new TextEncoder().encode(v).length > 1024) throw new BadRequest("key");
   // A `.` or `..` segment would be resolved away by the URL parser.
-  // (Keys sent in an XML body, as for DeleteObjects, are not parsed as a path.)
   if (inPath && v.split("/").some((seg) => seg === "." || seg === "..")) throw new BadRequest("key");
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(v)) throw new BadRequest("key");
   if (!allowSlashEnd && v.endsWith("/")) throw new BadRequest("key");
   return v;
@@ -71,7 +75,6 @@ export function objectKey(v, { allowSlashEnd = true, inPath = true } = {}) {
 
 function prefixOf(v) {
   if (v === undefined || v === null || v === "") return "";
-  // A prefix travels in the query, never in the path.
   objectKey(v, { inPath: false });
   return v;
 }
@@ -147,7 +150,6 @@ async function download(s3, url, request) {
   const bucket = bucketName(url.searchParams.get("bucket"));
   const key = objectKey(url.searchParams.get("key"));
   if (request.method === "HEAD") {
-    // A HEAD never starts a read of the object's bytes.
     const head = await s3.head(bucket, key);
     const h = secure(new Headers({ "cache-control": "private, no-store", "content-type": "application/octet-stream" }), "default-src 'none'; sandbox");
     h.set("content-length", String(head.size));
@@ -156,7 +158,6 @@ async function download(s3, url, request) {
     return new Response(null, { status: 200, headers: h });
   }
   const range = request.headers.get("range");
-  // A multi-range or odd value is not forwarded: the whole object comes.
   const upstream = await s3.get(bucket, key, range && RANGE_RE.test(range) ? range : undefined);
   if (!upstream.ok && upstream.status !== 206) {
     if (upstream.status === 416) {
@@ -181,18 +182,24 @@ async function download(s3, url, request) {
   return new Response(upstream.body, { status: upstream.status, headers: h });
 }
 
-async function api(request, env, s3, claims, url) {
+async function api(request, env, s3, claims, url, observation) {
+  observation?.route("unmatched");
   const path = url.pathname.slice("/api".length);
   const m = request.method;
   const q = (n) => url.searchParams.get(n);
 
-  // `adopt`: whether this deploy lets the console take over any existing
-  // bucket at all (the server still checks each name).
-  if (path === "/session" && m === "GET") return json(200, { email: claims.email, adopt: adoptEnabled(env) });
+  if (path === "/session" && m === "GET") {
+    observation?.route("session");
+    return json(200, { email: claims.email, adopt: adoptEnabled(env) });
+  }
 
-  if (path === "/buckets" && m === "GET") return json(200, { buckets: await s3.listBuckets() });
+  if (path === "/buckets" && m === "GET") {
+    observation?.route("list-buckets");
+    return json(200, { buckets: await s3.listBuckets() });
+  }
 
   if (path === "/buckets" && m === "POST") {
+    observation?.route("create-bucket");
     const body = await readJson(request);
     const name = bucketName(body.name);
     // `adopt`: grant the console key on a bucket that already exists (made
@@ -209,6 +216,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/list" && m === "GET") {
+    observation?.route("list");
     const bucket = bucketName(q("bucket"));
     const out = await s3.list(bucket, {
       prefix: prefixOf(q("prefix")),
@@ -218,10 +226,13 @@ async function api(request, env, s3, claims, url) {
     return json(200, out);
   }
 
-  if (path === "/download" && (m === "GET" || m === "HEAD")) return download(s3, url, request);
+  if (path === "/download" && (m === "GET" || m === "HEAD")) {
+    observation?.route("download");
+    return download(s3, url, request);
+  }
 
-  // Existence only (no velmora state lookup): used before large uploads.
   if (path === "/head" && m === "GET") {
+    observation?.route("head");
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"));
     try {
@@ -234,6 +245,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/info" && m === "GET") {
+    observation?.route("info");
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"));
     const head = await s3.head(bucket, key);
@@ -248,6 +260,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/object" && m === "PUT") {
+    observation?.route("put");
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"), { allowSlashEnd: false });
     const len = declaredLength(request, PART_BYTES);
@@ -263,6 +276,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/folder" && m === "POST") {
+    observation?.route("folder");
     const body = await readJson(request);
     const bucket = bucketName(body.bucket);
     let prefix = objectKey(body.prefix);
@@ -277,6 +291,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/mpu/create" && m === "POST") {
+    observation?.route("create-upload");
     const body = await readJson(request);
     const bucket = bucketName(body.bucket);
     const key = objectKey(body.key, { allowSlashEnd: false });
@@ -284,6 +299,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/mpu/part" && m === "PUT") {
+    observation?.route("upload-part");
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"));
     const len = declaredLength(request, PART_BYTES);
@@ -293,12 +309,14 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/mpu/parts" && m === "GET") {
+    observation?.route("list-parts");
     const bucket = bucketName(q("bucket"));
     const key = objectKey(q("key"));
     return json(200, { parts: await s3.listParts(bucket, key, uploadId(q("uploadId"))) });
   }
 
   if (path === "/mpu/complete" && m === "POST") {
+    observation?.route("complete-upload");
     const body = await readJson(request);
     const bucket = bucketName(body.bucket);
     const key = objectKey(body.key);
@@ -312,23 +330,25 @@ async function api(request, env, s3, claims, url) {
     try {
       return json(200, await s3.completeUpload(bucket, key, uploadId(body.uploadId), parts, body.overwrite === true));
     } catch (e) {
-      // A refused complete leaves the upload open with its parts.
       if (e instanceof UpstreamError && e.status === 412) return exists();
       throw e;
     }
   }
 
   if (path === "/mpu/abort" && m === "POST") {
+    observation?.route("abort-upload");
     const body = await readJson(request);
     await s3.abortUpload(bucketName(body.bucket), objectKey(body.key), uploadId(body.uploadId));
     return json(200, {});
   }
 
   if (path === "/mpu/list" && m === "GET") {
+    observation?.route("list-uploads");
     return json(200, { uploads: await s3.listUploads(bucketName(q("bucket"))) });
   }
 
   if (path === "/move" && m === "POST") {
+    observation?.route("move");
     const body = await readJson(request);
     const bucket = bucketName(body.bucket);
     const from = objectKey(body.from);
@@ -354,7 +374,6 @@ async function api(request, env, s3, claims, url) {
       if (e instanceof UpstreamError && e.status === 412) {
         return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
       }
-      // Deleted by someone else in between: the copy stands, so it moved.
       if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
       throw e;
     }
@@ -362,6 +381,7 @@ async function api(request, env, s3, claims, url) {
   }
 
   if (path === "/delete" && m === "POST") {
+    observation?.route("delete");
     const body = await readJson(request);
     const bucket = bucketName(body.bucket);
     if (!Array.isArray(body.keys) || body.keys.length === 0 || body.keys.length > MAX_DELETE_KEYS) {
@@ -371,13 +391,14 @@ async function api(request, env, s3, claims, url) {
     return json(200, await s3.deleteObjects(bucket, keys));
   }
 
-  // Not polled by the UI: velmora's status reads the outbox.
-  if (path === "/status" && m === "GET") return json(200, await s3.status());
+  if (path === "/status" && m === "GET") {
+    observation?.route("status");
+    return json(200, await s3.status());
+  }
 
   return error(404, "NotFound", "No such route.");
 }
 
-/** `ALLOW_ADOPT=1`, or the exact name in the comma-separated `ADOPT_BUCKETS`. */
 export function adoptAllowed(env, name) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -386,7 +407,6 @@ export function adoptAllowed(env, name) {
     .includes(name);
 }
 
-/** Whether adopt is on for some bucket (the UI only offers it then). */
 export function adoptEnabled(env) {
   if (env.ALLOW_ADOPT === "1") return true;
   return String(env.ADOPT_BUCKETS ?? "")
@@ -425,8 +445,37 @@ function configured(env) {
   );
 }
 
-/** The whole request path; `deps` lets tests swap the clock and certs. */
-export async function handle(request, env, deps = {}) {
+function isPage(asset) {
+  return asset.status === 200 && /^text\/html(?:;|$)/i.test(asset.headers.get("content-type") ?? "");
+}
+
+async function serveAsset(request, env) {
+  let asset = await env.ASSETS.fetch(request);
+  const token = env.VELMORA_WEB_ANALYTICS_TOKEN;
+  const analytics = typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
+  if (analytics && request.method === "GET" && asset.status === 304) {
+    const fresh = new Request(request);
+    fresh.headers.delete("if-none-match");
+    fresh.headers.delete("if-modified-since");
+    const candidate = await env.ASSETS.fetch(fresh);
+    if (isPage(candidate)) asset = candidate;
+  }
+  const instrumented = analytics && isPage(asset);
+  const headers = secure(new Headers(asset.headers), instrumented ? ANALYTICS_CSP : CSP);
+  headers.set("cache-control", "no-store");
+  let body = asset.body;
+  if (instrumented) {
+    headers.delete("etag");
+    headers.delete("content-length");
+    if (body) {
+      const beacon = `<script type="module" src="${BEACON_SCRIPT}" data-cf-beacon='{"token":"${token}","spa":false}'></script>`;
+      body = (await asset.text()).replace("</head>", `${beacon}</head>`);
+    }
+  }
+  return new Response(body, { status: asset.status, headers });
+}
+
+export async function handle(request, env, deps = {}, observation) {
   let claims;
   try {
     claims = await verifierFor(env, deps)(request.headers.get("cf-access-jwt-assertion"));
@@ -446,6 +495,7 @@ export async function handle(request, env, deps = {}) {
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
     const s3 = createClient({
       upstream: env.S3,
+      observation,
       host: env.S3_HOST,
       region: env.S3_REGION || "auto",
       accessKeyId: env.S3_ACCESS_KEY_ID,
@@ -455,36 +505,47 @@ export async function handle(request, env, deps = {}) {
       fixedLength: deps.fixedLength ?? defaultFixedLength,
     });
     try {
-      return await api(request, env, s3, claims, url);
+      return await api(request, env, s3, claims, url, observation);
     } catch (e) {
       if (e instanceof BadRequest) return error(400, "BadRequest", e.message);
       if (e instanceof UpstreamError) {
         const status = e.status >= 400 && e.status < 500 ? e.status : 502;
         return error(status, e.code, e.message);
       }
-      console.log(JSON.stringify({ event: "api-error", name: e?.name }));
+      // An upstream exception can carry request data in any of its fields.
+      console.log(JSON.stringify({ event: "api-error" }));
       return error(500, "InternalError", "The request failed.");
     }
   }
 
+  observation?.route("unmatched");
   if (request.method !== "GET" && request.method !== "HEAD") return error(405, "MethodNotAllowed", "");
-  const asset = await env.ASSETS.fetch(request);
-  const h = secure(new Headers(asset.headers));
-  h.set("cache-control", "no-store");
-  return new Response(asset.body, { status: asset.status, headers: h });
+  observation?.route("asset");
+  return serveAsset(request, env);
 }
 
-/** Keeps a declared length on a stream body (Workers runtime only). */
 function defaultFixedLength(len, body) {
   if (typeof FixedLengthStream === "undefined" || !(body instanceof ReadableStream)) return body;
-  // eslint-disable-next-line no-undef
   const fixed = new FixedLengthStream(len);
   body.pipeTo(fixed.writable).catch(() => {});
   return fixed.readable;
 }
 
+export async function fetchConsole(request, env, ctx, deps) {
+  if (!env.TELEMETRY || env.TELEMETRY_DISABLED === "1") return handle(request, env, deps);
+  const observation = observeConsole(env.TELEMETRY, ctx);
+  let status = 0;
+  try {
+    const response = await handle(request, env, deps, observation);
+    status = response.status;
+    return response;
+  } finally {
+    observation.finish(status);
+  }
+}
+
 export default {
-  fetch(request, env) {
-    return handle(request, env);
+  fetch(request, env, ctx) {
+    return fetchConsole(request, env, ctx);
   },
 };

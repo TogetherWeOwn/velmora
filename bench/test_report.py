@@ -1,8 +1,3 @@
-"""Tests of report.py's rows-written check: python3 -I -m unittest discover -s bench -p 'test_*.py'
-
-testdata/run is a full local run of main (counts.json, and d1.json without
-its statement lists) in which the native meter and D1 agree on every label.
-"""
 import contextlib
 import io
 import json
@@ -14,7 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import report  # noqa: E402
+import report
 
 
 def labels(pairs):
@@ -35,14 +30,12 @@ class RowsWrittenCheck(unittest.TestCase):
         self.assertIn("within the tolerance (1 row)", report.check_line(chk))
 
     def test_differences_add_up_across_labels(self):
-        # +1 and -1 on two labels cancel in the totals but are 2 rows off.
         chk = report.rows_written_check(labels({"a": (3, 2), "b": (2, 3)}))
         self.assertFalse(chk["ok"])
         self.assertEqual(chk["rows_off"], 2)
         self.assertEqual(chk["native"], chk["d1"])
 
     def test_replay_with_the_counters_off_fails(self):
-        # The replay without the usage counters: lower on most labels.
         chk = report.rows_written_check(labels({"stage:big:post": (1914, 1814), "setup": (6, 6)}))
         self.assertFalse(chk["ok"])
         self.assertIn("FAILED", report.check_line(chk))
@@ -55,8 +48,6 @@ class RowsWrittenCheck(unittest.TestCase):
 
 
 class ReportRun(unittest.TestCase):
-    """report.py on a run directory: the report is written, then the run
-    fails when the check fails."""
 
     def fixture(self, name="run"):
         tmp = Path(tempfile.mkdtemp())
@@ -121,6 +112,54 @@ class ReportRun(unittest.TestCase):
         )
         self.assertEqual(text.count("rows-written check FAILED"), 1)
 
+
+
+class PgCheck(unittest.TestCase):
+
+    LABELS = {"put": {"pg_reads": 100, "pg_write_txns": 50}, "get": {"pg_reads": 30, "pg_write_txns": 0}}
+    COUNTS = {"fixture_calls": 5, "pg_session_resets": 120, "pg_session_connects": 8}
+
+    def stats(self, observed, others=0, extra_sessions=0):
+        z = {"xact_commit": 1000, "xact_rollback": 0, "tup_inserted": 0, "tup_updated": 0,
+             "tup_deleted": 0, "sessions": 50, "stats_reset": None}
+        a = dict(z, xact_commit=1000 + observed, sessions=61 + extra_sessions)
+        return {"before": z, "after": a, "probe_xacts": 4, "probe_sessions": 2, "other_sessions": others}
+
+    def native(self):
+        return 130 + 50 + 5 + 120 + 8 + report.PG_FIXED_XACTS + 4
+
+    def test_server_count_equal_to_the_meter_passes(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native()))
+        self.assertTrue(chk["ok"], chk)
+        self.assertEqual(chk["off"], 0)
+
+    def test_the_fixed_residual_passes(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 6))
+        self.assertTrue(chk["ok"], chk)
+
+    def test_a_missed_call_class_fails(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 130))
+        self.assertFalse(chk["ok"])
+        self.assertIn("FAILED", report.check_line(chk))
+
+    def test_another_session_fails(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native(), others=1))
+        self.assertFalse(chk["ok"])
+
+    def test_session_that_disconnected_fails_even_within_transaction_tolerance(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 1, extra_sessions=1))
+        self.assertFalse(chk["ok"])
+        self.assertIn("+1 unexpected sessions", report.check_line(chk))
+
+    def test_no_server_counts_fails(self):
+        chk = report.pg_check(self.COUNTS, self.LABELS, None)
+        self.assertFalse(chk["ok"])
+        self.assertIn("no server counters", report.check_line(chk))
+
+    def test_no_writes_fails(self):
+        labels = {"get": {"pg_reads": 30, "pg_write_txns": 0}}
+        chk = report.pg_check(self.COUNTS, labels, self.stats(30 + 5 + 120 + 8 + report.PG_FIXED_XACTS + 4))
+        self.assertFalse(chk["ok"])
 
 if __name__ == "__main__":
     unittest.main()

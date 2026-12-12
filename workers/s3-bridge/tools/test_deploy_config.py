@@ -2,7 +2,7 @@
 """Tests for the production config generator of the deploy job.
 
 The generator is the Python script of the step "Generate the production
-wrangler config" in .github/workflows/ci.yml. These tests take the
+wrangler config" in .github/workflows/deploy-production.yml. These tests take the
 script from that file as it stands and run it with the call the step
 makes (`python3 -I - wrangler.toml wrangler.deploy.toml`), on the
 shipped wrangler.toml and with made-up values. No credential, no
@@ -12,7 +12,7 @@ that what runs here is all that runs there.
 
 Run: python3 -I tools/test_deploy_config.py
 
-With DEPLOY_CONFIG_BASELINE=<path of another ci.yml> the generator of
+With DEPLOY_CONFIG_BASELINE=<path of another deploy-production.yml> the generator of
 that file runs beside this one: wherever the record layout is not asked
 for, the two must write the same bytes (see BaselineTest).
 """
@@ -30,7 +30,7 @@ sys.dont_write_bytecode = True
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.normpath(os.path.join(_HERE, "..", "..", ".."))
-CI_YML = os.path.join(_ROOT, ".github", "workflows", "ci.yml")
+CI_YML = os.path.join(_ROOT, ".github", "workflows", "deploy-production.yml")
 WRANGLER_TOML = os.path.join(_HERE, "..", "wrangler.toml")
 
 STEP = "- name: Generate the production wrangler config"
@@ -42,13 +42,24 @@ END = "PY"
 # and a failed step fails the job.
 STEP_KEYS = ["if", "working-directory", "env", "run"]
 
-# Made-up values of the right shape. Neither is a real host or database.
 HOST = "s3.generator-test.example"
 DBID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 PREFIX = "generator-test/records/"
-REQUIRED = {"VELMORA_S3_HOST": HOST, "VELMORA_D1_DATABASE_ID": DBID}
+HD_WRITE = "0123456789abcdef0123456789abcdef"
+HD_READ = "fedcba9876543210fedcba9876543210"
+HD_FILLS = {
+    'id = "<write Hyperdrive config ID>"': f'id = "{HD_WRITE}"',
+    'id = "<read Hyperdrive config ID>"': f'id = "{HD_READ}"',
+}
+REQUIRED = {
+    "VELMORA_S3_HOST": HOST,
+    "VELMORA_D1_DATABASE_ID": DBID,
+    "VELMORA_HYPERDRIVE_WRITE_ID": HD_WRITE,
+    "VELMORA_HYPERDRIVE_READ_ID": HD_READ,
+}
 
 SWITCH = "VELMORA_RECORD_LAYOUT"
+LARGE_OBJECT_PROFILE = "VELMORA_LARGE_OBJECT_PROFILE"
 TENANT_LINE = 'RECORD_LAYOUT = "tenant"'
 REFUSED_VALUE = "VELMORA_RECORD_LAYOUT must be unset, flat or tenant"
 REFUSED_SHIPPED = "the prod section of the shipped file sets RECORD_LAYOUT"
@@ -56,8 +67,6 @@ LOG = "record layout in the generated config: "
 REFUSED_READ_BACK = "the generated config does not carry the record layout that was asked for"
 REFUSED_TOML = "the generated config is not valid TOML with a prod [vars] table"
 
-# The segment writer: on when MAX_OBJECT_EXTENTS is above what one
-# recovery record holds.
 WRITER = "MAX_OBJECT_EXTENTS"
 SINGLE_RECORD_EXTENTS = 10000
 REFUSED_WRITER = (
@@ -77,7 +86,7 @@ def indent_of(line):
 
 
 class Step:
-    """The generator step of a ci.yml: its script and what it is given.
+    """The generator step of a deploy-production.yml: its script and what it is given.
 
     The step must have this shape and no other, or nothing is run:
 
@@ -111,7 +120,6 @@ class Step:
         self.lines = lines[self.line:self.stop]
         while self.lines and not self.lines[-1].strip():
             self.lines.pop()
-        # The keys of the step are the lines two columns right of its dash.
         key_pad = " " * (level + 2)
         keys = [
             (i, line[len(key_pad):].split(":", 1)[0])
@@ -126,8 +134,6 @@ class Step:
             raise AssertionError("the step's env is not a table of its own lines")
         if self.lines[where["run"]] != key_pad + "run: |":
             raise AssertionError("the step's run is not a `|` block")
-        # `NAME: ${{ vars.NAME }}` lines of the step's env table, and no
-        # line of another form.
         self.env = {}
         for line in self.lines[where["env"] + 1: where["run"]]:
             m = re.fullmatch(r"\s+([A-Z0-9_]+): \$\{\{ (.+) \}\}", line)
@@ -198,13 +204,14 @@ def prod_end(lines):
 
 def without_switches(toml_text):
     """What the generator wrote before any switch existed, worked out here
-    and not by the generator: the shipped text with the two placeholders
+    and not by the generator: the shipped text with the production placeholders
     filled and the prod [build] table dropped. Every other byte stays."""
     lines = toml_text.split("\n")
     end = prod_end(lines)
     fills = {
         'S3_HOST = "velmora-s3.<account>.workers.dev"': f'S3_HOST = "{HOST}"',
         'database_id = "<from wrangler d1 create>"': f'database_id = "{DBID}"',
+        **HD_FILLS,
     }
     out, in_build = [], False
     for i, line in enumerate(lines):
@@ -273,9 +280,7 @@ class GeneratorCase(unittest.TestCase):
         return err
 
 
-# The values under which the record layout is not asked for.
 NOT_ASKED = (None, "", "flat")
-# Every setting of the two older switches: the layout must not depend on them.
 OLDER = [
     {"VELMORA_RECOVERY_COPY": copy, "VELMORA_RECOVERY_PREFIX": prefix, "VELMORA_VERIFY_MODE": mode}
     for (copy, prefix), mode in itertools.product(
@@ -283,6 +288,29 @@ OLDER = [
         (None, "body", "light"),
     )
 ]
+
+
+class PostQueuesTest(GeneratorCase):
+    def test_shipped_and_generated_production_configs_bind_eight_post_shards(self):
+        _, generated = self.ok({})
+        suffixes = ["", *(str(n) for n in range(2, 9))]
+        expected = [(f"POST_Q{s}", f"velmora-post{s}") for s in suffixes]
+        for name, config in (("shipped", self.shipped), ("generated", generated.decode("utf-8"))):
+            with self.subTest(config=name):
+                queues = tomllib.loads(config)["queues"]
+                self.assertEqual(
+                    [(q["binding"], q["queue"]) for q in queues["producers"]
+                     if q["binding"].startswith("POST_Q")],
+                    expected,
+                )
+                consumers = [q for q in queues["consumers"] if q["queue"].startswith("velmora-post")]
+                self.assertCountEqual([q["queue"] for q in consumers], [q for _, q in expected])
+                for q in consumers:
+                    self.assertEqual(q["max_batch_size"], 1, q["queue"])
+                    self.assertEqual(q["max_concurrency"], 3, q["queue"])
+                    self.assertEqual(q["max_retries"], 20, q["queue"])
+                    self.assertEqual(q["retry_delay"], 60, q["queue"])
+                    self.assertEqual(q["dead_letter_queue"], "velmora-dlq", q["queue"])
 
 
 class S3HostsTest(GeneratorCase):
@@ -379,7 +407,6 @@ class RecordLayoutTest(GeneratorCase):
             for value in NOT_ASKED:
                 _, written = self.ok({**older, SWITCH: value})
                 self.assertEqual(written, want, f"{older!r} {value!r}")
-        # body or light, copy off or on: four files, and no more.
         self.assertEqual(len(seen), 4)
 
     def test_tenant_adds_one_line_to_the_prod_vars(self):
@@ -393,8 +420,6 @@ class RecordLayoutTest(GeneratorCase):
             self.assertEqual(len(at), 1, older)
             want = lines[: at[0] + 1] + [TENANT_LINE] + lines[at[0] + 1:]
             self.assertEqual(tenant.decode("utf-8").split("\n"), want, older)
-            # The line is in the prod [vars] table and nowhere else, and
-            # nothing else of the document moved.
             flat_doc = tomllib.loads(flat.decode("utf-8"))
             tenant_doc = tomllib.loads(tenant.decode("utf-8"))
             self.assertEqual(tenant_doc["vars"].pop("RECORD_LAYOUT"), "tenant", older)
@@ -423,12 +448,10 @@ class RecordLayoutTest(GeneratorCase):
 
     def test_a_layout_the_line_check_does_not_see_is_caught_on_read_back(self):
         anchor = 'VERIFY_MODE = "body"'
-        # A quoted key is the same key to TOML and is not matched as a line.
         for line in ('"RECORD_LAYOUT" = "tenant"', '"RECORD_LAYOUT" = "flat"', "'RECORD_LAYOUT' = \"x\""):
             doctored = add_after(self.shipped, anchor, line)
             for value in NOT_ASKED:
                 self.refused({SWITCH: value}, REFUSED_READ_BACK, doctored)
-            # With "tenant" the key would be there twice: not valid TOML.
             self.refused({SWITCH: "tenant"}, REFUSED_TOML, doctored)
 
     def test_the_log_names_the_layout_and_no_value(self):
@@ -442,23 +465,23 @@ class RecordLayoutTest(GeneratorCase):
     def test_the_step_hands_the_variable_to_the_script_before_the_deploy(self):
         step = self.step
         self.assertEqual(step.env.get(SWITCH), f"vars.{SWITCH}")
-        # Every variable the script reads is handed to it, from `vars`
-        # under its own name, and nothing is handed that it does not read.
         read_by_script = set(re.findall(r'os\.environ\.get\("([A-Z0-9_]+)"', step.script))
         self.assertEqual(read_by_script, set(step.env))
         for name, source in step.env.items():
             self.assertEqual(source, f"vars.{name}")
         self.assertIn(SWITCH, read_by_script)
-        # A refusal ends the job before anything reaches production: the
-        # step comes before the migrations and before the deploy.
         lines = self.ci.split("\n")
-        place = {}
-        for later in ("- name: Apply D1 migrations (remote)", "name: Deploy the Worker"):
+        deploy = lines.index("  deploy:")
+        first_wrangler = next(
+            i for i, line in enumerate(lines[deploy:], deploy)
+            if "./node_modules/.bin/wrangler " in line and not line.lstrip().startswith("#")
+        )
+        self.assertLessEqual(step.stop, first_wrangler, lines[first_wrangler])
+        for later in ("name: Record the active Worker version", "- name: Apply D1 migrations (remote)",
+                      "name: Deploy the Worker"):
             hits = [i for i, line in enumerate(lines) if line.strip() == later]
             self.assertEqual(len(hits), 1, later)
-            place[later] = hits[0]
             self.assertLess(step.line, hits[0], later)
-        # Nothing outside the step chooses a layout.
         outside = [
             line for i, line in enumerate(lines)
             if "RECORD_LAYOUT" in line and not line.strip().startswith("#")
@@ -467,16 +490,12 @@ class RecordLayoutTest(GeneratorCase):
         self.assertEqual(outside, [])
 
     def test_the_step_is_the_script_and_nothing_else(self):
-        # Step() refuses any other shape; this holds the shape in a test
-        # of its own, by name.
         step = self.step
         self.assertEqual(step.keys, STEP_KEYS)
         self.assertEqual(step.shell[:2], [STRICT, CALL])
         self.assertEqual(step.shell[-1], END)
         self.assertEqual("\n".join(step.shell[2:-1]) + "\n", step.script)
         self.assertEqual(step.shell.count(END), 1)
-        # Inside the step the layout is named by the env line and by the
-        # script, and by no other line.
         named = [line.strip() for line in step.lines if "RECORD_LAYOUT" in line]
         in_script = [line.strip() for line in step.script.split("\n") if "RECORD_LAYOUT" in line]
         self.assertEqual(named, [f"{SWITCH}: ${{{{ vars.{SWITCH} }}}}"] + in_script)
@@ -496,7 +515,7 @@ class RecordLayoutTest(GeneratorCase):
         def drop(at):
             return "\n".join(lines[:at] + lines[at + 1:])
 
-        Step(put(step.stop, ""))  # the file as it stands, one empty line more: accepted
+        Step(put(step.stop, ""))
         for name, text in {
             "a shell line before the call": put(call, pad + f"export {SWITCH}=tenant"),
             "a shell line before set": put(call - 1, pad + f"export {SWITCH}=tenant"),
@@ -520,6 +539,40 @@ class RecordLayoutTest(GeneratorCase):
             self.assertNotEqual(text, self.ci, name)
             with self.assertRaises(AssertionError, msg=name):
                 Step(text)
+
+
+class LargeObjectProfileTest(GeneratorCase):
+    def test_profile_requires_tenant_layout_and_changes_only_size_limits(self):
+        self.assertEqual(self.step.env[LARGE_OBJECT_PROFILE], f"vars.{LARGE_OBJECT_PROFILE}")
+        _, baseline = self.ok({SWITCH: "tenant"})
+        for profile, put_bytes, extents in (
+            ("256-gib", "103809024", "42768"),
+            ("1-tib", "134217728", "141072"),
+            ("1-tb", "103809024", "70000"),
+        ):
+            with self.subTest(profile=profile):
+                self.refused({LARGE_OBJECT_PROFILE: profile}, REFUSED_WRITER)
+                out, written = self.ok({SWITCH: "tenant", LARGE_OBJECT_PROFILE: profile})
+                expected = tomllib.loads(baseline.decode("utf-8"))
+                expected["vars"].update(MAX_PUT_BYTES=put_bytes, MAX_OBJECT_EXTENTS=extents)
+                if profile == "1-tb":
+                    expected["vars"].update(SLICE_BYTES="16777216", MAX_OBJECT_BYTES="1000000000000")
+                self.assertEqual(tomllib.loads(written.decode("utf-8")), expected)
+                self.assertIn(f"large object profile in the generated config: {profile},", out)
+
+    def test_unknown_profile_is_refused(self):
+        self.refused(
+            {LARGE_OBJECT_PROFILE: "5-tb"},
+            "VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib, 1-tb or 1-tib",
+        )
+
+    def test_profile_refuses_a_conflicting_shipped_extent_limit(self):
+        source = add_after(self.shipped, 'MAX_PUT_BYTES = "103809024"', 'MAX_OBJECT_EXTENTS = "20000"')
+        self.refused(
+            {SWITCH: "tenant", LARGE_OBJECT_PROFILE: "256-gib"},
+            "the shipped prod [vars] do not have the large object profile baseline",
+            source,
+        )
 
 
 class SegmentWriterTest(GeneratorCase):
@@ -556,18 +609,11 @@ class SegmentWriterTest(GeneratorCase):
         self.assertIn(f"single = {SINGLE_RECORD_EXTENTS}\n", self.step.script)
 
     def test_absent_is_off_in_the_worker_too(self):
-        # The generator takes an absent or empty MAX_OBJECT_EXTENTS as
-        # the writer off. That is true only while the value the Worker
-        # takes then is no more than one record holds. A build that
-        # raises it must make the generator take absent as on.
         config = read(os.path.join(BRIDGE_SRC, "config.rs"))
         arm = re.findall(
             r'match optional_u64\(&get, "MAX_OBJECT_EXTENTS"\)\? \{\n\s*None => ([A-Z_]+),\n', config)
         self.assertEqual(len(arm), 1, "the Worker's read of MAX_OBJECT_EXTENTS has another shape")
         self.assertLessEqual(self.bridge_const(arm[0]), SINGLE_RECORD_EXTENTS, arm[0])
-        # Unset and empty are one case there, as they are here: the
-        # function gives `None` for everything but a value that is not
-        # empty after a trim.
         body = re.findall(r"\nfn optional_u64\([^{]*\{\n(.*?)\n\}\n", config, re.S)
         self.assertEqual(len(body), 1)
         arms = [line.strip() for line in body[0].split("\n")]
@@ -578,10 +624,7 @@ class SegmentWriterTest(GeneratorCase):
     def test_the_writer_on_is_refused_with_the_flat_layout(self):
         for value in (
             '"10001"', '"131072"', '" 10001 "', '"99999"', '"100000"', '"18446744073709551615"',
-            # Not a plain number: the Worker reads some of these as a
-            # number, the generator takes every one as on.
             '"+10001"', '"+1"', '"10k"', '"0x2711"', '"1e5"', '"١٠٠٠١"', '"on"', '"-1"',
-            # Not a string at all.
             "10001", "20000", "1", "true", '["10001"]',
         ):
             doctored = self.with_extents(value)
@@ -606,16 +649,12 @@ class SegmentWriterTest(GeneratorCase):
             self.assertEqual(doc["vars"]["RECORD_LAYOUT"], "tenant", value)
             self.assertEqual(doc["vars"][WRITER], tomllib.loads(f"v = {value}")["v"], value)
             self.assertEqual(out.splitlines()[-2], LOG + "tenant", value)
-            # The bytes: what the step wrote for this file before the
-            # rule, and the one line.
             self.one_line_more(without_switches(doctored), written, value)
 
     def test_the_writer_off_is_generated_with_either_layout(self):
         for value in ('"10000"', '"1"', '"0"', '" 10000 "', '"09999"', '""', '"  "'):
             doctored = self.with_extents(value)
             for older in (OLDER[0], OLDER[-1]):
-                # The bytes the step wrote for this file before the
-                # rule, worked out here.
                 want = with_older(doctored, older)
                 self.assertIn(f"\n{WRITER} = {value}\n".encode("utf-8"), want, value)
                 for layout in NOT_ASKED:
@@ -625,15 +664,12 @@ class SegmentWriterTest(GeneratorCase):
             self.one_line_more(without_switches(doctored), written, value)
 
     def test_a_writer_line_the_eye_does_not_see_is_still_read(self):
-        # A quoted key, and a key set in a later line of the prod [vars]
-        # table: the check reads the document, not the lines.
         for line in (f'"{WRITER}" = "10001"', f"'{WRITER}' = \"131072\""):
             doctored = add_after(self.shipped, self.ANCHOR, line)
             self.refused({SWITCH: "flat"}, REFUSED_WRITER, doctored)
             self.ok({SWITCH: "tenant"}, doctored)
 
     def test_another_environment_does_not_count(self):
-        # The writer on in [env.dev] only: the prod table decides.
         lines = self.shipped.split("\n")
         at = [i for i, line in enumerate(lines) if line.startswith("vars = {") and i > prod_end(lines) - 1]
         self.assertEqual(len(at), 1)
@@ -676,27 +712,470 @@ class OlderSwitchesTest(GeneratorCase):
         self.refused({"VELMORA_D1_DATABASE_ID": "not-a-uuid"}, "VELMORA_D1_DATABASE_ID is missing")
 
 
+class RecoveryCopyParallelFreshTest(GeneratorCase):
+    switch = "RECOVERY_COPY_PARALLEL_FRESH"
+
+    def test_the_step_uses_the_production_variable(self):
+        self.assertEqual(self.step.env.get(self.switch), f"vars.{self.switch}")
+
+    def test_unset_empty_and_off_preserve_the_shipped_default(self):
+        for value in (None, "", "off"):
+            with self.subTest(value=value):
+                _, written = self.ok({self.switch: value})
+                self.assertEqual(written, without_switches(self.shipped))
+                self.assertNotIn(self.switch, tomllib.loads(written.decode("utf-8"))["vars"])
+
+    def test_on_adds_only_the_prod_vars_binding(self):
+        for copy in ("off", "on"):
+            with self.subTest(copy=copy):
+                older = {"VELMORA_RECOVERY_COPY": copy, "VELMORA_RECOVERY_PREFIX": PREFIX}
+                _, written = self.ok({**older, self.switch: "on"})
+                before = tomllib.loads(with_older(self.shipped, older).decode("utf-8"))
+                after = tomllib.loads(written.decode("utf-8"))
+                self.assertEqual(after["vars"].pop(self.switch, None), "on")
+                self.assertEqual(after, before)
+
+    def test_other_values_are_refused_without_writing(self):
+        for value in ("ON", "true", " on", "on\n"):
+            with self.subTest(value=value):
+                self.refused({self.switch: value}, f"{self.switch} must be unset, off or on")
+
+    def test_a_shipped_binding_cannot_enable_the_switch_by_default(self):
+        doctored = add_after(self.shipped, 'RECOVERY_COPY = "off"', f'"{self.switch}" = "on"')
+        self.refused({}, f"the generated config does not carry the {self.switch} setting that was asked for", doctored)
+
+
+class ReleaseAtVerifyTest(GeneratorCase):
+    switch = "VELMORA_RELEASE_AT_VERIFY"
+    shipped_line = 'RELEASE_AT_VERIFY = "off"'
+
+    def test_the_step_uses_the_production_variable(self):
+        self.assertEqual(self.step.env.get(self.switch), f"vars.{self.switch}")
+
+    def test_unset_empty_and_off_preserve_the_shipped_default(self):
+        self.assertEqual(tomllib.loads(self.shipped)["vars"]["RELEASE_AT_VERIFY"], "off")
+        for value in (None, "", "off"):
+            with self.subTest(value=value):
+                out, written = self.ok({self.switch: value})
+                self.assertIn("release-at-verify off", out.splitlines()[0])
+                self.assertEqual(written, without_switches(self.shipped))
+
+    def test_on_changes_only_the_prod_vars_line(self):
+        out, written = self.ok({self.switch: "on"})
+        self.assertIn("release-at-verify on", out.splitlines()[0])
+        before = without_switches(self.shipped)
+        line = f"\n{self.shipped_line}\n".encode("utf-8")
+        self.assertEqual(before.count(line), 1)
+        self.assertEqual(tomllib.loads(written.decode("utf-8"))["vars"]["RELEASE_AT_VERIFY"], "on")
+        self.assertEqual(written, before.replace(line, b'\nRELEASE_AT_VERIFY = "on"\n'))
+
+    def test_other_values_are_refused_without_writing(self):
+        for value in ("ON", "Off", "yes", "1", " on", "off ", "on\n"):
+            with self.subTest(value=value):
+                self.refused({self.switch: value}, "VELMORA_RELEASE_AT_VERIFY must be unset, off or on")
+
+    def test_a_multiline_value_cannot_masquerade_as_the_shipped_line(self):
+        for value in ("off", "on"):
+            with self.subTest(value=value):
+                alternate = self.shipped.replace(self.shipped_line, f'RELEASE_AT_VERIFY="{value}"', 1)
+                doctored = add_after(alternate, "[vars]", f"note = '''\n{self.shipped_line}\n'''")
+                self.refused(
+                    {self.switch: value},
+                    "the shipped RELEASE_AT_VERIFY line is not the prod [vars] assignment",
+                    doctored,
+                )
+
+    def test_shipped_line_must_appear_once_in_prod_vars(self):
+        missing = self.shipped.replace(self.shipped_line + "\n", "", 1)
+        for doctored, message in (
+            (missing, "expected exactly one prod line"),
+            (add_after(self.shipped, self.shipped_line, self.shipped_line), "expected exactly one prod line"),
+            (add_after(missing, "[build]", self.shipped_line),
+             "the shipped RELEASE_AT_VERIFY line is not the prod [vars] assignment"),
+        ):
+            for value in (None, "on"):
+                with self.subTest(message=message, value=value):
+                    self.refused({self.switch: value}, message, doctored)
+
+
+NUMBERS = (
+    "SCRUB_INTERVAL_DAYS",
+    "SCRUB_FULL_INTERVAL_DAYS",
+    "SCRUB_AGE_SAMPLE_PER_WEEK",
+    "SCRUB_REPAIRS_PER_RUN",
+)
+
+
+class ScrubSettingsTest(GeneratorCase):
+    """The scrub and its durability fence: seven production variables,
+    each one line in the prod [vars] table when set, nothing otherwise."""
+
+    names = {
+        "VELMORA_SCRUB": "SCRUB",
+        "VELMORA_EVICTION": "EVICTION",
+        "VELMORA_SCRUB_INTERVAL_DAYS": "SCRUB_INTERVAL_DAYS",
+        "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "SCRUB_FULL_INTERVAL_DAYS",
+        "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "SCRUB_AGE_SAMPLE_PER_WEEK",
+        "VELMORA_SCRUB_REPAIRS_PER_RUN": "SCRUB_REPAIRS_PER_RUN",
+        "VELMORA_D1_ROLLBACK_RETIRED": "D1_ROLLBACK_RETIRED",
+    }
+    log = "scrub and fence settings in the generated config: "
+    on = {
+        "VELMORA_SCRUB": "on",
+        "VELMORA_SCRUB_INTERVAL_DAYS": "90",
+        "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off",
+        "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "16",
+        "VELMORA_SCRUB_REPAIRS_PER_RUN": "8",
+        "VELMORA_D1_ROLLBACK_RETIRED": "1",
+    }
+
+    def settings_of(self, written):
+        """The scrub settings of a generated file, and the file without them."""
+        config = tomllib.loads(written.decode("utf-8"))
+        found = {name: config["vars"].pop(name) for name in self.names.values() if name in config["vars"]}
+        return found, config
+
+    def test_the_step_uses_the_production_variables(self):
+        for name in self.names:
+            self.assertEqual(self.step.env.get(name), f"vars.{name}")
+
+    def test_the_shipped_file_sets_none_of_them(self):
+        prod = tomllib.loads(self.shipped)["vars"]
+        for name in self.names.values():
+            self.assertNotIn(name, prod)
+
+    def test_unset_empty_and_the_defaults_write_the_file_from_before(self):
+        defaults = {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "on"}
+        for name in self.names:
+            for value in (None, "", defaults.get(name, "")):
+                with self.subTest(name=name, value=value):
+                    out, written = self.ok({name: value})
+                    self.assertEqual(written, without_switches(self.shipped))
+                    self.assertIn(self.log + "none (scrub off, eviction on)", out.splitlines())
+
+    def test_the_switch_on_adds_one_line_each_after_release_at_verify(self):
+        out, written = self.ok(self.on)
+        text = written.decode("utf-8")
+        want = "\n".join(
+            ['RELEASE_AT_VERIFY = "off"']
+            + [f'{self.names[k]} = "{v}"' for k, v in self.on.items()]
+        )
+        self.assertEqual(text.count(want), 1, text)
+        found, rest = self.settings_of(written)
+        self.assertEqual(found, {self.names[k]: v for k, v in self.on.items()})
+        _, baseline = self.settings_of(without_switches(self.shipped))
+        self.assertEqual(rest, baseline, "nothing else changes")
+        summary = ", ".join(f"{self.names[k]}={v}" for k, v in self.on.items())
+        self.assertIn(self.log + summary, out.splitlines())
+
+    def test_each_step_of_the_fence_generates(self):
+        steps = [
+            {"VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
+            {**self.on, "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0"},
+            self.on,
+            {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "paused", "VELMORA_SCRUB_REPAIRS_PER_RUN": "0",
+             "VELMORA_D1_ROLLBACK_RETIRED": "1"},
+        ]
+        for env in steps:
+            with self.subTest(env=env):
+                _, written = self.ok(env)
+                found, _ = self.settings_of(written)
+                expected = {
+                    self.names[k]: v for k, v in env.items()
+                    if (k, v) not in (("VELMORA_SCRUB", "off"), ("VELMORA_EVICTION", "on"))
+                }
+                self.assertEqual(found, expected)
+
+    def test_bounds_are_the_workers(self):
+        accepted = {
+            "VELMORA_SCRUB_INTERVAL_DAYS": ("1", "30", "3650"),
+            "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("1", "90", "3650", "off"),
+            "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("0", "16", "1000"),
+            "VELMORA_SCRUB_REPAIRS_PER_RUN": ("0", "8", "10000"),
+        }
+        for name, values in accepted.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    found, _ = self.settings_of(self.ok({name: value})[1])
+                    self.assertEqual(found, {self.names[name]: value})
+        refused = {
+            "VELMORA_SCRUB_INTERVAL_DAYS": ("0", "3651", "off"),
+            "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("0", "3651", "never", "OFF"),
+            "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("1001", "off"),
+            "VELMORA_SCRUB_REPAIRS_PER_RUN": ("10001",),
+        }
+        malformed = ("-1", "+5", "090", " 90", "90 ", "9e1", "1.5", "90\n", "x")
+        for name, values in refused.items():
+            for value in values + malformed:
+                with self.subTest(name=name, value=value):
+                    self.refused({name: value}, f"{name} must be unset, or a whole number from")
+        for name, values, message in (
+            ("VELMORA_SCRUB", ("ON", "true", " on", "on\n", "1"), "VELMORA_SCRUB must be unset, off or on"),
+            ("VELMORA_EVICTION", ("off", "PAUSED", "paused "), "VELMORA_EVICTION must be unset, on or paused"),
+            ("VELMORA_D1_ROLLBACK_RETIRED", ("0", "true", "yes", " 1"), "VELMORA_D1_ROLLBACK_RETIRED must be unset or 1"),
+        ):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.refused({name: value}, message)
+
+    def test_the_numeric_bounds_are_the_bridges(self):
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        consts = dict(re.findall(r"^pub const ([A-Z_]+): u32 = ([0-9_]+);$", config, re.M))
+
+        def number(word):
+            word = consts.get(word, word)
+            if not re.fullmatch(r"[0-9][0-9_]*", word):
+                self.fail(f"a number_or bound in config.rs is not a literal or a pub const: {word!r}")
+            return int(word.replace("_", ""))
+
+        bounds = {}
+        for name in NUMBERS:
+            m = re.search(
+                rf'number_or\(\s*get,\s*"{name}",\s*[^,]+,\s*\(\s*([A-Z_0-9]+),\s*([A-Z_0-9]+)\s*\)',
+                config)
+            self.assertIsNotNone(
+                m, f"config.rs parses {name} with number_or(get, \"{name}\", default, (min, max)) "
+                   "with literal or pub const bounds")
+            bounds[name] = tuple(map(number, m.groups()))
+        self.assertEqual(sorted(bounds), sorted(NUMBERS))
+        for name, (low, high) in bounds.items():
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                for ok in (low, high):
+                    found, _ = self.settings_of(self.ok({var: str(ok)})[1])
+                    self.assertEqual(found, {name: str(ok)})
+                if low > 0:
+                    self.refused({var: str(low - 1)}, f"{var} must be unset, or a whole number from")
+                self.refused({var: str(high + 1)}, f"{var} must be unset, or a whole number from")
+
+    def test_off_is_refused_for_every_number_but_the_full_cadence(self):
+        for name in NUMBERS:
+            if name == "SCRUB_FULL_INTERVAL_DAYS":
+                continue
+            with self.subTest(name=name):
+                var = "VELMORA_" + name
+                self.refused({var: "off"}, f"{var} must be unset, or a whole number from")
+
+    def test_off_is_accepted_only_where_the_bridge_parses_it(self):
+        found, _ = self.settings_of(self.ok({"VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off"})[1])
+        self.assertEqual(found, {"SCRUB_FULL_INTERVAL_DAYS": "off"})
+        config = read(os.path.join(BRIDGE_SRC, "config.rs"))
+        self.assertRegex(
+            config,
+            r'(?s)get\("SCRUB_FULL_INTERVAL_DAYS"\)[^;]*?Some\("off"\)\s*=>\s*None',
+            "config.rs does not parse SCRUB_FULL_INTERVAL_DAYS=off: merge the bridge change first",
+        )
+
+    def test_scrub_on_needs_postgres_and_the_d1_rollback_retired(self):
+        no_retired = {**self.on, "VELMORA_D1_ROLLBACK_RETIRED": None}
+        self.refused(no_retired, "VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
+        self.ok({"VELMORA_D1_ROLLBACK_RETIRED": "1"})
+        for backend, allowed in (("d1", False), ("d1-frozen", False), ("pg-frozen", True)):
+            with self.subTest(backend=backend):
+                doctored = self.shipped.replace('\nCATALOG_BACKEND = "pg"\n', f'\nCATALOG_BACKEND = "{backend}"\n', 1)
+                self.assertNotEqual(doctored, self.shipped)
+                if allowed:
+                    self.ok(self.on, doctored)
+                else:
+                    self.refused(self.on, "the production CATALOG_BACKEND is not pg or pg-frozen", doctored)
+
+    def test_a_shipped_setting_is_refused_whatever_is_asked(self):
+        for line in ('SCRUB = "on"', '"EVICTION" = "paused"', "  SCRUB_REPAIRS_PER_RUN = '8'",
+                     'D1_ROLLBACK_RETIRED = "1"'):
+            doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', line)
+            for env in ({}, self.on):
+                with self.subTest(line=line, env=env):
+                    self.refused(env, "the prod section of the shipped file sets a scrub or fence setting", doctored)
+
+
+class ManagementEntryTest(GeneratorCase):
+    switch = "VELMORA_MGMT_ENTRY"
+    log = "management entry in the generated config: "
+
+    def test_the_step_uses_the_production_variable(self):
+        self.assertEqual(self.step.env.get(self.switch), "vars.VELMORA_MGMT_ENTRY")
+
+    def test_unset_or_empty_preserves_the_baseline_bytes(self):
+        for env in ({}, {self.switch: ""}):
+            with self.subTest(env=env):
+                out, written = self.ok(env)
+                self.assertEqual(written, without_switches(self.shipped))
+                self.assertIn(self.log + "off (unset)", out.splitlines())
+
+    def test_on_adds_only_the_prod_vars_binding(self):
+        out, written = self.ok({self.switch: "on"})
+        config = tomllib.loads(written.decode("utf-8"))
+        self.assertEqual(config["vars"].get("MGMT_ENTRY"), "on")
+        self.assertEqual(written.replace(b'\nMGMT_ENTRY = "on"\n', b"\n", 1), without_switches(self.shipped))
+        self.assertIn(self.log + "on", out.splitlines())
+
+    def test_explicit_off_writes_off(self):
+        out, written = self.ok({self.switch: "off"})
+        config = tomllib.loads(written.decode("utf-8"))
+        self.assertEqual(config["vars"].get("MGMT_ENTRY"), "off")
+        self.assertEqual(written.replace(b'\nMGMT_ENTRY = "off"\n', b"\n", 1), without_switches(self.shipped))
+        self.assertIn(self.log + "off", out.splitlines())
+
+    def test_invalid_values_are_refused_without_echoing_them(self):
+        for value in ("invalid-management-setting", "ON", " on", "off ", "\n"):
+            with self.subTest(value=value):
+                err = self.refused({self.switch: value}, "VELMORA_MGMT_ENTRY must be unset, on or off")
+                self.assertNotIn("invalid-management-setting", err)
+
+    def test_on_requires_pg_in_the_generated_prod_vars(self):
+        for backend in (None, "d1", "d1-frozen", "pg-frozen"):
+            with self.subTest(backend=backend):
+                assignment = "\n" if backend is None else f'\nCATALOG_BACKEND = "{backend}"\n'
+                doctored = self.shipped.replace('\nCATALOG_BACKEND = "pg"\n', assignment, 1)
+                self.assertNotEqual(doctored, self.shipped)
+                self.refused({self.switch: "on", "CATALOG_BACKEND": "pg"},
+                             "VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg", doctored)
+                self.ok({self.switch: "off"}, doctored)
+
+    def test_a_shipped_binding_cannot_enable_the_switch_by_default(self):
+        doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', '"MGMT_ENTRY" = "on"')
+        self.refused({}, "the prod section of the shipped file sets MGMT_ENTRY", doctored)
+
+    def test_generated_switch_matches_the_worker_parser(self):
+        gate = read(os.path.join(BRIDGE_SRC, "mgmt", "gate.rs"))
+        switch = re.search(r'^pub const SWITCH: &str = "([A-Z_]+)";', gate, re.M)
+        self.assertIsNotNone(switch, "could not read SWITCH from mgmt/gate.rs")
+        parser = re.search(
+            r'pub fn from_parts\([^{}]*\)\s*->\s*Result<MgmtConfig, [^>]+>\s*\{\s*'
+            r'match switch\.as_deref\(\)\.map\(str::trim\)\s*\{\s*'
+            r'None\s*\|\s*Some\("([a-z]+)"\)\s*=>\s*Ok\(MgmtConfig::Off\),\s*'
+            r'Some\("([a-z]+)"\)\s*=>\s*TokenHashes::from_vars\(secret\)\.map\(MgmtConfig::On\),\s*'
+            r'Some\(_\)\s*=>\s*Err\(SWITCH\),\s*\}',
+            gate,
+        )
+        self.assertIsNotNone(parser, "could not read the switch states from MgmtConfig::from_parts in mgmt/gate.rs")
+        key = switch.group(1)
+        worker_states = {None: "Off", parser.group(1): "Off", parser.group(2): "On"}
+        for value, state in ((None, "Off"), ("off", "Off"), ("on", "On")):
+            with self.subTest(value=value):
+                _, written = self.ok({self.switch: value})
+                generated_value = tomllib.loads(written.decode("utf-8"))["vars"].get(key)
+                self.assertEqual(generated_value, value, f"generator disagrees with Worker SWITCH {key!r}")
+                self.assertEqual(worker_states.get(generated_value), state,
+                                 f"Worker does not map {key}={generated_value!r} to {state}")
+
+
+class ConsoleDownloadTest(GeneratorCase):
+    switch = "VELMORA_MGMT_OBJECTS_PRESIGN"
+    binding = "MGMT_OBJECTS_PRESIGN"
+    log = "console downloads in the generated config: "
+    prerequisites = {
+        "VELMORA_MGMT_ENTRY": "on",
+        "VELMORA_S3_HOSTS": "s3.customer.example=customer",
+    }
+
+    def test_only_true_changes_the_generated_config(self):
+        self.assertEqual(self.step.env.get(self.switch), f"vars.{self.switch}")
+        _, baseline = self.ok(self.prerequisites)
+        for value in ("", "false"):
+            out, written = self.ok({**self.prerequisites, self.switch: value})
+            self.assertEqual(written, baseline)
+            self.assertIn(self.log + "off", out.splitlines())
+        out, written = self.ok({**self.prerequisites, self.switch: "true"})
+        self.assertEqual(tomllib.loads(written.decode())["vars"][self.binding], "true")
+        self.assertEqual(written.replace(b'\nMGMT_OBJECTS_PRESIGN = "true"\n', b"\n", 1), baseline)
+        self.assertIn(self.log + "on", out.splitlines())
+
+    def test_opt_in_requires_management_and_a_customer_endpoint(self):
+        for hosts, mgmt in (("", "on"), ("s3.legacy.example=legacy", "on"),
+                            ("s3.customer.workers.dev=customer", "on"),
+                            ("s3.customer.example=customer", "off")):
+            with self.subTest(hosts=hosts, mgmt=mgmt):
+                self.refused({
+                    "VELMORA_MGMT_ENTRY": mgmt,
+                    "VELMORA_S3_HOSTS": hosts,
+                    self.switch: "true",
+                }, f"{self.switch} requires MGMT_ENTRY on and a customer S3 host")
+
+    def test_invalid_or_shipped_binding_is_refused(self):
+        self.refused({self.switch: "TRUE"}, f"{self.switch} must be unset, false or true")
+        doctored = add_after(self.shipped, 'RELEASE_AT_VERIFY = "off"', f'{self.binding} = "true"')
+        self.refused({}, f"the prod section of the shipped file sets {self.binding}", doctored)
+
+
+class HyperdriveTest(GeneratorCase):
+    def with_catalog_backend(self, value=None):
+        before, header, after = self.shipped.partition("\n[vars]\n")
+        prod_vars, separator, rest = after.partition("\n[")
+        prod_vars = re.sub(r"(?m)^CATALOG_BACKEND[ \t]*=.*(?:\n|$)", "", prod_vars)
+        assignment = "" if value is None else f"CATALOG_BACKEND = {value}\n"
+        return before + header + assignment + prod_vars + separator + rest
+
+    def test_correct_production_bindings_without_backend_switch(self):
+        _, written = self.ok({"CATALOG_BACKEND": "pg"}, self.with_catalog_backend())
+        config = tomllib.loads(written.decode())
+        self.assertEqual(config["hyperdrive"], [
+            {"binding": "CATALOG_PG_W", "id": HD_WRITE},
+            {"binding": "CATALOG_PG_R", "id": HD_READ},
+        ])
+        self.assertNotIn("CATALOG_BACKEND", config["vars"])
+        self.assertNotIn("hyperdrive", config["env"]["dev"])
+        self.assertEqual(config["d1_databases"][0]["binding"], "CATALOG")
+
+    def test_requires_both_valid_ids_without_echoing_bad_input(self):
+        invalid = 'not-an-id\"\nCATALOG_BACKEND = \"pg'
+        for name in ("VELMORA_HYPERDRIVE_WRITE_ID", "VELMORA_HYPERDRIVE_READ_ID"):
+            for value in (None, "", invalid):
+                with self.subTest(name=name, value=value):
+                    self.refused({name: value}, name)
+                    code, out, err, written = self.step.run(self.shipped, {name: value})
+                    self.assertNotIn("not-an-id", out + err)
+        self.refused({"VELMORA_HYPERDRIVE_READ_ID": HD_WRITE}, "must be different")
+
+    def test_refuses_missing_or_miswired_bindings(self):
+        for changed, error in (
+            (self.shipped.replace('id = "<write Hyperdrive config ID>"', '', 1),
+             "expected exactly one prod line"),
+            (self.shipped.replace('binding = "CATALOG_PG_W"', 'binding = "OTHER"', 1),
+             "production writer and reader Hyperdrive bindings"),
+        ):
+            self.refused({}, error, changed)
+
+    def test_preserves_explicit_catalog_backend_modes(self):
+        for mode in ("d1", "d1-frozen", "pg", "pg-frozen"):
+            with self.subTest(mode=mode):
+                _, written = self.ok({}, self.with_catalog_backend(f'"{mode}"'))
+                self.assertEqual(tomllib.loads(written.decode())["vars"]["CATALOG_BACKEND"], mode)
+
+    def test_refuses_invalid_catalog_backend_modes(self):
+        for value in ('"postgres"', '""', '"PG"', '" pg"', '"pg-frozen "', 'true', '1'):
+            with self.subTest(value=value):
+                self.refused({}, "invalid CATALOG_BACKEND", self.with_catalog_backend(value))
+
+
 @unittest.skipUnless(
     os.environ.get("DEPLOY_CONFIG_BASELINE"),
-    "set DEPLOY_CONFIG_BASELINE to the ci.yml of the commit to compare with",
+    "set DEPLOY_CONFIG_BASELINE to the deploy-production.yml of the commit to compare with",
 )
 class BaselineTest(GeneratorCase):
-    """Beside the generator of another ci.yml (the one in production, for
+    """Beside the generator of another deploy-production.yml (the one in production, for
     a change of the generator): with the layout not asked for, the same
     bytes for every setting of the older switches, and the same first
-    log line."""
+    log line apart from the release-at-verify summary suffix."""
 
     def test_same_bytes_as_the_baseline_when_the_layout_is_not_asked_for(self):
         baseline = Step(read(os.environ["DEPLOY_CONFIG_BASELINE"]))
         self.assertNotEqual(baseline.script, self.step.script, "the baseline is this very generator")
         compared = 0
+        suffix = ", release-at-verify off"
         for older in OLDER:
             code, out, err, want = baseline.run(self.shipped, older)
             self.assertEqual(code, 0, f"{older!r}: {err}")
+            baseline_summary = out.splitlines()[0].removesuffix(suffix)
             for value in NOT_ASKED:
                 got_out, got = self.ok({**older, SWITCH: value})
-                self.assertEqual(got, want, f"{older!r} {value!r}")
-                self.assertEqual(got_out.splitlines()[0], out.splitlines()[0], f"{older!r} {value!r}")
+                expected = want
+                for old, new in HD_FILLS.items():
+                    expected = expected.replace(("\n" + old + "\n").encode(),
+                                                ("\n" + new + "\n").encode(), 1)
+                self.assertEqual(got, expected, f"{older!r} {value!r}")
+                summary = got_out.splitlines()[0].removesuffix(suffix)
+                self.assertEqual(summary, baseline_summary, f"{older!r} {value!r}")
                 compared += 1
         self.assertEqual(compared, len(OLDER) * len(NOT_ASKED))
         for bad in (

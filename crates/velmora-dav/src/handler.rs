@@ -47,26 +47,18 @@ pub struct Config {
     /// (MAX_EXTENT_BYTES, 16 MiB), so each part is one extent; a single
     /// PutObject above it is stored in half-size slices.
     pub part_bytes: usize,
-    /// Parts held in memory at once, across every upload of the isolate
-    /// ([`crate::slots`]): a part costs its 16 MiB and the runtime's copy
-    /// while it is sent, so two are 64 MiB of the isolate's 128 MB. Two
-    /// is also within the storage Worker's per-isolate request budget
-    /// (INFLIGHT_BUDGET_BYTES, 48 MiB, three parts).
+    /// All uploads in the isolate share these slots. Two 16 MiB parts
+    /// use 64 MiB in the gateway with runtime copies and consume 32 MiB
+    /// of the storage Worker's 48 MiB request budget.
     pub parts_in_flight: usize,
     /// Copies or deletes at once: the Workers limit of six simultaneous
     /// open connections per invocation.
     pub fan_out: usize,
-    /// Most keys a collection COPY, MOVE or DELETE handles in one request.
-    /// Each key is one or two storage calls at six at a time, and the
-    /// client waits for all of them in one request: 2,000 keys is minutes
-    /// of work, which is as long as clients wait. Larger folders are moved
-    /// with an S3 tool.
+    /// Clients wait for the whole collection mutation. Even at six calls
+    /// in parallel, 2,000 keys can take minutes. Use S3 for larger trees.
     pub max_tree: usize,
-    /// Most storage and state calls one COPY, MOVE or DELETE plans:
-    /// copies, deletes, folder probes and renewals. A plan over it is
-    /// refused with `507` before any change. The Workers paid plan
-    /// allows 10,000 subrequests an invocation; this leaves room for
-    /// the calls around the plan.
+    /// Reserve room under the 10,000 subrequest limit for calls outside
+    /// the plan. Reject oversized plans with 507 before any mutation.
     pub max_mutation_calls: usize,
     /// Most entries a Depth 1 PROPFIND lists: its multistatus is built in
     /// memory, about 400 bytes an entry, and 50,000 is 20 MB of the
@@ -601,12 +593,9 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         Ok(guard)
     }
 
-    /// Checks the locks for a write and takes a lease. Answers the lease
-    /// holder, to end it with.
-    /// The lock check comes before the `If` evaluation: a locked
-    /// resource whose lock was not submitted answers `423`, also when
-    /// the `If` header would be false (litmus `cond_put_corrupt_token`).
-    /// A false `If` header then ends the lease and answers `412`.
+    /// Check locks before evaluating `If` so a missing token gives 423
+    /// even when the condition fails (litmus `cond_put_corrupt_token`).
+    /// A failed condition then releases the lease and returns 412.
     async fn begin_write(
         &self,
         bucket: &str,
@@ -712,18 +701,10 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         }
     }
 
-    /// Renews the reservation before a batch of storage mutations and
-    /// requires at least half a lease left on it, so the batch (each call
-    /// bounded by a quarter lease, see [`Ctx::bounded`]) settles while the
-    /// reservation still holds. A request that was paused past its
-    /// reservation finds it lost here and stops (`503`) before it
-    /// dispatches anything more.
-    ///
-    /// Residual: storage does not check the reservation. A delete that
-    /// storage commits more than half a lease (15 s by default) after the
-    /// gateway's last successful renewal is not fenced. The airtight fence
-    /// is a generation check in storage itself (an ETag names content, not
-    /// a version); until it exists the gateway is not enabled for users.
+    /// Require half a lease before each batch. Each call gets a quarter.
+    /// Storage can still commit late deletes after the reservation expires.
+    /// Keep the gateway disabled until storage checks generations.
+    /// An ETag identifies content and cannot distinguish identical rewrites.
     async fn fence(&self, bucket: &str, holder: &str) -> Result<(), Resp<U::Body>> {
         let lease = self.cfg().lease_secs;
         let replies = self
@@ -761,12 +742,9 @@ impl<U: Upstream, S: StatePort> Ctx<'_, U, S> {
         }
     }
 
-    /// Runs `work` while renewing the lease every third of its life.
-    /// `None` when a renewal fails or finds the reservation lost: `work`
-    /// is dropped at its next wait, so nothing after that point changes
-    /// storage or state. A storage call it had dispatched may still
-    /// commit, so the holder's rows are then left to expire with their
-    /// lease (see [`Ctx::end_write`]) instead of being released.
+    /// Renew every third of the lease. A failed renewal drops `work` at
+    /// its next wait and returns `None`. Let the lease expire because
+    /// a dispatched storage call can still commit.
     async fn under_lease<T>(
         &self,
         bucket: &str,
@@ -1615,11 +1593,8 @@ Use an S3 tool to list them all.</p>",
         }
     }
 
-    /// The collections at or under `roots` that carry DAV state (see
-    /// [`Op::FoldersWithState`]); more than `max_tree` of them under one
-    /// root (each tree holds at most `max_tree` keys) is refused with `507`
-    /// before any change. The probes they need count against
-    /// `max_mutation_calls`.
+    /// Reject more than `max_tree` stateful collections per root with
+    /// 507 before any change. Count their probes against `max_mutation_calls`.
     async fn folders_with_state(
         &self,
         bucket: &str,
@@ -1707,13 +1682,9 @@ Use an S3 tool to list them all.</p>",
         Ok(listing.entries)
     }
 
-    /// Deletes the preflighted keys of a collection, files before markers,
-    /// each only at the version the listing saw: an S3 writer does not go
-    /// through the DAV reservation, and a file or marker it replaced since
-    /// is kept and reported as `409`. DeleteObjects takes no condition, so
-    /// each key is one conditional DeleteObject ([`Ctx::delete_matching_members`]:
-    /// batches that renew the reservation first, bounded calls, nothing
-    /// dispatched after one that did not answer in time).
+    /// S3 writers bypass DAV reservations. Delete files before markers
+    /// with each listed ETag and report changed objects as 409.
+    /// DeleteObjects cannot enforce a per-key condition.
     async fn delete_tree(
         &self,
         bucket: &str,
@@ -2048,12 +2019,9 @@ Use an S3 tool to list them all.</p>",
                     _ => return Err(status(500)),
                 };
                 let protected: HashMap<_, _> = protected.into_iter().collect();
-                // A kept member may hold the only copy of a partially moved
-                // file: no member of another folder replaces it, not even
-                // with the same bytes, since a replacement clears the record
-                // that keeps it from a later prune. Refused before any
-                // change, so nothing is copied. The same mapping (a retry of
-                // the move, or its source copied again) proceeds.
+                // A partial MOVE may leave the only copy here. Even an identical
+                // overwrite clears its protection against pruning, so only
+                // the original source mapping can replace it.
                 let replaced: Vec<(String, String)> = members
                     .iter()
                     .filter_map(|(_, dest)| {
@@ -2894,12 +2862,9 @@ Use an S3 tool to list them all.</p>",
         Ok(xml_resp(207, props::multistatus(&body)))
     }
 
-    /// The patch of a PROPPATCH under the path's mutation reservation, as
-    /// a PUT or COPY of it takes: a save cannot restamp the properties
-    /// between the version read here and the patch. The resource is read
-    /// again once reserved and its conditions judged against that
-    /// version; the patch is committed only while the reservation holds,
-    /// in the batch that ends it. An error leaves the lease to the caller.
+    /// Recheck conditions under the PUT/COPY reservation so a save cannot
+    /// restamp properties during PROPPATCH. Commit the patch and release
+    /// the lease in one batch. The caller handles errors.
     #[allow(clippy::too_many_arguments)]
     async fn patch_reserved(
         &self,
@@ -3016,12 +2981,9 @@ fn removal_plan(deleted: &[String]) -> Vec<Op> {
     ops
 }
 
-/// The stateful collections a plan leaves empty: each at or under `tree`
-/// with no remaining key under it, when the plan deleted anything. The
-/// listing of `tree` was complete, so such a collection was removed now or
-/// held only stale state (a file S3 deleted directly). Each is judged on
-/// its own, so a parent that survives does not keep a removed child's
-/// state, and each is then probed on its own ([`Ctx::forget_removed`]).
+/// A surviving parent can hide a removed child. Probe each empty
+/// collection separately, including those with stale state after
+/// a direct S3 deletion.
 fn gone_folders<'d, 'r>(
     tree: Option<&str>,
     stateful: &[String],
@@ -3180,11 +3142,9 @@ fn reservation_busy<B>() -> Resp<B> {
     status(503).with_header("retry-after", "2")
 }
 
-/// The members of a DELETE `207` (RFC 4918 section 9.6.1): no entry for
-/// a marker that is an ancestor of another reported key (the Request-URI's
-/// own marker among them), since a client infers it from the descendant,
-/// and no `424`: a key never dispatched is reported as `503`, as the
-/// request stopped and can be retried.
+/// Clients infer failed ancestors, even the request URI, from reported
+/// descendants. RFC 4918 §9.6.1 discourages 424 in DELETE responses.
+/// Report undispatched keys as retryable 503 errors.
 fn delete_report(failed: Vec<(String, u16)>) -> Vec<(String, u16)> {
     let ancestor = |key: &str| {
         key.ends_with('/')

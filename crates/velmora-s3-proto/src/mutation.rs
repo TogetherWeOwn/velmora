@@ -1,36 +1,27 @@
 // Provenance: carved (not verbatim) from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/mutation.rs. License: MIT.
-// Source lines taken:
-//   - mutation.rs:10-11   `mod control;` and the `pub use control::{...}` re-export
-//   - mutation.rs:149-186 `DestinationConditions` (doc comment, struct, impl;
-//     the design names 149-185, line 186 is the closing brace of the impl)
-//   - mutation.rs:191-203 `MultipartChecksum` and `PartEvidence`
-// Edits to the carved lines:
-//   - the module doc (mutation.rs:1-8) and the catalogue-bound imports
-//     (mutation.rs:13-20) are not copied; the `use` below names only what the
-//     carved items need, from `crate::` instead of `super::`;
-//   - `DestinationConditions::evaluate` takes the current ETag as `Option<&str>`
-//     instead of `Option<&WriteTarget>` (`v.validator != *tag` becomes `v != tag`),
-//     and is `pub` (was private) because its only caller in the source file is not
-//     copied.
-// Everything else in the source file depends on the catalogue and archive
-// modules and is not copied, except the two blocks below that carry their own
-// provenance notes (`UploadMetadata`, `CommitResult`).
 
 mod control;
+mod cors;
+mod versioning;
 pub use control::{
-    completion_result, delete_result, parse_complete, parse_delete, DeleteOutcome, DeleteRequest,
+    completion_result, delete_result, delete_result_versions, parse_complete, parse_delete,
+    DeleteOutcome, DeleteRequest,
+};
+pub use cors::{
+    valid_cors_header, valid_cors_origin, CorsConfiguration, CorsMatch, MAX_CORS_BYTES,
+};
+pub use versioning::{
+    parse_versioning, versioning_response, VersioningStatus, MAX_VERSIONING_BYTES,
 };
 
 use std::collections::BTreeMap;
 
 use crate::{
-    iso_date_ms, xml, xml_response, ChecksumAlgorithm, ErrorCode, Headers, ObjectMetadata, Policy,
-    Response, Result, StoredChecksum, Target,
+    iso_date_ms, read::validate_content_headers, xml, xml_response, ChecksumAlgorithm, ErrorCode,
+    Headers, ObjectMetadata, Policy, Response, Result, StoredChecksum, Target,
 };
 
-/// Mutation predicates are deliberately limited to strong If-Match or
-/// If-None-Match: *. Unknown/multiple/weak predicates are rejected, not ignored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DestinationConditions {
     pub if_match: Option<String>,
@@ -73,6 +64,7 @@ pub enum MultipartChecksum {
     None,
     Full(ChecksumAlgorithm),
     CompositeSha256,
+    OptionalCompositeSha256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,12 +76,7 @@ pub struct PartEvidence {
 
 // Provenance: carved from TogetherWeOwn/qerith at commit fc09396c,
 // crates/qerith-core/src/s3/mutation.rs lines 107-148 (`UploadMetadata`). License: MIT.
-// Re-typed: the archive-only `recovery_ref` and `encryption_context` fields are
-// dropped, so `from_headers` takes only the headers; `validate` is folded into it;
-// the `aws-chunked` coding is removed from a stored `content-encoding`.
 
-/// Persistent object metadata captured from an upload request (Content-Type and
-/// friends, `x-amz-meta-*`), validated with the same rules as stored metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UploadMetadata {
     pub headers: BTreeMap<String, String>,
@@ -116,14 +103,7 @@ impl UploadMetadata {
                 })
                 .collect(),
         };
-        ObjectMetadata::new(
-            "validation".into(),
-            0,
-            "\"validation\"".into(),
-            0,
-            value.headers.clone().into_iter().collect(),
-            None,
-        )?;
+        validate_content_headers(value.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
         Ok(value)
     }
 }
@@ -131,11 +111,6 @@ impl UploadMetadata {
 // Provenance: carved from TogetherWeOwn/qerith at commit fc09396c,
 // crates/qerith-core/src/s3/mutation.rs lines 261-340 (`CommitResult`) and the
 // helper `checksum_value` (lines 342-349). License: MIT.
-// Re-typed away from the catalogue: the destination `Reference` becomes `bucket` +
-// `key`, `GenerationId` is dropped, the catalogue `Checksum` becomes `StoredChecksum`
-// (whose value already carries the composite `-N` suffix), and `modified_at` is Unix
-// milliseconds rendered at the edge. The module-local `xml`/`xml_response` helpers
-// are the crate ones (same CR escaping).
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitResult {
@@ -146,10 +121,16 @@ pub struct CommitResult {
     pub modified_ms: i64,
 }
 
-/// The answer to UploadPartCopy: the ETag of the part that was stored.
-pub fn copy_part_response(etag: &str, modified_ms: i64) -> Result<Response> {
+pub fn copy_part_response(
+    etag: &str,
+    modified_ms: i64,
+    checksum_sha256: Option<&str>,
+) -> Result<Response> {
+    let checksum = checksum_sha256.map_or(String::new(), |sum| {
+        format!("<ChecksumSHA256>{}</ChecksumSHA256>", xml(sum))
+    });
     Ok(xml_response(format!(
-        "<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyPartResult>",
+        "<CopyPartResult><LastModified>{}</LastModified><ETag>{}</ETag>{checksum}</CopyPartResult>",
         iso_date_ms(modified_ms)?,
         xml(etag)
     )))
@@ -164,7 +145,7 @@ impl CommitResult {
             return Err(ErrorCode::InvalidArgument);
         }
         let location = format!("https://{}{}", policy.host, target.canonical_path());
-        Ok(self.result_response(
+        let mut response = self.result_response(
             "CompleteMultipartUploadResult",
             &format!(
                 "<Location>{}</Location><Bucket>{}</Bucket><Key>{}</Key>",
@@ -172,7 +153,18 @@ impl CommitResult {
                 xml(&target.bucket),
                 xml(key)
             ),
-        ))
+        );
+        if let Some(checksum) = &self.checksum {
+            response.headers.push((
+                checksum.algorithm().header().into(),
+                checksum.value().into(),
+            ));
+            response.headers.push((
+                "x-amz-checksum-type".into(),
+                checksum.checksum_type().into(),
+            ));
+        }
+        Ok(response)
     }
 
     pub fn copy_response(&self) -> Result<Response> {

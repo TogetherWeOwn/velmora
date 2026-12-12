@@ -1,9 +1,5 @@
-//! The S3 calls the gateway makes, signed with the caller's app password
-//! and sent to the storage Worker over the service binding.
-//!
-//! Every byte and every listing comes from the storage Worker through the
-//! same S3 operations any customer tool uses, so its authentication,
-//! grants and limits apply to WebDAV with no second implementation.
+//! Sign S3 calls with the caller's app password over the service binding
+//! so the storage Worker enforces the same grants and limits as for S3.
 
 use futures_util::future::LocalBoxFuture;
 
@@ -630,12 +626,9 @@ impl<'a, U: Upstream> S3<'a, U> {
         Ok(text_of(&doc, "ETag").unwrap_or_default())
     }
 
-    /// Whether the key may write to the bucket, asked without writing:
-    /// an AbortMultipartUpload of an upload id that cannot exist. The
-    /// storage Worker checks write permission first (every multipart call
-    /// needs it) and then answers `NoSuchUpload` for an id that is not 32
-    /// hex digits, before any catalogue read. A read-only key gets
-    /// `AccessDenied`.
+    /// Probe with AbortMultipartUpload using an impossible upload ID.
+    /// Storage checks the write grant before validating the ID, so a
+    /// writer gets `NoSuchUpload` without changing any upload.
     pub async fn can_write(&self, bucket: &str, key: &str) -> Result<bool, S3Error> {
         let key = if key.is_empty() { "-" } else { key };
         let resp = self

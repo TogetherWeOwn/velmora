@@ -5,9 +5,9 @@
 //! GET whose body is larger than `GET_FANOUT_BYTES` is therefore split:
 //! the invocation that received it (the *front*) authenticates it, plans
 //! the response and its headers as for any GET, and then asks for the body
-//! in consecutive sub-ranges, one at a time, each from an invocation of
-//! its own. The front never reads those bytes: the runtime pipes each
-//! sub-response into the response of the client ([`SubPipe`]).
+//! in consecutive sub-ranges, each from an invocation of its own. The
+//! front opens one sub-range ahead while the runtime pipes the current
+//! one into the client's response ([`SubPipe`]).
 //!
 //! # The sub-request
 //!
@@ -46,26 +46,25 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::pin::pin;
 use std::rc::Rc;
 
+use futures_util::future::{select, Either};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::metrics::{GetFailureStage as Stage, GetObservation};
+use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation};
 use crate::ports::Kek;
 use crate::types::{BucketId, GenerationId, KekBytes, RespBody, S3Request, S3Response, UnixMs};
 
-/// Origin-form target of a sub-request.
 pub const INTERNAL_TARGET: &str = "/_fanout";
-/// The header that carries the token. Its name has `token` in it: the
-/// platform's request logs leave out the value of such a header.
+/// Its name has `token` in it: the platform's request logs leave out the
+/// value of such a header.
 pub const TOKEN_HEADER: &str = "x-velmora-fanout-token";
-/// How long a token is good for, from the moment the front mints it. It
-/// only has to cover the start of one sub-request; the front mints one
-/// per sub-request, just before it is sent.
+pub const NO_RETRY_HEADER: &str = "x-velmora-fanout-no-retry";
 pub const TOKEN_TTL_MS: i64 = 120_000;
 /// Smallest and largest `GET_FANOUT_BYTES`. The upper bound keeps one
 /// sub-range well inside the CPU budget of one invocation (300 s): a
@@ -73,28 +72,23 @@ pub const TOKEN_TTL_MS: i64 = 120_000;
 /// deployed Worker, one read from the cache 20 to 40 s.
 pub const MIN_FANOUT_BYTES: u64 = 1024 * 1024;
 pub const MAX_FANOUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Most sub-ranges one GET may have. With [`MAX_RETRIES`] and the
-/// catalogue round trips of the front it stays under the subrequest
-/// limit of an invocation (10,000). Calls through a service binding one
-/// after the other count against that limit and no other: one request
-/// to a deployed Worker made 9,000 of them.
+/// With [`MAX_RETRIES`] and the catalogue round trips of the front it
+/// stays under the subrequest limit of an invocation (10,000). One
+/// request to a deployed Worker made 9,000 calls through a service
+/// binding.
 pub const MAX_SUBRANGES: u64 = 8192;
-/// Most retries in one download, over all its sub-ranges.
 pub const MAX_RETRIES: u32 = 1024;
-const _: () = assert!(MAX_SUBRANGES + (MAX_RETRIES as u64) < 9_500);
+pub(crate) const FRONT_SUBREQUEST_BUDGET: u64 = 9_500;
+const _: () = assert!(MAX_SUBRANGES + (MAX_RETRIES as u64) < FRONT_SUBREQUEST_BUDGET);
 
-/// Attempts at one sub-request before the download is given up, and the
-/// pause before the second and the third.
 const ATTEMPTS: usize = 3;
 const RETRY_PAUSE_MS: [u32; ATTEMPTS - 1] = [500, 2_000];
-/// Most bytes of a refusal that are handed on to the client.
 pub const MAX_REFUSAL_BYTES: usize = 16 * 1024;
 
 const KEY_INFO: &[u8] = b"velmora/fanout/v1/mac-key";
 const MAC_DOMAIN: &[u8] = b"velmora/fanout/v1/grant";
 const VERSION: &str = "v1";
 
-/// `true` for the target of a sub-request, whatever else the request is.
 pub fn is_internal_target(raw_target: &str) -> bool {
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
     path == INTERNAL_TARGET
@@ -105,41 +99,115 @@ pub fn is_internal_target(raw_target: &str) -> bool {
 /// `fetch`). A client cannot remove them. A request through the service
 /// binding has none.
 pub fn from_edge(req: &S3Request) -> bool {
-    req.headers.iter().any(|(name, _)| {
-        let name = name.to_ascii_lowercase();
-        name.starts_with("cf-")
-            || name.starts_with("x-forwarded-")
-            || name == "x-real-ip"
-            || name == "forwarded"
-            || name == "via"
-            || name == "true-client-ip"
+    req.headers
+        .iter()
+        .any(|(name, _)| edge_header(name).is_some())
+}
+
+const EDGE_HEADER_LABELS: &[(&str, &str)] = &[
+    ("cf-connecting-ip", "cf_connecting_ip"),
+    ("cf-connecting-ipv6", "cf_connecting_ipv6"),
+    ("cf-ew-via", "cf_ew_via"),
+    ("cf-ipcountry", "cf_ipcountry"),
+    ("cf-ray", "cf_ray"),
+    ("cf-visitor", "cf_visitor"),
+    ("cf-worker", "cf_worker"),
+    ("x-forwarded-for", "x_forwarded_for"),
+    ("x-forwarded-host", "x_forwarded_host"),
+    ("x-forwarded-port", "x_forwarded_port"),
+    ("x-forwarded-proto", "x_forwarded_proto"),
+    ("x-real-ip", "x_real_ip"),
+    ("forwarded", "forwarded"),
+    ("via", "via"),
+    ("true-client-ip", "true_client_ip"),
+];
+const _: () = assert!(EDGE_HEADER_LABELS.len() < u16::BITS as usize);
+
+fn edge_header(name: &str) -> Option<u16> {
+    let name = name.to_ascii_lowercase();
+    let refused = name.starts_with("cf-")
+        || name.starts_with("x-forwarded-")
+        || name == "x-real-ip"
+        || name == "forwarded"
+        || name == "via"
+        || name == "true-client-ip";
+    refused.then(|| {
+        1 << EDGE_HEADER_LABELS
+            .iter()
+            .position(|(header, _)| *header == name)
+            .unwrap_or(EDGE_HEADER_LABELS.len())
     })
 }
 
-/// What one sub-request may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeHeaders(u16);
+
+impl EdgeHeaders {
+    fn of(req: &S3Request) -> Option<Self> {
+        let bits = req
+            .headers
+            .iter()
+            .filter_map(|(name, _)| edge_header(name))
+            .fold(0, |bits, bit| bits | bit);
+        (bits != 0).then_some(Self(bits))
+    }
+
+    fn log_code(self) -> String {
+        EDGE_HEADER_LABELS
+            .iter()
+            .map(|(_, label)| *label)
+            .chain(core::iter::once("other"))
+            .enumerate()
+            .filter_map(|(i, label)| (self.0 & (1 << i) != 0).then_some(label))
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub bucket: BucketId,
     pub generation: GenerationId,
-    /// Plaintext offset within the generation.
     pub start: u64,
-    /// Plaintext bytes, at least one.
     pub len: u64,
     pub expires: UnixMs,
 }
 
-/// Why a token was refused. Never told to the caller: every refusal is
-/// the same `403`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
+    EdgeHeader(EdgeHeaders),
+    Method,
+    TokenCount,
     Malformed,
     UnknownKey,
     BadTag,
-    Expired,
+    Expired { seconds_past_expiry: i64 },
 }
 
-/// An id that can stand in a token: the separator and anything outside
-/// the unreserved set are refused.
+impl Refused {
+    pub(crate) fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::EdgeHeader(_) => ("EdgeHeader", "grant:EdgeHeader"),
+            Self::Method => ("Method", "grant:Method"),
+            Self::TokenCount => ("TokenCount", "grant:TokenCount"),
+            Self::Malformed => ("Malformed", "grant:Malformed"),
+            Self::UnknownKey => ("UnknownKey", "grant:UnknownKey"),
+            Self::BadTag => ("BadTag", "grant:BadTag"),
+            Self::Expired { .. } => ("Expired", "grant:Expired"),
+        }
+    }
+
+    pub(crate) fn log_code(self) -> String {
+        match self {
+            Self::EdgeHeader(headers) => headers.log_code(),
+            Self::Expired {
+                seconds_past_expiry,
+            } => seconds_past_expiry.to_string(),
+            _ => "-".to_string(),
+        }
+    }
+}
+
 fn token_safe(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -197,7 +265,6 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// A canonical decimal: digits only, no sign, no leading zero.
 fn decimal<N: core::str::FromStr>(text: &str) -> Option<N> {
     let canonical = !text.is_empty()
         && text.bytes().all(|b| b.is_ascii_digit())
@@ -206,9 +273,6 @@ fn decimal<N: core::str::FromStr>(text: &str) -> Option<N> {
 }
 
 impl Grant {
-    /// The token for this grant under the active KEK. `None` for a grant
-    /// that cannot be written as one (an id with a reserved character, an
-    /// empty range).
     pub fn seal<K: Kek>(&self, kek: &K) -> Option<String> {
         if !token_safe(self.bucket.as_str())
             || !token_safe(self.generation.as_str())
@@ -231,7 +295,6 @@ impl Grant {
         ))
     }
 
-    /// The grant of a token, if its tag verifies and it has not expired.
     pub fn open<K: Kek>(kek: &K, token: &str, now: UnixMs) -> Result<Grant, Refused> {
         let fields: Vec<&str> = token.split('.').collect();
         let [VERSION, version, expires, start, len, bucket, generation, tag] = fields[..] else {
@@ -261,20 +324,21 @@ impl Grant {
         if tag.len() != want.len() || !bool::from(want[..].ct_eq(&tag)) {
             return Err(Refused::BadTag);
         }
-        // Only a token that verified is told apart by its age.
         if now >= grant.expires {
-            return Err(Refused::Expired);
+            return Err(Refused::Expired {
+                seconds_past_expiry: (now.0 - grant.expires.0) / 1000,
+            });
         }
         Ok(grant)
     }
 }
 
-/// The grant a sub-request presents: the request must not come through
-/// the edge, must be a `GET` of [`INTERNAL_TARGET`] and must carry
-/// exactly one token, which must verify.
 pub fn admit<K: Kek>(kek: &K, req: &S3Request, now: UnixMs) -> Result<Grant, Refused> {
-    if from_edge(req) || req.method != crate::types::Method::Get {
-        return Err(Refused::Malformed);
+    if let Some(headers) = EdgeHeaders::of(req) {
+        return Err(Refused::EdgeHeader(headers));
+    }
+    if req.method != crate::types::Method::Get {
+        return Err(Refused::Method);
     }
     let mut tokens = req
         .headers
@@ -283,32 +347,23 @@ pub fn admit<K: Kek>(kek: &K, req: &S3Request, now: UnixMs) -> Result<Grant, Ref
         .map(|(_, value)| value.as_str());
     match (tokens.next(), tokens.next()) {
         (Some(token), None) => Grant::open(kek, token, now),
-        _ => Err(Refused::Malformed),
+        _ => Err(Refused::TokenCount),
     }
 }
 
-/// One sub-request, ready to send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubRequest {
-    /// Position in the download, from 0.
     pub index: u64,
-    /// Plaintext offset within the generation.
     pub start: u64,
-    /// The exact length of the body a `200` must have.
     pub len: u64,
-    /// The value of [`TOKEN_HEADER`].
     pub token: String,
 }
 
-/// The body of a GET that is served in sub-ranges: plaintext
-/// `[start, start + len)` of one generation, `chunk` bytes at a time.
 pub struct Fanout {
     start: u64,
     len: u64,
     chunk: u64,
-    /// Mints the token for `(start, len)`; `None` if it cannot.
     mint: Rc<dyn Fn(u64, u64) -> Option<String>>,
-    /// Retries left to this download ([`MAX_RETRIES`]).
     retries: Cell<u32>,
 }
 
@@ -322,56 +377,47 @@ impl fmt::Debug for Fanout {
     }
 }
 
-/// Why a download in sub-ranges stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanoutError {
-    /// No token could be minted.
     Mint,
-    /// The sub-request could not be sent or its answer not read.
     Transport,
-    /// Answered with this status, not `200`.
     Status(u16),
-    /// A `200` whose declared length is not the one asked for.
     Length,
-    /// The body broke while it was piped, or the client went away.
     Pipe,
 }
 
-/// The answer to one sub-request, body unread.
+impl FanoutError {
+    pub fn fault(self) -> Fault {
+        match self {
+            FanoutError::Mint => Fault::named("Mint"),
+            FanoutError::Transport => Fault::named("Transport"),
+            FanoutError::Status(status) => Fault::upstream("Status", status),
+            FanoutError::Length => Fault::named("Length"),
+            FanoutError::Pipe => Fault::named("Pipe"),
+        }
+    }
+}
+
 pub struct SubResponse<B> {
     pub status: u16,
-    /// `Content-Length`, if declared.
+    pub no_retry: bool,
     pub length: Option<u64>,
     pub body: B,
 }
 
-/// How the front sends sub-requests and moves their bodies. The Worker
-/// implements it over its service binding and the client's response
-/// stream; the bytes never pass through this crate.
 #[allow(async_fn_in_trait)]
 pub trait SubPipe {
     type Body;
-    /// Sends one sub-request and returns its answer with the body unread.
     async fn open(&self, sub: &SubRequest) -> Result<SubResponse<Self::Body>, FanoutError>;
-    /// Moves the whole body into the client's stream and leaves the
-    /// stream open. An error if the body ends early or fails.
     async fn pipe(&self, body: Self::Body) -> Result<(), FanoutError>;
-    /// At most `cap` bytes of a refusal's body. Best effort.
     async fn refusal(&self, body: Self::Body, cap: usize) -> Vec<u8>;
-    /// Cancels a body that will not be read, so the invocation that
-    /// makes it stops now and gives back what it holds.
-    async fn discard(&self, body: Self::Body);
+    fn discard(&self, body: Self::Body);
     async fn sleep(&self, ms: u32);
-    /// Ends the client's stream as complete.
     async fn close(&self) -> Result<(), FanoutError>;
-    /// Ends the client's stream as failed.
     async fn abort(&self);
 }
 
 impl Fanout {
-    /// `None` unless the range is one that is served in sub-ranges: more
-    /// than one `chunk`, and no more sub-ranges than one invocation may
-    /// ask for.
     pub fn new(
         start: u64,
         len: u64,
@@ -391,7 +437,6 @@ impl Fanout {
         })
     }
 
-    /// Total plaintext bytes: the `Content-Length` of the response.
     pub fn len(&self) -> u64 {
         self.len
     }
@@ -400,13 +445,10 @@ impl Fanout {
         self.len == 0
     }
 
-    /// How many sub-ranges the body has.
     pub fn count(&self) -> u64 {
         self.len.div_ceil(self.chunk)
     }
 
-    /// Offset and length of sub-range `index`: consecutive, each `chunk`
-    /// long but the last, together exactly the range.
     pub fn span(&self, index: u64) -> Option<(u64, u64)> {
         let skip = index.checked_mul(self.chunk)?;
         if skip >= self.len {
@@ -415,7 +457,6 @@ impl Fanout {
         Some((self.start + skip, self.chunk.min(self.len - skip)))
     }
 
-    /// Sub-request `index` with a token minted now.
     pub fn request(&self, index: u64) -> Result<SubRequest, FanoutError> {
         let (start, len) = self.span(index).ok_or(FanoutError::Mint)?;
         let token = (self.mint)(start, len).ok_or(FanoutError::Mint)?;
@@ -427,12 +468,6 @@ impl Fanout {
         })
     }
 
-    /// Opens sub-range `index`: a `200` of exactly its length, body
-    /// unread. A `503` is tried again after a pause, with a fresh token:
-    /// nothing of this sub-range has been sent. Any other answer is
-    /// final. The first sub-range is not tried again: the client has no
-    /// status line yet and is better served by the `503` now, as a GET
-    /// in one invocation gives it, than by a longer wait.
     async fn open<P: SubPipe>(
         &self,
         pipe: &P,
@@ -445,12 +480,16 @@ impl Fanout {
             match resp.status {
                 200 if resp.length == Some(sub.len) => return Ok(resp.body),
                 200 => {
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     return Err((FanoutError::Length, None));
                 }
-                503 if index > 0 && attempt < RETRY_PAUSE_MS.len() && self.retries.get() > 0 => {
+                503 if !resp.no_retry
+                    && index > 0
+                    && attempt < RETRY_PAUSE_MS.len()
+                    && self.retries.get() > 0 =>
+                {
                     self.retries.set(self.retries.get() - 1);
-                    pipe.discard(resp.body).await;
+                    pipe.discard(resp.body);
                     pipe.sleep(RETRY_PAUSE_MS[attempt]).await;
                     attempt += 1;
                 }
@@ -459,10 +498,6 @@ impl Fanout {
         }
     }
 
-    /// Opens the first sub-range, before the response of the client has a
-    /// status line. A `503` is handed on as it is (it is the
-    /// answer a GET in one invocation would have given); every other
-    /// failure is `fallback`, the caller's `500`.
     pub async fn open_first<P: SubPipe>(
         &self,
         pipe: &P,
@@ -472,7 +507,6 @@ impl Fanout {
             .await
     }
 
-    /// As `open_first`, with redacted diagnostics for the request datapoint.
     pub async fn open_first_observed<P: SubPipe>(
         &self,
         pipe: &P,
@@ -482,7 +516,7 @@ impl Fanout {
         match self.open(pipe, 0).await {
             Ok(body) => Ok(body),
             Err((FanoutError::Status(503), Some(body))) => {
-                observed.mark_stage(Stage::SubrangeStatus);
+                observed.mark_fault(Stage::SubrangeStatus, Fault::upstream("Status", 503));
                 let bytes = pipe.refusal(body, MAX_REFUSAL_BYTES).await;
                 let mut resp = S3Response {
                     status: 503,
@@ -494,37 +528,53 @@ impl Fanout {
             }
             Err((cause, body)) => {
                 if let Some(body) = body {
-                    pipe.discard(body).await;
+                    pipe.discard(body);
                 }
-                observed.mark_stage(match cause {
+                let stage = match cause {
                     FanoutError::Mint | FanoutError::Status(403) => Stage::Grant,
                     FanoutError::Transport => Stage::SubrangeTransport,
                     FanoutError::Length => Stage::SubrangeLength,
                     FanoutError::Status(_) => Stage::SubrangeStatus,
                     FanoutError::Pipe => Stage::Other,
-                });
+                };
+                observed.mark_fault(stage, cause.fault());
                 Err(fallback())
             }
         }
     }
 
-    /// Pipes `first` and then every further sub-range, in order, into the
-    /// client's stream, and closes it. On the first failure the stream is
-    /// aborted and nothing more is asked for.
     pub async fn pump<P: SubPipe>(&self, pipe: &P, first: P::Body) -> Result<(), FanoutError> {
         let run = async {
-            pipe.pipe(first).await?;
+            let mut current = first;
             for index in 1..self.count() {
-                match self.open(pipe, index).await {
-                    Ok(body) => pipe.pipe(body).await?,
+                let send = pin!(pipe.pipe(current));
+                let open = pin!(self.open(pipe, index));
+                let next = match select(send, open).await {
+                    Either::Left((sent, open)) => {
+                        sent?;
+                        open.await
+                    }
+                    Either::Right((next, send)) => {
+                        if let Err(error) = send.await {
+                            if let Ok(body) | Err((_, Some(body))) = next {
+                                pipe.discard(body);
+                            }
+                            return Err(error);
+                        }
+                        next
+                    }
+                };
+                current = match next {
+                    Ok(body) => body,
                     Err((e, body)) => {
                         if let Some(body) = body {
-                            pipe.discard(body).await;
+                            pipe.discard(body);
                         }
                         return Err(e);
                     }
-                }
+                };
             }
+            pipe.pipe(current).await?;
             pipe.close().await
         };
         let done = run.await;

@@ -1,11 +1,6 @@
-//! Ports: the traits every runtime adapter implements (frozen with the
-//! contract, DESIGN §B.1).
-//!
 //! These are native `async fn`s in traits with no `Send` bound, because the
-//! workers-rs futures are `!Send`. Code is generic over the ports, never
-//! `dyn`. Native tests drive them on a current-thread runtime.
+//! workers-rs futures are `!Send`.
 
-// No `Send` bound is intended (see module docs).
 #![allow(async_fn_in_trait)]
 
 use futures_util::StreamExt;
@@ -16,27 +11,27 @@ use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, Backlog, Bucket, BucketId,
-    ByteSpan, CommitGeneration, CompleteUpload, CopyGeneration, DueRow, EvictCandidate, ExtentId,
-    ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow, HotStats,
-    IntentFence, IntentStats, Job, JobExtent, KekBytes, ListEntry, ListPage, ListQuery,
-    ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent, Perm, Precondition,
-    ProviderConfig, ProviderFault, ProviderLoad, Resend, SafetyState, SizeCommand, UnixMs,
-    UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState, VerificationRow,
-    VerifyEscalation, WriteId,
+    ByteSpan, CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow,
+    EvictCandidate, EvictCheck, ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep,
+    GenerationId, GenerationRow, HotStats, IntentFence, IntentStats, Job, JobExtent, KekBytes,
+    ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent,
+    Perm, Precondition, ProviderConfig, ProviderFault, ProviderLoad, Resend, SafetyState,
+    SizeCommand, UnixMs, UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState,
+    VerificationRow, VerifyEscalation, WriteId,
 };
 use crate::types::{
-    BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, UsageCounters, UsageRecount,
-    UsageSnapshot,
+    BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
+    ScrubRun, ScrubState, UsageCounters, UsageRecount, UsageSnapshot,
+};
+use crate::types::{
+    ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
+    VersionStamp, VersioningStatus,
 };
 
-// ---------------------------------------------------------------------------
-// SQL
-// ---------------------------------------------------------------------------
-
-/// One bound statement parameter or result column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqlValue {
     Null,
@@ -45,11 +40,25 @@ pub enum SqlValue {
     Blob(Vec<u8>),
 }
 
-/// One result row, columns in statement order.
 pub type Row = Vec<SqlValue>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+impl Dialect {
+    pub const fn pick(self, sqlite: &'static str, pg: &'static str) -> &'static str {
+        match self {
+            Self::Sqlite => sqlite,
+            Self::Postgres => pg,
+        }
+    }
+}
+
 /// The catalogue database: D1 (`workers/s3-bridge/src/d1.rs`), rusqlite
-/// (`testkit`), later Hyperdrive.
+/// (`testkit`), or Postgres.
 ///
 /// `batch` is all-or-nothing. A `tx_guard` CHECK failure is
 /// `Err(BridgeError::GuardFailed)` (DESIGN §A.11); any other failing
@@ -61,7 +70,11 @@ pub type Row = Vec<SqlValue>;
 /// rows are discarded; a `SELECT` changes 0 rows).
 pub trait Sql {
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>>;
-    /// Returns the number of rows changed.
+    /// Run a bounded series of autocommit reads. An adapter may reuse a
+    /// connection for the duration of this future without sharing snapshots.
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        work.await
+    }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64>;
     /// Atomic. Returns rows changed per statement.
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>>;
@@ -77,11 +90,29 @@ pub trait Sql {
     async fn query_after_refusal(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
         self.query(sql, params).await
     }
-    /// What one statement may carry on this database. An adapter for a
-    /// database with other limits says so here; catalogue code never
-    /// writes such a figure down itself.
     fn limits(&self) -> SqlLimits {
         SqlLimits::D1
+    }
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+    fn supports_bucket_cors(&self) -> bool {
+        true
+    }
+    /// Whether the schema has the management plane's key table
+    /// (`mgmt_keys`, PostgreSQL stage 0012). False for the legacy D1
+    /// backend, whose schema is frozen: a key delete there marks nothing.
+    fn supports_mgmt_keys(&self) -> bool {
+        true
+    }
+    fn supports_multipart_sha256(&self) -> bool {
+        true
+    }
+    fn supports_bucket_versioning(&self) -> bool {
+        true
+    }
+    fn is_frozen(&self) -> bool {
+        false
     }
 }
 
@@ -90,7 +121,6 @@ pub trait Sql {
 // [`SqlLimits`]. They are
 // D1's. The statements themselves are plain SQLite and run unchanged on
 // any SQLite behind the port.
-
 /// D1's bound-parameter limit per statement.
 pub const MAX_SQL_PARAMS: usize = 100;
 
@@ -103,17 +133,10 @@ pub const MAX_SQL_VALUE_BYTES: usize = 2_000_000;
 /// `-MAX_SQL_INT..=MAX_SQL_INT` is an error, before the statement runs.
 pub const MAX_SQL_INT: i64 = (1 << 53) - 1;
 
-/// How much a set-based statement may carry: one that takes its rows from
-/// a single JSON parameter (the publish of a generation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlLimits {
-    /// Largest bound value such a statement is built with, in bytes.
     pub value_bytes: usize,
-    /// Most rows one such value describes.
     pub set_rows: usize,
-    /// Most bytes of stored values (the packed plans of extents) one
-    /// query is asked to return. A row count does not bound them: a plan
-    /// grows with the articles of its extent.
     pub result_bytes: usize,
 }
 
@@ -132,7 +155,6 @@ impl SqlLimits {
     };
 }
 
-// A value the publish builds is one D1 takes.
 const _: () = assert!(SqlLimits::D1.value_bytes < MAX_SQL_VALUE_BYTES);
 
 /// Whether a database error message is the `tx_guard` CHECK firing
@@ -143,11 +165,6 @@ pub fn is_tx_guard_violation(message: &str) -> bool {
     message.contains("CHECK constraint failed") && message.contains("ok = 1")
 }
 
-// ---------------------------------------------------------------------------
-// Blobs
-// ---------------------------------------------------------------------------
-
-/// Custom metadata stored with every ciphertext blob.
 #[derive(Clone, Copy, Debug)]
 pub struct BlobMeta<'a> {
     pub bucket: &'a BucketId,
@@ -155,36 +172,41 @@ pub struct BlobMeta<'a> {
     pub cipher_sha256: &'a [u8; 32],
 }
 
-/// Custom metadata of a blob whose bytes are not known when its put
-/// begins ([`BlobStore::put_stream`]): what [`BlobMeta`] names, without
-/// the digest.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamMeta<'a> {
     pub bucket: &'a BucketId,
     pub extent: &'a ExtentId,
 }
 
-/// What the store holds after [`BlobStore::put_stream`], as the store
-/// itself reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobIdentity {
+    pub size: u64,
+    /// The SHA-256 the store itself checked the body against when it was
+    /// stored ([`BlobStore::put`] gives the store the digest to check).
+    /// `None` when the store did not check one (a streamed put).
+    pub sha256: Option<[u8; 32]>,
+}
+
+impl BlobIdentity {
+    pub fn is(&self, size: u64, sha256: &[u8; 32]) -> bool {
+        self.size == size && self.sha256.as_ref() == Some(sha256)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PutReceipt {
     pub size: u64,
-    /// MD5 of the stored bytes.
     pub md5: [u8; 16],
 }
 
-/// A streamed body that did not give exactly the bytes it declared.
 fn stream_length() -> BridgeError {
     BridgeError::Blob("stream length differs from the declared one".into())
 }
 
-/// One key of a listing with what identifies its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobEntry {
     pub key: String,
     pub size: u64,
-    /// MD5 of the bytes in lowercase hex, as the store reports it for an
-    /// object written by one put.
     pub md5: String,
 }
 
@@ -225,9 +247,22 @@ pub async fn put_stream_whole<B: BlobStore + ?Sized>(
     Ok(stored)
 }
 
-/// R2 `SAFETY`/`CACHE` now; any S3-compatible store later.
+pub enum ReadAheadBlob {
+    Missing,
+    Skipped,
+    Body(Vec<u8>),
+}
+
 pub trait BlobStore {
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()>;
+    /// Stores `bytes` under `key` only if no blob is there, in one step
+    /// of the store: `true` = stored, `false` = a blob was there and is
+    /// left as it was. Of concurrent calls for one key at most one
+    /// stores. This default refuses, so a store that cannot do it is
+    /// never taken for one that did.
+    async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
+        Err(BridgeError::NotImplemented("create-only put"))
+    }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
     ///
@@ -255,10 +290,25 @@ pub trait BlobStore {
     ) -> Result<PutReceipt> {
         put_stream_whole(self, key, len, body, meta).await
     }
-    /// `None` = absent. With a span, exactly that range.
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>>;
-    /// Object size, `None` = absent.
+    /// Speculative whole-object read. Call `reserve` with the size of
+    /// the same response before buffering its body and validate that size.
+    /// An adapter without that guarantee, or a refused reservation,
+    /// returns `Skipped`, not `Missing`.
+    async fn get_for_read_ahead(
+        &self,
+        _key: &str,
+        _reserve: impl FnOnce(u64) -> bool,
+    ) -> Result<ReadAheadBlob> {
+        Ok(ReadAheadBlob::Skipped)
+    }
     async fn head(&self, key: &str) -> Result<Option<u64>>;
+    async fn head_identity(&self, key: &str) -> Result<Option<BlobIdentity>> {
+        Ok(self
+            .head(key)
+            .await?
+            .map(|size| BlobIdentity { size, sha256: None }))
+    }
     /// Idempotent. Refuses a recovery record (any key under `m/`, which
     /// includes the tenant keys under `m/tk/`) and a rollback stamp (any
     /// key under `rs/`) with [`crate::recovery::ERR_RECORD_DELETE`]
@@ -269,17 +319,12 @@ pub trait BlobStore {
     /// publish. The only delete of a key under `m/`; the argument exists
     /// only for a record this request wrote and did not publish.
     async fn delete_record(&self, refused: &Unpublished) -> Result<()>;
-    /// Up to `limit` keys that start with `prefix` and sort after
-    /// `start_after`, in key order. Fewer than `limit` = no more keys.
     async fn list(&self, prefix: &str, start_after: &str, limit: u32) -> Result<Vec<String>>;
     /// Keys as [`BlobStore::list`] gives them, with the size and MD5 of
     /// each. The end rule is not that of `list`: only an **empty** answer
     /// means no more keys. A short answer is not the end (a key removed
     /// since it was listed is left out); the caller goes on from the
     /// last key returned. A `limit` of 0 is read as 1.
-    ///
-    /// This default reads every blob; an adapter whose listing carries
-    /// size and MD5 overrides it.
     async fn list_entries(
         &self,
         prefix: &str,
@@ -288,8 +333,6 @@ pub trait BlobStore {
     ) -> Result<Vec<BlobEntry>> {
         let mut entries = Vec::new();
         let mut after = start_after.to_string();
-        // A key removed since it was listed is left out; an answer is
-        // empty only when the listing itself has ended.
         while entries.is_empty() {
             let keys = self.list(prefix, &after, limit.max(1)).await?;
             let Some(last) = keys.last().cloned() else {
@@ -310,27 +353,15 @@ pub trait BlobStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// NNTP
-// ---------------------------------------------------------------------------
-
-/// Result of one `BODY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyOutcome {
     Found,
-    /// `430`; the session stays usable.
     Missing,
 }
 
-/// Result of one size command ([`NntpSession::size`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeOutcome {
-    /// `430`; the session stays usable.
     Missing,
-    /// The provider has the article. `Some` = the size in bytes it
-    /// reported for it; `None` = it reported none (the command is not
-    /// supported, or the article has no such header), so nothing more
-    /// than a `STAT` is known.
     Present(Option<u64>),
     /// The provider has the article, and its answer carries a size that
     /// is not the provider's own count: a header written where the
@@ -345,17 +376,30 @@ pub enum SizeOutcome {
 /// Any `Err` from a session: drop it (no reuse, no quit) and reconnect.
 /// No batch or pipelined read exists.
 pub trait NntpSession {
-    /// `post_article`.
     async fn post(
         &mut self,
         message_id: &str,
         article: &[u8],
     ) -> Result<velmora::nntp::PostOutcome>;
-    /// `false` = 430.
+    async fn post_observed(
+        &mut self,
+        message_id: &str,
+        article: &[u8],
+        written: impl FnOnce(),
+    ) -> Result<velmora::nntp::PostOutcome> {
+        let outcome = self.post(message_id, article).await?;
+        if outcome == velmora::nntp::PostOutcome::Posted {
+            written();
+        }
+        Ok(outcome)
+    }
     async fn stat(&mut self, message_id: &str) -> Result<bool>;
-    /// Asks whether the article is there and for the size the provider
-    /// reports for it, with `how`. A session that has no such command
-    /// asks with `STAT`: present, size unknown.
+    async fn head_exists(&mut self, _message_id: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
+    async fn body_exists(&mut self, _message_id: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
     async fn size(&mut self, message_id: &str, how: SizeCommand) -> Result<SizeOutcome> {
         let _ = how;
         Ok(match self.stat(message_id).await? {
@@ -386,18 +430,10 @@ pub trait NntpSession {
         }
         Ok(out)
     }
-    /// One `body_to`; appends to `out`.
     async fn body(&mut self, message_id: &str, out: &mut Vec<u8>) -> Result<BodyOutcome>;
     async fn quit(self);
 }
 
-/// Most articles in one [`NntpSession::ask_many`]: the articles of a
-/// whole extent of the largest size, so its check is one call per
-/// provider. A size command writes all of them ahead of their replies;
-/// `STAT` writes them in the client's groups (16 at a time), so a full
-/// call of `STAT` is two round trips. The commands of that many are a
-/// few kilobytes, the answers (a header block each at most) well under
-/// a megabyte.
 pub const ASK_MANY: usize = 32;
 
 /// The longest one `connect`, `post`, `stat`, `body` or `quit` may take, whatever its
@@ -426,22 +462,13 @@ pub trait NntpConnector {
     async fn connect(&self, provider: &ProviderConfig, permit: &Permit) -> Result<Self::Session>;
 }
 
-// ---------------------------------------------------------------------------
-// Queues, clock, keys
-// ---------------------------------------------------------------------------
-
 /// Longest queue delivery delay Queues accepts (12 h).
 pub const MAX_QUEUE_DELAY_SECS: u32 = 43_200;
 
 pub trait JobSink {
-    /// `delay_secs` above [`MAX_QUEUE_DELAY_SECS`] is an error.
     async fn send(&self, job: &Job, delay_secs: u32) -> Result<()>;
     /// Dispatcher only; at most 100 jobs.
     async fn send_many(&self, jobs: &[Job]) -> Result<()>;
-    /// Dispatcher only: the oldest message that still waits in the
-    /// queues of each kind. Never an error: what is not known is
-    /// [`Oldest::Unknown`], which is also the answer of a sink that
-    /// cannot tell. It sends nothing.
     async fn backlog(&self) -> Backlog {
         Backlog::default()
     }
@@ -451,9 +478,7 @@ pub trait Clock {
     fn now(&self) -> UnixMs;
 }
 
-/// Key-encryption keys from Worker secrets.
 pub trait Kek {
-    /// `(VELMORA_KEK_ACTIVE, its key)`.
     fn active(&self) -> (u32, &KekBytes);
     fn version(&self, v: u32) -> Option<&KekBytes>;
 }
@@ -476,8 +501,6 @@ pub struct UploadTarget<'a> {
 /// lease it last renewed is still safe from a takeover.
 pub const LEASE_SECS: u32 = 600;
 
-/// How long an acquired or renewed provider permit of a background job
-/// holds its slot.
 pub const PERMIT_SECS: u32 = 120;
 
 /// The longest the renewal of a read's permit may take. The new expiry
@@ -509,10 +532,7 @@ pub struct Lease {
     pub generation: GenerationId,
     pub stage: OutboxStage,
     pub token: u64,
-    /// `outbox.attempts` after this claim (the claim counts as one), so
-    /// retry backoff is derived from it.
     pub attempts: u32,
-    /// `outbox.cursor` at claim time (verify/release: backbone index).
     pub cursor: u32,
     /// The time the claim was made with, read before its round trip:
     /// the row is held for [`LEASE_SECS`] from it, as after a renewal
@@ -544,30 +564,17 @@ pub struct Permit {
     pub provider: String,
     pub slot: u32,
     pub token: u64,
-    /// The class it was acquired for: how long it holds the slot, and
-    /// how long a call under it may take.
     pub class: PermitClass,
 }
 
-/// Who takes a slot. Background jobs leave `READ_RESERVE` slots for
-/// cold GETs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermitClass {
-    /// A queue job: post, verify, repost.
     Background,
-    /// Work done inside a request: a cold read, and a drill on a
-    /// provider without drill connections.
     Read,
-    /// A drill (`POST /_admin/drill`) on a provider with
-    /// [`ProviderConfig::drill_conns`]: a slot from that range, which is
-    /// apart from `max_conns`. It runs inside a request, with the
-    /// lifetime and the call bounds of [`PermitClass::Read`].
     Drill,
 }
 
 impl PermitClass {
-    /// How long a permit of this class holds its slot after an acquire
-    /// or a renewal.
     pub const fn permit_secs(self) -> u32 {
         match self {
             PermitClass::Background => PERMIT_SECS,
@@ -575,8 +582,6 @@ impl PermitClass {
         }
     }
 
-    /// The longest one `connect`, `post`, `stat` or `body` may take
-    /// under a permit of this class.
     pub const fn call_secs(self) -> u32 {
         match self {
             PermitClass::Background => NNTP_CALL_SECS,
@@ -596,7 +601,20 @@ impl PermitClass {
     }
 }
 
-/// Outcome of a guarded batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyRecord {
+    Stored,
+    Kept,
+    /// The lease no longer holds its row; nothing was written.
+    Fenced,
+}
+
+impl VerifyRecord {
+    pub fn held(self) -> bool {
+        self != VerifyRecord::Fenced
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Guard<T> {
     Applied(T),
@@ -604,16 +622,17 @@ pub enum Guard<T> {
     Lost,
 }
 
-/// Outcome of [`Catalog::put_grant_if_present`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantPut {
-    /// The grant is stored (inserted, or replaced by an equal or wider one).
     Applied,
     /// Nothing was written: the key has `rw` on the bucket and `ro` was
     /// asked for.
     Narrowing,
     /// Nothing was written: the key or the bucket does not exist.
     Lost,
+    /// Nothing was written: the bucket's `owner` is not the key's
+    /// `principal`. A grant never crosses owners.
+    CrossOwner,
 }
 
 /// Outcome of a publication batch. The batch takes the proof of the
@@ -628,17 +647,14 @@ pub enum PublishOutcome {
     /// outcome and the upload was then moved to its next revision: the
     /// batch had not applied, and its guard can never pass again.
     Fenced(Unpublished),
+    FencedOverloaded(Unpublished),
 }
 
 // Fenced methods return Ok(false) (or None) when the lease token no longer
 // matches: the caller stops and acks.
-
-/// The ids the catalogue holds on one key ([`Catalog::key_heads`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyHead {
-    /// The id of the live generation.
     pub live: Option<GenerationId>,
-    /// The floor of the key.
     pub floor: Option<GenerationId>,
     /// The floor stands for a generation record that may exist, was
     /// never published and is covered by no tombstone
@@ -646,16 +662,394 @@ pub struct KeyHead {
     pub unpublished: bool,
 }
 
-/// The catalogue, implemented once: `sql::SqlCatalog<S: Sql>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyOwnership {
+    pub principal: String,
+    pub grants: Vec<(BucketId, String, String)>,
+}
+
+/// The catalogue rows that authorize one signed request
+/// ([`Catalog::authority`]). No `Debug`: the key row holds a wrapped
+/// secret.
+#[derive(Default)]
+pub struct Authority {
+    pub key: Option<AccessKeyRow>,
+    pub bucket: Option<Bucket>,
+    pub perm: Option<Perm>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadWindow {
+    Nothing,
+    Span { start: u64, end: u64 },
+    Tail { len: u64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReadQuery<'a> {
+    pub key: &'a str,
+    pub window: ReadWindow,
+    pub max_len: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadExtent {
+    pub row: ExtentRow,
+    pub copies: Option<R2Copies>,
+    pub last_read_at: Option<UnixMs>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveRead {
+    pub generation: Option<GenerationRow>,
+    pub versioned: bool,
+    pub status: Option<VersioningStatus>,
+    pub extents: Vec<ReadExtent>,
+}
+
+/// [`Catalog::read_lookup`]. The live part is looked up only for an
+/// active key with a grant on the bucket (`None` otherwise), and an error
+/// reading it is kept apart: what is wrong with an object never changes
+/// the answer to a request that is refused. No `Debug`: the key row
+/// holds a wrapped secret.
+#[derive(Default)]
+pub struct ReadLookup {
+    pub authority: Authority,
+    pub live: Option<Result<LiveRead>>,
+}
+
+pub fn read_window(window: ReadWindow, size: u64, max_len: u64) -> Option<(u64, u64)> {
+    let (start, end) = match window {
+        ReadWindow::Nothing => return None,
+        ReadWindow::Span { start, end } => (start, end.min(size)),
+        ReadWindow::Tail { len } => (size.saturating_sub(len), size),
+    };
+    (start < end && end - start <= max_len).then_some((start, end))
+}
+
+pub async fn read_lookup_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    akid: &str,
+    bucket: &str,
+    q: &ReadQuery<'_>,
+) -> Result<ReadLookup> {
+    let authority = c.authority(akid, bucket).await?;
+    // An active key with a grant on a bucket of its own principal (the
+    // isolation rule): nothing of another owner's object is read.
+    let live = match (&authority.key, &authority.bucket) {
+        (Some(key), Some(b))
+            if key.status == crate::types::KeyStatus::Active
+                && authority.perm.is_some()
+                && b.owner == key.principal =>
+        {
+            Some(live_read_by_parts(c, &b.id, q).await)
+        }
+        _ => None,
+    };
+    Ok(ReadLookup { authority, live })
+}
+
+pub async fn pinned_read_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    bucket: &BucketId,
+    generation: &GenerationId,
+    start: u64,
+    end: u64,
+) -> Result<Option<(Bucket, GenerationRow, Vec<ReadExtent>)>> {
+    let Some((bucket, generation)) = c.generation_by_id(bucket, generation).await? else {
+        return Ok(None);
+    };
+    let extents = c.extents_to_serve(&generation.id, start, end).await?;
+    Ok(Some((bucket, generation, unstamped(extents))))
+}
+
+async fn live_read_by_parts<C: Catalog + ?Sized>(
+    c: &C,
+    bucket: &BucketId,
+    q: &ReadQuery<'_>,
+) -> Result<LiveRead> {
+    let head = c.object_head(bucket, q.key).await?;
+    let Some(generation) = head.current else {
+        return Ok(LiveRead {
+            status: head.status,
+            ..LiveRead::default()
+        });
+    };
+    // The extents are a guess at what the body needs: an error reading
+    // them is met again by the plan, after the conditions and the range
+    // were judged, never in their place.
+    let extents = match read_window(q.window, generation.size, q.max_len) {
+        Some((start, end)) => c
+            .extents_to_serve(&generation.id, start, end)
+            .await
+            .map(unstamped)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(LiveRead {
+        generation: Some(generation),
+        versioned: head.current_versioned,
+        status: head.status,
+        extents,
+    })
+}
+
+fn unstamped(extents: Vec<(ExtentRow, Option<R2Copies>)>) -> Vec<ReadExtent> {
+    extents
+        .into_iter()
+        .map(|(row, copies)| ReadExtent {
+            row,
+            copies,
+            last_read_at: None,
+        })
+        .collect()
+}
+
 pub trait Catalog {
-    // admin + auth
-    /// `Lost` = name taken.
+    async fn with_read_connection<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        work.await
+    }
+
+    fn multipart_sha256_enabled(&self) -> bool {
+        false
+    }
+
+    fn bucket_versioning_enabled(&self) -> bool {
+        false
+    }
+
+    fn bucket_versioning_puts(&self) -> bool {
+        false
+    }
+
+    async fn bucket_versioning(&self, _bucket: &BucketId) -> Result<Option<VersioningStatus>> {
+        Ok(None)
+    }
+
+    async fn set_bucket_versioning(
+        &self,
+        _bucket: &Bucket,
+        _status: VersioningStatus,
+        _now: UnixMs,
+    ) -> Result<Guard<()>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    async fn object_head(&self, bucket: &BucketId, key: &str) -> Result<ObjectHead> {
+        Ok(ObjectHead {
+            current: self.live_generation(bucket, key).await?,
+            ..ObjectHead::default()
+        })
+    }
+
+    async fn object_version(
+        &self,
+        bucket: &BucketId,
+        key: &str,
+        v: &VersionRef,
+    ) -> Result<Option<ObjectVersion>> {
+        Ok(match v {
+            VersionRef::Null => {
+                self.live_generation(bucket, key)
+                    .await?
+                    .map(|generation| ObjectVersion {
+                        generation,
+                        versioned: false,
+                        delete_marker: false,
+                    })
+            }
+            VersionRef::Id(_) => None,
+        })
+    }
+
+    async fn generation_stamp(
+        &self,
+        _bucket: &BucketId,
+        _generation: &GenerationId,
+    ) -> Result<VersionStamp> {
+        Ok(VersionStamp::Unversioned)
+    }
+
+    async fn put_delete_marker(
+        &self,
+        _bucket: &BucketId,
+        _key: &str,
+        _marker: &GenerationId,
+        _now: UnixMs,
+    ) -> Result<Guard<VersionStamp>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    async fn delete_version(
+        &self,
+        _bucket: &BucketId,
+        _key: &str,
+        _v: &VersionRef,
+        _now: UnixMs,
+    ) -> Result<Guard<VersionDeleted>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    async fn list_versions(
+        &self,
+        _bucket: &BucketId,
+        _q: &VersionQuery,
+    ) -> Result<Vec<ListedVersion>> {
+        Err(BridgeError::Invalid("bucket versioning is not supported"))
+    }
+
+    async fn commit_generation_stamped(
+        &self,
+        c: &CommitGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.commit_generation(c, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    async fn commit_sliced_stamped(
+        &self,
+        c: &CommitGeneration,
+        write: &WriteId,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.commit_sliced(c, write, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    async fn copy_generation_stamped(
+        &self,
+        c: &CopyGeneration,
+        condition: Option<&Precondition>,
+        record: Recorded,
+        source_version: bool,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        if source_version {
+            return Err(BridgeError::Invalid("bucket versioning is not supported"));
+        }
+        Ok((
+            self.copy_generation(c, condition, record).await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    async fn complete_upload_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUpload,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.complete_upload(t, revision, digest, c, condition, record)
+                .await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    async fn complete_upload_parts_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Ok((
+            self.complete_upload_parts(t, revision, digest, c, condition, record)
+                .await?,
+            VersionStamp::Unversioned,
+        ))
+    }
+
+    /// This catalogue is frozen. Check before starting operations whose
+    /// side effects must not outlive a refused catalogue mutation.
+    fn is_frozen(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_create(
+        &self,
+        recorded: &crate::tenancy::TenantRecorded,
+    ) -> Result<Option<crate::types::TenantCreate>>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_get(&self, id: &str) -> Result<Option<crate::types::Tenant>>;
+    /// Smoke rows are only visible to the authenticated management gate.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn smoke_tenant_get(&self, _id: &str) -> Result<Option<crate::types::Tenant>> {
+        Ok(None)
+    }
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenant_by_external_ref(
+        &self,
+        external_ref: &str,
+    ) -> Result<Option<crate::types::Tenant>>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn buckets_by_owner(
+        &self,
+        owner: &str,
+        after_name: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Bucket>>;
+    /// Whether the catalogue holds the disable row of the digest (the
+    /// lowercase hex SHA-256, never the token itself). Not the refusal
+    /// check: a restored catalogue can lack the row of a disable that
+    /// has a record. Refuse with [`crate::tenancy::management_token_disabled`].
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_row_exists(&self, sha256: &str) -> Result<bool>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_rows_present(&self, sha256s: &[String]) -> Result<Vec<String>>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn tenants_present(&self, ids: &[String]) -> Result<Vec<(String, String)>>;
+    /// Idempotently disable the digest its stored record names
+    /// ([`crate::tenancy::disable_management_token`]). A retry never
+    /// changes the first row. No call removes one.
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn mgmt_token_disable(&self, recorded: &crate::tenancy::DisableRecorded) -> Result<()>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_find(&self, scope: &crate::idem::Scope) -> Result<Option<crate::idem::IdemRow>>;
+    /// Applies `effect` under `once` in one batch, in this order: the
+    /// replay refusal (a replay of the recovery records under way fails the
+    /// batch on `tx_closed`, which is [`crate::idem::OnceOutcome::Closed`]),
+    /// the idempotency row, the guard that the row is this attempt's, then
+    /// the effect. See
+    /// [`crate::idem`]. It returns at the commit and sweeps nothing: after
+    /// answering, the caller runs [`Self::idem_sweep`] with
+    /// [`crate::idem::SWEEP_LIMIT`] off the answer's path (in the Worker,
+    /// in `waitUntil`).
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn create_once(
+        &self,
+        once: &crate::idem::Once,
+        effect: crate::idem::Effect,
+    ) -> Result<crate::idem::OnceOutcome>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn bucket_create_once(
+        &self,
+        once: &crate::idem::Once,
+        bucket: &Bucket,
+    ) -> Result<crate::idem::OnceOutcome>;
+    #[cfg(feature = "tenancy-catalogue")]
+    async fn idem_sweep(&self, limit: u32) -> Result<u64>;
+
     async fn create_bucket(&self, b: &Bucket) -> Result<Guard<()>>;
     async fn create_access_key(&self, k: &AccessKeyRow) -> Result<()>;
     async fn put_grant(&self, akid: &str, bucket: &BucketId, perm: Perm) -> Result<()>;
     /// Sets the key's permission on the bucket in one statement that
-    /// writes only while both the key row and the bucket row exist, and
-    /// never narrows a grant: an `rw` grant is not replaced by `ro`.
+    /// writes only while both the key row and the bucket row exist and
+    /// the bucket's `owner` is the key's `principal` (`CrossOwner`
+    /// otherwise), and never narrows a grant: an `rw` grant is not
+    /// replaced by `ro`.
     /// Revocation and bucket deletion each remove their row and its
     /// grants in one batch, so a grant stored through this is never left
     /// behind by either, whichever commits first.
@@ -666,6 +1060,27 @@ pub trait Catalog {
         perm: Perm,
     ) -> Result<GrantPut>;
     async fn bucket_by_name(&self, name: &str) -> Result<Option<Bucket>>;
+    fn bucket_cors_enabled(&self) -> bool {
+        false
+    }
+    async fn bucket_cors(&self, _id: &BucketId) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn cached_bucket_cors(
+        &self,
+        _name: &str,
+        _now: UnixMs,
+    ) -> Result<Option<std::rc::Rc<velmora_s3_proto::mutation::CorsConfiguration>>> {
+        Ok(None)
+    }
+    async fn set_bucket_cors(
+        &self,
+        _bucket: &Bucket,
+        _doc_and_rules: Option<(&str, usize)>,
+        _now: UnixMs,
+    ) -> Result<Guard<()>> {
+        Err(BridgeError::Sql("bucket CORS unavailable".into()))
+    }
     /// `true` while anything of the bucket is on record: a generation
     /// (live or not; none is ever removed), a key floor, an upload in any
     /// state, an extent. Such a bucket is never deleted.
@@ -686,28 +1101,142 @@ pub trait Catalog {
     /// floor is only taken away by the publication that leaves a
     /// generation row.
     async fn delete_bucket(&self, bucket: &Bucket) -> Result<Guard<()>>;
+    /// The buckets an active key holds a grant on whose `owner` is the
+    /// key's `principal` (ListBuckets). A grant across owners is not
+    /// listed: it gives no access.
     async fn buckets_for(&self, akid: &str) -> Result<Vec<Bucket>>;
     async fn access_key(&self, akid: &str) -> Result<Option<AccessKeyRow>>;
     async fn grant(&self, akid: &str, bucket: &BucketId) -> Result<Option<Perm>>;
-    /// `true` while the key has a row, whatever its status.
+    /// What [`Self::access_key`], [`Self::bucket_by_name`] and
+    /// [`Self::grant`] answer for one request: the active key; only with
+    /// it, the bucket named `bucket` (none for an empty name); only with
+    /// both, the key's permission on it.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn authority(&self, akid: &str, bucket: &str) -> Result<Authority> {
+        let key = self.access_key(akid).await?;
+        let bucket = match &key {
+            Some(_) if !bucket.is_empty() => self.bucket_by_name(bucket).await?,
+            _ => None,
+        };
+        let perm = match &bucket {
+            Some(b) => self.grant(akid, &b.id).await?,
+            None => None,
+        };
+        Ok(Authority { key, bucket, perm })
+    }
+    /// [`Self::authority`] for a request that writes, with
+    /// [`Self::restore_pending`]. The flag is read whatever the authority
+    /// says; the caller uses it only once the request is judged.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn write_authority(&self, akid: &str, bucket: &str) -> Result<(Authority, bool)> {
+        let authority = self.authority(akid, bucket).await?;
+        Ok((authority, self.restore_pending().await?))
+    }
+    /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
+    /// named `bucket`, with the key's live generation and the extents
+    /// ([`Self::extents_to_serve`]) of `q.window`, cut at the size of
+    /// that generation. The live part is read only for an active key with
+    /// a grant on the bucket.
+    ///
+    /// By default these are read in turn. A catalogue may read them with
+    /// one statement.
+    async fn read_lookup(&self, akid: &str, bucket: &str, q: &ReadQuery<'_>) -> Result<ReadLookup> {
+        read_lookup_by_parts(self, akid, bucket, q).await
+    }
+    async fn pinned_read(
+        &self,
+        bucket: &BucketId,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<(Bucket, GenerationRow, Vec<ReadExtent>)>> {
+        pinned_read_by_parts(self, bucket, generation, start, end).await
+    }
     async fn access_key_exists(&self, akid: &str) -> Result<bool>;
     /// Up to `limit` keys whose id sorts after `after`, in id order, each
     /// with its grants. Never the wrapped secret.
     async fn list_access_keys(&self, after: &str, limit: u32) -> Result<Vec<AccessKeySummary>>;
     /// Deletes the rows of these keys and their grants in one batch, so a
-    /// lookup finds either the key with all its grants or nothing.
+    /// lookup finds either the key with all its grants or nothing. In the
+    /// same batch, every key of a tenant is marked revoked at `now` in
+    /// `mgmt_keys` (its row, or a new one), under the tenant that owned it,
+    /// so the management plane answers it as revoked whichever path
+    /// deleted it.
     /// Returns how many key rows went; unknown ids are no error.
-    async fn delete_access_keys(&self, akids: &[String]) -> Result<u64>;
+    async fn delete_access_keys(&self, akids: &[String], now: crate::types::UnixMs) -> Result<u64>;
 
-    // objects
+    async fn access_key_owner(&self, akid: &str) -> Result<Option<KeyOwnership>>;
+    /// The catalogue's owner change sequence number (0 before the
+    /// first): a fence, not a commit marker. A commit sets it to its
+    /// record's; a withdrawal or the drop of an old mark raises it to
+    /// theirs without any commit. Whether one record committed is
+    /// [`Self::owner_change_logged`].
+    async fn owner_change_seq(&self) -> Result<i64>;
+    /// Applies a stored owner change in one guarded batch: every bucket
+    /// and key it names gets its owner as `owner` and `principal`, the
+    /// grants that would cross owners go, and its sequence number
+    /// becomes the catalogue's. `Lost` = nothing was written: a replay
+    /// is under way, a newer owner change was committed, a bucket or key
+    /// is gone, (without `drop_other_grants`) a key it names holds a
+    /// grant on a bucket of another owner, or the catalogue is below the
+    /// rollback stamp counter `stamp` the caller checked.
+    async fn assign_owner(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        stamp: Option<u64>,
+    ) -> Result<Guard<()>>;
+    /// Before a record is stored: marks it in the catalogue, at `now`,
+    /// so that the next call finds it whatever comes of this one. The
+    /// batch that commits it removes the mark.
+    async fn owner_change_register(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+    ) -> Result<()>;
+    /// Before a withdrawal, in one batch held to the rollback stamp
+    /// counter `stamp`: raises the catalogue's sequence number to the
+    /// change's, so that neither a transaction nor a replay can commit it
+    /// afterwards, and, unless its commit is logged, keeps (or makes)
+    /// its mark. Answers whether its commit is logged (it committed, and
+    /// is not withdrawn); `None` = refused, nothing written: a replay is
+    /// under way, or the catalogue is below `stamp`.
+    async fn owner_change_settle(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+        now: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<Option<bool>>;
+    async fn owner_change_logged(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool>;
+    async fn owner_change_voids(&self, after: &str, limit: u32) -> Result<Vec<(String, UnixMs)>>;
+    async fn owner_change_void_done(&self, name: &str) -> Result<()>;
+    /// The mark of a record that was never stored: the sequence number
+    /// is raised to the one in its name, so no record of that name can
+    /// commit, and the mark goes, in one batch held to `stamp`; nothing
+    /// while a replay is under way.
+    async fn owner_change_forget(&self, name: &str, stamp: Option<u64>) -> Result<()>;
+    /// The replay of an owner change record, in one guarded batch: the
+    /// writes of [`Self::assign_owner`] (every crossing grant of the keys
+    /// it names removed), the sequence number, the commit log and the
+    /// removal of its mark, only while the catalogue's sequence number
+    /// is below the change's. `false` = nothing was written: the
+    /// catalogue holds it already, or it was withdrawn.
+    async fn replay_owner_change(
+        &self,
+        change: &crate::reassign::OwnerChangeRecorded,
+    ) -> Result<bool>;
+
     async fn live_object(
         &self,
         bucket: &BucketId,
         key: &str,
     ) -> Result<Option<(GenerationRow, Vec<ExtentRow>)>>;
-    /// The live generation of the key without its extents: all a HEAD
-    /// needs, and what a GET plans from before it reads
-    /// [`Self::extents_in`] for the bytes it serves.
     async fn live_generation(&self, bucket: &BucketId, key: &str) -> Result<Option<GenerationRow>>;
     /// The generation with this id in this bucket, whatever its state,
     /// with the bucket row. A read that was planned against a generation
@@ -727,6 +1256,15 @@ pub trait Catalog {
         start: u64,
         end: u64,
     ) -> Result<Vec<ExtentRow>>;
+    async fn extents_to_serve(
+        &self,
+        generation: &GenerationId,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+        let placed = self.extents_in(generation, start, end).await?;
+        Ok(placed.into_iter().map(|extent| (extent, None)).collect())
+    }
     /// Single PUT; one batch (DESIGN §A.3 step 6). `Lost` = the key's
     /// live generation carries a newer id or its floor a higher one; nothing
     /// was written. The caller takes a newer id and tries again.
@@ -761,7 +1299,6 @@ pub trait Catalog {
         record: Recorded,
     ) -> Result<PublishOutcome>;
 
-    // write intents (the slices of a multi-extent write)
     /// Records the slices of `write` before the first of them is
     /// stored: one `open` row per extent id, in one batch. `Lost` = a
     /// replay is under way; nothing was written.
@@ -786,9 +1323,6 @@ pub trait Catalog {
     /// its `open` rows become `abandoned`, and the sweep takes them
     /// without waiting for the grace period.
     async fn abandon_intents(&self, write: &WriteId) -> Result<()>;
-    /// Writes the sweep has to look at, oldest first: `abandoned`, left
-    /// `sweeping` by a job that died, or `open` and created before
-    /// `open_before`.
     async fn due_intents(&self, open_before: UnixMs, limit: u32) -> Result<Vec<WriteId>>;
     /// Takes `write` for the sweep in one batch that fails while a
     /// replay is under way, the write has a generation or extent row,
@@ -814,9 +1348,7 @@ pub trait Catalog {
     /// A recovery record of the fenced write exists: its rows become
     /// `kept` and one anomaly is counted. Nothing is deleted.
     async fn keep_intents(&self, write: &WriteId) -> Result<()>;
-    /// The blobs of the fenced write are gone: its rows go.
     async fn drop_intents(&self, write: &WriteId) -> Result<()>;
-    /// Counts for `GET /_admin/status`.
     async fn intent_stats(&self, open_before: UnixMs) -> Result<IntentStats>;
     /// The newest id on `(bucket, key)`: its live generation or its
     /// floor. A publication or a tombstone must sort after it.
@@ -871,9 +1403,6 @@ pub trait Catalog {
         before: &GenerationId,
         now: UnixMs,
     ) -> Result<bool>;
-    /// [`Self::delete_object_before`] for a conditional DeleteObject:
-    /// the batch also retires the live generation only while it meets
-    /// `condition`.
     async fn delete_object_if(
         &self,
         bucket: &BucketId,
@@ -882,14 +1411,10 @@ pub trait Catalog {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool>;
-    /// What [`Self::live_object`] and the floor of each key say, for
-    /// every key of `keys` in its order, read in one statement: all keys
-    /// as of one moment.
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>>;
     /// [`Self::raise_floor`] for the tombstone of every `(key, id)`, in
     /// one batch: all floors are raised or, on an error, none.
     async fn raise_floors(&self, bucket: &BucketId, ids: &[(&str, &GenerationId)]) -> Result<()>;
-    /// [`Self::settle_floor`] for every `(key, id)`, in one batch.
     async fn settle_floors(&self, bucket: &BucketId, ids: &[(&str, &GenerationId)]) -> Result<()>;
     /// [`Self::delete_object_before`] for every `(key, id, now)` (each
     /// key once), in one batch: every key is deleted as that call
@@ -902,23 +1427,8 @@ pub trait Catalog {
         deletes: &[(&str, &GenerationId, UnixMs)],
     ) -> Result<bool>;
     async fn list(&self, bucket: &BucketId, q: &ListQuery) -> Result<ListPage>;
-    /// The rows a listing page has to see, in key order, at most
-    /// `q.max_keys` of them: the keys of the range `q` describes (as
-    /// [`Self::list`] reads `prefix`, `after` and `skip_prefix`), except
-    /// that after a key that holds `q.delimiter` past the prefix, the
-    /// other keys of its group (those that start with that key up to and
-    /// including the delimiter) may be left out. The caller folds: it
-    /// gets the first key of every group and never needs the rest. Fewer
-    /// than `q.max_keys` rows means the range is exhausted.
-    ///
-    /// One call reads one batch: `q.max_keys` above 1,001 (a full S3
-    /// page of 1,000 plus the one row that shows whether it is
-    /// truncated) is refused with `Invalid`. A caller that wants more
-    /// rows pages, as both listing versions do.
     async fn list_heads(&self, bucket: &BucketId, q: &ListQuery) -> Result<Vec<ListEntry>>;
-    /// Admin view.
     async fn object_status(&self, bucket: &BucketId, key: &str) -> Result<Option<ObjectStatus>>;
-    /// Compare-and-set; admin evict.
     async fn set_safety_state(
         &self,
         extent: &ExtentId,
@@ -926,15 +1436,13 @@ pub trait Catalog {
         to: SafetyState,
     ) -> Result<bool>;
 
-    // uploads: every call is bound to the authorized target
     async fn create_upload(&self, u: &UploadRow) -> Result<()>;
-    /// The row carries state, revision and the completion receipt.
     async fn upload(&self, t: &UploadTarget<'_>)
         -> Result<Option<(UploadRow, Vec<UploadPartRow>)>>;
-    /// The upload's state alone, without its parts: one key lookup.
-    async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>>;
-    /// The open uploads of the bucket in `(key, upload id)` order, at
-    /// most `q.limit`.
+    async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>>;
+    async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
+        Ok(self.upload_status(t).await?.map(|(state, _)| state))
+    }
     async fn list_uploads(&self, bucket: &BucketId, q: &UploadListQuery)
         -> Result<Vec<OpenUpload>>;
     async fn put_upload_part(
@@ -957,7 +1465,6 @@ pub trait Catalog {
         write: &WriteId,
         now: UnixMs,
     ) -> Result<Guard<()>>;
-    /// Publishes the staged part extents in place (see [`CompleteUpload`]).
     async fn complete_upload(
         &self,
         t: &UploadTarget<'_>,
@@ -967,15 +1474,26 @@ pub trait Catalog {
         condition: Option<&Precondition>,
         record: Recorded,
     ) -> Result<PublishOutcome>;
-    /// The extent rows of the upload's current parts, ordered by part
-    /// number and, within a part, in body order; at most `limit` of them.
+    async fn complete_upload_parts(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadParts,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<PublishOutcome>;
     async fn upload_extents(&self, t: &UploadTarget<'_>, limit: u32) -> Result<Vec<PartExtent>>;
-    /// How many extents the upload holds under part numbers other than
-    /// `except`. A count without a guard: Complete decides for real.
+    async fn upload_extents_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtent>>;
     async fn upload_extents_held(&self, upload: &UploadId, except: u16) -> Result<u64>;
     async fn abort_upload(&self, t: &UploadTarget<'_>, now: UnixMs) -> Result<Guard<()>>;
 
-    // outbox: claim returns the fencing token; everything after takes the Lease
     async fn claim(
         &self,
         extent: &ExtentId,
@@ -1005,10 +1523,8 @@ pub trait Catalog {
         next_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool>;
-    /// Releases the lease with `next_at`; stores `class` only.
     async fn fail(&self, l: &Lease, class: FailClass, next_at: UnixMs, now: UnixMs)
         -> Result<bool>;
-    /// Fenced resume point (verify/release: next backbone index).
     async fn set_cursor(&self, l: &Lease, cursor: u32, now: UnixMs) -> Result<bool>;
     /// No permit: frees the lease without consuming an attempt.
     async fn defer(&self, l: &Lease, next_at: UnixMs, now: UnixMs) -> Result<bool>;
@@ -1017,9 +1533,6 @@ pub trait Catalog {
     async fn defer_at(&self, l: &Lease, cursor: u32, next_at: UnixMs, now: UnixMs) -> Result<bool> {
         Ok(self.set_cursor(l, cursor, now).await? && self.defer(l, next_at, now).await?)
     }
-    /// Extent + bucket + generation state: `live` while any live
-    /// generation references the extent, else the state of the generation
-    /// it was written for.
     async fn job_extent(
         &self,
         extent: &ExtentId,
@@ -1052,8 +1565,6 @@ pub trait Catalog {
     /// The data articles only: the parity articles of a plan are in its
     /// addendum ([`StoredPlan::parity_plan`]).
     async fn articles(&self, extent: &ExtentId) -> Result<Vec<ArticleRow>>;
-    /// [`Catalog::articles`], with the packed form when the plan is
-    /// stored packed, and the parity addendum beside it as it is stored.
     async fn stored_plan(&self, extent: &ExtentId) -> Result<StoredPlan> {
         Ok(StoredPlan {
             rows: self.articles(extent).await?,
@@ -1095,8 +1606,10 @@ pub trait Catalog {
         permits: &[Permit],
         now: UnixMs,
     ) -> Result<(bool, Vec<bool>)>;
-    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<bool>;
-    /// Latest row per backbone for the current `plan_rev`, with `counts`.
+    /// Appends a verification result under the claim of `l`
+    /// (`verifications.lease_token`): only the claim that recorded a
+    /// pass can count it as presence for a release.
+    async fn record_verification(&self, l: &Lease, v: &VerificationRow) -> Result<VerifyRecord>;
     async fn backbone_status(&self, extent: &ExtentId) -> Result<Vec<BackboneStatus>>;
     /// The last full read per backbone: its latest `body` row for the
     /// current `plan_rev`, pass or failure. `counts` is true where it is
@@ -1141,6 +1654,27 @@ pub trait Catalog {
         now: UnixMs,
         need_full: bool,
     ) -> Result<Guard<()>>;
+    /// The whole release in one step, for the verify job that releases
+    /// what it has just checked (`RELEASE_AT_VERIFY`). `l` is the lease
+    /// of that verify job. The guard is that of
+    /// [`Catalog::begin_release`] (`light` = `None`) or of
+    /// [`Catalog::begin_release_light`] (`light` = `Some(need_full)`),
+    /// word for word: "under this claim" is the claim `l` is of, so a
+    /// pass from an earlier job counts for nothing. Where it holds, the
+    /// copy goes from `held` to `released` and the row from `verify` to
+    /// `done` in the same batch, as [`Catalog::finish_release`] leaves
+    /// them. Nothing is left `releasing` in between: a job that dies
+    /// has released or has not. Only a copy that is `held` is taken: one
+    /// found `releasing` is refused, and is for a release job to finish.
+    async fn release_at_verify(
+        &self,
+        l: &Lease,
+        required: u32,
+        counting: &[String],
+        evidence_json: &str,
+        now: UnixMs,
+        light: Option<bool>,
+    ) -> Result<Guard<()>>;
     /// Notes that a full read of a sampled extent failed on `backbone`:
     /// until `until` every extent is read in full there. An earlier end
     /// never replaces a later one. An extent raises a backbone once for
@@ -1148,8 +1682,6 @@ pub trait Catalog {
     /// both or neither, and a second call for the same three changes
     /// nothing.
     async fn escalate_verify(&self, e: &VerifyEscalation, plan_rev: u32) -> Result<()>;
-    /// Whether `extent` has raised `backbone` for `plan_rev`
-    /// ([`Catalog::escalate_verify`]).
     async fn verify_raised(&self, extent: &ExtentId, backbone: &str, plan_rev: u32)
         -> Result<bool>;
     /// The escalations that have not ended at `at`
@@ -1194,15 +1726,14 @@ pub trait Catalog {
     /// as it is. The next dispatcher run sends a row without a mark.
     async fn unmark_sent(&self, jobs: &[Job], mark: UnixMs) -> Result<u64>;
     async fn bury_exhausted(&self, max_attempts: u32, now: UnixMs) -> Result<u64>;
-    /// Stamps `meta.last_dispatch_at` (the dispatcher, once per run).
     async fn record_dispatch(&self, now: UnixMs) -> Result<()>;
-    /// Counts per stage, dead count, last dispatch time.
     async fn outbox_stats(&self) -> Result<OutboxStats>;
-    /// Dev self-test: a batch of `[marker write, failing tx_guard]`.
-    /// `true` = the batch failed with `GuardFailed` and the marker is absent.
     async fn guard_selftest(&self) -> Result<bool>;
 
-    // gc
+    /// After scrub writes a safety copy but cannot re-pin it, queues a new
+    /// delete only for a published extent in a disposable bucket with no
+    /// live generation or open upload referencing it.
+    async fn gc_enqueue_scrub_safety(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
     async fn gc_due(&self, now: UnixMs, limit: u32, disposable_only: bool) -> Result<Vec<GcRow>>;
     /// Re-checks that no live generation and no open upload references
     /// the extent; applies catalogue-only actions.
@@ -1210,14 +1741,53 @@ pub trait Catalog {
     /// After the blob delete that `GcStep::DeleteBlob` asked for.
     async fn gc_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
-    // orphaned upload parts (`GC_ORPHANS`)
-    /// False while the scan for orphaned parts rests after a full pass:
-    /// the dispatcher sends no job for it.
+    async fn gc_full_window(
+        &self,
+        _after: crate::gc_full::Position,
+        _cutoff: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        Err(BridgeError::NotImplemented("full GC window"))
+    }
+    async fn gc_full_references(
+        &self,
+        _extent: &ExtentId,
+    ) -> Result<Option<crate::gc_full::ExtentEvidence>> {
+        Err(BridgeError::NotImplemented("full GC references"))
+    }
+    async fn gc_full_replay_blocks(&self, _cutoff: UnixMs) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC replay guard"))
+    }
+    async fn gc_full_unpublished(&self) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC unpublished check"))
+    }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC versioning check"))
+    }
+    async fn gc_full_cursor(&self) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("full GC cursor"))
+    }
+    async fn gc_full_save_cursor(&self, _previous: Option<&str>, _next: &str) -> Result<bool> {
+        Err(BridgeError::NotImplemented("full GC cursor save"))
+    }
+    async fn gc_full_claim(
+        &self,
+        _claims: &[crate::gc_full::Claim],
+        _cutoff: UnixMs,
+        _stamp: Option<u64>,
+    ) -> Result<()> {
+        Err(BridgeError::NotImplemented("full GC claim"))
+    }
+
     async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool>;
-    /// Reads the next `scan` open `gc` rows due at or before `cutoff`
-    /// and moves the scan past them. Returns the `delete_safety` rows
-    /// among them whose extent is an orphaned upload part, at most
-    /// `limit` (the scan then stops at the last one returned).
+    /// Of `ids`, the extents that are parts which left their upload and
+    /// that nothing can need again: an open `delete_safety` row names
+    /// each, it was never adopted by an object or a copy, no open upload
+    /// lists it, and no write whose outcome is not known can name it (the
+    /// key of its upload, or every upload key of its bucket when its
+    /// upload is no longer known, carries no mark). Their pinned copies
+    /// are the ones `GC_ORPHANS` takes.
+    async fn dropped_parts(&self, ids: &[ExtentId]) -> Result<Vec<ExtentId>>;
     async fn gc_orphans(
         &self,
         now: UnixMs,
@@ -1245,7 +1815,6 @@ pub trait Catalog {
     async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
     // recovery replay (DESIGN §A.8); every call is idempotent
-    /// Where a manifest's generation stands in this catalogue.
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe>;
     /// Makes the bucket, the extents (new ones staged, without a
     /// generation) and their article plans exist, and records a pinned
@@ -1261,8 +1830,6 @@ pub trait Catalog {
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>>;
-    /// Extents whose row says the pinned copy is held, in id order after
-    /// `after`.
     async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>>;
     /// A replay starts: writes are refused until [`Self::restore_finish`].
     /// `Ok` = the mark of this replay: later than that of every replay
@@ -1298,7 +1865,6 @@ pub trait Catalog {
     /// has not ended, or a rollback of the catalogue was found and no
     /// replay has ended since.
     async fn restore_pending(&self) -> Result<bool>;
-    /// Whether an operator's batched catalogue import has not completed.
     async fn restore_import_incomplete(&self) -> Result<bool>;
     /// The rollback stamp row ([`crate::stamp`]). `catalogue` is the id
     /// this Worker keys the stamp objects by; the row keeps the id it
@@ -1357,7 +1923,6 @@ pub trait Catalog {
         placements: &[ExtentPlacement],
     ) -> Result<Option<GenerationId>>;
 
-    // provider permits
     async fn seed_permits(&self, providers: &[ProviderConfig]) -> Result<()>;
     async fn acquire_permit(
         &self,
@@ -1373,32 +1938,17 @@ pub trait Catalog {
     /// The slot itself frees when its permit expires, or sooner.
     fn forget_permit(&self, _p: &Permit) {}
 
-    // provider pool
-    /// Held slots, slots ever handed out and health, per provider that
-    /// has a permit or a health row.
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>>;
-    /// [`Self::provider_load`] for the operator's status: what is held
-    /// at this moment, where `provider_load` may go by what its caller
-    /// last heard.
     async fn provider_status(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
         self.provider_load(now).await
     }
-    /// One failed session, and why. Repeated failures start a cooldown; a
-    /// failure reported while the provider is cooling changes nothing.
     async fn provider_failed(
         &self,
         provider: &str,
         fault: ProviderFault,
         now: UnixMs,
     ) -> Result<()>;
-    /// One good session: clears failures and the cooldown history, unless
-    /// the provider is cooling now.
     async fn provider_recovered(&self, provider: &str, now: UnixMs) -> Result<()>;
-    /// The providers due for a probe session ([`crate::probe`]): a
-    /// strike or a cooldown on record, not cooling at `now`, and neither
-    /// a strike nor the end of a cooldown after `quiet_since`; when the
-    /// last strike was a refused login, no strike after
-    /// `login_quiet_since`.
     async fn providers_to_probe(
         &self,
         now: UnixMs,
@@ -1429,21 +1979,9 @@ pub trait Catalog {
     /// packed plan is posted as a whole.
     async fn pack_plans(&self, limit: u32) -> Result<PackReport>;
 
-    // usage counters
-    /// The catalogue-wide counters: one row read.
     async fn usage_counters(&self) -> Result<UsageCounters>;
-    /// The counters, the oldest waiting row of each stage, the last
-    /// `hours` completed hours that had an event and the state of the recount. No read
-    /// here grows with the tables.
     async fn usage_snapshot(&self, hours: u32) -> Result<UsageSnapshot>;
-    /// Live objects per bucket, in bucket-id order after `after`, and
-    /// whether the counters were on when the page was read: the figures
-    /// of counters that are off are stale.
     async fn usage_buckets(&self, after: &str, limit: u32) -> Result<(bool, Vec<BucketUsage>)>;
-    /// Starts a recount of the counters from the tables. `false` when
-    /// one is running and `restart` is not set. The first recount
-    /// switches the counters on; a later one replaces them only with
-    /// `adopt`, and records what differed either way.
     async fn usage_recount_start(
         &self,
         now: UnixMs,
@@ -1451,22 +1989,261 @@ pub trait Catalog {
         restart: bool,
         only_on: bool,
     ) -> Result<bool>;
-    /// One bounded step of the running recount: at most `chunk` table
-    /// rows, or its end.
     async fn usage_recount_step(&self, chunk: u32, now: UnixMs) -> Result<RecountStep>;
-    /// The recount under way and the last one that ended.
     async fn usage_recounts(&self) -> Result<(RecountState, Option<UsageRecount>)>;
-    /// Switches the counters off: their triggers write nothing again.
     async fn usage_off(&self) -> Result<()>;
 
-    // hot tier
-    /// Pinned and evictable byte totals (`GET /_admin/status`).
+    /// Takes the scrub's lease until `until` if no run holds it at `now`.
+    /// `Some(token)`: the token that fences this run's writes.
+    async fn scrub_take(&self, _now: UnixMs, _until: UnixMs) -> Result<Option<u64>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_state(&self) -> Result<ScrubState> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Enroll a bounded page under the lease; true means more may be pending.
+    /// `intervals_ms`: the STAT and full read-back cadences; a full cadence
+    /// of 0 is none on a schedule (`SCRUB_FULL_INTERVAL_DAYS=off`).
+    async fn scrub_enroll(
+        &self,
+        _token: u64,
+        _backbones: &[String],
+        _now: UnixMs,
+        _intervals_ms: [i64; 2],
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_due(
+        &self,
+        _backbones: &[String],
+        _now: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// The weekly age sample's next page on `backbone`: up to `limit`
+    /// enrolled copies after `after` (`(newest post, id)`), oldest first,
+    /// with that time. Each candidate has its copy's full
+    /// check due at its stored deadline and no repair watch; the caller
+    /// passes over an extent that is not released.
+    async fn scrub_sample_page(
+        &self,
+        _backbone: &str,
+        _after: Option<&(i64, String)>,
+        _limit: u32,
+    ) -> Result<Vec<(i64, bool, ScrubCandidate)>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Whether `backbone` has a copy with no age key: one enrolled before
+    /// the catalogue had the key. The sample refuses that backbone.
+    async fn scrub_sample_unkeyed(&self, _backbone: &str) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_sample_state(
+        &self,
+        _backbone: &str,
+    ) -> Result<Option<crate::types::ScrubSampleState>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Stores `backbone`'s age sample state, if the run of `token` still
+    /// holds the lease. `false`: nothing was written.
+    async fn scrub_sample_save(
+        &self,
+        _token: u64,
+        _backbone: &str,
+        _state: &crate::types::ScrubSampleState,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Move only the named checks, recording their own loss timestamps.
+    /// `verified`: a scheduled BODY check passed at that time for that
+    /// plan revision, which moves `extents.last_verified_at` forward
+    /// (never back) in the same batch.
+    async fn scrub_advance(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        _verified: Option<(UnixMs, u32)>,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_has_loss(
+        &self,
+        _extent: &ExtentId,
+        _backbones: &[String],
+    ) -> Result<Vec<String>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_retire(&self, _token: u64, _extent: &ExtentId) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Records a check of a released or held extent, if the run of
+    /// `token` still holds the lease. `false`: nothing was written.
+    async fn scrub_record(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _result: ScrubResult,
+        _now: UnixMs,
+        _next_at: Option<UnixMs>,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_live(&self, _extent: &ExtentId) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_drop(&self, _token: u64, _extent: &ExtentId) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Re-pins a released extent in one guarded batch: `held` again, its
+    /// outbox row from `done` back to `verify` (due at `now`), the result
+    /// `repairing`, due again at `next_at`. Only if the run of `token`
+    /// holds the lease, the extent is released, its posting is done and
+    /// a live generation references it; `false`: nothing was written.
+    ///
+    /// `unread`: the backbones that get a failed full read of the current
+    /// plan in the same batch (no provider served the extent's bytes), so
+    /// verify reads them in full and no release counts them before that.
+    async fn scrub_repin(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _at: (UnixMs, UnixMs),
+        _unread: &[String],
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Records, before a scrub safety PUT, that a PUT of the extent's safety
+    /// copy may land until `until`.
+    async fn scrub_put_intent(&self, _extent: &ExtentId, _until: UnixMs) -> Result<()> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Recorded PUT intents whose PUT can no longer land at `now`, oldest
+    /// expiry first: `(key, extent)`.
+    async fn scrub_put_intents_due(
+        &self,
+        _now: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<(String, ExtentId)>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_drop_put_intent(&self, _key: &str) -> Result<()> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Whether the re-pin made at `at` is the one on the extent's row: the
+    /// point read after a re-pin batch whose reply was lost.
+    async fn scrub_repin_landed(&self, _extent: &ExtentId, _at: UnixMs) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Stores the backbones under an incident (`scrub_state.last_incident`)
+    /// at once, under the lease of `token`.
+    async fn scrub_block(
+        &self,
+        _token: u64,
+        _blocked: &[String],
+        _body: &[String],
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    async fn scrub_defer(&self, _token: u64, _extent: &ExtentId, _next_at: UnixMs) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Frees the lease only (a run that failed before its first extent),
+    /// if the run of `token` still holds it.
+    async fn scrub_free(&self, _token: u64, _now: UnixMs) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Adds a run's totals and frees the lease, if the run of `token`
+    /// still holds it.
+    async fn scrub_end(&self, _token: u64, _run: &ScrubRun, _now: UnixMs) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+
     async fn hot_stats(&self) -> Result<HotStats>;
     /// Bytes R2 holds that may be evicted: released safety copies and
     /// cache fills. One index scan over the evictable extents.
     async fn evictable_bytes(&self) -> Result<u64>;
-    /// Extents with evictable bytes, least recently read first.
+    async fn hot_shape(&self) -> Result<crate::types::HotShape>;
+    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
+    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()>;
+    async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>>;
+    async fn hot_ctl_store(
+        &self,
+        expected_at: Option<UnixMs>,
+        entries: &[(&str, i64)],
+    ) -> Result<bool>;
     async fn evict_candidates(&self, limit: u32) -> Result<Vec<EvictCandidate>>;
+    /// One bounded window of `window` rows of the eviction order after
+    /// `cursor`, and of them at most `take` that may go under `rule`: the
+    /// cache fill of a pinned extent, or an extent releasable under the
+    /// backbones that count now (with the scrub on, and no loss on record
+    /// there). The default lists the head of the order unfiltered.
+    async fn evict_window(
+        &self,
+        _cursor: &crate::types::EvictCursor,
+        _window: u32,
+        take: u32,
+        _rule: &crate::types::EvictRule,
+    ) -> Result<crate::types::EvictWindow> {
+        let rows = self.evict_candidates(take).await?;
+        let more = rows.len() as u64 >= u64::from(take);
+        Ok(crate::types::EvictWindow {
+            rows,
+            next: crate::types::EvictCursor::Start,
+            more,
+            unproven: Vec::new(),
+        })
+    }
+    /// Gives each released extent of `extents` a scrub deadline of `at`
+    /// unless it has one (with the scrub on: eviction kept them for want of
+    /// a release under the backbones that count now).
+    async fn scrub_watch_soon(&self, _extents: &[ExtentId], _at: UnixMs) -> Result<()> {
+        Ok(())
+    }
+    /// The extent's ciphertext as recorded. `None` when the catalogue
+    /// cannot tell (the default) or the extent is not there: then no blob
+    /// is taken for its copy.
+    async fn extent_cipher(
+        &self,
+        _extent: &ExtentId,
+    ) -> Result<Option<crate::types::ExtentCipher>> {
+        Ok(None)
+    }
+    /// One extent, read right before `/_admin/evict` deletes its copies:
+    /// its eviction sequence, whether its last R2 copy may go now under
+    /// `rule` as [`Catalog::evict_window`] decides it (never while pinned),
+    /// and its ciphertext. The default cannot tell: `None`.
+    async fn evict_point(
+        &self,
+        _extent: &ExtentId,
+        _rule: &crate::types::EvictRule,
+    ) -> Result<Option<(u64, bool, crate::types::ExtentCipher)>> {
+        Ok(None)
+    }
+    /// A released extent's checked bytes were written to the safety store
+    /// outside eviction (the scrub on a loss, a cold fill of an extent
+    /// that is not releasable): the copy is counted.
+    async fn safety_copy_written(&self, _extent: &ExtentId) -> Result<()> {
+        Ok(())
+    }
+    async fn evict_rule_seen(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn set_evict_rule_seen(&self, _fingerprint: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Eviction wrote a kept extent's verified cache fill to the safety
+    /// store: it is counted if the row is as `x` was listed.
+    async fn evict_promoted(&self, _x: &EvictCandidate) -> Result<bool> {
+        Ok(false)
+    }
+    async fn evict_cursor(&self) -> Result<crate::types::EvictCursor> {
+        Ok(crate::types::EvictCursor::Start)
+    }
+    async fn set_evict_cursor(&self, _cursor: &crate::types::EvictCursor) -> Result<()> {
+        Ok(())
+    }
     /// Starts an eviction in one statement that re-checks the extent:
     /// `true` only if it is exactly as listed (sequence, byte counts,
     /// pinned or not). With `x.pinned` only the cache fill is claimed.
@@ -1474,13 +2251,24 @@ pub trait Catalog {
     /// Ends an eviction after the blob deletes. `false` when a hot copy
     /// was recorded since `begin_evict`; the counts then stand.
     async fn finish_evict(&self, x: &EvictCandidate) -> Result<bool>;
+    /// Asked right before the safety copy of a started eviction is
+    /// deleted: [`EvictCheck::Moved`] once its sequence moved since
+    /// `begin_evict` (a re-pin, a refill, another job), and, with `scrub`
+    /// (`SCRUB` is on: the backbones that count now),
+    /// [`EvictCheck::Keep`] while the scrub has a loss of the extent on
+    /// record on one of them: the copy may be the one the re-pin of that
+    /// loss keeps. The default keeps the old behaviour of a catalogue
+    /// that cannot tell.
+    async fn evict_safety_still_ok(
+        &self,
+        _x: &EvictCandidate,
+        _scrub: Option<&[String]>,
+    ) -> Result<EvictCheck> {
+        Ok(EvictCheck::Delete)
+    }
     /// Counts the extent's cache fill and stamps the read. Called before
     /// and after the cache write.
     async fn record_cache_fill(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
-    /// Stamps a read unless the last stamp is younger than `min_gap_ms`.
-    /// `from_cache`: the read was served from the cache fill, which is
-    /// counted by the same write if it was not.
-    /// Returns the stamp the extent has afterwards.
     async fn touch_read(
         &self,
         extent: &ExtentId,
@@ -1488,16 +2276,10 @@ pub trait Catalog {
         min_gap_ms: i64,
         from_cache: bool,
     ) -> Result<UnixMs>;
-    /// Whether no evictable total was recorded in the last `every_ms`.
+    async fn last_read_at(&self, extent: &ExtentId) -> Result<Option<UnixMs>>;
     async fn hot_check_due(&self, now: UnixMs, every_ms: i64) -> Result<bool>;
-    /// Records that the dispatcher took the evictable total at `now`.
     async fn hot_checked(&self, now: UnixMs) -> Result<()>;
-    /// Records what a drain step leaves for the next one, before the
-    /// step sends that job.
     async fn hot_drain_set(&self, left: u64) -> Result<()>;
-    /// Takes up a drain where the last step left it: `true` once per
-    /// `hot_drain_set(left)`. A duplicate of the job, or one from a drain
-    /// that another has replaced, gets `false` and must do nothing.
     async fn hot_drain_claim(&self, left: u64) -> Result<bool>;
     /// The extent's eviction fencing token now. Read it before deleting
     /// blobs outside an eviction (admin evict) and pass it to `hot_forget`.
@@ -1515,12 +2297,6 @@ pub trait Catalog {
     ) -> Result<bool>;
 }
 
-// ---------------------------------------------------------------------------
-// The service core
-// ---------------------------------------------------------------------------
-
-/// Everything a handler or job touches. `handle` lives in `service`,
-/// `run_job` and `dispatch` in `jobs`.
 pub struct Bridge<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock> {
     pub catalog: C,
     pub safety: B,
@@ -1529,8 +2305,6 @@ pub struct Bridge<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     pub jobs: J,
     pub kek: K,
     pub clock: T,
-    /// Per-isolate in-flight bytes (DESIGN §A.2).
     pub budget: ByteBudget,
-    /// Validated configuration.
     pub cfg: BridgeConfig,
 }

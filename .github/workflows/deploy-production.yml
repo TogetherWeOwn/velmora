@@ -1,0 +1,1024 @@
+name: Deploy production
+
+# Every merge to main deploys production: the S3 Worker, the alerts Worker and
+# the console. There is no staging stage and no manual gate. A pull request
+# gets a preview with the `preview` label (preview.yml). Rollback-safe
+# (expand/contract) database migrations are enforced on the pull request by the
+# `migration safety` job of CI, so a deploy never needs the previous commit's
+# schema back.
+#
+# Steps that must not see secrets (deploy-build) run in their own job beside the
+# protected `production` environment, which admits only main. The Cloudflare
+# token and account id reach only the wrangler steps that call the API, through
+# env, never argv.
+on:
+  push:
+    branches:
+      - main
+  # Redeploys main after a variable or secret change in the `production`
+  # environment, or reruns a deploy that failed for an outside reason.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none # No OIDC token is requested.
+
+concurrency:
+  group: velmora-production
+  cancel-in-progress: false
+
+jobs:
+  # deploy-build compiles and packages the Worker with no environment or
+  # secrets. deploy runs in the protected `production` environment. It
+  # publishes the archived upload modules to production and rolls back to the
+  # version before it when its smoke test fails. Neither deployment runs cargo,
+  # worker-build or a bundler. Wrangler comes from the committed
+  # workers/s3-bridge/package-lock.json, installed with `npm ci
+  # --ignore-scripts` before any credential is in env. A newer commit on main
+  # supersedes an older queued run, which skips itself.
+  #
+  # Only writable D1 deployments apply remote D1 migrations. Those must be
+  # additive-only: they run before the new version goes live, and a rollback
+  # restores the previous Worker version but never reverts a migration.
+  # PostgreSQL and both frozen modes require the fixed cutover D1 tree.
+  deploy-build:
+    name: deploy build (s3-bridge bundle)
+    if: github.repository == 'TogetherWeOwn/velmora' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      fresh: ${{ steps.fresh.outputs.fresh }}
+      release-id: ${{ steps.release.outputs.artifact-id }}
+      release-digest: ${{ steps.package.outputs.digest }}
+    steps:
+      # Stale-run guard: build and deploy only while this commit is still
+      # the tip of main, so an older run never replaces a newer release.
+      - id: fresh
+        name: Check that this commit is still the tip of main
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "deploy: ${GITHUB_SHA} is the tip of main"
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skipped: main moved from ${GITHUB_SHA} to ${tip}; the newer run deploys"
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "Deploy skipped: main moved to \`${tip}\`; the newer run deploys." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          persist-credentials: false
+      # No build cache: a deploy never restores a cache another run wrote.
+      - name: Install Rust stable
+        if: steps.fresh.outputs.fresh == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
+          rustup default stable
+      # The same build as the worker-build job (bundle.sh), and the same
+      # size check (Cloudflare's 64 MiB limit), here on the bundle that ships.
+      - name: Build the Worker bundle
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: |
+          set -euo pipefail
+          bash bundle.sh
+          python3 -I tools/strip_wasm.py check build/index_bg.wasm
+          # The digest of every file wrangler uploads or bundles (the wasm,
+          # the JS glue, and the entry modules entry.mjs and entry-marker.mjs,
+          # which wrangler bundles with build/index.js), and the compiler
+          # that built them. Wrangler itself is pinned by package-lock.json.
+          # The merge runbook compares these with the live version's run to
+          # tell a deploy of the same bytes from a changed one.
+          rustc --version
+          (cd build && find . -type f | sort | xargs sha256sum) | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum entry.mjs entry-marker.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install pinned wrangler (npm ci)
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - id: package
+        name: Package the release and check the Worker size limit
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: |
+          set -euo pipefail
+          bash tools/size_check.sh "$RUNNER_TEMP/size.json" release
+          digest=$(python3 -I tools/release_digest.py release)
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "S3 release modules SHA-256: ${digest}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - id: release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          name: s3-bridge-release-${{ github.run_attempt }}
+          path: workers/s3-bridge/release/
+          if-no-files-found: error
+          # 7 days: "re-run failed jobs" of a flaky deploy job reuses this bundle.
+          retention-days: 7
+      # The unstripped wasm of this release: it names the functions in a
+      # production trace frame `wasm-function[N]:0xOFF` (same indices and
+      # code offsets). Not deployed. See workers/s3-bridge/ops/README.md,
+      # "Naming a wasm frame".
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          name: s3-bridge-symbols
+          path: workers/s3-bridge/symbols/index_bg.unstripped.wasm
+          if-no-files-found: error
+          retention-days: 90
+
+  deploy:
+    name: deploy (production)
+    needs: [deploy-build]
+    if: ${{ !cancelled() && needs.deploy-build.result == 'success' && needs.deploy-build.outputs.fresh == 'true' }}
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    environment:
+      name: production
+    permissions:
+      contents: read
+    outputs:
+      # true only when the deploy steps ran and all succeeded.
+      deployed: ${{ steps.deployed.outputs.deployed }}
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # Re-check after the build and the concurrency wait.
+      - id: fresh
+        name: Check that this commit is still the tip of main
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "deploy: ${GITHUB_SHA} is the tip of main"
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skipped: main moved from ${GITHUB_SHA} to ${tip}; the newer run deploys"
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "Deploy skipped: main moved to \`${tip}\`; the newer run deploys." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          artifact-ids: ${{ needs.deploy-build.outputs.release-id }}
+          path: workers/s3-bridge/release
+      # Pinned wrangler from the committed lockfile; no install scripts run,
+      # and no credentials are in env.
+      - name: Install pinned wrangler (npm ci)
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      # Writes wrangler.deploy.toml: fills the prod S3_HOST and the prod
+      # (first) database_id placeholder, each of which must appear exactly
+      # once before the first [env.*] table, and drops the prod [build]
+      # table so Wrangler uploads the downloaded modules and runs no
+      # repository build code. Values must be a valid hostname and a UUID,
+      # so nothing else can be injected into the TOML. Values are never
+      # printed. Pure Python, no repository code.
+      # The recovery copy is switched by two more variables of the
+      # environment: VELMORA_RECOVERY_COPY (unset or "off": the shipped
+      # "off" stays; "on") and VELMORA_RECOVERY_PREFIX. "on" needs a valid
+      # prefix (lowercase segments, each ending with "/"); with a missing
+      # or invalid one this step fails and nothing is deployed. A prefix
+      # that is set must be valid also while the copy is off. The shipped
+      # file must say "off" exactly once, in the prod [vars] table, and
+      # name no prefix, whatever the switch says. The store's endpoint,
+      # region, bucket and keys are Worker secrets: this job writes none
+      # of them, and a plain var set outside it is gone after a deploy.
+      # RECOVERY_COPY_PARALLEL_FRESH adds its binding to prod [vars]
+      # only for "on". Unset, empty or "off" omits the binding; any
+      # other value fails this step before Wrangler runs. The Worker
+      # falls back to secrets and deploys keep them: never create a
+      # Worker secret named RECOVERY_COPY_PARALLEL_FRESH.
+      # The verify stage is switched the same way: VELMORA_VERIFY_MODE
+      # (unset, empty or "body": the shipped "body" stays; "light"). Any
+      # other value fails this step and nothing is deployed. The shipped
+      # file must say "body" exactly once, in the prod [vars] table, and
+      # set VERIFY_MODE nowhere else in the prod section.
+      # The layout of new recovery records is the third switch:
+      # VELMORA_RECORD_LAYOUT (unset, empty or "flat": nothing is added
+      # and the file is the one this step wrote before the switch, byte
+      # for byte; "tenant": one line, RECORD_LAYOUT = "tenant", is added
+      # to the prod [vars] table, after the VERIFY_MODE line). Any other
+      # value fails this step and nothing is deployed. The shipped file
+      # must not set RECORD_LAYOUT in the prod section: with one there
+      # this step fails, whatever the switch says. Before the file is
+      # written its text is read back with Python's TOML 1.0 parser:
+      # the prod [vars] table must hold RECORD_LAYOUT = "tenant" when
+      # "tenant" was asked for and no RECORD_LAYOUT otherwise, or this
+      # step fails and writes no file. That parser is stricter than
+      # wrangler's: a shipped file it cannot read is refused here, also
+      # with the switch unset. The log then names the layout the
+      # generated config carries. It is the layout in force only once
+      # the deploy step of the same run has succeeded, and only while
+      # the Worker has no secret named RECORD_LAYOUT: the Worker reads
+      # a secret where the variable is absent, and a deploy keeps
+      # secrets. This job cannot see secrets; no such secret may exist.
+      # VELMORA_LARGE_OBJECT_PROFILE is unset until hosted proof. With
+      # tenant layout it selects 256-gib (99 MiB/42,768 extents), 1-tb
+      # (99 MiB/70,000 extents, 16 MiB slices, 1,000,000,000,000 bytes),
+      # or 1-tib (128 MiB/141,072 extents). Each extent limit accounts
+      # for multipart boundary rounding. The 1-tib setting needs
+      # ingress headroom above 128 MiB. Keep these out of Worker secrets.
+      # The layout is also held against the segment writer: a prod
+      # [vars] table whose MAX_OBJECT_EXTENTS is above 10000 (an object
+      # of more extents has its recovery record written in segments)
+      # is refused unless the layout is "tenant", so no deploy of this
+      # job writes a segment under a flat name, and "flat" cannot be
+      # set again while the writer is on. A value that is not a plain
+      # number is refused the same way. With the writer off, set "flat"
+      # only when no segmented upload is open: this job cannot see the
+      # catalogue. The same holds for a secret of that name.
+      # Set "tenant" only in a deploy after the one that brought this
+      # switch, and read "Record layout" and "Rollback floor" in
+      # workers/s3-bridge/ops/README.md first. The test of this step is
+      # workers/s3-bridge/tools/test_deploy_config.py: it runs the
+      # script below as it stands in this file, and it holds that the
+      # step is that script and nothing else.
+      #
+      # VELMORA_S3_HOSTS adds S3 endpoint hosts as comma separated
+      # hostname=class entries. Attach each host as a Custom Domain
+      # before setting the variable. The smoke test checks every host.
+      # VELMORA_RELEASE_AT_VERIFY accepts only "off" (also the default
+      # when unset or empty) or "on". Replace exactly one shipped
+      # RELEASE_AT_VERIFY = "off" line in the prod [vars] table.
+      # Both production Hyperdrive IDs are required and must be distinct.
+      # Check the rendered binding names and IDs without opening a database
+      # connection. An unset CATALOG_BACKEND uses D1; explicit modes are
+      # selected in the committed production [vars] for cutover and rollback.
+      #
+      # The scrub and its durability fence (workers/s3-bridge/ops/README.md,
+      # Scrub) are switched with seven variables. Unset or empty, each adds
+      # nothing and the Worker's default holds: the scrub off, eviction on,
+      # and the file is the one this step wrote before them, byte for byte.
+      # VELMORA_SCRUB: off (adds nothing) | on -> SCRUB = "on".
+      # VELMORA_EVICTION: on (adds nothing) | paused -> EVICTION = "paused".
+      # VELMORA_SCRUB_INTERVAL_DAYS: 1 to 3650 -> SCRUB_INTERVAL_DAYS.
+      # VELMORA_SCRUB_FULL_INTERVAL_DAYS: 1 to 3650, or off (no full
+      # read-back on a schedule; needs a Worker that knows it) ->
+      # SCRUB_FULL_INTERVAL_DAYS.
+      # VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: 0 to 1000 (needs a Worker that
+      # knows it) -> SCRUB_AGE_SAMPLE_PER_WEEK.
+      # VELMORA_SCRUB_REPAIRS_PER_RUN: 0 to 10000 -> SCRUB_REPAIRS_PER_RUN.
+      # VELMORA_D1_ROLLBACK_RETIRED: 1 -> D1_ROLLBACK_RETIRED = "1"; set it
+      # only once the frozen D1 is no longer a rollback target.
+      # Each one that is set adds one line to the prod [vars] table, after
+      # RELEASE_AT_VERIFY, and any other value fails this step before
+      # Wrangler runs. The shipped prod section must set none of them. As
+      # the Worker would refuse its configuration otherwise, SCRUB on is
+      # refused here unless the prod CATALOG_BACKEND is pg or pg-frozen and
+      # D1_ROLLBACK_RETIRED is 1. The generated text is read back and must
+      # carry exactly the settings asked for. Change them only through the
+      # fence: never create a Worker secret of any of these names (the
+      # Worker reads a secret where the variable is absent).
+      # VELMORA_MGMT_ENTRY: on or off -> MGMT_ENTRY in prod [vars]. Unset
+      # adds nothing (off). On requires the production CATALOG_BACKEND to
+      # be pg. The token hashes are Worker secrets, not CI variables.
+      - name: Generate the production wrangler config
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          VELMORA_S3_HOST: ${{ vars.VELMORA_S3_HOST }}
+          VELMORA_S3_HOSTS: ${{ vars.VELMORA_S3_HOSTS }}
+          VELMORA_D1_DATABASE_ID: ${{ vars.VELMORA_D1_DATABASE_ID }}
+          VELMORA_HYPERDRIVE_WRITE_ID: ${{ vars.VELMORA_HYPERDRIVE_WRITE_ID }}
+          VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
+          VELMORA_RECOVERY_COPY: ${{ vars.VELMORA_RECOVERY_COPY }}
+          VELMORA_RECOVERY_PREFIX: ${{ vars.VELMORA_RECOVERY_PREFIX }}
+          RECOVERY_COPY_PARALLEL_FRESH: ${{ vars.RECOVERY_COPY_PARALLEL_FRESH }}
+          VELMORA_VERIFY_MODE: ${{ vars.VELMORA_VERIFY_MODE }}
+          VELMORA_RECORD_LAYOUT: ${{ vars.VELMORA_RECORD_LAYOUT }}
+          VELMORA_LARGE_OBJECT_PROFILE: ${{ vars.VELMORA_LARGE_OBJECT_PROFILE }}
+          VELMORA_RELEASE_AT_VERIFY: ${{ vars.VELMORA_RELEASE_AT_VERIFY }}
+          VELMORA_SCRUB: ${{ vars.VELMORA_SCRUB }}
+          VELMORA_EVICTION: ${{ vars.VELMORA_EVICTION }}
+          VELMORA_SCRUB_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_INTERVAL_DAYS }}
+          VELMORA_SCRUB_FULL_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_FULL_INTERVAL_DAYS }}
+          VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: ${{ vars.VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK }}
+          VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
+          VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
+          VELMORA_MGMT_ENTRY: ${{ vars.VELMORA_MGMT_ENTRY }}
+          VELMORA_MGMT_OBJECTS_PRESIGN: ${{ vars.VELMORA_MGMT_OBJECTS_PRESIGN }}
+        run: |
+          set -euo pipefail
+          python3 -I - wrangler.toml wrangler.deploy.toml <<'PY'
+          import os, re, sys, tomllib
+
+          src, dst = sys.argv[1], sys.argv[2]
+          host = os.environ.get("VELMORA_S3_HOST", "")
+          hosts = os.environ.get("VELMORA_S3_HOSTS", "")
+          dbid = os.environ.get("VELMORA_D1_DATABASE_ID", "")
+          hd_write = os.environ.get("VELMORA_HYPERDRIVE_WRITE_ID", "")
+          hd_read = os.environ.get("VELMORA_HYPERDRIVE_READ_ID", "")
+          for name, value in (("VELMORA_HYPERDRIVE_WRITE_ID", hd_write),
+                              ("VELMORA_HYPERDRIVE_READ_ID", hd_read)):
+              if not re.fullmatch(r"[0-9a-f]{32}", value):
+                  sys.exit(f"production variable {name} is missing or not a 32-character lowercase Hyperdrive ID")
+          if hd_write == hd_read:
+              sys.exit("production writer and reader Hyperdrive IDs must be different")
+          label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+          hostname = re.compile(rf"{label}(\.{label})+")
+          if len(host) > 253 or not hostname.fullmatch(host):
+              sys.exit("VELMORA_S3_HOST is missing or not a plain lowercase hostname")
+          if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", dbid):
+              sys.exit("VELMORA_D1_DATABASE_ID is missing or not a lowercase UUID")
+          copy = os.environ.get("VELMORA_RECOVERY_COPY", "") or "off"
+          prefix = os.environ.get("VELMORA_RECOVERY_PREFIX", "")
+          if copy not in ("off", "on"):
+              sys.exit("VELMORA_RECOVERY_COPY must be unset, off or on")
+          segment = r"[a-z0-9]([a-z0-9_-]{0,30}[a-z0-9])?"
+          prefix_ok = len(prefix) <= 64 and re.fullmatch(rf"({segment}/)+", prefix) is not None
+          if prefix and not prefix_ok:
+              sys.exit("VELMORA_RECOVERY_PREFIX is not lowercase segments that each end with a slash")
+          if copy == "on" and not prefix_ok:
+              sys.exit("VELMORA_RECOVERY_COPY is on and VELMORA_RECOVERY_PREFIX is missing")
+          parallel_fresh = os.environ.get("RECOVERY_COPY_PARALLEL_FRESH", "") or "off"
+          if parallel_fresh not in ("off", "on"):
+              sys.exit("RECOVERY_COPY_PARALLEL_FRESH must be unset, off or on")
+          mode = os.environ.get("VELMORA_VERIFY_MODE", "") or "body"
+          if mode not in ("body", "light"):
+              sys.exit("VELMORA_VERIFY_MODE must be unset, body or light")
+          layout = os.environ.get("VELMORA_RECORD_LAYOUT", "") or "flat"
+          if layout not in ("flat", "tenant"):
+              sys.exit("VELMORA_RECORD_LAYOUT must be unset, flat or tenant")
+          # An unset choice keeps the shipped file and Worker defaults.
+          profile = os.environ.get("VELMORA_LARGE_OBJECT_PROFILE", "")
+          large_objects = {
+              "256-gib": {"MAX_PUT_BYTES": "103809024", "MAX_OBJECT_EXTENTS": "42768"},
+              "1-tib": {"MAX_PUT_BYTES": "134217728", "MAX_OBJECT_EXTENTS": "141072"},
+              "1-tb": {
+                  "MAX_PUT_BYTES": "103809024",
+                  "MAX_OBJECT_EXTENTS": "70000",
+                  "SLICE_BYTES": "16777216",
+                  "MAX_OBJECT_BYTES": "1000000000000",
+              },
+          }
+          if profile and profile not in large_objects:
+              sys.exit("VELMORA_LARGE_OBJECT_PROFILE must be unset, 256-gib, 1-tb or 1-tib")
+          release = os.environ.get("VELMORA_RELEASE_AT_VERIFY", "") or "off"
+          if release not in ("off", "on"):
+              sys.exit("VELMORA_RELEASE_AT_VERIFY must be unset, off or on")
+          # The scrub and its fence: (Worker variable, value) for each one
+          # that is set, in this order.
+          def days(raw, low, high):
+              return re.fullmatch(r"0|[1-9][0-9]{0,4}", raw) is not None and low <= int(raw) <= high
+          scrub_vars = []
+          scrub = os.environ.get("VELMORA_SCRUB", "") or "off"
+          if scrub not in ("off", "on"):
+              sys.exit("VELMORA_SCRUB must be unset, off or on")
+          if scrub == "on":
+              scrub_vars.append(("SCRUB", "on"))
+          eviction = os.environ.get("VELMORA_EVICTION", "") or "on"
+          if eviction not in ("on", "paused"):
+              sys.exit("VELMORA_EVICTION must be unset, on or paused")
+          if eviction == "paused":
+              scrub_vars.append(("EVICTION", "paused"))
+          for name, raw, low, high, word in (
+              ("SCRUB_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_INTERVAL_DAYS", ""), 1, 3650, None),
+              ("SCRUB_FULL_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_FULL_INTERVAL_DAYS", ""), 1, 3650, "off"),
+              ("SCRUB_AGE_SAMPLE_PER_WEEK", os.environ.get("VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK", ""), 0, 1000, None),
+              ("SCRUB_REPAIRS_PER_RUN", os.environ.get("VELMORA_SCRUB_REPAIRS_PER_RUN", ""), 0, 10000, None),
+          ):
+              if not raw:
+                  continue
+              if raw != word and not days(raw, low, high):
+                  also = f" or {word}" if word else ""
+                  sys.exit(f"VELMORA_{name} must be unset, or a whole number from {low} to {high}{also}")
+              scrub_vars.append((name, raw))
+          retired = os.environ.get("VELMORA_D1_ROLLBACK_RETIRED", "")
+          if retired not in ("", "1"):
+              sys.exit("VELMORA_D1_ROLLBACK_RETIRED must be unset or 1")
+          if retired:
+              scrub_vars.append(("D1_ROLLBACK_RETIRED", "1"))
+          mgmt = os.environ.get("VELMORA_MGMT_ENTRY", "")
+          if mgmt not in ("", "on", "off"):
+              sys.exit("VELMORA_MGMT_ENTRY must be unset, on or off")
+          presign = os.environ.get("VELMORA_MGMT_OBJECTS_PRESIGN", "")
+          if presign not in ("", "false", "true"):
+              sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN must be unset, false or true")
+
+          with open(src, encoding="utf-8") as f:
+              lines = f.read().split("\n")
+          header = re.compile(r"\s*\[")
+          # The prod section ends at the first [env.*] table header.
+          end = next((i for i, l in enumerate(lines)
+                      if re.match(r"\s*\[\[?env\.", l)), len(lines))
+          host_key = re.compile(r"""\s*(?:S3_HOSTS|"S3_HOSTS"|'S3_HOSTS')\s*[.=]""")
+          if any(host_key.match(line) for line in lines[:end]):
+              sys.exit("the prod section of the shipped file sets S3_HOSTS")
+          def sets_s3_hosts(value):
+              if isinstance(value, dict):
+                  return "S3_HOSTS" in value or any(map(sets_s3_hosts, value.values()))
+              return isinstance(value, list) and any(map(sets_s3_hosts, value))
+
+          prod_lines = lines[:end]
+          try:
+              shipped_prod = tomllib.loads("\n".join(prod_lines))
+          except tomllib.TOMLDecodeError:
+              shipped_prod = {}  # The generated config is checked below.
+          if sets_s3_hosts(shipped_prod):
+              sys.exit("the prod section of the shipped file sets S3_HOSTS")
+          shipped_vars = shipped_prod.get("vars")
+          if isinstance(shipped_vars, dict) and "MGMT_ENTRY" in shipped_vars:
+              sys.exit("the prod section of the shipped file sets MGMT_ENTRY")
+          if isinstance(shipped_vars, dict) and "MGMT_OBJECTS_PRESIGN" in shipped_vars:
+              sys.exit("the prod section of the shipped file sets MGMT_OBJECTS_PRESIGN")
+          entries = hosts.split(",") if hosts else []
+          seen = {host}
+          classes = []
+          for entry in entries:
+              name, _, host_class = entry.partition("=")
+              if (len(entries) > 8 or len(name) > 253 or not hostname.fullmatch(name)
+                      or host_class not in ("legacy", "customer") or name in seen
+                      or any(name.endswith("." + other) or other.endswith("." + name)
+                             for other in seen)):
+                  sys.exit("VELMORA_S3_HOSTS must be a comma separated list of <lowercase host>=legacy|customer, at most 8, without S3_HOST, a repeat or a subdomain of another host")
+              seen.add(name)
+              classes.append(host_class)
+          if presign == "true":
+              customer = next((entry.removesuffix("=customer") for entry in entries
+                               if entry.endswith("=customer")), "")
+              if mgmt != "on" or not customer or customer == "workers.dev" or customer.endswith(".workers.dev"):
+                  sys.exit("VELMORA_MGMT_OBJECTS_PRESIGN requires MGMT_ENTRY on and a customer S3 host")
+          subs = [
+              ('S3_HOST = "velmora-s3.<account>.workers.dev"', f'S3_HOST = "{host}"'),
+              ('database_id = "<from wrangler d1 create>"', f'database_id = "{dbid}"'),
+              ('id = "<write Hyperdrive config ID>"', f'id = "{hd_write}"'),
+              ('id = "<read Hyperdrive config ID>"', f'id = "{hd_read}"'),
+          ]
+          # Keep the recovery copy setting and its optional prefix and
+          # parallel-fresh opt-in together in the prod [vars] table.
+          shipped = 'RECOVERY_COPY = "off"'
+          copy_vars = f'RECOVERY_COPY = "on"\nRECOVERY_PREFIX = "{prefix}"' if copy == "on" else shipped
+          if parallel_fresh == "on":
+              copy_vars += '\nRECOVERY_COPY_PARALLEL_FRESH = "on"'
+          subs.append((shipped, copy_vars))
+          switch = [i for i in range(end) if lines[i].strip() == shipped]
+          tables = [lines[i].strip() for i in range(switch[0] if switch else 0)
+                    if header.match(lines[i])]
+          if tables[-1:] != ["[vars]"]:
+              sys.exit("the prod RECOVERY_COPY line is not in the [vars] table")
+          if any(re.match(r"\s*RECOVERY_(COPY|PREFIX)\b", lines[i])
+                 for i in range(end) if i not in switch):
+              sys.exit("the prod section sets RECOVERY_COPY or RECOVERY_PREFIX a second time")
+          # The verify mode: one line in, one line out.
+          # The record layout: no line in, and with "tenant" one line
+          # out, after the verify mode's. "flat" adds nothing: without
+          # the variable the Worker writes the flat names.
+          shipped_mode = 'VERIFY_MODE = "body"'
+          tenant_line = '\nRECORD_LAYOUT = "tenant"' if layout == "tenant" else ""
+          subs.append((shipped_mode, f'VERIFY_MODE = "{mode}"' + tenant_line))
+          at = [i for i in range(end) if lines[i].strip() == shipped_mode]
+          tables = [lines[i].strip() for i in range(at[0] if at else 0)
+                    if header.match(lines[i])]
+          if tables[-1:] != ["[vars]"]:
+              sys.exit("the prod VERIFY_MODE line is not in the [vars] table")
+          if any(re.match(r"\s*VERIFY_MODE\b", lines[i])
+                 for i in range(end) if i not in at):
+              sys.exit("the prod section sets VERIFY_MODE a second time")
+          if any(re.match(r"\s*RECORD_LAYOUT\b", lines[i]) for i in range(end)):
+              sys.exit("the prod section of the shipped file sets RECORD_LAYOUT")
+          if profile:
+              shipped_put = "103809024"
+              if (not isinstance(shipped_vars, dict)
+                  or shipped_vars.get("MAX_PUT_BYTES") != shipped_put
+                  or (large_objects[profile].keys() - {"MAX_PUT_BYTES"}) & shipped_vars.keys()):
+                  sys.exit("the shipped prod [vars] do not have the large object profile baseline")
+              profile_vars = large_objects[profile]
+              profile_toml = "\n".join(f'{name} = "{value}"' for name, value in profile_vars.items())
+              subs.append((f'MAX_PUT_BYTES = "{shipped_put}"', profile_toml))
+          scrub_names = ("SCRUB", "EVICTION", "SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
+                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "D1_ROLLBACK_RETIRED")
+          scrub_key = re.compile(r"""\s*["']?(%s)["']?\s*[.=]""" % "|".join(scrub_names))
+          if any(scrub_key.match(lines[i]) for i in range(end)):
+              sys.exit("the prod section of the shipped file sets a scrub or fence setting")
+          shipped_release = 'RELEASE_AT_VERIFY = "off"'
+          scrub_lines = "".join(f'\n{name} = "{value}"' for name, value in scrub_vars)
+          mgmt_line = f'\nMGMT_ENTRY = "{mgmt}"' if mgmt else ""
+          if presign == "true":
+              mgmt_line += '\nMGMT_OBJECTS_PRESIGN = "true"'
+          subs.append((shipped_release, f'RELEASE_AT_VERIFY = "{release}"' + scrub_lines + mgmt_line))
+          for placeholder, value in subs:
+              hits = [i for i in range(end) if lines[i].strip() == placeholder]
+              if len(hits) != 1:
+                  sys.exit(f"expected exactly one prod line {placeholder!r}, found {len(hits)}")
+              i = hits[0]
+              indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+              if placeholder == shipped_release:
+                  # Probe the original text: a matching line inside a string
+                  # must not pass, even if a different line sets the real key.
+                  marker = "__VELMORA_RELEASE_AT_VERIFY_PROBE__"
+                  error = "the shipped RELEASE_AT_VERIFY line is not the prod [vars] assignment"
+                  prod_lines[i] = indent + f'RELEASE_AT_VERIFY = "{marker}"'
+                  try:
+                      probed = tomllib.loads("\n".join(prod_lines))
+                      probed_vars = probed["vars"]
+                      if probed_vars.get("RELEASE_AT_VERIFY") != marker:
+                          sys.exit(error)
+                  except (tomllib.TOMLDecodeError, KeyError, AttributeError):
+                      sys.exit(error)
+                  probed_vars["RELEASE_AT_VERIFY"] = "off"
+                  if probed != shipped_prod:
+                      sys.exit(error)
+              lines[i] = indent + value
+              if hosts and placeholder.startswith("S3_HOST "):
+                  lines[i] += f'\n{indent}S3_HOSTS = "{hosts}"'
+          builds = [i for i in range(end) if lines[i].strip() == "[build]"]
+          if len(builds) != 1:
+              sys.exit(f"expected exactly one prod [build] table, found {len(builds)}")
+          start = builds[0]
+          stop = next(i for i in range(start + 1, len(lines)) if header.match(lines[i]))
+          del lines[start:stop]
+          text = "\n".join(lines)
+          # The layout is read back from the text that is about to be
+          # written, before the file exists: a refusal leaves no file.
+          # No RECORD_LAYOUT at all is "flat" to the Worker.
+          try:
+              config = tomllib.loads(text)
+              prod_vars = config["vars"]
+              found = prod_vars.get("RECORD_LAYOUT")
+              extents = prod_vars.get("MAX_OBJECT_EXTENTS")
+          except (tomllib.TOMLDecodeError, KeyError, AttributeError):
+              sys.exit("the generated config is not valid TOML with a prod [vars] table")
+          if config.get("hyperdrive") != [
+              {"binding": "CATALOG_PG_W", "id": hd_write},
+              {"binding": "CATALOG_PG_R", "id": hd_read},
+          ]:
+              sys.exit("the generated config does not carry the production writer and reader Hyperdrive bindings")
+          catalog_backend = prod_vars.get("CATALOG_BACKEND")
+          if catalog_backend not in (None, "d1", "d1-frozen", "pg", "pg-frozen"):
+              sys.exit("invalid CATALOG_BACKEND in the production config: expected unset, d1, d1-frozen, pg or pg-frozen")
+          if mgmt == "on" and catalog_backend != "pg":
+              sys.exit("VELMORA_MGMT_ENTRY is on and the production CATALOG_BACKEND is not pg")
+          if prod_vars.get("MGMT_ENTRY") != (mgmt or None):
+              sys.exit("the generated config does not carry the management entry setting that was asked for")
+          if prod_vars.get("MGMT_OBJECTS_PRESIGN") != ("true" if presign == "true" else None):
+              sys.exit("the generated config does not carry the console download setting that was asked for")
+          if found != ("tenant" if layout == "tenant" else None):
+              sys.exit("the generated config does not carry the record layout that was asked for")
+          if prod_vars.get("RELEASE_AT_VERIFY") != release:
+              sys.exit("the generated config does not carry the release-at-verify setting that was asked for")
+          if prod_vars.get("RECOVERY_COPY_PARALLEL_FRESH") != ("on" if parallel_fresh == "on" else None):
+              sys.exit("the generated config does not carry the RECOVERY_COPY_PARALLEL_FRESH setting that was asked for")
+          asked = dict(scrub_vars)
+          if any(prod_vars.get(name) != asked.get(name) for name in scrub_names):
+              sys.exit("the generated config does not carry the scrub and fence settings that were asked for")
+          # The Worker refuses SCRUB on unless its catalogue is PostgreSQL
+          # and the frozen D1 is retired as a rollback target.
+          if scrub == "on" and catalog_backend not in ("pg", "pg-frozen"):
+              sys.exit("VELMORA_SCRUB is on and the production CATALOG_BACKEND is not pg or pg-frozen")
+          if scrub == "on" and retired != "1":
+              sys.exit("VELMORA_SCRUB is on and VELMORA_D1_ROLLBACK_RETIRED is not 1")
+          # The segment writer is on when one object may have more
+          # extents than one record holds. Its records must not get
+          # flat names. Absent or empty is the Worker's default, which
+          # is off; any other value that is not a plain number up to
+          # that count is taken as on.
+          single = 10000
+          word = extents.strip() if isinstance(extents, str) else None
+          writer_off = extents is None or word == "" or (
+              word is not None and re.fullmatch(r"[0-9]{1,5}", word) is not None
+              and int(word) <= single)
+          if layout != "tenant" and not writer_off:
+              sys.exit(f"the generated config sets MAX_OBJECT_EXTENTS above {single} (segmented records) while the record layout is flat")
+          if profile and any(prod_vars.get(name) != value for name, value in profile_vars.items()):
+              sys.exit("the generated config does not carry the large object profile that was asked for")
+          if prod_vars.get("S3_HOSTS") != (hosts or None):
+              sys.exit("the generated config does not carry the S3 hosts that were asked for")
+          with open(dst, "w", encoding="utf-8") as f:
+              f.write(text)
+          print(f"wrangler.deploy.toml: prod placeholders substituted, prod [build] removed, recovery copy {copy}, verify mode {mode}, release-at-verify {release}")
+          settings = ", ".join(f"{name}={value}" for name, value in scrub_vars) or "none (scrub off, eviction on)"
+          print(f"scrub and fence settings in the generated config: {settings}")
+          print(f"management entry in the generated config: {mgmt or 'off (unset)'}")
+          print(f"console downloads in the generated config: {'on' if presign == 'true' else 'off'}")
+          print(f"record layout in the generated config: {layout}")
+          if profile:
+              profile_summary = ", ".join(f"{name}={value}" for name, value in profile_vars.items())
+              print(f"large object profile in the generated config: {profile}, {profile_summary}")
+          class_list = f" ({','.join(classes)})" if classes else ""
+          print(f"extra S3 hosts in the generated config: {len(classes)}{class_list}")
+          PY
+      - id: digest
+        name: Verify the downloaded release modules
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          RELEASE_DIGEST: ${{ needs.deploy-build.outputs.release-digest }}
+        run: |
+          set -euo pipefail
+          digest=$(python3 -I tools/release_digest.py release)
+          if [[ "$digest" != "$RELEASE_DIGEST" ]]; then
+            echo "::error::Downloaded release modules do not match the build digest"
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      # Check the same top-level config that all Wrangler calls below use.
+      # Never set a Worker secret named CATALOG_BACKEND. Production requires
+      # an explicit backend; a missing binding must not select writable D1.
+      - id: d1-migrations
+        name: Check the D1 migration policy
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          # These pins change only if the owner explicitly unfreezes D1.
+          D1_FROZEN_AT: "c7b955e9f25e2f43d3d17649af09358c56ba942e"
+          D1_FROZEN_MANIFEST_SHA256: "bdc4d8a34cb2ba04d931139259d07cc1bad32438018e866e11af0bb46c7b762b"
+        run: |
+          set -euo pipefail
+          apply=$(python3 -I tools/deploy_d1_guard.py wrangler.deploy.toml "$D1_FROZEN_AT" "$D1_FROZEN_MANIFEST_SHA256")
+          echo "apply=${apply}" >> "$GITHUB_OUTPUT"
+      - name: Deploy and verify the private telemetry receiver
+        if: steps.fresh.outputs.fresh == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 -I workers/telemetry/deploy.py deploy velmora-telemetry
+      # The version serving 100% of traffic now, the rollback target. A
+      # Worker that does not exist yet (first deploy) has none; any other
+      # failure, or a split (gradual) deployment, stops the deploy.
+      - id: prev
+        name: Record the active Worker version
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/deployments-before.json"
+          err="${RUNNER_TEMP}/deployments-before.err"
+          if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out" 2> "$err"; then
+            version=$(jq -r 'if (.versions | length) == 1 and .versions[0].percentage == 100 then .versions[0].version_id else empty end' "$out")
+            if ! [[ "$version" =~ ^[0-9a-f-]{36}$ ]]; then
+              echo "active deployment is not a single version at 100%; refusing to deploy"
+              exit 1
+            fi
+            echo "active version before deploy: ${version}"
+            echo "version=${version}" >> "$GITHUB_OUTPUT"
+          elif grep -q 'code: 10007' "$err"; then
+            echo "first deploy: the Worker does not exist yet, so there is no rollback target"
+          else
+            cat "$err"
+            exit 1
+          fi
+      - name: Apply D1 migrations (remote)
+        if: steps.fresh.outputs.fresh == 'true' && steps.d1-migrations.outputs.apply == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: ./node_modules/.bin/wrangler d1 migrations apply CATALOG --remote -c wrangler.deploy.toml --env=""
+      - id: deploy
+        name: Deploy the Worker
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Structured (ND-JSON) output, read below for the version id.
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
+        # The version message identifies this run's version even when
+        # wrangler fails before writing its deploy output entry.
+        run: ./node_modules/.bin/wrangler deploy -c wrangler.deploy.toml --env="" --message "ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}" --no-bundle release/entry.js
+      # An unsigned GET must be refused with 403 and an S3 AccessDenied
+      # body. Retries cover the propagation window right after deploy.
+      - id: smoke
+        name: Smoke test (unsigned GET is refused)
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        env:
+          VELMORA_S3_HOST: ${{ vars.VELMORA_S3_HOST }}
+          VELMORA_S3_HOSTS: ${{ vars.VELMORA_S3_HOSTS }}
+        run: |
+          set -euo pipefail
+          hosts=("$VELMORA_S3_HOST")
+          if [ -n "$VELMORA_S3_HOSTS" ]; then
+            IFS=, read -r -a entries <<< "$VELMORA_S3_HOSTS"
+            for entry in "${entries[@]}"; do
+              hosts+=("${entry%%=*}")
+            done
+          fi
+          bash smoke/unsigned-get.sh "${hosts[@]}"
+      # On any failure or cancellation after the rollback target was
+      # recorded: roll back to that exact version, but only when the active
+      # version is the one this run deployed (from the wrangler output), so
+      # a deployment made outside this job is never replaced. Any other
+      # state fails the step for a manual check.
+      - name: Roll back to the recorded version
+        if: ${{ (failure() || cancelled()) && steps.prev.outputs.version != '' }}
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PREV_VERSION: ${{ steps.prev.outputs.version }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
+        run: |
+          set -euo pipefail
+          deployed=""
+          if [ -f "$WRANGLER_OUTPUT_FILE_PATH" ]; then
+            deployed=$(jq -r 'select(.type == "deploy") | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH" | tail -n 1)
+          fi
+          out="${RUNNER_TEMP}/deployments-after.json"
+          active=""
+          for _ in 1 2 3; do
+            if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out"; then
+              active=$(jq -r 'if (.versions | length) == 1 and .versions[0].percentage == 100 then .versions[0].version_id else empty end' "$out")
+              break
+            fi
+            sleep 5
+          done
+          if [ -n "$active" ] && [ "$active" = "$PREV_VERSION" ]; then
+            echo "rollback: active version is still ${PREV_VERSION}; nothing to roll back"
+            exit 0
+          fi
+          # wrangler writes its deploy output entry only after the trigger
+          # and queue-consumer updates, so a failure or cancellation there
+          # leaves no id although the new version is live. Adopt the active
+          # version only if its message is exactly this run's.
+          if [ -z "$deployed" ] && [ -n "$active" ]; then
+            message=""
+            if ./node_modules/.bin/wrangler versions view "$active" --json -c wrangler.deploy.toml --env="" > "${RUNNER_TEMP}/active-version.json"; then
+              message=$(jq -r '.annotations["workers/message"] // empty' "${RUNNER_TEMP}/active-version.json")
+            fi
+            if [ "$message" = "ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}" ]; then
+              echo "rollback: active version ${active} carries this run's message; treating it as this run's deploy"
+              deployed="$active"
+            fi
+          fi
+          if [ -z "$deployed" ]; then
+            echo "::error::rollback: this run has no deployed version id and the active version is '${active:-unknown}', not ${PREV_VERSION}; not rolling back, check manually"
+            exit 1
+          fi
+          if [ -n "$active" ] && [ "$active" != "$deployed" ]; then
+            echo "::error::rollback: active version ${active} is neither ${PREV_VERSION} nor this run's ${deployed}; not rolling back, check manually"
+            exit 1
+          fi
+          # active is this run's version, or could not be read after a
+          # deploy this run made: restore the recorded version.
+          ./node_modules/.bin/wrangler rollback "$PREV_VERSION" -c wrangler.deploy.toml --env="" \
+            --message "automatic rollback: deploy job failed or was cancelled" -y
+          echo "Deploy failed or was cancelled; rolled back from \`${deployed}\` to Worker version \`${PREV_VERSION}\`." >> "$GITHUB_STEP_SUMMARY"
+      - name: Record the Worker version id
+        if: steps.fresh.outputs.fresh == 'true'
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
+          PREV_VERSION: ${{ steps.prev.outputs.version }}
+          STAGED_DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          version_id=$(jq -r 'select(.type == "deploy") | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH" 2>/dev/null | tail -n 1 || true)
+          # The deploy already passed its smoke test; a missing id is a
+          # reporting problem only and must not trigger a rollback.
+          if [ -z "$version_id" ]; then
+            echo "::warning::no version id in the wrangler output"
+            version_id="unknown (see the deploy step log)"
+          fi
+          {
+            echo "### Worker deployed"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Production S3 release modules SHA-256: \`${STAGED_DIGEST}\`"
+            echo "- Worker version id: \`${version_id}\`"
+            echo "- Previous version id: \`${PREV_VERSION:-none}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Reached only when every step above succeeded.
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.fresh.outputs.fresh == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
+
+  # Apply the alerts rollout only after the S3 Worker smoke check has passed.
+  # A separate job keeps alerts failures from rolling back the S3 Worker.
+  deploy-alerts:
+    name: deploy alerts (production)
+    needs: [deploy]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    environment:
+      name: production
+    outputs:
+      # true only when the alerts deploy ran and succeeded.
+      deployed: ${{ steps.deployed.outputs.deployed }}
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - id: fresh
+        name: Check that this commit is still the tip of main
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.fresh.outputs.fresh == 'true'
+        with:
+          persist-credentials: false
+      - name: Install pinned Wrangler
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Deploy and smoke-test the alerts Worker
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: workers/alerts
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
+          VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
+        run: bash tools/deploy.sh
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.fresh.outputs.fresh == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
+
+  # The console Worker (apps/console) is promoted after the S3 Worker. It needs
+  # a Web Analytics site token and an Access session for its smoke test, both
+  # stored in the `production` environment. Without them the job skips with a
+  # warning and the S3 Worker is unaffected.
+  deploy-console:
+    name: deploy console (production)
+    needs: [deploy]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    environment:
+      name: production
+    permissions:
+      contents: read
+    outputs:
+      # true only when the console was promoted and verified.
+      deployed: ${{ steps.deployed.outputs.deployed }}
+      # Why the console was not deployed: credentials (the smoke credentials
+      # are empty) or stale (main moved on). Empty when it was deployed.
+      skipped: ${{ steps.gate.outputs.skipped }}
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # Decides whether to promote. Only the two emptiness checks read the
+      # smoke credentials, and they never reach this step's environment.
+      - id: gate
+        name: Check the console credentials and that this commit is still the tip of main
+        env:
+          HAVE_CREDENTIALS: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT != '' && secrets.VELMORA_WEB_ANALYTICS_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAVE_CREDENTIALS" != "true" ]]; then
+            echo "::warning::Console not deployed: set CONSOLE_SMOKE_ACCESS_JWT and VELMORA_WEB_ANALYTICS_TOKEN in the production environment (apps/console/README.md)."
+            echo "skipped=credentials" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "Console deploy skipped: main moved to ${tip}; the newer run deploys." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "skipped=stale" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
+        if: steps.gate.outputs.run == 'true'
+      - name: Promote the console
+        if: steps.gate.outputs.run == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CONSOLE_SMOKE_ACCESS_JWT: ${{ secrets.CONSOLE_SMOKE_ACCESS_JWT }}
+          VELMORA_WEB_ANALYTICS_TOKEN: ${{ secrets.VELMORA_WEB_ANALYTICS_TOKEN }}
+        run: exec python3 apps/console/tools/deploy.py production
+      - id: deployed
+        name: Mark the deploy as done
+        if: steps.gate.outputs.run == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
+
+  # Marks the commit only with what happened: completed when the S3 Worker,
+  # the alerts Worker and the console all deployed; a partial success when
+  # only the console was skipped for its missing smoke credentials; superseded
+  # when main moved on and a newer run exists; failure otherwise.
+  publish-status:
+    name: Publish deploy commit status
+    needs: [deploy-build, deploy, deploy-alerts, deploy-console]
+    if: ${{ !cancelled() && needs.deploy-build.result == 'success' }}
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write # Publish the deploy / production commit status.
+      actions: read # Find the newer main run when this one was superseded.
+    steps:
+      - name: Publish deploy commit status
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          ALERTS_RESULT: ${{ needs.deploy-alerts.result }}
+          CONSOLE_RESULT: ${{ needs.deploy-console.result }}
+          DEPLOY_DEPLOYED: ${{ needs.deploy.outputs.deployed }}
+          ALERTS_DEPLOYED: ${{ needs.deploy-alerts.outputs.deployed }}
+          CONSOLE_DEPLOYED: ${{ needs.deploy-console.outputs.deployed }}
+          CONSOLE_SKIPPED: ${{ needs.deploy-console.outputs.skipped }}
+        with:
+          script: |
+            const env = process.env;
+            const failed = [env.DEPLOY_RESULT, env.ALERTS_RESULT, env.CONSOLE_RESULT].includes("failure");
+            const s3 = env.DEPLOY_DEPLOYED === "true";
+            const alerts = env.ALERTS_DEPLOYED === "true";
+            const console_ = env.CONSOLE_DEPLOYED === "true";
+            let state = "failure";
+            let description = "Production deploy did not complete.";
+            if (s3 && alerts && console_) {
+              state = "success";
+              description = "Production deploy completed.";
+            } else if (s3 && alerts && !console_ && env.CONSOLE_SKIPPED === "credentials") {
+              state = "success";
+              description = "S3 and alerts deployed; console skipped (smoke credentials missing).";
+            } else if (!failed) {
+              // Nothing failed, so a part was skipped because main moved on.
+              // That is only a success when a newer run is deploying main.
+              const { owner, repo } = context.repo;
+              const tip = (await github.rest.repos.getBranch({ owner, repo, branch: "main" })).data.commit.sha;
+              if (tip !== context.sha) {
+                const runs = await github.rest.actions.listWorkflowRuns({
+                  owner, repo, workflow_id: "deploy-production.yml", head_sha: tip, per_page: 1,
+                });
+                if (runs.data.total_count > 0) {
+                  state = "success";
+                  description = "Superseded by a newer main deploy.";
+                }
+              }
+            }
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state,
+              context: "deploy / production",
+              description,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+  # Reports a failed production build or deploy through the alerts Worker
+  # (workers/alerts). Both values live in the `production` environment:
+  # vars.ALERTS_INGEST_URL and secrets.ALERTS_INGEST_TOKEN; without them
+  # this job only writes a warning. It never fails the run itself. The
+  # token reaches curl on stdin, never argv, and curl's own messages (which
+  # would name the host) stay out of the public log.
+  deploy-alert:
+    name: deploy alert
+    needs: [deploy-build, deploy, deploy-alerts, deploy-console]
+    if: ${{ always() && (needs.deploy-build.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs.deploy-alerts.result == 'failure' || needs.deploy-alerts.result == 'cancelled' || needs.deploy-console.result == 'failure' || needs.deploy-console.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: production
+    permissions:
+      contents: read
+    steps:
+      - name: Report the failed deploy
+        env:
+          ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
+          ALERTS_INGEST_TOKEN: ${{ secrets.ALERTS_INGEST_TOKEN }}
+          BUILD_RESULT: ${{ needs.deploy-build.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          ALERTS_DEPLOY_RESULT: ${{ needs.deploy-alerts.result }}
+          CONSOLE_DEPLOY_RESULT: ${{ needs.deploy-console.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          if [ -z "${ALERTS_INGEST_URL}" ] || [ -z "${ALERTS_INGEST_TOKEN}" ]; then
+            echo "::warning::deploy alert not sent: ALERTS_INGEST_URL or ALERTS_INGEST_TOKEN is not set in the production environment"
+            exit 0
+          fi
+          body=$(jq -n --arg sha "$GITHUB_SHA" --arg b "$BUILD_RESULT" --arg d "$DEPLOY_RESULT" --arg a "$ALERTS_DEPLOY_RESULT" --arg c "$CONSOLE_DEPLOY_RESULT" --arg run "$RUN_URL" '
+            ($a == "failure" or $a == "cancelled") as $alerts_failed
+            | ($c == "failure" or $c == "cancelled") as $console_failed | {
+            source: "ci",
+            key: (if $alerts_failed then "alerts-deploy-failed" else "deploy-failed" end),
+            title: (if $alerts_failed then "Alerts production rollout failed"
+                    elif $console_failed and $d == "success" then "Console production deploy failed"
+                    else "Production deploy failed" end),
+            detail: ("Commit \($sha): deploy build \($b), deploy \($d), deploy alerts \($a), deploy console \($c). "
+              + (if $b == "failure" then "The build failed, so nothing was deployed; production is unchanged."
+                 elif $alerts_failed then "See the alerts deploy job for the rollout and rollback result."
+                 elif $console_failed and ($d == "success") then "The console deploy job failed or was cancelled; the S3 Worker and alerts deploys are unaffected. See the deploy console job for the promotion and rollback result."
+                 else "The deploy job rolls back to the version before it when it can; whether it did, or asks for a manual check, is in the run'"'"'s \"Roll back to the recorded version\" step." end)
+              + " Run: \($run)")}')
+          if printf 'Authorization: Bearer %s\n' "$ALERTS_INGEST_TOKEN" \
+            | curl -fs --max-time 30 -H @- -H 'Content-Type: application/json' \
+                --data "$body" "${ALERTS_INGEST_URL%/}/v1/alert" >/dev/null 2>&1; then
+            echo "deploy alert sent"
+          else
+            echo "::warning::deploy alert could not be delivered"
+          fi

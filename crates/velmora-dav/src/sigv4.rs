@@ -1,12 +1,6 @@
-//! SigV4 for the requests the gateway sends to the storage Worker,
-//! signed with the caller's own app password.
-//!
-//! Header authorization, path style, `UNSIGNED-PAYLOAD`: the request
-//! travels over a service binding inside the account and never over the
-//! Internet, and the storage Worker reads every body itself. The path
-//! and query are sent exactly in their canonical form (RFC 3986
-//! unreserved characters as they are, every other byte `%XX`), so what
-//! is signed is what is sent.
+//! Use SigV4 with `UNSIGNED-PAYLOAD` over the private service binding.
+//! Send the canonical path and query verbatim so the storage Worker
+//! verifies the exact bytes we signed.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -207,11 +201,8 @@ mod tests {
             .contains(&("content-type".into(), value.trim().into())));
     }
 
-    /// The example of the AWS SigV4 documentation for a GET with a
-    /// header-signed request (examplebucket, `test.txt`, Range), with the
-    /// payload hash replaced by `UNSIGNED-PAYLOAD`: the shape of the
-    /// canonical request is fixed here; the storage Worker's verifier
-    /// checks the signature in the integration tests.
+    /// AWS's header-signed GET example with `UNSIGNED-PAYLOAD`.
+    /// Integration tests verify the signature against the storage Worker.
     #[test]
     fn signs_a_canonical_target() {
         let creds = Credentials {
