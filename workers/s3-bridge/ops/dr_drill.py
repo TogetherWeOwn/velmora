@@ -1074,10 +1074,10 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     buckets and objects, so only counts and list lengths leave, and the
     ids they list go to the private `Evidence` alone, never the bucket or
     object names. A pass that has not ended shows no exit status."""
+    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None)
     token = Path(token_file).read_text().strip()
     evidence = Evidence(state.work)
     run = evidence.passes + 1
-    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None)
     body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms})}
     counts = {k: 0 for k in REPLAY_SUMS}
     # The script keeps these unique; digests only, and at most SEEN_CAP of

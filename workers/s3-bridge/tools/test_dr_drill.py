@@ -318,6 +318,17 @@ class ReplayTest(unittest.TestCase):
                                              ("held_missing", new), ("held_missing", old)])
             self.assertEqual([x["unlisted"] for x in lines if x.get("call") == 2], [{"held_missing": 50}] * 2)
 
+    def test_a_refused_pass_never_keeps_the_last_result(self):
+        with tempfile.TemporaryDirectory() as work:
+            token = Path(work) / "admin.token"
+            token.write_text("t\n")
+            dr_drill.replay(dr_drill.State(work), "h", token, 5, step=lambda *a: (200, report(next=None), 0))
+            (Path(work) / "replay-evidence.jsonl").chmod(0o640)
+            with self.assertRaises(SystemExit):
+                dr_drill.replay(dr_drill.State(work), "h", token, 5,
+                                step=lambda *a: (200, report(next=None), 0))
+            self.assertIsNone(dr_drill.State(work).data["facts"]["replay_exit"])
+
     def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
         real = dr_drill.post_with_deadline
         try:
