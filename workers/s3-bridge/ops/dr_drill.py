@@ -987,13 +987,23 @@ class Evidence:
     as progress, and one when the pass ends: a pass without its end line
     was cut off. Each id the Worker listed is kept once across passes and
     restarts. `unlisted` counts what a total had beyond its listed ids;
-    those stay unresolved. `held_missing` names extents: which versions
-    use them is not in the answer, so that stays unresolved too."""
+    those stay unresolved. `held_missing` names extents, not versions:
+    `link_pieces` adds the versions from the restored catalogue.
+
+    `pieces` maps each held-missing id to the catalogue of the pass that
+    found it. `links` holds the link answers of this catalogue given since
+    the newest pass started (an older one may predate rows that pass
+    published): a version list, an unresolved reason, or `ambiguous` when
+    two answers differ."""
 
     def __init__(self, work):
         self.path = Path(work) / "replay-evidence.jsonl"
         self.passes = 0
         self.known = set()
+        self.pieces = {}
+        self.links = {}
+        self.unlisted = 0
+        catalogue = None
         if not self.path.exists():
             os.close(private_file(self.path))
             dir_fd = os.open(self.path.parent, os.O_RDONLY)
@@ -1008,9 +1018,20 @@ class Evidence:
                 entry = json.loads(line)
             except ValueError:  # empty, or cut off by a stop mid-write
                 continue
-            self.passes += "since_ms" in entry
+            if "since_ms" in entry:
+                self.passes += 1
+                catalogue = entry.get("catalogue")
+                self.links = {}
             for k, ids in entry.get("found", {}).items():
                 self.known.update((k, i) for i in ids)
+            for i in entry.get("found", {}).get("held_missing", []):
+                self.pieces.setdefault(i, catalogue)
+            self.unlisted += entry.get("unlisted", {}).get("held_missing", 0)
+            answers = {**entry.get("unresolved", {}),
+                       **{p: sorted(map(tuple, v)) for p, v in entry.get("linked", {}).items()}}
+            for p, answer in answers.items():
+                key = (entry["catalogue"], p)
+                self.links[key] = answer if self.links.get(key, answer) == answer else "ambiguous"
 
     def write(self, entry):
         """Appends one line and syncs it. Each line starts a new line, so
@@ -1074,7 +1095,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     buckets and objects, so only counts and list lengths leave, and the
     ids they list go to the private `Evidence` alone, never the bucket or
     object names. A pass that has not ended shows no exit status."""
-    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None)
+    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None, replay_links=None)
     token = Path(token_file).read_text().strip()
     evidence = Evidence(state.work)
     run = evidence.passes + 1
@@ -1088,7 +1109,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     calls = resent = 0
     code = None
     try:
-        evidence.write({"pass": run, "since_ms": since_ms})
+        evidence.write({"pass": run, "since_ms": since_ms, "catalogue": catalogue_of(state)})
     except OSError:
         log("replay_evidence_unwritten", call=0)
         code = 1
@@ -1169,11 +1190,12 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     return code, counts, lengths
 
 
-def replay_to_end(state, host, since_ms, margin_ms=None):
+def replay_to_end(state, host, since_ms, margin_ms=None, pg=None):
     """The Restore runbook's step 4: replay from the restore point; when
     its only finding is pinned copies released since (`held_missing`),
     replay again from 0. Any other damage, or a retried call (exit 3,
-    whose diagnostics may be incomplete), fails the drill."""
+    whose diagnostics may be incomplete), fails the drill. Then the
+    missing pieces are linked to their versions on the branch `pg`."""
     token = state.work / "admin.token"
     deadline = time.monotonic() + 6 * 3600
     code, counts, lists = replay(state, host, token, since_ms, margin_ms, deadline=deadline)
@@ -1182,8 +1204,96 @@ def replay_to_end(state, host, since_ms, margin_ms=None):
             and not counts.get("damaged_total") and not counts.get("other_bucket_total")):
         log("replay_again_from_0", held_missing=counts["held_missing_total"])
         code, counts, lists = replay(state, host, token, 0, deadline=deadline)
+    if pg is not None:
+        link_pieces(state, pg)
     if code != 0:
         raise DrillError(f"replay exit status {code}")
+
+
+def catalogue_of(state):
+    stamp = state.data["facts"].get("stamp")
+    return f"drill-{stamp}" if stamp else None
+
+
+PIECE_ID = re.compile(r"x_[0-9a-f]{26}")
+GENERATION_ID = re.compile(r"g_[0-9a-f]{29}")
+LINK_BATCH = 500
+
+
+def link_pieces(state, pg):
+    """Links each missing piece in the evidence to every version that
+    uses it (`generation_extents`) on the restored branch `pg`, with the
+    version's state and the owner of its bucket, in one read-only
+    snapshot per batch, each batch synced before the next. It links only
+    on the branch keyed to this run's catalogue once its replay has
+    ended. A piece the catalogue lacks is `absent`, one no version uses
+    is `no_version`, a malformed id is never sent; anything else that
+    cannot be read so leaves the rest unlinked. Already answered pieces
+    are skipped, so a restart resumes. Only counts reach the log."""
+    catalogue = catalogue_of(state)
+    evidence = Evidence(state.work)
+    todo = [p for p, c in evidence.pieces.items()
+            if c == catalogue and (catalogue, p) not in evidence.links]
+    stopped = None
+    for at in range(0, len(todo), LINK_BATCH):
+        batch = todo[at:at + LINK_BATCH]
+        ids = ",".join(f"'{p}'" for p in batch if PIECE_ID.fullmatch(p)) or "NULL"
+        try:
+            proc = psql(pg, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                        "SELECT 'catalogue|' || catalogue_id FROM rollback_stamp WHERE id = 1;\n"
+                        "SELECT 'restore|' || state FROM restore_state WHERE id = 1;\n"
+                        f"SELECT 'extent|' || id FROM extents WHERE id IN ({ids});\n"
+                        "SELECT 'link|' || ge.extent_id || '|' || g.id || '|' || g.state || '|' || b.owner "
+                        "FROM generation_extents ge JOIN generations g ON g.id = ge.generation_id "
+                        f"JOIN buckets b ON b.id = g.bucket_id WHERE ge.extent_id IN ({ids});\n"
+                        "COMMIT;\n", check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            stopped = "lookup_failed"
+            break
+        rows = [line.split("|", 4) for line in proc.stdout.splitlines()] if proc.returncode == 0 else []
+        seen = {r[0]: r[1] for r in rows if len(r) == 2}
+        if proc.returncode or any(r[0] not in ("catalogue", "restore", "extent", "link") for r in rows):
+            stopped = "lookup_failed"
+        elif seen.get("catalogue") != catalogue:
+            stopped = "other_catalogue"
+        elif seen.get("restore") != "complete":
+            stopped = "replay_unfinished"
+        if stopped:
+            break
+        present = {r[1] for r in rows if r[0] == "extent"}
+        versions = {}
+        for r in rows:
+            if r[0] != "link":
+                continue
+            if len(r) != 5 or not GENERATION_ID.fullmatch(r[2]) or r[3] not in ("live", "superseded", "deleted"):
+                stopped = "lookup_failed"
+                break
+            versions.setdefault(r[1], []).append(r[2:])
+        if stopped:
+            break
+        linked = {p: sorted(versions[p]) for p in batch if p in versions}
+        unresolved = {p: "malformed" if not PIECE_ID.fullmatch(p) else
+                      "no_version" if p in present else "absent" for p in batch if p not in versions}
+        try:
+            evidence.write({"catalogue": catalogue, "linked": linked, "unresolved": unresolved})
+        except OSError:
+            log("replay_links_unwritten", batch=at // LINK_BATCH + 1)
+            stopped = "unwritten"
+            break
+        evidence.links.update({(catalogue, p): v for p, v in {**unresolved, **linked}.items()})
+    reasons = {}
+    for p, c in evidence.pieces.items():
+        answer = evidence.links.get((catalogue, p)) if c == catalogue else "other_catalogue"
+        if answer is None:
+            answer = stopped or "unlinked"
+        if not isinstance(answer, list):
+            reasons[answer] = reasons.get(answer, 0) + 1
+    if evidence.unlisted:
+        reasons["unlisted"] = evidence.unlisted
+    summary = {"linked": sum(isinstance(v, list) for (c, _), v in evidence.links.items() if c == catalogue),
+               "unresolved": reasons}
+    state.fact(replay_links=summary)
+    log("replay_links", **summary)
 
 
 def prepare(args, state, ps):
@@ -1427,7 +1537,7 @@ def cmd_rehearse(args):
         check_fenced(host, admin, cred, bucket)
         state.mark("replay_start")
         margin = restore_point - state.data["times"][f"{BRANCH_PREFIX}{stamp}-src_requested"]
-        replay_to_end(state, host, restore_point, max(margin, 0))
+        replay_to_end(state, host, restore_point, max(margin, 0), pg=rst_migrate)
         state.mark("replay_end")
 
         # 4. Every acknowledged write is back, then writes reopen.
@@ -1509,7 +1619,7 @@ def cmd_drill(args):
         wait_http(host)
         check_fenced(host, admin, None, None)
         state.mark("replay_start")
-        replay_to_end(state, host, restore_point)
+        replay_to_end(state, host, restore_point, pg=migrate)
         state.mark("replay_end")
         after = sampled()
         done = psql(migrate, "SELECT state FROM restore_state WHERE id = 1;").stdout.strip()

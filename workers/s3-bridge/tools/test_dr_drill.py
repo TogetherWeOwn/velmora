@@ -329,6 +329,33 @@ class ReplayTest(unittest.TestCase):
                                 step=lambda *a: (200, report(next=None), 0))
             self.assertIsNone(dr_drill.State(work).data["facts"]["replay_exit"])
 
+    def test_pieces_link_only_on_this_runs_ended_catalogue(self):
+        piece, version = "x_" + "1" * 26, "g_" + "2" * 29
+        branch = {"catalogue": "drill-1", "restore": "complete"}
+
+        def psql(pg, sql, check=True):
+            rows = [f"catalogue|{branch['catalogue']}", f"restore|{branch['restore']}",
+                    f"extent|{piece}", f"link|{piece}|{version}|live|t_owner"]
+            return dr_drill.subprocess.CompletedProcess([], 0, "\n".join(rows), "")
+        held = report(held_missing_total=1, held_missing=[piece], next=None)
+        real = dr_drill.psql
+        dr_drill.psql = psql
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                state = dr_drill.State(work)
+                state.fact(stamp="1")
+                (Path(work) / "admin.token").write_text("t\n")
+                for catalogue, restore, linked in (("drill-2", "complete", 0), ("drill-1", "replaying", 0),
+                                                   ("drill-1", "complete", 1)):
+                    branch.update(catalogue=catalogue, restore=restore)
+                    dr_drill.replay(state, "h", Path(work) / "admin.token", 5, step=lambda *a: (200, held, 0))
+                    dr_drill.link_pieces(state, {})
+                    self.assertEqual(state.data["facts"]["replay_links"]["linked"], linked)
+                links = dr_drill.Evidence(work).links
+                self.assertEqual(links, {("drill-1", piece): [(version, "live", "t_owner")]})
+        finally:
+            dr_drill.psql = real
+
     def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
         real = dr_drill.post_with_deadline
         try:

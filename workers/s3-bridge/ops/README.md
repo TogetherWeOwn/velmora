@@ -3369,10 +3369,16 @@ The replay's findings stay in `replay-evidence.jsonl` (mode 0600), which
 teardown keeps: each id an answer lists, once, synced before the call
 counts as progress. A pass with no `exit` line was cut off and proves
 nothing, and `state.json` shows no `replay_exit` until a pass ends.
-`unlisted` counts the ids a total had beyond the 100 a call lists; they
-stay unresolved. `held_missing` names extents, and the answer does not
-say which versions use one. Delete the directory once the findings are
-dealt with.
+`unlisted` counts the ids a total had beyond the 100 a call lists, per
+pass (one piece can count in both passes); they stay unresolved.
+`held_missing` names extents, not versions, so after the last pass the
+drill links each one to every version that uses it on the restored
+branch (`generation_extents`, with the version's state and its bucket's
+owner) and appends that to the same file, synced per batch. It links
+only on the branch keyed to this run's catalogue once the replay has
+ended, and links made before a later pass do not count. Anything else
+stays unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Delete the directory once the findings are dealt with.
 
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
