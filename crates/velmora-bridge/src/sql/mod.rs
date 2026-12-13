@@ -163,6 +163,35 @@ pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] 
     scrub::range_queries(dialect)
 }
 
+// W1 already serializes this batch with the previous catalogue writer.
+// The quota sees each bucket counter after this batch's net change.
+// Read at most 101 buckets, even for a tenant created before quotas.
+const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
+    SELECT totals.buckets, totals.stored
+    FROM buckets b JOIN tenants t ON t.id = b.owner
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS buckets, coalesce(sum(CASE WHEN ?2::bigint IS NOT NULL THEN
+            (SELECT u.live_bytes FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = owned.id)
+        END), 0) AS stored
+        FROM (SELECT id FROM buckets WHERE owner = t.id ORDER BY name LIMIT 101) owned
+    ) totals
+    WHERE b.id = ?1 AND t.external_ref <> ?3
+      AND (?4::bigint IS NULL OR t.created_at_ms >= ?4)
+), refusal AS (
+    SELECT CASE
+        WHEN buckets > 100 THEN 1
+        WHEN ?2::bigint IS NULL THEN NULL
+        WHEN NOT EXISTS (SELECT 1 FROM usage_global WHERE id = 1 AND all_g = 1) THEN 3
+        WHEN stored > ?2 THEN 2
+    END AS reason FROM usage
+)
+INSERT INTO tx_customer_quota(reason) SELECT reason FROM refusal WHERE reason IS NOT NULL";
+
+struct CustomerQuotas {
+    storage_limit: i64,
+    tenant_created_since: Option<UnixMs>,
+}
+
 pub struct SqlCatalog<S: Sql> {
     pub sql: S,
     gate: Option<Rc<dyn PermitGate>>,
@@ -170,6 +199,7 @@ pub struct SqlCatalog<S: Sql> {
     cors_enabled: bool,
     cors_cache: cors::Cache,
     versioning_puts: bool,
+    customer_quotas: Option<CustomerQuotas>,
 }
 
 impl<S: Sql> SqlCatalog<S> {
@@ -198,6 +228,52 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
+    /// Enable quotas with the usage meter's byte allocation, optionally for
+    /// tenants created at or after the given time.
+    pub fn enable_customer_quotas(
+        &mut self,
+        storage_limit: u64,
+        tenant_created_since: Option<UnixMs>,
+    ) -> Result<()> {
+        let Some(storage_limit) = i64::try_from(storage_limit).ok().filter(|limit| *limit > 0)
+        else {
+            return Err(BridgeError::Invalid("invalid customer storage limit"));
+        };
+        if self.sql.dialect() != crate::ports::Dialect::Postgres {
+            return Err(BridgeError::Invalid("customer quotas require PostgreSQL"));
+        }
+        self.customer_quotas = Some(CustomerQuotas {
+            storage_limit,
+            tenant_created_since,
+        });
+        Ok(())
+    }
+
+    fn customer_quota_guard(
+        &self,
+        bucket: &BucketId,
+        create_bucket: bool,
+    ) -> Option<objects::Stmt> {
+        self.customer_quotas.as_ref().map(|quotas| {
+            let allocation = if create_bucket {
+                SqlValue::Null
+            } else {
+                SqlValue::Int(quotas.storage_limit)
+            };
+            (
+                CHECK_CUSTOMER_QUOTA,
+                vec![
+                    SqlValue::Text(bucket.to_string()),
+                    allocation,
+                    SqlValue::Text(crate::types::OPS_TENANT_REF.into()),
+                    quotas
+                        .tenant_created_since
+                        .map_or(SqlValue::Null, |since| SqlValue::Int(since.0)),
+                ],
+            )
+        })
+    }
+
     pub fn new(sql: S) -> Self {
         SqlCatalog {
             sql,
@@ -206,6 +282,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_quotas: None,
         }
     }
 
@@ -217,6 +294,7 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_quotas: None,
         }
     }
 
@@ -1226,6 +1304,22 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+
+    async fn capture_quota_replay_fence(
+        &self,
+    ) -> Result<Option<crate::recovery::QuotaReplayFence>> {
+        if self.customer_quotas.is_none() {
+            return Ok(None);
+        }
+        replay::capture_quota_replay_fence(self).await.map(Some)
+    }
+
+    async fn check_quota_replay_fence(
+        &self,
+        fence: crate::recovery::QuotaReplayFence,
+    ) -> Result<()> {
+        replay::check_quota_replay_fence(self, fence).await
+    }
     async fn restore_import_incomplete(&self) -> Result<bool> {
         let rows = self
             .sql
@@ -1663,6 +1757,10 @@ fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (SELFTEST_READ, "T"),
         (SELFTEST_CLEAN, "T"),
         (IMPORT_INCOMPLETE_PG, ""),
+        (CHECK_CUSTOMER_QUOTA, "TITI"),
+        (CHECK_CUSTOMER_QUOTA, "TITN"),
+        (CHECK_CUSTOMER_QUOTA, "TNTI"),
+        (CHECK_CUSTOMER_QUOTA, "TNTN"),
     ])
 }
 

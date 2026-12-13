@@ -64,7 +64,7 @@ DATA_TABLES = (
     "verifications", "verify_escalations", "verify_raises", "write_intents",
 )
 KEPT_TABLES = ("meta", "restore_state", "rollback_stamp", "schema_migrations", "scrub_state",
-               "tx_closed", "tx_guard", "usage_global")
+               "tx_closed", "tx_customer_quota", "tx_guard", "usage_global")
 
 
 class DrillError(SystemExit):

@@ -300,7 +300,16 @@ async fn create_bucket<C: Catalog, K: Kek>(
         rid,
         answer,
     };
-    match from_store(catalog.bucket_create_once(&once, &bucket).await)? {
+    let created = catalog.bucket_create_once(&once, &bucket).await;
+    if matches!(
+        created,
+        Err(BridgeError::CustomerQuota(
+            crate::types::CustomerQuotaRefusal::BucketLimit
+        ))
+    ) {
+        return Err(Code::BucketLimitReached);
+    }
+    match from_store(created)? {
         OnceOutcome::Applied => {
             schedule_idem_sweep(SWEEP_LIMIT);
             Ok(stored_response(&once.answer))

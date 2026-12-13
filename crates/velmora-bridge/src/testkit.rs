@@ -294,6 +294,9 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+/// The quota guard table: the twin of PostgreSQL stage 0019.
+pub const MIGRATION_CUSTOMER_QUOTAS: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
 
 pub const MIGRATION_BUCKET_CORS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0004_bucket_cors.sql");
@@ -507,7 +510,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_SMOKE_TENANTS)?;
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
-        self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)
+        self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {
@@ -1001,6 +1005,9 @@ pub trait PublishUnrecorded: Catalog {
         Ok(match self.commit_generation(c, None, record).await? {
             PublishOutcome::Applied => Guard::Applied(()),
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1021,6 +1028,9 @@ pub trait PublishUnrecorded: Catalog {
                 Guard::Applied(())
             }
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1040,6 +1050,9 @@ pub trait PublishUnrecorded: Catalog {
         Ok(match self.copy_generation(c, condition, record).await? {
             PublishOutcome::Applied => Guard::Applied(()),
             PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
+            PublishOutcome::QuotaRefused(_, reason) => {
+                return Err(BridgeError::CustomerQuota(reason))
+            }
             PublishOutcome::FencedOverloaded(_) => {
                 return Err(BridgeError::Sql("pg: overloaded".into()))
             }
@@ -1077,6 +1090,9 @@ pub trait PublishUnrecorded: Catalog {
                     Guard::Applied(())
                 }
                 PublishOutcome::Refused(_) | PublishOutcome::Fenced(_) => Guard::Lost,
+                PublishOutcome::QuotaRefused(_, reason) => {
+                    return Err(BridgeError::CustomerQuota(reason))
+                }
                 PublishOutcome::FencedOverloaded(_) => {
                     return Err(BridgeError::Sql("pg: overloaded".into()))
                 }
