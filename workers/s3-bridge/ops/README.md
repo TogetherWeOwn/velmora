@@ -3365,6 +3365,15 @@ at its end and reads back that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
 
+The replay's findings stay in `replay-evidence.jsonl` (mode 0600), which
+teardown keeps: each id an answer lists, once, synced before the call
+counts as progress. A pass with no `exit` line was cut off and proves
+nothing, and `state.json` shows no `replay_exit` until a pass ends.
+`unlisted` counts the ids a total had beyond the 100 a call lists; they
+stay unresolved. `held_missing` names extents, and the answer does not
+say which versions use one. Delete the directory once the findings are
+dealt with.
+
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
 `kofra_migrate` (used only to log in once on the new branch with the
@@ -3406,9 +3415,9 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
    again and replays from the restore point: the same calls, sums and
-   exit status as `catalog-replay.sh`, but the answers (which can name
-   buckets and objects) are reduced to counts in memory and never
-   written to a file. The
+   exit status as `catalog-replay.sh`. The log and `state.json` hold
+   counts only; the ids an answer lists (never a bucket or object name)
+   go to `replay-evidence.jsonl` (see below). The
    restored branch has the source branch's (rotated) passwords, so the
    fresh ones are set with those. A replay whose only finding is
    `held_missing` runs again from 0, as step 4 of the Restore asks;

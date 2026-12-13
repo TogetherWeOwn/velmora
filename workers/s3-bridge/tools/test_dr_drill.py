@@ -258,12 +258,12 @@ class ReplayTest(unittest.TestCase):
             calls = iter(answers)
             result = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
                                      step=lambda token, host, body, deadline: next(calls))
-            self.assertEqual(set(os.listdir(work)) - before, {"state.json"} - before)
+            self.assertEqual(set(os.listdir(work)) - before, {"state.json", "replay-evidence.jsonl"})
             self.assertNotIn("secret-key", (Path(work) / "state.json").read_text())
             return result
 
     def test_sums_and_exit_status_follow_the_script(self):
-        item = {"bucket": "b", "key": "secret-key"}
+        item = "secret-key"
         page = report(extents=2, held_checked=1, unreadable=[item], next=cursor())
         last = report(extents=3, unreadable=[item], next=None)
         code, counts, lists = self.run_replay([(200, page, 0), (200, last, 0)])
@@ -277,6 +277,46 @@ class ReplayTest(unittest.TestCase):
         held = report(held_missing_total=2, held_missing=[item, item], next=None)
         code, counts, lists = self.run_replay([(200, held, 0)])
         self.assertEqual((code, lists["held_missing"]), (2, 2))
+
+    def test_findings_outlive_a_stopped_pass_once_and_never_look_clean(self):
+        old, new = "e-older", "e-newer"
+        one = report(held_checked=3, held_missing_total=1, held_missing=[old], next=cursor(phase="held"))
+        stopped = report(held_missing_total=150, held_missing=[new] * 100,
+                         damaged_unpublished=[{"id": "g-1", "bucket": "b", "key": "secret-key"}],
+                         next=None)
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "admin.token").write_text("t\n")
+            dr_drill.replay(dr_drill.State(work), "h", Path(work) / "admin.token", 5,
+                            step=lambda *a: (200, report(next=None), 0))
+            answers = iter([(200, one, 0), (200, stopped, 0)])
+
+            def stop_at_log(event, **fields):
+                if event == "replay_call" and fields["call"] == 2:
+                    raise KeyboardInterrupt
+            real = dr_drill.log
+            dr_drill.log = stop_at_log
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    dr_drill.replay(dr_drill.State(work), "h", Path(work) / "admin.token", 5,
+                                    step=lambda *a: next(answers))
+            finally:
+                dr_drill.log = real
+            self.assertIsNone(dr_drill.State(work).data["facts"]["replay_exit"])
+            answers = iter([(200, one, 0), (200, stopped, 0)])
+            code = dr_drill.replay(dr_drill.State(work), "h", Path(work) / "admin.token", 5,
+                                   step=lambda *a: next(answers))[0]
+            self.assertEqual(code, 2)
+            path = Path(work) / "replay-evidence.jsonl"
+            self.assertEqual(dr_drill.stat.S_IMODE(path.stat().st_mode), 0o600)
+            text = path.read_text()
+            self.assertNotIn("secret-key", text)
+            lines = [json.loads(x) for x in text.split("\n") if x]
+            self.assertEqual([x.get("exit", "-") for x in lines if "call" not in x],
+                             ["-", 0, "-", "-", 2])
+            found = [(k, i) for x in lines for k, ids in x.get("found", {}).items() for i in ids]
+            self.assertEqual(sorted(found), [("damaged_unpublished", "g-1"),
+                                             ("held_missing", new), ("held_missing", old)])
+            self.assertEqual([x["unlisted"] for x in lines if x.get("call") == 2], [{"held_missing": 50}] * 2)
 
     def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
         real = dr_drill.post_with_deadline
@@ -304,7 +344,8 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(self.run_replay([(200, report(next=bad), 0)])[0], 1)
         for bad in (report(next=None, damaged=["a"]), report(next=None, held_missing=["a"]),
                     report(next=None, other_bucket_total=1, other_bucket=["a", "b"]),
-                    report(next=None, extents=1 << 63)):
+                    report(next=None, extents=1 << 63), report(next=None, unreadable=[{"key": "k"}]),
+                    report(next=None, damaged_unpublished=["g"])):
             self.assertFalse(dr_drill.well_formed(bad))
         page = report(extents=1, next=cursor(phase="held", name="n", run_ms=1))
         last = report(extents=1, next=None)

@@ -972,6 +972,72 @@ def well_formed_cursor(cursor):
     return cursor["phase"] in REPLAY_PHASES
 
 
+def finding_id(k, item):
+    """The id a list entry names. `damaged_unpublished` entries also carry
+    a bucket and an object key, which are never kept."""
+    if k != "damaged_unpublished":
+        return item
+    return item.get("id") if isinstance(item, dict) else None
+
+
+class Evidence:
+    """The replay's findings, private to the run: `replay-evidence.jsonl`
+    (0600) in the work directory, which teardown keeps. One line when a
+    pass starts, one per accepted answer, synced before the call counts
+    as progress, and one when the pass ends: a pass without its end line
+    was cut off. Each id the Worker listed is kept once across passes and
+    restarts. `unlisted` counts what a total had beyond its listed ids;
+    those stay unresolved. `held_missing` names extents: which versions
+    use them is not in the answer, so that stays unresolved too."""
+
+    def __init__(self, work):
+        self.path = Path(work) / "replay-evidence.jsonl"
+        self.passes = 0
+        self.known = set()
+        if not self.path.exists():
+            os.close(private_file(self.path))
+            dir_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        if stat.S_IMODE(self.path.stat().st_mode) & 0o077:
+            raise DrillError(f"{self.path.name} must not be readable by group or others")
+        for line in self.path.read_bytes().split(b"\n"):
+            try:
+                entry = json.loads(line)
+            except ValueError:  # empty, or cut off by a stop mid-write
+                continue
+            self.passes += "since_ms" in entry
+            for k, ids in entry.get("found", {}).items():
+                self.known.update((k, i) for i in ids)
+
+    def write(self, entry):
+        """Appends one line and syncs it. Each line starts a new line, so
+        one cut off by a stop never runs into the next."""
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            data = b"\n" + json.dumps(entry, sort_keys=True).encode()
+            if os.write(fd, data) != len(data):
+                raise OSError("short write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def call(self, n, call, answer):
+        found = {}
+        for k in (*REPLAY_LISTS, "damaged"):
+            new = [i for i in dict.fromkeys(finding_id(k, x) for x in answer.get(k, []))
+                   if (k, i) not in self.known]
+            if new:
+                found[k] = new
+        unlisted = {k: answer.get(total, 0) - len(answer.get(k, []))
+                    for k, total in REPLAY_FIRST_IDS.items()}
+        self.write({"pass": n, "call": call, "found": found,
+                    "unlisted": {k: v for k, v in unlisted.items() if v}})
+        self.known.update((k, i) for k, ids in found.items() for i in ids)
+
+
 def well_formed(answer):
     """A whole replay report: `next` present (null or a cursor object), every
     field the Worker always writes present (it leaves out only
@@ -995,7 +1061,8 @@ def well_formed(answer):
     for k in (*REPLAY_LISTS, "damaged"):
         if k not in answer and k not in REPLAY_OPTIONAL:
             return False
-        if not isinstance(answer.get(k, []), list):
+        items = answer.get(k, [])
+        if not isinstance(items, list) or not all(type(finding_id(k, i)) is str for i in items):
             return False
     return all(len(answer.get(k, [])) <= answer.get(total, 0) for k, total in REPLAY_FIRST_IDS.items())
 
@@ -1004,9 +1071,13 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
            deadline=None):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
     same sums and exit status) driven from here. Its answers can name
-    buckets and objects, so they are reduced to counts in memory and no
-    answer is ever written: only counts and list lengths leave."""
+    buckets and objects, so only counts and list lengths leave, and the
+    ids they list go to the private `Evidence` alone, never the bucket or
+    object names. A pass that has not ended shows no exit status."""
     token = Path(token_file).read_text().strip()
+    evidence = Evidence(state.work)
+    run = evidence.passes + 1
+    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None)
     body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms})}
     counts = {k: 0 for k in REPLAY_SUMS}
     # The script keeps these unique; digests only, and at most SEEN_CAP of
@@ -1016,6 +1087,11 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     lengths = {k: 0 for k in REPLAY_LISTS}
     calls = resent = 0
     code = None
+    try:
+        evidence.write({"pass": run, "since_ms": since_ms})
+    except OSError:
+        log("replay_evidence_unwritten", call=0)
+        code = 1
     if deadline is None:
         deadline = time.monotonic() + limit_s
     while code is None:
@@ -1058,6 +1134,12 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
                 lengths[k] += len(items)
         counts["damaged_total"] = answer.get("damaged_total", 0)
         lengths["damaged"] = len(answer.get("damaged", []))
+        try:
+            evidence.call(run, calls, answer)
+        except OSError:
+            log("replay_evidence_unwritten", call=calls)
+            code = 1
+            break
         log("replay_call", call=calls, extents=counts["extents"],
             phase=answer["next"]["phase"] if answer["next"] is not None else None)
         if answer.get("next") is None:
@@ -1074,6 +1156,11 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
             code = 2
         if resent:
             code = 3
+    try:
+        evidence.write({"pass": run, "exit": code})
+    except OSError:
+        log("replay_evidence_unwritten", call=calls)
+        code = 1
     runs = state.data["facts"].get("replays", []) + [
         {"since_ms": since_ms, "exit": code, "calls": calls, "resent": resent, "counts": counts,
          "lists": lengths, **({"lists_capped": sorted(capped)} if capped else {})}]
