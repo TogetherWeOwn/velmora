@@ -859,6 +859,7 @@ fn replace_and_point<S: Sql>(
         ));
     }
     stmts.push(pointer_upsert(g));
+    stmts.extend(c.customer_quota_guard(&g.bucket_id, false));
     if versioning {
         stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
     }

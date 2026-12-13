@@ -67,7 +67,7 @@ use crate::ports::{BlobStore, Catalog, Kek};
 use crate::recovery::{read, write_new, TENANT_CREATED_PREFIX, TOKEN_DISABLED_PREFIX};
 use crate::types::{BridgeError, BucketId, Result, Tenant, TenantCreate, TenantState, UnixMs};
 
-pub(crate) const OPS_TENANT_REF: &str = "ops-canary";
+pub(crate) use crate::types::OPS_TENANT_REF;
 
 const RECORD_VERSION: u32 = 1;
 /// Domain of the tenant id derivation. Never changed: every id derived
