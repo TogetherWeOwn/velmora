@@ -493,6 +493,43 @@ class Integrity(inventory.Catalogue):
                 **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
         })
 
+    def test_parts_of_an_open_upload_are_no_orphans(self):
+        """uploads.rs: a part is a staged extent no version places until Complete."""
+        def upload(state, confirmed):
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                bucket_id, owner, _ = w.buckets[alpha]
+                upload_id, at = w.name("u_"), w.tick()
+                w.sql.append(insert("uploads", id=upload_id, bucket_id=bucket_id, key=w.key("multipart"),
+                                    content_json="{}", user_meta_json="{}", state=state, initiated_at=at))
+                pieces = []
+                for _ in range(2):
+                    e = w.extent(0, 0, 5, at)
+                    w.sql.append(insert("extents", id=e["id"], bucket_id=bucket_id, state="staged", plain_size=5,
+                                        cipher_size=e["cipher_size"], key_mode=1, safety_state="held",
+                                        hot_safety_bytes=e["cipher_size"], created_at=at,
+                                        **{f: base64.b64decode(e[f]) for f in inventory.pg_inventory.CONTENT_FIELDS}))
+                    if confirmed:
+                        w.confirm("piece", (owner, alpha, e["id"]), state="staged", protection="held", plain_size=5,
+                                  cipher_size=e["cipher_size"], articles=0, wrapped_key=True, at=at)
+                    pieces.append(e["id"])
+                # A part, and a further slice of it.
+                w.sql += [insert("upload_parts", upload_id=upload_id, part_number=1, extent_id=pieces[0], size=5,
+                                 etag="e1", uploaded_at=at),
+                          insert("upload_part_extents", upload_id=upload_id, part_number=1, piece=2,
+                                 extent_id=pieces[1])]
+                return w
+            return make
+        parts = {"count": 2, "bytes": 10}
+        self.assert_worlds({
+            "control: an open upload whose parts the ledger confirms": (upload("open", True), {}),
+            "an open upload whose parts the ledger has not confirmed": (upload("open", False), {
+                "unknown": {"missing_from_ledger.piece": parts}}),
+            "an aborted upload's parts": (upload("aborted", True), {
+                "wrong": {"orphaned_piece.catalogue": parts, "orphaned_piece.ledger": parts}}),
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

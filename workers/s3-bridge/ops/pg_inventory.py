@@ -148,6 +148,9 @@ SNAPSHOT = {
     # What a piece's record must hold for its bytes: the SHA-256 of each field, and its sizes.
     "content": (("piece",), {**{f: str for f in CONTENT_FIELDS}, "wrapped_file_key": OPTIONAL_STR,
                              "cipher_size": int, "key_mode": int}, None),
+    # A piece an open multipart upload holds (a part, or a further slice of one): no version
+    # places it until Complete.
+    "open_upload": (("piece",), {}, None),
 }
 PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
@@ -234,6 +237,9 @@ SELECT json_build_object('kind', 'content', 'id', json_build_array(id), 'attrs',
     'plain_md5', encode(sha256(plain_md5), 'hex'), 'plain_sha256', encode(sha256(plain_sha256), 'hex'),
     'cipher_sha256', encode(sha256(cipher_sha256), 'hex'), 'cipher_size', cipher_size, 'key_mode', key_mode))
 FROM extents;
+SELECT json_build_object('kind', 'open_upload', 'id', json_build_array(p.extent_id), 'attrs', json_build_object())
+FROM (SELECT upload_id, extent_id FROM upload_parts UNION ALL SELECT upload_id, extent_id FROM upload_part_extents) p
+JOIN uploads u ON u.id = p.upload_id WHERE u.state = 'open';
 SELECT json_build_object('end', json_build_object(
     'bucket_ref', (SELECT count(*) FROM buckets),
     'bucket', (SELECT count(*) FROM buckets),
@@ -248,7 +254,10 @@ SELECT json_build_object('end', json_build_object(
     'write_intent', (SELECT count(*) FROM write_intents),
     'plan', (SELECT count(*) FROM extents e WHERE e.plan IS NOT NULL
              OR EXISTS (SELECT 1 FROM articles a WHERE a.extent_id = e.id)),
-    'content', (SELECT count(*) FROM extents)));
+    'content', (SELECT count(*) FROM extents),
+    'open_upload', (SELECT count(*) FROM (SELECT upload_id FROM upload_parts UNION ALL
+                                          SELECT upload_id FROM upload_part_extents) p
+                    JOIN uploads u ON u.id = p.upload_id WHERE u.state = 'open')));
 """
 
 
@@ -263,7 +272,8 @@ def loads(line):
 
 
 def parse_fact(row, kinds):
-    require(isinstance(row, dict) and set(row) == {"kind", "id", "attrs"} and row["kind"] in kinds,
+    require(isinstance(row, dict) and set(row) == {"kind", "id", "attrs"} and isinstance(row["kind"], str)
+            and row["kind"] in kinds,
             "fact must have exactly kind, id and attrs of a known kind")
     names, schema, _ = kinds[row["kind"]]
     ident, attrs = row["id"], row["attrs"]
@@ -293,6 +303,8 @@ def read_facts(lines, header, kinds=KINDS):
                     and safe_int(row["cutoff_ms"]), f"ledger header must be {FORMAT} with cutoff_ms")
             meta = row
         elif isinstance(row, dict) and set(row) == {"end"}:
+            # None means no closing row yet: a decoded null must not read as that.
+            require(isinstance(row["end"], dict), "closing count row must be an object of counts")
             end = row["end"]
         else:
             kind, ident, attrs = parse_fact(row, kinds)
@@ -308,6 +320,9 @@ def read_facts(lines, header, kinds=KINDS):
 def read_ledger(path):
     with Path(path).open(encoding="utf-8") as inp:
         facts, meta = read_facts((line for line in inp if line.strip()), header=True)
+    gids = [ident[3] for ident, _ in facts["version"]]
+    # A generation id names one write: a second row for it contradicts the first.
+    require(len(set(gids)) == len(gids), "ledger confirms one generation id twice")
     return facts, meta["cutoff_ms"]
 
 
@@ -445,7 +460,7 @@ def parse_record(row):
         # Its extents are in the segments, read once the whole listing is.
         extents, head = None, dict(entries=entries, set=head["set"], root=root)
     else:
-        require(version == 1 and set(record) == {"v", "bucket", "generation", "extents"},
+        require(safe_int(version) and version == 1 and set(record) == {"v", "bucket", "generation", "extents"},
                 "generation record is not format 1 (GenerationManifest) or 2 (GenerationHead)")
         gen = fields(record["generation"], GENERATION_RECORD, "record generation")
         require(isinstance(record["extents"], list), "record extents must be a list")
@@ -538,11 +553,12 @@ def read_listing(path, formats, what, parse):
             except ValueError:
                 raise Failure(f"{what} line {number} is not JSON") from None
             if number == 1:
-                require(isinstance(row, dict) and row.get("format") in formats
+                require(isinstance(row, dict) and isinstance(row.get("format"), str) and row["format"] in formats
                         and set(row) == {"format", "cutoff_ms"} and safe_int(row["cutoff_ms"]),
                         f"{what} header must be one of {', '.join(formats)} with cutoff_ms")
                 header, kinds = row, formats[row["format"]]
             elif isinstance(row, dict) and set(row) == {"end"}:
+                require(isinstance(row["end"], dict), f"{what}: closing count row must be an object of counts")
                 end = row["end"]
             else:
                 kind, key, value = parse(row)
@@ -872,8 +888,9 @@ def inventory(facts):
     }
 
 
-def integrity(facts, revoked):
-    """Findings within one side: each is a list of byte sizes."""
+def integrity(facts, revoked, uploading):
+    """Findings within one side: each is a list of byte sizes. `uploading`: the pieces the
+    snapshot's open uploads hold."""
     found = defaultdict(list)
     pieces = {i[2]: a for i, a in facts["piece"]}
     homes = {i[2]: i[:2] for i, _ in facts["piece"]}
@@ -887,7 +904,7 @@ def integrity(facts, revoked):
             # A file key is bound to its bucket: such a version cannot be read.
             found["foreign_placement"].append(a["size"])
         placed[version].append(a)
-    referenced = {p["piece"] for ps in placed.values() for p in ps}
+    referenced = {p["piece"] for ps in placed.values() for p in ps} | uploading
     found["orphaned_piece"] += [a["plain_size"] for piece, a in pieces.items()
                                 if piece not in referenced and a["protection"] != "deleted"]
     for version, a in versions.items():
@@ -942,8 +959,9 @@ def compare(expected, actual, records, offsite=None):
             # record become current again on replay.
             add("stale_cutoff.floor", [0 for i in want if i not in got or got[i][0]["floor"] < want[i][0]["floor"]])
     revoked = {i[0] for i, _ in expected["revocation"]} | {i[0] for i, _ in actual["revocation"]}
+    uploading = {i[0] for i, _ in actual["open_upload"]}
     for facts, label in ((expected, "ledger"), (actual, "catalogue")):
-        for name, sizes in integrity(facts, revoked).items():
+        for name, sizes in integrity(facts, revoked, uploading).items():
             add(f"{name}.{label}", sizes)
     found, notes, settled = recovery(actual, records, revoked)
     if offsite is not None:

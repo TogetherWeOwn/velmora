@@ -32,6 +32,13 @@ DAY = 86_400_000
 TOOL = OPS / "pg_inventory.py"
 
 
+def fixture_env(path):
+    """The writer runs on the testkit's SQLite catalogue: its PostgreSQL selector needs testkit-pg.
+    The catalogue cases below use their own PG* settings."""
+    env = {k: v for k, v in os.environ.items() if k != "VELMORA_TEST_PG_URL"}
+    return {**env, "VELMORA_SEGMENTED_FIXTURE": str(path)}
+
+
 @functools.cache
 def segmented():
     """Format-2 records of two accounts, written by the bridge and accepted by its reader.
@@ -45,7 +52,7 @@ def segmented():
         path = Path(tmp) / "segmented_records.json"
         run = subprocess.run(["cargo", "test", "-q", "--locked", "-p", "velmora-bridge", "--features", "testkit",
                               "--test", "recovery_segmented", "--", "--ignored", "--exact", "inventory_fixture"],
-                             cwd=OPS.parents[2], env={**os.environ, "VELMORA_SEGMENTED_FIXTURE": str(path)},
+                             cwd=OPS.parents[2], env=fixture_env(path),
                              capture_output=True, text=True, check=False)
         if run.returncode:
             raise RuntimeError(f"inventory_fixture did not write the records:\n{run.stderr[-2000:]}")
@@ -454,7 +461,7 @@ class World:
             "media_header", "wrapped_file_key", "plain_md5", "plain_sha256", "cipher_sha256")},
             "cipher_size": e["cipher_size"], "key_mode": e["key_mode"]}) for x, e in self.extents.items()]
         return dict(bucket_ref=self.bucket_refs(), generation_meta=self.generation_meta(), write_intent=[],
-                    plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content)
+                    plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content, open_upload=[])
 
 
 def record_kind(name):
@@ -555,11 +562,30 @@ class Compare(unittest.TestCase):
             "bool as int": [self.lines[0], json.dumps({**fact, "attrs": {**fact["attrs"], "at": True}}),
                             *self.lines[2:]],
             "after end": self.lines + [self.lines[1]],
+            "null closing row before the facts": [self.lines[0], '{"end": null}', *self.lines[1:]],
+            "null closing row, then the real one": [*self.lines[:-1], '{"end": null}', self.lines[-1]],
+            "closing row twice": self.lines + self.lines[-1:],
+            **{f"kind {name}": [self.lines[0], json.dumps({**fact, "kind": kind}), *self.lines[2:]]
+               for name, kind in (("unknown", "bad"), ("a list", []), ("an object", {}), ("a list of a kind", [fact["kind"]]))},
         }
         for case, lines in broken.items():
-            with self.subTest(case), self.assertRaises(Failure) as raised:
-                pg_inventory.read_facts(lines, header=True)
-            self.assertFalse(self.world.names & set(str(raised.exception).split()))
+            with self.subTest(case):
+                with self.assertRaises(Failure) as raised:
+                    pg_inventory.read_facts(lines, header=True)
+                self.assertFalse(self.world.names & set(str(raised.exception).split()))
+        # One generation id confirmed twice, with totals that add up: the ledger contradicts itself.
+        version = next(f for f in map(json.loads, self.lines[1:-1]) if f["kind"] == "version")
+        end = json.loads(self.lines[-1])["end"]
+        for case, twin in {"another state": {**version, "attrs": {**version["attrs"], "state": "superseded"}},
+                           "another key": {**version, "id": [*version["id"][:2], "zq-other", version["id"][3]]},
+                           "the same row": version}.items():
+            with self.subTest(f"one generation id twice: {case}"), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "ledger.jsonl"
+                path.write_text("\n".join([*self.lines[:-1], json.dumps(twin),
+                                           json.dumps({"end": {**end, "version": end["version"] + 1}})]) + "\n")
+                with self.assertRaises(Failure) as raised:
+                    pg_inventory.read_ledger(path)
+                self.assertFalse(self.world.names & set(str(raised.exception).split()))
         # A write recorded 30 days after the ledger's own cutoff is read: no clock excludes it.
         late = json.loads(self.lines[0])
         late["cutoff_ms"] = T0 - 30 * DAY
@@ -684,6 +710,10 @@ class Segments(unittest.TestCase):
             tenant = next(r for r in rows if "sealed" not in r and r["name"].startswith("m/x/")
                           and record_kind(r["name"]) == "generation")
             twin = sorted([*rows, {**tenant, "name": "m/" + tenant["name"].rsplit("/", 1)[1]}], key=lambda r: r["name"])
+            f1 = next(i for i, r in enumerate(rows) if "extents" in (r["record"] or {}))
+
+            def legacy(v, row=rows[f1]):
+                return json.dumps({**row, "record": {**row["record"], "v": v}})
 
             def closing(end=end, **counts):
                 return json.dumps({"end": {**end, **counts}})
@@ -696,6 +726,12 @@ class Segments(unittest.TestCase):
                 "one id under two names": [head, *map(json.dumps, twin), lines[-1]],
                 "truncated": [head, *body],
                 "wrong closing count": [head, *body, closing(generation=end["generation"] - 1)],
+                "null closing row before the data": [head, '{"end": null}', *body, lines[-1]],
+                "null closing row, then the real one": [head, *body, '{"end": null}', lines[-1]],
+                "closing row twice": [*lines, lines[-1]],
+                "format tag not a string": [json.dumps({**json.loads(head), "format": [fmt]}), *body, lines[-1]],
+                "legacy version true": [head, *body[:f1], legacy(True), *body[f1 + 1:], lines[-1]],
+                "legacy version 1.0": [head, *body[:f1], legacy(1.0), *body[f1 + 1:], lines[-1]],
             }
             if fmt == "/1":
                 plan = next(line for line in current if '"m/art/' in line)
@@ -705,9 +741,10 @@ class Segments(unittest.TestCase):
                 cases["plans not counted"] = [head, *body, json.dumps({"end": {k: n for k, n in end.items()
                                                                                  if k != "plan"}})]
             for case, bad in cases.items():
-                with self.subTest(fmt, case=case), self.assertRaises(Failure) as raised:
-                    read_listing(bad)
-                self.assertFalse(self.world.names & set(str(raised.exception).split()))
+                with self.subTest(fmt, case=case):
+                    with self.assertRaises(Failure) as raised:
+                        read_listing(bad)
+                    self.assertFalse(self.world.names & set(str(raised.exception).split()))
 
     def edited_records(self, change):
         records = copy.deepcopy(self.world.records)
