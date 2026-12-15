@@ -5,7 +5,7 @@
 //!
 //! | Kind | Id prefix | Accepted by |
 //! |---|---|---|
-//! | S3 key | anything but [`APP_PASSWORD_PREFIX`] (minted with [`S3_KEY_PREFIX`]) | the S3 entry point only |
+//! | S3 key | anything but [`APP_PASSWORD_PREFIX`] (issued as `AKVL`, scoped `ASVL` or internal `AIVL`) | the S3 entry point only |
 //! | App password | [`APP_PASSWORD_PREFIX`] | the WebDAV entry point only |
 //!
 //! The kind is read from the id, so it needs no column and no extra read,
@@ -50,6 +50,8 @@ pub const WEBDAV: &str = "webdav";
 pub const MGMT: &str = "mgmt";
 
 pub const S3_KEY_PREFIX: &str = "AKVL";
+
+pub(crate) const SCOPED_KEY_PREFIX: &str = "ASVL";
 
 pub const APP_PASSWORD_PREFIX: &str = "APVL";
 

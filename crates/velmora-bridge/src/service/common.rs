@@ -365,7 +365,7 @@ impl Authority for OneKey {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
         let secret = self.secret.as_ref()?;
         (access_key == self.akid).then_some(Credential {
-            secret,
+            secret: super::scope::signing_secret(access_key, secret)?,
             principal: &self.principal,
         })
     }
@@ -448,7 +448,7 @@ struct SignedBy<'a> {
 impl Authority for SignedBy<'_> {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
         (access_key == self.akid).then_some(Credential {
-            secret: self.secret,
+            secret: super::scope::signing_secret(access_key, self.secret)?,
             principal: self.principal,
         })
     }
@@ -549,7 +549,8 @@ pub(super) fn owned_by(bucket: &Bucket, principal: &str) -> bool {
 pub(super) fn ungranted_bucket(entry: Entry, access_key_id: &str, principal: &str) -> ErrorCode {
     #[cfg(feature = "tenancy-catalogue")]
     if entry == Entry::S3
-        && access_key_id.starts_with(crate::entry::S3_KEY_PREFIX)
+        && (access_key_id.starts_with(crate::entry::S3_KEY_PREFIX)
+            || access_key_id.starts_with(crate::entry::SCOPED_KEY_PREFIX))
         && crate::tenancy::valid_tenant_id(principal)
     {
         return ErrorCode::AccessDenied;
@@ -818,6 +819,20 @@ where
             let signed = key.is_some()
                 && read.is_some()
                 && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
+                    // Do not fetch a peer object's metadata even speculatively.
+                    // Check the fresh row and bucket id again after the lookup.
+                    if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
+                        && super::scope::allowed_bucket(
+                            by.secret,
+                            req,
+                            &target,
+                            &headers,
+                            bridge.clock.now(),
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
                     verify(
                         req.method.as_str(),
                         &target,
@@ -913,6 +928,17 @@ where
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    if authority.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX) {
+        super::scope::check(
+            authority.secret.as_deref().ok_or_else(internal)?,
+            bucket.as_ref(),
+            req,
+            &target,
+            &headers,
+            bridge.clock.now(),
+        )
+        .map_err(s3_error)?;
+    }
     // Only the row the signature verified under is remembered.
     if let Some(row) = &verified_row {
         remember_verified(row, bridge.clock.now());

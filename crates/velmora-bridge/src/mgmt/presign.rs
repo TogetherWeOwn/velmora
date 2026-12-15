@@ -76,7 +76,7 @@ pub(super) async fn serve<S: Sql, K: Kek>(
     let row = match from_store(catalog.internal_key(owner).await)? {
         Some(row) => row,
         None => {
-            let Ok(minted) = mint_key(kek, INTERNAL_KEY_PREFIX, owner, now) else {
+            let Ok(minted) = mint_key(kek, INTERNAL_KEY_PREFIX, &[], owner, now) else {
                 log_event("mgmt_presign_mint");
                 return Err(Code::InternalError);
             };

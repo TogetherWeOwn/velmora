@@ -324,8 +324,8 @@ struct KeyMaterial {
 impl Authority for OneKey {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
         let key = self.key.as_ref()?;
-        (key.access_key_id == access_key).then(|| Credential {
-            secret: &key.secret,
+        (key.access_key_id == access_key).then_some(Credential {
+            secret: super::scope::signing_secret(access_key, &key.secret)?,
             principal: &key.principal,
         })
     }
@@ -479,6 +479,19 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    if let Some(key) = authority.key.filter(|key| {
+        key.access_key_id
+            .starts_with(crate::entry::SCOPED_KEY_PREFIX)
+    }) {
+        super::scope::check(
+            &key.secret,
+            bucket.as_ref(),
+            req,
+            &target,
+            &headers,
+            bridge.clock.now(),
+        )?;
+    }
     observed.record_principal(&verified.principal);
     // `authorize` passed, so the bucket exists and the grant is `rw`.
     let bucket = bucket.ok_or(ErrorCode::NoSuchBucket)?;

@@ -297,8 +297,22 @@ async fn create<S: Sql, K: Kek>(
         }
     };
 
+    let (prefix, limits) = if let Some(scope) = &input.scope {
+        let issued = timestamp(now)?;
+        if scope.expires_at_ms <= issued || scope.expires_at_ms - issued > 3_600_000 {
+            return Err(Code::BadRequest);
+        }
+        let limits =
+            serde_json::to_vec(&(&grants[0].bucket_id, scope)).map_err(|_| Code::InternalError)?;
+        if limits.len() + crate::service::admin::SECRET_LEN > crate::crypto::MAX_SECRET_LEN {
+            return Err(Code::BadRequest);
+        }
+        (crate::entry::SCOPED_KEY_PREFIX, limits)
+    } else {
+        (KeyKind::S3.prefix(), Vec::new())
+    };
     let MintedKey { row, secret } =
-        mint_key(kek, KeyKind::S3.prefix(), t, now).map_err(|_| Code::ServiceUnavailable)?;
+        mint_key(kek, prefix, &limits, t, now).map_err(|_| Code::ServiceUnavailable)?;
     let key = MgmtKey {
         id: row.access_key_id.clone(),
         status: KeyStatus::Active,
@@ -310,6 +324,7 @@ async fn create<S: Sql, K: Kek>(
     };
     let without = serde_json::to_vec(&wire::KeyCreated {
         key: key_answer(&key)?,
+        scope: input.scope,
         secret_access_key: None,
     })
     .map_err(|_| Code::InternalError)?;
