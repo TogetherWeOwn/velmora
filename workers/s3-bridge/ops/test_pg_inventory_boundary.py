@@ -13,6 +13,7 @@ are skipped.
 
 import base64
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,8 @@ def facts_of(catalogue):
     b, v = catalogue["bucket"], catalogue["version"]
     owner, name = b["owner"], b["name"]
     facts = {kind: [] for kind in pg_inventory.KINDS}
-    facts["bucket"].append(((owner, name), dict(versioning=None, wrapped_key=True, at=b["at"])))
+    facts["bucket"].append(((owner, name), dict(versioning=None, wrapped_key=True, kek_version=b["kek_version"],
+                                                disposable=b["disposable"], at=b["at"])))
     facts["version"].append(((owner, name, v["key"], v["id"]), dict(
         state="live", versioned=0, delete_marker=False, current=True, size=v["size"], etag=v["etag"],
         pieces=v["pieces"], at=v["at"])))
@@ -85,9 +87,13 @@ class Boundary(unittest.TestCase):
         b = obj["catalogue"]["bucket"]
         written, _ = read(listing(obj, obj["segments"]))
         content = written["generation"][obj["catalogue"]["version"]["id"]]["content"]
-        actual.update(bucket_ref=[((b["id"],), dict(account=b["owner"], bucket=b["name"]))],
-                      access_key=[], write_intent=[], plan=[],
-                      content=[((piece,), c) for piece, c in content.items()])
+        v = obj["catalogue"]["version"]
+        meta = {f: None if v[f] is None else hashlib.sha256(v[f].encode()).hexdigest() for f in pg_inventory.META_FIELDS}
+        actual.update(bucket_ref=[((b["id"],), dict(account=b["owner"], bucket=b["name"], key=b["key"],
+                                                    kek_version=b["kek_version"], disposable=b["disposable"],
+                                                    at=b["at"]))],
+                      generation_meta=[((v["id"],), dict(meta, retired_at=None, deleted_by=None))],
+                      write_intent=[], plan=[], content=[((piece,), c) for piece, c in content.items()])
         records, _ = read(listing(obj, segments))
         report = pg_inventory.compare(facts, actual, records)
         self.assertNotIn("zq", json.dumps(report))

@@ -3550,7 +3550,7 @@ Inputs, all private to the operator, cut in this order:
 2. `--pg-env`: a `kofra_ro` connection to a catalogue that no longer
    changes, such as a branch restored to T. Never point it at the live
    database. The tool reads everything (facts, key floors, write
-   intents, access keys, revocation rows, article plans) in one
+   intents, revocation rows, article plans) in one
    read-only `REPEATABLE READ` transaction, so all of it comes from one
    snapshot.
 3. `--records`: the complete, opened listing of the safety bucket,
@@ -3587,10 +3587,10 @@ second pass cannot be added to an old listing, because the closing row
 counts one pass.
 
 Each input's `cutoff_ms` is the operator's clock when it was cut, and a
-listing cut before the ledger is refused. Nothing else about time
-decides anything. Ids and recorded times come from Worker clocks that
-can be 30 days off either way, so no timestamp includes or excludes a
-record.
+listing cut before the ledger is refused. Ids and recorded times come
+from Worker clocks that can be 30 days off either way, so no timestamp
+includes or excludes a record. A record's time is only compared with
+the rows the same request stored at the same clock reading.
 
 | Result | Exit | Meaning |
 | --- | --- | --- |
@@ -3606,7 +3606,16 @@ items whose size nothing records; they are never counted as zero.
 `settled` counts records that other evidence explained, such as a
 record under a newer version of its key, which can never commit.
 
-**Opened records are verified by content, never by name.** Each extent
+**Opened records are verified by content, never by name.** A
+generation record's bucket must be the snapshot's bucket of its version,
+whoever owns it: the same id, wrapped bucket key (compared by SHA-256,
+never shown), key version, `disposable` and creation time. The bridge
+sets them only when it creates the bucket. A difference is
+`recovery_wrong_bucket`, with the fields that differ. Such a record
+restores nothing: the bridge cannot open its object without its own
+bucket's key, and garbage collection removes a disposable bucket. The
+record's headers, user metadata and checksum must be the snapshot's
+(`recovery_stale` names them). Each extent
 a generation record holds (format 1, or the opened segments of format 2)
 must match the snapshot's piece: its plaintext and ciphertext digests,
 media header, wrapped file key and sizes. A difference is
@@ -3621,20 +3630,37 @@ the record: the replay packs the rows again. The tool trusts the check
 digest a packed form claims; the bridge checks it again when it expands
 the plan.
 
+**Record times.** A tombstone is stored at its delete's clock reading,
+and its id is minted at or above it. The delete marker it is, or the
+generation its delete retired (`deleted_by`), holds the same reading.
+Any other time is `recovery_wrong_tombstone`, and its deletion is also
+`recovery_missing.tombstone`. A revocation record and the key's
+`mgmt_keys` row hold one reading when one request revoked it, and a
+retry rewrites both at its own. Two revokes that race can leave either
+reading in either place, so a difference is `revocation_time_unproven`.
+
 **Owner mapping.** A version's owner is the snapshot's: the account of
 its bucket. A generation record names the owner its bucket had when the
 record was written, and a reassignment moves the bucket afterwards with
 an `m/oc/` record that this listing does not hold. So a record that
 names another owner of the same bucket (same bucket id) is
 `owner_unconfirmed`. A record of another bucket, or whose layout path
-and contents name two owners, is `wrong`. The synthetic owners in the
+and contents name two owners, is `wrong`. The bridge stores every
+account's records under one layout (`RECORD_LAYOUT`): `m/` when flat, or
+`m/x/t_0000000000000000/` when `tenant`. Neither path names an owner, so
+only another `m/x/<tenant>/` directory can disagree with a record's
+contents. The synthetic owners in the
 tests prove how the tool reads a mapping, never who owns anything in
 production.
 
-**Revoked access.** A revocation is confirmed only by the key's
-`mgmt_keys` row with the key absent. A missing key proves absence, not
-revocation. A key revoked by its row but present, or with a grant, is
-`wrong`.
+**Keys and revoked access.** The ledger confirms each access key with
+the account it acts for, its status, its key version and whether its
+secret is held wrapped (`key`). A key the snapshot holds for another
+account, or without its wrapped secret, is `wrong`. One the ledger
+never confirmed is `missing_from_ledger.key`. A revocation is
+confirmed only by the key's `mgmt_keys` row with the key absent. A
+missing key proves absence, not revocation. A key revoked by its row
+but present, or with a grant, is `wrong`.
 
 Each unknown, the histories it cannot tell apart, and the evidence that
 settles it:
@@ -3648,6 +3674,8 @@ settles it:
 | `owner_unconfirmed` | The record's owner had the bucket when the record was written and it moved since, or the record is wrong (`record_names_another_owner`). | The owner change record that moved the bucket to the snapshot's owner. Without one, the record is wrong. |
 | `revocation_unconfirmed` | The key is present: its revocation failed, is pending, or came after T. Its grants are counted and not confirmed. | A revocation row beside the present key: `wrong`. The key absent with its row: confirmed. |
 | `revocation_unproven` | The key is absent and no row records its revocation: revoked before T, or created and revoked after. A missing key proves only absence. | The key's `mgmt_keys` revocation row, or the ledger's revocation. A key from before the management plane has neither. |
+| `revocation_time_unproven` | Two revokes of the key that raced, or a wrong record or row. | Nothing: a revoked key is never revoked again, so neither is rewritten. |
+| `tombstone_time_unproven` | A tombstone minted above its clock reading whose delete retired nothing, such as a delete that found nothing left, or a wrong record. A delete from before `deleted_by` (migration 0017) names no tombstone, so its tombstone lands here too when minted above its reading. | Nothing offline: no row holds its time. |
 | `plan_unconfirmed` | A plan record at another revision than the snapshot's (a repost after T, or a rewrite pending or lost), one of a piece the snapshot lacks, or an unposted plan without its record. | The snapshot's plan at the record's revision. The same articles confirm it, others are `wrong`. |
 | `segment_without_head` | Segments of a failed Complete, or of a head stored after the listing. | A fresh listing that holds the head. |
 | `offsite_only` | A record only the off-site copy holds: removed when its publication was refused, or lost. | Its version in the snapshot: `wrong`, the safety copy lost it. |
@@ -3683,8 +3711,8 @@ It prints one JSON line of counts and names nothing:
 | Result | Exit | Meaning |
 | --- | --- | --- |
 | `confirmed` | 0 | Every missing piece links to exactly the versions the ledger confirms. |
-| `unknown` | 2 | The evidence cannot settle it yet: a replay cut off, unlinked pieces, `pending` writes that were never committed, or a piece two accounts claim (`ambiguous_owner`). |
-| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`). Recovery is wrong. |
+| `unknown` | 2 | The evidence cannot settle it yet: a replay cut off, unlinked pieces, `pending` writes that were never committed, a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
+| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`), a linked version without its record (`record_missing`) or with a record of another bucket, key or id, or one whose path and contents name two accounts (`record_mismatch`). Recovery is wrong. |
 | `damaged` | 4 | The records listing is damaged evidence. Recovery is not judged. |
 | `refused` | 1 | The ledger or listing is unreadable, truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
 
@@ -3692,7 +3720,8 @@ A piece's owner comes from the ledger and from the uncommitted records
 that name it. A piece belongs to one account, so two candidates mean one
 source is wrong, and the tool cannot say which: `ambiguous_owner`,
 whichever record is listed first. The ledger's piece facts, or a fresh
-listing without the stray record, settle it.
+listing without the stray record, settle it. A record's path names no
+account under the bridge's layouts (see Owner mapping above).
 
 `damaged` means a format-2 record's segment is missing, truncated,
 from another record, or fails its head's digest. `damaged_record`
@@ -3709,6 +3738,30 @@ rerun `link_ledger.py` before calling recovery right or wrong.
 check, under `recovery_unreadable`. A segment that is still damaged in a
 fresh listing means a recovery record cannot restore its object: treat
 it as a durability fault, not as a drill result.
+
+### Checks CI omits
+
+CI's worker build runs `python3 -I -m unittest discover` in `tools`,
+`ops` and `ops/canary` with no PostgreSQL and no boundary records. It
+skips every class that needs them: `Catalogue` and `Histories` in
+`test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
+`LedgerLinkTest` in `test_dr_drill.py`, and `test_pg_inventory_boundary.py`.
+It never runs `segment_boundary.sh`. Run them before a change to
+`pg_inventory.py`, `link_ledger.py` or their tests, on a disposable
+local cluster that serves nothing else:
+
+```
+export VELMORA_TEST_PG_MIGRATE=1 PGHOST=<socket dir> PGPORT=<port> PGUSER=postgres PGDATABASE=postgres
+(cd ops && python3 -m unittest test_pg_inventory test_pg_inventory_integrity)
+(cd tools && python3 -m unittest test_dr_drill)
+bash ops/segment_boundary.sh
+```
+
+`segment_boundary.sh` writes records across the segment split with the
+bridge's writer, runs the boundary tests on them, then removes each
+check in a copy and requires the tests to fail. A mutant counts as
+caught only when every test ran and failed an assertion. A crash or a
+skipped test is reported, and the script exits nonzero.
 
 ### New branches answer on their own host
 

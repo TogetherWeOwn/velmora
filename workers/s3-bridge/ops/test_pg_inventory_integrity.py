@@ -11,6 +11,7 @@ cases run as in test_pg_inventory.py.
 import base64
 import copy
 import json
+import secrets
 import unittest
 
 import test_pg_inventory as inventory
@@ -124,6 +125,11 @@ class Integrity(inventory.Catalogue):
         def foreign(records):
             records[flat + doc]["bucket"] = copy.deepcopy(records[other + beta_doc]["bucket"])
 
+        def shared_directory(records):
+            # RECORD_LAYOUT tenant: every account's records in the default tenant's directory.
+            for name in [n for n in records if n.startswith(flat) and not n.startswith(("m/x/", "m/rk/"))]:
+                records[f"m/x/t_0000000000000000/{name[len(flat):]}"] = records.pop(name)
+
         def unmapped(records):
             # A bucket the snapshot does not hold: made after T, or lost.
             tid = self.world.generation_id(self.world.tick())
@@ -132,6 +138,7 @@ class Integrity(inventory.Catalogue):
 
         self.assert_cases({
             "one owner": (None, {}),
+            "the first account's records under the bridge's tenant layout": (shared_directory, {}),
             "two candidate owners: the record's, and the snapshot's for the same bucket": (moved, {"unknown": {
                 "owner_unconfirmed": {"count": 1, "bytes": 10, "evidence": {"record_names_another_owner": 1}}}}),
             "the record's own name and contents name two owners": (disagree, {"wrong": {
@@ -174,6 +181,161 @@ class Integrity(inventory.Catalogue):
                 "recovery_wrong_content": {"count": 1, "bytes": 10, "fields": content}}}),
         })
 
+    def test_each_record_holds_the_snapshots_bucket_and_metadata(self):
+        """One change to the records per case; the catalogue and ledger as written."""
+        w = self.world
+        alpha, beta = w.handles["alpha"], w.handles["beta"]
+        _, (split,) = self.ids(alpha, "split")
+        _, (beta_doc,) = self.ids(beta, "doc")
+        flat, other = w.roots.values()
+        idle = next(n for n, (_, owner, _) in w.buckets.items() if owner == w.buckets[alpha][1] and n != alpha)
+
+        # Every record of a bucket shares one bucket dict: edit copies.
+        def bucket(name, **change):
+            def edit(records):
+                r = records[name]
+                r["bucket"] = {**r["bucket"], **{k: v(r["bucket"][k]) if callable(v) else v
+                                                 for k, v in change.items()}}
+            return edit
+
+        def every_bucket_key(records):
+            key = b64(secrets.token_bytes(73))
+            for r in records.values():
+                if isinstance(r.get("bucket"), dict):
+                    r["bucket"] = {**r["bucket"], "bdk_wrapped": key}
+
+        def generation(**change):
+            def edit(records):
+                records[flat + split]["generation"].update(change)
+            return edit
+
+        def revoked_at(change):
+            def edit(records):
+                r = records[f"m/rk/{w.handles['revoked']}"]
+                r["revoked_at"] = change(r["revoked_at"])
+            return edit
+
+        def deleted_at(key, change):
+            def edit(records):
+                r = next(r for n, r in records.items() if "/del/" in n and r["key"] == w.key(key))
+                r["deleted_at"] = change(r["deleted_at"])
+            return edit
+
+        def second_tombstone(delta):
+            # Below the floor the first one left, in the same millisecond; no row links it.
+            def edit(records):
+                first = next(r for n, r in records.items() if "/del/" in n and r["key"] == w.key("tmp"))
+                tid = w.generation_id(first["deleted_at"])
+                records[f"{other}del/{tid}"] = {**first, "id": tid, "deleted_at": first["deleted_at"] + delta}
+            return edit
+
+        def wrong(name, size, **fields):
+            return {"wrong": {name: {"count": 1, "bytes": size, "fields": fields}}}
+
+        def tombstone(deleted):
+            return {"wrong": {"recovery_missing.tombstone": {"count": 1, "bytes": deleted},
+                              "recovery_wrong_tombstone": {"count": 1, "bytes": 0, "fields": {"deleted_at": 1}}}}
+
+        self.assert_cases({
+            "control: the records as written": (None, {}),
+            "R1 one record's bucket key is another wrapped key": (
+                bucket(other + beta_doc, bdk_wrapped=flip), wrong("recovery_wrong_bucket", 10, key=1)),
+            "R2 every record's bucket key is one other wrapped key": (every_bucket_key, {"wrong": {
+                "recovery_wrong_bucket": {"count": 11, "bytes": 78, "fields": {"key": 11}}}}),
+            "R3 the bucket key's version": (
+                bucket(other + beta_doc, kek_version=2), wrong("recovery_wrong_bucket", 10, kek_version=1)),
+            "R4 another bucket of the same owner": (
+                bucket(flat + split, id=w.buckets[idle][0]), wrong("recovery_wrong_bucket", 15, id=1)),
+            "R5 a bucket of the other account": (
+                bucket(flat + split, id=w.buckets[beta][0]), wrong("recovery_wrong_bucket", 15, id=1)),
+            "R6 a bucket nothing holds": (
+                bucket(flat + split, id=w.name("b_")), wrong("recovery_wrong_bucket", 15, id=1)),
+            "R7 disposable": (bucket(flat + split, disposable=True), wrong("recovery_wrong_bucket", 15, disposable=1)),
+            "the bucket's creation time": (
+                bucket(flat + split, created_at=lambda t: t + 1), wrong("recovery_wrong_bucket", 15, at=1)),
+            "R8 content headers": (generation(content_json='{"content-type":"text/other"}'),
+                                   wrong("recovery_stale", 15, content_json=1)),
+            "R9 user metadata": (generation(user_meta_json='{"x":"changed"}'),
+                                 wrong("recovery_stale", 15, user_meta_json=1)),
+            "R10 checksum": (generation(checksum_json='{"sha256":"AAAA"}'),
+                             wrong("recovery_stale", 15, checksum_json=1)),
+            # A retry stores both at its own time. Two revokes that race can leave either time in
+            # either place: nothing settles which.
+            "R11 a revocation recorded before the catalogue's": (revoked_at(lambda t: t - 1), {"unknown": {
+                "revocation_time_unproven": {"count": 1, "bytes": 0}}}),
+            "a revocation recorded after the catalogue's": (revoked_at(lambda t: t + 1), {"unknown": {
+                "revocation_time_unproven": {"count": 1, "bytes": 0}}}),
+            # Its deletion then has no tombstone a restore can trust.
+            "R12 a delete marker's tombstone at another time": (
+                deleted_at("gone", lambda t: t - 1), tombstone(0)),
+            "R12 a tombstone later than the delete it made": (deleted_at("tmp", lambda t: t + 1), tombstone(8)),
+            "R12 a tombstone earlier than the delete it made": (deleted_at("tmp", lambda t: t - 1), tombstone(8)),
+            # Its id is minted at or above its clock reading.
+            "R12 a tombstone later than its own id": (second_tombstone(1), wrong("recovery_wrong_tombstone", 0,
+                                                                                deleted_at=1)),
+            # A delete that found nothing left, stored in the millisecond its id was minted.
+            "a second tombstone of a key, at its id's time": (second_tombstone(0), {}),
+            # Minted above its clock, and its delete found nothing: no row says when it was stored.
+            "a second tombstone of a key, earlier than its id": (second_tombstone(-1), {"unknown": {
+                "tombstone_time_unproven": {"count": 1, "bytes": 0}}}),
+        })
+
+    def test_each_key_and_bucket_change_in_the_catalogue(self):
+        """One change to the catalogue per case; the ledger and records as written."""
+        # alpha's versions with a generation record: both docs, empty, split, doc-copy and gone.
+        alpha_records = dict(count=6, bytes=10 + 10 + 0 + 15 + 10 + 4)
+
+        def bucket(field, n=6):
+            return {"recovery_wrong_bucket": {**alpha_records, "fields": {field: n}}}
+
+        def changed(kind, **fields):
+            return {f"changed.{kind}": {"count": max(fields.values()), "expected_bytes": 0, "actual_bytes": 0,
+                                        "fields": fields}}
+
+        def alpha(w):
+            return lit(w.buckets[w.handles["alpha"]][0])
+
+        cases = {
+            "C1 the bucket key is another wrapped key": (
+                lambda w: f"UPDATE buckets SET bdk_wrapped = {lit(secrets.token_bytes(73))} WHERE id = {alpha(w)}",
+                {"wrong": bucket("key")}),
+            "C2 the bucket key's version": (
+                lambda w: f"UPDATE buckets SET kek_version = 2 WHERE id = {alpha(w)}",
+                {"wrong": {**bucket("kek_version"), **changed("bucket", kek_version=1)}}),
+            "C3 a key moved to the other account, its grants left behind": (
+                lambda w: f"UPDATE access_keys SET principal = {lit(w.buckets[w.handles['beta']][1])} "
+                          f"WHERE access_key_id IN (SELECT access_key_id FROM grants WHERE bucket_id = {alpha(w)})",
+                {"wrong": {"missing_from_catalogue.key": {"count": 1, "bytes": 0}},
+                 "unknown": {"missing_from_ledger.key": {"count": 1, "bytes": 0}}}),
+            "C4 an object's headers and metadata": (
+                lambda w: "UPDATE generations SET content_json = '{\"a\":1}', user_meta_json = '{\"b\":1}' "
+                          f"WHERE id = {lit(self.ids(w.handles['alpha'], 'split')[1][0])}",
+                {"wrong": {"recovery_stale": {"count": 1, "bytes": 15,
+                                              "fields": {"content_json": 1, "user_meta_json": 1}}}}),
+            "C5 the bucket made disposable": (
+                lambda w: f"UPDATE buckets SET disposable = 1 WHERE id = {alpha(w)}",
+                {"wrong": {**bucket("disposable"), **changed("bucket", disposable=1)}}),
+            # Committed after the ledger was cut, or never confirmed: the snapshot cannot say which.
+            "C6 a key no ledger confirmed": (
+                lambda w: insert("access_keys", access_key_id=w.name("AK"), principal=w.buckets[w.handles["alpha"]][1],
+                                 secret_wrapped=secrets.token_bytes(73), kek_version=1, status="active",
+                                 created_at=1),
+                {"unknown": {"missing_from_ledger.key": {"count": 1, "bytes": 0}}}),
+            "C7 every key's wrapped secret emptied": (
+                lambda w: "UPDATE access_keys SET secret_wrapped = ''",
+                {"wrong": {**changed("key", wrapped_secret=2),
+                           "missing_wrapped_key.catalogue": {"count": 2, "bytes": 0}}}),
+        }
+        for case, (sql, expected) in cases.items():
+            with self.subTest(case):
+                self.load()
+                # Exactly the rows the case names.
+                self.assertRegex(self.owner_sql(f"{sql(self.world).rstrip(';')} RETURNING 1"), r"\A(1\n)+\Z")
+                code, report = self.run_tool()
+                outcome = next(iter(expected))
+                self.assertEqual((code, report["result"], report["findings"]),
+                                 ({"unknown": 2, "wrong": 3}[outcome], outcome, expected))
+
     def test_each_opened_segment_holds_the_snapshots_content(self):
         self.load(segmented_scenario)
         size = segmented()[0]["record"]["generation"]["size"]
@@ -208,7 +370,7 @@ class Integrity(inventory.Catalogue):
                 code, report = self.run_tool()
                 self.assertEqual((code, report["result"]), (3, "wrong"))
                 for name, finding in revoked.items():
-                    self.assertEqual(report["findings"]["wrong"][name], finding)
+                    self.assertEqual(report["findings"]["wrong"].get(name), finding)
 
     def test_plans_the_bridge_wrote_and_altered_plans(self):
         sizes = {plan["form"]: plan["extent"]["plain_size"] for plan in PLANS}

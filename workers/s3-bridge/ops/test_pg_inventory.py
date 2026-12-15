@@ -68,6 +68,10 @@ def insert(table, **row):
     return f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join(map(lit, row.values()))});"
 
 
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def b64(data):
     return base64.b64encode(data).decode()
 
@@ -86,8 +90,10 @@ class World:
         self.buckets, self.current, self.keys = {}, {}, {}
         self.records, self.roots, self.extents, self.bucket_records = {}, {}, {}, {}
         self.segments = {}
-        # Snapshot-only evidence: keys present, write intents, article plans.
-        self.present, self.plans, self.messages, self.last = {}, {}, {}, {}
+        # Retired generations: when, and by which tombstone (None for a replaced version).
+        self.retired = {}
+        # Snapshot-only evidence: write intents, article plans.
+        self.plans, self.messages, self.last = {}, {}, {}
         self.cutoff = self.at_cut = None
 
     def cut(self):
@@ -122,25 +128,29 @@ class World:
 
     def bucket(self, owner, versioning=None):
         bucket_id, name, at = self.name("b_"), self.name(), self.tick()
+        # Each bucket its own synthetic wrapped key, so a record holding another bucket's shows.
+        wrapped = secrets.token_bytes(73)
         self.buckets[name] = (bucket_id, owner, versioning)
-        self.bucket_records[name] = dict(id=bucket_id, name=name, owner=owner, bdk_wrapped=b64(bytes(73)),
+        self.bucket_records[name] = dict(id=bucket_id, name=name, owner=owner, bdk_wrapped=b64(wrapped),
                                          kek_version=1, disposable=False, created_at=at)
-        self.sql.append(insert("buckets", id=bucket_id, name=name, owner=owner, bdk_wrapped=bytes(73),
+        self.sql.append(insert("buckets", id=bucket_id, name=name, owner=owner, bdk_wrapped=wrapped,
                                kek_version=1, created_at=at))
         if versioning:
             self.sql.append(insert("bucket_versioning", bucket_id=bucket_id, status=versioning,
                                    updated_at_ms=self.now))
-        self.confirm("bucket", (owner, name), versioning=versioning, wrapped_key=True, at=self.now)
+        self.confirm("bucket", (owner, name), versioning=versioning, wrapped_key=True, kek_version=1, disposable=False,
+                     at=self.now)
         return name
 
     def access_key(self, tenant, managed=True):
         """A key; one made before the management plane has no mgmt_keys row."""
         key = self.name("AK")
-        self.sql.append(insert("access_keys", access_key_id=key, principal=tenant, secret_wrapped=bytes(73),
-                               kek_version=1, status="active", created_at=self.tick()))
+        self.sql.append(insert("access_keys", access_key_id=key, principal=tenant,
+                               secret_wrapped=secrets.token_bytes(73), kek_version=1, status="active",
+                               created_at=self.tick()))
+        self.confirm("key", (key, tenant), status="active", wrapped_secret=True, kek_version=1, at=self.now)
         if managed:
             self.sql.append(insert("mgmt_keys", access_key_id=key, tenant=tenant, seq=1, created_at_ms=self.now))
-        self.present[key] = "active"
         return key
 
     def grant(self, key, bucket, perm):
@@ -160,9 +170,8 @@ class World:
         if managed:
             self.sql.append(f"UPDATE mgmt_keys SET revoked_at_ms = {at} WHERE access_key_id = {lit(key)};")
             self.confirm("revocation", (key,), at=at)
-        for fact in [f for f in self.facts if f[0] == "grant" and f[1][0] == key]:
+        for fact in [f for f in self.facts if f[0] in ("grant", "key") and f[1][0] == key]:
             del self.facts[fact]
-        self.present.pop(key, None)
 
     def generation_id(self, at):
         value = f"g_{at:013x}{secrets.token_hex(8)}"
@@ -231,6 +240,7 @@ class World:
             else:
                 self.sql.append(f"UPDATE generations SET state = 'superseded', retired_at = {at} "
                                 f"WHERE id = {lit(previous)};")
+                self.retired[previous] = (at, None)
                 self.facts[("version", (owner, bucket, key, previous))].update(state="superseded", current=False)
         if marker:
             self.sql.append(f"DELETE FROM objects WHERE bucket_id = {lit(bucket_id)} AND key = {lit(key)};")
@@ -332,8 +342,10 @@ class World:
         self.sql.append(insert("buckets", id=b["id"], name=name, owner=owner,
                                bdk_wrapped=base64.b64decode(b["bdk_wrapped"]), kek_version=b["kek_version"],
                                created_at=b["created_at"]))
-        self.confirm("bucket", (owner, name), versioning=None, wrapped_key=True, at=b["created_at"])
-        self.sql.append(self.generation_row(name, key, gid, g["size"], len(extents), g["created_at"], etag=g["etag"]))
+        self.confirm("bucket", (owner, name), versioning=None, wrapped_key=True, kek_version=b["kek_version"],
+                     disposable=b["disposable"], at=b["created_at"])
+        self.sql.append(self.generation_row(name, key, gid, g["size"], len(extents), g["created_at"], etag=g["etag"],
+                                            **{f: g[f] for f in ("checksum_json", "content_json", "user_meta_json")}))
         for e in extents:
             self.place(name, gid, e)
         self.records[obj["name"]] = head
@@ -372,15 +384,18 @@ class World:
                          current=False, size=0, etag=f"e{marker[-8:]}", pieces=0, at=at)
             self.confirm("floor", (owner, bucket, key), floor=marker, unpublished=False)
             return
-        self.tombstone(bucket, key, self.mint(bucket, key, at), at)
-        self.apply_delete(bucket, key, at)
+        tid = self.mint(bucket, key, at)
+        self.tombstone(bucket, key, tid, at)
+        self.apply_delete(bucket, key, at, tid)
 
-    def apply_delete(self, bucket, key, at):
-        """The batch of an unversioned DeleteObject, after its tombstone."""
+    def apply_delete(self, bucket, key, at, tombstone):
+        """The batch of an unversioned DeleteObject, after its tombstone (objects.rs RETIRE_GENERATION_DELETED_PG)."""
         bucket_id, owner, _ = self.buckets[bucket]
         gid = self.current.pop((bucket, key))
+        self.retired[gid] = (at, tombstone)
         # The key_floors_on_delete trigger raises the floor; this is what it must reach.
-        self.sql += [f"UPDATE generations SET state = 'deleted', retired_at = {at} WHERE id = {lit(gid)};",
+        self.sql += [f"UPDATE generations SET state = 'deleted', retired_at = {at}, deleted_by = {lit(tombstone)} "
+                     f"WHERE id = {lit(gid)};",
                      f"DELETE FROM objects WHERE bucket_id = {lit(bucket_id)} AND key = {lit(key)};"]
         self.facts[("version", (owner, bucket, key, gid))].update(state="deleted", current=False)
         self.confirm("floor", (owner, bucket, key), floor=f"g_{at:013x}{'f' * 16}", unpublished=False)
@@ -416,15 +431,30 @@ class World:
                 *(json.dumps({"name": n}) for n in sorted(names)), json.dumps({"end": {"name": len(names)}})]
 
     def bucket_refs(self):
-        return [((bucket_id,), dict(account=owner, bucket=name)) for name, (bucket_id, owner, _) in self.buckets.items()]
+        return [((b["id"],), dict(account=b["owner"], bucket=b["name"], key=sha(base64.b64decode(b["bdk_wrapped"])),
+                                  kek_version=b["kek_version"], disposable=b["disposable"], at=b["created_at"]))
+                for b in self.bucket_records.values()]
+
+    def generation_meta(self):
+        """Per version: what its record must hold beside its pieces, and when and by what it was retired."""
+        held = {r["generation"]["id"]: r["generation"] for r in self.records.values() if "generation" in r}
+        out = []
+        for kind, ident in self.facts:
+            if kind == "version":
+                g = held.get(ident[3], dict(content_json="{}", user_meta_json="{}", checksum_json=None))
+                at, by = self.retired.get(ident[3], (None, None))
+                out.append(((ident[3],), {**{f: None if g[f] is None else sha(g[f].encode())
+                                             for f in pg_inventory.META_FIELDS},
+                                          "retired_at": at, "deleted_by": by}))
+        return out
 
     def snapshot(self):
         """The snapshot-only facts a catalogue holding these writes returns."""
         content = [((x,), {**{f: hashlib.sha256(base64.b64decode(e[f])).hexdigest() for f in (
             "media_header", "wrapped_file_key", "plain_md5", "plain_sha256", "cipher_sha256")},
             "cipher_size": e["cipher_size"], "key_mode": e["key_mode"]}) for x, e in self.extents.items()]
-        return dict(bucket_ref=self.bucket_refs(), access_key=[((k,), {"status": s}) for k, s in self.present.items()],
-                    write_intent=[], plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content)
+        return dict(bucket_ref=self.bucket_refs(), generation_meta=self.generation_meta(), write_intent=[],
+                    plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content)
 
 
 def record_kind(name):
@@ -770,6 +800,7 @@ class Catalogue(unittest.TestCase):
             self.assertEqual(tallies["expected"], tallies["actual"], name)
         self.assertEqual(inventory, {
             "accounts": {"count": 2, "bytes": 0},
+            "access_keys": {"count": 2, "bytes": 0},
             "buckets": {"count": 3, "bytes": 0},
             "empty_buckets": {"count": 1, "bytes": 0},
             "buckets_with_wrapped_key": {"count": 3, "bytes": 0},
@@ -970,8 +1001,9 @@ class Catalogue(unittest.TestCase):
                 f"UPDATE buckets SET bdk_wrapped = '\\x01' WHERE id = {lit(alpha_id)};"
                 f"UPDATE extents SET wrapped_file_key = NULL WHERE generation_id = {lit(old_v1)};",
                 {"wrong": {"missing_wrapped_key.catalogue": {"count": 2, "bytes": 3},
-                           # The record still holds the key the catalogue lost.
+                           # The records still hold the keys the catalogue lost.
                            "recovery_wrong_content": {"count": 1, "bytes": 3, "fields": {"wrapped_file_key": 1}},
+                           "recovery_wrong_bucket": {"count": 6, "bytes": 49, "fields": {"key": 6}},
                            "changed.bucket": {"count": 1, "expected_bytes": 0, "actual_bytes": 0,
                                               "fields": {"wrapped_key": 1}},
                            "changed.piece": {"count": 1, "expected_bytes": 3, "actual_bytes": 3,
@@ -994,7 +1026,8 @@ class Catalogue(unittest.TestCase):
                 f"INSERT INTO grants VALUES ({lit(revoked)}, {lit(alpha_id)}, 'rw');",
                 {"wrong": {"revoked_access_restored.catalogue": {"count": 1, "bytes": 0},
                            "revoked_key_present.catalogue": {"count": 1, "bytes": 0}},
-                 "unknown": {"missing_from_ledger.grant": {"count": 1, "bytes": 0}}}),
+                 "unknown": {"missing_from_ledger.grant": {"count": 1, "bytes": 0},
+                             "missing_from_ledger.key": {"count": 1, "bytes": 0}}}),
         }
         return faults
 
@@ -1082,7 +1115,7 @@ def delete(commits_later):
         tid = w.delete_attempt(plain, "doc", offset)
         w.cut()
         if commits_later:
-            w.apply_delete(plain, w.key("doc"), int(tid[2:15], 16))
+            w.apply_delete(plain, w.key("doc"), int(tid[2:15], 16), tid)
     return history
 
 
@@ -1255,7 +1288,7 @@ def ledger_confirms_delete(w):
     delete(False)(w, 0)
     n = len(w.sql)
     w.at_cut = None
-    w.apply_delete(w.handles["plain"], w.key("doc"), w.now)
+    w.apply_delete(w.handles["plain"], w.key("doc"), w.now, None)
     del w.sql[n:]
 
 
@@ -1263,7 +1296,7 @@ def committed_delete(w):
     plain = w.handles["plain"]
     w.put(plain, "doc", [7])
     tid = w.delete_attempt(plain, "doc")
-    w.apply_delete(plain, w.key("doc"), int(tid[2:15], 16))
+    w.apply_delete(plain, w.key("doc"), int(tid[2:15], 16), tid)
 
 
 def revocation_row_with_key(w):

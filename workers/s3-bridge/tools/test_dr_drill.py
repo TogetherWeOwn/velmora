@@ -1090,6 +1090,59 @@ class LedgerLinkTest(unittest.TestCase):
                 k: inventory.pg_inventory.COLLECT_AGAIN[k] for k in ("plan", "revocation")})
         self.records.write_text("\n".join(lines))
 
+    def test_each_linked_version_has_its_own_record(self):
+        """The listing beside the evidence, one change per case. A missing piece's
+        version restores from its record: one absent, or of another bucket, never passes."""
+        w = self.world
+        alpha, beta = w.handles["alpha"], w.handles["beta"]
+        a, b = w.buckets[alpha][1], w.buckets[beta][1]
+        gid = next(i[3] for (k, i), f in w.facts.items()
+                   if k == "version" and i[1:3] == (beta, w.keys["doc"]) and f["current"])
+        name = w.roots[b] + gid
+        self.replay_to_end()
+
+        def pending(bucket, root):
+            # An uncommitted copy whose record names the piece of beta's doc.
+            def change(records):
+                g = w.generation_id(w.now)
+                records[root + g] = {**records[name], "bucket": w.bucket_records[bucket],
+                                     "generation": {**records[name]["generation"], "id": g}}
+            return change
+
+        def moved(bucket):
+            def change(records):
+                records[w.roots[a] + gid] = {**records.pop(name), "bucket": bucket}
+            return change
+
+        def lost(records):
+            del records[name]
+
+        cases = {
+            "control: the listing as written": (None, "confirmed", {}),
+            "control: a pending record of the first account claims the second's piece": (
+                pending(alpha, w.roots[a]), "unknown", {"ambiguous_owner": 1}),
+            # The bridge stores every account's records under one layout: a flat name proves no owner.
+            "L1 a pending record of the second account under a flat name": (pending(beta, "m/"), "confirmed", {}),
+            "L1 a pending record of the second account in the first's directory": (
+                pending(beta, f"m/x/{a}/"), "wrong", {"record_mismatch": 1}),
+            "L2 the linked version's record names another bucket": (
+                moved(w.bucket_records[alpha]), "wrong", {"record_mismatch": 1}),
+            # Written while the bucket was the first account's; it may have moved since.
+            "L2 the linked version's record names another owner of its bucket": (
+                moved({**w.bucket_records[beta], "owner": a}), "unknown", {"owner_unconfirmed": 1}),
+            "L3 the linked version's record is absent": (lost, "wrong", {"record_missing": 1}),
+        }
+        for case, (change, result, findings) in cases.items():
+            with self.subTest(case):
+                records = copy.deepcopy(w.records)
+                if change:
+                    change(records)
+                path = self.work / "records.jsonl"
+                path.write_text("\n".join(w.record_lines(records)) + "\n")
+                verdict = link_ledger.run(self.work, self.ledger, path)
+                self.assertEqual((verdict["result"], verdict["findings"]), (result, findings))
+                self.assert_private(verdict)
+
     def test_affected_versions_and_bytes_across_formats(self):
         """Three missing pieces: one of a retained version, one a format-1 copy
         shares, and one a format-1 copy shares with a format-2 version."""

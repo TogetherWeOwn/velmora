@@ -325,9 +325,12 @@ async fn verified(n: u32) -> Value {
         "segments": segments,
         "catalogue": {
             "bucket": {"id": w.bucket.id.as_str(), "name": w.bucket.name, "owner": OWNER,
-                       "at": w.bucket.created_at.0},
+                       "at": w.bucket.created_at.0, "kek_version": w.bucket.kek_version,
+                       "disposable": w.bucket.disposable,
+                       "key": sha256(&w.bucket.bdk_wrapped).iter().map(|b| format!("{b:02x}")).collect::<String>()},
             "version": {"id": g.id.as_str(), "key": g.key, "size": g.size, "etag": g.etag,
-                        "pieces": g.extent_count, "at": g.created_at.0},
+                        "pieces": g.extent_count, "at": g.created_at.0, "content_json": g.content_json,
+                        "user_meta_json": g.user_meta_json, "checksum_json": g.checksum_json},
             "extents": w.extents.iter().map(|e| json!([
                 e.seq, e.id.as_str(), e.plain_offset, e.plain_size, e.cipher_size, e.created_at.0
             ])).collect::<Vec<_>>(),

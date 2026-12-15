@@ -14,6 +14,15 @@ A generation record is written before its commit: a version the listing
 names but the ledger never confirmed is `pending`, neither a missing
 version nor a confirmed link, and still belongs to the account its record names.
 
+Each version a missing piece links to restores from its own record: one
+the listing lacks is `record_missing`, and one of another bucket, key or
+id is `record_mismatch`. A record of another owner of the same bucket was
+written before a move, or is wrong: `owner_unconfirmed`, unknown. A record
+whose name and contents name two accounts is `record_mismatch`, committed
+or not. The bridge stores every account's records under one layout
+(RECORD_LAYOUT: flat, or the default tenant's directory), so neither of
+those names an account.
+
 A piece's owner comes from the ledger and from the pending records that
 name it. When they name two accounts the piece is `ambiguous_owner`:
 unknown, whichever the records list first. A link to an account none of
@@ -49,10 +58,10 @@ import dr_drill  # noqa: E402
 import pg_inventory  # noqa: E402
 from pg_catalog import Failure, require  # noqa: E402
 
-# Any other finding leaves the answer unknown: pending, stale_mapping, unlinked,
-# ambiguous, ambiguous_owner, malformed, truncated, replay_unfinished, listing_lacks.
+# Any other finding leaves the answer unknown: pending, stale_mapping, unlinked, ambiguous,
+# ambiguous_owner, owner_unconfirmed, malformed, truncated, replay_unfinished, listing_lacks.
 WRONG = frozenset({"missing_version", "unexpected_version", "stale_state", "foreign_account",
-                   "linked_twice", "unknown_piece"})
+                   "linked_twice", "unknown_piece", "record_missing", "record_mismatch"})
 DAMAGED = frozenset({"damaged_record", "unattributed_piece"})
 
 
@@ -82,6 +91,27 @@ def ledger_links(ledger, records):
                 pending_pieces.add(e[1])
                 owners[e[1]].add(record["ident"][0])
     return want, owners, pending_versions, pending_pieces, damaged, damaged_pending
+
+
+def record_faults(ledger, records, linked):
+    """The records of the `linked` versions against the ledger, and every record's name against its contents."""
+    idents = {i[3]: i for i, _ in ledger["version"]}
+    generations = records["generation"]
+    found = Counter()
+    mismatched = {gid for gid, r in generations.items()
+                  if pg_inventory.named_owner(r["tenant"]) not in (None, r["ident"][0])}
+    for gid in linked:
+        record = generations.get(gid)
+        if record is None:
+            found["record_missing"] += 1
+        elif record["unreadable"] or gid in mismatched:
+            continue
+        elif record["ident"][1:] != idents[gid][1:]:
+            mismatched.add(gid)
+        elif record["ident"][0] != idents[gid][0]:
+            found["owner_unconfirmed"] += 1
+    found["record_mismatch"] += len(mismatched)
+    return found
 
 
 def latest_pass(path, catalogue):
@@ -158,6 +188,8 @@ def compare(work, ledger, records):
             found["missing_version"] += len({v[0] for v in lost} - restated)
             if any(v[0] in pending_versions for v in got):
                 found["pending"] += 1
+    found.update(record_faults(ledger, records, {v[0] for piece, of in evidence.pieces.items()
+                                                 if of == catalogue for v in want[piece]}))
     findings = {k: n for k, n in sorted(found.items()) if n}
     result = ("wrong" if findings.keys() & WRONG else "damaged" if findings.keys() & DAMAGED
               else "unknown" if findings else "confirmed")

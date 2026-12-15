@@ -23,17 +23,24 @@ checks. Every version needs a generation record that names it, is readable,
 matches it and carries its wrapped keys; every deletion needs a tombstone;
 every revocation a revocation record; every posted plan its plan record.
 
-Each opened record is checked by its content, never by its name: every
-extent it holds against the snapshot's piece (the SHA-256 of each digest,
-media header and wrapped key, and its sizes), and every plan's articles
-against the snapshot's plan by the check digest plan.rs keeps in a packed
-plan. A record names the owner its bucket had when it was written; one
-that names another owner of the same bucket (a move, or a wrong record)
-is `unknown` until an owner change record settles it.
+Each opened record is checked by its content, never by its name: its
+bucket against the snapshot's bucket of its version (id, the SHA-256 of the
+wrapped bucket key, key version, disposable, creation time), its headers,
+user metadata and checksum, every extent it holds against the snapshot's
+piece (the SHA-256 of each digest, media header and wrapped key, and its
+sizes), and every plan's articles against the snapshot's plan by the check
+digest plan.rs keeps in a packed plan. A tombstone's time must be its
+delete's: the delete marker it is, or the generation whose delete names it
+(`deleted_by`). A record names the owner its bucket had when it was
+written; one that names another owner of the same bucket (a move, or a
+wrong record) is `unknown` until an owner change record settles it. The
+bridge stores every account's records under one layout (RECORD_LAYOUT:
+flat, or the default tenant's directory), so neither names an owner.
 
 Records are listed after the snapshot, so they can hold writes the snapshot
 does not. Ids and recorded times are not clock readings anyone can bound,
-so no timestamp includes or excludes anything. What the snapshot itself
+so no timestamp includes or excludes anything; a record's time is only
+compared with the rows the same request stored at the same reading. What the snapshot itself
 holds decides: a newer version on the key, the key's floor, an open write
 intent, the key's presence, a revocation row. What they cannot settle is
 `unknown`, with its count and bytes, never dropped and never a match.
@@ -98,11 +105,17 @@ COLLECT_AGAIN = {
 MAX_SEGMENTS = 192
 WRAPPED = 73
 OPTIONAL_STR = (str, type(None))
+OPTIONAL_INT = (int, type(None))
 # The fields of an extent record that hold its bytes, its key and its layout.
 CONTENT_FIELDS = ("media_header", "wrapped_file_key", "plain_md5", "plain_sha256", "cipher_sha256")
+# The fields of a generation record a GET returns beside its bytes.
+META_FIELDS = ("content_json", "user_meta_json", "checksum_json")
 # kind: (identity fields, {attribute: accepted types}, attribute that is its bytes)
 KINDS = {
-    "bucket": (("account", "bucket"), {"versioning": OPTIONAL_STR, "wrapped_key": bool, "at": int}, None),
+    "bucket": (("account", "bucket"), {"versioning": OPTIONAL_STR, "wrapped_key": bool, "kek_version": int,
+                                       "disposable": bool, "at": int}, None),
+    # An access key and the account it acts for; `wrapped_secret`: its secret is held, wrapped.
+    "key": (("access_key", "account"), {"status": str, "wrapped_secret": bool, "kek_version": int, "at": int}, None),
     "grant": (("access_key", "account", "bucket"), {"perm": str, "key_status": str}, None),
     "revocation": (("access_key",), {"at": int}, None),
     "version": (("account", "bucket", "key", "version"),
@@ -118,8 +131,13 @@ KINDS = {
 }
 # Read from the catalogue only: evidence of what it held at the snapshot.
 SNAPSHOT = {
-    "bucket_ref": (("bucket_id",), {"account": str, "bucket": str}, None),
-    "access_key": (("access_key",), {"status": str}, None),
+    # A bucket as a record of it must hold it: `key` is the SHA-256 of its wrapped key.
+    "bucket_ref": (("bucket_id",), {"account": str, "bucket": str, "key": str, "kek_version": int,
+                                    "disposable": bool, "at": int}, None),
+    # What a version's record must hold beside its pieces: the SHA-256 of its headers, user
+    # metadata and checksum, and when and by which tombstone it was retired.
+    "generation_meta": (("version",), {"content_json": str, "user_meta_json": str, "checksum_json": OPTIONAL_STR,
+                                       "retired_at": OPTIONAL_INT, "deleted_by": OPTIONAL_STR}, None),
     # One slice of a write in flight; `generation` is null until its record is about to be written.
     "write_intent": (("piece",), {"write": str, "account": str, "generation": OPTIONAL_STR, "state": str}, None),
     # A piece's article plan: its revision, the check digest of its articles
@@ -135,16 +153,24 @@ PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
 # every other finding is wrong.
 UNKNOWN = frozenset({"missing_from_ledger", "owner_unconfirmed", "unpublished_record", "floor_without_record",
-                     "open_write", "tombstone_unconfirmed", "revocation_unconfirmed", "revocation_unproven",
-                     "plan_unconfirmed", "segment_without_head", "offsite_only", "listing_lacks"})
+                     "open_write", "tombstone_unconfirmed", "tombstone_time_unproven", "revocation_unconfirmed",
+                     "revocation_unproven", "revocation_time_unproven", "plan_unconfirmed", "segment_without_head",
+                     "offsite_only", "listing_lacks"})
+# recovery.rs DEFAULT_TENANT: the directory RECORD_LAYOUT tenant stores every account's records in.
+DEFAULT_TENANT = "t_0000000000000000"
 DAMAGED = frozenset({"recovery_unreadable"})
 
 # One row per fact, read in one REPEATABLE READ snapshot. The closing row
 # counts each kind in that snapshot, so a truncated read is refused.
 EXTRACT = """
 SELECT json_build_object('kind', 'bucket', 'id', json_build_array(b.owner, b.name), 'attrs', json_build_object(
-    'versioning', v.status, 'wrapped_key', octet_length(b.bdk_wrapped) = 73, 'at', b.created_at))
+    'versioning', v.status, 'wrapped_key', octet_length(b.bdk_wrapped) = 73, 'kek_version', b.kek_version,
+    'disposable', b.disposable <> 0, 'at', b.created_at))
 FROM buckets b LEFT JOIN bucket_versioning v ON v.bucket_id = b.id;
+SELECT json_build_object('kind', 'key', 'id', json_build_array(access_key_id, principal), 'attrs', json_build_object(
+    'status', status, 'wrapped_secret', coalesce(octet_length(secret_wrapped) = 73, false),
+    'kek_version', kek_version, 'at', created_at))
+FROM access_keys;
 SELECT json_build_object('kind', 'grant', 'id', json_build_array(g.access_key_id, b.owner, b.name),
     'attrs', json_build_object('perm', g.perm, 'key_status', a.status))
 FROM grants g JOIN access_keys a ON a.access_key_id = g.access_key_id JOIN buckets b ON b.id = g.bucket_id;
@@ -169,12 +195,16 @@ LEFT JOIN (SELECT extent_id, count(*) AS n FROM articles GROUP BY extent_id) a O
 SELECT json_build_object('kind', 'floor', 'id', json_build_array(b.owner, b.name, f.key),
     'attrs', json_build_object('floor', f.floor_id, 'unpublished', f.unpublished <> 0))
 FROM key_floors f JOIN buckets b ON b.id = f.bucket_id;
-SELECT json_build_object('kind', 'bucket_ref', 'id', json_build_array(id),
-    'attrs', json_build_object('account', owner, 'bucket', name))
+SELECT json_build_object('kind', 'bucket_ref', 'id', json_build_array(id), 'attrs', json_build_object(
+    'account', owner, 'bucket', name, 'key', encode(sha256(bdk_wrapped), 'hex'), 'kek_version', kek_version,
+    'disposable', disposable <> 0, 'at', created_at))
 FROM buckets;
-SELECT json_build_object('kind', 'access_key', 'id', json_build_array(access_key_id),
-    'attrs', json_build_object('status', status))
-FROM access_keys;
+SELECT json_build_object('kind', 'generation_meta', 'id', json_build_array(id), 'attrs', json_build_object(
+    'content_json', encode(sha256(convert_to(content_json, 'UTF8')), 'hex'),
+    'user_meta_json', encode(sha256(convert_to(user_meta_json, 'UTF8')), 'hex'),
+    'checksum_json', encode(sha256(convert_to(checksum_json, 'UTF8')), 'hex'),
+    'retired_at', retired_at, 'deleted_by', deleted_by))
+FROM generations;
 SELECT json_build_object('kind', 'write_intent', 'id', json_build_array(extent_id), 'attrs', json_build_object(
     'write', write_id, 'account', tenant_id, 'generation', generation_id, 'state', state))
 FROM write_intents;
@@ -204,13 +234,14 @@ FROM extents;
 SELECT json_build_object('end', json_build_object(
     'bucket_ref', (SELECT count(*) FROM buckets),
     'bucket', (SELECT count(*) FROM buckets),
+    'key', (SELECT count(*) FROM access_keys),
     'grant', (SELECT count(*) FROM grants),
     'revocation', (SELECT count(*) FROM mgmt_keys WHERE revoked_at_ms IS NOT NULL),
     'version', (SELECT count(*) FROM generations),
+    'generation_meta', (SELECT count(*) FROM generations),
     'placement', (SELECT count(*) FROM generation_extents),
     'piece', (SELECT count(*) FROM extents),
     'floor', (SELECT count(*) FROM key_floors),
-    'access_key', (SELECT count(*) FROM access_keys),
     'write_intent', (SELECT count(*) FROM write_intents),
     'plan', (SELECT count(*) FROM extents e WHERE e.plan IS NOT NULL
              OR EXISTS (SELECT 1 FROM articles a WHERE a.extent_id = e.id)),
@@ -376,7 +407,7 @@ def parse_record(row):
         require(set(row) == {"name", "record"}, "records entry must be name and record")
         r = fields(row["record"], REVOCATION_RECORD, "revocation")
         require(r["v"] == 1, "unsupported revocation version")
-        return "revocation", name, dict(access_key=revoked.group(1), recorded=r["access_key_id"])
+        return "revocation", name, dict(access_key=revoked.group(1), recorded=r["access_key_id"], at=r["revoked_at"])
     root, tenant, tombstone, name_id, segment_set, _, plan = match.groups()
     if segment_set:
         require(set(row) == {"name", "sealed", "record"}, "segment entry must be name, sealed and record")
@@ -393,7 +424,8 @@ def parse_record(row):
     if tombstone:
         t = fields(record, TOMBSTONE_RECORD, "tombstone")
         require(t["v"] == 1, "unsupported tombstone version")
-        return "tombstone", name_id, dict(tenant=tenant, id=t["id"], bucket_id=t["bucket_id"], key=t["key"])
+        return "tombstone", name_id, dict(tenant=tenant, id=t["id"], bucket_id=t["bucket_id"], key=t["key"],
+                                          at=t["deleted_at"])
     version = record.get("v") if isinstance(record, dict) else None
     if version == 2:
         head = fields(record, HEAD_RECORD, "record head")
@@ -418,7 +450,8 @@ def parse_record(row):
     bucket = fields(record["bucket"], BUCKET_RECORD, "record bucket")
     return "generation", name_id, dict(
         tenant=tenant, ident=(bucket["owner"], bucket["name"], gen["key"], gen["id"]),
-        bucket=bucket, size=gen["size"], etag=gen["etag"], at=gen["created_at"], extents=extents, head=head)
+        bucket=bucket, size=gen["size"], etag=gen["etag"], at=gen["created_at"], extents=extents, head=head,
+        meta={f: None if gen[f] is None else digest(gen[f].encode()) for f in META_FIELDS})
 
 
 def segment_name(head, index):
@@ -461,14 +494,32 @@ def summarize(record, segments):
     covered = not unreadable and len(bucket["bdk_wrapped"]) == WRAPPED and bucket["kek_version"] >= 1 and all(
         e["key_mode"] == 1 and len(e["wrapped_file_key"]) == WRAPPED for e in extents)
     summary = dict(size=record.pop("size"), etag=record.pop("etag"), at=record.pop("at"),
-                   extents=sorted((e["seq"], e["id"], e["plain_offset"], e["plain_size"]) for e in extents))
-    return dict(record, summary=summary, key_covered=covered, unreadable=unreadable, bucket_id=bucket["id"],
+                   extents=sorted((e["seq"], e["id"], e["plain_offset"], e["plain_size"]) for e in extents),
+                   **record.pop("meta"))
+    # The bucket as the snapshot's bucket_ref holds it; its wrapped key by digest only.
+    held = dict(id=bucket["id"], key=digest(bucket["bdk_wrapped"]), kek_version=bucket["kek_version"],
+                disposable=bucket["disposable"], at=bucket["created_at"])
+    return dict(record, summary=summary, key_covered=covered, unreadable=unreadable, bucket=held,
                 content={e["id"]: content_of(e) for e in extents})
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def named_owner(tenant):
+    """The account a record's name says it is of: none for the layouts the bridge writes."""
+    return None if tenant in (None, DEFAULT_TENANT) else tenant
+
+
+def minted_ms(gid):
+    """recovery.rs minted_ms: the clock reading an id was minted at, or above (id_after)."""
+    return int(gid[2:15], 16)
 
 
 def content_of(extent):
     """An extent record as the snapshot's `content` row of its piece."""
-    return {**{f: hashlib.sha256(extent[f]).hexdigest() for f in CONTENT_FIELDS},
+    return {**{f: digest(extent[f]) for f in CONTENT_FIELDS},
             "cipher_size": extent["cipher_size"], "key_mode": extent["key_mode"]}
 
 
@@ -565,6 +616,12 @@ def recovery(actual, records, revoked):
             current[ident[:3]].append((gid, a["size"]))
     floors = {i: a for i, a in actual["floor"]}
     places = {i[0]: (a["account"], a["bucket"]) for i, a in actual["bucket_ref"]}
+    buckets = {(a["account"], a["bucket"]): {"id": i[0], **a} for i, a in actual["bucket_ref"]}
+    meta = {i[0]: a for i, a in actual["generation_meta"]}
+    retired_by = defaultdict(list)
+    for a in meta.values():
+        if a["deleted_by"]:
+            retired_by[a["deleted_by"]].append(a["retired_at"])
     content = {i[0]: a for i, a in actual["content"]}
     generations = records["generation"]
     for gid, (ident, a) in versions.items():
@@ -575,9 +632,15 @@ def recovery(actual, records, revoked):
             found["recovery_missing.generation"].append(a["size"])
             continue
         owner = record["ident"][0]
-        if record["ident"][1:] != ident[1:] or record["tenant"] not in (None, owner) or (
-                owner != ident[0] and places.get(record["bucket_id"]) != ident[:2]):
+        if record["ident"][1:] != ident[1:] or named_owner(record["tenant"]) not in (None, owner):
             found["recovery_wrong_version"].append(a["size"])
+            continue
+        # The bucket a restore puts it in, whoever owned it then: the snapshot's bucket of the version.
+        bucket = buckets.get(ident[:2], {})
+        wrong = [f for f, value in record["bucket"].items() if bucket.get(f) != value]
+        if wrong:
+            found["recovery_wrong_bucket"].append(a["size"])
+            notes["recovery_wrong_bucket"]["fields"].update(wrong)
             continue
         if owner != ident[0]:
             # The owner the bucket had when the record was written: moved since, or wrong.
@@ -587,7 +650,8 @@ def recovery(actual, records, revoked):
             found["recovery_unreadable"].append(a["size"])
             notes["recovery_unreadable"]["checks"].update(record["unreadable"])
             continue
-        want = dict(size=a["size"], etag=a["etag"], at=a["at"], extents=sorted(placed[gid]))
+        want = dict(size=a["size"], etag=a["etag"], at=a["at"], extents=sorted(placed[gid]),
+                    **{f: meta[gid][f] for f in META_FIELDS})
         diff = [f for f in want if want[f] != record["summary"][f]]
         if diff:
             found["recovery_stale"].append(a["size"])
@@ -643,7 +707,7 @@ def recovery(actual, records, revoked):
     for name_id, t in records["tombstone"].items():
         home = places.get(t["bucket_id"])
         ident = home and (*home, t["key"])
-        if name_id != t["id"] or home and t["tenant"] not in (None, home[0]):
+        if name_id != t["id"] or home and named_owner(t["tenant"]) not in (None, home[0]):
             found["recovery_wrong_version"].append(0)
             continue
         if home is None:
@@ -651,6 +715,16 @@ def recovery(actual, records, revoked):
             found["tombstone_unconfirmed"].append(0)
             notes["tombstone_unconfirmed"]["evidence"]["bucket_absent"] += 1
             continue
+        # Stored at its delete's clock reading, which its id is minted at or above; the delete
+        # marker it is, or the generation its delete retired (objects.rs RETIRE_GENERATION_DELETED_PG),
+        # holds the same reading.
+        marker = versions.get(t["id"])
+        made = retired_by[t["id"]]
+        if t["at"] > minted_ms(t["id"]) or any(at != t["at"] for at in made) or marker and marker[1]["at"] != t["at"]:
+            found["recovery_wrong_tombstone"].append(0)
+            notes["recovery_wrong_tombstone"]["fields"]["deleted_at"] += 1
+            continue
+        timed = marker or made or minted_ms(t["id"]) == t["at"]
         live = [size for gid, size in current[ident] if gid < t["id"]]
         floor = floors.get(ident)
         # The floor is raised to a tombstone before it is stored, and a publication clears
@@ -662,6 +736,9 @@ def recovery(actual, records, revoked):
             notes["tombstone_unconfirmed"]["evidence"]["live_version_below" if live else "above_floor"] += 1
         else:
             covering[ident].append(t["id"])
+            if not timed:
+                # Minted above its clock, and its delete retired nothing: no row holds its time.
+                found["tombstone_time_unproven"].append(0)
     for gid, (ident, a) in versions.items():
         if is_deletion(a) and not any(t >= gid for t in covering[ident[:3]]):
             found["recovery_missing.tombstone"].append(a["size"])
@@ -675,12 +752,16 @@ def recovery(actual, records, revoked):
 
 
 def check_revocations(actual, records, revoked, found, notes):
-    keys = {i[0] for i, _ in actual["access_key"]}
+    keys = {i[0] for i, _ in actual["key"]}
     grants = Counter(i[0] for i, _ in actual["grant"])
+    times = {i[0]: a["at"] for i, a in actual["revocation"]}
     for r in records["revocation"].values():
         akid = r["access_key"]
         if r["recorded"] != akid:
             found["recovery_wrong_revocation"].append(0)
+        elif akid in times and r["at"] != times[akid]:
+            # A retry stores both at its own reading; two revokes that race can leave either reading in either.
+            found["revocation_time_unproven"].append(0)
         elif akid in keys and akid not in revoked:
             # Failed, pending, or revoked after the snapshot: its grants are not confirmed.
             found["revocation_unconfirmed"].append(0)
@@ -701,7 +782,7 @@ def check_plans(actual, records, found, notes):
         piece, plan = r["piece"], plans.get(r["piece"])
         owner, size = pieces.get(piece, (None, None))
         with_record.add(piece)
-        if r["extent_id"] != piece or r["tenant"] not in (None, owner or r["tenant"]):
+        if r["extent_id"] != piece or named_owner(r["tenant"]) not in (None, owner or r["tenant"]):
             found["recovery_wrong_plan"].append(size)
         elif plan is None or plan["rev"] != r["rev"]:
             # Rewritten by a repost after the snapshot, or its rewrite is pending or lost.
@@ -766,6 +847,7 @@ def inventory(facts):
         "buckets": [0 for _ in facts["bucket"]],
         "empty_buckets": [0 for i, _ in facts["bucket"] if i not in with_versions],
         "buckets_with_wrapped_key": [0 for _, a in facts["bucket"] if a["wrapped_key"]],
+        "access_keys": [0 for _ in facts["key"]],
         "grants": [0 for _ in facts["grant"]],
         "revoked_keys": [0 for _ in facts["revocation"]],
         "current_versions": [a["size"] for a in versions if a["current"] and not is_deletion(a)],
@@ -809,10 +891,11 @@ def integrity(facts, revoked):
                 len(ps) != a["pieces"] or sum(p["size"] for p in ps) != a["size"]):
             found["placement_mismatch"].append(a["size"])
     found["missing_wrapped_key"] += [0 for _, a in facts["bucket"] if not a["wrapped_key"]]
+    found["missing_wrapped_key"] += [0 for _, a in facts["key"] if not a["wrapped_secret"]]
     found["missing_wrapped_key"] += [a["plain_size"] for a in pieces.values()
                                      if not a["wrapped_key"] and a["protection"] != "deleted"]
     found["revoked_access_restored"] += [0 for i, _ in facts["grant"] if i[0] in revoked]
-    found["revoked_key_present"] += [0 for i, _ in facts.get("access_key", []) if i[0] in revoked]
+    found["revoked_key_present"] += [0 for i, _ in facts["key"] if i[0] in revoked]
     return found
 
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Writes format-2 records across the segment split with the bridge's writer
 # (recovery_segment_boundary.rs), checks pg_inventory.py against them, then
-# disables each detection in a scratch copy and requires the tests to fail.
+# disables each detection in a scratch copy and requires the tests to fail:
+# every test run, and only by failed assertions. A crash proves nothing.
 set -euo pipefail
 
 ops=$(cd "$(dirname "$0")" && pwd)
@@ -18,7 +19,10 @@ ls -l "$VELMORA_BOUNDARY_RECORDS"
 run() {
   python3 -I -m unittest discover -s "$1" -p test_pg_inventory_boundary.py 2>&1
 }
-run "$ops" | tail -n 3
+intact=$(run "$ops") || { echo "$intact"; exit 1; }
+tail -n 3 <<<"$intact"
+grep -qx OK <<<"$intact" || { echo "the intact records skipped a test"; exit 1; }
+ran=$(sed -n 's/^Ran \([0-9]*\) tests* in .*/\1/p' <<<"$intact")
 
 # Each line: a detection, then the Python statement that makes it and what
 # replaces it.
@@ -46,7 +50,10 @@ assert text.count(old) == 1, f"not exactly one {old!r}"
 open(path, "w").write(text.replace(old, new))
 EOF
   out=$(run "$scratch" || true)
-  if grep -q '^OK' <<<"$out"; then
+  if ! grep -q "^Ran $ran tests* in " <<<"$out" || grep -qE '^ERROR:|^FAILED \(.*errors=' <<<"$out"; then
+    echo "mutant '$name': the tests crashed or did not all run"
+    failed=1
+  elif ! grep -qE '^FAILED \(failures=[0-9]+\)$' <<<"$out"; then
     echo "mutant '$name': tests still pass"
     failed=1
   else
