@@ -356,6 +356,48 @@ class ReplayTest(unittest.TestCase):
         finally:
             dr_drill.psql = real
 
+    def test_failed_linking_never_decides_the_replay(self):
+        held = report(held_checked=1, held_missing_total=1, held_missing=["x_" + "1" * 26], next=None)
+        failed = report(unreadable=["r/1"], next=None)
+        for answers, raised in (([held, report(next=None)], None), ([failed], "replay exit status 2")):
+            with tempfile.TemporaryDirectory() as work:
+                state = dr_drill.State(work)
+                (Path(work) / "admin.token").write_text("t\n")
+                calls = iter(answers)
+                real_replay, real_link = dr_drill.replay, dr_drill.link_pieces
+
+                def unsafe(state, pg):
+                    (Path(work) / "replay-evidence.jsonl").chmod(0o640)
+                    return real_link(state, pg)
+                dr_drill.replay = lambda *a, **k: real_replay(*a, step=lambda *x: (200, next(calls), 0), **k)
+                dr_drill.link_pieces = unsafe
+                try:
+                    if raised:
+                        with self.assertRaisesRegex(SystemExit, raised):
+                            dr_drill.replay_to_end(state, "h", 5, pg={})
+                    else:
+                        dr_drill.replay_to_end(state, "h", 5, pg={})
+                finally:
+                    dr_drill.replay, dr_drill.link_pieces = real_replay, real_link
+                self.assertEqual(state.data["facts"]["replay_links"], {"stopped": "evidence_unsafe"})
+
+    def test_an_answer_counts_only_once_saved(self):
+        page = report(extents=1, next=cursor())
+        lost = report(extents=3, held_checked=1, held_missing_total=1, held_missing=["e"], next=None)
+        real = dr_drill.Evidence.write
+
+        def write(self, entry):
+            if entry.get("call") == 2:
+                raise OSError("disk full")
+            return real(self, entry)
+        dr_drill.Evidence.write = write
+        try:
+            code, counts, lists = self.run_replay([(200, page, 0), (200, lost, 0)])
+        finally:
+            dr_drill.Evidence.write = real
+        self.assertEqual((code, counts["extents"], counts["held_missing_total"], lists["held_missing"]),
+                         (1, 1, 0, 0))
+
     def test_a_call_with_no_answer_or_a_5xx_is_sent_again(self):
         real = dr_drill.post_with_deadline
         try:

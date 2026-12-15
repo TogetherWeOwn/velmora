@@ -3365,10 +3365,16 @@ at its end and reads back that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
 
-The replay's findings stay in `replay-evidence.jsonl` (mode 0600), which
-teardown keeps: each id an answer lists, once, synced before the call
-counts as progress. A pass with no `exit` line was cut off and proves
-nothing, and `state.json` shows no `replay_exit` until a pass ends.
+The replay's findings stay in `replay-evidence.jsonl`: each id an answer
+lists, once, synced before the call counts as progress. The file is mode
+0600 in the 0700 `--work` directory, and the drill refuses to read or
+extend one that group or others can read. It holds extent and
+generation ids, recovery blob names and bucket owners, never a bucket
+name or an object key. Teardown deletes the branch, the Worker and the
+run's secrets but keeps this file and `state.json`, so the findings
+outlive the run; no link can be added once the branch is gone. A pass
+with no `exit` line was cut off and proves nothing, and `state.json`
+shows no `replay_exit` until a pass ends.
 `unlisted` counts the ids a total had beyond the 100 a call lists, per
 pass (one piece can count in both passes); they stay unresolved.
 `held_missing` names extents, not versions, so after the last pass the
@@ -3378,7 +3384,10 @@ owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
 ended, and links made before a later pass do not count. Anything else
 stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Delete the directory once the findings are dealt with.
+(`replay_links`). Linking is optional: if it fails, `replay_links`
+says why (`stopped`), every piece not linked stays unresolved, and the
+replay's own exit status alone decides the run. Delete the directory
+once the findings are dealt with.
 
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
@@ -3423,7 +3432,7 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    again and replays from the restore point: the same calls, sums and
    exit status as `catalog-replay.sh`. The log and `state.json` hold
    counts only; the ids an answer lists (never a bucket or object name)
-   go to `replay-evidence.jsonl` (see below). The
+   go to `replay-evidence.jsonl` (see above). The
    restored branch has the source branch's (rotated) passwords, so the
    fresh ones are set with those. A replay whose only finding is
    `held_missing` runs again from 0, as step 4 of the Restore asks;
@@ -3493,9 +3502,11 @@ and goes at teardown.
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
 and token, so a `PGSERVICE` or a Wrangler name override in the
-operator's shell cannot point it at production. Only counts leave the run:
-the replay's answers can name buckets and objects, so they are reduced
-to counts and list lengths in memory and never written.
+operator's shell cannot point it at production. The log and `state.json`
+hold counts only. The replay's answers can name buckets and objects:
+no bucket name or object key is written anywhere, and the ids they list
+go only to the private `replay-evidence.jsonl` described above, which
+outlives teardown.
 
 Cost: one PS-10 branch per restore for about an hour, two for a
 rehearsal (plus the probe below). The drill copy is temporary under the

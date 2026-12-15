@@ -1140,6 +1140,13 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
                 tenant_conflicts=len(conflicts) if isinstance(conflicts, list) else 0)
             code = 1
             break
+        # Saved before it counts: an answer whose ids are not on disk adds nothing.
+        try:
+            evidence.call(run, calls, answer)
+        except OSError:
+            log("replay_evidence_unwritten", call=calls)
+            code = 1
+            break
         for k in REPLAY_SUMS:
             counts[k] += answer.get(k, 0)
         for k in REPLAY_LISTS:
@@ -1155,12 +1162,6 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
                 lengths[k] += len(items)
         counts["damaged_total"] = answer.get("damaged_total", 0)
         lengths["damaged"] = len(answer.get("damaged", []))
-        try:
-            evidence.call(run, calls, answer)
-        except OSError:
-            log("replay_evidence_unwritten", call=calls)
-            code = 1
-            break
         log("replay_call", call=calls, extents=counts["extents"],
             phase=answer["next"]["phase"] if answer["next"] is not None else None)
         if answer.get("next") is None:
@@ -1205,7 +1206,21 @@ def replay_to_end(state, host, since_ms, margin_ms=None, pg=None):
         log("replay_again_from_0", held_missing=counts["held_missing_total"])
         code, counts, lists = replay(state, host, token, 0, deadline=deadline)
     if pg is not None:
-        link_pieces(state, pg)
+        # Optional: a failure leaves every unlinked piece unresolved and
+        # never decides the replay's result. An interrupt still stops it.
+        try:
+            link_pieces(state, pg)
+        except DrillError:  # the evidence file is open to others: not read
+            stopped = "evidence_unsafe"
+        except OSError:
+            stopped = "evidence_unreadable"
+        except Exception:
+            stopped = "link_failed"
+        else:
+            stopped = None
+        if stopped:
+            state.fact(replay_links={"stopped": stopped})
+            log("replay_links", stopped=stopped)
     if code != 0:
         raise DrillError(f"replay exit status {code}")
 
