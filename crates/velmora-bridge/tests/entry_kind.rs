@@ -71,7 +71,17 @@ async fn s3_entry_admits_s3_keys_only() {
 async fn webdav_entry_admits_app_passwords_only() {
     let (rig, s3, app) = two_kinds().await;
     let put = send(&rig, &app, Method::Put, "/dav/a", &[], b"one", &[MARK]).await;
-    assert_eq!(put.status, 200, "{}", String::from_utf8_lossy(&put.body));
+    assert_eq!(put.status, 501);
+    let mut create = app.sign(
+        rig.now(),
+        Method::Put,
+        "/dav/a",
+        &[],
+        &[("if-none-match", "*")],
+        b"one".to_vec(),
+    );
+    create.headers.push((ENTRY_HEADER.into(), WEBDAV.into()));
+    assert_eq!(rig.send(create).await.status, 200);
     let got = send(&rig, &app, Method::Get, "/dav/a", &[], b"", &[MARK]).await;
     assert_eq!((got.status, got.body.as_slice()), (200, &b"one"[..]));
     let list = send(&rig, &app, Method::Get, "/", &[], b"", &[MARK]).await;

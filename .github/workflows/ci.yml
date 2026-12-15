@@ -162,7 +162,7 @@ jobs:
                       ;;
                   esac
                   ;;
-                workers/s3-bridge/*)
+                workers/s3-bridge/*|workers/webdav/*|crates/velmora-dav/*)
                   affected[rust]=true
                   affected[msrv]=true
                   affected[bridge]=true
@@ -680,6 +680,7 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --locked -p velmora-webdav --target wasm32-unknown-unknown -- -D warnings
       - name: Test the entry module (entry.mjs)
         working-directory: workers/s3-bridge
         run: node --test test/*.test.mjs
@@ -695,6 +696,9 @@ jobs:
           done
       - name: Build the Worker bundle
         working-directory: workers/s3-bridge
+        run: bash bundle.sh
+      - name: Build the WebDAV gateway
+        working-directory: workers/webdav
         run: bash bundle.sh
       - name: Test the queue handler of the built Worker
         working-directory: workers/s3-bridge
@@ -772,7 +776,7 @@ jobs:
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -826,6 +830,16 @@ jobs:
             export E2E_PERMITS="$SLICE_PERMITS"
           fi
           bash e2e/slice.sh "$SLICE_URL"
+      - name: Install litmus and rclone
+        if: matrix.leg == 'http'
+        run: sudo apt-get update && sudo apt-get install -y litmus rclone
+      - name: Test WebDAV through the DavEntry binding
+        if: matrix.leg == 'http'
+        env:
+          FAKESRV_BIN: ${{ github.workspace }}/target/debug/fakesrv
+          WRANGLER_SEND_METRICS: "false"
+          LITMUS_ROOT: /
+        run: bash workers/webdav/e2e/dav.sh
 
   console-test:
     name: console tests (node)

@@ -1584,7 +1584,7 @@ where
     // Before the body is read or anything is published: `If-None-Match:
     // *` or `If-Match` is a condition on the key, held to by the batch
     // that publishes. Any other conditional header is refused.
-    let condition = precondition(&a.headers)?;
+    let condition = precondition(&a.headers, &a.verified)?;
     let sha256_enabled = bridge.catalog.multipart_sha256_enabled();
     let checksum_type = a.headers.get("x-amz-checksum-type");
     if ChecksumAlgorithm::ALL

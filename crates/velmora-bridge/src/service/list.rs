@@ -121,6 +121,7 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     }
     .map_err(s3_error)?;
 
+    let dav = super::common::is_dav(&authed.verified);
     let mut exhausted = false;
     let mut queries = 0;
     while page.wants_more() && queries < QUERY_BUDGET {
@@ -145,12 +146,20 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             if !page.wants_more() {
                 break;
             }
-            page.push(ObjectEntry {
-                key: e.key,
-                size: e.size,
-                etag: e.etag,
-                last_modified_ms: e.last_modified.0,
-            })
+            let generation = if dav {
+                Some(e.generation.ok_or_else(internal)?.to_string())
+            } else {
+                None
+            };
+            page.push_with_generation(
+                ObjectEntry {
+                    key: e.key,
+                    size: e.size,
+                    etag: e.etag,
+                    last_modified_ms: e.last_modified.0,
+                },
+                generation,
+            )
             .map_err(s3_error)?;
         }
         if !complete {
