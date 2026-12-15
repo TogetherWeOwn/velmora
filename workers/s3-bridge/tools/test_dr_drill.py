@@ -1165,6 +1165,22 @@ class LedgerLinkTest(unittest.TestCase):
                     self.verdict()
                 self.assertFalse({n for n in self.world.names if n in str(raised.exception)})
                 path.write_text(text)
+        # A ledger that confirms one generation id twice, the counts adding up. Repeated as it is, the
+        # row would confirm a link; with another state or key it would read as a wrong link.
+        text = self.ledger.read_text()
+        rows = text.split("\n")[:-1]
+        version = next(r for r in map(json.loads, rows[1:-1]) if r["kind"] == "version")
+        end = json.loads(rows[-1])["end"]
+        for case, twin in {"the same row": version,
+                           "another state": {**version, "attrs": {**version["attrs"], "state": "superseded"}},
+                           "another key": {**version, "id": [*version["id"][:2], "zq-other", version["id"][3]]}}.items():
+            with self.subTest(f"one generation id twice: {case}"):
+                self.ledger.write_text("\n".join([*rows[:-1], json.dumps(twin),
+                                                  json.dumps({"end": {**end, "version": end["version"] + 1}})]) + "\n")
+                with self.assertRaises(link_ledger.Failure) as raised:
+                    self.verdict()
+                self.assertFalse({n for n in self.world.names if n in str(raised.exception)})
+        self.ledger.write_text(text)
         lines = self.records.read_text().split("\n")
         segment = next(n for n, line in enumerate(lines) if '"sealed"' in line)
         header = json.loads(lines[0])

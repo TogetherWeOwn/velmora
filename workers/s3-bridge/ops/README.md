@@ -3604,7 +3604,8 @@ the rows the same request stored at the same clock reading.
 each item once per finding, with its bytes. `bytes_unknown` counts the
 items whose size nothing records; they are never counted as zero.
 `settled` counts records that other evidence explained, such as a
-record under a newer version of its key, which can never commit.
+record under a newer version of its key, which can never commit, and
+pieces the bridge took out of their upload (`discarded_piece`, below).
 
 **Opened records are verified by content, never by name.** A
 generation record's bucket must be the snapshot's bucket of its version,
@@ -3656,7 +3657,14 @@ production.
 **Keys and revoked access.** The ledger confirms each access key with
 the account it acts for, its status, its key version and whether its
 secret is held wrapped (`key`). A key the snapshot holds for another
-account, or without its wrapped secret, is `wrong`. One the ledger
+account, or without its wrapped secret, is `wrong`. The tool reads the
+wrap's form only, never whether it opens: that needs the KEK. A wrap is
+the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
+(`crypto.rs` `wrap_secret`). The secret of a key the admin or management
+plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
+scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
+of another form is `missing_wrapped_key`. One the ledger
 never confirmed is `missing_from_ledger.key`. A revocation is
 confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row
@@ -3675,6 +3683,25 @@ unless a version, or an open upload of its own bucket, holds it. An
 aborted or completed upload holds nothing: a completed upload's pieces
 are its version's. A held piece the ledger never confirmed is
 `missing_from_ledger.piece`.
+
+**Parts taken out of an upload.** A part sent again under its number,
+an abort, and a Complete that leaves a part out each take pieces out of
+their upload. The batch that does so queues a `delete_safety` and a
+`shred_key` row (`gc`) for each piece (`uploads.rs`
+`gc_staged_parts`), and the safety copy stays until garbage collection
+deletes it, no sooner than `ORPHAN_GRACE_MS` later. A staged piece that no version
+or open upload holds, with an open `delete_safety` row and a
+`shred_key` row, is `discarded_piece`: counted under `settled`, apart
+from the findings. Nothing else proves a discard: not a piece's age, its
+staged state, a `delete_safety` row alone, one marked done while the
+safety copy is still held, or another kind of cleanup row. Such a piece
+stays `orphaned_piece`. A piece that a version the ledger confirms
+places is never discarded: its version was lost. Garbage collection
+keeps a discarded part while the key of its upload carries an
+unpublished mark (`gc.rs` `dropped_parts`, point 7). For a part sent
+again or a further piece, whose upload no row still names, any key of
+the bucket that had an upload counts. Such a piece is
+`discard_unproven`.
 
 Each unknown, the histories it cannot tell apart, and the evidence that
 settles it:
@@ -3695,6 +3722,7 @@ settles it:
 | `offsite_only` | A record only the off-site copy holds: removed when its publication was refused, or lost. | Its version in the snapshot: `wrong`, the safety copy lost it. |
 | `listing_lacks.*` | A `/1` listing: whether the snapshot's plans and revocations have their records. It counts the snapshot's plans or revocations. | A `/2` listing of the same bucket. |
 | `missing_from_ledger.*` | A row committed after the ledger was cut, or never confirmed. | A ledger cut after that commit. |
+| `discard_unproven` | A part taken out of its upload, or one a Complete still in flight names in a record a replay would publish. | An acknowledged write or delete of the key, which takes the mark away. The record in a fresh listing, and the ledger's answer for its version. |
 
 ### Judging the links against the ledger
 

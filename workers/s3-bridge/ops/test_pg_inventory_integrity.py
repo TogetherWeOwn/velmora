@@ -326,9 +326,8 @@ class Integrity(inventory.Catalogue):
                 {"wrong": {**bucket("disposable"), **changed("bucket", disposable=1)}}),
             # Committed after the ledger was cut, or never confirmed: the snapshot cannot say which.
             "C6 a key no ledger confirmed": (
-                lambda w: insert("access_keys", access_key_id=w.name("AK"), principal=w.buckets[w.handles["alpha"]][1],
-                                 secret_wrapped=secrets.token_bytes(73), kek_version=1, status="active",
-                                 created_at=1),
+                lambda w: insert("access_keys", access_key_id=w.name("AKVL"), principal=w.buckets[w.handles["alpha"]][1],
+                                 secret_wrapped=inventory.wrap(40), kek_version=1, status="active", created_at=1),
                 {"unknown": {"missing_from_ledger.key": {"count": 1, "bytes": 0}}}),
             "C7 every key's wrapped secret emptied": (
                 lambda w: "UPDATE access_keys SET secret_wrapped = ''",
@@ -546,7 +545,7 @@ class Integrity(inventory.Catalogue):
             "control: an open upload whose parts the ledger confirms": (upload(), {}),
             "an open upload whose parts the ledger has not confirmed": (upload(confirmed=False), {
                 "unknown": {"missing_from_ledger.piece": {"count": 2, "bytes": 10}}}),
-            "an aborted upload's parts": (upload("aborted"), {
+            "an aborted upload's parts, without the cleanup an abort queues": (upload("aborted"), {
                 "wrong": {f"orphaned_piece.{side}": {"count": 2, "bytes": 10} for side in ("catalogue", "ledger")}}),
             "its first piece in another account's bucket": (upload(homes=("beta", "alpha")), foreign(1)),
             "a further piece in another account's bucket": (upload(homes=("alpha", "beta")), foreign(1)),
@@ -555,6 +554,153 @@ class Integrity(inventory.Catalogue):
             "a piece its own upload holds, named by another account's upload too": (
                 upload(shared_with="beta"), {"wrong": {"foreign_upload_piece.catalogue": {"count": 1, "bytes": 5}}}),
         })
+
+
+    def test_each_key_holds_the_wrap_its_writer_makes(self):
+        """crypto.rs wrap_secret: 0x01, a 24-byte nonce, the secret, a 16-byte tag. admin.rs mint_key
+        wraps a 40-byte secret, and a scoped key's limits after it (mgmt keys.rs); an older key's secret
+        is 1 to 1024 bytes. The tool sees only that shape, never whether the wrap opens."""
+        def key(prefix, wrapped):
+            def make():
+                w = scenario()
+                w.access_key(w.buckets[w.handles["alpha"]][1], prefix=prefix, wrapped=wrapped)
+                return w
+            return make
+        wrap = inventory.wrap
+        bad = {"wrong": {"changed.key": {"count": 1, "expected_bytes": 0, "actual_bytes": 0,
+                                         "fields": {"wrapped_secret": 1}},
+                         "missing_wrapped_key.catalogue": {"count": 1, "bytes": 0}}}
+        self.assert_worlds({
+            "control: a key the admin or management plane minted": (key("AKVL", wrap(40)), {}),
+            "an internal key": (key("AIVL", wrap(40)), {}),
+            "an app password": (key("APVL", wrap(40)), {}),
+            "a scoped key with its limits": (key("ASVL", wrap(40 + 107)), {}),
+            "a scoped key at the most a secret holds": (key("ASVL", wrap(1024)), {}),
+            "an older key of one byte": (key("AKID", wrap(1)), {}),
+            "an older key of 1024 bytes": (key("AKID", wrap(1024)), {}),
+            "a minted key of 73 bytes, the size of a wrapped file key": (key("AKVL", wrap(32)), bad),
+            "a minted key one byte longer": (key("AKVL", wrap(41)), bad),
+            "a scoped key without its limits": (key("ASVL", wrap(40)), bad),
+            "a scoped key over the most a secret holds": (key("ASVL", wrap(1025)), bad),
+            "an older key with no secret": (key("AKID", wrap(0)), bad),
+            "an older key over the most a secret holds": (key("AKID", wrap(1025)), bad),
+            "a minted key of another wrap version": (key("AKVL", b"\x02" + wrap(40)[1:]), bad),
+            "an empty secret": (key("AKVL", b""), bad),
+        })
+
+    def test_parts_taken_out_of_their_upload(self):
+        """uploads.rs gc_staged_parts: a part sent again, an abort, and a Complete that leaves a part out
+        each queue delete_safety and shred_key for its pieces in the batch that takes them out; an abort
+        also drops the rows of further pieces. Only that cleanup accounts for a piece no version or open
+        upload holds, and only while no key of its upload carries an unpublished mark: neither its age
+        nor its staged state does."""
+        def dropped(again=False, cleanup=("delete_safety", "shred_key"), done=(), marked=False, shared=None,
+                    ledger_places=False):
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                bucket_id, owner, _ = w.buckets[alpha]
+                t = w.tick()
+
+                def upload(handle, state):
+                    upload_id = w.name("u_")
+                    w.sql.append(insert("uploads", id=upload_id, bucket_id=w.buckets[handle][0], key=w.key("multipart"),
+                                        content_json="{}", user_meta_json="{}", state=state, initiated_at=t))
+                    return upload_id
+
+                def piece():
+                    e = w.extent(0, 0, 5, t)
+                    w.sql.append(insert("extents", id=e["id"], bucket_id=bucket_id, state="staged", plain_size=5,
+                                        cipher_size=e["cipher_size"], key_mode=1, safety_state="held",
+                                        hot_safety_bytes=e["cipher_size"], created_at=t,
+                                        **{f: base64.b64decode(e[f]) for f in inventory.pg_inventory.CONTENT_FIELDS}))
+                    w.confirm("piece", (owner, alpha, e["id"]), state="staged", protection="held", plain_size=5,
+                              cipher_size=e["cipher_size"], articles=0, wrapped_key=True, at=t)
+                    return e["id"]
+
+                def part(upload_id, first, *further):
+                    w.sql.append(insert("upload_parts", upload_id=upload_id, part_number=1, extent_id=first,
+                                        size=5 * (1 + len(further)), etag="e1", uploaded_at=t))
+                    w.sql.extend(insert("upload_part_extents", upload_id=upload_id, part_number=1, piece=n, extent_id=x)
+                                 for n, x in enumerate(further, 1))
+
+                first, further = piece(), piece()
+                if again:
+                    # The part sent again names new pieces: no row names the first ones any more.
+                    part(upload(alpha, "open"), piece(), piece())
+                else:
+                    # The abort keeps the part's row and drops the row of its further piece.
+                    part(upload(alpha, "aborted"), first)
+                for x in (first, further):
+                    w.sql.extend(insert("gc", extent_id=x, action=a, due_at=t, done_at=t if a in done else None)
+                                 for a in cleanup)
+                if marked:
+                    w.raise_floor(alpha, w.key("multipart"), f"g_{t:013x}{'0' * 16}", True)
+                    w.confirm("floor", (owner, alpha, w.key("multipart")), floor=f"g_{t:013x}{'0' * 16}",
+                              unpublished=True)
+                if shared:
+                    # Another open upload, in `shared`'s bucket, names the first piece, or the further one.
+                    handle, which = shared
+                    other = upload(w.handles[handle], "open")
+                    if which == "first":
+                        part(other, first)
+                    else:
+                        part(other, piece(), further)
+                if ledger_places:
+                    # A version the ledger confirms places the first piece; the catalogue lost it.
+                    gid = w.generation_id(t)
+                    w.confirm("version", (owner, alpha, w.key("multipart"), gid), state="current", versioned=0,
+                              delete_marker=False, current=True, size=5, etag="e", pieces=1, at=t)
+                    w.confirm("placement", (gid, 0), piece=first, offset=0, size=5)
+                return w
+            return make
+
+        def pieces(n):
+            return {"count": n, "bytes": 5 * n}
+
+        def orphaned(n, ledger=None):
+            return {"orphaned_piece.catalogue": pieces(n), "orphaned_piece.ledger": pieces(n if ledger is None else ledger)}
+
+        def settled(n):
+            return {"discarded_piece.catalogue": pieces(n), "discarded_piece.ledger": pieces(n)}
+
+        # The mark is the floor raised before a record is stored; that record is not in the listing.
+        unproven = {"unknown": {"discard_unproven.catalogue": pieces(2), "discard_unproven.ledger": pieces(2),
+                                "floor_without_record": {"count": 1, "bytes": 0, "bytes_unknown": 1}}}
+
+        cases = {
+            "control: an aborted upload's first and further piece, with the cleanup it queued": (
+                dropped(), {}, settled(2)),
+            "a part sent again: its first and further piece": (dropped(again=True), {}, settled(2)),
+            "no cleanup: an old staged piece is still an orphan": (dropped(cleanup=()), {"wrong": orphaned(2)}, {}),
+            "only delete_safety": (dropped(cleanup=("delete_safety",)), {"wrong": orphaned(2)}, {}),
+            "only shred_key": (dropped(cleanup=("shred_key",)), {"wrong": orphaned(2)}, {}),
+            "delete_safety marked done, the safety copy still held": (
+                dropped(done=("delete_safety",)), {"wrong": orphaned(2)}, {}),
+            "shred_key already ran": (dropped(done=("shred_key",)), {}, settled(2)),
+            "the cleanup of a cached copy": (dropped(cleanup=("delete_cache",)), {"wrong": orphaned(2)}, {}),
+            "a key of the upload carries an unpublished mark": (dropped(marked=True), unproven, {}),
+            "a part sent again, a key of its bucket marked": (dropped(again=True, marked=True), unproven, {}),
+            # A lost version, not a discard: its piece stays an orphan in the catalogue.
+            "a version the ledger confirms places the first piece": (dropped(ledger_places=True), {"wrong": {
+                "missing_from_catalogue.version": pieces(1), "missing_from_catalogue.placement": pieces(1),
+                "orphaned_piece.catalogue": pieces(1)}}, {k: pieces(1) for k in settled(1)}),
+            "the first piece held by an open upload of its bucket": (
+                dropped(shared=("alpha", "first")), {}, {k: pieces(1) for k in settled(1)}),
+            "the further piece held by an open upload of its bucket": (
+                dropped(shared=("alpha", "further")), {}, {k: pieces(1) for k in settled(1)}),
+            "the first piece named by an open upload of another account": (
+                dropped(shared=("beta", "first")), {"wrong": {"foreign_upload_piece.catalogue": pieces(1)}}, settled(2)),
+        }
+        for case, (make, expected, discarded) in cases.items():
+            with self.subTest(case):
+                self.load(make)
+                code, report = self.run_tool(records=self.world.record_lines(self.world.records))
+                outcome = next(iter(expected), "confirmed")
+                self.assertEqual((code, report["result"], report["findings"]),
+                                 ({"confirmed": 0, "unknown": 2, "wrong": 3}[outcome], outcome, expected))
+                self.assertEqual({k: v for k, v in report["settled"].items() if k.startswith("discarded_piece")},
+                                 discarded)
 
 
 if __name__ == "__main__":

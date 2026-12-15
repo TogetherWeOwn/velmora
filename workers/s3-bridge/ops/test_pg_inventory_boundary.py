@@ -93,7 +93,7 @@ class Boundary(unittest.TestCase):
                                                     kek_version=b["kek_version"], disposable=b["disposable"],
                                                     at=b["at"]))],
                       generation_meta=[((v["id"],), dict(meta, retired_at=None, deleted_by=None))],
-                      write_intent=[], plan=[], open_upload=[], content=[((piece,), c) for piece, c in content.items()])
+                      write_intent=[], plan=[], open_upload=[], cleanup=[], content=[((piece,), c) for piece, c in content.items()])
         records, _ = read(listing(obj, segments))
         report = pg_inventory.compare(facts, actual, records)
         self.assertNotIn("zq", json.dumps(report))

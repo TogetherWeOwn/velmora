@@ -39,6 +39,11 @@ def fixture_env(path):
     return {**env, "VELMORA_SEGMENTED_FIXTURE": str(path)}
 
 
+def wrap(n):
+    """crypto.rs wrap_secret of an n-byte secret: 0x01, a 24-byte nonce, the ciphertext, a 16-byte tag."""
+    return b"\x01" + secrets.token_bytes(24 + n + 16)
+
+
 @functools.cache
 def segmented():
     """Format-2 records of two accounts, written by the bridge and accepted by its reader.
@@ -149,12 +154,13 @@ class World:
                      at=self.now)
         return name
 
-    def access_key(self, tenant, managed=True):
-        """A key; one made before the management plane has no mgmt_keys row."""
-        key = self.name("AK")
+    def access_key(self, tenant, managed=True, prefix="AKVL", wrapped=None):
+        """A key as admin.rs mint_key stores it, or with the stored bytes `wrapped`; one made before
+        the management plane has no mgmt_keys row."""
+        key = self.name(prefix)
         self.sql.append(insert("access_keys", access_key_id=key, principal=tenant,
-                               secret_wrapped=secrets.token_bytes(73), kek_version=1, status="active",
-                               created_at=self.tick()))
+                               secret_wrapped=wrap(40) if wrapped is None else wrapped, kek_version=1,
+                               status="active", created_at=self.tick()))
         self.confirm("key", (key, tenant), status="active", wrapped_secret=True, kek_version=1, at=self.now)
         if managed:
             self.sql.append(insert("mgmt_keys", access_key_id=key, tenant=tenant, seq=1, created_at_ms=self.now))
@@ -461,7 +467,7 @@ class World:
             "media_header", "wrapped_file_key", "plain_md5", "plain_sha256", "cipher_sha256")},
             "cipher_size": e["cipher_size"], "key_mode": e["key_mode"]}) for x, e in self.extents.items()]
         return dict(bucket_ref=self.bucket_refs(), generation_meta=self.generation_meta(), write_intent=[],
-                    plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content, open_upload=[])
+                    plan=[((x,), dict(a)) for x, a in self.plans.items()], content=content, open_upload=[], cleanup=[])
 
 
 def record_kind(name):
@@ -1059,7 +1065,7 @@ class Catalogue(unittest.TestCase):
                        tenant_id=self.world.buckets[beta][1], generation_id=beta_doc, state="open", created_at=T0),
                 {"wrong": {"open_write_published": {"count": 1, "bytes": 0, "bytes_unknown": 1}}}),
             "revoked access restored": (
-                f"INSERT INTO access_keys VALUES ({lit(revoked)}, 'p', {lit(bytes(73))}, 1, 'active', {T0});"
+                f"INSERT INTO access_keys VALUES ({lit(revoked)}, 'p', {lit(wrap(40))}, 1, 'active', {T0});"
                 f"INSERT INTO grants VALUES ({lit(revoked)}, {lit(alpha_id)}, 'rw');",
                 {"wrong": {"revoked_access_restored.catalogue": {"count": 1, "bytes": 0},
                            "revoked_key_present.catalogue": {"count": 1, "bytes": 0}},

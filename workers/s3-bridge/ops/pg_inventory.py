@@ -114,7 +114,8 @@ META_FIELDS = ("content_json", "user_meta_json", "checksum_json")
 KINDS = {
     "bucket": (("account", "bucket"), {"versioning": OPTIONAL_STR, "wrapped_key": bool, "kek_version": int,
                                        "disposable": bool, "at": int}, None),
-    # An access key and the account it acts for; `wrapped_secret`: its secret is held, wrapped.
+    # An access key and the account it acts for; `wrapped_secret`: the row holds a wrap of the form
+    # the bridge writes for that kind of key. Only the KEK shows that it opens.
     "key": (("access_key", "account"), {"status": str, "wrapped_secret": bool, "kek_version": int, "at": int}, None),
     "grant": (("access_key", "account", "bucket"), {"perm": str, "key_status": str}, None),
     "revocation": (("access_key",), {"at": int}, None),
@@ -151,14 +152,17 @@ SNAPSHOT = {
     # A piece an open multipart upload holds (a part, or a further slice of one): no version
     # places it until Complete. `own`: the piece is in the upload's bucket, as the bridge stages it.
     "open_upload": (("piece",), {"own": bool}, None),
+    # A staged piece with cleanup rows (gc), read as gc.rs dropped_parts reads them: an open
+    # delete_safety row, a shred_key row, and whether a key of its upload carries an unpublished mark.
+    "cleanup": (("piece",), {"safety_queued": bool, "shred_queued": bool, "marked": bool}, None),
 }
 PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
 # every other finding is wrong.
 UNKNOWN = frozenset({"missing_from_ledger", "owner_unconfirmed", "unpublished_record", "floor_without_record",
-                     "open_write", "tombstone_unconfirmed", "tombstone_time_unproven", "revocation_unconfirmed",
-                     "revocation_unproven", "revocation_time_unproven", "plan_unconfirmed", "segment_without_head",
-                     "offsite_only", "listing_lacks"})
+                     "discard_unproven", "open_write", "tombstone_unconfirmed", "tombstone_time_unproven",
+                     "revocation_unconfirmed", "revocation_unproven", "revocation_time_unproven", "plan_unconfirmed",
+                     "segment_without_head", "offsite_only", "listing_lacks"})
 # recovery.rs DEFAULT_TENANT: the directory RECORD_LAYOUT tenant stores every account's records in.
 DEFAULT_TENANT = "t_0000000000000000"
 DAMAGED = frozenset({"recovery_unreadable"})
@@ -171,7 +175,13 @@ SELECT json_build_object('kind', 'bucket', 'id', json_build_array(b.owner, b.nam
     'disposable', b.disposable <> 0, 'at', b.created_at))
 FROM buckets b LEFT JOIN bucket_versioning v ON v.bucket_id = b.id;
 SELECT json_build_object('kind', 'key', 'id', json_build_array(access_key_id, principal), 'attrs', json_build_object(
-    'status', status, 'wrapped_secret', coalesce(octet_length(secret_wrapped) = 73, false),
+    -- crypto.rs wrap_secret: 0x01, a 24-byte nonce, the secret, a 16-byte tag. A minted key's secret is
+    -- 40 bytes (admin.rs mint_key); a scoped key's also holds its limits; any other is 1 to 1024 bytes.
+    'status', status, 'wrapped_secret', coalesce(substring(secret_wrapped FOR 1) = '\\x01' AND CASE
+        WHEN access_key_id LIKE 'ASVL%' THEN octet_length(secret_wrapped) BETWEEN 82 AND 1065
+        WHEN access_key_id LIKE 'AKVL%' OR access_key_id LIKE 'AIVL%' OR access_key_id LIKE 'APVL%'
+            THEN octet_length(secret_wrapped) = 81
+        ELSE octet_length(secret_wrapped) BETWEEN 42 AND 1065 END, false),
     'kek_version', kek_version, 'at', created_at))
 FROM access_keys;
 SELECT json_build_object('kind', 'grant', 'id', json_build_array(g.access_key_id, b.owner, b.name),
@@ -241,6 +251,19 @@ SELECT json_build_object('kind', 'open_upload', 'id', json_build_array(p.extent_
     'attrs', json_build_object('own', e.bucket_id = u.bucket_id))
 FROM (SELECT upload_id, extent_id FROM upload_parts UNION ALL SELECT upload_id, extent_id FROM upload_part_extents) p
 JOIN uploads u ON u.id = p.upload_id JOIN extents e ON e.id = p.extent_id WHERE u.state = 'open';
+SELECT json_build_object('kind', 'cleanup', 'id', json_build_array(e.id), 'attrs', json_build_object(
+    'safety_queued', EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id AND g.action = 'delete_safety'
+                             AND g.done_at IS NULL),
+    'shred_queued', EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id AND g.action = 'shred_key'),
+    -- The part's own upload names it, or (sent again, or a further piece) any upload of its bucket.
+    'marked', CASE WHEN EXISTS (SELECT 1 FROM upload_parts sp WHERE sp.extent_id = e.id)
+        THEN EXISTS (SELECT 1 FROM upload_parts sp JOIN uploads su ON su.id = sp.upload_id
+                     JOIN key_floors sf ON sf.bucket_id = su.bucket_id AND sf.key = su.key
+                     WHERE sp.extent_id = e.id AND sf.unpublished <> 0)
+        ELSE EXISTS (SELECT 1 FROM uploads du JOIN key_floors df ON df.bucket_id = du.bucket_id AND df.key = du.key
+                     WHERE du.bucket_id = e.bucket_id AND df.unpublished <> 0) END))
+FROM extents e WHERE e.state = 'staged' AND e.generation_id IS NULL
+    AND EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id);
 SELECT json_build_object('end', json_build_object(
     'bucket_ref', (SELECT count(*) FROM buckets),
     'bucket', (SELECT count(*) FROM buckets),
@@ -259,7 +282,9 @@ SELECT json_build_object('end', json_build_object(
     'open_upload', (SELECT count(*) FROM (SELECT upload_id, extent_id FROM upload_parts UNION ALL
                                           SELECT upload_id, extent_id FROM upload_part_extents) p
                     JOIN uploads u ON u.id = p.upload_id JOIN extents e ON e.id = p.extent_id
-                    WHERE u.state = 'open')));
+                    WHERE u.state = 'open'),
+    'cleanup', (SELECT count(*) FROM extents e WHERE e.state = 'staged' AND e.generation_id IS NULL
+                AND EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id))));
 """
 
 
@@ -890,9 +915,9 @@ def inventory(facts):
     }
 
 
-def integrity(facts, revoked, uploading):
+def integrity(facts, revoked, uploading, dropped):
     """Findings within one side: each is a list of byte sizes. `uploading`: the pieces the
-    snapshot's open uploads hold."""
+    snapshot's open uploads hold; `dropped`: the finding of each part taken out of its upload."""
     found = defaultdict(list)
     pieces = {i[2]: a for i, a in facts["piece"]}
     homes = {i[2]: i[:2] for i, _ in facts["piece"]}
@@ -907,8 +932,9 @@ def integrity(facts, revoked, uploading):
             found["foreign_placement"].append(a["size"])
         placed[version].append(a)
     referenced = {p["piece"] for ps in placed.values() for p in ps} | uploading
-    found["orphaned_piece"] += [a["plain_size"] for piece, a in pieces.items()
-                                if piece not in referenced and a["protection"] != "deleted"]
+    for piece, a in pieces.items():
+        if piece not in referenced and a["protection"] != "deleted":
+            found[dropped.get(piece, "orphaned_piece")].append(a["plain_size"])
     for version, a in versions.items():
         ps = placed[version]
         for piece, n in Counter(p["piece"] for p in ps).items():
@@ -966,10 +992,24 @@ def compare(expected, actual, records, offsite=None):
     uploading = {i[0] for i, a in actual["open_upload"] if a["own"]}
     piece_sizes = {i[2]: a["plain_size"] for i, a in actual["piece"]}
     add("foreign_upload_piece.catalogue", [piece_sizes[i[0]] for i, a in actual["open_upload"] if not a["own"]])
-    for facts, label in ((expected, "ledger"), (actual, "catalogue")):
-        for name, sizes in integrity(facts, revoked, uploading).items():
-            add(f"{name}.{label}", sizes)
+    # uploads.rs gc_staged_parts: the batch that takes a part out of its upload (sent again, aborted,
+    # or left out of Complete) queues both rows; the safety copy stays until the first one runs. A
+    # marked key may still publish a record that names the part, so a replay could need it. No version
+    # the ledger confirms may place such a piece: that would be a lost version, not a discarded part.
+    confirmed = {a["piece"] for _, a in expected["placement"]}
+    dropped = {piece: "discard_unproven" if a["marked"] else "discarded_piece"
+               for (piece,), a in actual["cleanup"]
+               if a["safety_queued"] and a["shred_queued"] and piece not in confirmed}
+    checked = {label: integrity(facts, revoked, uploading, dropped)
+               for facts, label in ((expected, "ledger"), (actual, "catalogue"))}
+    for label, side in checked.items():
+        for name, sizes in side.items():
+            if name != "discarded_piece":
+                add(f"{name}.{label}", sizes)
     found, notes, settled = recovery(actual, records, revoked)
+    for label, side in checked.items():
+        if side["discarded_piece"]:
+            settled[f"discarded_piece.{label}"] += side["discarded_piece"]
     if offsite is not None:
         listed = listed_names(records)
         found["offsite_only"] += [None for _ in offsite - listed]
