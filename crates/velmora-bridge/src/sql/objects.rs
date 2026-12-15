@@ -1446,11 +1446,12 @@ const EXTENTS_IN_PG: &str = concat!(
          ORDER BY ge.seq"
 );
 
+// Materialized for the reason given at `retire_outbox!` in versioning.rs.
 const RETIRE_OUTBOX: &str = concat!(
-    "UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
-                 WHERE stage NOT IN ('done', 'cancelled') AND extent_id IN (",
+    "WITH x AS MATERIALIZED (",
     retiring!(),
-    ")"
+    ") UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
+       WHERE stage NOT IN ('done', 'cancelled') AND extent_id IN (SELECT extent_id FROM x)"
 );
 
 const RETIRE_GC: &str = concat!(
