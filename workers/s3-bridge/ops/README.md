@@ -3502,6 +3502,184 @@ rehearsal (plus the probe below). The drill copy is temporary under the
 same rules as a release restore proof: fresh credentials, counts and
 ids only, deleted and read back the same day.
 
+### Comparing a catalogue with the ledger and the records
+
+`pg_inventory.py` compares one catalogue snapshot with the writes a
+ledger confirmed and with the recovery records, offline. It names no
+bucket, key, account or access key.
+
+```
+python3 ops/pg_inventory.py --pg-env <kofra_ro.env> --ledger <ledger.jsonl> \
+  --records <records.jsonl> [--offsite <offsite.jsonl>]
+```
+
+Inputs, all private to the operator, cut in this order:
+
+1. `--ledger`: what confirmed the writes recorded, up to the moment T.
+   Never read it from the catalogue.
+2. `--pg-env`: a `kofra_ro` connection to a catalogue that no longer
+   changes, such as a branch restored to T. Never point it at the live
+   database. The tool reads everything (facts, key floors, write
+   intents, access keys, revocation rows, article plans) in one
+   read-only `REPEATABLE READ` transaction, so all of it comes from one
+   snapshot.
+3. `--records`: the complete, opened listing of the safety bucket,
+   listed after T. See the listing formats below.
+4. `--offsite` (optional): the names the off-site copy holds, of the
+   same families. A name in both copies verifies no contents.
+
+A recovery listing is one pass over the safety bucket, with its rows in
+the order the bucket lists names. Its header names the format, and its
+closing row counts exactly the kinds that format holds:
+
+| Format | Holds | Best result |
+| --- | --- | --- |
+| `velmora-recovery-listing/2` | Generation records, tombstones, segments, article plans (`art/`) and key revocations (`rk/`). | `confirmed` |
+| `velmora-recovery-listing/1` | Generation records, tombstones and segments. | `unknown` |
+
+`pg_inventory.py` and `link_ledger.py` refuse a listing, and compare
+nothing, when:
+
+- it has no closing row, or the closing row counts other kinds than its
+  format holds, or another number of rows than were read;
+- it lists a name twice, lists names out of order, or names one
+  generation or tombstone id under two names;
+- an object in it names one field twice;
+- it holds a kind its format does not, such as a plan record in a `/1`
+  listing;
+- a segment in it is sealed and not opened.
+
+A `/1` listing is read but never passes. It cannot show plan or
+revocation records, so the report has `listing_lacks.plan` and
+`listing_lacks.revocation`, and `collect_again` names what is missing.
+Collect the whole listing again as `/2`, in one pass. Rows from a
+second pass cannot be added to an old listing, because the closing row
+counts one pass.
+
+Each input's `cutoff_ms` is the operator's clock when it was cut, and a
+listing cut before the ledger is refused. Nothing else about time
+decides anything. Ids and recorded times come from Worker clocks that
+can be 30 days off either way, so no timestamp includes or excludes a
+record.
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `confirmed` | 0 | Every confirmed fact is in the snapshot, and every record matches what the snapshot holds. |
+| `unknown` | 2 | The snapshot cannot settle a fact. Nothing is shown wrong, and nothing is confirmed. |
+| `wrong` | 3 | Intact evidence contradicts the snapshot: a confirmed write it lacks, a missing or mismatched record, a record whose content is not the snapshot's, a revoked key that still has access, a piece of another account. |
+| `damaged` | 4 | A record cannot be read, such as a format-2 record whose segments fail. That object's recovery is not judged. |
+| refused | 1 | An input is unreadable, cut short, or out of order. Nothing is compared. |
+
+`wrong` outranks `damaged`, which outranks `unknown`. The report counts
+each item once per finding, with its bytes. `bytes_unknown` counts the
+items whose size nothing records; they are never counted as zero.
+`settled` counts records that other evidence explained, such as a
+record under a newer version of its key, which can never commit.
+
+**Opened records are verified by content, never by name.** Each extent
+a generation record holds (format 1, or the opened segments of format 2)
+must match the snapshot's piece: its plaintext and ciphertext digests,
+media header, wrapped file key and sizes. A difference is
+`recovery_wrong_content`, with the fields that differ. A plan record's
+articles must expand to the snapshot's plan. They are compared by the
+check digest a packed plan carries (`plan.rs` `check_of`), computed from
+the snapshot's article rows when the plan is not packed. A seeded plan's
+packed form and parity addendum must equal the snapshot's, and the
+record's articles must match its own packed form. Each failed check is
+counted under `recovery_wrong_plan`. An explicit packed form is never in
+the record: the replay packs the rows again. The tool trusts the check
+digest a packed form claims; the bridge checks it again when it expands
+the plan.
+
+**Owner mapping.** A version's owner is the snapshot's: the account of
+its bucket. A generation record names the owner its bucket had when the
+record was written, and a reassignment moves the bucket afterwards with
+an `m/oc/` record that this listing does not hold. So a record that
+names another owner of the same bucket (same bucket id) is
+`owner_unconfirmed`. A record of another bucket, or whose layout path
+and contents name two owners, is `wrong`. The synthetic owners in the
+tests prove how the tool reads a mapping, never who owns anything in
+production.
+
+**Revoked access.** A revocation is confirmed only by the key's
+`mgmt_keys` row with the key absent. A missing key proves absence, not
+revocation. A key revoked by its row but present, or with a grant, is
+`wrong`.
+
+Each unknown, the histories it cannot tell apart, and the evidence that
+settles it:
+
+| Finding | Cannot tell apart | Settled by |
+| --- | --- | --- |
+| `unpublished_record` | A save still committing, or one lost or refused (`unpublished_floor`, `open_intent`, `no_trace`). With `floor_above`, a later write raised the floor, so this save can no longer commit. Nothing shows that the later write succeeded. | The ledger confirms the save: `wrong`, it was lost. A newer version of the key in the snapshot: settled. |
+| `floor_without_record` | A raised floor whose record was never stored, or one the listing lacks. | The write committed in the snapshot, or a fresh listing. |
+| `open_write` | Stored slices whose request still runs, or died. `no_generation`: no generation id yet. | Nothing in this snapshot. Rerun later. |
+| `tombstone_unconfirmed` | A delete whose batch failed, or one that commits after T (`live_version_below`). A tombstone stored after T, or a lost floor (`above_floor`). A bucket made after T, or one the snapshot lost (`bucket_absent`). | The ledger confirms the delete: `wrong`. The delete committed in the snapshot. For `bucket_absent`, the ledger confirms the bucket: `wrong`, the snapshot lost it. |
+| `owner_unconfirmed` | The record's owner had the bucket when the record was written and it moved since, or the record is wrong (`record_names_another_owner`). | The owner change record that moved the bucket to the snapshot's owner. Without one, the record is wrong. |
+| `revocation_unconfirmed` | The key is present: its revocation failed, is pending, or came after T. Its grants are counted and not confirmed. | A revocation row beside the present key: `wrong`. The key absent with its row: confirmed. |
+| `revocation_unproven` | The key is absent and no row records its revocation: revoked before T, or created and revoked after. A missing key proves only absence. | The key's `mgmt_keys` revocation row, or the ledger's revocation. A key from before the management plane has neither. |
+| `plan_unconfirmed` | A plan record at another revision than the snapshot's (a repost after T, or a rewrite pending or lost), one of a piece the snapshot lacks, or an unposted plan without its record. | The snapshot's plan at the record's revision. The same articles confirm it, others are `wrong`. |
+| `segment_without_head` | Segments of a failed Complete, or of a head stored after the listing. | A fresh listing that holds the head. |
+| `offsite_only` | A record only the off-site copy holds: removed when its publication was refused, or lost. | Its version in the snapshot: `wrong`, the safety copy lost it. |
+| `listing_lacks.*` | A `/1` listing: whether the snapshot's plans and revocations have their records. It counts the snapshot's plans or revocations. | A `/2` listing of the same bucket. |
+| `missing_from_ledger.*` | A row committed after the ledger was cut, or never confirmed. | A ledger cut after that commit. |
+
+### Judging the links against the ledger
+
+The drill's own link summary can look clean while the restored
+catalogue lost a version, so after a drill compare its evidence with
+an independent ledger, offline:
+
+```
+python3 tools/link_ledger.py --work <drill dir> --ledger <ledger.jsonl> \
+  --records <records.jsonl>
+```
+
+Inputs, all private to the operator:
+
+- `--work`: the drill's run directory, after the replay ended and the
+  links were written. It needs `state.json` and `replay-evidence.jsonl`.
+- `--ledger`: the confirmation ledger in `pg_inventory.py`'s format,
+  written by whatever confirmed the writes, never read from the
+  catalogue.
+- `--records`: the opened recovery listing in `pg_inventory.py`'s
+  format, complete and cut after the ledger. It says which
+  versions were written but never committed, and whose they are.
+  A `/1` listing gives at most `unknown`, with `listing_lacks` and
+  `collect_again`, as above.
+
+It prints one JSON line of counts and names nothing:
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `confirmed` | 0 | Every missing piece links to exactly the versions the ledger confirms. |
+| `unknown` | 2 | The evidence cannot settle it yet: a replay cut off, unlinked pieces, `pending` writes that were never committed, or a piece two accounts claim (`ambiguous_owner`). |
+| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`). Recovery is wrong. |
+| `damaged` | 4 | The records listing is damaged evidence. Recovery is not judged. |
+| `refused` | 1 | The ledger or listing is unreadable, truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
+
+A piece's owner comes from the ledger and from the uncommitted records
+that name it. A piece belongs to one account, so two candidates mean one
+source is wrong, and the tool cannot say which: `ambiguous_owner`,
+whichever record is listed first. The ledger's piece facts, or a fresh
+listing without the stray record, settle it.
+
+`damaged` means a format-2 record's segment is missing, truncated,
+from another record, or fails its head's digest. `damaged_record`
+counts such records, committed or not. A damaged record that was never
+committed leaves its pieces unknown. A piece only it could explain is
+`unattributed_piece`, not `unknown_piece`. That piece may be that
+record's own, so it says nothing against recovery. A wrong link stays
+`wrong` even beside damage, because it comes from intact evidence:
+the ledger, or an intact record. When `damaged_record` is in the
+findings, recovery has not been judged, whatever else the result says.
+List the records again from the safety bucket, open every segment, and
+rerun `link_ledger.py` before calling recovery right or wrong.
+`pg_inventory.py` run against the restored branch names the failing
+check, under `recovery_unreadable`. A segment that is still damaged in a
+fresh listing means a recovery record cannot restore its object: treat
+it as a durability fault, not as a drill result.
+
 ### New branches answer on their own host
 
 A new branch (point-in-time or backup restore) can be served behind a
