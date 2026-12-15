@@ -566,6 +566,13 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual([p["id"] for p in restored.pop("hyperdrive")], [rst_w, rst_r])
             self.assertEqual([p["id"] for p in fenced.pop("hyperdrive")], [src_w, src_r])
             self.assertEqual(restored, fenced)
+            for restore in (False, True):
+                serving = render(phase="serve", restored=restore)
+                self.assertNotIn("triggers", serving)
+                self.assertNotIn("durable_objects", serving)
+                self.assertEqual(serving["vars"]["MGMT_ENTRY"], "on")
+                self.assertEqual(serving["vars"]["TENANT_QUOTAS"], "on")
+                self.assertEqual(serving["vars"]["TENANT_STORAGE_LIMIT_BYTES"], "1024")
             (release / wasm).write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "digest"):
                 render(phase="serve")

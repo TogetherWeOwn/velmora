@@ -68,6 +68,7 @@ def render(inventory, release, digest, *, restored=False, phase="fenced"):
         "VERIFY_DELAY_SECS", "RELEASE_AT_VERIFY", "PACKED_PLANS",
     )}
     name = expected["worker"]
+    # Management uses catalogue storage counts here. Traffic reports need a separate Durable Object.
     settings.update(
         ENVIRONMENT="prod", S3_HOST=f"{name}.{domain}.workers.dev", S3_REGION="auto",
         CATALOG_BACKEND="pg", CATALOGUE_ID="drill-" + inventory["stamp"],

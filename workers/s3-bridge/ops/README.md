@@ -3347,7 +3347,9 @@ test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
    test backbones and a private group matching the generated `NEWSGROUPS`.
    Confirm the actual version, traffic, signed host and bindings after
    each change. The Worker uses strict validation and catalogue permits.
-   There is no cron. Confirm zero consumers while fenced.
+   There is no cron. Confirm zero consumers while fenced. When serving,
+   [recover a refused notification](#recover-a-refused-notification-without-cron)
+   with one private dispatch.
 4. Only on the empty source, render with `--phase seed`. No keys may exist.
    Run the first [usage recount](#usage-counters-and-metrics) manually
    until the snapshot shows seeded counters and zero live objects. Stop
@@ -3360,6 +3362,71 @@ test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
    Start each serve from verified zero attachments. If attachment fails
    partway, detach and drain the recorded subset as below before trying
    serve again.
+
+#### Check storage without billing traffic
+
+This site uses PostgreSQL permits and storage quotas. It deliberately has
+no `PERMIT_GATE` Durable Object for [tenant traffic](#tenant-billing-traffic).
+Readiness can pass while authorized `GET /v1/tenants/{t}/usage` and
+`/usage/days` for that tenant return 503 `service_unavailable` on a traffic
+read. The aggregate needs download totals even to return storage. Traffic
+flush and coverage errors can appear in logs. Do not retry those reports,
+infer zero traffic or use this site for billing. Stop if the caller needs
+traffic reporting. Never substitute a shared binding.
+
+Through the private management entry, check the tenant's
+`limits.storage_bytes` and page through `GET /v1/tenants/{t}/usage/buckets`
+with `usage:read`. Compare each bucket's `stored_bytes` and `object_count`
+with the ledger and reconcile site totals with seeded
+`GET /_admin/ops-snapshot` counters. Repeat after restore, rollback and
+deletion. For a quota check, fill a disposable allocation exactly and try
+another key. Require 403 `StorageQuotaExceeded`, absence of that key and
+unchanged counts. A 503 on a required operation stops the drill.
+
+#### Recover a refused notification without cron
+
+A successful PUT can leave a committed extent when the POST queue refuses
+its notification. Keep the acknowledged write. Do not repeat the upload.
+
+1. Pause new client work. Stay in **serve** with replay complete, healthy
+   consumers and no concurrent shutdown or dispatcher. Record the expected
+   generation and extent from `GET /_admin/objects/{bucket}/{key}`, the
+   outbox and `last_dispatch_at` from `GET /_admin/status`, and the four
+   queue inventories including delayed and in-flight work. On the isolated
+   catalogue check the matching `outbox` row by `extent_id` and
+   `generation_id`. For a refused send require `stage = 'post'`, due
+   `next_at` in Unix ms, no lease and null `sent_at`. A fresh sent mark
+   suppresses immediate resend for one hour, extended by backlog up to
+   24 hours. Never clear it or advance the clock.
+2. After queue recovery, allow **one** invocation for the single expected
+   stalled extent. Stop on unrelated work, missing evidence or insufficient
+   capacity. Dispatch is site-wide. It can select 20 batches of 100 due
+   rows and also runs maintenance. Use a single-use private runner bound
+   as `SITE` to this site's verified default Worker entry. Confirm the
+   runtime supports scheduled delivery through that binding first.
+   `MgmtEntry` cannot dispatch. Without that private capability, stop.
+   Record the attempt before calling and disable automatic retries.
+
+   ```js
+   await env.SITE.scheduled({ scheduledTime: Date.now(), cron: "*/5 * * * *" });
+   ```
+
+   The cron string is event metadata. Install no schedule or HTTP trigger.
+   Remove the private caller after the attempt, including on failure.
+3. Check for an advancing dispatch timestamp and durable stage change.
+   Allow at most 180 seconds total for this one-extent check, including
+   the 120-second verification delay. Check after dispatch and after the
+   recorded due time. A handler return, queue ack or timestamp alone
+   cannot prove completion. On no progress, timeout, ambiguity, retry
+   exhaustion or dead letters, stop with clients held. Preserve the row,
+   queues and safety copy for reconciliation. Never loop the dispatch.
+4. Require the original generation exactly once, every expected extent
+   `done`, no lease, and matching GET bytes even after repeated delivery.
+   Require `dead` zero and no `post`, `verify` or `release` counts in the
+   status outbox (zero stages are omitted). Confirm zero POST, VERIFY,
+   AUX and DLQ backlog, including delayed messages and in-flight work.
+   A delayed verification can be invisible in queue depth. Check these
+   conditions before deleting samples. Then follow the shutdown sequence.
 
 #### Stop a serving site before maintenance
 
