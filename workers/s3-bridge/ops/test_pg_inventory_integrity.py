@@ -74,7 +74,8 @@ def bridge_plan(w, bucket, plan):
         w.sql.append(insert("articles", extent_id=x["id"], **{k: a[k] for k in (
             "idx", "message_id", "newsgroup", "cipher_offset", "cipher_len", "yenc_name", "state")},
             headers=base64.b64decode(a["headers"]), payload_sha256=base64.b64decode(a["payload_sha256"])))
-    w.facts[("piece", (owner, bucket, x["id"]))]["articles"] = len(catalogue["articles"])
+    # The plan's articles, whether stored as rows or packed.
+    w.facts[("piece", (owner, bucket, x["id"]))]["articles"] = catalogue["article_count"]
     w.records[f"{w.roots[owner]}art/{x['id']}"] = copy.deepcopy(plan["record"])
 
 
@@ -104,6 +105,14 @@ class Integrity(inventory.Catalogue):
                 outcome = next(iter(expected), "confirmed")
                 want = {"confirmed": 0, "unknown": 2, "wrong": 3}[outcome]
                 self.assertEqual(self.verdict(change), (want, outcome, expected))
+
+    def assert_worlds(self, cases):
+        """Each case its own catalogue and listing: (scenario builder, findings)."""
+        for case, (make, expected) in cases.items():
+            with self.subTest(case):
+                self.load(make)
+                outcome = next(iter(expected), "confirmed")
+                self.assertEqual(self.verdict(), ({"confirmed": 0, "unknown": 2, "wrong": 3}[outcome], outcome, expected))
 
     def test_each_record_belongs_to_its_owner(self):
         alpha, beta = self.world.handles["alpha"], self.world.handles["beta"]
@@ -421,6 +430,68 @@ class Integrity(inventory.Catalogue):
         # Its packed form also names the extent it was made for.
         self.assert_cases({"another extent's plan under this name": (under_another_name, wrong(
             "rows", articles=1, own_packed=1, packed=1, parity=1))})
+
+    def test_packed_plans_count_their_articles_and_need_posting_evidence(self):
+        self.load(with_plans("rows", "seeded", "explicit"))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["result"]), (0, "confirmed"))
+        for name in ("pieces_with_article_plan", "plan_records"):
+            self.assertEqual(report["inventory"][name]["expected"], report["inventory"][name]["actual"], name)
+        extent = {p["form"]: p["extent"] for p in PLANS}
+
+        def unrecorded(form):
+            def change(records):
+                del records[next(n for n in records if n.endswith("art/" + extent[form]["id"]))]
+            return change
+
+        def found(outcome, name, form, **notes):
+            return {outcome: {name: {"count": 1, "bytes": extent[form]["plain_size"], **notes}}}
+        # plan.rs stores the plan, then its record, then posts: until posted_at, a record can still come.
+        self.assert_cases({
+            f"{form}: stored, not posted, its record not yet written": (
+                unrecorded(form), found("unknown", "plan_unconfirmed", form, evidence={"record_pending": 1}))
+            for form in ("seeded", "explicit")})
+        self.owner_sql(f"UPDATE extents SET posted_at = {self.world.now} WHERE id = {lit(extent['seeded']['id'])};")
+        self.assert_cases({
+            "control: seeded, posted, its record kept": (None, {}),
+            "seeded: posted, its record absent": (unrecorded("seeded"), found("wrong", "recovery_missing.plan", "seeded")),
+            "rows: its articles posted, its record absent": (unrecorded("rows"), found("wrong", "recovery_missing.plan", "rows")),
+        })
+
+    def test_an_unpublished_floor_needs_its_own_record(self):
+        """objects.rs raise_floor: a write raises its key's floor to its own id before it stores
+        that record, and a later delete keeps the flag. A record below the floor is not its record."""
+        def racing(later, stored):
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                w.attempt(alpha, "racing", 4)
+                gid = later(w, alpha)
+                if not stored:
+                    del w.records[next(n for n in w.records if n.endswith(gid))]
+                return w
+            return make
+
+        def save(w, bucket):
+            return w.attempt(bucket, "racing", 9)
+
+        def delete(w, bucket):
+            return w.delete_attempt(bucket, "racing")
+        floor = {"missing_from_ledger.floor": {"count": 1, "bytes": 0}}
+        gap = {"floor_without_record": {"count": 1, "bytes": 0, "bytes_unknown": 1}}
+
+        def unpublished(count, size, **evidence):
+            return {"unpublished_record": {"count": count, "bytes": size, "evidence": evidence}}
+        self.assert_worlds({
+            "control: a later save stored its record": (racing(save, True), {"unknown": {
+                **floor, **unpublished(2, 13, floor_above=1, unpublished_floor=1)}}),
+            "a later save raised the floor and stopped before its record": (racing(save, False), {"unknown": {
+                **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
+            "control: a later delete stored its tombstone": (racing(delete, True), {"unknown": {
+                **floor, **unpublished(1, 4, floor_above=1)}}),
+            "a later delete raised the floor and stopped before its tombstone": (racing(delete, False), {"unknown": {
+                **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
+        })
 
 
 if __name__ == "__main__":

@@ -188,7 +188,9 @@ SELECT json_build_object('kind', 'placement', 'id', json_build_array(ge.generati
 FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id;
 SELECT json_build_object('kind', 'piece', 'id', json_build_array(b.owner, b.name, e.id), 'attrs', json_build_object(
     'state', e.state, 'protection', e.safety_state, 'plain_size', e.plain_size, 'cipher_size', e.cipher_size,
-    'articles', coalesce(a.n, 0), 'wrapped_key', coalesce(octet_length(e.wrapped_file_key) = 73, false),
+    -- A packed plan is the plan (0016_packed_plan.sql): its count, not rows left in articles.
+    'articles', CASE WHEN e.plan IS NOT NULL THEN coalesce(e.article_count, 0) ELSE coalesce(a.n, 0) END,
+    'wrapped_key', coalesce(octet_length(e.wrapped_file_key) = 73, false),
     'at', e.created_at))
 FROM extents e JOIN buckets b ON b.id = e.bucket_id
 LEFT JOIN (SELECT extent_id, count(*) AS n FROM articles GROUP BY extent_id) a ON a.extent_id = e.id;
@@ -216,7 +218,8 @@ SELECT json_build_object('kind', 'plan', 'id', json_build_array(e.id), 'attrs', 
         WHEN substring(e.plan FOR 1) = '\\x02' THEN encode(substring(e.plan FROM 2 FOR 16), 'hex') END,
     'packed', CASE WHEN substring(e.plan FOR 1) = '\\x01' THEN encode(sha256(e.plan), 'hex') END,
     'parity', CASE WHEN substring(e.plan FOR 1) = '\\x01' THEN encode(sha256(e.parity), 'hex') END,
-    'posted', e.plan IS NOT NULL OR coalesce(a.posted, false)))
+    -- A packed plan is posted as a whole, when posted_at is set: one only stored is not yet posted.
+    'posted', CASE WHEN e.plan IS NOT NULL THEN e.posted_at IS NOT NULL ELSE coalesce(a.posted, false) END))
 FROM extents e LEFT JOIN (SELECT extent_id, bool_or(state = 'posted') AS posted, string_agg(
     int8send(octet_length(message_id)::bigint) || convert_to(message_id, 'UTF8')
     || int8send(octet_length(newsgroup)::bigint) || convert_to(newsgroup, 'UTF8')
@@ -669,7 +672,6 @@ def recovery(actual, records, revoked):
     for _, a in actual["write_intent"]:
         writes[a["write"]].add(a["generation"])
     intended = {g for gids in writes.values() for g in gids if g}
-    unpublished = defaultdict(list)
     for gid, record in generations.items():
         if gid in versions:
             continue
@@ -687,10 +689,15 @@ def recovery(actual, records, revoked):
                else "unpublished_floor" if floor and floor["unpublished"] and floor["floor"] == gid else "no_trace")
         found["unpublished_record"].append(size)
         notes["unpublished_record"]["evidence"][why] += 1
-        unpublished[key].append(gid)
+    # Each write raises the floor to its own id before it stores that record (a tombstone
+    # keeps the flag): a record below the floor is another write's.
+    stored = {((*places[r["bucket"]["id"]], r["ident"][2]), gid) for gid, r in generations.items()
+              if r["bucket"]["id"] in places}
+    stored |= {((*places[t["bucket_id"]], t["key"]), t["id"]) for t in records["tombstone"].values()
+               if t["bucket_id"] in places}
     for key, floor in floors.items():
         # Raised before its record is stored: the record failed, or the listing lacks it.
-        if floor["unpublished"] and not any(g <= floor["floor"] for g in unpublished[key]):
+        if floor["unpublished"] and (key, floor["floor"]) not in stored:
             found["floor_without_record"].append(None)
     for gids in writes.values():
         gids.discard(None)

@@ -3,7 +3,7 @@
 No credential, no network."""
 
 import base64
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
 import hmac
@@ -1051,6 +1051,101 @@ class LedgerLinkTest(unittest.TestCase):
         self.assertEqual(self.verdict()["result"], "confirmed")
         self.assert_links_once()
 
+    def test_only_a_replay_the_drill_and_its_evidence_both_finished_passes(self):
+        self.replay_to_end()
+        evidence = self.work / "replay-evidence.jsonl"
+        text = evidence.read_text()
+        lines = text.split("\n")
+        end = max(i for i, line in enumerate(lines) if '"exit"' in line)
+
+        def ending(value):
+            return "\n".join([*lines[:end], json.dumps({**json.loads(lines[end]), "exit": value}), *lines[end + 1:]])
+        cut = "\n".join([*lines[:end], *lines[end + 1:]])
+        unset = object()
+        cases = {
+            "control: the drill and its evidence both record exit 0": (0, text, {}),
+            **{f"the drill records exit {v!r}": (v, text, {"drill_unfinished": 1})
+               for v in (1, 2, 3, None, True, False, 0.0, "0")},
+            "the drill records no exit": (unset, text, {"drill_unfinished": 1}),
+            **{f"the evidence records exit {v!r}": (0, ending(v), {"replay_unfinished": 1})
+               for v in (1, None, False, 0.0)},
+            "the evidence pass has no end line": (0, cut, {"replay_unfinished": 1}),
+            "neither finished": (1, cut, {"drill_unfinished": 1, "replay_unfinished": 1}),
+        }
+        for case, (code, written, findings) in cases.items():
+            with self.subTest(case):
+                state = dr_drill.State(self.work)
+                if code is unset:
+                    del state.data["facts"]["replay_exit"]
+                    state.save()
+                else:
+                    state.fact(replay_exit=code)
+                evidence.write_text(written)
+                verdict = self.verdict()
+                self.assertEqual((verdict["result"], verdict["findings"]),
+                                 ("unknown" if findings else "confirmed", findings))
+
+    def test_losses_and_pending_links_count_each_version(self):
+        shared = next(p for p, v in self.want.items() if len(v) > 1)
+        alpha = self.world.buckets[self.world.handles["alpha"]][1]
+        stray = next(p for p in self.pieces if p != shared and {v[2] for v in self.want[p]} == {alpha})
+        lose = f"DELETE FROM generation_extents WHERE extent_id = '{shared}';"
+        cases = {
+            "a shared piece's placements lost": (lose, [], "wrong", {"missing_version": len(self.want[shared])}),
+            "a shared piece lost with its extent row": (
+                f"{lose} DELETE FROM articles WHERE extent_id = '{shared}'; DELETE FROM extents WHERE id = '{shared}';",
+                [], "wrong", {"missing_version": len(self.want[shared])}),
+            "control: a pending version linked from the piece its record names": (
+                self.pending_sql, [self.pending_piece], "unknown", {"pending": 1}),
+            # The same account's piece: only the record's own pieces tell the link is wrong.
+            "a piece linked to a pending version whose record names another piece": (
+                f"{self.pending_sql} INSERT INTO generation_extents (generation_id, seq, extent_id, plain_offset) "
+                f"VALUES ('{self.pending}', 99, '{stray}', 0);",
+                [self.pending_piece], "wrong", {"pending": 1, "unexpected_version": 1}),
+        }
+        for case, (sql, held, result, findings) in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                self.sql(sql)
+                self.replay_to_end(held=[*self.pieces, *held])
+                verdict = self.verdict()
+                self.assertEqual((verdict["result"], verdict["findings"]), (result, findings))
+                self.assert_private(verdict)
+
+    def test_unreadable_input_is_refused_without_naming_it(self):
+        self.replay_to_end()
+        bad = self.work / "bad.jsonl"
+        bad.write_bytes(b"\xff\xfe not UTF-8\n")
+        evidence = self.work / "replay-evidence.jsonl"
+        state = (self.work / "state.json").read_text()
+        cases = {
+            "control: readable inputs": (self.ledger, self.records, None, 0),
+            "the ledger is missing": (self.work / "absent.jsonl", self.records, None, 1),
+            "the records listing is missing": (self.ledger, self.work / "absent.jsonl", None, 1),
+            "the ledger is a directory": (self.work, self.records, None, 1),
+            "the records listing is not UTF-8": (self.ledger, bad, None, 1),
+            "the drill state is not JSON": (self.ledger, self.records, lambda: (self.work / "state.json").write_text("{"),
+                                            1),
+            "the evidence is open to others": (self.ledger, self.records, lambda: evidence.chmod(0o644), 1),
+        }
+        for case, (ledger, records, damage, code) in cases.items():
+            with self.subTest(case):
+                (self.work / "state.json").write_text(state)
+                evidence.chmod(0o600)
+                if damage:
+                    damage()
+                out = StringIO()
+                argv = ["link_ledger.py", "--work", str(self.work), "--ledger", str(ledger), "--records", str(records)]
+                with unittest.mock.patch.object(sys, "argv", argv), redirect_stdout(out):
+                    try:
+                        got = link_ledger.main()
+                    except (Exception, SystemExit) as e:  # noqa: BLE001 (DrillError is a SystemExit)
+                        self.fail(f"{type(e).__name__} escaped instead of a refusal")
+                self.assertEqual(got, code)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["result"], "refused" if code else "confirmed")
+                self.assertNotIn(str(self.work), out.getvalue())
+
     def test_a_link_written_twice_is_caught(self):
         self.replay_to_end()
         lines = (self.work / "replay-evidence.jsonl").read_text().split("\n")
@@ -1231,25 +1326,36 @@ class LedgerLinkTest(unittest.TestCase):
             self.assert_private(found)
 
     def test_a_piece_with_two_candidate_owners_stays_unknown(self):
-        """The in-flight write's piece, also named by a record in another account:
-        neither listing order settles whose it is. The owners are synthetic."""
+        """The in-flight write's piece, also named by a pending record of another account:
+        whether or not the restore holds the piece, and whichever record the listing
+        holds first, nothing settles whose it is. The owners are synthetic."""
         w = self.world
-        beta = w.handles["beta"]
-        claim = copy.deepcopy(w.records[next(n for n in w.records if n.endswith(self.pending))])
-        gid = w.generation_id(w.now)
-        claim["bucket"], claim["generation"] = w.bucket_records[beta], {**claim["generation"], "id": gid}
-        claim = {w.roots[w.buckets[beta][1]] + gid: claim}
-        self.sql(self.pending_sql)
-        self.replay_to_end(held=[*self.pieces, self.pending_piece])
-        for order, records in {"its own account's record first": {**w.records, **claim},
-                               "the other account's record first": {**claim, **w.records}}.items():
-            with self.subTest(order):
-                path = self.work / "claimed.jsonl"
-                path.write_text("\n".join(w.record_lines(records)) + "\n")
-                found = link_ledger.run(self.work, self.ledger, path)
-                self.assertEqual((found["result"], found["findings"]),
-                                 ("unknown", {"ambiguous_owner": 1, "pending": 1}))
-                self.assert_private(found)
+        mine = next(n for n in w.records if n.endswith(self.pending))
+
+        def claimed(at):
+            gid = w.generation_id(at)
+            claim = copy.deepcopy(w.records[mine])
+            claim["bucket"], claim["generation"] = w.bucket_records[w.handles["beta"]], {**claim["generation"], "id": gid}
+            # A flat name, as the bridge writes it: it names no account, and ids sort by time.
+            return gid, {**w.records, "m/" + gid: claim}
+        minted = inventory.pg_inventory.minted_ms(self.pending)
+        orders = {"the other account's record first": (claimed(minted - 1), 0),
+                  "its own account's record first": (claimed(w.now + 1000), 1)}
+        for restored in (False, True):
+            if restored:
+                self.sql(self.pending_sql)
+            self.replay_to_end(held=[*self.pieces, self.pending_piece])
+            for order, ((gid, records), first) in orders.items():
+                with self.subTest(order, restored=restored):
+                    path = self.work / "claimed.jsonl"
+                    path.write_text("\n".join(w.record_lines(records)) + "\n")
+                    listed = [g for g in inventory.pg_inventory.read_records(path)[0]["generation"]
+                              if g in (gid, self.pending)]
+                    self.assertEqual(listed, [[gid, self.pending], [self.pending, gid]][first])
+                    found = link_ledger.run(self.work, self.ledger, path)
+                    self.assertEqual((found["result"], found["findings"]),
+                                     ("unknown", {"ambiguous_owner": 1, "pending": 1}))
+                    self.assert_private(found)
 
     def test_a_ledger_that_maps_no_owner_for_a_piece_is_refused(self):
         self.replay_to_end()

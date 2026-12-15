@@ -10,9 +10,15 @@ the versions the restored catalogue says use it. The ledger
 which versions should. A clean link summary can still omit a version the
 restored catalogue lost, so every answer is checked against the ledger.
 
+A replay passes only when the drill recorded it finished (`state.json`
+replay_exit 0) and the newest evidence pass ends with exit 0; anything
+else is `drill_unfinished` or `replay_unfinished`, unknown.
+
 A generation record is written before its commit: a version the listing
 names but the ledger never confirmed is `pending`, neither a missing
 version nor a confirmed link, and still belongs to the account its record names.
+A link to it is pending only from a piece its intact record names, for
+the record's account; from any other piece it is `unexpected_version`.
 
 Each version a missing piece links to restores from its own record: one
 the listing lacks is `record_missing`, and one of another bucket, key or
@@ -25,7 +31,7 @@ those names an account.
 
 A piece's owner comes from the ledger and from the pending records that
 name it. When they name two accounts the piece is `ambiguous_owner`:
-unknown, whichever the records list first. A link to an account none of
+unknown, whichever the records list first and whether or not the restore holds it. A link to an account none of
 them names is `foreign_account`. A ledger that places a piece without
 saying whose it is is refused.
 
@@ -40,9 +46,11 @@ read, never passes, and the report names each kind it lacks
 
 The report holds counts only, among them the confirmed versions the
 missing pieces link to (`affected`) and their bytes as the ledger records
-them. Its result and exit are pg_inventory's: `confirmed` 0, `unknown` 2
+them; a missing version counts once for each confirmed version that loses
+the piece. Its result and exit are pg_inventory's: `confirmed` 0, `unknown` 2
 when the evidence cannot settle an answer, `wrong` 3, `damaged` 4 when the
-records listing is damaged, and 1 on unreadable input. A wrong answer is reported over damage only when intact evidence
+records listing is damaged, and 1 with `{"result": "refused"}` on input that
+is incomplete, invalid or cannot be read. A wrong answer is reported over damage only when intact evidence
 shows it.
 """
 
@@ -59,7 +67,7 @@ import pg_inventory  # noqa: E402
 from pg_catalog import Failure, require  # noqa: E402
 
 # Any other finding leaves the answer unknown: pending, stale_mapping, unlinked, ambiguous,
-# ambiguous_owner, owner_unconfirmed, malformed, truncated, replay_unfinished, listing_lacks.
+# ambiguous_owner, owner_unconfirmed, malformed, truncated, drill_unfinished, replay_unfinished, listing_lacks.
 WRONG = frozenset({"missing_version", "unexpected_version", "stale_state", "foreign_account",
                    "linked_twice", "unknown_piece", "record_missing", "record_mismatch"})
 DAMAGED = frozenset({"damaged_record", "unattributed_piece"})
@@ -68,8 +76,8 @@ DAMAGED = frozenset({"damaged_record", "unattributed_piece"})
 def ledger_links(ledger, records):
     """Per piece, the versions the ledger confirms use it, the accounts that
     may own it (the ledger's, and those of the pending records that name
-    it), the pieces and versions only pending records name, and the damaged
-    records: all of them, and the pending ones."""
+    it), what the intact pending records claim (generation, piece,
+    account), and the damaged records: how many, and which pending ones."""
     versions = {i[3]: (a["state"], i[0]) for i, a in ledger["version"]}
     owners = defaultdict(set)
     for i, _ in ledger["piece"]:
@@ -79,18 +87,17 @@ def ledger_links(ledger, records):
         require(gid in versions, "ledger places a piece in a version it never confirmed")
         require(a["piece"] in owners, "ledger places a piece whose owner it never confirmed")
         want[a["piece"]].add((gid, *versions[gid]))
-    pending_versions, pending_pieces, damaged, damaged_pending = set(), set(), 0, 0
+    claims, damaged, damaged_pending = set(), 0, set()
     for gid, record in records["generation"].items():
         damaged += bool(record["unreadable"])
         if gid not in versions:
-            pending_versions.add(gid)
             if record["unreadable"]:
-                damaged_pending += 1
+                damaged_pending.add(gid)
                 continue
             for e in record["summary"]["extents"]:
-                pending_pieces.add(e[1])
+                claims.add((gid, e[1], record["ident"][0]))
                 owners[e[1]].add(record["ident"][0])
-    return want, owners, pending_versions, pending_pieces, damaged, damaged_pending
+    return want, owners, claims, damaged, damaged_pending
 
 
 def record_faults(ledger, records, linked):
@@ -137,12 +144,15 @@ def compare(work, ledger, records):
     state = dr_drill.State(work)
     catalogue = dr_drill.catalogue_of(state)
     evidence = dr_drill.Evidence(work)
-    want, owners, pending_versions, pending_pieces, damaged, damaged_pending = ledger_links(ledger, records)
+    want, owners, claims, damaged, damaged_pending = ledger_links(ledger, records)
+    pending_pieces = {piece for _, piece, _ in claims}
     exit_code, answers = latest_pass(evidence.path, catalogue)
     sizes = {i[3]: a["size"] for i, a in ledger["version"]}
     found, affected = Counter(damaged_record=damaged), set()
-    if exit_code != 0:
-        found["replay_unfinished"] += 1
+    # Both must say the replay ran to its end clean: an int 0, not false, 0.0 or a cut-off pass.
+    for name, code in (("drill_unfinished", state.data["facts"].get("replay_exit")), ("replay_unfinished", exit_code)):
+        if type(code) is not int or code != 0:
+            found[name] += 1
     if evidence.unlisted:
         found["truncated"] += evidence.unlisted
     for kind in records["lacks"]:
@@ -161,10 +171,15 @@ def compare(work, ledger, records):
             found["unlinked"] += 1
         elif answer in ("ambiguous", "malformed"):
             found[answer] += 1
-        elif answer == "absent" and piece in pending_pieces and piece not in want:
-            found["pending"] += 1
         elif answer == "absent":
-            found["missing_version" if want[piece] else unknown] += 1
+            if len(owners.get(piece, ())) > 1:
+                found["ambiguous_owner"] += 1
+            if piece in pending_pieces and piece not in want:
+                found["pending"] += 1
+            elif want[piece]:
+                found["missing_version"] += len({v[0] for v in want[piece]})
+            else:
+                found[unknown] += 1
         else:
             got = set() if answer == "no_version" else {tuple(v) for v in answer}
             if answer != "no_version" and len(got) != len(answer):
@@ -179,14 +194,17 @@ def compare(work, ledger, records):
             elif len(owner) > 1:
                 # A piece is one account's: the evidence names two, and cannot say which.
                 found["ambiguous_owner"] += 1
-            extra = {v for v in got - want[piece] if v[0] not in pending_versions}
+            # A pending link stands only where its record names this piece for this account;
+            # an unreadable record names nothing either way.
+            held = {v for v in got - want[piece] if (v[0], piece, v[2]) in claims or v[0] in damaged_pending}
+            extra = got - want[piece] - held
             lost = want[piece] - got
             restated = {v[0] for v in extra} & {v[0] for v in lost}
             if restated:
                 found["stale_state"] += len(restated)
             found["unexpected_version"] += len({v[0] for v in extra} - restated)
             found["missing_version"] += len({v[0] for v in lost} - restated)
-            if any(v[0] in pending_versions for v in got):
+            if held:
                 found["pending"] += 1
     found.update(record_faults(ledger, records, {v[0] for piece, of in evidence.pieces.items()
                                                  if of == catalogue for v in want[piece]}))
@@ -216,6 +234,10 @@ def main():
         report = run(args.work, args.ledger, args.records)
     except Failure as e:
         print(json.dumps({"result": "refused", "reason": str(e)}))
+        return 1
+    except (OSError, ValueError, dr_drill.DrillError):
+        # Not the error's text: it can quote a private path or a line of the input.
+        print(json.dumps({"result": "refused", "reason": "an input cannot be read or decoded"}))
         return 1
     print(json.dumps(report, sort_keys=True))
     return pg_inventory.EXIT[report["result"]]
