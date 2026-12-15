@@ -20,6 +20,7 @@ mod list;
 mod multipart;
 mod multipart_list;
 mod put;
+mod scope;
 mod slices;
 mod streamed_parts;
 mod timing;

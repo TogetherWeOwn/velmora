@@ -1024,6 +1024,7 @@ pub(crate) struct MintedKey {
 pub(crate) fn mint_key<K: Kek>(
     kek: &K,
     prefix: &str,
+    scope: &[u8],
     principal: &str,
     now: crate::types::UnixMs,
 ) -> crate::types::Result<MintedKey> {
@@ -1034,11 +1035,18 @@ pub(crate) fn mint_key<K: Kek>(
     let mut access_key_id = String::from(prefix);
     access_key_id.extend(id_tail.iter().map(|b| char::from(*b)));
 
-    // The only plaintext copies of the secret: this buffer (wiped on
-    // drop) and the response body.
+    // The scope travels inside the authenticated wrap and is never
+    // part of the signing secret returned to the caller.
     let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
     fill_alphabet(&mut rng, &mut secret[..], SECRET_ALPHABET).map_err(rng_failed)?;
-    let (kek_version, secret_wrapped) = wrap_secret(kek, &access_key_id, &secret[..], &mut rng)?;
+    let (kek_version, secret_wrapped) = if scope.is_empty() {
+        wrap_secret(kek, &access_key_id, &secret[..], &mut rng)?
+    } else {
+        let mut payload = Zeroizing::new(Vec::with_capacity(SECRET_LEN + scope.len()));
+        payload.extend_from_slice(&secret[..]);
+        payload.extend_from_slice(scope);
+        wrap_secret(kek, &access_key_id, &payload, &mut rng)?
+    };
 
     Ok(MintedKey {
         row: AccessKeyRow {
@@ -1090,6 +1098,7 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     let MintedKey { row, secret } = mint_key(
         &bridge.kek,
         kind.prefix(),
+        &[],
         ADMIN_PRINCIPAL,
         bridge.clock.now(),
     )

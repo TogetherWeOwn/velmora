@@ -468,6 +468,33 @@ pub struct Key {
     pub seq: u64,
 }
 
+/// Immutable limits on one managed S3 key. The bucket grant is still
+/// required and can only reduce the access available through this key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyScope {
+    pub prefixes: Vec<String>,
+    pub expires_at_ms: u64,
+    pub operations: KeyOperations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyOperations {
+    /// Put, get and delete an object.
+    Objects,
+    /// Also list objects (V2).
+    ObjectsAndList,
+    /// Also head an object and start, write, complete, abort and list uploads.
+    Multipart,
+}
+
+// An omitted scope preserves the existing contract. Explicit null must
+// never silently turn a scoped create into an unrestricted one.
+fn key_scope<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<KeyScope>, D::Error> {
+    KeyScope::deserialize(d).map(Some)
+}
+
 /// `POST …/keys`. `keys:write` on the standard token when every grant is
 /// `ro`; `keys:write_rw` on the confirmed token otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,11 +504,28 @@ pub struct KeyCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub grants: Vec<GrantIn>,
+    #[serde(
+        default,
+        deserialize_with = "key_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<KeyScope>,
 }
 
 impl Validate for KeyCreate {
     fn validate(&self) -> Result<(), Code> {
         check(self.name.as_deref().is_none_or(valid_key_name))?;
+        if let Some(scope) = &self.scope {
+            check(self.grants.len() == 1 && !scope.prefixes.is_empty())?;
+            safe(scope.expires_at_ms)?;
+            for prefix in &scope.prefixes {
+                check(
+                    prefix.len() > 1
+                        && prefix.ends_with('/')
+                        && !prefix.chars().any(char::is_control),
+                )?;
+            }
+        }
         validate_grants(&self.grants)
     }
 }
@@ -493,6 +537,8 @@ impl Validate for KeyCreate {
 pub struct KeyCreated {
     #[serde(flatten)]
     pub key: Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<KeyScope>,
     pub secret_access_key: Option<String>,
 }
 

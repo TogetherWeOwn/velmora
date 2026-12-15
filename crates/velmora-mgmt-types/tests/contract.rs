@@ -592,6 +592,7 @@ fn the_largest_key_fits_the_stored_answer() {
         seq: MAX_SAFE_INTEGER,
     };
     let stored = KeyCreated {
+        scope: None,
         key,
         secret_access_key: None,
     };

@@ -7,6 +7,7 @@
 //!   ├─ wraps BDK (per bucket, 32 random bytes)   AAD "velmora/bdk/v1|<bucket_id>|<v>"
 //!   │    └─ wraps FileKey (per extent, random)   AAD "velmora/fk/v1|<bucket_id>|<extent_id>"
 //!   ├─ wraps S3 secret access keys               AAD "velmora/ak/v1|<access_key_id>|<v>"
+//!   ├─ wraps scoped secrets and limits (ASVL…)   AAD "velmora/scoped-ak/v1|<access_key_id>|<v>"
 //!   ├─ wraps app password secrets (APVL… ids)    AAD "velmora/app-password/v1|<access_key_id>|<v>"
 //!   └─ HKDF-SHA256(info "velmora/list-token/v1") → HMAC key for list tokens
 //! ```
@@ -87,7 +88,7 @@
 //!   and no interaction is known, but a stricter design would derive every
 //!   working key from the KEK through HKDF.
 //! - **Secret lengths are visible.** A wrapped access-key secret is 41
-//!   bytes longer than the secret.
+//!   bytes longer than the secret and any scope it carries.
 
 use core::fmt;
 use std::io;
@@ -220,6 +221,10 @@ fn file_key_aad(bucket: &BucketId, extent: &ExtentId) -> Result<String> {
 
 fn access_key_aad(access_key_id: &str, kek_version: u32) -> Result<String> {
     let domain = match crate::entry::KeyKind::of(access_key_id) {
+        // Older Workers cannot unwrap a scoped key as a bucket-wide key.
+        crate::entry::KeyKind::S3 if access_key_id.starts_with(crate::entry::SCOPED_KEY_PREFIX) => {
+            "velmora/scoped-ak/v1"
+        }
         crate::entry::KeyKind::S3 => ACCESS_KEY_DOMAIN,
         crate::entry::KeyKind::AppPassword => APP_PASSWORD_DOMAIN,
     };
