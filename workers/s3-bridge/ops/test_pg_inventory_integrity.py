@@ -494,40 +494,66 @@ class Integrity(inventory.Catalogue):
         })
 
     def test_parts_of_an_open_upload_are_no_orphans(self):
-        """uploads.rs: a part is a staged extent no version places until Complete."""
-        def upload(state, confirmed):
+        """uploads.rs: a part is staged extents of the upload's own bucket, which no version places
+        until Complete. Its first piece is in upload_parts, each further one in upload_part_extents."""
+        def upload(state="open", confirmed=True, homes=("alpha", "alpha"), at="alpha", shared_with=None):
+            """`homes`: the bucket of each piece; `shared_with`: a second open upload, in that bucket,
+            whose part is the first piece."""
             def make():
                 w = scenario()
-                alpha = w.handles["alpha"]
-                bucket_id, owner, _ = w.buckets[alpha]
-                upload_id, at = w.name("u_"), w.tick()
-                w.sql.append(insert("uploads", id=upload_id, bucket_id=bucket_id, key=w.key("multipart"),
-                                    content_json="{}", user_meta_json="{}", state=state, initiated_at=at))
-                pieces = []
-                for _ in range(2):
-                    e = w.extent(0, 0, 5, at)
+                buckets = {**w.handles, "idle": next(b for b, (_, owner, _) in w.buckets.items()
+                                                     if owner == w.buckets[w.handles["alpha"]][1]
+                                                     and b != w.handles["alpha"])}
+                t = w.tick()
+
+                def open_upload(home):
+                    upload_id = w.name("u_")
+                    w.sql.append(insert("uploads", id=upload_id, bucket_id=w.buckets[buckets[home]][0],
+                                        key=w.key("multipart"), content_json="{}", user_meta_json="{}",
+                                        state=state, initiated_at=t))
+                    return upload_id
+
+                upload_id, pieces = open_upload(at), []
+                for home in homes:
+                    bucket = buckets[home]
+                    bucket_id, owner, _ = w.buckets[bucket]
+                    e = w.extent(0, 0, 5, t)
                     w.sql.append(insert("extents", id=e["id"], bucket_id=bucket_id, state="staged", plain_size=5,
                                         cipher_size=e["cipher_size"], key_mode=1, safety_state="held",
-                                        hot_safety_bytes=e["cipher_size"], created_at=at,
+                                        hot_safety_bytes=e["cipher_size"], created_at=t,
                                         **{f: base64.b64decode(e[f]) for f in inventory.pg_inventory.CONTENT_FIELDS}))
                     if confirmed:
-                        w.confirm("piece", (owner, alpha, e["id"]), state="staged", protection="held", plain_size=5,
-                                  cipher_size=e["cipher_size"], articles=0, wrapped_key=True, at=at)
+                        w.confirm("piece", (owner, bucket, e["id"]), state="staged", protection="held", plain_size=5,
+                                  cipher_size=e["cipher_size"], articles=0, wrapped_key=True, at=t)
                     pieces.append(e["id"])
-                # A part, and a further slice of it.
-                w.sql += [insert("upload_parts", upload_id=upload_id, part_number=1, extent_id=pieces[0], size=5,
-                                 etag="e1", uploaded_at=at),
-                          insert("upload_part_extents", upload_id=upload_id, part_number=1, piece=2,
-                                 extent_id=pieces[1])]
+                # One part of both pieces, numbered as part_statements numbers them.
+                w.sql += [insert("upload_parts", upload_id=upload_id, part_number=1, extent_id=pieces[0],
+                                 size=5 * len(pieces), etag="e1", uploaded_at=t),
+                          *(insert("upload_part_extents", upload_id=upload_id, part_number=1, piece=n, extent_id=x)
+                            for n, x in enumerate(pieces[1:], 1))]
+                if shared_with:
+                    w.sql.append(insert("upload_parts", upload_id=open_upload(shared_with), part_number=1,
+                                        extent_id=pieces[0], size=5, etag="e1", uploaded_at=t))
                 return w
             return make
-        parts = {"count": 2, "bytes": 10}
+
+        def foreign(n):
+            # Nothing of its own bucket holds such a piece: it is orphaned on both sides too.
+            return {"wrong": {**{f"orphaned_piece.{side}": {"count": n, "bytes": 5 * n}
+                                 for side in ("catalogue", "ledger")},
+                              "foreign_upload_piece.catalogue": {"count": n, "bytes": 5 * n}}}
         self.assert_worlds({
-            "control: an open upload whose parts the ledger confirms": (upload("open", True), {}),
-            "an open upload whose parts the ledger has not confirmed": (upload("open", False), {
-                "unknown": {"missing_from_ledger.piece": parts}}),
-            "an aborted upload's parts": (upload("aborted", True), {
-                "wrong": {"orphaned_piece.catalogue": parts, "orphaned_piece.ledger": parts}}),
+            "control: an open upload whose parts the ledger confirms": (upload(), {}),
+            "an open upload whose parts the ledger has not confirmed": (upload(confirmed=False), {
+                "unknown": {"missing_from_ledger.piece": {"count": 2, "bytes": 10}}}),
+            "an aborted upload's parts": (upload("aborted"), {
+                "wrong": {f"orphaned_piece.{side}": {"count": 2, "bytes": 10} for side in ("catalogue", "ledger")}}),
+            "its first piece in another account's bucket": (upload(homes=("beta", "alpha")), foreign(1)),
+            "a further piece in another account's bucket": (upload(homes=("alpha", "beta")), foreign(1)),
+            "the upload moved to another account's bucket": (upload(at="beta"), foreign(2)),
+            "a further piece in another bucket of the same account": (upload(homes=("alpha", "idle")), foreign(1)),
+            "a piece its own upload holds, named by another account's upload too": (
+                upload(shared_with="beta"), {"wrong": {"foreign_upload_piece.catalogue": {"count": 1, "bytes": 5}}}),
         })
 
 

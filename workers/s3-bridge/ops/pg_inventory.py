@@ -149,8 +149,8 @@ SNAPSHOT = {
     "content": (("piece",), {**{f: str for f in CONTENT_FIELDS}, "wrapped_file_key": OPTIONAL_STR,
                              "cipher_size": int, "key_mode": int}, None),
     # A piece an open multipart upload holds (a part, or a further slice of one): no version
-    # places it until Complete.
-    "open_upload": (("piece",), {}, None),
+    # places it until Complete. `own`: the piece is in the upload's bucket, as the bridge stages it.
+    "open_upload": (("piece",), {"own": bool}, None),
 }
 PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
@@ -237,9 +237,10 @@ SELECT json_build_object('kind', 'content', 'id', json_build_array(id), 'attrs',
     'plain_md5', encode(sha256(plain_md5), 'hex'), 'plain_sha256', encode(sha256(plain_sha256), 'hex'),
     'cipher_sha256', encode(sha256(cipher_sha256), 'hex'), 'cipher_size', cipher_size, 'key_mode', key_mode))
 FROM extents;
-SELECT json_build_object('kind', 'open_upload', 'id', json_build_array(p.extent_id), 'attrs', json_build_object())
+SELECT json_build_object('kind', 'open_upload', 'id', json_build_array(p.extent_id),
+    'attrs', json_build_object('own', e.bucket_id = u.bucket_id))
 FROM (SELECT upload_id, extent_id FROM upload_parts UNION ALL SELECT upload_id, extent_id FROM upload_part_extents) p
-JOIN uploads u ON u.id = p.upload_id WHERE u.state = 'open';
+JOIN uploads u ON u.id = p.upload_id JOIN extents e ON e.id = p.extent_id WHERE u.state = 'open';
 SELECT json_build_object('end', json_build_object(
     'bucket_ref', (SELECT count(*) FROM buckets),
     'bucket', (SELECT count(*) FROM buckets),
@@ -255,9 +256,10 @@ SELECT json_build_object('end', json_build_object(
     'plan', (SELECT count(*) FROM extents e WHERE e.plan IS NOT NULL
              OR EXISTS (SELECT 1 FROM articles a WHERE a.extent_id = e.id)),
     'content', (SELECT count(*) FROM extents),
-    'open_upload', (SELECT count(*) FROM (SELECT upload_id FROM upload_parts UNION ALL
-                                          SELECT upload_id FROM upload_part_extents) p
-                    JOIN uploads u ON u.id = p.upload_id WHERE u.state = 'open')));
+    'open_upload', (SELECT count(*) FROM (SELECT upload_id, extent_id FROM upload_parts UNION ALL
+                                          SELECT upload_id, extent_id FROM upload_part_extents) p
+                    JOIN uploads u ON u.id = p.upload_id JOIN extents e ON e.id = p.extent_id
+                    WHERE u.state = 'open')));
 """
 
 
@@ -959,7 +961,11 @@ def compare(expected, actual, records, offsite=None):
             # record become current again on replay.
             add("stale_cutoff.floor", [0 for i in want if i not in got or got[i][0]["floor"] < want[i][0]["floor"]])
     revoked = {i[0] for i, _ in expected["revocation"]} | {i[0] for i, _ in actual["revocation"]}
-    uploading = {i[0] for i, _ in actual["open_upload"]}
+    # Only an upload in the piece's own bucket holds it: one of another bucket cannot complete
+    # with it, and such a reference is wrong whether or not anything else holds the piece.
+    uploading = {i[0] for i, a in actual["open_upload"] if a["own"]}
+    piece_sizes = {i[2]: a["plain_size"] for i, a in actual["piece"]}
+    add("foreign_upload_piece.catalogue", [piece_sizes[i[0]] for i, a in actual["open_upload"] if not a["own"]])
     for facts, label in ((expected, "ledger"), (actual, "catalogue")):
         for name, sizes in integrity(facts, revoked, uploading).items():
             add(f"{name}.{label}", sizes)
@@ -972,7 +978,6 @@ def compare(expected, actual, records, offsite=None):
     for name, sizes in found.items():
         add(name, sizes, **{label: dict(sorted(c.items())) for label, c in notes[name].items()})
     # What the snapshot holds that needs a record of a kind the listing cannot show.
-    piece_sizes = {i[2]: a["plain_size"] for i, a in actual["piece"]}
     needs = {"plan": [piece_sizes.get(i[0]) for i, _ in actual["plan"]],
              "revocation": [0 for _ in actual["revocation"]]}
     for kind in records["lacks"]:

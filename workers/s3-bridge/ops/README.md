@@ -3596,7 +3596,7 @@ the rows the same request stored at the same clock reading.
 | --- | --- | --- |
 | `confirmed` | 0 | Every confirmed fact is in the snapshot, and every record matches what the snapshot holds. |
 | `unknown` | 2 | The snapshot cannot settle a fact. Nothing is shown wrong, and nothing is confirmed. |
-| `wrong` | 3 | Intact evidence contradicts the snapshot: a confirmed write it lacks, a missing or mismatched record, a record whose content is not the snapshot's, a revoked key that still has access, a piece of another account. |
+| `wrong` | 3 | Intact evidence contradicts the snapshot: a confirmed write it lacks, a missing or mismatched record, a record whose content is not the snapshot's, a revoked key that still has access, a piece of another account, an open upload that names a piece of another bucket. |
 | `damaged` | 4 | A record cannot be read, such as a format-2 record whose segments fail. That object's recovery is not judged. |
 | refused | 1 | An input is unreadable, cut short, or out of order. Nothing is compared. |
 
@@ -3662,6 +3662,20 @@ confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row
 but present, or with a grant, is `wrong`.
 
+**Open uploads.** No version places the parts of an open multipart
+upload until Complete, so the upload alone holds them. The bridge stages
+every piece of a part in the upload's own bucket (`uploads.rs`
+`part_statements`), and only such a piece is held: it is not
+`orphaned_piece`. The tool checks a part's first piece (`upload_parts`)
+and each further piece (`upload_part_extents`) on its own. A piece in
+any other bucket, of another account or the same one, is
+`foreign_upload_piece`, `wrong`: the upload cannot complete with it,
+and such a reference holds nothing. That piece is also `orphaned_piece`
+unless a version, or an open upload of its own bucket, holds it. An
+aborted or completed upload holds nothing: a completed upload's pieces
+are its version's. A held piece the ledger never confirmed is
+`missing_from_ledger.piece`.
+
 Each unknown, the histories it cannot tell apart, and the evidence that
 settles it:
 
@@ -3711,10 +3725,24 @@ It prints one JSON line of counts and names nothing:
 | Result | Exit | Meaning |
 | --- | --- | --- |
 | `confirmed` | 0 | Every missing piece links to exactly the versions the ledger confirms. |
-| `unknown` | 2 | The evidence cannot settle it yet: a replay cut off, unlinked pieces, `pending` writes that were never committed, a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
+| `unknown` | 2 | The evidence cannot settle it yet: a drill or replay that did not finish (`drill_unfinished`, `replay_unfinished`), unlinked pieces, `pending` writes that were never committed, a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
 | `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`), a linked version without its record (`record_missing`) or with a record of another bucket, key or id, or one whose path and contents name two accounts (`record_mismatch`). Recovery is wrong. |
 | `damaged` | 4 | The records listing is damaged evidence. Recovery is not judged. |
-| `refused` | 1 | The ledger or listing is unreadable, truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
+| `refused` | 1 | An input is missing or cannot be read or decoded (see below), the ledger or listing is truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
+
+A replay passes only when both of its own records say it ended clean.
+`drill_unfinished`: `state.json` does not hold `replay_exit` 0, so the
+drill stopped, failed or still runs, or the run has no `state.json`.
+`replay_unfinished`: the newest pass in `replay-evidence.jsonl` did not
+end with exit 0. Run the drill's replay to its end, then run
+`link_ledger.py` again.
+
+An input that cannot be read is refused, with exit 1 and the line
+`{"result": "refused", "reason": "an input cannot be read or decoded"}`:
+a ledger or listing that is missing, a directory, or not UTF-8, a
+`state.json` that is not JSON, or a `replay-evidence.jsonl` readable by
+group or others. The line names no path and quotes no input, so find
+the input by checking each one.
 
 A piece's owner comes from the ledger and from the uncommitted records
 that name it. A piece belongs to one account, so two candidates mean one
