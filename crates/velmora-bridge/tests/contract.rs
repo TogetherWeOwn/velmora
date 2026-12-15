@@ -253,7 +253,12 @@ fn config_loads_from_documented_vars() {
         ]
     );
     assert_eq!(cfg.kek_active, 1);
-    assert_eq!(cfg.gc_mode, GcMode::Off);
+    // Full R2 collection is on in production. Its 31-day rule and tombstone
+    // proof are the planner's, so the switch deletes nothing younger. Ship
+    // "off" before a production restore or bucket versioning
+    // (ops/README.md, "Full R2 garbage collection").
+    assert_eq!(cfg.gc_mode, GcMode::Full);
+    assert!(!prod.contains_key("BUCKET_VERSIONING"));
     assert_eq!(cfg.hot_cap_bytes, 100 * 1024 * 1024 * 1024);
     assert_eq!(cfg.hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
     let expected_maintenance = match prod["MAINTENANCE"].as_str() {
@@ -900,17 +905,21 @@ fn config_rejects_invalid_and_unsafe_values() {
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.release_at_verify, on, "RELEASE_AT_VERIFY={value:?}");
     }
+    let mut gc_off = prod.clone();
+    gc_off.insert("GC_MODE".into(), "off".into());
     for (value, on) in [("", false), ("  ", false), ("off", false), (" on ", true)] {
-        let mut tuned = prod.clone();
+        let mut tuned = gc_off.clone();
         tuned.insert("DEFER_PART_STAMPS".into(), value.into());
         let cfg = load(&tuned).unwrap();
         assert_eq!(cfg.defer_part_stamps, on, "DEFER_PART_STAMPS={value:?}");
     }
-    let mut tuned = prod.clone();
-    tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
-    tuned.insert("GC_MODE".into(), "disposable".into());
-    assert_eq!(load(&tuned).unwrap_err(), invalid("DEFER_PART_STAMPS"));
-    let mut tuned = prod.clone();
+    for mode in ["disposable", "full"] {
+        let mut tuned = prod.clone();
+        tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
+        tuned.insert("GC_MODE".into(), mode.into());
+        assert_eq!(load(&tuned).unwrap_err(), invalid("DEFER_PART_STAMPS"));
+    }
+    let mut tuned = gc_off.clone();
     tuned.insert("DEFER_PART_STAMPS".into(), "on".into());
     tuned.insert("INTENT_SWEEP".into(), "on".into());
     assert_eq!(load(&tuned).unwrap_err(), invalid("DEFER_PART_STAMPS"));
