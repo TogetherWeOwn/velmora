@@ -3690,12 +3690,21 @@ their upload. The batch that does so queues a `delete_safety` and a
 `shred_key` row (`gc`) for each piece (`uploads.rs`
 `gc_staged_parts`), and the safety copy stays until garbage collection
 deletes it, no sooner than `ORPHAN_GRACE_MS` later. A staged piece that no version
-or open upload holds, with an open `delete_safety` row and a
-`shred_key` row, is `discarded_piece`: counted under `settled`, apart
-from the findings. Nothing else proves a discard: not a piece's age, its
-staged state, a `delete_safety` row alone, one marked done while the
-safety copy is still held, or another kind of cleanup row. Such a piece
-stays `orphaned_piece`. A piece that a version the ledger confirms
+or open upload holds, with an open `delete_safety` row and a shred
+still queued (an open `shred_key` row) or run (a closed one, and no
+wrapped file key), is `discarded_piece`: counted under `settled`, apart
+from the findings. A closed `shred_key` row does not show that the key
+went. Garbage collection closes it in the batch that removes the key,
+and a replay closes the open rows of each piece it publishes again
+without running them (`replay.rs`), so a version places that piece. A
+closed row beside a key still held, on a piece no version places, is
+a history no writer leaves. Nothing else proves a discard: not a piece's
+age, its staged state, a `delete_safety` row alone, one marked done
+while the safety copy is still held, a closed `shred_key` row beside a
+key still held, or another kind of cleanup row. Such a piece stays
+`orphaned_piece`. A discarded piece whose shred ran has no key, so it is
+also `missing_wrapped_key` until garbage collection deletes its safety
+copy. A piece that a version the ledger confirms
 places is never discarded: its version was lost. Garbage collection
 keeps a discarded part while the key of its upload carries an
 unpublished mark (`gc.rs` `dropped_parts`, point 7). For a part sent

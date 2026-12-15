@@ -593,9 +593,10 @@ class Integrity(inventory.Catalogue):
         each queue delete_safety and shred_key for its pieces in the batch that takes them out; an abort
         also drops the rows of further pieces. Only that cleanup accounts for a piece no version or open
         upload holds, and only while no key of its upload carries an unpublished mark: neither its age
-        nor its staged state does."""
-        def dropped(again=False, cleanup=("delete_safety", "shred_key"), done=(), marked=False, shared=None,
-                    ledger_places=False):
+        nor its staged state does. gc.rs closes a shred_key row in the batch that nulls the key, so a
+        closed row beside a key still held ran no shred."""
+        def dropped(again=False, cleanup=("delete_safety", "shred_key"), done=(), closed=(), shredded=False,
+                    deleted=False, marked=False, shared=None, ledger_places=False):
             def make():
                 w = scenario()
                 alpha = w.handles["alpha"]
@@ -610,12 +611,15 @@ class Integrity(inventory.Catalogue):
 
                 def piece():
                     e = w.extent(0, 0, 5, t)
+                    content = {f: base64.b64decode(e[f]) for f in inventory.pg_inventory.CONTENT_FIELDS}
+                    if shredded:
+                        content["wrapped_file_key"] = None
+                    protection = "deleted" if deleted else "held"
                     w.sql.append(insert("extents", id=e["id"], bucket_id=bucket_id, state="staged", plain_size=5,
-                                        cipher_size=e["cipher_size"], key_mode=1, safety_state="held",
-                                        hot_safety_bytes=e["cipher_size"], created_at=t,
-                                        **{f: base64.b64decode(e[f]) for f in inventory.pg_inventory.CONTENT_FIELDS}))
-                    w.confirm("piece", (owner, alpha, e["id"]), state="staged", protection="held", plain_size=5,
-                              cipher_size=e["cipher_size"], articles=0, wrapped_key=True, at=t)
+                                        cipher_size=e["cipher_size"], key_mode=1, safety_state=protection,
+                                        hot_safety_bytes=0 if deleted else e["cipher_size"], created_at=t, **content))
+                    w.confirm("piece", (owner, alpha, e["id"]), state="staged", protection=protection, plain_size=5,
+                              cipher_size=e["cipher_size"], articles=0, wrapped_key=not shredded, at=t)
                     return e["id"]
 
                 def part(upload_id, first, *further):
@@ -634,6 +638,8 @@ class Integrity(inventory.Catalogue):
                 for x in (first, further):
                     w.sql.extend(insert("gc", extent_id=x, action=a, due_at=t, done_at=t if a in done else None)
                                  for a in cleanup)
+                    # Rows of an earlier cleanup, closed before these were queued.
+                    w.sql.extend(insert("gc", extent_id=x, action=a, due_at=t, done_at=t) for a in closed)
                 if marked:
                     w.raise_floor(alpha, w.key("multipart"), f"g_{t:013x}{'0' * 16}", True)
                     w.confirm("floor", (owner, alpha, w.key("multipart")), floor=f"g_{t:013x}{'0' * 16}",
@@ -664,6 +670,9 @@ class Integrity(inventory.Catalogue):
         def settled(n):
             return {"discarded_piece.catalogue": pieces(n), "discarded_piece.ledger": pieces(n)}
 
+        def no_key(n):
+            return {"missing_wrapped_key.catalogue": pieces(n), "missing_wrapped_key.ledger": pieces(n)}
+
         # The mark is the floor raised before a record is stored; that record is not in the listing.
         unproven = {"unknown": {"discard_unproven.catalogue": pieces(2), "discard_unproven.ledger": pieces(2),
                                 "floor_without_record": {"count": 1, "bytes": 0, "bytes_unknown": 1}}}
@@ -677,7 +686,18 @@ class Integrity(inventory.Catalogue):
             "only shred_key": (dropped(cleanup=("shred_key",)), {"wrong": orphaned(2)}, {}),
             "delete_safety marked done, the safety copy still held": (
                 dropped(done=("delete_safety",)), {"wrong": orphaned(2)}, {}),
-            "shred_key already ran": (dropped(done=("shred_key",)), {}, settled(2)),
+            "shred_key closed, the key still held, the safety copy pending: no shred ran": (
+                dropped(done=("shred_key",)), {"wrong": orphaned(2)}, {}),
+            "an earlier shred_key closed, the safety copy pending alone": (
+                dropped(cleanup=("delete_safety",), closed=("shred_key",)), {"wrong": orphaned(2)}, {}),
+            "an earlier cleanup closed, both rows queued again": (
+                dropped(closed=("delete_safety", "shred_key")), {}, settled(2)),
+            # The file check stays strict: a piece without its key is wrong, discarded or not.
+            "shred_key ran and took the key, the safety copy pending": (
+                dropped(done=("shred_key",), shredded=True), {"wrong": no_key(2)}, settled(2)),
+            "the key gone, its shred still queued": (dropped(shredded=True), {"wrong": no_key(2)}, settled(2)),
+            "the cleanup finished: the safety copy deleted, the key shredded": (
+                dropped(done=("delete_safety", "shred_key"), shredded=True, deleted=True), {}, {}),
             "the cleanup of a cached copy": (dropped(cleanup=("delete_cache",)), {"wrong": orphaned(2)}, {}),
             "a key of the upload carries an unpublished mark": (dropped(marked=True), unproven, {}),
             "a part sent again, a key of its bucket marked": (dropped(again=True, marked=True), unproven, {}),
@@ -701,6 +721,41 @@ class Integrity(inventory.Catalogue):
                                  ({"confirmed": 0, "unknown": 2, "wrong": 3}[outcome], outcome, expected))
                 self.assertEqual({k: v for k, v in report["settled"].items() if k.startswith("discarded_piece")},
                                  discarded)
+
+    def test_cleanup_rows_of_placed_pieces(self):
+        """Rows a version's pieces carry are no discard and no shred. versioning.rs retire_gc queues
+        delete_cache, delete_safety and shred_key for a retired version's pieces; replay.rs
+        CLOSE_REPLAY_GC closes the open rows of each piece it publishes again, unrun."""
+        retirement = ("delete_cache", "delete_safety", "shred_key")
+
+        def placed(handle, replaced, rows):
+            def make():
+                w = scenario()
+                bucket = w.handles[handle]
+                gid = w.put(bucket, "placed", [5])
+                if replaced:
+                    w.put(bucket, "placed", [6])
+                t = w.tick()
+                w.sql.extend(f"INSERT INTO gc(extent_id, action, due_at, done_at) SELECT id, {lit(a)}, {t}, "
+                             f"{t if done else 'NULL'} FROM extents WHERE generation_id = {lit(gid)};"
+                             for a, done in rows)
+                return w
+            return make
+
+        cases = {
+            "a version a replay published again, its retirement's rows closed unrun": (
+                "alpha", False, [(a, True) for a in retirement]),
+            "a version replaced in a bucket without versioning, its retirement's rows pending": (
+                "beta", True, [(a, False) for a in retirement]),
+            "the same, after a replay closed an earlier retirement's rows": (
+                "beta", True, [(a, done) for a in retirement for done in (True, False)]),
+        }
+        for case, (handle, replaced, rows) in cases.items():
+            with self.subTest(case):
+                self.load(placed(handle, replaced, rows))
+                code, report = self.run_tool(records=self.world.record_lines(self.world.records))
+                self.assertEqual((code, report["result"], report["findings"]), (0, "confirmed", {}))
+                self.assertEqual({k for k in report["settled"] if k.startswith("discarded_piece")}, set())
 
 
 if __name__ == "__main__":

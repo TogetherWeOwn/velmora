@@ -153,8 +153,10 @@ SNAPSHOT = {
     # places it until Complete. `own`: the piece is in the upload's bucket, as the bridge stages it.
     "open_upload": (("piece",), {"own": bool}, None),
     # A staged piece with cleanup rows (gc), read as gc.rs dropped_parts reads them: an open
-    # delete_safety row, a shred_key row, and whether a key of its upload carries an unpublished mark.
-    "cleanup": (("piece",), {"safety_queued": bool, "shred_queued": bool, "marked": bool}, None),
+    # delete_safety row, an open shred_key row, a shred_key row closed with the key gone, and whether
+    # a key of its upload carries an unpublished mark.
+    "cleanup": (("piece",), {"safety_queued": bool, "shred_queued": bool, "shredded": bool, "marked": bool},
+                None),
 }
 PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
@@ -254,7 +256,11 @@ JOIN uploads u ON u.id = p.upload_id JOIN extents e ON e.id = p.extent_id WHERE 
 SELECT json_build_object('kind', 'cleanup', 'id', json_build_array(e.id), 'attrs', json_build_object(
     'safety_queued', EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id AND g.action = 'delete_safety'
                              AND g.done_at IS NULL),
-    'shred_queued', EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id AND g.action = 'shred_key'),
+    'shred_queued', EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id AND g.action = 'shred_key'
+                            AND g.done_at IS NULL),
+    -- gc.rs closes a shred_key row in the batch that nulls the key; replay.rs closes it unrun.
+    'shredded', e.wrapped_file_key IS NULL AND EXISTS (SELECT 1 FROM gc g WHERE g.extent_id = e.id
+                                                       AND g.action = 'shred_key' AND g.done_at IS NOT NULL),
     -- The part's own upload names it, or (sent again, or a further piece) any upload of its bucket.
     'marked', CASE WHEN EXISTS (SELECT 1 FROM upload_parts sp WHERE sp.extent_id = e.id)
         THEN EXISTS (SELECT 1 FROM upload_parts sp JOIN uploads su ON su.id = sp.upload_id
@@ -992,14 +998,14 @@ def compare(expected, actual, records, offsite=None):
     uploading = {i[0] for i, a in actual["open_upload"] if a["own"]}
     piece_sizes = {i[2]: a["plain_size"] for i, a in actual["piece"]}
     add("foreign_upload_piece.catalogue", [piece_sizes[i[0]] for i, a in actual["open_upload"] if not a["own"]])
-    # uploads.rs gc_staged_parts: the batch that takes a part out of its upload (sent again, aborted,
-    # or left out of Complete) queues both rows; the safety copy stays until the first one runs. A
-    # marked key may still publish a record that names the part, so a replay could need it. No version
-    # the ledger confirms may place such a piece: that would be a lost version, not a discarded part.
+    # uploads.rs gc_staged_parts: taking a part out of its upload (sent again, aborted, left out of
+    # Complete) queues both rows. Its shred is queued, or ran and took the key: a closed row beside a
+    # held key ran nothing. A marked key may still publish a record naming the part, and a piece a
+    # version the ledger confirms places is a lost version, not a discarded part.
     confirmed = {a["piece"] for _, a in expected["placement"]}
     dropped = {piece: "discard_unproven" if a["marked"] else "discarded_piece"
                for (piece,), a in actual["cleanup"]
-               if a["safety_queued"] and a["shred_queued"] and piece not in confirmed}
+               if a["safety_queued"] and (a["shred_queued"] or a["shredded"]) and piece not in confirmed}
     checked = {label: integrity(facts, revoked, uploading, dropped)
                for facts, label in ((expected, "ledger"), (actual, "catalogue"))}
     for label, side in checked.items():
