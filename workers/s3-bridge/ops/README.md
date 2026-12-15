@@ -3300,6 +3300,73 @@ Use production smoke to verify supported operations and expected access
 controls. A deliberate 501 on the public endpoint counts against the
 customer error target even when it comes from a disposable test bucket.
 
+### Empty recovery site
+
+Use `ops/recovery_stage.py` when the recovery test needs an empty PostgreSQL
+catalogue and live queue consumers. It only renders configuration. The
+preview database, shared preview buckets and production backup drill are
+unsuitable for this case. Run from `workers/s3-bridge` with the matching
+source settings and an independently verified two-module release digest.
+
+```bash
+umask 077
+work=$(mktemp -d)
+stamp=$(date -u +%Y%m%d)$(openssl rand -hex 6)
+python3 -I ops/recovery_stage.py plan "$stamp" > "$work/site.json"
+```
+
+Keep one inventory throughout the run. Before allocating anything, confirm
+an isolated account, spare capacity, test-only backbones, expiry and a
+cleanup owner. Verify every planned name is unused. Use the private staging
+runner to provision only these resources. Fill in the account ID, Workers
+subdomain, tenant byte allowance and pool IDs from the verified inventory.
+Names and ID syntax alone cannot prove ownership or capacity.
+
+1. Prepare empty private SAFETY and CACHE buckets, four queues without
+   consumers, and a fresh PostgreSQL instance with its own roles. Follow
+   `pg/README.md` for fresh schema setup, verification and app access.
+   Use uncached writer and reader pools on that database. Leave both restore
+   IDs null until restoring. Keep the source pool IDs for rollback.
+2. Render the fenced config first. Run the pinned Wrangler dry run in a
+   clean environment with an empty env file. Verify the outgoing module
+   digest again, excluding Wrangler's README. Do this for every phase.
+
+```bash
+python3 -I ops/recovery_stage.py render "$work/site.json" "$release" "$digest" > "$work/fenced.json"
+touch "$work/empty.env"
+node_modules/.bin/wrangler deploy --dry-run --env-file "$work/empty.env" \
+  -c "$work/fenced.json" --outdir "$work/out"
+rm "$work/out/README.md"
+test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
+```
+
+3. Use only a verified staging deployment path. Inject fresh `ADMIN_TOKEN`,
+   `VELMORA_KEK_1`, both management token hashes and `NNTP_PROVIDERS` as
+   secrets. Keep them stable through restore. Require TLS, two independent
+   test backbones and a private group matching the generated `NEWSGROUPS`.
+   Confirm the actual version, traffic, signed host and bindings after
+   each change. The Worker uses strict validation and catalogue permits.
+   There is no cron. Confirm zero consumers while fenced.
+4. Only on the empty source, render with `--phase seed`. No keys may exist.
+   Run the first [usage recount](#usage-counters-and-metrics) manually
+   until the snapshot shows seeded counters and zero live objects. Then
+   `--phase serve` enables quotas, management and three consumers. Check
+   the private provisioner's binding to `MgmtEntry` with `GET /v1/readiness`
+   before provisioning. Verify the queues have only this site's consumers.
+5. For restore, stop clients, fence the source and verify writes and
+   consumers have stopped. Restore **only this site's backup** into a new
+   database. Add the second pair of pool IDs. Render with `--restored`,
+   keeping the same catalogue ID, buckets and keys. Follow the PostgreSQL
+   restore and replay procedure before `--restored --phase serve`. Never
+   seed a restore. Switch back to the fenced source only if it still has
+   every acknowledged write. Otherwise stay fenced and reconcile first.
+6. Clean up test uploads and keys before dismantling the site. Disconnect
+   the private caller, remove the Worker and consumers, then the four
+   queues, pool pairs, disposable databases, backups and buckets. Check
+   absence by resource ID and record any retained copies separately.
+   Resume interrupted cleanup from the same inventory. The scheduled
+   sweep covers Workers only.
+
 ## Deferred part stamps
 
 `DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
