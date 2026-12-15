@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan a disposable recovery site and render its Worker config offline."""
+"""Plan a disposable site, render Worker configs and check shutdown offline."""
 
 import argparse
 import json
@@ -100,6 +100,61 @@ def render(inventory, release, digest, *, restored=False, phase="fenced"):
     }
 
 
+def shutdown(site, owned, observed):
+    """Compare the serving journal with a fresh, complete runner inventory."""
+    expected = plan(site["stamp"])
+    account = site["account_id"]
+    worker = expected["worker"]
+    names = expected["queues"]
+    if not re.fullmatch("[a-f0-9]{32}", account) or site["worker"] != worker or site["queues"] != names:
+        raise ValueError("unexpected site")
+    for record in (owned, observed):
+        if (record["account_id"] != account or record["worker"] != worker
+                or record["queues"].keys() != set(names)):
+            raise ValueError("wrong site or incomplete inventory")
+    if observed["clients_stopped"] is not True:
+        raise ValueError("stop clients first")
+
+    def count(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("unknown activity")
+        return value
+
+    detach = []
+    backlog = {}
+    in_flight = 0
+    queue_ids, consumer_ids = set(), set()
+    for name in names:
+        saved = owned["queues"][name]
+        current = observed["queues"][name]
+        queue, consumer = saved["queue_id"], saved["consumer_id"]
+        if (not re.fullmatch("[a-f0-9]{32}", queue) or queue in queue_ids
+                or current["queue_id"] != queue):
+            raise ValueError("queue identity changed")
+        queue_ids.add(queue)
+        if consumer is not None:
+            if (name == names[-1] or not re.fullmatch("[a-f0-9]{32}", consumer)
+                    or consumer in consumer_ids):
+                raise ValueError("unexpected consumer ID")
+            consumer_ids.add(consumer)
+        # An absent attachment is normal after a partial detach. Never adopt a replacement.
+        if current["consumers"] != []:
+            target = {"type": "worker", "script": worker, "consumer_id": consumer}
+            if consumer is None or current["consumers"] != [target]:
+                raise ValueError("unexpected attachment")
+            detach.append({"queue_id": queue, "consumer_id": consumer})
+        backlog[name] = count(current["backlog"])
+        in_flight += count(current["in_flight"])
+    writes = count(observed["active_writes"])
+    return {"account_id": account, "detach": detach, "backlog": backlog,
+            "in_flight": in_flight, "active_writes": writes,
+            "drained": not (detach or in_flight or writes)}
+
+
+def read(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique_fields)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -111,16 +166,25 @@ def main():
     config.add_argument("digest")
     config.add_argument("--phase", choices=("fenced", "seed", "serve"), default="fenced")
     config.add_argument("--restored", action="store_true", help="use the restore pools")
+    stop = commands.add_parser("shutdown", help="check owned consumers and drain before maintenance")
+    for name in ("inventory", "owned", "observed"):
+        stop.add_argument(name, type=Path)
     args = parser.parse_args()
     try:
         if args.command == "plan":
             result = plan(args.stamp)
+        elif args.command == "shutdown":
+            result = shutdown(read(args.inventory), read(args.owned), read(args.observed))
         else:
-            inventory = json.loads(args.inventory.read_text(), object_pairs_hook=unique_fields)
+            inventory = read(args.inventory)
             result = render(inventory, args.release, args.digest, restored=args.restored, phase=args.phase)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError):
+        if args.command == "shutdown":
+            parser.error("check site ownership, client stop and complete queue observations")
         parser.error("check the site inventory, quota, pool pair and release digest")
     print(json.dumps(result, indent=2))
+    if args.command == "shutdown" and not result["drained"]:
+        sys.exit(3)
 
 
 if __name__ == "__main__":

@@ -3303,10 +3303,11 @@ customer error target even when it comes from a disposable test bucket.
 ### Empty recovery site
 
 Use `ops/recovery_stage.py` when the recovery test needs an empty PostgreSQL
-catalogue and live queue consumers. It only renders configuration. The
-preview database, shared preview buckets and production backup drill are
-unsuitable for this case. Run from `workers/s3-bridge` with the matching
-source settings and an independently verified two-module release digest.
+catalogue and live queue consumers. It renders configuration and checks
+shutdown receipts offline. The preview database, shared preview buckets
+and production backup drill are unsuitable for this case. Run from
+`workers/s3-bridge` with matching source settings and an independently
+verified two-module release digest.
 
 ```bash
 umask 077
@@ -3349,23 +3350,98 @@ test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
    There is no cron. Confirm zero consumers while fenced.
 4. Only on the empty source, render with `--phase seed`. No keys may exist.
    Run the first [usage recount](#usage-counters-and-metrics) manually
-   until the snapshot shows seeded counters and zero live objects. Then
-   `--phase serve` enables quotas, management and three consumers. Check
-   the private provisioner's binding to `MgmtEntry` with `GET /v1/readiness`
-   before provisioning. Verify the queues have only this site's consumers.
-5. For restore, stop clients, fence the source and verify writes and
-   consumers have stopped. Restore **only this site's backup** into a new
-   database. Add the second pair of pool IDs. Render with `--restored`,
-   keeping the same catalogue ID, buckets and keys. Follow the PostgreSQL
-   restore and replay procedure before `--restored --phase serve`. Never
-   seed a restore. Switch back to the fenced source only if it still has
-   every acknowledged write. Otherwise stay fenced and reconcile first.
-6. Clean up test uploads and keys before dismantling the site. Disconnect
-   the private caller, remove the Worker and consumers, then the four
-   queues, pool pairs, disposable databases, backups and buckets. Check
-   absence by resource ID and record any retained copies separately.
-   Resume interrupted cleanup from the same inventory. The scheduled
-   sweep covers Workers only.
+   until the snapshot shows seeded counters and zero live objects. Stop
+   on no progress. Then `--phase serve` enables quotas, management and
+   three consumers. Check the private provisioner's binding to `MgmtEntry`
+   with `GET /v1/readiness` before provisioning. Record the three new
+   consumer IDs against their queue IDs. Verify one attachment per lane to
+   this Worker, none on the DLQ. Keep admission closed until these checks
+   pass. Never add consumers separately after Wrangler has attached them.
+   Start each serve from verified zero attachments. If attachment fails
+   partway, detach and drain the recorded subset as below before trying
+   serve again.
+
+#### Stop a serving site before maintenance
+
+Use this sequence on **either** branch, including rollback and teardown.
+Wrangler 4.161.0 skips an empty consumer list. Deploying a fenced config
+leaves existing consumers attached, and maintenance can acknowledge a
+delivery without doing the work.
+
+1. Serialize changes to the site. Stop clients, retries, dispatch and
+   management writes. Hold admission closed independently of the Worker.
+   Record the acknowledged object and access ledger, pending outbox work,
+   backlog including delayed messages, dead letters and delivery leases.
+   Preserve queued work. Do not purge queues or infer completion from an ack.
+2. Have the private runner compare its saved creation and serving receipts
+   with fresh, complete observations. Both JSON files below contain
+   `account_id`, `worker` and `queues` keyed by all four planned names.
+   Use the following fields per queue (IDs are the recorded hex IDs).
+
+   | File | Each queue | Additional top-level fields |
+   | --- | --- | --- |
+   | `owned.json` | `queue_id`, `consumer_id` (null for no owned consumer, including DLQ) | None |
+   | `observed.json` | `queue_id`, `backlog`, `in_flight`, `consumers` | `clients_stopped` (boolean), `active_writes` |
+
+   Supply nonnegative counts, including the DLQ backlog. Normalize each
+   verified default Worker attachment to `{"type":"worker","script":"<worker>","consumer_id":"<id>"}`.
+   Use `[]` only for confirmed absence. Never omit other attachments, assume
+   zero for unknown activity or reconstruct ownership from names.
+
+   ```bash
+   python3 -I ops/recovery_stage.py shutdown "$work/site.json" "$work/owned.json" "$work/observed.json"
+   ```
+
+3. Exit 3 means **stop the transition**. With the serving version still
+   active, have the runner recheck ownership and explicitly detach each
+   listed pair using `DELETE /accounts/{account_id}/queues/{queue_id}/consumers/{consumer_id}`.
+   Journal each result. Wait for in-flight deliveries, background tasks,
+   write transactions and leases to finish. Re-list and rerun the check.
+   On interruption or ambiguous failure keep admission closed and start
+   again from fresh observations. Only remaining matching IDs are listed.
+   Invalid input or an unexpected attachment gives exit 2 and no plan.
+   Stop on timeout, missing evidence or a change of ownership.
+4. Require exit 0 and `drained: true` **before** deploying maintenance on
+   the current pools. This checks supplied observations only. Pending and
+   dead-letter counts may remain. Reconcile them against the ledger and
+   retention window. Verify zero attachments again, no writers or jobs in
+   flight, and a refused signed test write (503, unchanged catalogue)
+   before changing either binding. During final teardown after revocation,
+   expect 403 for the retired signer and verify the maintenance fence
+   separately with a refused admin recount (503). Keep admission closed
+   throughout.
+
+#### Restore, return or dismantle
+
+1. Restore only this site's backup to a separate database. Follow the
+   PostgreSQL restore procedure above on that database. Apply any pending
+   migrations, require `ops/pg-migrate.sh <file> --verify` to pass and
+   `--pending` to be empty, then run `ops/pg-restore-arm.sql` as the
+   migration role. Confirm `restore_state` is `replaying` on the target
+   alone **before** pointing either binding at it. Verify the two new
+   uncached pool origins and roles.
+2. Add the restore pair to the inventory. Switch both bindings together
+   under `--restored` with the default fence. Keep the same catalogue ID,
+   buckets, queues, keys and KEK. Verify the pair, write fence and zero
+   attachments. Replay from the backup start under maintenance. Require
+   clean completion and `restore_state` of `complete`. Never seed a restore.
+   Only then use `--restored --phase serve` once. Record and verify the
+   attachments as for source serve. Keep clients stopped while checking
+   acknowledged object counts, bytes, duplicates, expected denials and
+   pending work. Stop and reconcile any discrepancy before cleanup.
+3. For rollback, repeat the full stop sequence on the restored site.
+   Return only if the original holds every acknowledged change and there
+   are no divergent writes. Otherwise stay fenced. Switch both bindings
+   back under the source fence, verify, then use source serve once and
+   repeat the attachment, content and denial checks.
+4. Only after recovery checks pass, finish owned multipart cleanup,
+   delete test objects, verify absence, revoke test keys and verify denial.
+   Repeat the stop sequence. Resolve remaining work before dismantling.
+   Disconnect the private caller, remove the Worker, then owned queues,
+   pools, disposable databases, test backups and buckets. Preserve the
+   independent backup. Verify absence by ID, record retained copies and
+   retry only unresolved owned resources. The scheduled sweep covers
+   Workers only.
 
 ## Deferred part stamps
 

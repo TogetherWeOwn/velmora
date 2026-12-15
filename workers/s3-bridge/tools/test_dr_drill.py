@@ -570,6 +570,49 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest"):
                 render(phase="serve")
 
+    def test_shutdown_only_retries_owned_attachments_and_waits_for_drain(self):
+        site = recovery_stage.plan("20261215abcdef123456")
+        identity = dict(account_id="a" * 32, worker=site["worker"])
+        site.update(identity)
+        saved, live = {}, {}
+        for i, name in enumerate(site["queues"]):
+            queue, consumer = str(i) * 32, str(i + 4) * 32 if i < 3 else None
+            saved[name] = dict(queue_id=queue, consumer_id=consumer)
+            attached = [dict(type="worker", script=site["worker"], consumer_id=consumer)]
+            live[name] = dict(queue_id=queue, consumers=attached if consumer else [], backlog=i, in_flight=0)
+        observed = dict(identity, queues=live, clients_stopped=True, active_writes=0)
+
+        def check():
+            return recovery_stage.shutdown(site, dict(identity, queues=saved), observed)
+
+        post, verify, aux, dlq = site["queues"]
+        self.assertEqual(check()["detach"], list(saved.values())[:3])
+        live[post]["consumers"] = []
+        self.assertEqual(check()["detach"], [saved[verify], saved[aux]])
+        for name, field, value in (
+            (aux, "consumers", live[verify]["consumers"]),
+            (dlq, "consumers", live[aux]["consumers"]),
+            (post, "queue_id", "f" * 32),
+            (verify, "backlog", None),
+        ):
+            previous = live[name][field]
+            live[name][field] = value
+            with self.assertRaises(ValueError):
+                check()
+            live[name][field] = previous
+        live[verify]["consumers"] = live[aux]["consumers"] = []
+        live[post]["in_flight"] = 1
+        self.assertFalse(check()["drained"])
+        live[post]["in_flight"] = 0
+        observed["active_writes"] = 1
+        self.assertFalse(check()["drained"])
+        observed["active_writes"] = 0
+        self.assertTrue(check()["drained"])
+        self.assertEqual(check()["backlog"][dlq], 3)
+        observed["clients_stopped"] = False
+        with self.assertRaises(ValueError):
+            check()
+
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
                                        "safety", "cache", ["q1", "q2"], "restore", "3",
