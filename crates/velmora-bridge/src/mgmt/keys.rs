@@ -15,6 +15,7 @@ use super::gate::{Admitted, Answer, Plane, CLOSED_RETRY_AFTER_SECS, RETRY_AFTER_
 use super::route::Call;
 use super::routes::MAX_ACTIVE_KEYS;
 use super::token::{allows, Scope};
+use crate::crypto::{bind_prefixes, GrantPrefixes};
 use crate::entry::{is_internal_key, KeyKind};
 use crate::idem::{admit, Admit, Once, OnceOutcome, Scope as IdemScope, StoredAnswer, SWEEP_LIMIT};
 use crate::ports::{BlobStore, Catalog, Guard, Kek, Sql};
@@ -68,6 +69,7 @@ fn key_answer(key: &MgmtKey) -> Result<wire::Key, Code> {
                 bucket_id: g.bucket_id.clone(),
                 bucket_name: g.bucket_name.clone(),
                 access: access(g.perm),
+                prefix: g.prefix.clone(),
             })
             .collect(),
         created_at_ms: timestamp(key.created_at)?,
@@ -113,6 +115,13 @@ fn not_now(code: Code) -> Answer {
     }
 }
 
+fn limits(grants: &[wire::GrantIn]) -> GrantPrefixes {
+    grants
+        .iter()
+        .filter_map(|g| Some((g.bucket_id.clone(), g.prefix.clone()?)))
+        .collect()
+}
+
 fn grant_list(grants: &[wire::GrantIn]) -> Vec<(String, Perm)> {
     let mut list: Vec<(String, Perm)> = grants
         .iter()
@@ -126,6 +135,7 @@ async fn owned_grants<S: Sql>(
     catalog: &SqlCatalog<S>,
     tenant: &str,
     list: &[(String, Perm)],
+    prefixes: &GrantPrefixes,
 ) -> Result<Option<Vec<MgmtGrant>>, Code> {
     let ids: Vec<&str> = list.iter().map(|(id, _)| id.as_str()).collect();
     let owned = store(catalog.mgmt_owned_buckets(tenant, &ids).await)?;
@@ -141,6 +151,7 @@ async fn owned_grants<S: Sql>(
                     bucket_id: owned_id,
                     bucket_name: Some(name),
                     perm: *perm,
+                    prefix: prefixes.get(id).cloned(),
                 }
             })
             .collect(),
@@ -186,7 +197,9 @@ pub(super) async fn serve<S: Sql, B: BlobStore, K: Kek>(
             json(200, &key_answer(&key)?)
         }
         Call::KeyCreate { .. } => create(catalog, admitted, t, now, kek, schedule_idem_sweep).await,
-        Call::KeyUpdate { key, .. } => update(catalog, admitted, t, key, schedule_idem_sweep).await,
+        Call::KeyUpdate { key, .. } => {
+            update(catalog, admitted, t, key, kek, schedule_idem_sweep).await
+        }
         Call::KeyRevoke { key, .. } => revoke(plane, t, key, now, kek).await,
         _ => Err(Code::InternalError),
     }
@@ -286,7 +299,8 @@ async fn create<S: Sql, K: Kek>(
         Admit::Fresh(rid) => rid,
     };
     let list = grant_list(&input.grants);
-    let grants = match create_checks(catalog, t, &list).await? {
+    let prefixes = limits(&input.grants);
+    let grants = match create_checks(catalog, t, &list, &prefixes).await? {
         Ok(grants) => grants,
         Err(code) => {
             return match store(admit(catalog, &scope, &fp).await)? {
@@ -311,8 +325,11 @@ async fn create<S: Sql, K: Kek>(
     } else {
         (KeyKind::S3.prefix(), Vec::new())
     };
-    let MintedKey { row, secret } =
+    let MintedKey { mut row, secret } =
         mint_key(kek, prefix, &limits, t, now).map_err(|_| Code::ServiceUnavailable)?;
+    if !prefixes.is_empty() {
+        row.secret_wrapped = store(bind_prefixes(kek, &row, &prefixes))?;
+    }
     let key = MgmtKey {
         id: row.access_key_id.clone(),
         status: KeyStatus::Active,
@@ -328,6 +345,9 @@ async fn create<S: Sql, K: Kek>(
         secret_access_key: None,
     })
     .map_err(|_| Code::InternalError)?;
+    if without.len() > wire::MAX_STORED_ANSWER_BYTES {
+        return Err(Code::BadRequest);
+    }
     let answer = std::str::from_utf8(&without)
         .ok()
         .and_then(|body| StoredAnswer::new(201, body).ok())
@@ -358,7 +378,7 @@ async fn create<S: Sql, K: Kek>(
         OnceOutcome::Replay(answer) => Ok(stored(&answer)),
         OnceOutcome::Reused => Err(Code::IdempotencyKeyReused),
         OnceOutcome::Closed => Ok(Answer::unavailable(CLOSED_RETRY_AFTER_SECS)),
-        OnceOutcome::Refused => match create_checks(catalog, t, &list).await? {
+        OnceOutcome::Refused => match create_checks(catalog, t, &list, &prefixes).await? {
             Err(code) => Err(code),
             Ok(_) => Err(Code::ServiceUnavailable),
         },
@@ -369,8 +389,9 @@ async fn create_checks<S: Sql>(
     catalog: &SqlCatalog<S>,
     t: &str,
     list: &[(String, Perm)],
+    prefixes: &GrantPrefixes,
 ) -> Result<Result<Vec<MgmtGrant>, Code>, Code> {
-    let Some(grants) = owned_grants(catalog, t, list).await? else {
+    let Some(grants) = owned_grants(catalog, t, list, prefixes).await? else {
         return Ok(Err(Code::BucketNotFound));
     };
     if store(catalog.mgmt_key_count(t).await)? >= u64::from(MAX_ACTIVE_KEYS) {
@@ -379,19 +400,24 @@ async fn create_checks<S: Sql>(
     Ok(Ok(grants))
 }
 
-fn narrows(new: &[(String, Perm)], current: &[MgmtGrant]) -> bool {
+fn narrows(new: &[(String, Perm)], prefixes: &GrantPrefixes, current: &[MgmtGrant]) -> bool {
     new.iter().all(|(id, perm)| {
-        current
-            .iter()
-            .any(|g| g.bucket_id == *id && (g.perm == *perm || *perm == Perm::Ro))
+        current.iter().any(|g| {
+            g.bucket_id == *id
+                && (g.perm == *perm || *perm == Perm::Ro)
+                && g.prefix
+                    .as_ref()
+                    .is_none_or(|p| prefixes.get(id).is_some_and(|n| n.starts_with(p)))
+        })
     })
 }
 
-async fn update<S: Sql>(
+async fn update<S: Sql, K: Kek>(
     catalog: &SqlCatalog<S>,
     admitted: &Admitted,
     t: &str,
     akid: &str,
+    kek: &K,
     schedule_idem_sweep: impl FnOnce(u32),
 ) -> Result<Answer, Code> {
     let input: wire::KeyUpdate = parse_request(&admitted.body)?;
@@ -404,13 +430,21 @@ async fn update<S: Sql>(
         }
     }
     let list = input.grants.as_deref().map(grant_list);
+    let prefixes = input.grants.as_deref().map(limits).unwrap_or_default();
+    let old: GrantPrefixes = current
+        .grants
+        .iter()
+        .filter_map(|g| Some((g.bucket_id.clone(), g.prefix.clone()?)))
+        .collect();
     let current_list: Vec<(String, Perm)> = current
         .grants
         .iter()
         .map(|g| (g.bucket_id.clone(), g.perm))
         .collect();
     let same_name = input.name.is_none() || input.name == current.name;
-    let same_grants = list.as_ref().is_none_or(|l| *l == current_list);
+    let same_grants = list
+        .as_ref()
+        .is_none_or(|l| *l == current_list && prefixes == old);
     if same_name && same_grants {
         return json(200, &key_answer(&current)?);
     }
@@ -420,12 +454,14 @@ async fn update<S: Sql>(
     if input.if_seq != current.seq {
         return Err(Code::KeyChanged);
     }
-    let widening = list.as_ref().is_some_and(|l| !narrows(l, &current.grants));
+    let widening = list
+        .as_ref()
+        .is_some_and(|l| !narrows(l, &prefixes, &current.grants));
     if widening && !allows(admitted.class, Scope::PrincipalsWrite) {
         return Err(Code::InsufficientScope);
     }
     let grants = match &list {
-        Some(l) => owned_grants(catalog, t, l)
+        Some(l) => owned_grants(catalog, t, l, &prefixes)
             .await?
             .ok_or(Code::BucketNotFound)?,
         None => current.grants.clone(),
@@ -438,7 +474,15 @@ async fn update<S: Sql>(
         ..current.clone()
     };
     let body = key_answer(&changed)?;
+    let rewrap = if list.is_some() && old != prefixes {
+        let row = store(catalog.access_key(akid).await)?.ok_or(Code::KeyNotFound)?;
+        let new = store(bind_prefixes(kek, &row, &prefixes))?;
+        Some((row.secret_wrapped, new))
+    } else {
+        None
+    };
     let change = KeyChange {
+        rewrap,
         tenant: t,
         key: akid,
         if_seq: input.if_seq,
@@ -448,6 +492,9 @@ async fn update<S: Sql>(
     };
     let once = if widening {
         let text = serde_json::to_string(&body).map_err(|_| Code::InternalError)?;
+        if text.len() > wire::MAX_STORED_ANSWER_BYTES {
+            return Err(Code::BadRequest);
+        }
         Some(Once {
             scope,
             fingerprint: fp,
@@ -481,7 +528,7 @@ async fn update<S: Sql>(
                 return Err(Code::KeyChanged);
             }
             match &list {
-                Some(l) if owned_grants(catalog, t, l).await?.is_none() => {
+                Some(l) if owned_grants(catalog, t, l, &prefixes).await?.is_none() => {
                     Err(Code::BucketNotFound)
                 }
                 _ => Err(Code::ServiceUnavailable),
@@ -556,24 +603,28 @@ mod tests {
             MgmtGrant {
                 bucket_id: "b_1".into(),
                 bucket_name: None,
+                prefix: None,
                 perm: Perm::Rw,
             },
             MgmtGrant {
                 bucket_id: "b_2".into(),
                 bucket_name: None,
+                prefix: None,
                 perm: Perm::Ro,
             },
         ];
         let l = |v: &[(&str, Perm)]| -> Vec<(String, Perm)> {
             v.iter().map(|(b, p)| ((*b).to_string(), *p)).collect()
         };
-        assert!(narrows(&l(&[]), &current));
-        assert!(narrows(&l(&[("b_1", Perm::Ro)]), &current));
+        let none = GrantPrefixes::new();
+        assert!(narrows(&l(&[]), &none, &current));
+        assert!(narrows(&l(&[("b_1", Perm::Ro)]), &none, &current));
         assert!(narrows(
             &l(&[("b_1", Perm::Rw), ("b_2", Perm::Ro)]),
+            &none,
             &current
         ));
-        assert!(!narrows(&l(&[("b_2", Perm::Rw)]), &current));
-        assert!(!narrows(&l(&[("b_3", Perm::Ro)]), &current));
+        assert!(!narrows(&l(&[("b_2", Perm::Rw)]), &none, &current));
+        assert!(!narrows(&l(&[("b_3", Perm::Ro)]), &none, &current));
     }
 }

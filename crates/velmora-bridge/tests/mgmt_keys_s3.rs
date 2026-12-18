@@ -309,3 +309,95 @@ async fn scoped_key_limits_survive_cached_reads_and_presigning() {
         .await
         .expect_error(403, "AccessDenied");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
+    let rig = rig_selected();
+    seed_tenant(&rig).await;
+    let photos = rig.bucket_owned(BUCKET, true, T).await;
+    let notes = rig.bucket_owned(OTHER_BUCKET, true, T).await;
+    let endpoint = format!("/v1/tenants/{T}/keys");
+    let mut grants = json!([
+        {"bucket_id": photos.id.as_str(), "access":"rw", "prefix":"2026/"},
+        {"bucket_id": notes.id.as_str(), "access":"rw"}
+    ]);
+    let made = mgmt(
+        &rig,
+        "POST",
+        &endpoint,
+        CONF,
+        "create",
+        Some(json!({"kind":"s3", "grants":grants})),
+    )
+    .await;
+    assert_eq!(made.status, 201);
+    let made: Value = serde_json::from_slice(&made.body).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let signer = Signer::new(id, made["secret_access_key"].as_str().unwrap());
+    rig.put(&signer, OTHER_BUCKET, "peer/a", b"note")
+        .await
+        .expect(200);
+    rig.put(&signer, BUCKET, OBJECT, b"photo").await.expect(200);
+    let object = path(BUCKET, OBJECT);
+    let pending = presign(&signer, rig.now(), &object);
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
+    let root = format!("/{BUCKET}");
+    // SigV4 rejects duplicate names before grant authorization.
+    for bucket in [BUCKET, OTHER_BUCKET] {
+        rig.call(
+            &signer,
+            Method::Get,
+            &format!("/{bucket}"),
+            &[("prefix", "2026/"), ("prefix", "peer/")],
+            &[],
+            b"",
+        )
+        .await
+        .expect_error(400, "InvalidRequest");
+    }
+    for query in [
+        vec![],
+        vec![("prefix", "2026")],
+        vec![("prefix", "2026-peer/"), ("list-type", "2")],
+        vec![("uploads", ""), ("prefix", "peer/")],
+    ] {
+        rig.call(&signer, Method::Get, &root, &query, &[], b"")
+            .await
+            .expect_error(403, "AccessDenied");
+    }
+    rig.call(
+        &signer,
+        Method::Put,
+        &object,
+        &[],
+        &[("x-amz-copy-source", "/tenant-photos/peer/a")],
+        b"",
+    )
+    .await
+    .expect_error(403, "AccessDenied");
+    let key = format!("{endpoint}/{id}");
+    let update = |seq, grants: &Value| Some(json!({"if_seq":seq, "grants":grants}));
+    grants[0]["prefix"] = json!("2026/private/");
+    let narrowed = mgmt(&rig, "PATCH", &key, STD, "limit", update(1, &grants)).await;
+    assert_eq!(narrowed.status, 200);
+    rig.send(pending).await.expect_error(403, "AccessDenied");
+    rig.call(&signer, Method::Post, &object, &[("uploads", "")], &[], b"")
+        .await
+        .expect_error(403, "AccessDenied");
+    rig.call(&signer, Method::Delete, &object, &[], &[], b"")
+        .await
+        .expect_error(403, "AccessDenied");
+    grants[0]["prefix"] = json!("2026/");
+    let refused = mgmt(&rig, "PATCH", &key, STD, "parent", update(2, &grants)).await;
+    assert_eq!(refused.status, 403);
+    grants[0].as_object_mut().unwrap().remove("prefix");
+    let refused = mgmt(&rig, "PATCH", &key, STD, "remove", update(2, &grants)).await;
+    assert_eq!(refused.status, 403);
+    let widened = mgmt(&rig, "PATCH", &key, CONF, "approved", update(2, &grants)).await;
+    assert_eq!(widened.status, 200);
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
+}

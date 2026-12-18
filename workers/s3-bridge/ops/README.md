@@ -262,8 +262,8 @@ answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
 in the statement that stores the grant, so a reassignment that commits
 at the same time cannot leave one behind; minting a key with
 `POST /_admin/keys` answers the same for a bucket of another owner, and
-then leaves the new key without that grant). The only way
-to reduce a key's access is to revoke it (and mint a new one), because
+then leaves the new key without that grant). On the admin interface,
+to reduce a key's access, revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
 client that holds one key and creates buckets uses this to open each
@@ -323,6 +323,32 @@ step 2). Start the replay (`since_ms`) and run it to its end on builds
 with the tenancy catalogue: a build without it begins at the objects
 and restores no tenant state, and it answers `409` to a cursor within
 the tenant state, recording nothing.
+
+### Restricting a managed S3 grant to a path
+
+Use the private management entrypoint. In the grant list of
+`POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
+`{"bucket_id":"<id>","access":"rw","prefix":"team/reports/"}`.
+Omission grants the whole bucket. Use a relative slash-ended prefix of
+at most 1,024 UTF-8 bytes, without control characters, empty components,
+`.` or `..`. Send the full replacement list and current `if_seq` on a grant
+change. Dropping a prefix, moving sideways or granting a parent requires
+the confirmed token. Read the result back through the management plane.
+The admin grant interface shows only bucket permissions.
+
+List objects or multipart uploads with exactly one `prefix` at or below
+the allowed path. Unfiltered inventory requires a separately authorized
+observer. Use single-object deletes. The restricted grant refuses bulk
+delete, copy and bucket operations. Read-only and temporary key limits
+still apply. Expiry and IP limits on individual grants remain unsupported.
+
+The prefix map is authenticated with the signing secret in a versioned
+envelope. A Worker that predates this format cannot serve the affected
+key, including its other grants. Fence clients and management writes
+before rolling back. Keep the catalogue intact and roll forward to
+restore service. Never strip limits to make a key work on old code.
+For a restore predating a narrowing, use the revocation procedure below
+before exposing the older catalogue, even for reads under maintenance.
 
 ## Moving buckets and keys to a tenant
 
