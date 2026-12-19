@@ -154,13 +154,16 @@ macro_rules! retire_gc {
     };
 }
 
+// The set is materialized so it is computed once: on stale statistics the
+// planner otherwise reruns it for every outbox row.
 macro_rules! retire_outbox {
     ($($set:tt)+) => {
         concat!(
-            "UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
-              WHERE stage NOT IN ('done', 'cancelled') AND extent_id IN (",
+            "WITH x AS MATERIALIZED (",
             retiring_from!($($set)+),
-            ")"
+            ") UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
+              WHERE stage NOT IN ('done', 'cancelled') \
+                AND extent_id IN (SELECT extent_id FROM x)"
         )
     };
 }

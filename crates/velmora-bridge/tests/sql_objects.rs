@@ -585,7 +585,7 @@ async fn outbox_cancel_does_not_scan_the_outbox() {
     for batch in [&delete, &overwrite] {
         let cancel: Vec<_> = batch
             .iter()
-            .filter(|s| s.starts_with("UPDATE outbox"))
+            .filter(|s| s.contains("UPDATE outbox"))
             .collect();
         assert!((1..=2).contains(&cancel.len()), "{cancel:?}");
         for sql in &cancel {

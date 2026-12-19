@@ -3300,6 +3300,216 @@ Use production smoke to verify supported operations and expected access
 controls. A deliberate 501 on the public endpoint counts against the
 customer error target even when it comes from a disposable test bucket.
 
+### Empty recovery site
+
+Use `ops/recovery_stage.py` when the recovery test needs an empty PostgreSQL
+catalogue and live queue consumers. It renders configuration and checks
+shutdown receipts offline. The preview database, shared preview buckets
+and production backup drill are unsuitable for this case. Run from
+`workers/s3-bridge` with matching source settings and an independently
+verified two-module release digest.
+
+```bash
+umask 077
+work=$(mktemp -d)
+stamp=$(date -u +%Y%m%d)$(openssl rand -hex 6)
+python3 -I ops/recovery_stage.py plan "$stamp" > "$work/site.json"
+```
+
+Keep one inventory throughout the run. Before allocating anything, confirm
+an isolated account, spare capacity, test-only backbones, expiry and a
+cleanup owner. Verify every planned name is unused. Use the private staging
+runner to provision only these resources. Fill in the account ID, Workers
+subdomain, tenant byte allowance and pool IDs from the verified inventory.
+Names and ID syntax alone cannot prove ownership or capacity.
+
+1. Prepare empty private SAFETY and CACHE buckets, four queues without
+   consumers, and a fresh PostgreSQL instance with its own roles. Follow
+   `pg/README.md` for fresh schema setup, verification and app access.
+   Use uncached writer and reader pools on that database. Leave both restore
+   IDs null until restoring. Keep the source pool IDs for rollback.
+2. Render the fenced config first. Run the pinned Wrangler dry run in a
+   clean environment with an empty env file. Verify the outgoing module
+   digest again, excluding Wrangler's README. Do this for every phase.
+
+```bash
+python3 -I ops/recovery_stage.py render "$work/site.json" "$release" "$digest" > "$work/fenced.json"
+touch "$work/empty.env"
+node_modules/.bin/wrangler deploy --dry-run --env-file "$work/empty.env" \
+  -c "$work/fenced.json" --outdir "$work/out"
+rm "$work/out/README.md"
+test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
+```
+
+3. Use only a verified staging deployment path. Inject fresh `ADMIN_TOKEN`,
+   `VELMORA_KEK_1`, both management token hashes and `NNTP_PROVIDERS` as
+   secrets. Keep them stable through restore. Require TLS, two independent
+   test backbones and a private group matching the generated `NEWSGROUPS`.
+   Confirm the actual version, traffic, signed host and bindings after
+   each change. The Worker uses strict validation and catalogue permits.
+   There is no cron. Confirm zero consumers while fenced. When serving,
+   [recover a refused notification](#recover-a-refused-notification-without-cron)
+   with one private dispatch.
+4. Only on the empty source, render with `--phase seed`. No keys may exist.
+   Run the first [usage recount](#usage-counters-and-metrics) manually
+   until the snapshot shows seeded counters and zero live objects. Stop
+   on no progress. Then `--phase serve` enables quotas, management and
+   three consumers. Check the private provisioner's binding to `MgmtEntry`
+   with `GET /v1/readiness` before provisioning. Record the three new
+   consumer IDs against their queue IDs. Verify one attachment per lane to
+   this Worker, none on the DLQ. Keep admission closed until these checks
+   pass. Never add consumers separately after Wrangler has attached them.
+   Start each serve from verified zero attachments. If attachment fails
+   partway, detach and drain the recorded subset as below before trying
+   serve again.
+
+#### Check storage without billing traffic
+
+This site uses PostgreSQL permits and storage quotas. It deliberately has
+no `PERMIT_GATE` Durable Object for [tenant traffic](#tenant-billing-traffic).
+Readiness can pass while authorized `GET /v1/tenants/{t}/usage` and
+`/usage/days` for that tenant return 503 `service_unavailable` on a traffic
+read. The aggregate needs download totals even to return storage. Traffic
+flush and coverage errors can appear in logs. Do not retry those reports,
+infer zero traffic or use this site for billing. Stop if the caller needs
+traffic reporting. Never substitute a shared binding.
+
+Through the private management entry, check the tenant's
+`limits.storage_bytes` and page through `GET /v1/tenants/{t}/usage/buckets`
+with `usage:read`. Compare each bucket's `stored_bytes` and `object_count`
+with the ledger and reconcile site totals with seeded
+`GET /_admin/ops-snapshot` counters. Repeat after restore, rollback and
+deletion. For a quota check, fill a disposable allocation exactly and try
+another key. Require 403 `StorageQuotaExceeded`, absence of that key and
+unchanged counts. A 503 on a required operation stops the drill.
+
+#### Recover a refused notification without cron
+
+A successful PUT can leave a committed extent when the POST queue refuses
+its notification. Keep the acknowledged write. Do not repeat the upload.
+
+1. Pause new client work. Stay in **serve** with replay complete, healthy
+   consumers and no concurrent shutdown or dispatcher. Record the expected
+   generation and extent from `GET /_admin/objects/{bucket}/{key}`, the
+   outbox and `last_dispatch_at` from `GET /_admin/status`, and the four
+   queue inventories including delayed and in-flight work. On the isolated
+   catalogue check the matching `outbox` row by `extent_id` and
+   `generation_id`. For a refused send require `stage = 'post'`, due
+   `next_at` in Unix ms, no lease and null `sent_at`. A fresh sent mark
+   suppresses immediate resend for one hour, extended by backlog up to
+   24 hours. Never clear it or advance the clock.
+2. After queue recovery, allow **one** invocation for the single expected
+   stalled extent. Stop on unrelated work, missing evidence or insufficient
+   capacity. Dispatch is site-wide. It can select 20 batches of 100 due
+   rows and also runs maintenance. Use a single-use private runner bound
+   as `SITE` to this site's verified default Worker entry. Confirm the
+   runtime supports scheduled delivery through that binding first.
+   `MgmtEntry` cannot dispatch. Without that private capability, stop.
+   Record the attempt before calling and disable automatic retries.
+
+   ```js
+   await env.SITE.scheduled({ scheduledTime: Date.now(), cron: "*/5 * * * *" });
+   ```
+
+   The cron string is event metadata. Install no schedule or HTTP trigger.
+   Remove the private caller after the attempt, including on failure.
+3. Check for an advancing dispatch timestamp and durable stage change.
+   Allow at most 180 seconds total for this one-extent check, including
+   the 120-second verification delay. Check after dispatch and after the
+   recorded due time. A handler return, queue ack or timestamp alone
+   cannot prove completion. On no progress, timeout, ambiguity, retry
+   exhaustion or dead letters, stop with clients held. Preserve the row,
+   queues and safety copy for reconciliation. Never loop the dispatch.
+4. Require the original generation exactly once, every expected extent
+   `done`, no lease, and matching GET bytes even after repeated delivery.
+   Require `dead` zero and no `post`, `verify` or `release` counts in the
+   status outbox (zero stages are omitted). Confirm zero POST, VERIFY,
+   AUX and DLQ backlog, including delayed messages and in-flight work.
+   A delayed verification can be invisible in queue depth. Check these
+   conditions before deleting samples. Then follow the shutdown sequence.
+
+#### Stop a serving site before maintenance
+
+Use this sequence on **either** branch, including rollback and teardown.
+Wrangler 4.161.0 skips an empty consumer list. Deploying a fenced config
+leaves existing consumers attached, and maintenance can acknowledge a
+delivery without doing the work.
+
+1. Serialize changes to the site. Stop clients, retries, dispatch and
+   management writes. Hold admission closed independently of the Worker.
+   Record the acknowledged object and access ledger, pending outbox work,
+   backlog including delayed messages, dead letters and delivery leases.
+   Preserve queued work. Do not purge queues or infer completion from an ack.
+2. Have the private runner compare its saved creation and serving receipts
+   with fresh, complete observations. Both JSON files below contain
+   `account_id`, `worker` and `queues` keyed by all four planned names.
+   Use the following fields per queue (IDs are the recorded hex IDs).
+
+   | File | Each queue | Additional top-level fields |
+   | --- | --- | --- |
+   | `owned.json` | `queue_id`, `consumer_id` (null for no owned consumer, including DLQ) | None |
+   | `observed.json` | `queue_id`, `backlog`, `in_flight`, `consumers` | `clients_stopped` (boolean), `active_writes` |
+
+   Supply nonnegative counts, including the DLQ backlog. Normalize each
+   verified default Worker attachment to `{"type":"worker","script":"<worker>","consumer_id":"<id>"}`.
+   Use `[]` only for confirmed absence. Never omit other attachments, assume
+   zero for unknown activity or reconstruct ownership from names.
+
+   ```bash
+   python3 -I ops/recovery_stage.py shutdown "$work/site.json" "$work/owned.json" "$work/observed.json"
+   ```
+
+3. Exit 3 means **stop the transition**. With the serving version still
+   active, have the runner recheck ownership and explicitly detach each
+   listed pair using `DELETE /accounts/{account_id}/queues/{queue_id}/consumers/{consumer_id}`.
+   Journal each result. Wait for in-flight deliveries, background tasks,
+   write transactions and leases to finish. Re-list and rerun the check.
+   On interruption or ambiguous failure keep admission closed and start
+   again from fresh observations. Only remaining matching IDs are listed.
+   Invalid input or an unexpected attachment gives exit 2 and no plan.
+   Stop on timeout, missing evidence or a change of ownership.
+4. Require exit 0 and `drained: true` **before** deploying maintenance on
+   the current pools. This checks supplied observations only. Pending and
+   dead-letter counts may remain. Reconcile them against the ledger and
+   retention window. Verify zero attachments again, no writers or jobs in
+   flight, and a refused signed test write (503, unchanged catalogue)
+   before changing either binding. During final teardown after revocation,
+   expect 403 for the retired signer and verify the maintenance fence
+   separately with a refused admin recount (503). Keep admission closed
+   throughout.
+
+#### Restore, return or dismantle
+
+1. Restore only this site's backup to a separate database. Follow the
+   PostgreSQL restore procedure above on that database. Apply any pending
+   migrations, require `ops/pg-migrate.sh <file> --verify` to pass and
+   `--pending` to be empty, then run `ops/pg-restore-arm.sql` as the
+   migration role. Confirm `restore_state` is `replaying` on the target
+   alone **before** pointing either binding at it. Verify the two new
+   uncached pool origins and roles.
+2. Add the restore pair to the inventory. Switch both bindings together
+   under `--restored` with the default fence. Keep the same catalogue ID,
+   buckets, queues, keys and KEK. Verify the pair, write fence and zero
+   attachments. Replay from the backup start under maintenance. Require
+   clean completion and `restore_state` of `complete`. Never seed a restore.
+   Only then use `--restored --phase serve` once. Record and verify the
+   attachments as for source serve. Keep clients stopped while checking
+   acknowledged object counts, bytes, duplicates, expected denials and
+   pending work. Stop and reconcile any discrepancy before cleanup.
+3. For rollback, repeat the full stop sequence on the restored site.
+   Return only if the original holds every acknowledged change and there
+   are no divergent writes. Otherwise stay fenced. Switch both bindings
+   back under the source fence, verify, then use source serve once and
+   repeat the attachment, content and denial checks.
+4. Only after recovery checks pass, finish owned multipart cleanup,
+   delete test objects, verify absence, revoke test keys and verify denial.
+   Repeat the stop sequence. Resolve remaining work before dismantling.
+   Disconnect the private caller, remove the Worker, then owned queues,
+   pools, disposable databases, test backups and buckets. Preserve the
+   independent backup. Verify absence by ID, record retained copies and
+   retry only unresolved owned resources. The scheduled sweep covers
+   Workers only.
+
 ## Deferred part stamps
 
 `DEFER_PART_STAMPS` (`off` | `on`; absent or blank is `off`) decides
