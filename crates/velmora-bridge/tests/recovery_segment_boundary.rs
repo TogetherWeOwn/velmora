@@ -285,13 +285,16 @@ async fn verified(n: u32) -> Value {
         .map(|p| (p.extent_id.clone(), p.seq, p.plain_offset))
         .collect();
     assert_eq!(got, want);
+    // Statistics taken after the emptying, as on a restore target, so the
+    // replay plans against tables it believes empty.
     sql(
         &w.rig,
         "DELETE FROM upload_part_extents; DELETE FROM upload_parts; DELETE FROM uploads;
          DELETE FROM outbox; DELETE FROM objects; DELETE FROM generation_extents;
          UPDATE extents SET state='staged', generation_id=NULL, seq=NULL, plain_offset=NULL;
-         DELETE FROM generations; DELETE FROM key_floors;",
+         DELETE FROM generations; DELETE FROM key_floors; ANALYZE;",
     );
+    let began = std::time::Instant::now();
     let replayed = w
         .rig
         .bridge
@@ -299,6 +302,13 @@ async fn verified(n: u32) -> Value {
         .replay_publish(&read.generation(), &placements, w.rig.now())
         .await
         .unwrap();
+    // Under a second here; a plan that reruns the retiring set per outbox
+    // row takes over ten, and fails only once it passes the 20s timeout.
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "replay took {took:?}"
+    );
     assert_eq!(replayed, velmora_bridge::replay::ReplayPublish::Published);
     let live = w
         .rig

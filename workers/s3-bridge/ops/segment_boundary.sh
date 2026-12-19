@@ -12,8 +12,10 @@ trap 'rm -rf "$work"' EXIT
 export VELMORA_BOUNDARY_RECORDS="$work/records"
 mkdir "$VELMORA_BOUNDARY_RECORDS"
 
-(cd "$root" && cargo test -q -p velmora-bridge --test recovery_segment_boundary \
-  -- --ignored --exact boundary_records --nocapture)
+# The writer runs on the testkit's SQLite catalogue, as fixture_env in
+# test_pg_inventory.py: its PostgreSQL selector needs testkit-pg.
+(cd "$root" && env -u VELMORA_TEST_PG_URL cargo test -q -p velmora-bridge \
+  --test recovery_segment_boundary -- --ignored --exact boundary_records --nocapture)
 ls -l "$VELMORA_BOUNDARY_RECORDS"
 
 run() {

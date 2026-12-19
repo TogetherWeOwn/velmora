@@ -161,7 +161,8 @@ SNAPSHOT = {
 PROTECTED = {"held", "releasing"}
 # Findings no snapshot can settle, and those of evidence that cannot be read;
 # every other finding is wrong.
-UNKNOWN = frozenset({"missing_from_ledger", "owner_unconfirmed", "unpublished_record", "floor_without_record",
+UNKNOWN = frozenset({"missing_from_ledger", "floor_above_ledger", "owner_unconfirmed", "unpublished_record",
+                     "floor_without_record", "marker_removal_unrecorded", "replay_differs",
                      "discard_unproven", "open_write", "tombstone_unconfirmed", "tombstone_time_unproven",
                      "revocation_unconfirmed", "revocation_unproven", "revocation_time_unproven", "plan_unconfirmed",
                      "segment_without_head", "offsite_only", "listing_lacks"})
@@ -671,13 +672,13 @@ def recovery(actual, records, revoked):
     buckets = {(a["account"], a["bucket"]): {"id": i[0], **a} for i, a in actual["bucket_ref"]}
     meta = {i[0]: a for i, a in actual["generation_meta"]}
     retired_by = defaultdict(list)
-    for a in meta.values():
+    for gid, a in meta.items():
         if a["deleted_by"]:
-            retired_by[a["deleted_by"]].append(a["retired_at"])
+            retired_by[a["deleted_by"]].append((gid in versions and versions[gid][0][:3], a["retired_at"]))
     content = {i[0]: a for i, a in actual["content"]}
     generations = records["generation"]
     for gid, (ident, a) in versions.items():
-        if a["delete_marker"]:
+        if was_marker(a, meta[gid]["deleted_by"]):
             continue
         record = generations.get(gid)
         if record is None:
@@ -721,6 +722,7 @@ def recovery(actual, records, revoked):
     for _, a in actual["write_intent"]:
         writes[a["write"]].add(a["generation"])
     intended = {g for gids in writes.values() for g in gids if g}
+    versioning = {i: a["versioning"] for i, a in actual["bucket"]}
     for gid, record in generations.items():
         if gid in versions:
             continue
@@ -728,8 +730,9 @@ def recovery(actual, records, revoked):
         if record["unreadable"]:
             found["recovery_unreadable"].append(size)
             notes["recovery_unreadable"]["checks"].update(record["unreadable"])
-        if any(g > gid for g in rows_on[key]):
-            # Ids on a key only grow and a publication must be above every row: it can never commit.
+        if any(g > gid for g in rows_on[key]) and versioning.get(key[:2]) is None:
+            # Ids on a key only grow and a publication must be above every row: it can never commit,
+            # and a replay retires it under the newer version. With versioning a replay lists it.
             settled["records_under_a_newer_version"].append(size)
             continue
         floor = floors.get(key)
@@ -740,10 +743,7 @@ def recovery(actual, records, revoked):
         notes["unpublished_record"]["evidence"][why] += 1
     # Each write raises the floor to its own id before it stores that record (a tombstone
     # keeps the flag): a record below the floor is another write's.
-    stored = {((*places[r["bucket"]["id"]], r["ident"][2]), gid) for gid, r in generations.items()
-              if r["bucket"]["id"] in places}
-    stored |= {((*places[t["bucket_id"]], t["key"]), t["id"]) for t in records["tombstone"].values()
-               if t["bucket_id"] in places}
+    stored = stored_under(places, records)
     for key, floor in floors.items():
         # Raised before its record is stored: the record failed, or the listing lacks it.
         if floor["unpublished"] and (key, floor["floor"]) not in stored:
@@ -776,12 +776,25 @@ def recovery(actual, records, revoked):
         # holds the same reading.
         marker = versions.get(t["id"])
         made = retired_by[t["id"]]
-        if t["at"] > minted_ms(t["id"]) or any(at != t["at"] for at in made) or marker and marker[1]["at"] != t["at"]:
+        if marker and not was_marker(marker[1], meta[t["id"]]["deleted_by"]):
+            # Ids are minted once: a tombstone with another version's id is no record of a delete.
+            found["recovery_wrong_tombstone"].append(0)
+            notes["recovery_wrong_tombstone"]["fields"]["marker"] += 1
+            continue
+        if any(home != ident for home, _ in made) or marker and marker[0][:3] != ident:
+            # Its marker, or the generation its delete retired, is on another key.
+            found["recovery_wrong_tombstone"].append(0)
+            notes["recovery_wrong_tombstone"]["fields"]["key"] += 1
+            continue
+        if t["at"] > minted_ms(t["id"]) or any(at != t["at"] for _, at in made) or marker and marker[1]["at"] != t["at"]:
             found["recovery_wrong_tombstone"].append(0)
             notes["recovery_wrong_tombstone"]["fields"]["deleted_at"] += 1
             continue
         timed = marker or made or minted_ms(t["id"]) == t["at"]
-        live = [size for gid, size in current[ident] if gid < t["id"]]
+        # Its marker was removed, or replaced by a Suspended write: what is live below it was meant to be.
+        removed = marker and not marker[1]["delete_marker"]
+        below = [size for gid, size in current[ident] if gid < t["id"]]
+        live = [] if removed else below
         floor = floors.get(ident)
         # The floor is raised to a tombstone before it is stored, and a publication clears
         # only the floor below it: anything else was stored after the snapshot, or the floor is lost.
@@ -795,9 +808,15 @@ def recovery(actual, records, revoked):
             if not timed:
                 # Minted above its clock, and its delete retired nothing: no row holds its time.
                 found["tombstone_time_unproven"].append(0)
-    for gid, (ident, a) in versions.items():
-        if is_deletion(a) and not any(t >= gid for t in covering[ident[:3]]):
-            found["recovery_missing.tombstone"].append(a["size"])
+    for ident, gids in rows_on.items():
+        if versioning.get(ident[:2]) is None:
+            # A replay deletes the key for any newer tombstone (no versions to keep).
+            for gid in gids:
+                if is_deletion(versions[gid][1]) and not any(t >= gid for t in covering[ident]):
+                    found["recovery_missing.tombstone"].append(versions[gid][1]["size"])
+        else:
+            replay_versions([(gid, versions[gid][1], meta[gid]["deleted_by"]) for gid in gids],
+                            covering[ident], found, notes)
 
     if "revocation" in records:
         check_revocations(actual, records, revoked, found, notes)
@@ -893,6 +912,90 @@ def is_deletion(version):
     return version["delete_marker"] or version["state"] == "deleted"
 
 
+def was_marker(version, deleted_by=None):
+    """A delete marker, or one whose flag its removal or a Suspended write cleared (versioning.rs
+    DROP_NAMED_MARKER, DROP_NULL_MARKER, RETIRE_REPLACED_GENERATION). No other writer leaves a
+    deleted row with a version stamp, nothing stored and no delete that retired it."""
+    return version["delete_marker"] or (version["state"] == "deleted" and version["versioned"] != 0
+                                        and version["size"] == version["pieces"] == 0 and not deleted_by)
+
+
+def replayed(contents, tombstones):
+    """(id, marker, null) a replay lists for a key, newest first, into the bucket set `Enabled`
+    (README "Restores"): every generation record, then each tombstone above all it listed."""
+    entries = [(gid, False, False) for gid in sorted(contents)]
+    for t in sorted(tombstones):
+        if not entries or t > entries[-1][0]:
+            entries.append((t, True, False))
+    return entries[::-1]
+
+
+def replay_versions(rows, recorded, found, notes):
+    """A key of a bucket with versioning against a replay of its stored records.
+    `rows`: (id, version, deleted_by) of each generation of the key; `recorded`: its confirmed tombstones."""
+    contents = [gid for gid, a, by in rows if not was_marker(a, by)]
+    sizes = {gid: a["size"] for gid, a, _ in rows}
+    # Every entry the snapshot lists, newest first: removing each by its id in turn shows the next.
+    listed = [(gid, a["delete_marker"], a["versioned"] != 1)
+              for gid, a, _ in sorted(rows, key=lambda r: r[0], reverse=True) if a["state"] == "live" or a["delete_marker"]]
+
+    def replay_of(tombstones):
+        # A tombstone whose delete has no row is left to the floor and the ledger to judge.
+        return [e for e in replayed(contents, tombstones) if e[0] in sizes]
+    replay = replay_of(recorded)
+    before = sum(map(len, found.values()))
+    deletes = defaultdict(list)
+    removed = [gid for gid, a, by in rows if was_marker(a, by) and not a["delete_marker"]]
+    for gid, a, by in rows:
+        if is_deletion(a) and gid not in removed:
+            # A removed marker's tombstone puts back only what the snapshot no longer lists.
+            deletes[gid if was_marker(a, by) else by].append((gid, a))
+    markers = {gid for gid, marker, _ in listed if marker}
+    for t, rows_deleted in deletes.items():
+        if t is None:
+            missing = not any(r >= gid for r in recorded for gid, _ in rows_deleted)
+        else:
+            # Needed for a marker the snapshot lists, or when it changes a replay that already differs.
+            missing = t not in recorded and (t in markers or replay != listed
+                                             and replay_of({*recorded, t}) != replay)
+        if missing:
+            found["recovery_missing.tombstone"] += [a["size"] for _, a in rows_deleted]
+    shown = {gid for gid, _, _ in replay}
+    for gid, marker, null in listed:
+        if gid not in shown and marker and gid in recorded:
+            # A replay applies no tombstone below a newer entry: removing that entry by its id
+            # then reads what the marker hid, where the snapshot answers NoSuchKey.
+            found["replay_differs"].append(sum(sizes[g] for g, m, _ in listed if g < gid and not m))
+            notes["replay_differs"]["evidence"]["marker_dropped"] += 1
+        elif gid in shown and null:
+            # A null version or marker the replay lists under its own id.
+            found["replay_differs"].append(sizes[gid])
+            notes["replay_differs"]["evidence"]["null_version"] += 1
+    entries = {gid for gid, _, _ in listed}
+    for gid in removed:
+        # No record holds a marker's removal. A replay of every record puts it back unless a newer
+        # entry hides it, and a restore from a branch saved before the removal keeps it under any
+        # later write: the same rows fit both histories.
+        found["marker_removal_unrecorded"].append(sum(sizes[g] for g, m, _ in listed if g < gid and not m))
+    for gid, marker, _ in replay:
+        if gid not in entries and not marker:
+            # Deleted for good, or replaced while `Suspended`: no record holds that either.
+            found["replay_differs"].append(sizes[gid])
+            notes["replay_differs"]["evidence"]["version_removed"] += 1
+    if replay != listed and before == sum(map(len, found.values())):
+        # A difference none of the above names: never confirmed.
+        found["replay_differs"].append(None)
+        notes["replay_differs"]["evidence"]["other"] += 1
+
+
+def stored_under(places, records):
+    """(key, id) of each listed generation record and tombstone whose bucket the snapshot holds."""
+    stored = {((*places[r["bucket"]["id"]], r["ident"][2]), gid) for gid, r in records["generation"].items()
+              if r["bucket"]["id"] in places}
+    return stored | {((*places[t["bucket_id"]], t["key"]), t["id"]) for t in records["tombstone"].values()
+                     if t["bucket_id"] in places}
+
+
 def inventory(facts):
     """Categories of one side, each as a list of byte sizes."""
     versions = [a for _, a in facts["version"]]
@@ -982,7 +1085,19 @@ def compare(expected, actual, records, offsite=None):
         add(f"missing_from_catalogue.{kind}", [fact_bytes(kind, want[i][0]) for i in want.keys() - got.keys()])
         # Committed after the ledger was cut, or never confirmed: the snapshot cannot say which.
         add(f"missing_from_ledger.{kind}", [fact_bytes(kind, got[i][0]) for i in got.keys() - want.keys()])
-        changed = [(want[i][0], got[i][0]) for i in want.keys() & got.keys() if want[i][0] != got[i][0]]
+        changed = {i: (want[i][0], got[i][0]) for i in want.keys() & got.keys() if want[i][0] != got[i][0]}
+        if kind == "floor":
+            # A floor only rises, to the id of a record about to be stored: one above the ledger's
+            # is a write or delete the ledger has not confirmed, as a floor the ledger lacks is.
+            raised = [i for i, (w, g) in changed.items() if g["floor"] > w["floor"]]
+            if raised:
+                places = {i[0]: (a["account"], a["bucket"]) for i, a in actual["bucket_ref"]}
+                stored = stored_under(places, records)
+                add("floor_above_ledger", [0 for _ in raised], evidence=dict(sorted(Counter(
+                    "record_listed" if (i, changed[i][1]["floor"]) in stored else "no_record"
+                    for i in raised).items())))
+            changed = {i: c for i, c in changed.items() if i not in raised}
+        changed = list(changed.values())
         if changed:
             fields = Counter(f for w, g in changed for f in w if w[f] != g[f])
             findings[f"changed.{kind}"] = {
@@ -1032,7 +1147,7 @@ def compare(expected, actual, records, offsite=None):
     # Recovery evidence: what the confirmed facts need against what the listing holds.
     ledger_versions = [a for _, a in expected["version"]]
     generations = list(records["generation"].values())
-    want_inv["generation_records"] = [a["size"] for a in ledger_versions if not a["delete_marker"]]
+    want_inv["generation_records"] = [a["size"] for a in ledger_versions if not was_marker(a)]
     got_inv["generation_records"] = [r["summary"]["size"] for r in generations]
     want_inv["records_with_wrapped_keys"] = want_inv["generation_records"]
     got_inv["records_with_wrapped_keys"] = [r["summary"]["size"] for r in generations if r["key_covered"]]

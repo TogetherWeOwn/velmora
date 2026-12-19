@@ -1055,6 +1055,15 @@ class LedgerLinkTest(unittest.TestCase):
         verdict = self.verdict()
         self.assertEqual((verdict["result"], verdict["findings"]), ("unknown", {"pending": 1}))
         self.assert_private(verdict)
+        # Its record holds another write's id: nothing stored says this version was ever written.
+        records = copy.deepcopy(self.world.records)
+        name = next(n for n, r in records.items() if r.get("generation", {}).get("id") == self.pending)
+        records[name]["generation"]["id"] = self.world.generation_id(self.world.now + 1)
+        path = self.work / "renamed-records.jsonl"
+        path.write_text("\n".join(self.world.record_lines(records)) + "\n")
+        verdict = link_ledger.run(self.work, self.ledger, path)
+        self.assertEqual((verdict["result"], verdict["findings"]), ("wrong", {"pending": 1, "record_mismatch": 1}))
+        self.assert_private(verdict)
 
     def test_no_false_pass(self):
         alpha_doc = next(i for (k, i), a in self.world.facts.items()
@@ -1217,10 +1226,22 @@ class LedgerLinkTest(unittest.TestCase):
             "the drill state is not JSON": (self.ledger, self.records, lambda: (self.work / "state.json").write_text("{"),
                                             1),
             "the evidence is open to others": (self.ledger, self.records, lambda: evidence.chmod(0o644), 1),
+            # Valid JSON of the wrong shape, holding a value the refusal must not repeat.
+            "the drill state is a list": (self.ledger, self.records,
+                                          lambda: (self.work / "state.json").write_text('["synthetic-private-value"]'), 1),
+            "an evidence line is null": (self.ledger, self.records, lambda: add_line("null"), 1),
+            "a pass starts without its number": (self.ledger, self.records, lambda: add_line(
+                '{"since_ms": 0, "catalogue": "synthetic-private-value"}'), 1),
         }
+        lines = evidence.read_bytes()
+
+        def add_line(text):
+            with open(evidence, "a") as out:
+                out.write("\n" + text)
         for case, (ledger, records, damage, code) in cases.items():
             with self.subTest(case):
                 (self.work / "state.json").write_text(state)
+                evidence.write_bytes(lines)
                 evidence.chmod(0o600)
                 if damage:
                     damage()
@@ -1235,6 +1256,7 @@ class LedgerLinkTest(unittest.TestCase):
                 report = json.loads(out.getvalue())
                 self.assertEqual(report["result"], "refused" if code else "confirmed")
                 self.assertNotIn(str(self.work), out.getvalue())
+                self.assertNotIn("synthetic-private-value", out.getvalue())
 
     def test_a_link_written_twice_is_caught(self):
         self.replay_to_end()

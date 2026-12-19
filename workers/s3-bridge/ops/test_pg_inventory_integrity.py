@@ -289,6 +289,215 @@ class Integrity(inventory.Catalogue):
                 "tombstone_time_unproven": {"count": 1, "bytes": 0}}}),
         })
 
+    def test_each_tombstone_names_the_key_its_delete_made(self):
+        """A tombstone's marker or retired generation is on its own key, and the marker is one."""
+
+        def deleted_twice():
+            # Each deleted key deleted again: a second tombstone covers the unversioned key whatever
+            # the first names, while each marker the snapshot lists needs its own. And a later
+            # fenced key on each side for the first to name instead.
+            w = scenario()
+            alpha, beta = w.handles["alpha"], w.handles["beta"]
+            # World.delete inserts the floor; the bridge raises one already there.
+            w.sql.append(f"DELETE FROM key_floors WHERE bucket_id = {lit(w.buckets[alpha][0])} "
+                         f"AND key = {lit(w.key('gone'))};")
+            w.delete(alpha, "gone")
+            w.put(beta, "tmp", [2])
+            w.delete(beta, "tmp")
+            for bucket in (alpha, beta):
+                w.put(bucket, "later", [1])
+                w.delete(bucket, "later")
+            return w
+
+        def renamed(key, to):
+            # The first tombstone of `key` names another key of its bucket.
+            def make():
+                w = deleted_twice()
+                first = min((r for r in w.records.values() if r.get("key") == w.key(key) and "deleted_at" in r),
+                            key=lambda r: r["id"])
+                first["key"] = w.key(to)
+                return w
+            return make
+
+        def on_a_live_version():
+            # A tombstone record with the id and time of the key's current version, not of a marker.
+            w = deleted_twice()
+            alpha = w.handles["alpha"]
+            gid = w.current[(alpha, w.key("doc"))]
+            at = next(r for r in w.records.values() if r.get("generation", {}).get("id") == gid)["generation"]["created_at"]
+            w.tombstone(alpha, w.key("doc"), gid, at)
+            return w
+
+        def undeleted(rewrite=False, stored=True):
+            # versioning.rs delete_version of the marker: DROP_NAMED_MARKER clears only its flag (the
+            # row stays 'deleted') and REPOINT makes the retained version current. A later PUT
+            # publishes above the marker and clears the floor.
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                key, owner = w.key("gone"), w.buckets[alpha][1]
+                versions = {i[3]: a for (kind, i), a in w.facts.items() if kind == "version" and i[2] == key}
+                marker = next(g for g, a in versions.items() if a["delete_marker"])
+                kept = next(g for g, a in versions.items() if a["state"] == "live")
+                w.sql += [f"UPDATE generations SET delete_marker = 0 WHERE id = {lit(marker)};",
+                          f"INSERT INTO objects (bucket_id, key, generation_id) VALUES "
+                          f"({lit(w.buckets[alpha][0])}, {lit(key)}, {lit(kept)});"]
+                versions[marker]["delete_marker"], versions[kept]["current"] = False, True
+                w.current[(alpha, key)] = kept
+                if rewrite:
+                    w.put(alpha, "gone", [2])
+                    del w.facts[("floor", (owner, alpha, key))]
+                if not stored:
+                    del w.records[next(n for n in w.records if n.endswith("del/" + marker))]
+                return w
+            return make
+
+        wrong_key = {"wrong": {"recovery_wrong_tombstone": {"count": 1, "bytes": 0, "fields": {"key": 1}}}}
+        removal = {"marker_removal_unrecorded": {"count": 1, "bytes": 4}}
+        self.assert_worlds({
+            "control: each key deleted twice, the records as written": (deleted_twice, {}),
+            "a delete marker's tombstone names another key": (renamed("gone", "later"), {"wrong": {
+                **wrong_key["wrong"], "recovery_missing.tombstone": {"count": 1, "bytes": 0}}}),
+            "a retiring delete's tombstone names another key": (renamed("tmp", "later"), wrong_key),
+            "a tombstone with the id of a live version": (on_a_live_version, {"wrong": {
+                "recovery_wrong_tombstone": {"count": 1, "bytes": 0, "fields": {"marker": 1}}}}),
+            # No record holds the removal: a replay puts the marker back over the retained version.
+            "a removed marker over the version it restored": (undeleted(), {"unknown": removal}),
+            # A restore from a branch saved before the removal keeps the marker under the later write.
+            "a removed marker under a later write": (undeleted(rewrite=True), {"unknown": removal}),
+            "a removed marker under a later write, without its tombstone": (
+                undeleted(rewrite=True, stored=False), {"unknown": removal}),
+        })
+
+    def test_each_tombstone_a_replay_needs(self):
+        """A replay publishes every version of a key, then each tombstone above all it listed.
+        Removing each entry by its id in turn shows the next, so the replay must list what the
+        snapshot does, markers under a newer version too. A missing tombstone of a listed marker,
+        or one that changes a replay that already differs, is wrong; a replay of every record
+        that still differs from the snapshot, or a removed marker a restore can keep, is unknown."""
+
+        def history(steps, lose=()):
+            # One key of the Enabled bucket. `rm:` deletes a version or marker by its id;
+            # `null:` stamps it as written while Suspended.
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                bucket_id, owner, _ = w.buckets[alpha]
+                key, names = w.key("hist"), {}
+
+                def fact(gid):
+                    return w.facts[("version", (owner, alpha, key, gid))]
+
+                def name(prefix):
+                    gid = max(i[3] for (kind, i), _ in w.facts.items() if kind == "version" and i[:3] == (owner, alpha, key))
+                    names[f"{prefix}{sum(n[0] == prefix for n in names) + 1}"] = gid
+
+                for step in steps.split():
+                    if step == "put":
+                        w.put(alpha, "hist", [4])
+                        w.facts.pop(("floor", (owner, alpha, key)), None)
+                        name("v")
+                    elif step == "del":
+                        # World.delete inserts the floor; the bridge raises one already there.
+                        w.sql.append(f"DELETE FROM key_floors WHERE bucket_id = {lit(bucket_id)} AND key = {lit(key)};")
+                        w.delete(alpha, "hist")
+                        name("T")
+                    elif step.startswith("null:"):
+                        w.sql.append(f"UPDATE generations SET versioned = 2 WHERE id = {lit(names[step[5:]])};")
+                        fact(names[step[5:]])["versioned"] = 2
+                    else:
+                        gid, at = names[step[3:]], w.tick()
+                        if fact(gid)["delete_marker"]:
+                            w.sql.append(f"UPDATE generations SET delete_marker = 0 WHERE id = {lit(gid)};")
+                            fact(gid)["delete_marker"] = False
+                        else:
+                            w.sql.append(f"UPDATE generations SET state = 'superseded', retired_at = {at} "
+                                         f"WHERE id = {lit(gid)};")
+                            fact(gid)["state"] = "superseded"
+                            w.retired[gid] = (at, None)
+                        listed = [i[3] for (kind, i), a in w.facts.items() if kind == "version"
+                                  and i[:3] == (owner, alpha, key) and (a["state"] == "live" or a["delete_marker"])]
+                        top = max(listed, default=None)
+                        for g in names.values():
+                            fact(g)["current"] = False
+                        w.sql.append(f"DELETE FROM objects WHERE bucket_id = {lit(bucket_id)} AND key = {lit(key)};")
+                        w.current.pop((alpha, key), None)
+                        if top and not fact(top)["delete_marker"]:
+                            w.sql.append(insert("objects", bucket_id=bucket_id, key=key, generation_id=top))
+                            fact(top)["current"], w.current[(alpha, key)] = True, top
+                for label in lose:
+                    del w.records[next(n for n in w.records if n.endswith("del/" + names[label]))]
+                return w
+            return make
+
+        lost = {"recovery_missing.tombstone": {"count": 1, "bytes": 0}}
+
+        def differs(count, size, **evidence):
+            return {"replay_differs": {"count": count, "bytes": size, "evidence": evidence}}
+
+        def removal(size):
+            return {"marker_removal_unrecorded": {"count": 1, "bytes": size}}
+
+        self.assert_worlds({
+            "control: put del del": (history("put del del"), {}),
+            "put del del without the first tombstone": (history("put del del", ["T1"]), {"wrong": lost}),
+            "put del del del without the middle tombstone": (history("put del del del", ["T2"]), {"wrong": lost}),
+            "put del del without the last tombstone": (history("put del del", ["T2"]), {"wrong": lost}),
+            # A marker under a newer version: removing the versions above it by their ids answers
+            # NoSuchKey, where the replay, which drops it, reads the version below.
+            "put del put": (history("put del put"), {"unknown": differs(1, 4, marker_dropped=1)}),
+            "put del put without the first tombstone": (history("put del put", ["T1"]), {"wrong": lost}),
+            "put del put del": (history("put del put del"), {"unknown": differs(1, 4, marker_dropped=1)}),
+            "put del put del without the first tombstone": (history("put del put del", ["T1"]), {"wrong": lost}),
+            "put del put del without the last tombstone": (history("put del put del", ["T2"]), {
+                "wrong": lost, "unknown": differs(1, 4, marker_dropped=1)}),
+            "put del del put": (history("put del del put"), {"unknown": differs(2, 8, marker_dropped=2)}),
+            "put del put del put": (history("put del put del put"), {"unknown": differs(2, 12, marker_dropped=2)}),
+            "put del put del put without the first tombstone": (history("put del put del put", ["T1"]), {
+                "wrong": lost, "unknown": differs(1, 8, marker_dropped=1)}),
+            # The newer marker removed: the replay puts it back, and still drops the older one.
+            "put del put del rm:T2": (history("put del put del rm:T2"), {"unknown": {
+                **removal(8), **differs(1, 4, marker_dropped=1)}}),
+            # Mixed: the first marker written while Suspended.
+            "put del(Suspended) del": (history("put del null:T1 del"), {"unknown": differs(1, 0, null_version=1)}),
+            "put del(Suspended) del without the first tombstone": (history("put del null:T1 del", ["T1"]), {
+                "wrong": lost}),
+            "put del(Suspended) put del": (history("put del null:T1 put del"), {
+                "unknown": differs(1, 4, marker_dropped=1)}),
+            "put null-version": (history("put null:v1"), {"unknown": differs(1, 4, null_version=1)}),
+            # A removed marker: a replay of every record puts it back unless a newer entry hides it,
+            # and a restore from a branch saved before the removal keeps it under any later write.
+            "put del rm:T1": (history("put del rm:T1"), {"unknown": removal(4)}),
+            "put del rm:T1 without the removed marker's tombstone": (history("put del rm:T1", ["T1"]), {
+                "unknown": removal(4)}),
+            "put del rm:T1 del": (history("put del rm:T1 del"), {"unknown": removal(4)}),
+            "put del rm:T1 del without the removed marker's tombstone": (history("put del rm:T1 del", ["T1"]), {
+                "unknown": removal(4)}),
+            "put del rm:T1 put": (history("put del rm:T1 put"), {"unknown": removal(4)}),
+            "put del rm:T1 put without the removed marker's tombstone": (history("put del rm:T1 put", ["T1"]), {
+                "unknown": removal(4)}),
+            "put del rm:T1 put del": (history("put del rm:T1 put del"), {"unknown": removal(4)}),
+            "put del rm:T1 put del without the removed marker's tombstone": (
+                history("put del rm:T1 put del", ["T1"]), {"unknown": removal(4)}),
+            "put del rm:T1 put del without the last tombstone": (history("put del rm:T1 put del", ["T2"]), {
+                "wrong": lost, "unknown": removal(4)}),
+            "put put del rm:T1 put": (history("put put del rm:T1 put"), {"unknown": removal(8)}),
+            "put del(Suspended) rm:T1 put": (history("put del null:T1 rm:T1 put"), {"unknown": removal(4)}),
+            # Its tombstone puts back only what the snapshot no longer lists, so its loss proves none.
+            "put del rm:T1 rm:v1 without the removed marker's tombstone": (
+                history("put del rm:T1 rm:v1", ["T1"]), {"unknown": {
+                    **removal(0), **differs(1, 4, version_removed=1)}}),
+            # A version deleted for good comes back with its record.
+            "put put rm:v2": (history("put put rm:v2"), {"unknown": differs(1, 4, version_removed=1)}),
+            "put put rm:v1": (history("put put rm:v1"), {"unknown": differs(1, 4, version_removed=1)}),
+            "put del rm:T1 put rm:v2": (history("put del rm:T1 put rm:v2"), {
+                "unknown": {**removal(4), **differs(1, 4, version_removed=1)}}),
+            "put del put rm:v2 del": (history("put del put rm:v2 del"), {
+                "unknown": differs(2, 8, marker_dropped=1, version_removed=1)}),
+            "put del put rm:v2 del without the first tombstone": (history("put del put rm:v2 del", ["T1"]), {
+                "wrong": lost, "unknown": differs(1, 4, version_removed=1)}),
+        })
+
     def test_each_key_and_bucket_change_in_the_catalogue(self):
         """One change to the catalogue per case; the ledger and records as written."""
         # alpha's versions with a generation record: both docs, empty, split, doc-copy and gone.
@@ -481,6 +690,11 @@ class Integrity(inventory.Catalogue):
 
         def unpublished(count, size, **evidence):
             return {"unpublished_record": {"count": count, "bytes": size, "evidence": evidence}}
+
+        def deleted_again():
+            w = scenario()
+            w.delete_attempt(w.handles["alpha"], "gone")
+            return w
         self.assert_worlds({
             "control: a later save stored its record": (racing(save, True), {"unknown": {
                 **floor, **unpublished(2, 13, floor_above=1, unpublished_floor=1)}}),
@@ -490,6 +704,10 @@ class Integrity(inventory.Catalogue):
                 **floor, **unpublished(1, 4, floor_above=1)}}),
             "a later delete raised the floor and stopped before its tombstone": (racing(delete, False), {"unknown": {
                 **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
+            # Over the floor the ledger confirmed: a delete in flight, refused, or one another delete
+            # beat to it (delete.rs commit_delete). A delete that finds nothing stores nothing.
+            "a later delete stored its tombstone above a confirmed floor": (deleted_again, {"unknown": {
+                "floor_above_ledger": {"count": 1, "bytes": 0, "evidence": {"record_listed": 1}}}}),
         })
 
     def test_parts_of_an_open_upload_are_no_orphans(self):

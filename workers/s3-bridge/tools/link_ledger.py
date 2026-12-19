@@ -24,8 +24,8 @@ Each version a missing piece links to restores from its own record: one
 the listing lacks is `record_missing`, and one of another bucket, key or
 id is `record_mismatch`. A record of another owner of the same bucket was
 written before a move, or is wrong: `owner_unconfirmed`, unknown. A record
-whose name and contents name two accounts is `record_mismatch`, committed
-or not. The bridge stores every account's records under one layout
+whose name and contents name two accounts, or two ids, is `record_mismatch`,
+committed or not. The bridge stores every account's records under one layout
 (RECORD_LAYOUT: flat, or the default tenant's directory), so neither of
 those names an account.
 
@@ -106,7 +106,7 @@ def record_faults(ledger, records, linked):
     generations = records["generation"]
     found = Counter()
     mismatched = {gid for gid, r in generations.items()
-                  if pg_inventory.named_owner(r["tenant"]) not in (None, r["ident"][0])}
+                  if gid != r["ident"][3] or pg_inventory.named_owner(r["tenant"]) not in (None, r["ident"][0])}
     for gid in linked:
         record = generations.get(gid)
         if record is None:
@@ -238,6 +238,10 @@ def main():
     except (OSError, ValueError, dr_drill.DrillError):
         # Not the error's text: it can quote a private path or a line of the input.
         print(json.dumps({"result": "refused", "reason": "an input cannot be read or decoded"}))
+        return 1
+    except (TypeError, KeyError, AttributeError, IndexError):
+        # JSON of another shape than the drill writes: its state or evidence is not this tool's input.
+        print(json.dumps({"result": "refused", "reason": "an input does not have the shape the drill writes"}))
         return 1
     print(json.dumps(report, sort_keys=True))
     return pg_inventory.EXIT[report["result"]]

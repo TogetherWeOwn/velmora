@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -814,7 +815,7 @@ class Catalogue(unittest.TestCase):
     def owner_sql(self, sql):
         return psql(f'SET search_path TO "{self.schema}", pg_temp;\n{sql}', PGUSER="kofra_migrate")
 
-    def run_tool(self, lines=None, env=None, records=None, with_records=True):
+    def run_tool(self, lines=None, env=None, records=None, with_records=True, refused=False):
         ledger, listing = self.tmp / "ledger.jsonl", self.tmp / "records.jsonl"
         ledger.write_text("\n".join(lines or self.world.ledger_lines()) + "\n")
         listing.write_text("\n".join(records or self.world.record_lines()) + "\n")
@@ -824,7 +825,15 @@ class Catalogue(unittest.TestCase):
         output = result.stdout + result.stderr
         leaked = {name for name in self.world.names if name in output}
         self.assertFalse(leaked or "zq" in output, "output names a synthetic identifier")
-        return result.returncode, json.loads(result.stdout) if result.stdout else None
+        if not refused:
+            self.assertTrue(result.stdout, f"pg_inventory gave no report: {result.stderr}")
+            return result.returncode, json.loads(result.stdout)
+        # Only the reader's own refusal counts, named by the program run or its parser: a stop
+        # before it judged nothing.
+        self.assertEqual(result.stdout, "")
+        own = rf"(?m)^({re.escape(Path(TOOL).stem)}|pg_inventory\.py): "
+        self.assertRegex(result.stderr, own, "not pg_inventory's own refusal")
+        return result.returncode, None
 
     def ids(self, bucket, key):
         """The bucket id and the current and other generation ids of a key, newest first."""
@@ -910,11 +919,11 @@ class Catalogue(unittest.TestCase):
         def uncovered(records):
             records[self.record_name(old_v1)]["extents"][0]["wrapped_file_key"] = b64(b"")
 
-        def unpublished(at):
+        def unpublished(at, source=beta_doc):
             def change(records):
-                extra = copy.deepcopy(records[self.record_name(beta_doc)])
+                extra = copy.deepcopy(records[self.record_name(source)])
                 extra["generation"]["id"] = gid = f"g_{at:013x}{'0' * 16}"
-                records[self.record_name(beta_doc).replace(beta_doc, gid)] = extra
+                records[self.record_name(source).replace(source, gid)] = extra
             return change
 
         def tombstone_lost(records):
@@ -987,6 +996,11 @@ class Catalogue(unittest.TestCase):
         code, report = self.run_tool(records=self.world.record_lines(edited(unpublished(T0 - 30 * DAY))))
         self.assertEqual((code, report["result"], report["settled"]),
                          (0, "confirmed", {"records_under_a_newer_version": {"count": 1, "bytes": 10}}))
+        # With versioning a replay lists it below the newer version: a refused PUT whose record stayed.
+        code, report = self.run_tool(records=self.world.record_lines(edited(unpublished(T0 - 30 * DAY, doc_v1))))
+        self.assertEqual((code, report["result"], report["findings"], report["settled"]),
+                         (2, "unknown", {"unknown": {"unpublished_record": {"count": 1, "bytes": 10,
+                                                                             "evidence": {"no_trace": 1}}}}, {}))
 
     def faults(self):
         """Each fault of the catalogue in the current load, with the findings it must produce."""
@@ -1004,9 +1018,11 @@ class Catalogue(unittest.TestCase):
                 {"wrong": {"missing_from_catalogue.version": {"count": 1, "bytes": 10},
                            "missing_from_catalogue.placement": {"count": 1, "bytes": 10},
                            "missing_from_catalogue.piece": {"count": 1, "bytes": 10}},
-                 # Its plan record stays, and no piece in the snapshot says what it is worth.
+                 # Its plan record stays, and no piece in the snapshot says what it is worth. Its
+                 # generation record stays too: a replay lists it again below the current version.
                  "unknown": {"plan_unconfirmed": {"count": 1, "bytes": 0, "bytes_unknown": 1,
-                                                  "evidence": {"no_plan": 1}}}}),
+                                                  "evidence": {"no_plan": 1}},
+                             "unpublished_record": {"count": 1, "bytes": 10, "evidence": {"no_trace": 1}}}}),
             "versions swapped, totals equal": (
                 f"UPDATE objects SET generation_id = {lit(doc_v1)} WHERE generation_id = {lit(doc_v2)};",
                 {"wrong": {"changed.version": {"count": 2, "expected_bytes": 20, "actual_bytes": 20,
@@ -1098,11 +1114,11 @@ class Catalogue(unittest.TestCase):
 
     def test_fails_closed_on_unreadable_catalogue_or_truncated_ledger(self):
         lines = self.world.ledger_lines()
-        self.assertEqual(self.run_tool(lines[:-1]), (1, None))
+        self.assertEqual(self.run_tool(lines[:-1], refused=True), (1, None))
         missing = self.tmp / "missing.env"
         missing.write_text((self.tmp / "kofra_ro.env").read_text().replace(self.schema, "inv_absent"))
         missing.chmod(0o600)
-        self.assertEqual(self.run_tool(env=missing), (1, None))
+        self.assertEqual(self.run_tool(env=missing, refused=True), (1, None))
 
     def test_without_complete_recovery_evidence_nothing_is_compared(self):
         """No listing, a cut listing, an old one or a head it cannot verify: unknown, never a match."""
@@ -1111,15 +1127,16 @@ class Catalogue(unittest.TestCase):
         head = json.loads(records[n])
         head["record"] = {**head["record"], "v": 2, "set": "s", "segments": []}
         del head["record"]["extents"]
-        self.assertEqual(self.run_tool(with_records=False), (2, None))
-        self.assertEqual(self.run_tool(records=records[:-1]), (1, None))
-        self.assertEqual(self.run_tool(records=records[:n] + records[n + 1:]), (1, None))
-        self.assertEqual(self.run_tool(records=self.world.record_lines(cutoff=T0)), (1, None))
-        self.assertEqual(self.run_tool(records=[*records[:n], json.dumps(head), *records[n + 1:]]), (1, None))
+        self.assertEqual(self.run_tool(with_records=False, refused=True), (2, None))
+        self.assertEqual(self.run_tool(records=records[:-1], refused=True), (1, None))
+        self.assertEqual(self.run_tool(records=records[:n] + records[n + 1:], refused=True), (1, None))
+        self.assertEqual(self.run_tool(records=self.world.record_lines(cutoff=T0), refused=True), (1, None))
+        self.assertEqual(self.run_tool(records=[*records[:n], json.dumps(head), *records[n + 1:]], refused=True),
+                         (1, None))
         # A listing of the first format counts no plans or revocations: it cannot vouch for them.
         old = json.loads(records[0])
         old["format"] = "velmora-recovery-listing/1"
-        self.assertEqual(self.run_tool(records=[json.dumps(old), *records[1:]]), (1, None))
+        self.assertEqual(self.run_tool(records=[json.dumps(old), *records[1:]], refused=True), (1, None))
 
 
 
