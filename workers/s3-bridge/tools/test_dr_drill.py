@@ -1031,6 +1031,8 @@ class LedgerLinkTest(unittest.TestCase):
             self.link(fail_at=3)
         verdict = self.verdict()
         self.assertEqual((verdict["result"], set(verdict["findings"])), ("unknown", {"unlinked"}))
+        self.assertIsNone(verdict["linked_versions"])
+        self.assertEqual(verdict["affected"], {"versions": None, "bytes": None})
         sent = self.link()
         self.assertEqual(sorted(p for batch in sent for p in batch), sorted(self.pieces[6:]))
         verdict = self.verdict()
@@ -1044,6 +1046,24 @@ class LedgerLinkTest(unittest.TestCase):
         # A second link run sends nothing and changes nothing.
         self.assertEqual(self.link(), [])
         self.assertEqual(self.verdict(), verdict)
+
+    def test_a_clean_last_pass_cannot_hide_missing_piece_evidence(self):
+        self.replay_to_end(held=[])
+        self.assertEqual(self.verdict(), {"result": "confirmed", "findings": {}, "pieces": 0,
+                                         "linked_versions": 0, "affected": {"versions": 0, "bytes": 0}})
+        self.replay_to_end()
+        full = self.verdict()
+        self.assertEqual((full["result"], full["pieces"]), ("confirmed", len(self.pieces)))
+        self.assertGreater(full["pieces"], 0)
+
+        path = self.work / "replay-evidence.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+        # Only the last pass survives. Its clean exit says nothing about earlier findings.
+        last = max(row["pass"] for row in rows if "since_ms" in row)
+        path.write_text("\n".join(json.dumps(row) for row in rows if row.get("pass") == last))
+        self.assertEqual(self.verdict(), {"result": "unknown", "findings": {"incomplete_evidence": 1},
+                                         "pieces": None, "linked_versions": None,
+                                         "affected": {"versions": None, "bytes": None}})
 
     def test_a_pending_record_is_neither_a_missing_version_nor_a_pass(self):
         self.replay_to_end(held=[*self.pieces, self.pending_piece])

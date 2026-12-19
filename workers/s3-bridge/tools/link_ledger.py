@@ -12,7 +12,9 @@ restored catalogue lost, so every answer is checked against the ledger.
 
 A replay passes only when the drill recorded it finished (`state.json`
 replay_exit 0) and the newest evidence pass ends with exit 0; anything
-else is `drill_unfinished` or `replay_unfinished`, unknown.
+else is `drill_unfinished` or `replay_unfinished`, unknown. A clean final
+pass does not establish that the earlier piece list survived. Check it
+against the drill's saved link counts. Unverified totals are JSON null.
 
 A generation record is written before its commit: a version the listing
 names but the ledger never confirmed is `pending`, neither a missing
@@ -139,6 +141,14 @@ def latest_pass(path, catalogue):
     return exit_code, answers
 
 
+def piece_total(summary):
+    """The drill counts each piece once across passes. Unlisted ids may repeat."""
+    if not summary or "linked" not in summary or "unresolved" not in summary:
+        return None
+    counts = [summary["linked"], *summary["unresolved"].values()]
+    return sum(counts) if all(type(n) is int and n >= 0 for n in counts) else None
+
+
 def compare(work, ledger, records):
     """Counts of each finding over the pieces the evidence holds."""
     state = dr_drill.State(work)
@@ -208,11 +218,19 @@ def compare(work, ledger, records):
                 found["pending"] += 1
     found.update(record_faults(ledger, records, {v[0] for piece, of in evidence.pieces.items()
                                                  if of == catalogue for v in want[piece]}))
+    # A clean last pass can survive the loss of the earlier pass that found the pieces.
+    counted = piece_total(state.data["facts"].get("replay_links")) == len(evidence.pieces) + evidence.unlisted
+    if not counted and not found["unlinked"]:
+        found["incomplete_evidence"] += 1
     findings = {k: n for k, n in sorted(found.items()) if n}
     result = ("wrong" if findings.keys() & WRONG else "damaged" if findings.keys() & DAMAGED
               else "unknown" if findings else "confirmed")
-    return {"result": result, "pieces": len(evidence.pieces), "linked_versions": linked, "findings": findings,
-            "affected": {"versions": len(affected), "bytes": sum(sizes[v] for v in affected)},
+    complete = counted and not findings.keys() & {"truncated", "drill_unfinished", "replay_unfinished"}
+    linked_all = complete and not findings.keys() & {"unlinked", "stale_mapping", "ambiguous", "malformed"}
+    return {"result": result, "pieces": len(evidence.pieces) if complete else None,
+            "linked_versions": linked if linked_all else None, "findings": findings,
+            "affected": {"versions": len(affected) if linked_all else None,
+                         "bytes": sum(sizes[v] for v in affected) if linked_all else None},
             **pg_inventory.collect_again(records)}
 
 

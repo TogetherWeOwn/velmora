@@ -727,6 +727,9 @@ def recovery(actual, records, revoked):
         if gid in versions:
             continue
         key, size = record["ident"][:3], record["summary"]["size"]
+        if gid != record["ident"][3]:
+            found["recovery_wrong_version"].append(size)
+            continue
         if record["unreadable"]:
             found["recovery_unreadable"].append(size)
             notes["recovery_unreadable"]["checks"].update(record["unreadable"])

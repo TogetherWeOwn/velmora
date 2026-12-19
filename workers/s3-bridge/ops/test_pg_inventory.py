@@ -919,10 +919,12 @@ class Catalogue(unittest.TestCase):
         def uncovered(records):
             records[self.record_name(old_v1)]["extents"][0]["wrapped_file_key"] = b64(b"")
 
-        def unpublished(at, source=beta_doc):
+        def unpublished(at, source=beta_doc, *, rename_only=False):
             def change(records):
                 extra = copy.deepcopy(records[self.record_name(source)])
-                extra["generation"]["id"] = gid = f"g_{at:013x}{'0' * 16}"
+                gid = f"g_{at:013x}{'0' * 16}"
+                if not rename_only:
+                    extra["generation"]["id"] = gid
                 records[self.record_name(source).replace(source, gid)] = extra
             return change
 
@@ -992,7 +994,13 @@ class Catalogue(unittest.TestCase):
                 self.assertEqual(report["findings"], expected)
                 self.assertEqual(report["inventory"]["generation_records"],
                                  {"expected": {"count": 11, "bytes": 78}, "actual": generation_records})
-        # A record under a newer version of its key can never commit: settled, not a finding.
+        # Only a matching retry can be settled under a newer unversioned write.
+        for source in (beta_doc, doc_v1):
+            with self.subTest("older retry names another generation", versioned=source == doc_v1):
+                records = edited(unpublished(T0 - 30 * DAY, source, rename_only=True))
+                code, report = self.run_tool(records=self.world.record_lines(records))
+                self.assertEqual((code, report["result"], report["findings"], report["settled"]),
+                                 (3, "wrong", {"wrong": {"recovery_wrong_version": {"count": 1, "bytes": 10}}}, {}))
         code, report = self.run_tool(records=self.world.record_lines(edited(unpublished(T0 - 30 * DAY))))
         self.assertEqual((code, report["result"], report["settled"]),
                          (0, "confirmed", {"records_under_a_newer_version": {"count": 1, "bytes": 10}}))

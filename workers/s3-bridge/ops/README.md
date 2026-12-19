@@ -3843,8 +3843,12 @@ record under a newer version of its key in a bucket without
 versioning, which can never commit, and pieces the bridge took out of
 their upload (`discarded_piece`, below).
 
-**Opened records are verified by content, never by name.** A
-generation record's bucket must be the snapshot's bucket of its version,
+**Opened records are verified by content, never by name.** The generation
+id in each record must match its path, even for an older retry with no
+catalogue row. A mismatch is `recovery_wrong_version`. A newer write
+cannot settle it.
+
+A generation record's bucket must be the snapshot's bucket of its version,
 whoever owns it: the same id, wrapped bucket key (compared by SHA-256,
 never shown), key version, `disposable` and creation time. The bridge
 sets them only when it creates the bucket. A difference is
@@ -4038,6 +4042,18 @@ drill stopped, failed or still runs, or the run has no `state.json`.
 `replay_unfinished`: the newest pass in `replay-evidence.jsonl` did not
 end with exit 0. Run the drill's replay to its end, then run
 `link_ledger.py` again.
+
+A clean last pass can follow one that found missing pieces. The tool
+checks the piece count across passes against `replay_links` in
+`state.json`. If the counts disagree or the summary is missing, the
+report stays unconfirmed (`incomplete_evidence` or `unlinked`). Check
+that the state and the full evidence file came from the same run.
+
+An incomplete piece list makes `pieces` and the link totals JSON `null`.
+If the list is complete but some links are missing, `pieces` still
+counts the list. The totals `linked_versions`, `affected.versions` and
+`affected.bytes` stay `null` until the links are known. A verified empty
+list reports zero.
 
 An input that cannot be read is refused, with exit 1 and the line
 `{"result": "refused", "reason": "an input cannot be read or decoded"}`:
