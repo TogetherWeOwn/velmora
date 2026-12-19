@@ -289,6 +289,45 @@ class ReplayTest(unittest.TestCase):
         code, counts, lists = self.run_replay([(200, held, 0)])
         self.assertEqual((code, lists["held_missing"]), (2, 2))
 
+    def test_zero_requires_a_complete_pass_for_this_catalogue(self):
+        unnumbered = {"since_ms": 0, "catalogue": "drill-current"}
+        start = {**unnumbered, "pass": 1}
+        null_start = {**unnumbered, "pass": None}
+        end = {"pass": 1, "exit": 0}
+        cases = {
+            "empty": ([start, end], True),
+            "exit alone": ([{"exit": 0}], False),
+            "another catalogue": ([{**start, "catalogue": "drill-other"}, end], False),
+            "interrupted": ([start, end, {**start, "pass": 2}], False),
+            "wrong finish": ([start, {**end, "pass": 2}], False),
+            "exit after a completed pass": ([start, end, {**end, "pass": 2}], False),
+            "invalid start": ([{**start, "since_ms": None}, end], False),
+            "boolean start": ([{**start, "pass": True}, end], False),
+            "pass zero": ([{**start, "pass": 0}, {**end, "pass": 0}], False),
+            "boolean finish": ([start, {**end, "pass": True}], False),
+            "missing start number": ([unnumbered, end], False),
+            "null start number": ([null_start, end], False),
+            "missing start number after success": ([start, end, unnumbered, {**end, "pass": 2}], False),
+            "null start number after success": ([start, end, null_start, {**end, "pass": 2}], False),
+            "missing finish number": ([start, {"exit": 0}], False),
+            "null finish number": ([start, {**end, "pass": None}], False),
+            "unnumbered pass": ([null_start, {"exit": 0}], False),
+            "resumed": ([start, {**start, "pass": 2}, {**end, "pass": 2}], True),
+        }
+        for case, (rows, complete) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as work:
+                dr_drill.State(work).fact(stamp="current", replay_exit=0, replay_links={"linked": 0, "unresolved": {}})
+                evidence = dr_drill.Evidence(work)
+                for row in rows:
+                    evidence.write(row)
+                ledger = dict(version=[], piece=[], placement=[])
+                verdict = link_ledger.compare(work, ledger, dict(generation={}, lacks=[]))
+                count = 0 if complete else None
+                self.assertEqual(verdict, {"result": "confirmed" if complete else "unknown",
+                                           "findings": {} if complete else {"replay_unfinished": 1},
+                                           "pieces": count, "linked_versions": count,
+                                           "affected": {"versions": count, "bytes": count}})
+
     def test_findings_outlive_a_stopped_pass_once_and_never_look_clean(self):
         old, new = "e-older", "e-newer"
         one = report(held_checked=3, held_missing_total=1, held_missing=[old], next=cursor(phase="held"))
@@ -1251,7 +1290,7 @@ class LedgerLinkTest(unittest.TestCase):
                                           lambda: (self.work / "state.json").write_text('["synthetic-private-value"]'), 1),
             "an evidence line is null": (self.ledger, self.records, lambda: add_line("null"), 1),
             "a pass starts without its number": (self.ledger, self.records, lambda: add_line(
-                '{"since_ms": 0, "catalogue": "synthetic-private-value"}'), 1),
+                '{"since_ms": 0, "catalogue": "synthetic-private-value"}'), 2),
         }
         lines = evidence.read_bytes()
 
@@ -1274,7 +1313,12 @@ class LedgerLinkTest(unittest.TestCase):
                         self.fail(f"{type(e).__name__} escaped instead of a refusal")
                 self.assertEqual(got, code)
                 report = json.loads(out.getvalue())
-                self.assertEqual(report["result"], "refused" if code else "confirmed")
+                if code == 2:
+                    self.assertEqual(report, {"result": "unknown", "pieces": None, "linked_versions": None,
+                                              "findings": {"replay_unfinished": 1, "unlinked": len(self.pieces)},
+                                              "affected": {"versions": None, "bytes": None}})
+                else:
+                    self.assertEqual(report["result"], "refused" if code else "confirmed")
                 self.assertNotIn(str(self.work), out.getvalue())
                 self.assertNotIn("synthetic-private-value", out.getvalue())
 

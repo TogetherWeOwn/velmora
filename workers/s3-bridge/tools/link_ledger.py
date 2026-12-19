@@ -11,10 +11,11 @@ which versions should. A clean link summary can still omit a version the
 restored catalogue lost, so every answer is checked against the ledger.
 
 A replay passes only when the drill recorded it finished (`state.json`
-replay_exit 0) and the newest evidence pass ends with exit 0; anything
-else is `drill_unfinished` or `replay_unfinished`, unknown. A clean final
-pass does not establish that the earlier piece list survived. Check it
-against the drill's saved link counts. Unverified totals are JSON null.
+replay_exit 0) and the latest pass starts for this catalogue and ends
+with exit 0 under the same pass number. Otherwise the result is unknown
+(`drill_unfinished` or `replay_unfinished`). A clean final pass does
+not establish that the earlier piece list survived. Check it against
+the drill's saved link counts. Unverified totals are JSON null.
 
 A generation record is written before its commit: a version the listing
 names but the ledger never confirmed is `pending`, neither a missing
@@ -124,8 +125,8 @@ def record_faults(ledger, records, linked):
 
 
 def latest_pass(path, catalogue):
-    """The newest pass's exit (None if cut off) and how many link answers each
-    piece got since it started, read as Evidence reads lines."""
+    """Return the latest pass's exit and link answer counts since its start.
+    Without a matching start and finish for this catalogue the exit is None."""
     exit_code, answers, run = None, Counter(), None
     for line in path.read_bytes().split(b"\n"):
         try:
@@ -133,9 +134,14 @@ def latest_pass(path, catalogue):
         except ValueError:
             continue
         if "since_ms" in entry:
-            exit_code, answers, run = None, Counter(), entry["pass"]
-        elif "exit" in entry and entry.get("pass") == run:
-            exit_code = entry["exit"]
+            exit_code, answers, run = None, Counter(), entry.get("pass")
+            if (catalogue is None or entry.get("catalogue") != catalogue or type(entry["since_ms"]) is not int
+                    or type(run) is not int or run < 1):
+                run = None
+        elif "exit" in entry:
+            number = entry.get("pass")
+            exit_code = entry["exit"] if type(number) is int and number == run else None
+            run = None
         if entry.get("catalogue") == catalogue and "since_ms" not in entry:
             answers.update([*entry.get("linked", {}), *entry.get("unresolved", {})])
     return exit_code, answers

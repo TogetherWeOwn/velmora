@@ -4039,9 +4039,13 @@ It prints one JSON line of counts and names nothing:
 A replay passes only when both of its own records say it ended clean.
 `drill_unfinished`: `state.json` does not hold `replay_exit` 0, so the
 drill stopped, failed or still runs, or the run has no `state.json`.
-`replay_unfinished`: the newest pass in `replay-evidence.jsonl` did not
-end with exit 0. Run the drill's replay to its end, then run
-`link_ledger.py` again.
+The latest pass in `replay-evidence.jsonl` must start for the catalogue
+in `state.json` and end with exit 0 under the same positive integer pass
+number. If either number is missing or `null`, an earlier success cannot
+confirm the latest pass. As with an exit alone or another catalogue's
+pass, the report shows `replay_unfinished` and `null` totals, even when
+the saved piece count is zero.
+If interrupted, finish the replay before running `link_ledger.py` again.
 
 A clean last pass can follow one that found missing pieces. The tool
 checks the piece count across passes against `replay_links` in
