@@ -17,6 +17,18 @@ from pathlib import Path
 FIXTURE = "velmora-release-stage"
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+# Commands get only the settings named here, never the rest of the job's environment.
+DEPLOY_SETTINGS = (
+    "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
+SMOKE_SETTINGS = ("PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+def only(names):
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def cloudflare(path, method="GET", missing_ok=False):
@@ -24,6 +36,8 @@ def cloudflare(path, method="GET", missing_ok=False):
     token = os.environ["CLOUDFLARE_API_TOKEN"]
     if not re.fullmatch(r"[0-9a-f]{32}", account):
         raise SystemExit("Invalid Cloudflare account ID")
+    if not re.fullmatch(r"[!-~]+", token):
+        raise SystemExit("Invalid Cloudflare API token")
     connection = http.client.HTTPSConnection("api.cloudflare.com", timeout=30)
     try:
         connection.request(method, f"/client/v4/accounts/{account}/{path}",
@@ -144,12 +158,14 @@ def main():
         output = Path(work) / "wrangler.ndjson"
         log = Path(work) / "wrangler.log"
         try:
-            subprocess.run([*collector_command, "deploy", collector], check=True, timeout=240)
+            subprocess.run([*collector_command, "deploy", collector],
+                           env=only(DEPLOY_SETTINGS), check=True, timeout=240)
             with log.open("wb") as stream:
                 subprocess.run(
                     ["./node_modules/.bin/wrangler", "deploy", "-c", str(config),
                      "--secrets-file", str(secret_file)],
-                    env={**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output)},
+                    env={**only(DEPLOY_SETTINGS), "WRANGLER_SEND_METRICS": "false",
+                         "WRANGLER_OUTPUT_FILE_PATH": str(output)},
                     stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=180,
                 )
             versions = [
@@ -158,9 +174,7 @@ def main():
             ]
             if len(versions) != 1 or not re.fullmatch(UUID, versions[0]):
                 raise SystemExit("Missing staging deployment version")
-            clean_env = {key: value for key, value in os.environ.items()
-                         if key not in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")}
-            subprocess.run(["bash", "smoke/unsigned-get.sh", host], env=clean_env, check=True)
+            subprocess.run(["bash", "smoke/unsigned-get.sh", host], env=only(SMOKE_SETTINGS), check=True)
             gc_dry_run_route(host, admin_token)
             print(f"Staging smoke passed for Worker version {versions[0]}")
         except subprocess.CalledProcessError as error:
@@ -174,7 +188,8 @@ def main():
             try:
                 cloudflare(f"workers/scripts/{name}", method="DELETE")
             finally:
-                subprocess.run([*collector_command, "delete", collector], check=True, timeout=120)
+                subprocess.run([*collector_command, "delete", collector],
+                               env=only(DEPLOY_SETTINGS), check=True, timeout=120)
 
 
 if __name__ == "__main__":
