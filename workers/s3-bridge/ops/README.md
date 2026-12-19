@@ -326,15 +326,28 @@ the tenant state, recording nothing.
 
 ### Restricting a managed S3 grant to a path
 
+Prefix writes default off. First verify the catalogue has no restricted
+keys if any serving or automatic rollback version predates prefix support.
+Check the wrapped format across all keys, including disabled ones. Stop
+on unknown formats or an incomplete inventory. Keep all writers that
+could create the new format fenced throughout that transition.
+
+Only set the Worker variable `MGMT_GRANT_PREFIXES = "on"` once every
+reader and rollback target understands the envelope and every writer
+preserves the limits. This includes retries and reconciliation. Turning
+it off blocks new prefix grants and grant changes on restricted keys.
+Existing reads, enforcement, renames and revocation continue to work.
+
 Use the private management entrypoint. In the grant list of
 `POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
 `{"bucket_id":"<id>","access":"rw","prefix":"team/reports/"}`.
-Omission grants the whole bucket. Use a relative slash-ended prefix of
-at most 1,024 UTF-8 bytes, without control characters, empty components,
-`.` or `..`. Send the full replacement list and current `if_seq` on a grant
-change. Dropping a prefix, moving sideways or granting a parent requires
-the confirmed token. Read the result back through the management plane.
-The admin grant interface shows only bucket permissions.
+Use a relative slash-ended prefix of at most 1,024 UTF-8 bytes, without
+control characters, empty components, `.` or `..`. Omission on a new
+grant gives the whole bucket. Send the full replacement list and current
+`if_seq` on a grant change. A retained restricted grant must include its
+prefix even with a confirmed token. An explicit parent or sibling prefix
+requires confirmation. Read back the management response and check signed
+access. The admin interface shows only bucket permissions.
 
 List objects or multipart uploads with exactly one `prefix` at or below
 the allowed path. Unfiltered inventory requires a separately authorized
@@ -344,11 +357,10 @@ still apply. Expiry and IP limits on individual grants remain unsupported.
 
 The prefix map is authenticated with the signing secret in a versioned
 envelope. A Worker that predates this format cannot serve the affected
-key, including its other grants. Fence clients and management writes
-before rolling back. Keep the catalogue intact and roll forward to
-restore service. Never strip limits to make a key work on old code.
-For a restore predating a narrowing, use the revocation procedure below
-before exposing the older catalogue, even for reads under maintenance.
+key, including its other grants. Never roll back to such a build with
+restricted records present. If compatibility is uncertain, fence affected
+clients and writers, drain work and roll forward with the catalogue intact.
+Check signed reads and sibling denials before reopening.
 
 ## Moving buckets and keys to a tenant
 
@@ -531,6 +543,12 @@ older Worker cannot enforce it on a direct replay call.
 
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
+   Before bringing back an older catalogue, identify every key narrowed
+   since the restore point from independent history covering all writers,
+   including direct management calls. Revoke those keys on the current
+   catalogue with `DELETE /_admin/keys/<id>` under maintenance and verify
+   their independent `SAFETY` records at `m/rk/<id>`. Maintenance serves
+   reads. Keep callers fenced if history or records are incomplete.
 2. Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
@@ -678,27 +696,12 @@ older Worker cannot enforce it on a direct replay call.
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
 
-   Key grant changes and renames made through the management plane
-   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
-   whatever brought the database back (D1 Time Travel, an export, or a
-   PostgreSQL point-in-time restore). They are catalogue rows only, with
-   no recovery record, so each key has its
-   grants and name as of the restore point, and a narrowing made after
-   it is wide again (a revoke is not lost: its `m/rk/` record removes the
-   key in step 4). Before this step, list every key update after the
-   restore point from `kofra-api`'s audit log. Then either:
-   - re-apply them right after this step, before anything else on the
-     management plane: send each key's latest grant list and name again,
-     with the key's current `seq` as `if_seq`. A narrowed key has its old
-     access from this step until its update is sent again; or
-   - for no such window, revoke each key narrowed after the restore point
-     right after step 1, before the database is brought back, with
-     `DELETE /_admin/keys/<id>` (served under maintenance), and have
-     `kofra-api` issue its holder a replacement. Reads are served under
-     maintenance, but its revocation record refuses the key from then on,
-     whatever the restored catalogue holds, and step 4 deletes the key.
-     Revoked any later, a narrowed key can read with its old grants from
-     the moment the Worker serves the restored catalogue until its revoke.
+   Grant edits and renames have no recovery record. Step 4 removes the
+   keys revoked in step 1. Keep external callers fenced while a prefix-aware
+   issuer restores the intended access with replacement keys. Reconcile
+   other changes from independent history using the current `seq` as
+   `if_seq`. Verify revoked IDs, grant readback, permitted bytes and denied
+   sibling access before resuming traffic.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:

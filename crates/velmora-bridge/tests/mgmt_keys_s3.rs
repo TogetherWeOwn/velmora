@@ -32,6 +32,18 @@ async fn mgmt(
     idem: &str,
     body: Option<Value>,
 ) -> Answer {
+    request(rig, method, path, token, idem, body, true).await
+}
+
+async fn request(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    token: &str,
+    idem: &str,
+    body: Option<Value>,
+    grant_prefix_writes: bool,
+) -> Answer {
     let config = MgmtConfig::from_vars(|name| match name {
         gate::SWITCH => Some("on".into()),
         STANDARD_HASHES => Some(digest(STD)),
@@ -62,6 +74,7 @@ async fn mgmt(
             catalog: &b.catalog,
             safety: &b.safety,
             maintenance: Maintenance::Off,
+            grant_prefix_writes,
             presign: None,
             meter: None,
         },
@@ -321,15 +334,10 @@ async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
         {"bucket_id": photos.id.as_str(), "access":"rw", "prefix":"2026/"},
         {"bucket_id": notes.id.as_str(), "access":"rw"}
     ]);
-    let made = mgmt(
-        &rig,
-        "POST",
-        &endpoint,
-        CONF,
-        "create",
-        Some(json!({"kind":"s3", "grants":grants})),
-    )
-    .await;
+    let create = || Some(json!({"kind":"s3", "grants":grants}));
+    let off = request(&rig, "POST", &endpoint, CONF, "create", create(), false).await;
+    assert_eq!(off.code, "grant_limits_not_served");
+    let made = mgmt(&rig, "POST", &endpoint, CONF, "create", create()).await;
     assert_eq!(made.status, 201);
     let made: Value = serde_json::from_slice(&made.body).unwrap();
     let id = made["id"].as_str().unwrap();
@@ -380,6 +388,12 @@ async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
     let key = format!("{endpoint}/{id}");
     let update = |seq, grants: &Value| Some(json!({"if_seq":seq, "grants":grants}));
     grants[0]["prefix"] = json!("2026/private/");
+    grants[1]["access"] = json!("ro");
+    let off = request(&rig, "PATCH", &key, STD, "limit", update(1, &grants), false).await;
+    assert_eq!(off.code, "grant_limits_not_served");
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
     let narrowed = mgmt(&rig, "PATCH", &key, STD, "limit", update(1, &grants)).await;
     assert_eq!(narrowed.status, 200);
     rig.send(pending).await.expect_error(403, "AccessDenied");
@@ -395,6 +409,17 @@ async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
     grants[0].as_object_mut().unwrap().remove("prefix");
     let refused = mgmt(&rig, "PATCH", &key, STD, "remove", update(2, &grants)).await;
     assert_eq!(refused.status, 403);
+    // A legacy client rebuilds the entire list to edit the other bucket.
+    grants[1]["access"] = json!("rw");
+    let legacy = mgmt(&rig, "PATCH", &key, CONF, "legacy", update(2, &grants)).await;
+    assert_eq!(legacy.code, "bad_request");
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect_error(403, "AccessDenied");
+    rig.put(&signer, OTHER_BUCKET, "peer/b", b"note")
+        .await
+        .expect_error(403, "AccessDenied");
+    grants[0]["prefix"] = json!("2026/");
     let widened = mgmt(&rig, "PATCH", &key, CONF, "approved", update(2, &grants)).await;
     assert_eq!(widened.status, 200);
     rig.send(presign(&signer, rig.now(), &object))

@@ -1,7 +1,6 @@
-//! **Not durable across a restore** (an M1 known limit): a narrowing or a
-//! rename is a catalogue change only. A catalogue restored to a point
-//! before it has the old grants and name again; the operator re-applies
-//! them from `kofra-api`'s audit log (`workers/s3-bridge/ops/README.md`).
+//! Changes to grants are catalogue-only. Before restoring an older copy,
+//! revoke keys narrowed since that snapshot and retain the independent
+//! revocation records (see the restore procedure in the ops guide).
 
 use velmora_mgmt_types::{
     idem::{fingerprint, key_hash},
@@ -196,9 +195,9 @@ pub(super) async fn serve<S: Sql, B: BlobStore, K: Kek>(
             };
             json(200, &key_answer(&key)?)
         }
-        Call::KeyCreate { .. } => create(catalog, admitted, t, now, kek, schedule_idem_sweep).await,
+        Call::KeyCreate { .. } => create(plane, admitted, t, now, kek, schedule_idem_sweep).await,
         Call::KeyUpdate { key, .. } => {
-            update(catalog, admitted, t, key, kek, schedule_idem_sweep).await
+            update(plane, admitted, t, key, kek, schedule_idem_sweep).await
         }
         Call::KeyRevoke { key, .. } => revoke(plane, t, key, now, kek).await,
         _ => Err(Code::InternalError),
@@ -278,14 +277,15 @@ fn with_secret(stored: &str, secret: &[u8]) -> Result<Vec<u8>, Code> {
     Ok(out)
 }
 
-async fn create<S: Sql, K: Kek>(
-    catalog: &SqlCatalog<S>,
+async fn create<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
     admitted: &Admitted,
     t: &str,
     now: UnixMs,
     kek: &K,
     schedule_idem_sweep: impl FnOnce(u32),
 ) -> Result<Answer, Code> {
+    let catalog = plane.catalog;
     let input: wire::KeyCreate = parse_request(&admitted.body)?;
     if input.grants.iter().any(|g| g.access == Access::Rw)
         && !allows(admitted.class, Scope::KeysWriteRw)
@@ -300,6 +300,9 @@ async fn create<S: Sql, K: Kek>(
     };
     let list = grant_list(&input.grants);
     let prefixes = limits(&input.grants);
+    if !plane.grant_prefix_writes && !prefixes.is_empty() {
+        return Err(Code::GrantLimitsNotServed);
+    }
     let grants = match create_checks(catalog, t, &list, &prefixes).await? {
         Ok(grants) => grants,
         Err(code) => {
@@ -412,14 +415,15 @@ fn narrows(new: &[(String, Perm)], prefixes: &GrantPrefixes, current: &[MgmtGran
     })
 }
 
-async fn update<S: Sql, K: Kek>(
-    catalog: &SqlCatalog<S>,
+async fn update<S: Sql, B: BlobStore, K: Kek>(
+    plane: &Plane<'_, SqlCatalog<S>, B>,
     admitted: &Admitted,
     t: &str,
     akid: &str,
     kek: &K,
     schedule_idem_sweep: impl FnOnce(u32),
 ) -> Result<Answer, Code> {
+    let catalog = plane.catalog;
     let input: wire::KeyUpdate = parse_request(&admitted.body)?;
     let current = live(catalog, t, akid).await?.ok_or(Code::KeyNotFound)?;
     let (scope, fp) = idem(admitted, t, &input.fingerprint_body())?;
@@ -459,6 +463,19 @@ async fn update<S: Sql, K: Kek>(
         .is_some_and(|l| !narrows(l, &prefixes, &current.grants));
     if widening && !allows(admitted.class, Scope::PrincipalsWrite) {
         return Err(Code::InsufficientScope);
+    }
+    if let Some(grants) = &input.grants {
+        if !plane.grant_prefix_writes && (!old.is_empty() || !prefixes.is_empty()) {
+            return Err(Code::GrantLimitsNotServed);
+        }
+        // Older clients omit every prefix when editing another bucket.
+        // Confirmation authorizes widening, but cannot resolve that omission.
+        if grants
+            .iter()
+            .any(|g| g.prefix.is_none() && old.contains_key(&g.bucket_id))
+        {
+            return Err(Code::BadRequest);
+        }
     }
     let grants = match &list {
         Some(l) => owned_grants(catalog, t, l, &prefixes)
