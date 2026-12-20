@@ -2811,6 +2811,9 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     let timer = FixedClock::new(T0);
     let clock = timer.clone();
     let timers = std::cell::Cell::new(0);
+    // A count makes its timers 1, 2, 4 ... in one go, before any is polled;
+    // those are never the real-time poll or backoff, whatever their length.
+    let step = Rc::new(std::cell::Cell::new(None));
     let mut budget =
         ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
             let clock = clock.clone();
@@ -2818,9 +2821,14 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                 Late::Every(late) => late,
                 Late::UpTo(most) => timers.replace(timers.get() + 1) % (most + 1),
             };
+            let counts = ms == 1 || step.get().is_some_and(|last| ms > last);
+            step.set(counts.then_some(ms));
+            let real = !counts && (ms == CHARGE_POLL_MS || cold_get_backoff(ms));
             let due = clock.now().plus_ms(i64::from(ms) + late);
+            let step = step.clone();
             Box::pin(async move {
-                if ms == CHARGE_POLL_MS || cold_get_backoff(ms) {
+                step.set(None);
+                if real {
                     return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
                 while clock.now() < due {
