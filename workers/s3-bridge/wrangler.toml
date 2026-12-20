@@ -139,6 +139,9 @@ INFLIGHT_BUDGET_BYTES = "50331648"   # 48 MiB per isolate: what requests may cha
 JOB_BUDGET_BYTES = "94371840"        # 90 MiB per isolate
 GC_MODE = "off"                      # off | disposable | full (see ops/README.md)
 HOT_CAP_BYTES = "107374182400"       # 100 GiB of evictable R2 bytes; pinned (unverified) bytes are never counted or evicted
+HOT_CAP_MAX_BYTES = "107374182400"   # 100 GiB: the highest proposal
+HOT_CAP_MIN_BYTES = "10737418240"    # 10 GiB: the lowest proposal
+HOT_CAP_MODE = "shadow"              # fixed | shadow | adaptive. shadow stores an hourly proposal; eviction keeps HOT_CAP_BYTES
 MAINTENANCE = "off"                  # off | restore
 # Sockets per post job, spread over the posting tier. A post job charges
 # its extent (16 MiB) plus 1.5 MiB per socket to the isolate's byte budget

@@ -592,6 +592,19 @@ fn missing_secret_fails_closed() {
             assert_eq!(load(&vars).unwrap().hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
             continue;
         }
+        if let "HOT_CAP_MODE" | "HOT_CAP_MIN_BYTES" | "HOT_CAP_MAX_BYTES" = name.as_str() {
+            let default = velmora_bridge::config::HotCtlConfig::default();
+            for _ in 0..2 {
+                let ctl = load(&vars).unwrap().hot_ctl;
+                match name.as_str() {
+                    "HOT_CAP_MODE" => assert_eq!(ctl.mode, default.mode),
+                    "HOT_CAP_MIN_BYTES" => assert_eq!(ctl.min_bytes, default.min_bytes),
+                    _ => assert_eq!(ctl.max_bytes, default.max_bytes),
+                }
+                vars.insert(name.clone(), "  ".into());
+            }
+            continue;
+        }
         if name == "POST_SOCKETS" {
             assert_eq!(load(&vars).unwrap().post_sockets, DEFAULT_POST_SOCKETS);
             vars.insert(name.clone(), "  ".into());
