@@ -234,21 +234,46 @@ const COUNT_WAIT_MS: u32 = 500;
 /// to this many.
 const COUNT_STEP_MS: u32 = 50;
 
-/// Waits at most `wait` ms of timers for `f` and says what that costs: the
-/// end of the step `f` answered in, or all of `wait`. That is never less
-/// than the timers ran, whatever the wall clock says, nor over 1 ms or
-/// twice as much.
-async fn wait_in_steps<F: Future>(sleep: &Sleeper, wait: u32, f: F) -> (Option<F::Output>, u32) {
+/// Waits at most `wait` ms for `f` and says what to charge. Every step's
+/// timer starts with `f`, so a late timer delays only itself. A reply costs
+/// the end of the step after the last timer that fired, or `wall_ms` if
+/// that is more; a timeout costs all of `wait`.
+async fn wait_in_steps<F: Future>(
+    sleep: &Sleeper,
+    wait: u32,
+    wall_ms: impl Fn() -> i64,
+    f: F,
+) -> (Option<F::Output>, u32) {
+    let ends: Vec<u32> = core::iter::successors(Some(wait.min(1)), |&end| {
+        (end < wait).then(|| (end + end.clamp(1, COUNT_STEP_MS)).min(wait))
+    })
+    .collect();
+    let mut timers: Vec<_> = ends.iter().map(|&end| Some(sleep(end))).collect();
     let mut f = core::pin::pin!(f);
-    let mut passed = 0;
-    while passed < wait {
-        let step = passed.clamp(1, COUNT_STEP_MS).min(wait - passed);
-        passed += step;
-        if let Either::Left((out, _)) = select(f.as_mut(), sleep(step)).await {
-            return (Some(out), passed);
+    let out = poll_fn(|cx| {
+        for timer in &mut timers {
+            if timer
+                .as_mut()
+                .is_some_and(|t| t.as_mut().poll(cx).is_ready())
+            {
+                *timer = None;
+            }
         }
-    }
-    (None, wait)
+        if timers.last().is_some_and(Option::is_none) {
+            return Poll::Ready(None);
+        }
+        f.as_mut().poll(cx).map(Some)
+    })
+    .await;
+    let Some(out) = out else {
+        return (None, wait);
+    };
+    let after = timers
+        .iter()
+        .rposition(Option::is_none)
+        .map_or(0, |i| i + 1);
+    let wall = u32::try_from(wall_ms()).unwrap_or(0);
+    (Some(out), ends[after].max(wall).min(wait))
 }
 
 /// Counts a cold read for the hot-tier controller; the read is served anyway.
@@ -272,8 +297,9 @@ async fn count_miss<C, B, N, J, K, T>(
     if sent {
         let began = bridge.clock.now();
         let count = bridge.catalog.hot_ghost(&extent.id, began);
+        let wall_ms = || bridge.clock.now().0.saturating_sub(began.0);
         let (counted, waited) = match bridge.budget.sleeper() {
-            Some(sleep) => wait_in_steps(sleep, wait, count).await,
+            Some(sleep) => wait_in_steps(sleep, wait, wall_ms, count).await,
             None => (count.now_or_never(), 0),
         };
         left.set(wait - waited);
