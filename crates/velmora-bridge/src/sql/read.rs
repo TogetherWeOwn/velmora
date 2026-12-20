@@ -186,7 +186,7 @@ fn present(cols: &[SqlValue], at: usize) -> bool {
     !matches!(cols.get(at), None | Some(SqlValue::Null))
 }
 
-fn read_extent(mut cols: Row) -> Result<ReadExtent> {
+pub(super) fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     let last_read_at = Cols::new(vec![cols.pop().ok_or_else(|| bad("stamp"))?]).opt_ms()?;
     let (row, copies) = placed_extent(cols)?;
     Ok(ReadExtent {

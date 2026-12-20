@@ -606,7 +606,7 @@ pub struct FailSql {
     pub fail_read_for: RefCell<Option<(&'static str, String)>>,
     pub stall_exec_matching: Cell<Option<&'static str>>,
     pub selected_exec: Tripwire,
-    pub slow_execs: RefCell<Option<SlowExecs>>,
+    pub hang_exec_matching: Cell<Option<&'static str>>,
     pub hanging_execs: Cell<u32>,
     pub stall_query_matching: Cell<Option<(&'static str, u32)>>,
     pub selected_query: Tripwire,
@@ -645,36 +645,7 @@ pub enum PublishFault {
 pub const OVERLOADED: &str =
     "D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.";
 
-/// Statements that contain `matching` wait on `clock`, counted in
-/// [`FailSql::hanging_execs`], for the next of `answers`. The last one
-/// answers every statement after it.
-pub struct SlowExecs {
-    pub matching: &'static str,
-    pub clock: FixedClock,
-    pub answers: Vec<SlowAnswer>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlowAnswer {
-    /// Writes nothing and never answers.
-    Never,
-    /// Writes as it is sent, then answers after `ms`, or never.
-    Writes(Option<i64>),
-    /// Answers with an error after `ms`, having written first if `wrote`.
-    Fails { ms: i64, wrote: bool },
-}
-
 impl FailSql {
-    fn slow_answer(&self, sql: &str) -> Option<(SlowAnswer, FixedClock)> {
-        let mut slow = self.slow_execs.borrow_mut();
-        let slow = slow.as_mut().filter(|slow| sql.contains(slow.matching))?;
-        let answer = match slow.answers.as_slice() {
-            [last] => *last,
-            _ => slow.answers.remove(0),
-        };
-        Some((answer, slow.clock.clone()))
-    }
-
     fn refused(&self, sql: &str) -> bool {
         let mut rule = self.fail_matching.borrow_mut();
         match rule.as_mut() {
@@ -797,31 +768,14 @@ impl Sql for FailSql {
         if self.fail_writes.get() || self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
         }
-        if let Some((answer, clock)) = self.slow_answer(sql) {
-            let (writes, reply) = match answer {
-                SlowAnswer::Never => (false, None),
-                SlowAnswer::Writes(ms) => (true, ms.map(|ms| (ms, true))),
-                SlowAnswer::Fails { ms, wrote } => (wrote, Some((ms, false))),
-            };
-            let wrote = if writes {
-                Some(self.inner.exec(sql, params).await?)
-            } else {
-                None
-            };
-            // The reply's clock starts once the write has landed.
+        if self
+            .hang_exec_matching
+            .get()
+            .is_some_and(|text| sql.contains(text))
+        {
             self.hanging_execs.set(self.hanging_execs.get() + 1);
             let _hanging = Reading(&self.hanging_execs);
-            let Some((ms, ok)) = reply else {
-                return std::future::pending().await;
-            };
-            let due = clock.now().plus_ms(ms);
-            while clock.now() < due {
-                tokio::task::yield_now().await;
-            }
-            return match wrote.filter(|_| ok) {
-                Some(rows) => Ok(rows),
-                None => Err(BridgeError::Sql("database down".into())),
-            };
+            return std::future::pending().await;
         }
         let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
         if self
@@ -845,6 +799,15 @@ impl Sql for FailSql {
         self.over_budget()?;
         if self.fail_writes.get() {
             return Err(BridgeError::Sql("database down".into()));
+        }
+        let hang = self.hang_exec_matching.get();
+        if stmts
+            .iter()
+            .any(|(sql, _)| hang.is_some_and(|text| sql.contains(text)))
+        {
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
+            return std::future::pending().await;
         }
         if self.fail_batches.get() > 0 {
             self.fail_batches.set(self.fail_batches.get() - 1);
@@ -1039,7 +1002,7 @@ fn rig_on<N: NntpConnector + 'static>(
         fail_read_for: RefCell::new(None),
         stall_exec_matching: Cell::new(None),
         selected_exec: Tripwire::default(),
-        slow_execs: RefCell::new(None),
+        hang_exec_matching: Cell::new(None),
         hanging_execs: Cell::new(0),
         stall_query_matching: Cell::new(None),
         selected_query: Tripwire::default(),

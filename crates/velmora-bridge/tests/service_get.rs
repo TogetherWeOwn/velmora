@@ -2840,43 +2840,11 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
 async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // A count's timers, made 1, 2, 4 ... in one go, and sleeps shorter
-        // than the budget poll take their time, and the wall keeps up with
-        // each as it ends: a count's timer ahead of the wall ends its counts.
-        let wall = Rc::new(std::cell::OnceCell::<testkit::FixedClock>::new());
-        let timed = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
+        let sleeper = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
             true => 20,
             false => ms.into(),
         });
-        let step = Rc::new(Cell::new(None));
-        let sleeper: Sleeper = {
-            let wall = Rc::clone(&wall);
-            Rc::new(move |ms| {
-                let counts = ms == 1 || step.get().is_some_and(|last| ms > last);
-                step.set(counts.then_some(ms));
-                let (wall, step) = (Rc::clone(&wall), Rc::clone(&step));
-                let (from, began) = (wall.get().map(Clock::now), std::time::Instant::now());
-                let slept = match counts || ms < CHARGE_POLL_MS {
-                    true => Box::pin(tokio::time::sleep(std::time::Duration::from_millis(
-                        ms.into(),
-                    ))),
-                    false => timed(ms),
-                };
-                Box::pin(async move {
-                    step.set(None);
-                    slept.await;
-                    let real = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    if let (Some(wall), Some(from)) = (wall.get(), from) {
-                        let behind = from.0.saturating_add(real.max(1)) - wall.now().0;
-                        if behind > 0 {
-                            wall.advance_ms(behind);
-                        }
-                    }
-                })
-            })
-        };
         let mut cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
-        assert!(wall.set(cold.rig.bridge.clock.clone()).is_ok());
         Rc::get_mut(&mut cold.rig.bridge).unwrap().cfg.hot_ctl.mode =
             velmora_bridge::config::HotCtlMode::Shadow;
         let hit_flushes = Rc::new(RefCell::new(Vec::new()));
@@ -2947,6 +2915,8 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             work.await;
         }
         let cat = &rig.bridge.catalog;
+        let counted = velmora_bridge::testkit::take_hot_counters();
+        cat.hot_counters_add(&counted).await.unwrap();
         assert_eq!(
             cat.hot_ctl_load(&[velmora_bridge::hotctl::HIT_KEY])
                 .await

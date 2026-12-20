@@ -147,7 +147,7 @@ use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
 };
-use crate::types::{R2Copies, Resend, UploadState};
+use crate::types::{Resend, UploadState};
 
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
@@ -639,19 +639,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         end: u64,
     ) -> Result<Vec<ExtentRow>> {
         let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed.into_iter().map(|(extent, _)| extent).collect())
+        Ok(placed.into_iter().map(|extent| extent.row).collect())
     }
     async fn extents_to_serve(
         &self,
         generation: &GenerationId,
         start: u64,
         end: u64,
-    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
-        let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed
-            .into_iter()
-            .map(|(extent, copies)| (extent, Some(copies)))
-            .collect())
+    ) -> Result<Vec<crate::ports::ReadExtent>> {
+        objects::extents_in(self, generation, start, end).await
     }
     async fn commit_generation(
         &self,
@@ -1617,16 +1613,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn hot_shape(&self) -> Result<crate::types::HotShape> {
         hotctl::shape(self).await
     }
-    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
-        hotctl::ghost(self, extent, now).await
-    }
-    async fn hot_counters_add(
-        &self,
-        hit_bytes: u64,
-        uncounted_miss_bytes: u64,
-        unsure_miss_bytes: u64,
-    ) -> Result<()> {
-        hotctl::add(self, hit_bytes, uncounted_miss_bytes, unsure_miss_bytes).await
+    async fn hot_counters_add(&self, counters: &crate::hotctl::Counters) -> Result<()> {
+        hotctl::add(self, counters).await
     }
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>> {
         hotctl::load(self, keys).await
@@ -1851,7 +1839,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 412, "background inventory entry count");
+        assert_eq!(statements.len(), 411, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }

@@ -763,7 +763,7 @@ pub async fn pinned_read_by_parts<C: Catalog + ?Sized>(
         return Ok(None);
     };
     let extents = c.extents_to_serve(&generation.id, start, end).await?;
-    Ok(Some((bucket, generation, unstamped(extents))))
+    Ok(Some((bucket, generation, extents)))
 }
 
 async fn live_read_by_parts<C: Catalog + ?Sized>(
@@ -785,7 +785,6 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
         Some((start, end)) => c
             .extents_to_serve(&generation.id, start, end)
             .await
-            .map(unstamped)
             .unwrap_or_default(),
         None => Vec::new(),
     };
@@ -795,17 +794,6 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
         status: head.status,
         extents,
     })
-}
-
-fn unstamped(extents: Vec<(ExtentRow, Option<R2Copies>)>) -> Vec<ReadExtent> {
-    extents
-        .into_iter()
-        .map(|(row, copies)| ReadExtent {
-            row,
-            copies,
-            last_read_at: None,
-        })
-        .collect()
 }
 
 pub trait Catalog {
@@ -1264,9 +1252,16 @@ pub trait Catalog {
         generation: &GenerationId,
         start: u64,
         end: u64,
-    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+    ) -> Result<Vec<ReadExtent>> {
         let placed = self.extents_in(generation, start, end).await?;
-        Ok(placed.into_iter().map(|extent| (extent, None)).collect())
+        Ok(placed
+            .into_iter()
+            .map(|row| ReadExtent {
+                row,
+                copies: None,
+                last_read_at: None,
+            })
+            .collect())
     }
     /// Single PUT; one batch (DESIGN §A.3 step 6). `Lost` = the key's
     /// live generation carries a newer id or its floor a higher one; nothing
@@ -2183,17 +2178,9 @@ pub trait Catalog {
     /// cache fills. One index scan over the evictable extents.
     async fn evictable_bytes(&self) -> Result<u64>;
     async fn hot_shape(&self) -> Result<crate::types::HotShape>;
-    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
-    /// Adds R2 hits, cold reads that [`Catalog::hot_ghost`] skipped, and
-    /// cold reads whose ghost write may or may not have landed. Neither
-    /// kind has a known age: both lower the hit ratio as first reads and
-    /// never grow the cache, and the unsure ones stay out of the buckets.
-    async fn hot_counters_add(
-        &self,
-        hit_bytes: u64,
-        uncounted_miss_bytes: u64,
-        unsure_miss_bytes: u64,
-    ) -> Result<()>;
+    /// Adds R2 hits and cold reads, each read in the bucket of the age of
+    /// the read before it, in one batch.
+    async fn hot_counters_add(&self, counters: &crate::hotctl::Counters) -> Result<()>;
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>>;
     async fn hot_ctl_store(
         &self,

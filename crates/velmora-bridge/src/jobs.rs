@@ -72,12 +72,11 @@ const HOT_REPORT_KEYS: [&str; 11] = [
     "hot_ctl_reads",
     "hot_ctl_saving",
 ];
-const HOT_STATE_KEYS: [&str; 5] = [
+const HOT_STATE_KEYS: [&str; 4] = [
     "hot_ctl_grow_at",
     "hot_ctl_shrink_at",
     "hot_ctl_sample_at",
     "hot_ctl_has_rates",
-    "hot_ctl_unsure_at",
 ];
 const HOT_SNAPSHOT_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_snap_hit",
@@ -93,7 +92,6 @@ const HOT_SNAPSHOT_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_snap_30d",
     "hot_ctl_snap_older",
     "hot_ctl_snap_first",
-    "hot_ctl_snap_unsure",
 ];
 const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_hit",
@@ -109,7 +107,6 @@ const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_30d",
     "hot_ctl_rate_older",
     "hot_ctl_rate_first",
-    "hot_ctl_rate_unsure",
 ];
 // Append new labels; indexes are persisted in meta.
 const HOT_REASONS: [Reason; 12] = [
@@ -153,17 +150,10 @@ fn hot_decimal(rows: &HotRows, key: &str) -> Option<f64> {
         .map(|value| value as f64 / HOT_SCALE)
 }
 
-/// Keys that state stored before the unsure counter lacks; absent, they
-/// are zero. Any other key absent, or any key negative, is a fault.
-const HOT_UNSURE_KEYS: [&str; 2] = [
-    HOT_SNAPSHOT_KEYS[1 + hotctl::UNSURE],
-    HOT_RATE_KEYS[1 + hotctl::UNSURE],
-];
-
 fn hot_counters(rows: &HotRows, hit: &str, misses: &[&str], new: bool) -> Option<Counters> {
     let count = |key| match rows.get(key) {
         Some(&value) => u64::try_from(value).ok(),
-        None => (new || HOT_UNSURE_KEYS.contains(&key)).then_some(0),
+        None => new.then_some(0),
     };
     let mut counters = Counters {
         hit: count(hit)?,
@@ -232,7 +222,6 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
         ),
     ];
     if let Some(sample) = decision.next.sample {
-        rows.push(("hot_ctl_unsure_at", sample.observed_at.0));
         rows.extend(
             HOT_SNAPSHOT_KEYS
                 .into_iter()
@@ -1256,12 +1245,7 @@ where
             last_shrink_at: last_step("hot_ctl_shrink_at"),
             sample: None,
         };
-        // A controller from before the unsure counter rewrote the sample and
-        // left the unsure fields of an earlier one: take a new baseline.
-        let sample_at = hot_time(&rows, "hot_ctl_sample_at").filter(|at| {
-            rows.get("hot_ctl_unsure_at")
-                .is_none_or(|&unsure| unsure == at.0)
-        });
+        let sample_at = hot_time(&rows, "hot_ctl_sample_at");
         if let Some(observed_at) = sample_at {
             state.sample = hot_sample(&rows, observed_at);
         }

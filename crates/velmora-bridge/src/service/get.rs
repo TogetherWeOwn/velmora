@@ -30,6 +30,7 @@ use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
     FillStore, FillWrite, COLD_WAIT_MS,
 };
+use crate::hotctl::Counters;
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation, ServeTier};
@@ -46,33 +47,37 @@ const HIT_FLUSH_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Default)]
 struct HitAccumulator {
-    bytes: u64,
-    uncounted_misses: u64,
-    unsure_misses: u64,
+    counters: Counters,
     last_flush: Option<UnixMs>,
 }
 
 impl HitAccumulator {
-    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<(u64, u64, u64)> {
-        self.bytes = self.bytes.saturating_add(bytes);
+    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<Counters> {
+        self.counters.hit = self.counters.hit.saturating_add(bytes);
         let not_due = self
             .last_flush
             .is_some_and(|at| now.0.saturating_sub(at.0) < HIT_FLUSH_MS);
-        let empty = self.bytes == 0 && self.uncounted_misses == 0 && self.unsure_misses == 0;
-        if empty || (self.bytes < HIT_FLUSH_BYTES && not_due) {
+        if self.counters == Counters::NONE || (self.counters.hit < HIT_FLUSH_BYTES && not_due) {
             return None;
         }
         self.last_flush = Some(now);
-        Some((
-            std::mem::take(&mut self.bytes),
-            std::mem::take(&mut self.uncounted_misses),
-            std::mem::take(&mut self.unsure_misses),
-        ))
+        Some(std::mem::take(&mut self.counters))
     }
 }
 
 thread_local! {
-    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, uncounted_misses: 0, unsure_misses: 0, last_flush: None }) };
+    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { counters: Counters::NONE, last_flush: None }) };
+}
+
+/// Takes what this isolate counted and has not sent, as a flush would.
+#[cfg(feature = "testkit")]
+pub(crate) fn take_hot_counters() -> Counters {
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        let counters = std::mem::take(&mut pending.counters);
+        slot.set(pending);
+        counters
+    })
 }
 
 pub(super) fn record_hit<C, B, N, J, K, T>(
@@ -96,15 +101,12 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
         slot.set(pending);
         flush
     });
-    if let Some((hits, uncounted_misses, unsure_misses)) = flush {
+    if let Some(counters) = flush {
         let bridge = Rc::clone(bridge);
         // A transport error may have committed. Never retry an add.
         spawner(
             async move {
-                let _ = bridge
-                    .catalog
-                    .hot_counters_add(hits, uncounted_misses, unsure_misses)
-                    .await;
+                let _ = bridge.catalog.hot_counters_add(&counters).await;
             }
             .boxed_local(),
         );
@@ -225,138 +227,15 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
     }
 }
 
-/// How long the cold reads of one body wait for their misses to be
-/// counted, in all. The count goes before the read's own stamp, which
-/// would hide the age of the reuse.
-const COUNT_WAIT_MS: u32 = 500;
-
-/// A count waits for its reply in timer steps that double from 1 ms up
-/// to this many.
-const COUNT_STEP_MS: u32 = 50;
-
-/// What is left of [`COUNT_WAIT_MS`] for one body. Its counts take turns.
-struct CountWait {
-    left: u32,
-    /// The first timer of a count that answered before any of its timers
-    /// fired, and when that count began: once it fires, the wall clock
-    /// must have moved.
-    probe: Option<(UnixMs, LocalBoxFuture<'static, ()>)>,
-}
-
-impl CountWait {
-    fn new() -> Rc<futures_util::lock::Mutex<Self>> {
-        Rc::new(futures_util::lock::Mutex::new(Self {
-            left: COUNT_WAIT_MS,
-            probe: None,
-        }))
-    }
-
-    /// A wall clock that hid time a timer proved cannot charge the next
-    /// count, so the body counts no more. The wall is read once it fired.
-    fn check(&mut self, now: impl Fn() -> UnixMs) {
-        if let Some((began, timer)) = &mut self.probe {
-            if timer.now_or_never().is_some() {
-                if now().0 - began.0 < 1 {
-                    self.left = 0;
-                }
-                self.probe = None;
-            }
-        }
-    }
-}
-
-/// Waits at most `wait` ms for `f` and says what to charge. Every step starts
-/// with `f`: a pending step bounds the wait but for its own lateness, and a
-/// fired one proves its end passed, so a wall showing less costs all of
-/// `wait`. A reply costs the next step's end, or the wall and 1 ms if more.
-async fn wait_in_steps<F: Future>(
-    sleep: &Sleeper,
-    wait: u32,
-    wall_ms: impl Fn() -> i64,
-    f: F,
-) -> (Option<F::Output>, u32, Option<LocalBoxFuture<'static, ()>>) {
-    let ends: Vec<u32> = core::iter::successors(Some(wait.min(1)), |&end| {
-        (end < wait).then(|| (end + end.clamp(1, COUNT_STEP_MS)).min(wait))
-    })
-    .collect();
-    let mut timers: Vec<_> = ends.iter().map(|&end| Some(sleep(end))).collect();
-    let mut f = core::pin::pin!(f);
-    let out = poll_fn(|cx| {
-        for timer in &mut timers {
-            if timer
-                .as_mut()
-                .is_some_and(|t| t.as_mut().poll(cx).is_ready())
-            {
-                *timer = None;
-            }
-        }
-        if timers.last().is_some_and(Option::is_none) {
-            return Poll::Ready(None);
-        }
-        f.as_mut().poll(cx).map(Some)
-    })
-    .await;
-    let Some(out) = out else {
-        return (None, wait, None);
-    };
-    let wall = u32::try_from(wall_ms()).unwrap_or(0);
-    match timers.iter().rposition(Option::is_none) {
-        Some(fired) if wall < ends[fired] => (Some(out), wait, None),
-        Some(fired) => (Some(out), ends[fired + 1].max(wall + 1).min(wait), None),
-        None => (Some(out), ends[0].max(wall + 1).min(wait), timers[0].take()),
-    }
-}
-
-/// Counts a cold read for the hot-tier controller; the read is served anyway.
-/// It may wait all the body has left and gives back the rest. A miss
-/// skipped goes out with the next hits as a first read, and one that may
-/// have written as unsure: the hit ratio neither rises nor counts it twice.
-async fn count_miss<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    extent: &ExtentRow,
-    counts: &futures_util::lock::Mutex<CountWait>,
-) where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
-    let mut turn = counts.lock().await;
-    turn.check(|| bridge.clock.now());
-    let wait = core::mem::take(&mut turn.left);
-    let sent = wait > 0;
-    if sent {
-        let began = bridge.clock.now();
-        let count = bridge.catalog.hot_ghost(&extent.id, began);
-        let wall_ms = || bridge.clock.now().0.saturating_sub(began.0);
-        let (counted, waited, probe) = match bridge.budget.sleeper() {
-            Some(sleep) => wait_in_steps(sleep, wait, wall_ms, count).await,
-            None => (count.now_or_never(), 0, None),
-        };
-        turn.left = wait - waited;
-        if turn.probe.is_none() {
-            turn.probe = probe.map(|timer| (began, timer));
-        }
-        turn.check(|| bridge.clock.now());
-        drop(turn);
-        if let Some(Ok(())) = counted {
-            return;
-        }
-        download::unsure_miss();
-    } else {
-        drop(turn);
-        download::uncounted_miss();
-    }
+/// Counts a cold read for the hot-tier controller by how long ago its
+/// extent was read before, as the lookup found it, and sends it with the
+/// next hits. The read never waits for it, and its own stamp cannot hide
+/// that age.
+fn count_miss(now: UnixMs, piece: &Piece) {
     HOT_HITS.with(|slot| {
         let mut pending = slot.get();
-        let to = if sent {
-            &mut pending.unsure_misses
-        } else {
-            &mut pending.uncounted_misses
-        };
-        *to = to.saturating_add(extent.cipher_size);
+        let bytes = piece.extent.cipher_size;
+        pending.counters.add_miss(bytes, now, piece.read_at);
         slot.set(pending);
     });
 }
@@ -364,6 +243,8 @@ async fn count_miss<C, B, N, J, K, T>(
 struct Piece {
     extent: ExtentRow,
     copies: Option<R2Copies>,
+    /// When the extent was read before this read, as the lookup found it.
+    read_at: Option<UnixMs>,
     off: u64,
     len: u64,
 }
@@ -488,12 +369,21 @@ pub(super) async fn head_object<
 /// unless they tile the range exactly, the first beginning at or before
 /// `start` and each next one where the last ended: a gap would otherwise
 /// be served as a short or shifted body.
-fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> Option<Vec<Piece>> {
+fn pieces(extents: Vec<ReadExtent>, start: u64, len: u64) -> Option<Vec<Piece>> {
     let end = start.checked_add(len)?;
     let mut out = Vec::new();
-    let mut expect = extents.first()?.0.plain_offset.filter(|&at| at <= start)?;
+    let mut expect = extents
+        .first()?
+        .row
+        .plain_offset
+        .filter(|&at| at <= start)?;
     let mut covered = 0u64;
-    for (extent, copies) in extents {
+    for ReadExtent {
+        row: extent,
+        copies,
+        last_read_at: read_at,
+    } in extents
+    {
         if extent.plain_offset != Some(expect) {
             return None;
         }
@@ -507,6 +397,7 @@ fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> 
                 len: to - from,
                 extent,
                 copies,
+                read_at,
             });
         }
         expect = ext_end;
@@ -777,7 +668,7 @@ fn covers(extents: &[ReadExtent], start: u64, end: u64) -> bool {
     begins && reaches
 }
 
-fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copies>)> {
+fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<ReadExtent> {
     STAMPED.with(|memo| {
         let mut memo = memo.borrow_mut();
         for extent in &extents {
@@ -797,9 +688,6 @@ fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copi
         }
     });
     extents
-        .into_iter()
-        .map(|extent| (extent.row, extent.copies))
-        .collect()
 }
 
 async fn resolve<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
@@ -1563,7 +1451,14 @@ where
     K: Kek,
     T: Clock,
 {
-    let extents = extents.into_iter().map(|extent| (extent, None)).collect();
+    let extents = extents
+        .into_iter()
+        .map(|row| ReadExtent {
+            row,
+            copies: None,
+            last_read_at: None,
+        })
+        .collect();
     let todo = pieces(extents, start, len).ok_or_else(internal)?;
     // A cold extent comes back whole and needs twice its size while it
     // does, and more if articles of it are lost and rebuilt from its
@@ -1788,7 +1683,6 @@ where
     room: Rc<ByteBudget>,
     mid: bool,
     measure: bool,
-    count_wait: Rc<futures_util::lock::Mutex<CountWait>>,
     no_cold_fill: bool,
     fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
@@ -1840,7 +1734,6 @@ where
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
             measure: false,
-            count_wait: CountWait::new(),
             no_cold_fill: false,
             fill_always: false,
             tier: None,
@@ -2139,8 +2032,7 @@ where
             retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
         };
         if self.measure {
-            let counts = Rc::clone(&self.count_wait);
-            self.wait(count_miss(bridge, extent, &counts)).await;
+            count_miss(bridge.clock.now(), piece);
         }
         let stamp = bounded(
             bridge.budget.sleeper(),
@@ -2331,7 +2223,7 @@ where
                         .try_charge((cipher.len() as u64).saturating_mul(2))
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
-                    let count = self.measure.then(|| Rc::clone(&self.count_wait));
+                    let measure = self.measure;
                     let wrote = Rc::clone(
                         self.writes
                             .borrow_mut()
@@ -2378,9 +2270,8 @@ where
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };
                     let fill = async move {
-                        // Before the deadline of the fill begins.
-                        if let Some(counts) = count {
-                            count_miss(bridge, extent, &counts).await;
+                        if measure {
+                            count_miss(bridge.clock.now(), piece);
                         }
                         // A write with a lost result may still land. Do not
                         // repeat it automatically, or serve from its input.
@@ -2465,18 +2356,25 @@ mod tests {
     #[test]
     fn busy_hit_accumulator_flushes_at_one_gib_without_waiting_fifteen_minutes() {
         const GIB: u64 = 1 << 30;
+        let hits = |hit| {
+            Some(Counters {
+                hit,
+                ..Counters::NONE
+            })
+        };
         let mut pending = HitAccumulator::default();
-        assert_eq!(pending.record(1, UnixMs(0)), Some((1, 0, 0)));
+        assert_eq!(pending.record(1, UnixMs(0)), hits(1));
         assert_eq!(pending.record(GIB - 1, UnixMs(1)), None);
-        assert_eq!(pending.record(1, UnixMs(2)), Some((GIB, 0, 0)));
+        assert_eq!(pending.record(1, UnixMs(2)), hits(GIB));
         assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 2)), None);
-        pending.uncounted_misses = 7;
-        pending.unsure_misses = 3;
+        pending.counters.add_miss(7, UnixMs(0), None);
         assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 1)), None);
+        let mut misses = Counters::NONE;
+        misses.add_miss(7, UnixMs(0), None);
         assert_eq!(
             pending.record(0, UnixMs(HIT_FLUSH_MS + 2)),
-            Some((0, 7, 3)),
-            "a lost miss count goes out without a hit"
+            Some(misses),
+            "misses go out without a hit"
         );
     }
 
