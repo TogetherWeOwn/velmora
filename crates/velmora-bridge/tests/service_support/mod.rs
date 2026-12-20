@@ -645,7 +645,7 @@ pub enum PublishFault {
 pub const OVERLOADED: &str =
     "D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.";
 
-/// Statements that contain `matching` wait, counted in
+/// Statements that contain `matching` wait on `clock`, counted in
 /// [`FailSql::hanging_execs`], for the next of `answers`. The last one
 /// answers every statement after it.
 pub struct SlowExecs {
@@ -656,12 +656,12 @@ pub struct SlowExecs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlowAnswer {
+    /// Writes nothing and never answers.
     Never,
-    /// After `ms` of the clock, with an error if `fails`.
-    After {
-        ms: i64,
-        fails: bool,
-    },
+    /// Writes as it is sent, then answers after `ms`, or never.
+    Writes(Option<i64>),
+    /// Answers with an error after `ms`, having written first if `wrote`.
+    Fails { ms: i64, wrote: bool },
 }
 
 impl FailSql {
@@ -799,18 +799,28 @@ impl Sql for FailSql {
         }
         if let Some((answer, clock)) = self.slow_answer(sql) {
             self.hanging_execs.set(self.hanging_execs.get() + 1);
-            let hanging = Reading(&self.hanging_execs);
-            let SlowAnswer::After { ms, fails } = answer else {
+            let _hanging = Reading(&self.hanging_execs);
+            let (writes, reply) = match answer {
+                SlowAnswer::Never => (false, None),
+                SlowAnswer::Writes(ms) => (true, ms.map(|ms| (ms, true))),
+                SlowAnswer::Fails { ms, wrote } => (wrote, Some((ms, false))),
+            };
+            let wrote = if writes {
+                Some(self.inner.exec(sql, params).await?)
+            } else {
+                None
+            };
+            let Some((ms, ok)) = reply else {
                 return std::future::pending().await;
             };
             let due = clock.now().plus_ms(ms);
             while clock.now() < due {
                 tokio::task::yield_now().await;
             }
-            drop(hanging);
-            if fails {
-                return Err(BridgeError::Sql("database down".into()));
-            }
+            return match wrote.filter(|_| ok) {
+                Some(rows) => Ok(rows),
+                None => Err(BridgeError::Sql("database down".into())),
+            };
         }
         let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
         if self

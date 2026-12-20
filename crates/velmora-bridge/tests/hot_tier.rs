@@ -2661,12 +2661,37 @@ enum MissCount {
     Fails,
     FailsFromThird,
     Hangs,
-    /// Each count answers after 450 ms.
+    /// Each count writes as it is sent and answers after 450 ms.
     Slow,
+    /// Each count fails after 450 ms without writing.
     SlowFails,
     /// Fast, after 350 ms, fast, then never. The 150 ms left is not a
     /// backoff to the sleeper of [`cold_get`].
     Mixed,
+    /// Each count writes and then fails at once.
+    FailsAfterWrite,
+}
+
+impl MissCount {
+    /// Extents (counted, skipped, unsure) of `reads` cold reads in one
+    /// body: a count that failed or ran out of time may still have
+    /// written, and a skipped one was never sent.
+    fn expected(self, reads: usize) -> (usize, usize, usize) {
+        match (self, reads) {
+            (_, 0) => (0, 0, 0),
+            (Self::Works, n) => (n, 0, 0),
+            (Self::Fails, n) => (0, 0, n),
+            (Self::FailsAfterWrite, n) => (n, 0, n),
+            (Self::FailsFromThird, n) => (n.min(2), 0, n.saturating_sub(2)),
+            (Self::Hangs, n) => (0, n - 1, 1),
+            (Self::Slow, 1) => (1, 0, 0),
+            (Self::Slow, n) => (2, n - 2, 1),
+            (Self::SlowFails, 1) => (0, 0, 1),
+            (Self::SlowFails, n) => (0, n - 2, 2),
+            (Self::Mixed, n) if n < 4 => (n, 0, 0),
+            (Self::Mixed, n) => (3, n - 4, 1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2676,6 +2701,8 @@ struct ColdAsk {
     range: Option<(usize, usize)>,
     lost_extent: Option<usize>,
     slow_put: bool,
+    /// Moves the wall clock by `.1` ms once counts have waited `.0` ms.
+    skew: Option<(i64, i64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2691,32 +2718,52 @@ struct ColdGot {
 
 struct ColdRun {
     got: ColdGot,
+    /// Bytes in the miss buckets that the ghost writes fill.
     counted: u64,
     /// The bytes of the cold reads that the `get.r2.v1` points report as
-    /// not counted. Every extent has the same size.
+    /// skipped (double 19) and unsure (double 20). Every extent has the
+    /// same size.
     lost: u64,
+    unsure: u64,
+    reads: usize,
     read: u64,
+    extent: u64,
     sql_trips: u32,
+    /// What the counts waited by the timers, not by the wall clock.
     waited_ms: i64,
+    hot: Hot,
+}
+
+impl ColdRun {
+    fn extents(&self) -> (usize, usize, usize) {
+        let n = |bytes: u64| (bytes / self.extent) as usize;
+        (n(self.counted), n(self.lost), n(self.unsure))
+    }
 }
 
 /// One GET of a released object of four extents that R2 does not hold.
-/// The fixture clock moves only while a miss count hangs, and for 11.6 of
-/// the 12 s a fill may take while a slow PUT is held.
+/// Time moves only while a miss count waits, and for 11.6 of the 12 s a
+/// fill may take while a slow PUT is held. The timers and the replies of
+/// the catalogue follow their own clock; the wall clock of the bridge
+/// keeps step with it unless `ask.skew` moves it.
 async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
     use config::{ColdFill, COLD_FILL_REREAD_MS};
     use velmora_bridge::ingress::{ByteBudget, CHARGE_POLL_MS};
     use velmora_bridge::metrics::{download, Point};
+    use velmora_bridge::testkit::FixedClock;
     thread_local! {
-        static LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LOST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     }
     fn lost(point: &Point) {
         if point.index == "get.r2.v1" {
-            LOST.set(LOST.get() + point.doubles[18] as u64);
+            let (skipped, unsure) = LOST.get();
+            let double = |i| point.doubles.get(i).map_or(0, |&n| n as u64);
+            LOST.set((skipped + double(18), unsure + double(19)));
         }
     }
     let mut hot = hot_with(|cfg| {
         cfg.hot_ctl.mode = mode;
+        cfg.hot_ctl.min_reads = 0;
         cfg.max_extent_bytes = LEN as u64 / 4;
         cfg.slice_bytes = cfg.max_extent_bytes;
         if !ask.fills {
@@ -2725,7 +2772,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     })
     .await;
     let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
-    let clock = bridge.clock.clone();
+    let timer = FixedClock::new(T0);
+    let clock = timer.clone();
     let mut budget =
         ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
             let clock = clock.clone();
@@ -2770,22 +2818,29 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         MissCount::Works => {}
         MissCount::Fails => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0)),
         MissCount::FailsFromThird => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 2)),
-        MissCount::Hangs | MissCount::Slow | MissCount::SlowFails | MissCount::Mixed => {
-            let after = |ms, fails| SlowAnswer::After { ms, fails };
+        MissCount::Hangs
+        | MissCount::Slow
+        | MissCount::SlowFails
+        | MissCount::Mixed
+        | MissCount::FailsAfterWrite => {
             let answers = match misses {
-                MissCount::Slow => vec![after(450, false)],
-                MissCount::SlowFails => vec![after(450, true)],
+                MissCount::Slow => vec![SlowAnswer::Writes(Some(450))],
+                MissCount::SlowFails => vec![SlowAnswer::Fails {
+                    ms: 450,
+                    wrote: false,
+                }],
+                MissCount::FailsAfterWrite => vec![SlowAnswer::Fails { ms: 0, wrote: true }],
                 MissCount::Mixed => vec![
-                    after(0, false),
-                    after(350, false),
-                    after(0, false),
+                    SlowAnswer::Writes(Some(0)),
+                    SlowAnswer::Writes(Some(350)),
+                    SlowAnswer::Writes(Some(0)),
                     SlowAnswer::Never,
                 ],
                 _ => vec![SlowAnswer::Never],
             };
             *cat.sql.slow_execs.borrow_mut() = Some(SlowExecs {
                 matching: COUNT_MISS,
-                clock: hot.bridge().clock.clone(),
+                clock: timer.clone(),
                 answers,
             });
         }
@@ -2810,21 +2865,29 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         .rig
         .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
     let mut waited_ms = 0;
-    LOST.set(0);
+    LOST.set((0, 0));
     download::set_sink(Some(lost));
     let resp = {
+        let wall = &hot.bridge().clock;
+        let tick = || {
+            timer.advance_ms(50);
+            wall.advance_ms(50);
+        };
         let hang = async {
             let mut put_ms = 0;
             loop {
                 if cache.held.get() && put_ms < 11_600 {
-                    hot.bridge().clock.advance_ms(50);
+                    tick();
                     put_ms += 50;
                 } else if cache.held.get() {
                     *cache.hold_put_prefix.borrow_mut() = None;
                 }
                 if cat.sql.hanging_execs.get() > 0 {
-                    hot.bridge().clock.advance_ms(50);
+                    tick();
                     waited_ms += 50;
+                    if let Some((_, by)) = ask.skew.filter(|&(at, _)| at == waited_ms) {
+                        wall.advance_ms(by);
+                    }
                 }
                 tokio::task::yield_now().await;
             }
@@ -2856,18 +2919,25 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
             .collect(),
     };
     let sql_trips = cat.sql.round_trips.get() - before.2;
-    let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+    let ghosts = cat
+        .hot_ctl_load(&hotctl::MISS_KEYS[..=hotctl::FIRST])
+        .await
+        .unwrap();
+    assert!(xs.iter().all(|x| x.cipher_size == xs[0].cipher_size));
+    let extent = xs[0].cipher_size;
+    let (skipped, unsure) = LOST.get();
+    let reads = got.stamped.iter().filter(|&&read| read).count();
     ColdRun {
-        counted: misses.into_iter().flatten().sum::<i64>() as u64,
-        lost: LOST.get() * xs[0].cipher_size,
-        read: xs
-            .iter()
-            .zip(&got.stamped)
-            .filter_map(|(x, read)| read.then_some(x.cipher_size))
-            .sum(),
+        counted: ghosts.into_iter().flatten().sum::<i64>() as u64,
+        lost: skipped * extent,
+        unsure: unsure * extent,
+        reads,
+        read: reads as u64 * extent,
+        extent,
         got,
         sql_trips,
         waited_ms,
+        hot,
     }
 }
 
@@ -2879,6 +2949,7 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
         range: None,
         lost_extent: None,
         slow_put: false,
+        skew: None,
     };
     let within = |from, to| ColdAsk {
         range: Some((from, to)),
@@ -2931,20 +3002,20 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
                 "{} ms, {misses:?} {ask:?}",
                 run.waited_ms
             );
-            assert_eq!(run.counted + run.lost, run.read, "{misses:?} {ask:?}");
-            let cold_reads = run.got.stamped.iter().filter(|&&read| read).count();
+            assert_eq!(
+                run.extents(),
+                misses.expected(run.reads),
+                "(counted, skipped, unsure) {misses:?} {ask:?}"
+            );
+            assert!(run.counted + run.lost <= run.read, "{misses:?} {ask:?}");
             assert!(
-                run.sql_trips <= fixed.sql_trips + cold_reads as u32,
+                run.counted + run.lost + run.unsure >= run.read,
+                "{misses:?} {ask:?}"
+            );
+            assert!(
+                run.sql_trips <= fixed.sql_trips + run.reads as u32,
                 "one count at most for each cold read: {misses:?} {ask:?}"
             );
-            match misses {
-                MissCount::Works => assert_eq!(run.lost, 0, "{ask:?}"),
-                MissCount::Fails | MissCount::Hangs => assert_eq!(run.counted, 0),
-                MissCount::Slow | MissCount::Mixed if run.read > 0 => {
-                    assert!(run.counted > 0, "a slow count is kept: {misses:?} {ask:?}");
-                }
-                _ => {}
-            }
         }
     }
 }
@@ -2957,6 +3028,199 @@ async fn a_lost_miss_count_leaves_a_filled_cold_get_as_in_fixed_mode() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_lost_miss_count_leaves_an_unfilled_cold_get_as_in_fixed_mode() {
     cold_gets_match_fixed_mode(false).await;
+}
+
+/// The wall clock may lag the timers, stand still, go back or jump ahead
+/// while a count waits. None of it may lengthen the wait or change what
+/// is counted.
+async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut wrong = Vec::new();
+    for read_ahead in [false, true] {
+        let ask = ColdAsk {
+            fills,
+            read_ahead,
+            range: None,
+            lost_extent: None,
+            slow_put: false,
+            skew: None,
+        };
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        let timed_out = [0, 50, -50, -500, -550, 1_000].map(|by| (MissCount::Hangs, 500, by));
+        let answered = [-400, -450, -500, 1_000]
+            .into_iter()
+            .flat_map(|by| [(MissCount::Slow, 400, by), (MissCount::SlowFails, 400, by)]);
+        for (misses, at, by) in timed_out.into_iter().chain(answered) {
+            let ask = ColdAsk {
+                skew: Some((at, by)),
+                ..ask
+            };
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+            let expected = misses.expected(run.reads);
+            if run.waited_ms > 500 || run.extents() != expected {
+                wrong.push(format!(
+                    "{misses:?} read_ahead={read_ahead} wall {by:+} ms at {at} ms: \
+                     waited {} ms, (counted, skipped, unsure) {:?}, expected {expected:?}",
+                    run.waited_ms,
+                    run.extents()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_filled_cold_get_waits_500_ms_for_counts_whatever_the_wall_clock_does() {
+    cold_counts_ignore_a_wall_clock_that_drifts(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_cold_get_waits_500_ms_for_counts_whatever_the_wall_clock_does() {
+    cold_counts_ignore_a_wall_clock_that_drifts(false).await;
+}
+
+/// A cold GET, then GETs of another object until the next hit flush,
+/// then the hourly controller. A count that may have written is kept
+/// apart from the misses: none is credited twice, none is hidden, and
+/// the controller holds the cache.
+async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
+    use std::cell::RefCell;
+    let ask = ColdAsk {
+        fills,
+        read_ahead: false,
+        range: None,
+        lost_extent: None,
+        slow_put: false,
+        skew: None,
+    };
+    let local = tokio::task::LocalSet::new();
+    let run = local
+        .run_until(cold_get(config::HotCtlMode::Shadow, misses, ask))
+        .await;
+    let (counted, skipped, unsure) = misses.expected(4);
+    assert_eq!(run.extents(), (counted, skipped, unsure), "{misses:?}");
+    let extent = run.extent as i64;
+    let mut hot = run.hot;
+    {
+        let sql = &hot.bridge().catalog.sql;
+        *sql.slow_execs.borrow_mut() = None;
+        *sql.fail_matching.borrow_mut() = None;
+    }
+    hot.set_cap(100 * GIB);
+    let (baseline, _) = hot.dispatch_and_evict().await;
+    assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+
+    let warm = pattern(9, LEN / 4);
+    hot.rig
+        .put(&hot.signer, BUCKET, "warm", &warm)
+        .await
+        .expect(200);
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    let mut hits = 0;
+    for _ in 0..2 {
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "warm"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&spawner)),
+            )
+            .await;
+        let resp = Resp::collect(resp).await;
+        resp.expect(200);
+        assert!(resp.body == warm);
+        let task = tasks.borrow_mut().pop().expect("a flush is queued");
+        task.await;
+        hits += 1;
+        hot.bridge().clock.advance_secs(1800);
+    }
+    let (_, warm_x) = hot.rig.live(&hot.bucket, "warm").await.unwrap();
+    let hit = hits * warm_x[0].cipher_size as i64;
+
+    let cat = &hot.bridge().catalog;
+    let load = |keys: &'static [&'static str]| async move {
+        cat.hot_ctl_load(keys)
+            .await
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .sum::<i64>()
+    };
+    assert_eq!(load(&[hotctl::HIT_KEY]).await, hit);
+    let n = |extents: usize| extents as i64 * extent;
+    let measured = load(&hotctl::MISS_KEYS[..=hotctl::FIRST]).await;
+    assert_eq!(
+        measured,
+        n(counted + skipped),
+        "{misses:?}: what wrote and what was skipped, each once"
+    );
+    assert!(measured <= n(4), "{misses:?}: no read is credited twice");
+    assert_eq!(load(&["hotg_unsure"]).await, n(unsure), "{misses:?}");
+
+    let (hour, _) = hot.dispatch_and_evict().await;
+    let ctl = hour.hot_ctl.unwrap();
+    assert_eq!(
+        (ctl.reason, ctl.step, ctl.target),
+        ("first_read", "hold", 100 * GIB),
+        "{misses:?}"
+    );
+    // Within the hour only the flush added misses: the skipped reads and
+    // the unsure ones, each a possible miss, so the ratio never rises.
+    let ratio = hit as f64 / (hit + n(skipped + unsure)) as f64;
+    let shown = ctl.hit_ratio.expect("a hit ratio");
+    assert!(
+        (shown - ratio).abs() < 1e-9,
+        "{shown} != {ratio}, {misses:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_late_reply_is_credited_once_on_the_fill_path() {
+    unsure_counts_reach_the_controller(true, MissCount::Slow).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_late_reply_is_credited_once_on_the_direct_path() {
+    unsure_counts_reach_the_controller(false, MissCount::Slow).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_error_is_credited_once_on_the_fill_path() {
+    unsure_counts_reach_the_controller(true, MissCount::FailsAfterWrite).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_error_is_credited_once_on_the_direct_path() {
+    unsure_counts_reach_the_controller(false, MissCount::FailsAfterWrite).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_count_is_kept_visible_on_the_fill_path() {
+    unsure_counts_reach_the_controller(true, MissCount::Fails).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_count_is_kept_visible_on_the_direct_path() {
+    unsure_counts_reach_the_controller(false, MissCount::Fails).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3010,10 +3274,11 @@ async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
     }
     let bytes = Some(x.cipher_size as i64);
     assert_eq!(
-        cat.hot_ctl_load(&[hotctl::HIT_KEY, "hotg_first"])
+        cat.hot_ctl_load(&[hotctl::HIT_KEY, "hotg_first", "hotg_unsure"])
             .await
             .unwrap(),
-        vec![bytes, bytes]
+        vec![bytes, None, bytes],
+        "a count that failed may have written: it is unsure, not a first read"
     );
     let (hour, _) = hot.dispatch_and_evict().await;
     let ctl = hour.hot_ctl.unwrap();
