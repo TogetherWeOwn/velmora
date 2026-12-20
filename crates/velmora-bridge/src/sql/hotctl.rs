@@ -72,10 +72,15 @@ pub(super) async fn add<S: Sql>(
     c: &SqlCatalog<S>,
     hit_bytes: u64,
     uncounted_miss_bytes: u64,
+    unsure_miss_bytes: u64,
 ) -> Result<()> {
-    let first_read = MISS_KEYS[crate::hotctl::FIRST];
+    use crate::hotctl::{FIRST, UNSURE};
     let mut stmts = Vec::new();
-    for (key, bytes) in [(HIT_KEY, hit_bytes), (first_read, uncounted_miss_bytes)] {
+    for (key, bytes) in [
+        (HIT_KEY, hit_bytes),
+        (MISS_KEYS[FIRST], uncounted_miss_bytes),
+        (MISS_KEYS[UNSURE], unsure_miss_bytes),
+    ] {
         if bytes != 0 {
             let bytes = i64::try_from(bytes).map_err(|_| BridgeError::Invalid("hot counter"))?;
             stmts.push((COUNTER_ADD, vec![text(key), SqlValue::Int(bytes)]));

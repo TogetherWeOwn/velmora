@@ -2647,7 +2647,7 @@ closed UTC window. The Worker emits these independently of
 
 | Point | `blob2` | Numeric fields |
 |---|---|---|
-| `get.r2.v1` | `front` or `part` | Doubles 1–8 are GET, HEAD, PUT, LIST attempts, each as a CACHE/SAFETY pair. Doubles 9–16 pair fully read ciphertext bytes, requested range bytes, missing GET results and GET errors by tier. Doubles 17–18 count pieces discarded while waiting for the client and repeat provider fetches. Double 19 counts cold extents whose hot-tier miss count failed, timed out, or was skipped because the body had already waited 500 ms for its counts; the read is served and the miss is recorded later as a first read. |
+| `get.r2.v1` | `front` or `part` | Doubles 1–8 are GET, HEAD, PUT, LIST attempts, each as a CACHE/SAFETY pair. Doubles 9–16 pair fully read ciphertext bytes, requested range bytes, missing GET results and GET errors by tier. Doubles 17–18 count pieces discarded while waiting for the client and repeat provider fetches. Double 19 counts cold extents whose hot-tier miss count was skipped because the body had already waited 500 ms for its counts; the miss is recorded later as a first read. Double 20 counts cold extents whose count failed or ran out of time and may still have written; these go to `hotg_unsure`, which the controller treats like first reads but never adds to the reuse buckets. The read is served in both cases. |
 | `get.body.v1` | `full` or `range` | Doubles 1–3 are streamed plaintext bytes, declared plaintext bytes and fan-out child retries at the external response. Partial and canceled transfers contribute the bytes handed to the stream. |
 
 When a direct GET stream or a fan-out child stream ends with a read error

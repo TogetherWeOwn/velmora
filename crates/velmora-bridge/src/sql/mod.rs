@@ -1620,8 +1620,13 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
         hotctl::ghost(self, extent, now).await
     }
-    async fn hot_counters_add(&self, hit_bytes: u64, uncounted_miss_bytes: u64) -> Result<()> {
-        hotctl::add(self, hit_bytes, uncounted_miss_bytes).await
+    async fn hot_counters_add(
+        &self,
+        hit_bytes: u64,
+        uncounted_miss_bytes: u64,
+        unsure_miss_bytes: u64,
+    ) -> Result<()> {
+        hotctl::add(self, hit_bytes, uncounted_miss_bytes, unsure_miss_bytes).await
     }
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>> {
         hotctl::load(self, keys).await

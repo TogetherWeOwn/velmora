@@ -92,6 +92,7 @@ const HOT_SNAPSHOT_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_snap_30d",
     "hot_ctl_snap_older",
     "hot_ctl_snap_first",
+    "hot_ctl_snap_unsure",
 ];
 const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_hit",
@@ -107,6 +108,7 @@ const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_30d",
     "hot_ctl_rate_older",
     "hot_ctl_rate_first",
+    "hot_ctl_rate_unsure",
 ];
 // Append new labels; indexes are persisted in meta.
 const HOT_REASONS: [Reason; 12] = [

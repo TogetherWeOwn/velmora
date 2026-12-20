@@ -48,16 +48,17 @@ const HIT_FLUSH_BYTES: u64 = 1 << 30;
 struct HitAccumulator {
     bytes: u64,
     uncounted_misses: u64,
+    unsure_misses: u64,
     last_flush: Option<UnixMs>,
 }
 
 impl HitAccumulator {
-    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<(u64, u64)> {
+    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<(u64, u64, u64)> {
         self.bytes = self.bytes.saturating_add(bytes);
         let not_due = self
             .last_flush
             .is_some_and(|at| now.0.saturating_sub(at.0) < HIT_FLUSH_MS);
-        let empty = self.bytes == 0 && self.uncounted_misses == 0;
+        let empty = self.bytes == 0 && self.uncounted_misses == 0 && self.unsure_misses == 0;
         if empty || (self.bytes < HIT_FLUSH_BYTES && not_due) {
             return None;
         }
@@ -65,12 +66,13 @@ impl HitAccumulator {
         Some((
             std::mem::take(&mut self.bytes),
             std::mem::take(&mut self.uncounted_misses),
+            std::mem::take(&mut self.unsure_misses),
         ))
     }
 }
 
 thread_local! {
-    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, uncounted_misses: 0, last_flush: None }) };
+    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, uncounted_misses: 0, unsure_misses: 0, last_flush: None }) };
 }
 
 pub(super) fn record_hit<C, B, N, J, K, T>(
@@ -94,14 +96,14 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
         slot.set(pending);
         flush
     });
-    if let Some((hits, uncounted_misses)) = flush {
+    if let Some((hits, uncounted_misses, unsure_misses)) = flush {
         let bridge = Rc::clone(bridge);
         // A transport error may have committed. Never retry an add.
         spawner(
             async move {
                 let _ = bridge
                     .catalog
-                    .hot_counters_add(hits, uncounted_misses)
+                    .hot_counters_add(hits, uncounted_misses, unsure_misses)
                     .await;
             }
             .boxed_local(),
@@ -228,10 +230,38 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
 /// would hide the age of the reuse.
 const COUNT_WAIT_MS: u32 = 500;
 
-/// Counts a cold read for the hot-tier controller, which is served anyway.
-/// It may wait all the body has `left` (ms) and gives back the rest, so
-/// overlapping counts never wait longer together. An uncounted miss goes
-/// out with the next hits, so the hit ratio does not rise by its loss.
+/// A count waits for its reply in timer steps of this many ms.
+const COUNT_STEP_MS: u32 = 50;
+
+/// Waits at most `wait` ms of timers for `f`, and says how long that was.
+/// It lies between the steps that passed and the end of the next one, and
+/// the wall clock (`wall_ms` since the start) is believed only inside.
+async fn wait_in_steps<F: Future>(
+    sleep: &Sleeper,
+    wait: u32,
+    wall_ms: impl Fn() -> i64,
+    f: F,
+) -> (Option<F::Output>, u32) {
+    let mut f = core::pin::pin!(f);
+    let mut passed = 0;
+    while passed < wait {
+        let step = COUNT_STEP_MS.min(wait - passed);
+        if let Either::Left((out, _)) = select(f.as_mut(), sleep(step)).await {
+            let wall = wall_ms();
+            let waited = u32::try_from(wall)
+                .ok()
+                .filter(|wall| (passed..=passed + step).contains(wall));
+            return (Some(out), waited.unwrap_or(passed + step));
+        }
+        passed += step;
+    }
+    (None, wait)
+}
+
+/// Counts a cold read for the hot-tier controller; the read is served anyway.
+/// It may wait all the body has `left` (ms) and gives back the rest. A miss
+/// skipped goes out with the next hits as a first read, and one that may
+/// have written as unsure: the hit ratio neither rises nor counts it twice.
 async fn count_miss<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentRow,
@@ -245,23 +275,31 @@ async fn count_miss<C, B, N, J, K, T>(
     T: Clock,
 {
     let wait = left.take();
-    if wait > 0 {
+    let sent = wait > 0;
+    if sent {
         let began = bridge.clock.now();
         let count = bridge.catalog.hot_ghost(&extent.id, began);
-        let counted = match bridge.budget.sleeper() {
-            Some(sleep) => bounded(Some(sleep), wait, count).await,
-            None => count.now_or_never(),
+        let wall_ms = || bridge.clock.now().0.saturating_sub(began.0);
+        let (counted, waited) = match bridge.budget.sleeper() {
+            Some(sleep) => wait_in_steps(sleep, wait, wall_ms, count).await,
+            None => (count.now_or_never(), 0),
         };
-        let waited = bridge.clock.now().0.saturating_sub(began.0);
-        left.set(u32::try_from(i64::from(wait) - waited).unwrap_or(0));
+        left.set(wait - waited);
         if let Some(Ok(())) = counted {
             return;
         }
+        download::unsure_miss();
+    } else {
+        download::uncounted_miss();
     }
-    download::uncounted_miss();
     HOT_HITS.with(|slot| {
         let mut pending = slot.get();
-        pending.uncounted_misses = pending.uncounted_misses.saturating_add(extent.cipher_size);
+        let to = if sent {
+            &mut pending.unsure_misses
+        } else {
+            &mut pending.uncounted_misses
+        };
+        *to = to.saturating_add(extent.cipher_size);
         slot.set(pending);
     });
 }
@@ -2372,15 +2410,16 @@ mod tests {
     fn busy_hit_accumulator_flushes_at_one_gib_without_waiting_fifteen_minutes() {
         const GIB: u64 = 1 << 30;
         let mut pending = HitAccumulator::default();
-        assert_eq!(pending.record(1, UnixMs(0)), Some((1, 0)));
+        assert_eq!(pending.record(1, UnixMs(0)), Some((1, 0, 0)));
         assert_eq!(pending.record(GIB - 1, UnixMs(1)), None);
-        assert_eq!(pending.record(1, UnixMs(2)), Some((GIB, 0)));
+        assert_eq!(pending.record(1, UnixMs(2)), Some((GIB, 0, 0)));
         assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 2)), None);
         pending.uncounted_misses = 7;
+        pending.unsure_misses = 3;
         assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 1)), None);
         assert_eq!(
             pending.record(0, UnixMs(HIT_FLUSH_MS + 2)),
-            Some((0, 7)),
+            Some((0, 7, 3)),
             "a lost miss count goes out without a hit"
         );
     }

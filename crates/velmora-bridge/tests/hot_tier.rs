@@ -1122,7 +1122,7 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     hot.check_due();
     let bridge = hot.bridge();
     let cat = &bridge.catalog;
-    cat.hot_counters_add(96 * GIB, 0).await.unwrap();
+    cat.hot_counters_add(96 * GIB, 0, 0).await.unwrap();
     cat.sql
         .inner
         .fixture_exec(
@@ -3125,7 +3125,6 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
         let tasks = Rc::clone(&tasks);
         Rc::new(move |task| tasks.borrow_mut().push(task))
     };
-    let mut hits = 0;
     for _ in 0..2 {
         let req = hot
             .signer
@@ -3150,11 +3149,11 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
         assert!(resp.body == warm);
         let task = tasks.borrow_mut().pop().expect("a flush is queued");
         task.await;
-        hits += 1;
         hot.bridge().clock.advance_secs(1800);
     }
+    // A GET flushes what came before it: the misses, then one GET of hits.
     let (_, warm_x) = hot.rig.live(&hot.bucket, "warm").await.unwrap();
-    let hit = hits * warm_x[0].cipher_size as i64;
+    let hit = warm_x[0].cipher_size as i64;
 
     let cat = &hot.bridge().catalog;
     let load = |keys: &'static [&'static str]| async move {

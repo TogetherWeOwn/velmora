@@ -11,7 +11,9 @@ pub const EXTENT_BYTES: u64 = 16 << 20;
 pub const REUSE_HOURS: [u32; 10] = [1, 3, 6, 12, 24, 48, 72, 168, 336, 720];
 pub const OLDER: usize = REUSE_HOURS.len();
 pub const FIRST: usize = OLDER + 1;
-pub const MISS_BUCKETS: usize = FIRST + 1;
+/// Misses whose count may or may not have written: possible first reads.
+pub const UNSURE: usize = FIRST + 1;
+pub const MISS_BUCKETS: usize = UNSURE + 1;
 
 pub const HIT_KEY: &str = "hotc_hit";
 pub const MISS_KEYS: [&str; MISS_BUCKETS] = [
@@ -27,6 +29,7 @@ pub const MISS_KEYS: [&str; MISS_BUCKETS] = [
     "hotg_30d",
     "hotg_older",
     "hotg_first",
+    "hotg_unsure",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -276,7 +279,8 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     let rates = &rates;
     let reads = (rates.hit + rates.miss.iter().sum::<f64>()) / EXTENT_BYTES as f64;
     let horizon = f64::from(cfg.horizon_h);
-    let active = rates.hit + sum_between(rates, 0., horizon) + rates.miss[FIRST];
+    let first = rates.miss[FIRST] + rates.miss[UNSURE];
+    let active = rates.hit + sum_between(rates, 0., horizon) + first;
     let hit = (active > 0.).then(|| rates.hit / active);
     d.tau_h = Some(tau);
     d.rho_gib_h = Some(rho / GIB);
@@ -309,9 +313,7 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
             (Some(a), Some(b)) if rho > 0. && b > a => (rho * b, Reason::GrowCost),
             (Some(a), _) if rho > 0. => (rho * a, Reason::GrowCx),
             (_, Some(b)) if rho > 0. => (rho * b, Reason::GrowCost),
-            _ if under_floor && cx.is_none() && rates.miss[FIRST] > 0. => {
-                (cap as f64, Reason::FirstRead)
-            }
+            _ if under_floor && cx.is_none() && first > 0. => (cap as f64, Reason::FirstRead),
             _ if hit.is_some_and(|h| h >= cfg.hit_floor + cfg.hit_margin) => {
                 ((cap - cap / 10) as f64, Reason::Shrink)
             }

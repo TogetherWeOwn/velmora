@@ -1,7 +1,7 @@
 use velmora_bridge::config::{HotCtlConfig, HotCtlMode};
 use velmora_bridge::hotctl::{
     decide, Counters, Inputs, Params, Rates, Reason, Sample, Signals, State, Step, EXTENT_BYTES,
-    MEASURABLE_MAX_BYTES,
+    MEASURABLE_MAX_BYTES, UNSURE,
 };
 use velmora_bridge::{HotShape, UnixMs};
 
@@ -104,7 +104,11 @@ fn the_first_observed_rate_is_not_diluted_by_the_empty_baseline() {
 
 #[test]
 fn first_reads_do_not_grow_and_archive_misses_do_not_drive_growth() {
-    for (miss_idx, reason) in [(11, Reason::FirstRead), (8, Reason::Hold)] {
+    for (miss_idx, reason) in [
+        (11, Reason::FirstRead),
+        (UNSURE, Reason::FirstRead),
+        (8, Reason::Hold),
+    ] {
         let p = params();
         let base = State {
             last_grow_at: Some(UnixMs(0)),
@@ -119,6 +123,27 @@ fn first_reads_do_not_grow_and_archive_misses_do_not_drive_growth() {
         let after = decide(inputs(1, 100, 1, c), &d.next, &p);
         assert_eq!(after.reason, reason);
         assert_eq!(after.target, d.target);
+    }
+}
+
+#[test]
+fn unsure_misses_keep_the_hit_ratio_from_rising() {
+    let p = params();
+    let base = decide(
+        inputs(0, 100, 72, Counters::default()),
+        &State::default(),
+        &p,
+    );
+    for (unsure, step) in [(0, Step::Shrink), (5 * GIB, Step::Hold)] {
+        let mut c = Counters {
+            hit: 97 * GIB,
+            ..Counters::default()
+        };
+        c.miss[UNSURE] = unsure;
+        let d = decide(inputs(1, 100, 72, c), &base.next, &p);
+        assert_eq!(d.step, step, "{unsure}");
+        let ratio = 97. / (97. + (unsure / GIB) as f64);
+        assert!((d.hit_ratio.unwrap() - ratio).abs() < 1e-9, "{unsure}");
     }
 }
 
