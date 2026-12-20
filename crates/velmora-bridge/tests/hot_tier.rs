@@ -3319,3 +3319,40 @@ async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
     assert_eq!(unsure_alerts(), 1);
 }
+
+/// The flush fails, and so does its first report, and this isolate gets
+/// no more requests. Another one records a hit.
+async fn a_doubt_with_no_later_request(failures: u32) {
+    let run = Counted::new().await;
+    run.other().await;
+    run.hot.get_ok("counted").await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(failures);
+    first.await;
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 1);
+    let hit = hotctl::Counters {
+        hit: run.extent.cipher_size,
+        ..hotctl::Counters::NONE
+    };
+    run.hot
+        .bridge()
+        .catalog
+        .hot_counters_add(&hit)
+        .await
+        .unwrap();
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_with_no_later_request_holds() {
+    a_doubt_with_no_later_request(1).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_report_with_no_later_request_still_holds() {
+    a_doubt_with_no_later_request(2).await;
+}
