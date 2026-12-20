@@ -152,10 +152,17 @@ fn hot_decimal(rows: &HotRows, key: &str) -> Option<f64> {
         .map(|value| value as f64 / HOT_SCALE)
 }
 
+/// Keys that state stored before the unsure counter lacks; absent, they
+/// are zero. Any other key absent, or any key negative, is a fault.
+const HOT_UNSURE_KEYS: [&str; 2] = [
+    HOT_SNAPSHOT_KEYS[1 + hotctl::UNSURE],
+    HOT_RATE_KEYS[1 + hotctl::UNSURE],
+];
+
 fn hot_counters(rows: &HotRows, hit: &str, misses: &[&str], new: bool) -> Option<Counters> {
     let count = |key| match rows.get(key) {
         Some(&value) => u64::try_from(value).ok(),
-        None => new.then_some(0),
+        None => (new || HOT_UNSURE_KEYS.contains(&key)).then_some(0),
     };
     let mut counters = Counters {
         hit: count(hit)?,
