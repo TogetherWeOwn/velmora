@@ -230,30 +230,23 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
 /// would hide the age of the reuse.
 const COUNT_WAIT_MS: u32 = 500;
 
-/// A count waits for its reply in timer steps of this many ms.
+/// A count waits for its reply in timer steps that double from 1 ms up
+/// to this many.
 const COUNT_STEP_MS: u32 = 50;
 
-/// Waits at most `wait` ms of timers for `f`, and says how long that was.
-/// It lies between the steps that passed and the end of the next one, and
-/// the wall clock (`wall_ms` since the start) is believed only inside.
-async fn wait_in_steps<F: Future>(
-    sleep: &Sleeper,
-    wait: u32,
-    wall_ms: impl Fn() -> i64,
-    f: F,
-) -> (Option<F::Output>, u32) {
+/// Waits at most `wait` ms of timers for `f` and says what that costs: the
+/// end of the step `f` answered in, or all of `wait`. That is never less
+/// than the timers ran, whatever the wall clock says, nor over 1 ms or
+/// twice as much.
+async fn wait_in_steps<F: Future>(sleep: &Sleeper, wait: u32, f: F) -> (Option<F::Output>, u32) {
     let mut f = core::pin::pin!(f);
     let mut passed = 0;
     while passed < wait {
-        let step = COUNT_STEP_MS.min(wait - passed);
-        if let Either::Left((out, _)) = select(f.as_mut(), sleep(step)).await {
-            let wall = wall_ms();
-            let waited = u32::try_from(wall)
-                .ok()
-                .filter(|wall| (passed..=passed + step).contains(wall));
-            return (Some(out), waited.unwrap_or(passed + step));
-        }
+        let step = passed.clamp(1, COUNT_STEP_MS).min(wait - passed);
         passed += step;
+        if let Either::Left((out, _)) = select(f.as_mut(), sleep(step)).await {
+            return (Some(out), passed);
+        }
     }
     (None, wait)
 }
@@ -279,9 +272,8 @@ async fn count_miss<C, B, N, J, K, T>(
     if sent {
         let began = bridge.clock.now();
         let count = bridge.catalog.hot_ghost(&extent.id, began);
-        let wall_ms = || bridge.clock.now().0.saturating_sub(began.0);
         let (counted, waited) = match bridge.budget.sleeper() {
-            Some(sleep) => wait_in_steps(sleep, wait, wall_ms, count).await,
+            Some(sleep) => wait_in_steps(sleep, wait, count).await,
             None => (count.now_or_never(), 0),
         };
         left.set(wait - waited);
