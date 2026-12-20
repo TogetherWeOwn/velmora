@@ -2840,8 +2840,9 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
 async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // The wall moves as each sleep ends, as in the runtime: a count's
-        // timer that fires with the wall still would end the body's counts.
+        // Sleeps shorter than the budget poll take their time, and the wall
+        // keeps up with each as it ends, as in the runtime: a count's timer
+        // that fired ahead of the wall would end the body's counts.
         let wall = Rc::new(std::cell::OnceCell::<testkit::FixedClock>::new());
         let timed = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
             true => 20,
@@ -2850,13 +2851,22 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
         let sleeper: Sleeper = {
             let wall = Rc::clone(&wall);
             Rc::new(move |ms| {
-                let (slept, wall) = (timed(ms), Rc::clone(&wall));
+                let wall = Rc::clone(&wall);
+                let (from, began) = (wall.get().map(Clock::now), std::time::Instant::now());
+                let slept = match ms < CHARGE_POLL_MS {
+                    true => Box::pin(tokio::time::sleep(std::time::Duration::from_millis(
+                        ms.into(),
+                    ))),
+                    false => timed(ms),
+                };
                 Box::pin(async move {
-                    let began = std::time::Instant::now();
                     slept.await;
                     let real = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    if let Some(wall) = wall.get() {
-                        wall.advance_ms(real.max(1));
+                    if let (Some(wall), Some(from)) = (wall.get(), from) {
+                        let behind = from.0.saturating_add(real.max(1)) - wall.now().0;
+                        if behind > 0 {
+                            wall.advance_ms(behind);
+                        }
                     }
                 })
             })
