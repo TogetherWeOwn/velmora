@@ -2709,6 +2709,26 @@ struct ColdAsk {
     parts: usize,
     /// Takes the controller's baseline at a 100 GiB cap before the GET.
     baseline: bool,
+    late: Late,
+}
+
+/// How late the timers of the counts fire.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Each by this many ms.
+    Every(i64),
+    /// By 0, 1 and so on up to this many ms, one timer after another.
+    UpTo(i64),
+}
+
+impl Late {
+    const NONE: Self = Self::Every(0);
+
+    fn most(self) -> i64 {
+        match self {
+            Self::Every(ms) | Self::UpTo(ms) => ms,
+        }
+    }
 }
 
 /// What the bridge's wall clock does while a count waits.
@@ -2790,10 +2810,15 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
     let timer = FixedClock::new(T0);
     let clock = timer.clone();
+    let timers = std::cell::Cell::new(0);
     let mut budget =
         ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
             let clock = clock.clone();
-            let due = clock.now().plus_ms(i64::from(ms));
+            let late = match ask.late {
+                Late::Every(late) => late,
+                Late::UpTo(most) => timers.replace(timers.get() + 1) % (most + 1),
+            };
+            let due = clock.now().plus_ms(i64::from(ms) + late);
             Box::pin(async move {
                 if ms == CHARGE_POLL_MS || cold_get_backoff(ms) {
                     return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -2818,8 +2843,14 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
     assert_eq!(xs.len(), ask.parts);
     hot.pump().await;
-    hot.bridge().evict_batch(0).await.unwrap();
-    assert!(xs.iter().all(|x| !hot.has_cache(x) && !hot.has_safety(x)));
+    let held = || xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
+    for _ in 0..ask.parts {
+        if !held() {
+            break;
+        }
+        hot.bridge().evict_batch(0).await.unwrap();
+    }
+    assert!(!held());
     if !ask.fills {
         let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
         hot.bridge().clock.advance_secs(reread_secs + 60);
@@ -2976,6 +3007,7 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
         wall: Wall::Ticks,
         parts: 4,
         baseline: false,
+        late: Late::NONE,
     };
     let within = |from, to| ColdAsk {
         range: Some((from, to)),
@@ -3057,8 +3089,8 @@ async fn a_lost_miss_count_leaves_an_unfilled_cold_get_as_in_fixed_mode() {
 }
 
 /// The wall clock may lag the timers, stand still, go back or jump ahead
-/// while a count waits. None of it may lengthen the wait or change what
-/// is counted.
+/// while a count waits. None of it may lengthen the wait, and only a jump
+/// ahead, which may be time that passed, changes what is counted.
 async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
     use config::HotCtlMode::{Fixed, Shadow};
     let local = tokio::task::LocalSet::new();
@@ -3073,6 +3105,7 @@ async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
             wall: Wall::Ticks,
             parts: 4,
             baseline: false,
+            late: Late::NONE,
         };
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
@@ -3093,7 +3126,13 @@ async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
             let ask = ColdAsk { wall, ..ask };
             let run = local.run_until(cold_get(Shadow, misses, ask)).await;
             assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
-            let expected = misses.expected(run.reads);
+            // A wall that jumps ahead may be time that passed: it is
+            // charged, and the counts after it are skipped.
+            let expected = match (misses, wall) {
+                (MissCount::Slow, Wall::Moves { by: 1_000, .. }) => (1, run.reads - 1, 0),
+                (MissCount::SlowFails, Wall::Moves { by: 1_000, .. }) => (0, run.reads - 1, 1),
+                _ => misses.expected(run.reads),
+            };
             if run.waited_ms > 500 || run.extents() != expected {
                 wrong.push(format!(
                     "{misses:?} read_ahead={read_ahead} {wall:?}: \
@@ -3135,6 +3174,7 @@ async fn quick_counts_share_500_ms(fills: bool) {
             wall: Wall::Ticks,
             parts: 16,
             baseline: false,
+            late: Late::NONE,
         };
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
@@ -3180,6 +3220,94 @@ async fn quick_counts_on_an_unfilled_cold_get_share_500_ms() {
     quick_counts_share_500_ms(false).await;
 }
 
+/// Timers that fire late must not add up. Every timer of a count starts
+/// with it, so a body waits at most 500 ms and the lateness of the one
+/// timer that ends a timeout; the wall clock, when it moves, is charged.
+async fn late_timers_never_add_up(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut wrong = Vec::new();
+    for read_ahead in [false, true] {
+        let ask = ColdAsk {
+            fills,
+            read_ahead,
+            range: None,
+            lost_extent: None,
+            slow_put: false,
+            wall: Wall::Ticks,
+            parts: 4,
+            baseline: false,
+            late: Late::NONE,
+        };
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        let scripts = [
+            MissCount::Works,
+            MissCount::Fails,
+            MissCount::Hangs,
+            MissCount::Slow,
+            MissCount::SlowFails,
+            MissCount::Mixed,
+            MissCount::After(11),
+        ];
+        for late in [Late::Every(1), Late::UpTo(7)] {
+            for wall in [Wall::Ticks, Wall::Stands] {
+                for misses in scripts {
+                    let ask = ColdAsk { wall, late, ..ask };
+                    let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+                    assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+                    let expected = match misses {
+                        MissCount::After(_) => (run.reads, 0, 0),
+                        _ => misses.expected(run.reads),
+                    };
+                    if run.waited_ms > 500 + late.most() || run.extents() != expected {
+                        wrong.push(format!(
+                            "{misses:?} {late:?} {wall:?} read_ahead={read_ahead}: waited {} ms, \
+                             (counted, skipped, unsure) {:?}, expected {expected:?}",
+                            run.waited_ms,
+                            run.extents()
+                        ));
+                    }
+                }
+            }
+        }
+        // Sixty-four 11 ms counts, each timer 1 ms late and the wall still:
+        // each is charged 16 ms, and the 32nd times out on the 4 ms left.
+        let ask = ColdAsk {
+            wall: Wall::Stands,
+            parts: 64,
+            late: Late::Every(1),
+            ..ask
+        };
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        let run = local
+            .run_until(cold_get(Shadow, MissCount::After(11), ask))
+            .await;
+        assert_eq!(run.got, fixed.got, "{ask:?}");
+        if (run.extents(), run.waited_ms) != ((32, 32, 1), 31 * 11 + 5) {
+            wrong.push(format!(
+                "64 x 11 ms read_ahead={read_ahead}: waited {} ms, {:?}",
+                run.waited_ms,
+                run.extents()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_a_filled_cold_get() {
+    late_timers_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_an_unfilled_cold_get() {
+    late_timers_never_add_up(false).await;
+}
+
 /// A cold GET, then GETs of another object until the next hit flush,
 /// then the hourly controller. A count that may have written is kept
 /// apart from the misses: none is credited twice, none is hidden, and
@@ -3195,6 +3323,7 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
         wall: Wall::Ticks,
         parts: 4,
         baseline: true,
+        late: Late::NONE,
     };
     let local = tokio::task::LocalSet::new();
     let run = local
