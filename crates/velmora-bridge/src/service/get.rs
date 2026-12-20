@@ -234,16 +234,47 @@ const COUNT_WAIT_MS: u32 = 500;
 /// to this many.
 const COUNT_STEP_MS: u32 = 50;
 
-/// Waits at most `wait` ms for `f` and says what to charge. Every step's
-/// timer starts with `f`, so a late timer delays only itself. A reply costs
-/// the end of the step after the last timer that fired, or `wall_ms` if
-/// that is more; a timeout costs all of `wait`.
+/// What is left of [`COUNT_WAIT_MS`] for one body. Its counts take turns.
+struct CountWait {
+    left: u32,
+    /// The first timer of a count that answered before any of its timers
+    /// fired, and when that count began: once it fires, the wall clock
+    /// must have moved.
+    probe: Option<(UnixMs, LocalBoxFuture<'static, ()>)>,
+}
+
+impl CountWait {
+    fn new() -> Rc<futures_util::lock::Mutex<Self>> {
+        Rc::new(futures_util::lock::Mutex::new(Self {
+            left: COUNT_WAIT_MS,
+            probe: None,
+        }))
+    }
+
+    /// A wall clock that hid time a timer proved cannot charge the next
+    /// count, so the body counts no more.
+    fn check(&mut self, now: UnixMs) {
+        if let Some((began, timer)) = &mut self.probe {
+            if timer.now_or_never().is_some() {
+                if now.0 - began.0 < 1 {
+                    self.left = 0;
+                }
+                self.probe = None;
+            }
+        }
+    }
+}
+
+/// Waits at most `wait` ms for `f`, says what to charge and hands back the
+/// first timer if none fired. A fired timer proves its time passed: a wall
+/// clock showing less costs all of `wait`. Else a reply costs the wall and
+/// 1 ms, or the end of its step if more; a timeout costs all of `wait`.
 async fn wait_in_steps<F: Future>(
     sleep: &Sleeper,
     wait: u32,
     wall_ms: impl Fn() -> i64,
     f: F,
-) -> (Option<F::Output>, u32) {
+) -> (Option<F::Output>, u32, Option<LocalBoxFuture<'static, ()>>) {
     let ends: Vec<u32> = core::iter::successors(Some(wait.min(1)), |&end| {
         (end < wait).then(|| (end + end.clamp(1, COUNT_STEP_MS)).min(wait))
     })
@@ -266,24 +297,24 @@ async fn wait_in_steps<F: Future>(
     })
     .await;
     let Some(out) = out else {
-        return (None, wait);
+        return (None, wait, None);
     };
-    let after = timers
-        .iter()
-        .rposition(Option::is_none)
-        .map_or(0, |i| i + 1);
     let wall = u32::try_from(wall_ms()).unwrap_or(0);
-    (Some(out), ends[after].max(wall).min(wait))
+    match timers.iter().rposition(Option::is_none) {
+        Some(fired) if wall < ends[fired] => (Some(out), wait, None),
+        Some(fired) => (Some(out), ends[fired + 1].max(wall + 1).min(wait), None),
+        None => (Some(out), ends[0].max(wall + 1).min(wait), timers[0].take()),
+    }
 }
 
 /// Counts a cold read for the hot-tier controller; the read is served anyway.
-/// It may wait all the body has `left` (ms) and gives back the rest. A miss
+/// It may wait all the body has left and gives back the rest. A miss
 /// skipped goes out with the next hits as a first read, and one that may
 /// have written as unsure: the hit ratio neither rises nor counts it twice.
 async fn count_miss<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentRow,
-    left: &Cell<u32>,
+    counts: &futures_util::lock::Mutex<CountWait>,
 ) where
     C: Catalog,
     B: BlobStore,
@@ -292,22 +323,30 @@ async fn count_miss<C, B, N, J, K, T>(
     K: Kek,
     T: Clock,
 {
-    let wait = left.take();
+    let mut turn = counts.lock().await;
+    turn.check(bridge.clock.now());
+    let wait = core::mem::take(&mut turn.left);
     let sent = wait > 0;
     if sent {
         let began = bridge.clock.now();
         let count = bridge.catalog.hot_ghost(&extent.id, began);
         let wall_ms = || bridge.clock.now().0.saturating_sub(began.0);
-        let (counted, waited) = match bridge.budget.sleeper() {
+        let (counted, waited, probe) = match bridge.budget.sleeper() {
             Some(sleep) => wait_in_steps(sleep, wait, wall_ms, count).await,
-            None => (count.now_or_never(), 0),
+            None => (count.now_or_never(), 0, None),
         };
-        left.set(wait - waited);
+        turn.left = wait - waited;
+        if turn.probe.is_none() {
+            turn.probe = probe.map(|timer| (began, timer));
+        }
+        turn.check(bridge.clock.now());
+        drop(turn);
         if let Some(Ok(())) = counted {
             return;
         }
         download::unsure_miss();
     } else {
+        drop(turn);
         download::uncounted_miss();
     }
     HOT_HITS.with(|slot| {
@@ -1749,8 +1788,7 @@ where
     room: Rc<ByteBudget>,
     mid: bool,
     measure: bool,
-    /// What is left of [`COUNT_WAIT_MS`] for this body.
-    count_wait: Rc<Cell<u32>>,
+    count_wait: Rc<futures_util::lock::Mutex<CountWait>>,
     no_cold_fill: bool,
     fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
@@ -1802,7 +1840,7 @@ where
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
             measure: false,
-            count_wait: Rc::new(Cell::new(COUNT_WAIT_MS)),
+            count_wait: CountWait::new(),
             no_cold_fill: false,
             fill_always: false,
             tier: None,
@@ -2101,8 +2139,8 @@ where
             retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
         };
         if self.measure {
-            let left = Rc::clone(&self.count_wait);
-            self.wait(count_miss(bridge, extent, &left)).await;
+            let counts = Rc::clone(&self.count_wait);
+            self.wait(count_miss(bridge, extent, &counts)).await;
         }
         let stamp = bounded(
             bridge.budget.sleeper(),
@@ -2341,8 +2379,8 @@ where
                     };
                     let fill = async move {
                         // Before the deadline of the fill begins.
-                        if let Some(left) = count {
-                            count_miss(bridge, extent, &left).await;
+                        if let Some(counts) = count {
+                            count_miss(bridge, extent, &counts).await;
                         }
                         // A write with a lost result may still land. Do not
                         // repeat it automatically, or serve from its input.

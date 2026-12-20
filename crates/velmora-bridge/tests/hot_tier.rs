@@ -2699,6 +2699,17 @@ impl MissCount {
             }
         }
     }
+
+    /// As [`Self::expected`], under a wall clock that showed less time than
+    /// a timer that fired: the count it hid time from is the body's last.
+    fn on_a_hiding_wall(self, reads: usize) -> (usize, usize, usize) {
+        match (self, reads) {
+            (Self::Slow | Self::After(_), n @ 1..) => (1, n - 1, 0),
+            (Self::SlowFails, n @ 1..) => (0, n - 1, 1),
+            (Self::Mixed, n @ 2..) => (2, n - 2, 0),
+            _ => self.expected(reads),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3122,8 +3133,9 @@ async fn a_lost_miss_count_leaves_an_unfilled_cold_get_as_in_fixed_mode() {
 }
 
 /// The wall clock may lag the timers, stand still, go back or jump ahead
-/// while a count waits. None of it may lengthen the wait, and only a jump
-/// ahead, which may be time that passed, changes what is counted.
+/// while a count waits. None of it may lengthen the wait. A jump ahead may
+/// be time that passed and is charged; a wall showing less than a fired
+/// timer cannot charge what follows, so the body counts no more.
 async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
     use config::HotCtlMode::{Fixed, Shadow};
     let local = tokio::task::LocalSet::new();
@@ -3165,6 +3177,8 @@ async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
             let expected = match (misses, wall) {
                 (MissCount::Slow, Wall::Moves { by: 1_000, .. }) => (1, run.reads - 1, 0),
                 (MissCount::SlowFails, Wall::Moves { by: 1_000, .. }) => (0, run.reads - 1, 1),
+                (_, Wall::Stands) => misses.on_a_hiding_wall(run.reads),
+                (_, Wall::Moves { by, .. }) if by <= -50 => misses.on_a_hiding_wall(run.reads),
                 _ => misses.expected(run.reads),
             };
             if run.waited_ms > 500 || run.extents() != expected {
@@ -3192,8 +3206,8 @@ async fn an_unfilled_cold_get_waits_500_ms_for_counts_whatever_the_wall_clock_do
 
 /// Sixteen counts in one body, each answered `d` ms into its wait. A count
 /// is charged the end of the timer step it is answered in, the steps
-/// doubling from 1 ms to 50 ms, so the wait stays within 500 ms in all
-/// whatever the wall clock does, and the counts that fit are all kept.
+/// doubling from 1 ms to 50 ms, so the wait stays within 500 ms in all and
+/// the counts that fit are kept. A wall that hides a fired timer ends them.
 async fn quick_counts_share_500_ms(fills: bool) {
     use config::HotCtlMode::{Fixed, Shadow};
     let local = tokio::task::LocalSet::new();
@@ -3214,8 +3228,8 @@ async fn quick_counts_share_500_ms(fills: bool) {
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
             .await;
-        for wall in [Wall::Stands, Wall::Moves { at: 1, by: -1 }] {
-            // (d, (counted, skipped, unsure), waited): charged 1, 8, 64 ms
+        for wall in [Wall::Ticks, Wall::Moves { at: 1, by: -1 }, Wall::Stands] {
+            // (d, (counted, skipped, unsure), waited): charged 2, 8, 64 ms
             // and so on; the count that finds too little left times out.
             for (d, extents, waited) in [
                 (1, (16, 0, 0), 16),
@@ -3224,6 +3238,13 @@ async fn quick_counts_share_500_ms(fills: bool) {
                 (53, (8, 8, 1), 7 * 53 + 52),
                 (123, (4, 12, 1), 3 * 123 + 8),
             ] {
+                // At 1 ms the wall stepping back shows 0 past the first timer.
+                let hides = matches!((wall, d), (Wall::Stands, _) | (Wall::Moves { .. }, 1));
+                let (extents, waited) = if hides {
+                    ((1, 15, 0), d)
+                } else {
+                    (extents, waited)
+                };
                 let ask = ColdAsk { wall, ..ask };
                 let run = local
                     .run_until(cold_get(Shadow, MissCount::After(d), ask))
@@ -3257,7 +3278,8 @@ async fn quick_counts_on_an_unfilled_cold_get_share_500_ms() {
 
 /// Timers that fire late must not add up. Every timer of a count starts
 /// with it, so a body waits at most 500 ms and the lateness of the one
-/// timer that ends a timeout; the wall clock, when it moves, is charged.
+/// timer that ends a timeout. A wall that moves shows the lateness and is
+/// charged; one that hides a fired timer ends the body's counts.
 async fn late_timers_never_add_up(fills: bool) {
     use config::HotCtlMode::{Fixed, Shadow};
     let local = tokio::task::LocalSet::new();
@@ -3293,8 +3315,9 @@ async fn late_timers_never_add_up(fills: bool) {
                     let ask = ColdAsk { wall, late, ..ask };
                     let run = local.run_until(cold_get(Shadow, misses, ask)).await;
                     assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
-                    let expected = match misses {
-                        MissCount::After(_) => (run.reads, 0, 0),
+                    let expected = match (misses, wall) {
+                        (_, Wall::Stands) => misses.on_a_hiding_wall(run.reads),
+                        (MissCount::After(_), _) => (run.reads, 0, 0),
                         _ => misses.expected(run.reads),
                     };
                     if run.waited_ms > 500 + late.most() || run.extents() != expected {
