@@ -687,6 +687,40 @@ class Segments(unittest.TestCase):
                 read_listing(lines)
             self.assertFalse(self.world.names & set(str(raised.exception).split()))
 
+    def test_recovery_numbers_fit_the_writer_fields(self):
+        def read(edit):
+            records, segments = copy.deepcopy(self.world.records), copy.deepcopy(self.world.segments)
+            head = records[segmented()[0]["name"]]
+            last = segments[self.a_names[-1]]["record"]
+            edit(head, last, last["extents"][0])
+            read_listing(self.world.record_lines(records, segments=segments))
+
+        def negative(head, segment, extent):
+            # Even consistent sizes cannot describe a negative final extent.
+            last = head["segments"][-1]
+            last["plain_size"] = extent["plain_size"] = -1
+            head["generation"]["size"] = last["plain_offset"] - 1
+
+        def overflow(head, segment, extent):
+            seq = 0
+            for entry, count in zip(head["segments"], [2**32 - 2, 1, 1]):
+                entry.update(seq=seq, count=count)
+                seq += count
+
+        read(lambda h, s, e: e.update(created_at=-1, key_mode=255, seq=2**32 - 1))
+        for case, edit in {
+            "negative sizes": negative,
+            "count sum": overflow,
+            "segment index": lambda h, s, e: s.update(index=2**32),
+            "extent sequence": lambda h, s, e: e.update(seq=2**32),
+            "extent offset": lambda h, s, e: e.update(plain_offset=-1),
+            "cipher size": lambda h, s, e: e.update(cipher_size=-1),
+            "key mode": lambda h, s, e: e.update(key_mode=256),
+            "key version": lambda h, s, e: h["bucket"].update(kek_version=-1),
+        }.items():
+            with self.subTest(case), self.assertRaises(Failure):
+                read(edit)
+
     def test_reads_old_and_current_listings_exactly(self):
         """A complete current listing confirms exact counts. An old one never passes: it names what to
         collect again. A listing of either format that is cut, repeated, reordered or ambiguous is refused."""

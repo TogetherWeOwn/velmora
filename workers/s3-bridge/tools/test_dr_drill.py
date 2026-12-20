@@ -1121,7 +1121,8 @@ class LedgerLinkTest(unittest.TestCase):
         path = self.work / "renamed-records.jsonl"
         path.write_text("\n".join(self.world.record_lines(records)) + "\n")
         verdict = link_ledger.run(self.work, self.ledger, path)
-        self.assertEqual((verdict["result"], verdict["findings"]), ("wrong", {"pending": 1, "record_mismatch": 1}))
+        self.assertEqual((verdict["result"], verdict["findings"]), ("wrong", {
+            "unknown_piece": 1, "unexpected_version": 1, "record_mismatch": 1}))
         self.assert_private(verdict)
 
     def test_no_false_pass(self):
@@ -1412,6 +1413,10 @@ class LedgerLinkTest(unittest.TestCase):
             "L1 a pending record of the second account under a flat name": (pending(beta, "m/"), "confirmed", {}),
             "L1 a pending record of the second account in the first's directory": (
                 pending(beta, f"m/x/{a}/"), "wrong", {"record_mismatch": 1}),
+            "a mismatched directory cannot supply a second owner": (
+                pending(alpha, f"m/x/{b}/"), "wrong", {"record_mismatch": 1}),
+            "the right version names another piece": (
+                lambda r: r[name]["extents"][0].update(id="x_" + "0" * 26), "wrong", {"record_mismatch": 1}),
             "L2 the linked version's record names another bucket": (
                 moved(w.bucket_records[alpha]), "wrong", {"record_mismatch": 1}),
             # Written while the bucket was the first account's; it may have moved since.
@@ -1491,6 +1496,14 @@ class LedgerLinkTest(unittest.TestCase):
 
         committed, uncommitted = inventory.segmented()
         self.replay_to_end()
+        # A readable segment still has to name each linked piece.
+        segments = copy.deepcopy(self.world.segments)
+        extents = segments[committed["segments"][0]["name"]]["record"]["extents"]
+        extents[-1]["id"] = "x_" + "0" * 26
+        path = self.work / "other-piece.jsonl"
+        path.write_text("\n".join(self.world.record_lines(segments=segments)) + "\n")
+        changed = link_ledger.run(self.work, self.ledger, path)
+        self.assertEqual((changed["result"], changed["findings"]), ("wrong", {"record_mismatch": 1}))
         for fault in faults:
             with self.subTest("committed", fault=fault):
                 found = verdict(committed, uncommitted, fault)

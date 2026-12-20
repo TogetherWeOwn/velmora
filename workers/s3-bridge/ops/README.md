@@ -64,21 +64,19 @@ Limits to know:
 - A write that failed after its record was stored can come back in a
   replay: one whose catalogue batch failed (the client got a 500 and
   cannot know the outcome), or one that was refused and whose record
-  could not be removed. The replay publishes it in its place in the
-  order: every write and delete that was acknowledged on the key after
-  it sorts after it and stays on top. What comes back depends on the
-  bucket's versioning when the replay runs:
-  - The current object (a GET without `versionId`) is the failed write
-    only when nothing was acknowledged on the key after it.
-  - Without versioning, the next acknowledged write replaces it and
-    nothing of it can be read.
-  - With versioning `Enabled`, it stays as an older version below the
-    acknowledged ones: the version list shows it, a GET of its
-    `versionId` reads it, and once the versions above it are deleted by
-    `versionId`, a GET without one reads it.
-  - Over a saved catalogue, the replay brings it back only if it reads
-    the record: when the restore point is before the failed write, or
-    when the margin (an hour by default) reaches back to it.
+  could not be removed. Later acknowledged writes and deletes on the
+  key sort above that record.
+  - Without versioning, a later acknowledged write replaces it.
+  - With versioning `Enabled`, replay can publish it as an older
+    version. If listed, it can be requested by `versionId`. Once the
+    entries above it are removed by `versionId`, a GET without one
+    targets it. Either read can fail if its content is unavailable.
+  - Over a saved catalogue, the replay must reach the record (check
+    the restore point and the margin, an hour by default). Even then,
+    a newer current object makes replay skip an absent older version
+    (`superseded`). With versioning, a newer live version or delete
+    marker can also block publication (`unpublishable`, or `duplicate`
+    if replay finds a live twin).
   - A DeleteObject of such a key, also when nothing is live on it,
     leaves a tombstone above the record, so the delete holds in a
     replay. The exception is a record of a write that failed before the
@@ -103,10 +101,9 @@ Limits to know:
   request answers 500 without trying again (see the limit on refused
   publications below). The record stays below everything acknowledged
   afterwards, also below the client's retry of the same bytes, which is
-  a new write, and a replay brings it back as the first limit above
-  says: with versioning `Enabled`, as one more version under the
-  client's retry. None of this depends on the clocks of Worker
-  instances.
+  a new write. With versioning `Enabled`, replay can therefore add
+  a version below the client's retry. None of this depends on the
+  clocks of Worker instances.
 - An extent restored from its article plan record alone (no pinned
   copy) is assumed posted: the record is written before the first POST,
   so a replay cannot tell an extent that was fully posted from one whose
@@ -163,16 +160,13 @@ Limits to know:
   came between the two attempts does not remove it.
 - The record of a publication that the catalogue refused is deleted
   again, three tries in all. If the store fails every one, the record
-  stays and a replay publishes it in its place in the order, as in the
-  first limit above. A refused PUT or copy answers 500 then. A
-  CompleteMultipartUpload goes on and can answer that the upload does
-  not exist (it was aborted): after a replay the key's current object
-  is then one that the client was told was not made, unless a write or
-  delete was acknowledged on the key afterwards. With versioning
-  `Enabled`, the object before it stays as an older version, and the
-  one the client was told was not made stays listed under any later
-  write or delete. Compare the replay's object and version lists with
-  what is expected. Delete such a version by its `versionId` by hand,
+  stays and replay can publish it as in the first limit above.
+  A refused PUT or copy answers 500 then. A CompleteMultipartUpload
+  can report that the upload does not exist (it was aborted). After
+  replay, the object the client was told was not made can be current
+  or, with versioning `Enabled`, listed below a later write or delete.
+  Compare the replay's object and version lists with what is expected.
+  Delete such a version by its `versionId` by hand,
   or, in a bucket without versioning, overwrite or delete the object.
 - If a bucket was made again under the name of a lost one before the
   replay, the two have different ids and data keys. The replay does not
@@ -3812,6 +3806,10 @@ nothing, when:
 - an object in it names one field twice;
 - it holds a kind its format does not, such as a plan record in a `/1`
   listing;
+- a recovery integer is outside the JSON safe range or its bridge
+  field's range (times are signed, sizes and offsets unsigned, counts
+  and sequence numbers unsigned 32-bit, key mode unsigned 8-bit), or
+  a head's total extent count overflows 32 bits;
 - a segment in it is sealed and not opened.
 
 A `/1` listing is read but never passes. It cannot show plan or
@@ -3829,7 +3827,7 @@ the rows the same request stored at the same clock reading.
 
 | Result | Exit | Meaning |
 | --- | --- | --- |
-| `confirmed` | 0 | Every confirmed fact is in the snapshot, and every record matches what the snapshot holds. |
+| `confirmed` | 0 | The snapshot agrees with the confirmed facts. All comparisons passed. Settled records can lack a matching row (see below). |
 | `unknown` | 2 | The snapshot cannot settle a fact. Nothing is shown wrong, and nothing is confirmed. |
 | `wrong` | 3 | Intact evidence contradicts the snapshot: a confirmed write it lacks, a missing or mismatched record, a record whose content is not the snapshot's, a revoked key that still has access, a piece of another account, an open upload that names a piece of another bucket. |
 | `damaged` | 4 | A record cannot be read, such as a format-2 record whose segments fail. That object's recovery is not judged. |
@@ -3843,10 +3841,11 @@ record under a newer version of its key in a bucket without
 versioning, which can never commit, and pieces the bridge took out of
 their upload (`discarded_piece`, below).
 
-**Opened records are verified by content, never by name.** The generation
-id in each record must match its path, even for an older retry with no
-catalogue row. A mismatch is `recovery_wrong_version`. A newer write
-cannot settle it.
+**Verifying a generation's content requires a matching version row.** An older retry
+without a row can be settled under a newer unversioned write.
+`records_under_a_newer_version` explains why it cannot commit. It
+does not verify that retry's content. Its generation id must still
+match its path. A mismatch is `recovery_wrong_version`, even then.
 
 A generation record's bucket must be the snapshot's bucket of its version,
 whoever owns it: the same id, wrapped bucket key (compared by SHA-256,
@@ -3983,7 +3982,7 @@ settles it:
 
 | Finding | Cannot tell apart | Settled by |
 | --- | --- | --- |
-| `unpublished_record` | A save still committing, or one lost or refused (`unpublished_floor`, `open_intent`, `no_trace`). With `floor_above`, a later write raised the floor, so this save can no longer commit. Nothing shows that the later write succeeded. Under versioning, a replay lists it below the newer versions of its key. | The ledger confirms the save: `wrong`, it was lost. A newer version of the key in a bucket without versioning: settled. |
+| `unpublished_record` | A save still committing, or one lost or refused (`unpublished_floor`, `open_intent`, `no_trace`). With `floor_above`, a later write raised the floor, so this save can no longer commit. Nothing shows that the later write succeeded. With versioning `Enabled`, replay can add it below later versions unless the saved catalogue already blocks it. | The ledger confirms the save: `wrong`, it was lost. A newer version of the key in a bucket without versioning: settled. |
 | `floor_without_record` | A raised floor whose record was never stored, or one the listing lacks. | The write committed in the snapshot, or a fresh listing. |
 | `open_write` | Stored slices whose request still runs, or died. `no_generation`: no generation id yet. | Nothing in this snapshot. Rerun later. |
 | `tombstone_unconfirmed` | A delete whose batch failed, or one that commits after T (`live_version_below`). A tombstone stored after T, or a lost floor (`above_floor`). A bucket made after T, or one the snapshot lost (`bucket_absent`). | The ledger confirms the delete: `wrong`. The delete committed in the snapshot. For `bucket_absent`, the ledger confirms the bucket: `wrong`, the snapshot lost it. |
@@ -3999,7 +3998,7 @@ settles it:
 | `missing_from_ledger.*` | A row committed after the ledger was cut, or never confirmed. | A ledger cut after that commit. |
 | `floor_above_ledger` | A floor raised over the one the ledger confirmed: a write or delete in flight at T, refused, or a delete another delete beat to the key (`record_listed`), or one that stopped before its record (`no_record`). A delete that finds nothing stores nothing. | A ledger cut after that write or delete. A floor below the ledger's stays `wrong`. |
 | `marker_removal_unrecorded` | A delete marker removed by a `versionId` delete or replaced while `Suspended` (the row stays, without its flag). No record holds a removal, as [Known limit of record replay](#bucket-versioning) says: a replay of the records puts the marker back unless a newer entry hides it, and a restore from a branch saved before the removal keeps it under any later write. Its bytes are the versions listed below it. | Nothing offline: no input tells when the branch was saved. After a restore, compare the key's versions with the source and delete by `versionId` each marker the source no longer lists. |
-| `replay_differs` | A version deleted for good or replaced while `Suspended`, which a replay publishes again (`version_removed`); a null version or marker, which a replay into the bucket set `Enabled` lists under its own id (`null_version`); a marker under a newer version, which a replay drops (`marker_dropped`); or a difference none of these names (`other`, bytes unknown). Its bytes are that entry's, or for `marker_dropped` the versions listed below the marker. | Nothing offline. Restore the bucket from a branch, or check its versions after a replay. |
+| `replay_differs` | A version deleted for good or replaced while `Suspended`, which a replay publishes again (`version_removed`); a null version or marker, which a replay into the bucket set `Enabled` lists under its own id (`null_version`); a marker under a newer version, which a replay drops (`marker_dropped`); a stored tombstone that replay adds as a marker without a snapshot row (`marker_added`, zero bytes, no proof the delete committed); or a difference none of these names (`other`, bytes unknown). Its bytes are that entry's, or for `marker_dropped` the versions listed below the marker. | Nothing offline. Restore the bucket from a branch, or check its versions after a replay. |
 | `discard_unproven` | A part taken out of its upload, or one a Complete still in flight names in a record a replay would publish. | An acknowledged write or delete of the key, which takes the mark away. The record in a fresh listing, and the ledger's answer for its version. |
 
 ### Judging the links against the ledger
@@ -4021,8 +4020,10 @@ Inputs, all private to the operator:
   written by whatever confirmed the writes, never read from the
   catalogue.
 - `--records`: the opened recovery listing in `pg_inventory.py`'s
-  format, complete and cut after the ledger. It says which
-  versions were written but never committed, and whose they are.
+  format, complete and cut after the ledger. A generation absent from
+  the ledger is `pending`. It may have committed after the cutoff,
+  still be in flight or have failed. Check a later independent ledger
+  for confirmation.
   A `/1` listing gives at most `unknown`, with `listing_lacks` and
   `collect_again`, as above.
 
@@ -4031,8 +4032,8 @@ It prints one JSON line of counts and names nothing:
 | Result | Exit | Meaning |
 | --- | --- | --- |
 | `confirmed` | 0 | Every missing piece links to exactly the versions the ledger confirms. |
-| `unknown` | 2 | The evidence cannot settle it yet: a drill or replay that did not finish (`drill_unfinished`, `replay_unfinished`), unlinked pieces, `pending` writes that were never committed, a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
-| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`), a linked version without its record (`record_missing`) or with a record of another bucket, key or id, or any record, committed or pending, whose path and contents name two accounts or two ids (`record_mismatch`). Recovery is wrong. |
+| `unknown` | 2 | The evidence cannot settle it yet: a drill or replay that did not finish (`drill_unfinished`, `replay_unfinished`), unlinked pieces, writes the ledger does not confirm (`pending`), a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
+| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`), a linked version without its record (`record_missing`) or with a record that omits the linked piece or names another bucket, key or id, or any record whose path and contents name two accounts or two ids (`record_mismatch`). Recovery is wrong. |
 | `damaged` | 4 | The records listing is damaged evidence. Recovery is not judged. |
 | `refused` | 1 | An input is missing or cannot be read or decoded (see below), the ledger or listing is truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
 
@@ -4066,18 +4067,20 @@ a ledger or listing that is missing, a directory, or not UTF-8, a
 group or others. The line names no path and quotes no input, so find
 the input by checking each one.
 
-A piece's owner comes from the ledger and from the uncommitted records
-that name it. A piece belongs to one account, so two candidates mean one
-source is wrong, and the tool cannot say which: `ambiguous_owner`,
+A piece's possible owners come from the ledger and intact pending
+records that name it. A record whose generation id or named account
+disagrees with its path supplies no owner or pending link.
+A piece belongs to one account, so two candidates mean one source
+is wrong, and the tool cannot say which: `ambiguous_owner`,
 whichever record is listed first. The ledger's piece facts, or a fresh
 listing without the stray record, settle it. A record's path names no
 account under the bridge's layouts (see Owner mapping above).
 
 `damaged` means a format-2 record's segment is missing, truncated,
 from another record, or fails its head's digest. `damaged_record`
-counts such records, committed or not. A damaged record that was never
-committed leaves its pieces unknown. A piece only it could explain is
-`unattributed_piece`, not `unknown_piece`. That piece may be that
+counts such records. A damaged pending record leaves its pieces
+unknown. A piece only it could explain is `unattributed_piece`,
+not `unknown_piece`. That piece may be that
 record's own, so it says nothing against recovery. A wrong link stays
 `wrong` even beside damage, because it comes from intact evidence:
 the ledger, or an intact record. When `damaged_record` is in the

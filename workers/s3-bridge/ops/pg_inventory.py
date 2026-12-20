@@ -379,6 +379,14 @@ def read_catalogue(pg_env):
     return facts
 
 
+# Unsigned fields in recovery.rs. Clock readings are signed.
+RECORD_UINT_BITS = {
+    "v": 32, "kek_version": 32, "size": 64, "seq": 32, "plain_offset": 64, "plain_size": 64,
+    "cipher_size": 64, "key_mode": 8, "count": 32, "index": 32, "plan_rev": 32, "idx": 32,
+    "cipher_offset": 64, "cipher_len": 64,
+}
+
+
 def fields(obj, spec, what):
     """Exactly the fields of spec, each of its type; binary fields are standard padded base64."""
     require(isinstance(obj, dict) and set(obj) == set(spec), f"{what} fields are incomplete or unknown")
@@ -394,6 +402,8 @@ def fields(obj, spec, what):
         else:
             ok = isinstance(value, typ) and (typ is bool or type(value) is not bool)
             require(ok and (type(value) is not int or safe_int(value)), f"{what} {name} is invalid")
+            if name in RECORD_UINT_BITS:
+                require(0 <= value < 1 << RECORD_UINT_BITS[name], f"{what} {name} is invalid")
         out[name] = value
     return out
 
@@ -488,6 +498,7 @@ def parse_record(row):
             require(e["seq"] == seq and e["plain_offset"] == offset and e["count"] > 0 and len(e["sha256"]) == 32,
                     "format 2 head segments do not follow on")
             seq, offset = seq + e["count"], offset + e["plain_size"]
+            require(seq < 1 << 32, "format 2 head extent count overflows u32")
         gen = fields(head["generation"], GENERATION_RECORD, "record generation")
         require(re.fullmatch(r"s_[0-9a-z]{1,64}", head["set"]) and 0 < len(entries) <= MAX_SEGMENTS
                 and offset == gen["size"], "format 2 head is malformed")
@@ -735,7 +746,7 @@ def recovery(actual, records, revoked):
             notes["recovery_unreadable"]["checks"].update(record["unreadable"])
         if any(g > gid for g in rows_on[key]) and versioning.get(key[:2]) is None:
             # Ids on a key only grow and a publication must be above every row: it can never commit,
-            # and a replay retires it under the newer version. With versioning a replay lists it.
+            # and a replay retires it under the newer version. With versioning a replay can list it.
             settled["records_under_a_newer_version"].append(size)
             continue
         floor = floors.get(key)
@@ -806,12 +817,15 @@ def recovery(actual, records, revoked):
             # The delete failed, or commits after the snapshot.
             found["tombstone_unconfirmed"].append(sum(live))
             notes["tombstone_unconfirmed"]["evidence"]["live_version_below" if live else "above_floor"] += 1
-        else:
-            covering[ident].append(t["id"])
-            if not timed:
-                # Minted above its clock, and its delete retired nothing: no row holds its time.
-                found["tombstone_time_unproven"].append(0)
-    for ident, gids in rows_on.items():
+            # Even an unconfirmed delete can add a marker on replay.
+            if marker or versioning.get(ident[:2]) is None:
+                continue
+        elif not timed:
+            # Minted above its clock, and its delete retired nothing: no row holds its time.
+            found["tombstone_time_unproven"].append(0)
+        covering[ident].append(t["id"])
+    for ident in rows_on.keys() | covering.keys():
+        gids = rows_on[ident]
         if versioning.get(ident[:2]) is None:
             # A replay deletes the key for any newer tombstone (no versions to keep).
             for gid in gids:
@@ -935,17 +949,14 @@ def replayed(contents, tombstones):
 
 def replay_versions(rows, recorded, found, notes):
     """A key of a bucket with versioning against a replay of its stored records.
-    `rows`: (id, version, deleted_by) of each generation of the key; `recorded`: its confirmed tombstones."""
+    `rows`: (id, version, deleted_by) of each generation of the key; `recorded`: its tombstones to replay."""
     contents = [gid for gid, a, by in rows if not was_marker(a, by)]
     sizes = {gid: a["size"] for gid, a, _ in rows}
     # Every entry the snapshot lists, newest first: removing each by its id in turn shows the next.
     listed = [(gid, a["delete_marker"], a["versioned"] != 1)
               for gid, a, _ in sorted(rows, key=lambda r: r[0], reverse=True) if a["state"] == "live" or a["delete_marker"]]
 
-    def replay_of(tombstones):
-        # A tombstone whose delete has no row is left to the floor and the ledger to judge.
-        return [e for e in replayed(contents, tombstones) if e[0] in sizes]
-    replay = replay_of(recorded)
+    replay = replayed(contents, recorded)
     before = sum(map(len, found.values()))
     deletes = defaultdict(list)
     removed = [gid for gid, a, by in rows if was_marker(a, by) and not a["delete_marker"]]
@@ -960,7 +971,7 @@ def replay_versions(rows, recorded, found, notes):
         else:
             # Needed for a marker the snapshot lists, or when it changes a replay that already differs.
             missing = t not in recorded and (t in markers or replay != listed
-                                             and replay_of({*recorded, t}) != replay)
+                                             and replayed(contents, {*recorded, t}) != replay)
         if missing:
             found["recovery_missing.tombstone"] += [a["size"] for _, a in rows_deleted]
     shown = {gid for gid, _, _ in replay}
@@ -981,7 +992,11 @@ def replay_versions(rows, recorded, found, notes):
         # later write: the same rows fit both histories.
         found["marker_removal_unrecorded"].append(sum(sizes[g] for g, m, _ in listed if g < gid and not m))
     for gid, marker, _ in replay:
-        if gid not in entries and not marker:
+        if marker and gid not in sizes:
+            # The floor can cover a stored tombstone whose delete never committed.
+            found["replay_differs"].append(0)
+            notes["replay_differs"]["evidence"]["marker_added"] += 1
+        elif gid not in entries and not marker:
             # Deleted for good, or replaced while `Suspended`: no record holds that either.
             found["replay_differs"].append(sizes[gid])
             notes["replay_differs"]["evidence"]["version_removed"] += 1

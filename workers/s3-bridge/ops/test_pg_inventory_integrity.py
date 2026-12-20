@@ -695,19 +695,48 @@ class Integrity(inventory.Catalogue):
             w = scenario()
             w.delete_attempt(w.handles["alpha"], "gone")
             return w
+
+        def above_current():
+            w = scenario()
+            alpha = w.handles["alpha"]
+            w.put(alpha, "live", [2])
+            w.delete_attempt(alpha, "live")
+            return w
+
+        def below_marker():
+            w = scenario()
+            key = w.key("gone")
+            marker = next(r for r in w.records.values() if "deleted_at" in r and r["key"] == key)
+            at = marker["deleted_at"] - 1
+            w.tombstone(w.handles["alpha"], key, w.generation_id(at), at)
+            return w
+
+        def below_newer():
+            w = scenario()
+            alpha = w.handles["alpha"]
+            w.delete_attempt(alpha, "later")
+            w.put(alpha, "later", [2])
+            return w
+
+        added = {"replay_differs": {"count": 1, "bytes": 0, "evidence": {"marker_added": 1}}}
         self.assert_worlds({
+            "an unconfirmed delete above the current version": (above_current, {"unknown": {
+                **floor, **added, "tombstone_unconfirmed": {"count": 1, "bytes": 2,
+                                                           "evidence": {"live_version_below": 1}}}}),
+            "an extra marker below a confirmed marker": (below_marker, {"unknown": added}),
+            "control: a later version stops the marker": (below_newer, {}),
             "control: a later save stored its record": (racing(save, True), {"unknown": {
                 **floor, **unpublished(2, 13, floor_above=1, unpublished_floor=1)}}),
             "a later save raised the floor and stopped before its record": (racing(save, False), {"unknown": {
                 **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
-            "control: a later delete stored its tombstone": (racing(delete, True), {"unknown": {
-                **floor, **unpublished(1, 4, floor_above=1)}}),
+            "a delete stored its tombstone on a key with no rows": (racing(delete, True), {"unknown": {
+                **floor, **added, **unpublished(1, 4, floor_above=1)}}),
             "a later delete raised the floor and stopped before its tombstone": (racing(delete, False), {"unknown": {
                 **floor, **gap, **unpublished(1, 4, floor_above=1)}}),
             # Over the floor the ledger confirmed: a delete in flight, refused, or one another delete
             # beat to it (delete.rs commit_delete). A delete that finds nothing stores nothing.
             "a later delete stored its tombstone above a confirmed floor": (deleted_again, {"unknown": {
-                "floor_above_ledger": {"count": 1, "bytes": 0, "evidence": {"record_listed": 1}}}}),
+                **added, "floor_above_ledger": {"count": 1, "bytes": 0, "evidence": {"record_listed": 1}}}}),
         })
 
     def test_parts_of_an_open_upload_are_no_orphans(self):

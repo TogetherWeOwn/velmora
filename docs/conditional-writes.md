@@ -151,11 +151,11 @@ So DeleteObjects answers the way S3 does for long operations:
 - The answer `412`/`404` is given only when the recovery record of the
   refused write is gone. If the record cannot be removed, or a replay
   has already read it, the answer is `500` and the outcome is not known
-  to the client; the record that stays sorts below the write that took
-  the key, so a replay keeps that write on top. With versioning
-  `Enabled`, the replay lists the refused write as an older version
-  below it, and a GET reads it once the versions above it are deleted
-  by `versionId`.
+  to the client. A retained record sorts below the write that took
+  the key. With versioning `Enabled`, replay can publish the refused
+  write as an older version. If listed, it can become current when
+  the versions above it are removed by `versionId`. A GET then
+  targets it, but can still fail if its content is unavailable.
 - A DeleteObject stores its tombstone before it changes the catalogue.
   One that is then answered `500` or `503` (in DeleteObjects: a key
   reported with `InternalError`, `ServiceUnavailable` or `SlowDown`), or

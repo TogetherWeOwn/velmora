@@ -17,16 +17,17 @@ with exit 0 under the same pass number. Otherwise the result is unknown
 not establish that the earlier piece list survived. Check it against
 the drill's saved link counts. Unverified totals are JSON null.
 
-A generation record is written before its commit: a version the listing
-names but the ledger never confirmed is `pending`, neither a missing
-version nor a confirmed link, and still belongs to the account its record names.
-A link to it is pending only from a piece its intact record names, for
-the record's account; from any other piece it is `unexpected_version`.
+A listed generation absent from the ledger is `pending`. Its write may
+have committed after the cutoff, still be in flight or have failed.
+A record that disagrees with its path supplies no owner or pending link.
+For an intact record, only links to pieces it names for its own account
+can be pending. Other links to that generation are `unexpected_version`.
 
 Each version a missing piece links to restores from its own record: one
-the listing lacks is `record_missing`, and one of another bucket, key or
-id is `record_mismatch`. A record of another owner of the same bucket was
-written before a move, or is wrong: `owner_unconfirmed`, unknown. A record
+the listing lacks is `record_missing`. One that omits the linked piece
+or names another bucket, key or id is `record_mismatch`. A record of
+another owner of the same bucket may predate a move or be wrong
+(`owner_unconfirmed`, unknown). A record
 whose name and contents name two accounts, or two ids, is `record_mismatch`,
 committed or not. The bridge stores every account's records under one layout
 (RECORD_LAYOUT: flat, or the default tenant's directory), so neither of
@@ -40,7 +41,7 @@ saying whose it is is refused.
 
 A format-2 record whose segments fail its head is a `damaged_record`,
 committed or not: the listing is damaged evidence. The pieces of a
-damaged uncommitted record are unknown, so a piece that only such a
+damaged pending record are unknown, so a piece that only such a
 record could explain is `unattributed_piece`, never `unknown_piece`.
 
 A listing in the first format holds no plan or revocation records. It is
@@ -76,6 +77,10 @@ WRONG = frozenset({"missing_version", "unexpected_version", "stale_state", "fore
 DAMAGED = frozenset({"damaged_record", "unattributed_piece"})
 
 
+def matches_path(gid, record):
+    return gid == record["ident"][3] and pg_inventory.named_owner(record["tenant"]) in (None, record["ident"][0])
+
+
 def ledger_links(ledger, records):
     """Per piece, the versions the ledger confirms use it, the accounts that
     may own it (the ledger's, and those of the pending records that name
@@ -93,7 +98,7 @@ def ledger_links(ledger, records):
     claims, damaged, damaged_pending = set(), 0, set()
     for gid, record in records["generation"].items():
         damaged += bool(record["unreadable"])
-        if gid not in versions:
+        if gid not in versions and matches_path(gid, record):
             if record["unreadable"]:
                 damaged_pending.add(gid)
                 continue
@@ -104,19 +109,18 @@ def ledger_links(ledger, records):
 
 
 def record_faults(ledger, records, linked):
-    """The records of the `linked` versions against the ledger, and every record's name against its contents."""
+    """Check each version's expected pieces and identity, and every record's name against its contents."""
     idents = {i[3]: i for i, _ in ledger["version"]}
     generations = records["generation"]
     found = Counter()
-    mismatched = {gid for gid, r in generations.items()
-                  if gid != r["ident"][3] or pg_inventory.named_owner(r["tenant"]) not in (None, r["ident"][0])}
-    for gid in linked:
+    mismatched = {gid for gid, r in generations.items() if not matches_path(gid, r)}
+    for gid, pieces in linked.items():
         record = generations.get(gid)
         if record is None:
             found["record_missing"] += 1
         elif record["unreadable"] or gid in mismatched:
             continue
-        elif record["ident"][1:] != idents[gid][1:]:
+        elif record["ident"][1:] != idents[gid][1:] or not pieces <= record["content"].keys():
             mismatched.add(gid)
         elif record["ident"][0] != idents[gid][0]:
             found["owner_unconfirmed"] += 1
@@ -176,10 +180,13 @@ def compare(work, ledger, records):
     # A damaged pending record may hold a piece no intact record names.
     unknown = "unattributed_piece" if damaged_pending else "unknown_piece"
     linked = 0
+    expected = defaultdict(set)
     for piece, of in evidence.pieces.items():
         if of != catalogue:
             found["stale_mapping"] += 1
             continue
+        for gid, _, _ in want.get(piece, ()):
+            expected[gid].add(piece)
         if answers[piece] > 1:
             found["linked_twice"] += 1
         answer = evidence.links.get((catalogue, piece))
@@ -222,8 +229,7 @@ def compare(work, ledger, records):
             found["missing_version"] += len({v[0] for v in lost} - restated)
             if held:
                 found["pending"] += 1
-    found.update(record_faults(ledger, records, {v[0] for piece, of in evidence.pieces.items()
-                                                 if of == catalogue for v in want[piece]}))
+    found.update(record_faults(ledger, records, expected))
     # A clean last pass can survive the loss of the earlier pass that found the pieces.
     counted = piece_total(state.data["facts"].get("replay_links")) == len(evidence.pieces) + evidence.unlisted
     if not counted and not found["unlinked"]:
