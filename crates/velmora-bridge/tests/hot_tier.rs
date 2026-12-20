@@ -2830,8 +2830,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     let timer = FixedClock::new(T0);
     let clock = timer.clone();
     let timers = std::cell::Cell::new(0);
-    // A count makes its first step's timer, 1 ms, and its deadline in one
-    // go: never the real-time poll or backoff, whatever the deadline's length.
+    // A count makes its timers 1, 2, 4 ... in one go, before any is polled;
+    // those are never the real-time poll or backoff, whatever their length.
     let step = Rc::new(std::cell::Cell::new(None));
     let mut budget =
         ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {

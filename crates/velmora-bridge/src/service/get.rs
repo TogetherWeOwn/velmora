@@ -265,10 +265,10 @@ impl CountWait {
     }
 }
 
-/// Waits at most `wait` ms for `f`, says what to charge and hands back the
-/// first step's timer if none fired. Each step starts as the one before
-/// fires, so a fired step proves its end passed: a wall showing less costs
-/// all of `wait`. Else a reply costs the next end, or the wall and 1 ms.
+/// Waits at most `wait` ms for `f` and says what to charge. Every step starts
+/// with `f`: a pending step bounds the wait but for its own lateness, and a
+/// fired one proves its end passed, so a wall showing less costs all of
+/// `wait`. A reply costs the next step's end, or the wall and 1 ms if more.
 async fn wait_in_steps<F: Future>(
     sleep: &Sleeper,
     wait: u32,
@@ -279,20 +279,19 @@ async fn wait_in_steps<F: Future>(
         (end < wait).then(|| (end + end.clamp(1, COUNT_STEP_MS)).min(wait))
     })
     .collect();
-    let mut step = Some(sleep(ends[0]));
-    let mut deadline = sleep(wait);
-    let mut fired = 0;
+    let mut timers: Vec<_> = ends.iter().map(|&end| Some(sleep(end))).collect();
     let mut f = core::pin::pin!(f);
     let out = poll_fn(|cx| {
-        if deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        for timer in &mut timers {
+            if timer
+                .as_mut()
+                .is_some_and(|t| t.as_mut().poll(cx).is_ready())
+            {
+                *timer = None;
+            }
         }
-        while step
-            .as_mut()
-            .is_some_and(|t| t.as_mut().poll(cx).is_ready())
-        {
-            fired += 1;
-            step = ends.get(fired).map(|&end| sleep(end - ends[fired - 1]));
+        if timers.last().is_some_and(Option::is_none) {
+            return Poll::Ready(None);
         }
         f.as_mut().poll(cx).map(Some)
     })
@@ -301,13 +300,10 @@ async fn wait_in_steps<F: Future>(
         return (None, wait, None);
     };
     let wall = u32::try_from(wall_ms()).unwrap_or(0);
-    let next = ends
-        .get(fired)
-        .map_or(wait, |&end| end.max(wall + 1).min(wait));
-    match fired.checked_sub(1) {
-        Some(last) if wall < ends[last] => (Some(out), wait, None),
-        Some(_) => (Some(out), next, None),
-        None => (Some(out), next, step),
+    match timers.iter().rposition(Option::is_none) {
+        Some(fired) if wall < ends[fired] => (Some(out), wait, None),
+        Some(fired) => (Some(out), ends[fired + 1].max(wall + 1).min(wait), None),
+        None => (Some(out), ends[0].max(wall + 1).min(wait), timers[0].take()),
     }
 }
 
