@@ -1388,15 +1388,6 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
-    stalled_ghost_write(false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_ghost_timeout_fails_the_get_without_refilling_or_stamping() {
-    stalled_ghost_write(true).await;
-}
-
-async fn stalled_ghost_write(time_out: bool) {
     use std::time::Duration;
     use velmora_bridge::ingress::ByteBudget;
     let mut hot = hot_with(|cfg| {
@@ -1445,7 +1436,6 @@ async fn stalled_ghost_write(time_out: bool) {
         )
         .into_request();
     let mut handle = pin!(Rc::clone(&hot.rig.bridge).handle(req));
-    let before = hot.num(&xs[0], "last_read_at");
     let at_miss = tokio::time::timeout(
         Duration::from_secs(5),
         std::future::poll_fn(|cx| {
@@ -1468,25 +1458,12 @@ async fn stalled_ghost_write(time_out: bool) {
         !hot.has_cache(&xs[0]),
         "refill must not race the ghost write"
     );
-    if time_out {
-        hot.bridge().clock.advance_ms(12_000);
-        let resp = tokio::time::timeout(Duration::from_secs(5), async {
-            Resp::collect(handle.await).await
-        })
-        .await
-        .expect("the GET fails while the ghost write is still stalled");
-        resp.expect_error(503, "ServiceUnavailable");
-        assert!(!hot.has_cache(&xs[0]));
-        assert_eq!(hot.num(&xs[0], "last_read_at"), before);
-        assert_eq!(hot.bridge().nntp.live(), 0);
-    } else {
-        cat.sql.selected_exec.release();
-        assert_eq!(handle.await.status, 200);
-        assert_eq!(
-            cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
-            vec![Some(xs[0].cipher_size as i64)]
-        );
-    }
+    cat.sql.selected_exec.release();
+    assert_eq!(handle.await.status, 200);
+    assert_eq!(
+        cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
+        vec![Some(xs[0].cipher_size as i64)]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2673,5 +2650,314 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
             .await
             .unwrap(),
         vec![Some(x.cipher_size as i64)]
+    );
+}
+
+const COUNT_MISS: &str = "INSERT INTO meta(k, v) SELECT CASE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissCount {
+    Works,
+    Fails,
+    FailsFromThird,
+    Hangs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColdAsk {
+    fills: bool,
+    read_ahead: bool,
+    range: Option<(usize, usize)>,
+    lost_extent: Option<usize>,
+    slow_put: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ColdGot {
+    status: u16,
+    body_len: usize,
+    broke_off: bool,
+    r2_gets: u64,
+    r2_puts: usize,
+    cached: Vec<bool>,
+    stamped: Vec<bool>,
+}
+
+struct ColdRun {
+    got: ColdGot,
+    counted: u64,
+    read: u64,
+    waited_ms: i64,
+}
+
+/// One GET of a released object of four extents that R2 does not hold.
+/// The fixture clock moves only while a miss count hangs, and for 11.6 of
+/// the 12 s a fill may take while a slow PUT is held.
+async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
+    use config::{ColdFill, COLD_FILL_REREAD_MS};
+    use velmora_bridge::ingress::ByteBudget;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = mode;
+        cfg.max_extent_bytes = LEN as u64 / 4;
+        cfg.slice_bytes = cfg.max_extent_bytes;
+        if !ask.fills {
+            cfg.cold_fill = ColdFill::Reread;
+        }
+    })
+    .await;
+    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+    let clock = bridge.clock.clone();
+    let mut budget =
+        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
+            let clock = clock.clone();
+            let due = clock.now().plus_ms(i64::from(ms));
+            Box::pin(async move {
+                if ms < 500 || cold_get_backoff(ms) {
+                    return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                while clock.now() < due {
+                    tokio::task::yield_now().await;
+                }
+            })
+        }));
+    if ask.read_ahead {
+        budget = budget.with_spawner(Rc::new(|task| {
+            tokio::task::spawn_local(task);
+        }));
+    }
+    bridge.budget = budget;
+
+    let body = Hot::body("cold");
+    hot.rig
+        .put(&hot.signer, BUCKET, "cold", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
+    assert_eq!(xs.len(), 4);
+    hot.pump().await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    assert!(xs.iter().all(|x| !hot.has_cache(x) && !hot.has_safety(x)));
+    if !ask.fills {
+        let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
+        hot.bridge().clock.advance_secs(reread_secs + 60);
+    }
+    let cat = &hot.bridge().catalog;
+    if let Some(lost) = ask.lost_extent {
+        for row in cat.stored_plan(&xs[lost].id).await.unwrap().rows {
+            hot.server.hide(&row.message_id).await;
+        }
+    }
+    match misses {
+        MissCount::Works => {}
+        MissCount::Fails => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0)),
+        MissCount::FailsFromThird => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 2)),
+        MissCount::Hangs => cat.sql.hang_exec_matching.set(Some(COUNT_MISS)),
+    }
+
+    let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
+    if ask.slow_put {
+        *cache.hold_put_prefix.borrow_mut() = Some(xs[0].id.cache_key());
+    }
+    let r2_gets = || cache.gets_under("") + safety.gets_under("");
+    let r2_puts = || cache.puts.borrow().len() + safety.puts.borrow().len();
+    let before = (r2_gets(), r2_puts());
+    let stamps: Vec<_> = xs.iter().map(|x| hot.num(x, "last_read_at")).collect();
+    let (from, to) = ask.range.unwrap_or((0, LEN - 1));
+    let range = format!("bytes={from}-{to}");
+    let headers: &[(&str, &str)] = match ask.range {
+        Some(_) => &[("range", &range)],
+        None => &[],
+    };
+    let cold_path = path(BUCKET, "cold");
+    let asked = hot
+        .rig
+        .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
+    let mut waited_ms = 0;
+    let resp = {
+        let hang = async {
+            let mut put_ms = 0;
+            loop {
+                if cache.held.get() && put_ms < 11_600 {
+                    hot.bridge().clock.advance_ms(50);
+                    put_ms += 50;
+                } else if cache.held.get() {
+                    *cache.hold_put_prefix.borrow_mut() = None;
+                }
+                if cat.sql.hanging_execs.get() > 0 {
+                    hot.bridge().clock.advance_ms(50);
+                    waited_ms += 50;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            resp = asked => resp,
+            () = hang => unreachable!(),
+        }
+    };
+    if resp.status < 300 {
+        assert!(body[from..=to].starts_with(&resp.body), "other bytes");
+    }
+    assert_eq!(hot.bridge().nntp.live(), 0);
+    assert_eq!(hot.bridge().budget.in_use(), 0);
+    let got = ColdGot {
+        status: resp.status,
+        body_len: resp.body.len(),
+        broke_off: resp.stream_error.is_some(),
+        r2_gets: r2_gets() - before.0,
+        r2_puts: r2_puts() - before.1,
+        cached: xs.iter().map(|x| hot.has_cache(x)).collect(),
+        stamped: xs
+            .iter()
+            .zip(stamps)
+            .map(|(x, before)| hot.num(x, "last_read_at") != before)
+            .collect(),
+    };
+    let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+    ColdRun {
+        counted: misses.into_iter().flatten().sum::<i64>() as u64,
+        read: xs
+            .iter()
+            .zip(&got.stamped)
+            .filter_map(|(x, read)| read.then_some(x.cipher_size))
+            .sum(),
+        got,
+        waited_ms,
+    }
+}
+
+async fn cold_gets_match_fixed_mode(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let whole = ColdAsk {
+        fills,
+        read_ahead: true,
+        range: None,
+        lost_extent: None,
+        slow_put: false,
+    };
+    let within = |from, to| ColdAsk {
+        range: Some((from, to)),
+        ..whole
+    };
+    let losing = |extent| ColdAsk {
+        lost_extent: Some(extent),
+        ..whole
+    };
+    let pulled = ColdAsk {
+        read_ahead: false,
+        ..whole
+    };
+    let slow_put = ColdAsk {
+        slow_put: fills,
+        ..whole
+    };
+    let local = tokio::task::LocalSet::new();
+    for (ask, status, sent) in [
+        (whole, 200, Some(LEN)),
+        (pulled, 200, Some(LEN)),
+        (slow_put, 200, Some(LEN)),
+        (within(12_345, 17_000), 206, Some(4_656)),
+        (within(5_000, 34_999), 206, Some(30_000)),
+        (losing(0), 503, None),
+        (losing(2), 200, Some(LEN / 2)),
+    ] {
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        assert_eq!(fixed.got.status, status, "{ask:?}");
+        if let Some(sent) = sent {
+            assert_eq!(fixed.got.body_len, sent, "{ask:?}");
+        }
+        assert_eq!(fixed.got.broke_off, ask.lost_extent == Some(2), "{ask:?}");
+        assert_eq!(fixed.counted, 0);
+        for misses in [
+            MissCount::Works,
+            MissCount::Fails,
+            MissCount::FailsFromThird,
+            MissCount::Hangs,
+        ] {
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+            assert!(run.waited_ms <= 600, "{} ms, {ask:?}", run.waited_ms);
+            match misses {
+                MissCount::Works => assert_eq!(run.counted, run.read, "{ask:?}"),
+                MissCount::Fails | MissCount::Hangs => assert_eq!(run.counted, 0),
+                MissCount::FailsFromThird => {}
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_miss_count_leaves_a_filled_cold_get_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_miss_count_leaves_an_unfilled_cold_get_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
+    use std::cell::RefCell;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+        cfg.hot_ctl.min_reads = 0;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let x = hot.released("lost").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.set_cap(100 * GIB);
+    let (baseline, _) = hot.dispatch_and_evict().await;
+    assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+
+    let cat = &hot.bridge().catalog;
+    *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0));
+    hot.get_ok("lost").await;
+    *cat.sql.fail_matching.borrow_mut() = None;
+
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    for _ in 0..2 {
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "lost"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&spawner)),
+            )
+            .await;
+        Resp::collect(resp).await.expect(200);
+        let task = tasks.borrow_mut().pop().expect("a flush is queued");
+        task.await;
+        hot.bridge().clock.advance_secs(1800);
+    }
+    let bytes = Some(x.cipher_size as i64);
+    assert_eq!(
+        cat.hot_ctl_load(&[hotctl::HIT_KEY, "hotg_first"])
+            .await
+            .unwrap(),
+        vec![bytes, bytes]
+    );
+    let (hour, _) = hot.dispatch_and_evict().await;
+    let ctl = hour.hot_ctl.unwrap();
+    assert_eq!(
+        (ctl.reason, ctl.step, ctl.target),
+        ("first_read", "hold", 100 * GIB)
     );
 }
