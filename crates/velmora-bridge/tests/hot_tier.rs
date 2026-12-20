@@ -3488,3 +3488,70 @@ async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
     clock.advance_secs(3600);
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
 }
+
+/// Where a flush's background task is dropped while its isolate lives on.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    RetrySleep,
+    DoubtWrite,
+    CountsWrite,
+}
+
+/// A flush's task is dropped at `at`, and the catalogue is well again.
+/// Half an hour later a flush fails (`later`), and half an hour after that
+/// one lands. However the first ended, the hour must not shrink.
+async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    match at {
+        Cancel::RetrySleep => sql.fail_batches.set(2),
+        Cancel::DoubtWrite => {
+            sql.fail_batches.set(1);
+            sql.stall_batch_key.set(Some(hotctl::UNSURE_KEY));
+        }
+        Cancel::CountsWrite => sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0])),
+    }
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending(), "{at:?}");
+    assert_eq!(sql.stall_batch_key.get(), None, "{at:?}");
+    drop(first);
+    sql.selected_batch.release();
+    sql.fail_batches.set(0);
+
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(1800);
+    let next = run.get().await.expect("a flush is queued");
+    run.run(next, later).await;
+    clock.advance_secs(1800);
+    let last = run.get().await.expect("a flush is queued");
+    run.run(last, Flush::Lands).await;
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1, "{at:?}");
+    assert_eq!(
+        run.decide().await,
+        ("hold_unsure", "hold", 100 * GIB),
+        "{at:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_wait_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_write_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::DoubtWrite, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_before_it_landed_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_dropped_in_its_write_is_reported_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::CountsWrite, Flush::Lands).await;
+}
