@@ -1,3 +1,5 @@
+use core::cmp::Ordering::Equal;
+
 use crate::config::{HotCtlConfig, HotCtlMode, MISS_USD_PER_GIB};
 use crate::types::{HotShape, UnixMs};
 
@@ -277,55 +279,75 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
 
     let rho = stamped as f64 / tau;
     let rates = &rates;
-    let reads = (rates.hit + rates.miss.iter().sum::<f64>()) / EXTENT_BYTES as f64;
     let horizon = f64::from(cfg.horizon_h);
-    let first = rates.miss[FIRST] + rates.miss[UNSURE];
-    let active = rates.hit + sum_between(rates, 0., horizon) + first;
-    let hit = (active > 0.).then(|| rates.hit / active);
+    // What `rates` ask the cap to be, with their unsure misses as first reads.
+    let wish = |rates: &Rates| {
+        let reads = (rates.hit + rates.miss.iter().sum::<f64>()) / EXTENT_BYTES as f64;
+        let first = rates.miss[FIRST] + rates.miss[UNSURE];
+        let active = rates.hit + sum_between(rates, 0., horizon) + first;
+        let hit = (active > 0.).then(|| rates.hit / active);
+        let under_floor = hit.is_some_and(|h| h < cfg.hit_floor);
+        let (want, reason) = if reads < cfg.min_reads as f64 {
+            (cfg.min_bytes as f64, Reason::Idle)
+        } else {
+            let cx = under_floor
+                .then(|| {
+                    REUSE_HOURS
+                        .into_iter()
+                        .map(f64::from)
+                        .take_while(|&edge| edge <= horizon)
+                        .find(|&edge| {
+                            (rates.hit + sum_between(rates, 0., edge)) / active >= cfg.hit_floor
+                        })
+                })
+                .flatten();
+            let cost = REUSE_HOURS.into_iter().rev().map(f64::from).find(|&edge| {
+                edge <= horizon
+                    && edge > tau
+                    && sum_between(rates, tau, edge) * DAYS_PER_MONTH * MISS_USD_PER_GIB
+                        > rho * (edge - tau) * STORAGE_USD_PER_GIB_MONTH
+            });
+            match (cx, cost) {
+                (Some(a), Some(b)) if rho > 0. && b > a => (rho * b, Reason::GrowCost),
+                (Some(a), _) if rho > 0. => (rho * a, Reason::GrowCx),
+                (_, Some(b)) if rho > 0. => (rho * b, Reason::GrowCost),
+                _ if under_floor && cx.is_none() && first > 0. => (cap as f64, Reason::FirstRead),
+                _ if hit.is_some_and(|h| h >= cfg.hit_floor + cfg.hit_margin) => {
+                    ((cap - cap / 10) as f64, Reason::Shrink)
+                }
+                _ => (cap as f64, Reason::Hold),
+            }
+        };
+        let (want, reason) = if under_floor && reason != Reason::Idle && want < cap as f64 {
+            (cap as f64, Reason::Hold)
+        } else {
+            (want, reason)
+        };
+        (want, reason, reads, hit, under_floor)
+    };
+    // An unsure miss may be a miss already counted, or one more. The cap
+    // moves only where both readings move it, and by the smaller step, so
+    // uncertainty alone never resizes; the doubtful ratio is what is shown.
+    let mut known = *rates;
+    known.miss[UNSURE] = 0.;
+    let (known_want, known_reason, ..) = wish(&known);
+    let (doubt_want, doubt_reason, reads, hit, under_floor) = wish(rates);
+    let here = cap as f64;
+    let step = |want: f64| (want - here).abs();
+    let (want, reason) = match (known_want.partial_cmp(&here), doubt_want.partial_cmp(&here)) {
+        (_, Some(Equal)) => (doubt_want, doubt_reason),
+        (Some(Equal), _) => (known_want, known_reason),
+        (Some(k), Some(u)) if k == u && step(known_want) <= step(doubt_want) => {
+            (known_want, known_reason)
+        }
+        (Some(k), Some(u)) if k == u => (doubt_want, doubt_reason),
+        _ => (here, Reason::Hold),
+    };
     d.tau_h = Some(tau);
     d.rho_gib_h = Some(rho / GIB);
     d.reads_day = Some(reads);
     d.hit_ratio = hit;
-    let under_floor = hit.is_some_and(|h| h < cfg.hit_floor);
     d.hit_floor_breached = under_floor;
-
-    let (want, reason) = if reads < cfg.min_reads as f64 {
-        (cfg.min_bytes as f64, Reason::Idle)
-    } else {
-        let cx = under_floor
-            .then(|| {
-                REUSE_HOURS
-                    .into_iter()
-                    .map(f64::from)
-                    .take_while(|&edge| edge <= horizon)
-                    .find(|&edge| {
-                        (rates.hit + sum_between(rates, 0., edge)) / active >= cfg.hit_floor
-                    })
-            })
-            .flatten();
-        let cost = REUSE_HOURS.into_iter().rev().map(f64::from).find(|&edge| {
-            edge <= horizon
-                && edge > tau
-                && sum_between(rates, tau, edge) * DAYS_PER_MONTH * MISS_USD_PER_GIB
-                    > rho * (edge - tau) * STORAGE_USD_PER_GIB_MONTH
-        });
-        match (cx, cost) {
-            (Some(a), Some(b)) if rho > 0. && b > a => (rho * b, Reason::GrowCost),
-            (Some(a), _) if rho > 0. => (rho * a, Reason::GrowCx),
-            (_, Some(b)) if rho > 0. => (rho * b, Reason::GrowCost),
-            _ if under_floor && cx.is_none() && first > 0. => (cap as f64, Reason::FirstRead),
-            _ if hit.is_some_and(|h| h >= cfg.hit_floor + cfg.hit_margin) => {
-                ((cap - cap / 10) as f64, Reason::Shrink)
-            }
-            _ => (cap as f64, Reason::Hold),
-        }
-    };
-
-    let (want, reason) = if under_floor && reason != Reason::Idle && want < cap as f64 {
-        (cap as f64, Reason::Hold)
-    } else {
-        (want, reason)
-    };
     let wanted = (want.ceil() as u64).clamp(cfg.min_bytes, max);
     d.reason = if want > max as f64 || cap > max {
         match cfg.max_bytes {
