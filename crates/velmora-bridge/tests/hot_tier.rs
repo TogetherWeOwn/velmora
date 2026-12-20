@@ -3349,8 +3349,24 @@ async fn late_timers_never_add_up(fills: bool) {
             (16, after(9), Late::UpTo(7), Wall::Ticks),
             (16, fails(33), Late::Every(7), Wall::Ticks),
         ];
+        // Four counts answering or failing around the 64, 114 and 164 ms
+        // step ends, with one step of the wall, back or ahead, in the body.
+        let steps = [(120, 300), (60, -10), (60, -50), (120, -50), (165, -10)];
+        let walls = steps.map(|(at, by)| Wall::Moves { at, by });
+        let stepped = [70, 130, 170].into_iter().flat_map(|d| {
+            [after(d), fails(d)].into_iter().flat_map(move |misses| {
+                [Late::Every(7), Late::UpTo(7)]
+                    .into_iter()
+                    .flat_map(move |late| {
+                        walls
+                            .into_iter()
+                            .chain([Wall::Ticks])
+                            .map(move |wall| (4, misses, late, wall))
+                    })
+            })
+        });
         let mut fixed = std::collections::HashMap::new();
-        for (parts, misses, late, wall) in cases {
+        for (parts, misses, late, wall) in cases.into_iter().chain(stepped) {
             let ask = ColdAsk {
                 parts,
                 wall,
@@ -3373,7 +3389,14 @@ async fn late_timers_never_add_up(fills: bool) {
             };
             let fair = (500 / (2 * (d + late.most()) + 1)) as usize;
             let kept = !matches!(wall, Wall::Ticks) || answered >= fair.min(run.reads);
-            if run.waited_ms > 500 + late.most()
+            // A wall that steps back by b during a reply looks like a reply
+            // b ms sooner: no rule that keeps quick counts can charge the
+            // min(b, lateness) it hides, once.
+            let hidden = match wall {
+                Wall::Moves { by, .. } if by < 0 => late.most(),
+                _ => 0,
+            };
+            if run.waited_ms > 500 + late.most() + hidden
                 || counted + skipped > run.reads
                 || counted + skipped + unsure < run.reads
                 || !kept
