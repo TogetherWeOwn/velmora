@@ -1128,7 +1128,7 @@ impl Catalog for MemCatalog {
     async fn hot_ghost(&self, _: &ExtentId, _: UnixMs) -> Result<()> {
         unused()
     }
-    async fn hot_counters_add(&self, _: u64) -> Result<()> {
+    async fn hot_counters_add(&self, _: u64, _: u64) -> Result<()> {
         unused()
     }
     async fn hot_ctl_load(&self, _: &[&str]) -> Result<Vec<Option<i64>>> {

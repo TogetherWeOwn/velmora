@@ -606,6 +606,8 @@ pub struct FailSql {
     pub fail_read_for: RefCell<Option<(&'static str, String)>>,
     pub stall_exec_matching: Cell<Option<&'static str>>,
     pub selected_exec: Tripwire,
+    pub hang_exec_matching: Cell<Option<&'static str>>,
+    pub hanging_execs: Cell<u32>,
     pub stall_query_matching: Cell<Option<(&'static str, u32)>>,
     pub selected_query: Tripwire,
     pub stall_batch_key: Cell<Option<&'static str>>,
@@ -765,6 +767,15 @@ impl Sql for FailSql {
         self.over_budget()?;
         if self.fail_writes.get() || self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
+        }
+        if self
+            .hang_exec_matching
+            .get()
+            .is_some_and(|text| sql.contains(text))
+        {
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
+            return std::future::pending().await;
         }
         let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
         if self
@@ -982,6 +993,8 @@ fn rig_on<N: NntpConnector + 'static>(
         fail_read_for: RefCell::new(None),
         stall_exec_matching: Cell::new(None),
         selected_exec: Tripwire::default(),
+        hang_exec_matching: Cell::new(None),
+        hanging_execs: Cell::new(0),
         stall_query_matching: Cell::new(None),
         selected_query: Tripwire::default(),
         stall_batch_key: Cell::new(None),

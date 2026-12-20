@@ -47,25 +47,30 @@ const HIT_FLUSH_BYTES: u64 = 1 << 30;
 #[derive(Clone, Copy, Default)]
 struct HitAccumulator {
     bytes: u64,
+    uncounted_misses: u64,
     last_flush: Option<UnixMs>,
 }
 
 impl HitAccumulator {
-    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<u64> {
+    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<(u64, u64)> {
         self.bytes = self.bytes.saturating_add(bytes);
         let not_due = self
             .last_flush
             .is_some_and(|at| now.0.saturating_sub(at.0) < HIT_FLUSH_MS);
-        if self.bytes == 0 || (self.bytes < HIT_FLUSH_BYTES && not_due) {
+        let empty = self.bytes == 0 && self.uncounted_misses == 0;
+        if empty || (self.bytes < HIT_FLUSH_BYTES && not_due) {
             return None;
         }
         self.last_flush = Some(now);
-        Some(std::mem::take(&mut self.bytes))
+        Some((
+            std::mem::take(&mut self.bytes),
+            std::mem::take(&mut self.uncounted_misses),
+        ))
     }
 }
 
 thread_local! {
-    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, last_flush: None }) };
+    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, uncounted_misses: 0, last_flush: None }) };
 }
 
 pub(super) fn record_hit<C, B, N, J, K, T>(
@@ -89,12 +94,15 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
         slot.set(pending);
         flush
     });
-    if let Some(bytes) = flush {
+    if let Some((hits, uncounted_misses)) = flush {
         let bridge = Rc::clone(bridge);
         // A transport error may have committed. Never retry an add.
         spawner(
             async move {
-                let _ = bridge.catalog.hot_counters_add(bytes).await;
+                let _ = bridge
+                    .catalog
+                    .hot_counters_add(hits, uncounted_misses)
+                    .await;
             }
             .boxed_local(),
         );
@@ -213,6 +221,46 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
         },
         None => Some(f.await),
     }
+}
+
+/// How long a cold read waits for its miss to be counted. The count goes
+/// before the read's own stamp, which would hide the age of the reuse.
+const COUNT_WAIT_MS: u32 = 500;
+
+/// Counts a cold read for the hot-tier controller. The read is served
+/// whatever becomes of the count. After one timeout (`stalled`) the rest
+/// of the body does not wait again. A miss that was not counted goes out
+/// with the next hits, so that the hit ratio does not rise by its loss.
+async fn count_miss<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    extent: &ExtentRow,
+    stalled: &Cell<bool>,
+) where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if !stalled.get() {
+        let count = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
+        let counted = match bridge.budget.sleeper() {
+            Some(sleep) => bounded(Some(sleep), COUNT_WAIT_MS, count).await,
+            None => count.now_or_never(),
+        };
+        match counted {
+            Some(Ok(())) => return,
+            Some(Err(_)) => {}
+            None => stalled.set(true),
+        }
+    }
+    download::uncounted_miss();
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        pending.uncounted_misses = pending.uncounted_misses.saturating_add(extent.cipher_size);
+        slot.set(pending);
+    });
 }
 
 struct Piece {
@@ -1642,6 +1690,7 @@ where
     room: Rc<ByteBudget>,
     mid: bool,
     measure: bool,
+    count_stalled: Rc<Cell<bool>>,
     no_cold_fill: bool,
     fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
@@ -1693,6 +1742,7 @@ where
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
             measure: false,
+            count_stalled: Rc::default(),
             no_cold_fill: false,
             fill_always: false,
             tier: None,
@@ -1991,18 +2041,8 @@ where
             retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
         };
         if self.measure {
-            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
-            match bridge.budget.sleeper() {
-                Some(sleep) => self
-                    .wait(bounded(Some(sleep), COLD_FILL_MS, ghost))
-                    .await
-                    .and_then(Result::ok),
-                None => ghost.now_or_never().and_then(Result::ok),
-            }
-            .ok_or(ReadFail::ColdUnavailable(
-                Stage::Lookup,
-                Fault::named("ColdGhostLookup"),
-            ))?;
+            let stalled = Rc::clone(&self.count_stalled);
+            self.wait(count_miss(bridge, extent, &stalled)).await;
         }
         let stamp = bounded(
             bridge.budget.sleeper(),
@@ -2193,7 +2233,7 @@ where
                         .try_charge((cipher.len() as u64).saturating_mul(2))
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
-                    let measure = self.measure;
+                    let count = self.measure.then(|| Rc::clone(&self.count_stalled));
                     let wrote = Rc::clone(
                         self.writes
                             .borrow_mut()
@@ -2201,17 +2241,6 @@ where
                             .or_default(),
                     );
                     let fill = async move {
-                        if measure {
-                            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
-                            match bridge.budget.sleeper() {
-                                Some(_) => ghost.await.ok(),
-                                None => ghost.now_or_never().and_then(Result::ok),
-                            }
-                            .ok_or(ReadFail::ColdUnavailable(
-                                Stage::Lookup,
-                                Fault::named("ColdGhostLookup"),
-                            ))?;
-                        }
                         let store = Spent::time(
                             &bridge.clock,
                             &spent.put,
@@ -2251,6 +2280,10 @@ where
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };
                     let fill = async move {
+                        // Before the deadline of the fill begins.
+                        if let Some(stalled) = count {
+                            count_miss(bridge, extent, &stalled).await;
+                        }
                         // A write with a lost result may still land. Do not
                         // repeat it automatically, or serve from its input.
                         match bridge.budget.sleeper() {
@@ -2335,10 +2368,17 @@ mod tests {
     fn busy_hit_accumulator_flushes_at_one_gib_without_waiting_fifteen_minutes() {
         const GIB: u64 = 1 << 30;
         let mut pending = HitAccumulator::default();
-        assert_eq!(pending.record(1, UnixMs(0)), Some(1));
+        assert_eq!(pending.record(1, UnixMs(0)), Some((1, 0)));
         assert_eq!(pending.record(GIB - 1, UnixMs(1)), None);
-        assert_eq!(pending.record(1, UnixMs(2)), Some(GIB));
+        assert_eq!(pending.record(1, UnixMs(2)), Some((GIB, 0)));
         assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 2)), None);
+        pending.uncounted_misses = 7;
+        assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 1)), None);
+        assert_eq!(
+            pending.record(0, UnixMs(HIT_FLUSH_MS + 2)),
+            Some((0, 7)),
+            "a lost miss count goes out without a hit"
+        );
     }
 
     #[test]
