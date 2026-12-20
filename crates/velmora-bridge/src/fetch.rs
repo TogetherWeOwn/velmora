@@ -956,6 +956,15 @@ pub enum ColdFetch {
     Unrecoverable,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ColdRangeFetch {
+    Slice { base: u64, cipher: Vec<u8> },
+    NeedsRebuild(StoredPlan),
+    Busy,
+    Interrupted,
+    Unavailable,
+}
+
 /// Bytes one socket of a cold read holds beside the extent it fills: the
 /// wire text of the article it is reading. An article's wire text is its
 /// payload plus the yEnc overhead of a few percent; the buffer that
@@ -2090,25 +2099,22 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         self.fetch_planned(extent, stored, first_eligible_at).await
     }
 
-    pub(crate) async fn fetch_planned(
-        &mut self,
+    fn validated_spans(
         extent: &ExtentRow,
-        stored: StoredPlan,
-        first_eligible_at: UnixMs,
-    ) -> Result<ColdFetch> {
-        let drill = self.drill;
+        stored: &StoredPlan,
+    ) -> Option<Vec<crate::types::ByteSpan>> {
         let plan = &stored.rows[..];
-        let size =
-            usize::try_from(extent.cipher_size).map_err(|_| BridgeError::Invalid("extent size"))?;
         let spans = article_spans(extent.cipher_size);
-        let planned = plan.len() == spans.len()
+        let planned = !plan.is_empty()
+            && plan.len() == spans.len()
             && (0u32..).zip(plan).zip(&spans).all(|((idx, row), span)| {
                 row.idx == idx && row.cipher_offset == span.start && row.cipher_len == span.len
             });
-        if plan.is_empty() || !planned {
-            return Ok(ColdFetch::Unavailable);
-        }
+        planned.then_some(spans)
+    }
 
+    async fn open_desk(&mut self) -> Result<(Vec<&'a ProviderConfig>, Desk<'a>)> {
+        let drill = self.drill;
         let now = self.clock.now();
         let pool = self
             .between_reads(Pool::load(self.catalog, self.providers, now))
@@ -2130,7 +2136,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         self.sessions = kept;
         ProviderSession::close_all(gone).await;
 
-        let mut desk = Desk {
+        let desk = Desk {
             drill,
             out: vec![None; order.len()],
             full: vec![false; order.len()],
@@ -2138,6 +2144,74 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             breaks: vec![0; order.len()],
             order,
         };
+        Ok((readers, desk))
+    }
+
+    pub(crate) async fn fetch_range_at(
+        &mut self,
+        extent: &ExtentRow,
+        articles: core::ops::Range<usize>,
+        first_eligible_at: UnixMs,
+    ) -> Result<ColdRangeFetch> {
+        let catalog = self.catalog;
+        let stored = self.between_reads(catalog.stored_plan(&extent.id)).await?;
+        let Some(spans) = Self::validated_spans(extent, &stored) else {
+            return Ok(ColdRangeFetch::Unavailable);
+        };
+        if articles.is_empty() || articles.end > spans.len() {
+            return Ok(ColdRangeFetch::Unavailable);
+        }
+        let base = spans[articles.start].start;
+        let slice_end = spans[articles.end - 1].end();
+        let size =
+            usize::try_from(slice_end - base).map_err(|_| BridgeError::Invalid("extent size"))?;
+        let (readers, mut desk) = self.open_desk().await?;
+        let subset = &stored.rows[articles.clone()];
+        let starts = spans[articles]
+            .iter()
+            .map(|span| (span.start - base) as usize)
+            .collect();
+        let mut board = core::cell::RefCell::new(Board::new(size, starts, desk.order.len()));
+        let chosen = vec![true; subset.len()];
+        let eligibility = Eligibility {
+            first: first_eligible_at,
+            clock: self.clock,
+        };
+        let read = self.read_rows(&mut desk, &readers, &eligibility, subset, &chosen, &board);
+        Box::pin(read).await?;
+        let data = board.get_mut();
+        if data.have.iter().any(|have| !have) {
+            let end = desk.short(&readers, subset, data, &eligibility);
+            let answered = |article: usize| (0..data.providers).any(|i| data.asks(article, i) > 0);
+            if stored.parity.is_some() && (0..subset.len()).all(|a| data.have[a] || answered(a)) {
+                return Ok(ColdRangeFetch::NeedsRebuild(stored));
+            }
+            return Ok(match end {
+                ColdFetch::Busy => ColdRangeFetch::Busy,
+                ColdFetch::Interrupted => ColdRangeFetch::Interrupted,
+                ColdFetch::Unavailable | ColdFetch::Unrecoverable | ColdFetch::Filled(_) => {
+                    ColdRangeFetch::Unavailable
+                }
+            });
+        }
+        let cipher = board.into_inner().cipher;
+        self.stats.borrow_mut().extents += 1;
+        Ok(ColdRangeFetch::Slice { base, cipher })
+    }
+
+    pub(crate) async fn fetch_planned(
+        &mut self,
+        extent: &ExtentRow,
+        stored: StoredPlan,
+        first_eligible_at: UnixMs,
+    ) -> Result<ColdFetch> {
+        let size =
+            usize::try_from(extent.cipher_size).map_err(|_| BridgeError::Invalid("extent size"))?;
+        let Some(spans) = Self::validated_spans(extent, &stored) else {
+            return Ok(ColdFetch::Unavailable);
+        };
+        let plan = &stored.rows[..];
+        let (readers, mut desk) = self.open_desk().await?;
         let starts = spans.iter().map(|span| span.start as usize).collect();
         let mut board = core::cell::RefCell::new(Board::new(size, starts, desk.order.len()));
         let all = vec![true; plan.len()];

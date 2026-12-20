@@ -2675,3 +2675,244 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
         vec![Some(x.cipher_size as i64)]
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_cold_range_reads_only_covering_articles_and_reread_still_fills() {
+    use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
+    let mut hot = hot_with(|cfg| {
+        cfg.cold_fill = ColdFill::Reread;
+        cfg.cold_sockets = 4;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let body: Vec<u8> = (0..(3 * MIB) as u32)
+        .map(|i| (i.wrapping_mul(31) % 251) as u8)
+        .collect();
+    hot.rig
+        .put(&hot.signer, BUCKET, "multi-art", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "multi-art").await.unwrap();
+    assert_eq!(xs.len(), 1);
+    let x = xs[0].clone();
+    hot.pump().await;
+    assert_eq!(hot.text(&x, "safety_state"), "released");
+    hot.bridge().evict_batch(0).await.unwrap();
+    assert!(!hot.has_cache(&x) && !hot.has_safety(&x));
+    let plan = hot.bridge().catalog.stored_plan(&x.id).await.unwrap();
+    assert_eq!(plan.rows.len(), 5);
+    let ids: Vec<String> = plan.rows.iter().map(|r| r.message_id.clone()).collect();
+    let age_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60;
+
+    let cases: &[(&str, &[usize], usize, usize)] = &[
+        ("bytes=0-4095", &[0], 0, 4095),
+        ("bytes=63488-67583", &[0], 63_488, 67_583),
+        ("bytes=1500000-1504095", &[2], 1_500_000, 1_504_095),
+        ("bytes=1441790-1441795", &[1, 2], 1_441_790, 1_441_795),
+        ("bytes=-4096", &[4], 3 * MIB - 4096, 3 * MIB - 1),
+        ("bytes=3141632-", &[4], 3_141_632, 3 * MIB - 1),
+    ];
+    for &(range, keep, from, to) in cases {
+        hot.bridge().clock.advance_secs(age_secs);
+        let hidden: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !keep.contains(idx))
+            .map(|(_, id)| id.clone())
+            .collect();
+        hot.server.set_hidden(hidden).await;
+        let resp = hot
+            .rig
+            .call(
+                &hot.signer,
+                Method::Get,
+                &path(BUCKET, "multi-art"),
+                &[],
+                &[("range", range)],
+                b"",
+            )
+            .await;
+        resp.expect(206);
+        assert!(
+            resp.stream_error.is_none(),
+            "{range}: {:?}",
+            resp.stream_error
+        );
+        assert_eq!(resp.body, body[from..=to], "mismatch on {range}");
+        assert!(!hot.has_cache(&x), "{range} must defer cache fill");
+    }
+
+    // Transient NNTP drop retries only the covering article.
+    hot.bridge().clock.advance_secs(age_secs);
+    hot.server
+        .set_hidden([
+            ids[0].clone(),
+            ids[1].clone(),
+            ids[3].clone(),
+            ids[4].clone(),
+        ])
+        .await;
+    hot.server.drop_next_bodies(1).await;
+    let resp = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await;
+    resp.expect(206);
+    assert_eq!(resp.body, body[1_500_000..=1_504_095]);
+    assert!(!hot.has_cache(&x));
+
+    // Missing covering article without parity fails closed.
+    hot.bridge().clock.advance_secs(age_secs);
+    hot.server.set_hidden([ids[2].clone()]).await;
+    hot.rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await
+        .expect_error(503, "ServiceUnavailable");
+
+    // Reread within 24h still admits the cache fill and serves the next read warm.
+    hot.server.set_hidden(Vec::<String>::new()).await;
+    hot.bridge().clock.advance_secs(age_secs);
+    hot.server
+        .set_hidden([
+            ids[0].clone(),
+            ids[1].clone(),
+            ids[3].clone(),
+            ids[4].clone(),
+        ])
+        .await;
+    let first = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await;
+    first.expect(206);
+    assert!(!hot.has_cache(&x));
+
+    hot.server.set_hidden(Vec::<String>::new()).await;
+    hot.bridge().clock.advance_secs(120);
+    let second = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await;
+    second.expect(206);
+    assert_eq!(second.body, body[1_500_000..=1_504_095]);
+    assert!(hot.has_cache(&x), "reread within 24h must fill R2 cache");
+
+    hot.server.set_hidden(ids.clone()).await;
+    let third = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await;
+    third.expect(206);
+    assert_eq!(third.body, body[1_500_000..=1_504_095]);
+
+    // Tampered covering article fails closed.
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge().clock.advance_secs(age_secs);
+    hot.server.set_hidden(Vec::<String>::new()).await;
+    assert!(
+        hot.server
+            .replace_posted_body(
+                &ids[2],
+                b"=ybegin line=128 size=4 name=bad\r\nXXXX\r\n=yend size=4 crc32=00000000\r\n",
+            )
+            .await
+    );
+    hot.rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "multi-art"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await
+        .expect_error(503, "ServiceUnavailable");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_cold_range_falls_back_to_parity_rebuild_when_covering_article_is_lost() {
+    use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
+    let mut hot = hot_with(|cfg| {
+        cfg.cold_fill = ColdFill::Reread;
+        cfg.packed_plans = true;
+        cfg.parity = true;
+        cfg.cold_sockets = 4;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let body: Vec<u8> = (0..(3 * MIB) as u32)
+        .map(|i| (i.wrapping_mul(37) % 251) as u8)
+        .collect();
+    hot.rig
+        .put(&hot.signer, BUCKET, "parity-range", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "parity-range").await.unwrap();
+    let x = xs[0].clone();
+    hot.pump().await;
+    assert_eq!(hot.text(&x, "safety_state"), "released");
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge()
+        .clock
+        .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
+
+    let plan = hot.bridge().catalog.stored_plan(&x.id).await.unwrap();
+    assert!(plan.parity.is_some());
+    assert_eq!(plan.rows.len(), 5);
+    hot.server.hide(&plan.rows[2].message_id).await;
+
+    let resp = hot
+        .rig
+        .call(
+            &hot.signer,
+            Method::Get,
+            &path(BUCKET, "parity-range"),
+            &[],
+            &[("range", "bytes=1500000-1504095")],
+            b"",
+        )
+        .await;
+    resp.expect(206);
+    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+    assert_eq!(resp.body, body[1_500_000..=1_504_095]);
+    assert!(
+        !hot.has_cache(&x),
+        "deferred fill policy preserved after rebuild"
+    );
+}
