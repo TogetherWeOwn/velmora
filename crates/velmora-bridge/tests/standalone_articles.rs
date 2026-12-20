@@ -411,3 +411,68 @@ async fn the_plan_record_carries_the_parity_addendum() {
     let record = ArticleManifest::of(&extent, &as_rows);
     assert_eq!((record.packed, record.parity), (None, None));
 }
+
+/// Writes the bridge's own plan records and catalogue rows that
+/// `ops/test_pg_inventory_integrity.py` reads: `VELMORA_PLAN_FIXTURE=<path>
+/// cargo test -p velmora-bridge --features testkit --test
+/// standalone_articles -- --ignored inventory_plan_fixture`.
+#[tokio::test]
+#[ignore = "writes the inventory plan fixture"]
+async fn inventory_plan_fixture() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use velmora_bridge::recovery::{read_article_plan, Layout};
+
+    let path = std::env::var("VELMORA_PLAN_FIXTURE").expect("set VELMORA_PLAN_FIXTURE");
+    let mut plans = Vec::new();
+    for (n, form) in [(21u8, "rows"), (22, "seeded"), (23, "explicit")] {
+        let mut rig = simple_rig().await;
+        (rig.bridge.cfg.packed_plans, rig.bridge.cfg.parity) = (form == "seeded", form == "seeded");
+        let s = rig.seed(n, &marked_plaintext(PLAIN_LEN)).await;
+        let rows = rig.post(&s).await;
+        let extent = rig.bridge.catalog.extent(&s.extent);
+        let stored = rig.bridge.catalog.stored_plan(&s.extent).await.unwrap();
+        let read = read_article_plan(
+            &rig.bridge.safety,
+            &rig.bridge.kek,
+            &s.extent,
+            &Layout::flat(),
+        )
+        .await
+        .unwrap();
+        let (Some(record), Some(name)) = (read.record, read.name) else {
+            panic!("the bridge stored no plan record");
+        };
+        // The pack pass stores posted rows in the explicit form and drops them.
+        let packed = match form {
+            "explicit" => Some(
+                velmora_bridge::plan::pack_explicit(&extent.id, extent.cipher_size, &rows).unwrap(),
+            ),
+            _ => stored.packed.clone(),
+        };
+        assert_eq!(packed.is_some(), form != "rows");
+        assert_eq!(record.packed.is_some(), form == "seeded");
+        let b64 = |b: &Option<Vec<u8>>| b.as_ref().map(|b| STANDARD.encode(b));
+        let articles: Vec<_> = if packed.is_some() {
+            &[][..]
+        } else {
+            &stored.rows[..]
+        }
+        .iter()
+        .map(|a| {
+            serde_json::json!({"idx": a.idx, "message_id": a.message_id, "newsgroup": a.newsgroup,
+                    "headers": STANDARD.encode(&a.headers), "cipher_offset": a.cipher_offset,
+                    "cipher_len": a.cipher_len, "payload_sha256": STANDARD.encode(a.payload_sha256),
+                    "yenc_name": a.yenc_name, "state": a.state.as_str()})
+        })
+        .collect();
+        plans.push(serde_json::json!({
+            "form": form, "name": name, "record": record,
+            "extent": {"id": extent.id.as_str(), "plain_size": extent.plain_size,
+                       "cipher_size": extent.cipher_size, "plan_rev": extent.plan_rev},
+            "catalogue": {"packed": b64(&packed), "parity": b64(&stored.parity),
+                          "article_count": rows.len(), "articles": articles},
+        }));
+    }
+    let fixture = serde_json::to_string_pretty(&serde_json::json!({"plans": plans})).unwrap();
+    std::fs::write(path, fixture + "\n").unwrap();
+}
