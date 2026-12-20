@@ -3489,12 +3489,14 @@ async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
 }
 
-/// Where a flush's background task is dropped while its isolate lives on.
+/// Where a flush's background task stops while its isolate lives on.
 #[derive(Clone, Copy, Debug)]
 enum Cancel {
     RetrySleep,
     DoubtWrite,
     CountsWrite,
+    /// Never polled again, and never dropped either.
+    StalledDoubtWrite,
 }
 
 /// A flush's task is dropped at `at`, and the catalogue is well again.
@@ -3508,7 +3510,7 @@ async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
     let mut first = run.get().await.expect("a flush is queued");
     match at {
         Cancel::RetrySleep => sql.fail_batches.set(2),
-        Cancel::DoubtWrite => {
+        Cancel::DoubtWrite | Cancel::StalledDoubtWrite => {
             sql.fail_batches.set(1);
             sql.stall_batch_key.set(Some(hotctl::UNSURE_KEY));
         }
@@ -3517,7 +3519,10 @@ async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending(), "{at:?}");
     assert_eq!(sql.stall_batch_key.get(), None, "{at:?}");
-    drop(first);
+    match at {
+        Cancel::StalledDoubtWrite => std::mem::forget(first),
+        _ => drop(first),
+    }
     sql.selected_batch.release();
     sql.fail_batches.set(0);
 
@@ -3549,6 +3554,11 @@ async fn a_report_dropped_in_its_write_lets_a_later_failure_report() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_report_dropped_before_it_landed_is_sent_by_the_next_request() {
     a_cancelled_flush_then(Cancel::RetrySleep, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_stalled_in_its_write_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::StalledDoubtWrite, Flush::Lands).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
