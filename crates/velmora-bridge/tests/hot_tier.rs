@@ -3357,11 +3357,11 @@ async fn late_timers_never_add_up(fills: bool) {
                 late,
                 ..ask
             };
-            if !fixed.contains_key(&parts) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = fixed.entry(parts) {
                 let run = local
                     .run_until(cold_get(Fixed, MissCount::Works, ask))
                     .await;
-                fixed.insert(parts, run.got);
+                slot.insert(run.got);
             }
             let run = local.run_until(cold_get(Shadow, misses, ask)).await;
             assert_eq!(run.got, fixed[&parts], "{misses:?} {ask:?}");
