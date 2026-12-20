@@ -3088,6 +3088,19 @@ async fn a_stalled_counter_write_holds_no_get_and_its_miss_reaches_the_controlle
     );
 }
 
+thread_local! {
+    static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn unsure_alerts() -> usize {
+    ALERTS.with_borrow(|lines| {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("hot-counters-unsure"))
+            .count()
+    })
+}
+
 /// What a counter flush does when it reaches the catalogue.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Flush {
@@ -3116,6 +3129,7 @@ impl Counted {
         })
         .await;
         hot.enable_cold_wait();
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
         let extent = hot.released("counted").await;
         hot.bridge().evict_batch(0).await.unwrap();
         hot.set_cap(100 * GIB);
@@ -3135,10 +3149,11 @@ impl Counted {
     }
 
     async fn other(&self) {
-        let other = hotctl::Counters {
+        let mut other = hotctl::Counters {
             hit: 194_000_000,
-            miss: [6_000_000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..hotctl::Counters::NONE
         };
+        other.miss[0] = 6_000_000;
         let cat = &self.hot.bridge().catalog;
         cat.hot_counters_add(&other).await.unwrap();
     }
@@ -3239,6 +3254,7 @@ async fn first_flush_then_a_full_hour(first: Flush) {
         "hold_unsure"
     };
     assert_eq!(run.decide().await, (reason, "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), usize::from(first != Flush::Lands));
 
     run.hot.set_cap(0);
     run.hot.bridge().evict_batch(0).await.unwrap();
@@ -3281,6 +3297,7 @@ async fn overlapping_flushes_keep_their_own_outcomes() {
     assert_eq!(sql.fail_batches.get(), 0);
     assert_eq!(run.stored().await, run.counted(1, 1, 0));
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3300,4 +3317,5 @@ async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
     run.hot.bridge().clock.advance_secs(3600);
     assert_eq!(run.stored().await, run.counted(1, 1, 0));
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
 }

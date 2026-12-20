@@ -14,6 +14,7 @@ pub const FIRST: usize = OLDER + 1;
 pub const MISS_BUCKETS: usize = FIRST + 1;
 
 pub const HIT_KEY: &str = "hotc_hit";
+pub const UNSURE_KEY: &str = "hotc_unsure";
 pub const MISS_KEYS: [&str; MISS_BUCKETS] = [
     "hotg_1h",
     "hotg_3h",
@@ -33,12 +34,15 @@ pub const MISS_KEYS: [&str; MISS_BUCKETS] = [
 pub struct Counters {
     pub hit: u64,
     pub miss: [u64; MISS_BUCKETS],
+    /// Flushes that failed and may or may not have landed.
+    pub unsure: u64,
 }
 
 impl Counters {
     pub const NONE: Self = Self {
         hit: 0,
         miss: [0; MISS_BUCKETS],
+        unsure: 0,
     };
 
     /// Adds a cold read of `bytes` whose extent was last read at `read_at`
@@ -108,6 +112,7 @@ pub enum Reason {
     MaxLowered,
     UnlimitedNeedsCounters,
     NeedsCounters,
+    Unsure,
 }
 
 impl Reason {
@@ -125,6 +130,7 @@ impl Reason {
             Self::MaxLowered => "max_lowered",
             Self::UnlimitedNeedsCounters => "unlimited_needs_counters",
             Self::NeedsCounters => "needs_counters",
+            Self::Unsure => "hold_unsure",
         }
     }
 }
@@ -276,9 +282,17 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
             return d;
         }
         Some(old) if old.observed_at >= input.now => return d,
-        Some(old) => match old.update(input.now, counters) {
+        // A flush that may not have landed leaves the window's counts
+        // incomplete: start the sample again, as when they cannot be used.
+        Some(old) => match old
+            .update(input.now, counters)
+            .filter(|_| counters.unsure == old.counters.unsure)
+        {
             Some(sample) => sample,
             None => {
+                if counters.unsure != old.counters.unsure {
+                    d.reason = Reason::Unsure;
+                }
                 let mut baseline = Sample::baseline(input.now, counters);
                 baseline.rates = old.rates.filter(|rates| {
                     rates.hit.is_finite()

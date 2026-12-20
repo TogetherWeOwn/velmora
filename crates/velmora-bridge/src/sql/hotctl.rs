@@ -3,7 +3,7 @@
 
 use super::uploads::{guarded, text, Cols};
 use super::SqlCatalog;
-use crate::hotctl::{Counters, HIT_KEY, MISS_KEYS};
+use crate::hotctl::{Counters, HIT_KEY, MISS_KEYS, UNSURE_KEY};
 use crate::ports::{Guard, Sql, SqlValue, MAX_SQL_PARAMS};
 use crate::types::{BridgeError, HotShape, Result, UnixMs};
 
@@ -46,8 +46,9 @@ pub(super) async fn shape<S: Sql>(c: &SqlCatalog<S>) -> Result<HotShape> {
 
 pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, counters: &Counters) -> Result<()> {
     let mut stmts = Vec::new();
-    let counts =
-        core::iter::once((HIT_KEY, counters.hit)).chain(MISS_KEYS.into_iter().zip(counters.miss));
+    let counts = [(HIT_KEY, counters.hit), (UNSURE_KEY, counters.unsure)]
+        .into_iter()
+        .chain(MISS_KEYS.into_iter().zip(counters.miss));
     for (key, bytes) in counts {
         if bytes != 0 {
             let bytes = i64::try_from(bytes).map_err(|_| BridgeError::Invalid("hot counter"))?;
@@ -76,7 +77,7 @@ pub(super) async fn load<S: Sql>(c: &SqlCatalog<S>, keys: &[&str]) -> Result<Vec
     if keys.len() > MAX_SQL_PARAMS
         || keys
             .iter()
-            .any(|k| !state_key(k) && *k != HIT_KEY && !MISS_KEYS.contains(k))
+            .any(|k| !state_key(k) && ![HIT_KEY, UNSURE_KEY].contains(k) && !MISS_KEYS.contains(k))
     {
         return Err(BridgeError::Invalid("hot controller load keys"));
     }

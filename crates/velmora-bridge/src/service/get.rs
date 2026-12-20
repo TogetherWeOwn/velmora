@@ -45,6 +45,9 @@ const SMALL_EXTENT_BYTES: u64 = 1024 * 1024;
 const HIT_FLUSH_MS: i64 = 15 * 60 * 1_000;
 const HIT_FLUSH_BYTES: u64 = 1 << 30;
 
+/// What this isolate counted and has not sent. It is sent by the next
+/// request once due, so an isolate that serves nothing more holds it, and
+/// an isolate that is evicted loses it unseen.
 #[derive(Clone, Copy, Default)]
 struct HitAccumulator {
     counters: Counters,
@@ -57,7 +60,8 @@ impl HitAccumulator {
         let not_due = self
             .last_flush
             .is_some_and(|at| now.0.saturating_sub(at.0) < HIT_FLUSH_MS);
-        if self.counters == Counters::NONE || (self.counters.hit < HIT_FLUSH_BYTES && not_due) {
+        let small = self.counters.hit < HIT_FLUSH_BYTES && self.counters.unsure == 0;
+        if self.counters == Counters::NONE || (small && not_due) {
             return None;
         }
         self.last_flush = Some(now);
@@ -103,10 +107,25 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
     });
     if let Some(counters) = flush {
         let bridge = Rc::clone(bridge);
-        // A transport error may have committed. Never retry an add.
+        // A transport error may have committed. Never retry an add: count
+        // the doubt instead, now or with the next request.
         spawner(
             async move {
-                let _ = bridge.catalog.hot_counters_add(&counters).await;
+                let Err(error) = bridge.catalog.hot_counters_add(&counters).await else {
+                    return;
+                };
+                crate::trace::alert(|| format!("hot-counters-unsure {error}"));
+                let doubt = Counters {
+                    unsure: 1,
+                    ..Counters::NONE
+                };
+                if bridge.catalog.hot_counters_add(&doubt).await.is_err() {
+                    HOT_HITS.with(|slot| {
+                        let mut pending = slot.get();
+                        pending.counters.unsure = pending.counters.unsure.saturating_add(1);
+                        slot.set(pending);
+                    });
+                }
             }
             .boxed_local(),
         );
