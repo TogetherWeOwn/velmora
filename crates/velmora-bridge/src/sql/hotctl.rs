@@ -156,7 +156,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const T: SqlValue = SqlValue::Text(String::new());
     let mut ghost = vec![T];
     ghost.extend(std::iter::repeat_n(I, REUSE_HOURS.len()));
-    ghost.extend(std::iter::repeat_n(T, MISS_KEYS.len()));
+    // The ghost statement adds to every miss key but the unsure one.
+    ghost.extend(std::iter::repeat_n(T, crate::hotctl::UNSURE));
 
     let mut statements = vec![
         (HOT_SHAPE.to_owned(), vec![]),
