@@ -798,8 +798,6 @@ impl Sql for FailSql {
             return Err(BridgeError::Sql("database down".into()));
         }
         if let Some((answer, clock)) = self.slow_answer(sql) {
-            self.hanging_execs.set(self.hanging_execs.get() + 1);
-            let _hanging = Reading(&self.hanging_execs);
             let (writes, reply) = match answer {
                 SlowAnswer::Never => (false, None),
                 SlowAnswer::Writes(ms) => (true, ms.map(|ms| (ms, true))),
@@ -810,6 +808,9 @@ impl Sql for FailSql {
             } else {
                 None
             };
+            // The reply's clock starts once the write has landed.
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
             let Some((ms, ok)) = reply else {
                 return std::future::pending().await;
             };
