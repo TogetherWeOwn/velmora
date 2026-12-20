@@ -1,7 +1,7 @@
 use velmora_bridge::config::{HotCtlConfig, HotCtlMode};
 use velmora_bridge::hotctl::{
-    decide, Counters, Inputs, Params, Rates, Reason, Sample, Signals, State, Step, EXTENT_BYTES,
-    MEASURABLE_MAX_BYTES, UNSURE,
+    decide, Counters, Decision, Inputs, Params, Rates, Reason, Sample, Signals, State, Step,
+    EXTENT_BYTES, FIRST, MEASURABLE_MAX_BYTES, UNSURE,
 };
 use velmora_bridge::{HotShape, UnixMs};
 
@@ -144,6 +144,156 @@ fn unsure_misses_keep_the_hit_ratio_from_rising() {
         assert_eq!(d.step, step, "{unsure}");
         let ratio = 97. / (97. + (unsure / GIB) as f64);
         assert!((d.hit_ratio.unwrap() - ratio).abs() < 1e-9, "{unsure}");
+    }
+}
+
+/// What uncertainty may do to a decision on the same state: hold where
+/// the known reads would move, or move less in the same direction.
+fn moves_no_further(cap: u64, known: &Decision, unsure: &Decision) -> bool {
+    let (low, high) = (cap.min(known.target), cap.max(known.target));
+    (low..=high).contains(&unsure.target)
+        && (unsure.step == known.step || unsure.step == Step::Hold)
+        && known
+            .hit_ratio
+            .is_none_or(|known| unsure.hit_ratio.is_some_and(|ratio| ratio <= known))
+}
+
+#[test]
+fn an_unsure_report_of_a_known_miss_does_not_grow_the_cache() {
+    for mode in [HotCtlMode::Shadow, HotCtlMode::Adaptive] {
+        let mut p = params();
+        p.config.mode = mode;
+        p.config.max_bytes = Some(100 * GIB);
+        let state = State {
+            cap: Some(60 * GIB),
+            ..State::default()
+        };
+        let base = decide(inputs(0, 60, 2, Counters::default()), &state, &p);
+        // 19 hits and one miss of a read 3 h before; then the same miss
+        // again, reported unsure because its count's reply was lost.
+        let mut c = Counters {
+            hit: 19 * EXTENT_BYTES,
+            ..Counters::default()
+        };
+        c.miss[1] = EXTENT_BYTES;
+        let known = decide(inputs(1, 60, 2, c), &base.next, &p);
+        assert_eq!(
+            (known.step, known.target),
+            (Step::Hold, 60 * GIB),
+            "{mode:?}"
+        );
+        c.miss[UNSURE] = EXTENT_BYTES;
+        let d = decide(inputs(1, 60, 2, c), &base.next, &p);
+        assert_eq!((d.step, d.target), (Step::Hold, 60 * GIB), "{mode:?}");
+        assert!((d.hit_ratio.unwrap() - 19. / 21.).abs() < 1e-9, "{mode:?}");
+    }
+}
+
+#[test]
+fn uncertainty_alone_never_resizes() {
+    let mut wrong = Vec::new();
+    for mode in [HotCtlMode::Shadow, HotCtlMode::Adaptive] {
+        let mut p = params();
+        p.config.mode = mode;
+        p.config.max_bytes = Some(100 * GIB);
+        for cap in [20, 60, 100].map(|gib| gib * GIB) {
+            let state = State {
+                cap: Some(cap),
+                ..State::default()
+            };
+            let base = decide(inputs(0, 60, 2, Counters::default()), &state, &p);
+            for hit in [0, 5, 19, 97, 500] {
+                for (bucket, reuse) in [(1, 0), (1, 1), (1, 3), (0, 2), (4, 5), (7, 10)] {
+                    for first in [0, 2] {
+                        let mut c = Counters {
+                            hit: hit * EXTENT_BYTES,
+                            ..Counters::default()
+                        };
+                        c.miss[bucket] = reuse * EXTENT_BYTES;
+                        c.miss[FIRST] = first * EXTENT_BYTES;
+                        let known = decide(inputs(1, 60, 2, c), &base.next, &p);
+                        for unsure in [1, 3, 30] {
+                            c.miss[UNSURE] = unsure * EXTENT_BYTES;
+                            let d = decide(inputs(1, 60, 2, c), &base.next, &p);
+                            if !moves_no_further(cap, &known, &d) {
+                                wrong.push(format!(
+                                    "{mode:?} cap {} GiB, {hit} hits, {reuse} misses in bucket \
+                                     {bucket}, {first} first, {unsure} unsure: known {:?} to {} \
+                                     GiB, with unsure {:?} to {} GiB",
+                                    cap / GIB,
+                                    known.step,
+                                    known.target / GIB,
+                                    d.step,
+                                    d.target / GIB
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Three hours with unsure misses, then none, beside a twin that never
+/// has any. Where the twin holds or grows, the decisions match; where it
+/// shrinks, the uncertain one waits, and shrinks once the doubt decays.
+#[test]
+fn sustained_uncertainty_waits_and_recovers() {
+    for mode in [HotCtlMode::Shadow, HotCtlMode::Adaptive] {
+        let mut p = params();
+        p.config.mode = mode;
+        p.config.max_bytes = Some(100 * GIB);
+        for (hits, reuse, unsure, shrinks) in
+            [(19, 1, 1, false), (18, 2, 1, false), (97, 0, 5, true)]
+        {
+            let start = State {
+                cap: Some(60 * GIB),
+                ..State::default()
+            };
+            let base = decide(inputs(0, 60, 2, Counters::default()), &start, &p);
+            let (mut sure, mut doubt) = (base.next, base.next);
+            let (mut c_sure, mut c_doubt) = (Counters::default(), Counters::default());
+            let mut first_shrink = None;
+            for hour in 1..=48 {
+                for c in [&mut c_sure, &mut c_doubt] {
+                    c.hit += hits * EXTENT_BYTES;
+                    c.miss[1] += reuse * EXTENT_BYTES;
+                }
+                if hour <= 3 {
+                    c_doubt.miss[UNSURE] += unsure * EXTENT_BYTES;
+                }
+                let k = decide(inputs(hour, 60, 2, c_sure), &sure, &p);
+                let d = decide(inputs(hour, 60, 2, c_doubt), &doubt, &p);
+                let case = format!("{mode:?} {hits} hits {reuse} reuse, hour {hour}");
+                assert!(
+                    d.step != Step::Grow || k.step == Step::Grow,
+                    "{case}: grew alone"
+                );
+                if shrinks {
+                    if hour <= 3 {
+                        assert_eq!(d.step, Step::Hold, "{case}: doubt waits");
+                    }
+                    if d.step == Step::Shrink && first_shrink.is_none() {
+                        first_shrink = Some(hour);
+                    }
+                } else {
+                    assert_eq!((d.step, d.target), (k.step, k.target), "{case}");
+                }
+                sure = k.next;
+                doubt = d.next;
+            }
+            if shrinks {
+                let hour = first_shrink.expect("the shrink resumes once the doubt decays");
+                assert!(hour > 3, "{mode:?}: shrank at hour {hour}");
+            }
+        }
     }
 }
 

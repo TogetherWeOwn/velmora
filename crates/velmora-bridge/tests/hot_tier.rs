@@ -2843,14 +2843,17 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
     assert_eq!(xs.len(), ask.parts);
     hot.pump().await;
-    let held = || xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
+    // Adaptive mode keeps at least its minimum; the GET starts from none.
+    let ctl = std::mem::replace(&mut hot.cfg_mut().hot_ctl.mode, config::HotCtlMode::Fixed);
+    let held = |hot: &Hot| xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
     for _ in 0..ask.parts {
-        if !held() {
+        if !held(&hot) {
             break;
         }
         hot.bridge().evict_batch(0).await.unwrap();
     }
-    assert!(!held());
+    assert!(!held(&hot));
+    hot.cfg_mut().hot_ctl.mode = ctl;
     if !ask.fills {
         let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
         hot.bridge().clock.advance_secs(reread_secs + 60);
@@ -3312,7 +3315,11 @@ async fn late_timers_never_add_up_on_an_unfilled_cold_get() {
 /// then the hourly controller. A count that may have written is kept
 /// apart from the misses: none is credited twice, none is hidden, and
 /// the controller holds the cache.
-async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
+async fn unsure_counts_reach_the_controller(
+    mode: config::HotCtlMode,
+    fills: bool,
+    misses: MissCount,
+) {
     use std::cell::RefCell;
     let ask = ColdAsk {
         fills,
@@ -3326,9 +3333,7 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
         late: Late::NONE,
     };
     let local = tokio::task::LocalSet::new();
-    let run = local
-        .run_until(cold_get(config::HotCtlMode::Shadow, misses, ask))
-        .await;
+    let run = local.run_until(cold_get(mode, misses, ask)).await;
     let (counted, skipped, unsure) = misses.expected(4);
     assert_eq!(run.extents(), (counted, skipped, unsure), "{misses:?}");
     let extent = run.extent as i64;
@@ -3402,9 +3407,9 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
     let (hour, _) = hot.dispatch_and_evict().await;
     let ctl = hour.hot_ctl.unwrap();
     assert_eq!(
-        (ctl.reason, ctl.step, ctl.target),
-        ("first_read", "hold", 100 * GIB),
-        "{misses:?}"
+        (ctl.reason, ctl.step, ctl.target, ctl.cap_after),
+        ("first_read", "hold", 100 * GIB, 100 * GIB),
+        "{mode:?} {misses:?}"
     );
     // The hour holds the cold read: what wrote, what was skipped and what
     // is unsure are all misses, so one that wrote and went unsure counts
@@ -3421,36 +3426,100 @@ async fn unsure_counts_reach_the_controller(fills: bool, misses: MissCount) {
         floor - 1e-9 <= shown && shown <= true_ratio + 1e-9,
         "{misses:?}"
     );
+    // The doubt stays in the hourly rates; it never moves the cache.
+    for later in 1..=3 {
+        hot.bridge().clock.advance_secs(3600);
+        let (hour, _) = hot.dispatch_and_evict().await;
+        let ctl = hour.hot_ctl.unwrap();
+        assert_eq!(
+            (ctl.step, ctl.target, ctl.cap_after),
+            ("hold", 100 * GIB, 100 * GIB),
+            "{mode:?} {misses:?} hour {later}: {}",
+            ctl.reason
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_count_written_before_its_late_reply_is_credited_once_on_the_fill_path() {
-    unsure_counts_reach_the_controller(true, MissCount::Slow).await;
+    unsure_counts_reach_the_controller(config::HotCtlMode::Shadow, true, MissCount::Slow).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_late_reply_is_credited_once_on_the_fill_path_in_adaptive_mode()
+{
+    unsure_counts_reach_the_controller(config::HotCtlMode::Adaptive, true, MissCount::Slow).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_count_written_before_its_late_reply_is_credited_once_on_the_direct_path() {
-    unsure_counts_reach_the_controller(false, MissCount::Slow).await;
+    unsure_counts_reach_the_controller(config::HotCtlMode::Shadow, false, MissCount::Slow).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_late_reply_is_credited_once_on_the_direct_path_in_adaptive_mode(
+) {
+    unsure_counts_reach_the_controller(config::HotCtlMode::Adaptive, false, MissCount::Slow).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_count_written_before_its_error_is_credited_once_on_the_fill_path() {
-    unsure_counts_reach_the_controller(true, MissCount::FailsAfterWrite).await;
+    unsure_counts_reach_the_controller(
+        config::HotCtlMode::Shadow,
+        true,
+        MissCount::FailsAfterWrite,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_error_is_credited_once_on_the_fill_path_in_adaptive_mode() {
+    unsure_counts_reach_the_controller(
+        config::HotCtlMode::Adaptive,
+        true,
+        MissCount::FailsAfterWrite,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_count_written_before_its_error_is_credited_once_on_the_direct_path() {
-    unsure_counts_reach_the_controller(false, MissCount::FailsAfterWrite).await;
+    unsure_counts_reach_the_controller(
+        config::HotCtlMode::Shadow,
+        false,
+        MissCount::FailsAfterWrite,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_count_written_before_its_error_is_credited_once_on_the_direct_path_in_adaptive_mode() {
+    unsure_counts_reach_the_controller(
+        config::HotCtlMode::Adaptive,
+        false,
+        MissCount::FailsAfterWrite,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_count_is_kept_visible_on_the_fill_path() {
-    unsure_counts_reach_the_controller(true, MissCount::Fails).await;
+    unsure_counts_reach_the_controller(config::HotCtlMode::Shadow, true, MissCount::Fails).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_count_is_kept_visible_on_the_fill_path_in_adaptive_mode() {
+    unsure_counts_reach_the_controller(config::HotCtlMode::Adaptive, true, MissCount::Fails).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_count_is_kept_visible_on_the_direct_path() {
-    unsure_counts_reach_the_controller(false, MissCount::Fails).await;
+    unsure_counts_reach_the_controller(config::HotCtlMode::Shadow, false, MissCount::Fails).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_count_is_kept_visible_on_the_direct_path_in_adaptive_mode() {
+    unsure_counts_reach_the_controller(config::HotCtlMode::Adaptive, false, MissCount::Fails).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
