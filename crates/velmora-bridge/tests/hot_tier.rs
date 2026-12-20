@@ -3586,3 +3586,82 @@ async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
         ("first_read", "hold", 100 * GIB)
     );
 }
+
+/// State written before the unsure counter existed has no `unsure` keys.
+/// It is read as zero there, with rates or without, so hourly decisions
+/// go on in shadow and adaptive mode. A bad or missing older key still
+/// holds, and an unsure snapshot ahead of its counter starts afresh.
+async fn older_controller_state_is_read(mode: config::HotCtlMode) {
+    const UNSURE_KEYS: &str = "('hot_ctl_snap_unsure', 'hot_ctl_rate_unsure')";
+    let hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = mode;
+        cfg.hot_cap_bytes = 100 * GIB;
+    })
+    .await;
+    let script = |sql: &str| hot.bridge().catalog.sql.inner.fixture_script(sql).unwrap();
+    let hour = || async {
+        let ctl = hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+        hot.bridge().clock.advance_secs(3600);
+        ctl
+    };
+    let renews = |ctl: &velmora_bridge::HotCtlReport| ctl.reason != "hold_err" && ctl.at.is_some();
+    let mut wrong = Vec::new();
+    // A baseline only, then a sample with rates: each written as before.
+    for rated in [false, true] {
+        script("DELETE FROM meta WHERE k LIKE 'hot_ctl_%'");
+        assert_eq!(
+            hour().await.reason,
+            "hold_err",
+            "the first check is a baseline"
+        );
+        if rated {
+            assert!(renews(&hour().await));
+        }
+        script(&format!("DELETE FROM meta WHERE k IN {UNSURE_KEYS}"));
+        for n in 1..=3 {
+            let ctl = hour().await;
+            if !renews(&ctl) {
+                wrong.push(format!("{mode:?} rated={rated} hour {n}: {}", ctl.reason));
+            }
+        }
+    }
+    // A bad older key is still a fault, every hour, as before.
+    for bad in [
+        "DELETE FROM meta WHERE k = 'hot_ctl_snap_hit'",
+        "UPDATE meta SET v = -5 WHERE k = 'hot_ctl_snap_3h'",
+        "UPDATE meta SET v = -5 WHERE k = 'hot_ctl_snap_unsure'",
+        "DELETE FROM meta WHERE k = 'hot_ctl_rate_3h'",
+    ] {
+        script("DELETE FROM meta WHERE k LIKE 'hot_ctl_%'");
+        hour().await;
+        assert!(renews(&hour().await));
+        script(bad);
+        for n in 1..=2 {
+            let ctl = hour().await;
+            if ctl.reason != "hold_err" {
+                wrong.push(format!("{mode:?} {bad} hour {n}: {}", ctl.reason));
+            }
+        }
+    }
+    // An unsure snapshot ahead of the counter, as a stale writer could
+    // leave it, starts a new baseline; the hour after decides again.
+    script("DELETE FROM meta WHERE k LIKE 'hot_ctl_%'");
+    hour().await;
+    assert!(renews(&hour().await));
+    script("UPDATE meta SET v = 1000 WHERE k = 'hot_ctl_snap_unsure'");
+    let reasons = [hour().await.reason, hour().await.reason];
+    if reasons[0] != "hold_err" || reasons[1] == "hold_err" {
+        wrong.push(format!("{mode:?} stale unsure snapshot: {reasons:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn older_controller_state_is_read_in_shadow_mode() {
+    older_controller_state_is_read(config::HotCtlMode::Shadow).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn older_controller_state_is_read_in_adaptive_mode() {
+    older_controller_state_is_read(config::HotCtlMode::Adaptive).await;
+}
