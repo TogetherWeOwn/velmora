@@ -484,7 +484,7 @@ async fn a_full_size_extent_is_copied_within_the_byte_budget() {
     .await;
     tail.expect(200);
     assert_eq!(rig.bridge.budget.in_use(), 0);
-    assert!(rig.bridge.budget.peak() <= rig.bridge.budget.capacity());
+    assert!(rig.bridge.budget.peak() < cap);
 
     let etags = [copied_etag(&whole), copied_etag(&tail)];
     complete(&rig, &signer, "dst", &id, &etags)
@@ -493,4 +493,36 @@ async fn a_full_size_extent_is_copied_within_the_byte_budget() {
     let read = get(&rig, &signer, "dst").await;
     read.expect(200);
     assert!(read.body == [&body[..], &body[1..]].concat());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hot_part_copy_streams_below_one_extent_of_budget() {
+    let mut cfg = config(Vec::new());
+    let cap = cfg.max_extent_bytes;
+    cfg.inflight_budget_bytes = cap / 2;
+    let rig = rig_with_selected(NoNntp, cfg);
+    let (_, signer) = rig.standard(BUCKET).await;
+    let body = pattern(11, cap as usize);
+    rig.put(&signer, BUCKET, "src", &body).await.expect(200);
+
+    let id = create(&rig, &signer, "dst").await;
+    let src = source("src");
+    let copied = part_copy(&rig, &signer, "dst", &id, 1, &[("x-amz-copy-source", &src)]).await;
+    copied.expect(200);
+    assert_eq!(rig.bridge.budget.in_use(), 0);
+    assert!(rig.bridge.budget.peak() <= cap / 2);
+
+    let etag = copied_etag(&copied);
+    assert_eq!(etag, format!("\"{}\"", md5_hex(&body)));
+    complete(&rig, &signer, "dst", &id, &[etag])
+        .await
+        .expect(200);
+    let head = rig
+        .call(&signer, Method::Head, &path(BUCKET, "dst"), &[], &[], b"")
+        .await;
+    head.expect(200);
+    assert_eq!(
+        head.header("content-length"),
+        Some(cap.to_string().as_str())
+    );
 }

@@ -1479,6 +1479,32 @@ pub async fn read_upload(
     Ok(out)
 }
 
+pub async fn stream_upload(
+    body: Body,
+    lengths: UploadLengths,
+    validator: &mut UploadValidator,
+    mut on_decoded: impl FnMut(&[u8]),
+) -> Result<(), UploadReadError> {
+    if validator.decoded_length() != lengths.decoded {
+        return Err(IngressError::Internal.into());
+    }
+    let mut received: u64 = 0;
+    if let Body::Stream { mut stream, .. } = body {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| IngressError::IncompleteBody)?;
+            received = received.saturating_add(chunk.len() as u64);
+            if lengths.encoded.is_some_and(|n| received > n) {
+                return Err(IngressError::EntityTooLarge.into());
+            }
+            validator.push_body(&chunk, &mut on_decoded)?;
+        }
+    }
+    if lengths.encoded.is_some_and(|n| received != n) {
+        return Err(IngressError::IncompleteBody.into());
+    }
+    Ok(())
+}
+
 pub fn stream_charge(declared_len: u64) -> u64 {
     declared_len.saturating_mul(2).min(STREAM_CHARGE_BYTES)
 }

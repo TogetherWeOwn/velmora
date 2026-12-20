@@ -138,17 +138,28 @@ async fn parts<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
     let (bucket, key) = authed.object()?;
     let id = upload_id(&authed.target)?;
     let paging = ListParts::parse(&authed.target).map_err(s3_error)?;
+    let target = UploadTarget {
+        bucket: &bucket.id,
+        key,
+        id: &id,
+    };
     let found = bridge
         .catalog
-        .upload(&UploadTarget {
-            bucket: &bucket.id,
-            key,
-            id: &id,
-        })
+        .upload_row(&target)
         .await
         .map_err(|_| internal())?;
-    let Some((_, stored)) = found.filter(|(upload, _)| upload.state == UploadState::Open) else {
+    if !found.is_some_and(|upload| upload.state == UploadState::Open) {
         return Err(s3_error(ErrorCode::NoSuchUpload));
+    }
+    let stored = if paging.max_parts == 0 || paging.part_number_marker >= u64::from(u16::MAX) {
+        Vec::new()
+    } else {
+        let limit = paging.max_parts.saturating_add(1).min(1_001) as u16;
+        bridge
+            .catalog
+            .upload_parts_page(&target, paging.part_number_marker as u16, limit)
+            .await
+            .map_err(|_| internal())?
     };
     let entries: Vec<PartEntry> = stored
         .into_iter()

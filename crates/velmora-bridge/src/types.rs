@@ -1025,6 +1025,74 @@ pub struct PartExtent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartExtentMeta {
+    pub part_number: u16,
+    pub piece: u32,
+    pub extent_id: ExtentId,
+    pub plain_size: u64,
+    pub cipher_size: u64,
+    pub key_mode: u8,
+    pub created_at: UnixMs,
+    pub media_header_len: u32,
+    pub wrapped_file_key_len: Option<u32>,
+    pub plain_md5_len: u32,
+    pub plain_sha256_len: u32,
+    pub cipher_sha256_len: u32,
+}
+
+/// Packed extent-id arena avoiding one heap allocation per extent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactIds {
+    buf: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl CompactIds {
+    pub fn with_capacity(count: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(count.saturating_mul(36)),
+            ends: Vec::with_capacity(count),
+        }
+    }
+
+    pub fn from_raw(buf: Vec<u8>, ends: Vec<u32>) -> Self {
+        Self { buf, ends }
+    }
+
+    pub fn push(&mut self, id: &str) {
+        self.buf.extend_from_slice(id.as_bytes());
+        self.ends.push(self.buf.len() as u32);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        let end = *self.ends.get(idx)? as usize;
+        let start = if idx == 0 {
+            0
+        } else {
+            self.ends[idx - 1] as usize
+        };
+        std::str::from_utf8(&self.buf[start..end]).ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteUploadRanges {
+    pub headers_sent: bool,
+    pub generation: GenerationRow,
+    pub part_ranges: Vec<(u16, u16)>,
+    pub mark_post_sent: bool,
+    pub now: UnixMs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcRow {
     pub id: i64,
     pub extent_id: ExtentId,

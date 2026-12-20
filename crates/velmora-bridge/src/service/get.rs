@@ -1444,6 +1444,307 @@ where
 /// request this wait and not its answer.
 pub const PIECE_WAIT_MS: u32 = 5_000;
 
+pub(super) struct CopiedStream {
+    pub(super) plain_size: u64,
+    pub(super) plain_md5: [u8; 16],
+    pub(super) plain_sha256: [u8; 32],
+    pub(super) sealed: crate::crypto::SealedStream,
+}
+
+/// Streams hot-tier source extents into a fresh sealed destination extent
+/// in bounded memory. Returns `Ok(None)` when a piece misses or fails
+/// authentication so the caller falls back cleanly to `read_range`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_copy_hot<C, B, N, J, K, T>(
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
+    bucket: &Bucket,
+    extents: &[ExtentRow],
+    start: u64,
+    len: u64,
+    dst_extent: &ExtentId,
+    observed: &mut GetObservation,
+) -> core::result::Result<Option<CopiedStream>, S3Response>
+where
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+{
+    use crate::crypto::ExtentSealer;
+    use crate::ports::StreamMeta;
+    use futures_util::StreamExt;
+    use std::collections::VecDeque;
+    use velmora::media::{self, CIPHER_CHUNK_SIZE, PLAIN_CHUNK_SIZE};
+    use velmora::rng::SystemRng;
+    use velmora_s3_proto::UploadSha256;
+
+    if len == 0 {
+        return Ok(None);
+    }
+    let todo_vec = pieces(
+        extents.iter().cloned().map(|e| (e, None)).collect(),
+        start,
+        len,
+    )
+    .ok_or_else(internal)?;
+    if todo_vec.is_empty() {
+        return Ok(None);
+    }
+    let bdk = unwrap_bdk(
+        &bridge.kek,
+        bucket.kek_version,
+        &bucket.id,
+        &bucket.bdk_wrapped,
+    )
+    .map_err(|_| internal())?;
+    let sealer = ExtentSealer::begin(&bdk, &bucket.id, dst_extent, len, &mut SystemRng)
+        .map_err(|_| internal())?;
+    let cipher_size = sealer.cipher_size();
+    let plain_sha = UploadSha256::new().map_err(|_| internal())?;
+    let charge = bridge.budget.charge_stream(len).await.map_err(|_| {
+        observed.mark_stage(Stage::Budget);
+        ReadFail::Busy(Stage::Budget).response()
+    })?;
+
+    struct ActiveSrc {
+        piece: Piece,
+        from_cache: bool,
+        stream: crate::types::ByteStream,
+        cipher_buf: Vec<u8>,
+        chunk_idx: u64,
+        last_chunk: u64,
+    }
+    struct CopyState<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock> {
+        bridge: Rc<Bridge<C, B, N, J, K, T>>,
+        bucket: Bucket,
+        bdk: crate::crypto::DataKey,
+        todo: VecDeque<Piece>,
+        active: Option<ActiveSrc>,
+        plain_buf: Vec<u8>,
+        dec_buf: Vec<u8>,
+        md5: md5::Context,
+        sha: Option<UploadSha256>,
+        sealer: Option<ExtentSealer>,
+        produced: u64,
+        len: u64,
+        done_cell: Rc<RefCell<Option<CopiedStream>>>,
+        fallback: Rc<Cell<bool>>,
+        finished: bool,
+    }
+
+    let done_cell = Rc::new(RefCell::new(None));
+    let fallback = Rc::new(Cell::new(false));
+    let state = CopyState {
+        bridge: Rc::clone(bridge),
+        bucket: bucket.clone(),
+        bdk,
+        todo: todo_vec.into(),
+        active: None,
+        plain_buf: Vec::with_capacity(PLAIN_CHUNK_SIZE as usize),
+        dec_buf: Vec::with_capacity(PLAIN_CHUNK_SIZE as usize),
+        md5: md5::Context::new(),
+        sha: Some(plain_sha),
+        sealer: Some(sealer),
+        produced: 0,
+        len,
+        done_cell: Rc::clone(&done_cell),
+        fallback: Rc::clone(&fallback),
+        finished: false,
+    };
+
+    let out_stream: crate::types::ByteStream =
+        Box::pin(futures_util::stream::unfold(state, |mut st| async move {
+            if st.finished {
+                return None;
+            }
+            let fail_fallback = |st: &mut CopyState<C, B, N, J, K, T>| {
+                st.fallback.set(true);
+                st.finished = true;
+                BridgeError::Blob("hot copy fallback".into())
+            };
+            let target_chunk = st.len.saturating_sub(st.produced).min(PLAIN_CHUNK_SIZE) as usize;
+            while st.plain_buf.len() < target_chunk {
+                if st.active.is_none() {
+                    let Some(piece) = st.todo.pop_front() else {
+                        let err = fail_fallback(&mut st);
+                        return Some((Err(err), st));
+                    };
+                    let Some(span) = cipher_span(piece.extent.plain_size, piece.off, piece.len)
+                    else {
+                        let err = fail_fallback(&mut st);
+                        return Some((Err(err), st));
+                    };
+                    let (primary, _) = stores(piece.extent.safety_state, piece.copies);
+                    let mut opened = None;
+                    for from_cache in primary {
+                        let res = if from_cache {
+                            st.bridge
+                                .cache
+                                .get_stream(&piece.extent.id.cache_key(), Some(span))
+                                .await
+                        } else {
+                            st.bridge
+                                .safety
+                                .get_stream(&piece.extent.id.safety_key(), Some(span))
+                                .await
+                        };
+                        if let Ok(Some(stream)) = res {
+                            opened = Some((from_cache, stream));
+                            break;
+                        }
+                    }
+                    let Some((from_cache, stream)) = opened else {
+                        let err = fail_fallback(&mut st);
+                        return Some((Err(err), st));
+                    };
+                    let first_chunk = piece.off / PLAIN_CHUNK_SIZE;
+                    let last_chunk = (piece.off + piece.len - 1) / PLAIN_CHUNK_SIZE;
+                    st.active = Some(ActiveSrc {
+                        piece,
+                        from_cache,
+                        stream,
+                        cipher_buf: Vec::with_capacity(CIPHER_CHUNK_SIZE as usize),
+                        chunk_idx: first_chunk,
+                        last_chunk,
+                    });
+                }
+                let active = st.active.as_mut().expect("active set");
+                let chunk_plain_start = active.chunk_idx * PLAIN_CHUNK_SIZE;
+                let chunk_plain_len = active
+                    .piece
+                    .extent
+                    .plain_size
+                    .saturating_sub(chunk_plain_start)
+                    .min(PLAIN_CHUNK_SIZE);
+                let chunk_cipher_len = (chunk_plain_len + 16) as usize;
+                let Some(chunk_cipher_off) = media::chunk_offset(active.chunk_idx) else {
+                    let err = fail_fallback(&mut st);
+                    return Some((Err(err), st));
+                };
+                while active.cipher_buf.len() < chunk_cipher_len {
+                    match active.stream.next().await {
+                        Some(Ok(bytes)) => active.cipher_buf.extend_from_slice(&bytes),
+                        Some(Err(_)) | None => {
+                            let err = fail_fallback(&mut st);
+                            return Some((Err(err), st));
+                        }
+                    }
+                }
+                let piece_end = active.piece.off + active.piece.len;
+                let want_start = chunk_plain_start.max(active.piece.off);
+                let want_end = (chunk_plain_start + chunk_plain_len).min(piece_end);
+                let want_len = (want_end - want_start) as usize;
+                st.dec_buf.resize(want_len, 0);
+                let ok = open_range(
+                    &st.bdk,
+                    &st.bucket.id,
+                    &active.piece.extent,
+                    chunk_cipher_off,
+                    &active.cipher_buf[..chunk_cipher_len],
+                    want_start,
+                    &mut st.dec_buf,
+                )
+                .ok()
+                    == Some(want_len);
+                if !ok {
+                    let err = fail_fallback(&mut st);
+                    return Some((Err(err), st));
+                }
+                active.cipher_buf.drain(..chunk_cipher_len);
+                st.md5.consume(&st.dec_buf[..want_len]);
+                if let Some(sha) = st.sha.as_mut() {
+                    if sha.update(&st.dec_buf[..want_len]).is_err() {
+                        let err = fail_fallback(&mut st);
+                        return Some((Err(err), st));
+                    }
+                }
+                st.plain_buf.extend_from_slice(&st.dec_buf[..want_len]);
+                active.chunk_idx += 1;
+                if active.chunk_idx > active.last_chunk {
+                    let done_src = st.active.take().expect("active");
+                    stamp_read(
+                        &st.bridge,
+                        &done_src.piece.extent,
+                        done_src.from_cache,
+                        done_src.piece.copies,
+                    )
+                    .await;
+                }
+            }
+
+            let take = target_chunk;
+            let sealed_chunk = {
+                let sealer = st.sealer.as_mut()?;
+                match sealer.seal_next(&st.plain_buf[..take]) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        st.finished = true;
+                        return Some((Err(err), st));
+                    }
+                }
+            };
+            st.plain_buf.drain(..take);
+            st.produced = st.produced.saturating_add(take as u64);
+            if st.produced >= st.len {
+                st.finished = true;
+                let Some(sealer) = st.sealer.take() else {
+                    return Some((Err(BridgeError::Invalid("missing sealer")), st));
+                };
+                let Some(sha) = st.sha.take() else {
+                    return Some((Err(BridgeError::Invalid("missing sha")), st));
+                };
+                let Ok(plain_sha256) = sha.finish() else {
+                    return Some((Err(BridgeError::Invalid("sha finish")), st));
+                };
+                let sealed = match sealer.finish() {
+                    Ok(s) => s,
+                    Err(err) => return Some((Err(err), st)),
+                };
+                let plain_md5 = std::mem::replace(&mut st.md5, md5::Context::new())
+                    .finalize()
+                    .0;
+                *st.done_cell.borrow_mut() = Some(CopiedStream {
+                    plain_size: st.len,
+                    plain_md5,
+                    plain_sha256,
+                    sealed,
+                });
+            }
+            Some((Ok(sealed_chunk), st))
+        }));
+
+    let put_res = bridge
+        .safety
+        .put_stream(
+            &dst_extent.safety_key(),
+            cipher_size,
+            out_stream,
+            &StreamMeta {
+                bucket: &bucket.id,
+                extent: dst_extent,
+            },
+        )
+        .await;
+    drop(charge);
+    if fallback.get() {
+        return Ok(None);
+    }
+    let receipt = put_res.map_err(|error| {
+        observed.mark_error(Stage::R2, &error);
+        internal()
+    })?;
+    let Some(done) = done_cell.borrow_mut().take() else {
+        return Err(internal());
+    };
+    if receipt.size != done.sealed.cipher_size || receipt.md5 != done.sealed.cipher_md5 {
+        observed.mark_stage(Stage::R2);
+        return Err(internal());
+    }
+    Ok(Some(done))
+}
+
 /// Plaintext `[start, start + len)` of an object, in memory, for a copy
 /// that seals it again. Every byte comes through [`read_piece`], so it was
 /// authenticated exactly as a GET would have it. Comes with the charge

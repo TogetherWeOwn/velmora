@@ -1215,9 +1215,29 @@ async fn complete_and_abort_at_the_10000_part_limit() {
         stage_large_upload(&rig, &bucket, &id, 5000, [1, 2]).await;
 
         if completing {
+            let listed = rig
+                .call(
+                    &signer,
+                    Method::Get,
+                    &path(BUCKET, KEY),
+                    &[("max-parts", "10"), ("uploadId", &id)],
+                    &[],
+                    b"",
+                )
+                .await;
+            listed.expect(200);
+            assert!(listed.text().contains("<IsTruncated>true</IsTruncated>"));
+            assert!(listed
+                .text()
+                .contains("<NextPartNumberMarker>10</NextPartNumberMarker>"));
             let etags = vec![md5_etag(b"part"); 10_000];
             let response = complete(&rig, &signer, &id, &etags).await;
             response.expect(200);
+            assert!(
+                rig.bridge.budget.peak() <= 4 * MIB as u64,
+                "segmented complete peak {} exceeded 4 MiB",
+                rig.bridge.budget.peak()
+            );
             assert!(response.text().contains("-10000"));
             let retry = complete(&rig, &signer, &id, &etags).await;
             retry.expect(200);

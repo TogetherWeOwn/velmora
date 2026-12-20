@@ -23,6 +23,13 @@ impl Prepared {
         })
     }
 
+    pub(super) fn from_owned(text: &str, values: Vec<SqlValue>) -> Result<Self> {
+        Ok(Self {
+            statement: params::statement(text)?,
+            values: value::Params::encode_owned(values)?,
+        })
+    }
+
     #[cfg(feature = "pg-test-record")]
     fn record(&self) {
         super::registry::record(&self.statement.text, self.values.oids());

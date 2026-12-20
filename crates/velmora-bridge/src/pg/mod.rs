@@ -329,7 +329,7 @@ impl<C: PgConnect> Sql for PgSql<C> {
         Box::pin(async {
             let all = stmts
                 .into_iter()
-                .map(|(sql, args)| Prepared::new(sql, &args))
+                .map(|(sql, args)| Prepared::from_owned(sql, args))
                 .collect::<Result<Vec<_>>>()?;
             self.write(&all, false)
                 .await?

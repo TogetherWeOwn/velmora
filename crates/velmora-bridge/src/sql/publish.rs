@@ -167,6 +167,61 @@ pub(super) fn adopt_parts_in(
         .collect()
 }
 
+const ADOPT_PART_RANGES: &str = adopt!(
+    "WITH ranges(lo, hi) AS (SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') \
+       FROM json_each(?2)), \
+     parts AS (SELECT p.part_number, p.extent_id FROM ranges r \
+       CROSS JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number BETWEEN r.lo AND r.hi), \
+     pieces AS (SELECT part_number, 0 AS piece, extent_id FROM parts \
+       UNION ALL SELECT p.part_number, x.piece, x.extent_id FROM parts p \
+       CROSS JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
+     m AS (SELECT p.extent_id, \
+             ROW_NUMBER() OVER (ORDER BY p.part_number, p.piece) - 1 AS seq, \
+             CAST(COALESCE(SUM(e.plain_size) OVER (ORDER BY p.part_number, p.piece \
+               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+           FROM pieces p CROSS JOIN extents e ON e.id = p.extent_id) "
+);
+
+// Contiguous part ranges avoid shipping one placement entry per part when
+// the revision guard already pins the upload's staged parts.
+const ADOPT_PART_RANGES_PG: &str = adopt_pg!(
+    "WITH ranges(lo, hi) AS (SELECT (j->>0)::integer, (j->>1)::integer \
+       FROM jsonb_array_elements(?2::jsonb) j), \
+     parts AS (SELECT p.part_number, p.extent_id FROM ranges r \
+       CROSS JOIN LATERAL (SELECT part_number, extent_id FROM upload_parts \
+         WHERE upload_id = ?4 AND part_number BETWEEN r.lo AND r.hi OFFSET 0) p), \
+     pieces AS (SELECT part_number, 0 AS piece, extent_id FROM parts \
+       UNION ALL SELECT p.part_number, x.piece, x.extent_id FROM parts p \
+       CROSS JOIN LATERAL (SELECT piece, extent_id FROM upload_part_extents \
+         WHERE upload_id = ?4 AND part_number = p.part_number OFFSET 0) x), \
+     m AS (SELECT p.extent_id, \
+             (ROW_NUMBER() OVER (ORDER BY p.part_number, p.piece) - 1)::bigint AS seq, \
+             CAST(COALESCE(SUM(e.plain_size) OVER (ORDER BY p.part_number, p.piece \
+               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
+           FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents \
+             WHERE id = p.extent_id OFFSET 0) e) "
+);
+
+pub(super) fn adopt_part_ranges_in(
+    dialect: Dialect,
+    g: &GenerationId,
+    bucket: &BucketId,
+    upload: &UploadId,
+    ranges: &[(u16, u16)],
+) -> Result<Vec<Stmt>> {
+    let bound =
+        serde_json::to_string(ranges).map_err(|_| BridgeError::Invalid("invalid part ranges"))?;
+    Ok(vec![(
+        dialect.pick(ADOPT_PART_RANGES, ADOPT_PART_RANGES_PG),
+        vec![
+            text(g.as_str()),
+            SqlValue::Text(bound),
+            text(bucket.as_str()),
+            text(upload.as_str()),
+        ],
+    )])
+}
+
 /// References the extents of the value that another generation of the
 /// bucket holds: the two share them through a copy. An extent this
 /// generation adopted has its reference already (trigger
@@ -286,6 +341,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (ADOPT_RECORD_PG, "TTT"),
         (ADOPT_UPLOAD_PG, "TTTT"),
         (ADOPT_PARTS_PG, "TTTT"),
+        (ADOPT_PART_RANGES_PG, "TTTT"),
         (REFERENCE_SHARED_PG, "TTT"),
     ])
 }

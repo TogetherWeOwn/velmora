@@ -469,6 +469,135 @@ impl BlobStore for R2Blobs {
         })
     }
 
+    async fn put_new_stream(
+        &self,
+        key: &str,
+        len: u64,
+        body: ByteStream,
+        meta: &StreamMeta<'_>,
+    ) -> Result<Option<PutReceipt>> {
+        let pieces = body.map(|piece| piece.map_err(|_| worker::Error::from("stream failed")));
+        record(self.tier, Operation::Put);
+        let Some(object) = self
+            .bucket
+            .put(key, FixedLengthStream::wrap(pieces, len))
+            .custom_metadata(stream_metadata(meta))
+            .only_if(Conditional {
+                etag_does_not_match: Some("*".to_string()),
+                ..Conditional::default()
+            })
+            .execute()
+            .await
+            .map_err(blob_err("put"))?
+        else {
+            return Ok(None);
+        };
+        let md5 = etag_md5(&object.etag())
+            .ok_or_else(|| BridgeError::Blob("r2: put returned no md5".into()))?;
+        Ok(Some(PutReceipt {
+            size: object.size(),
+            md5,
+        }))
+    }
+
+    async fn get_stream(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<ByteStream>> {
+        let mut req = self.bucket.get(key);
+        match span {
+            Some(s) if s.len == 0 => {
+                return match self.head(key).await? {
+                    None => Ok(None),
+                    Some(size) => {
+                        empty_span(s, size)?;
+                        Ok(Some(Box::pin(futures_util::stream::empty())))
+                    }
+                };
+            }
+            Some(s) => req = req.range(r2_range(s)?),
+            None => {}
+        }
+        record(
+            self.tier,
+            Operation::Get {
+                range_bytes: span.map_or(0, |s| s.len),
+            },
+        );
+        let object = match req.execute().await.map_err(blob_err("get")) {
+            Ok(Some(object)) => object,
+            Ok(None) => {
+                record(self.tier, Operation::Missing);
+                return Ok(None);
+            }
+            Err(error) => {
+                record(self.tier, Operation::ReadError);
+                return Err(error);
+            }
+        };
+        let expected = span.map_or_else(|| object.size(), |s| s.len);
+        let body = object
+            .body()
+            .ok_or_else(|| BridgeError::Blob("r2: get returned no body".into()))?;
+        let stream = match body.response_body().map_err(blob_err("get body"))? {
+            worker::ResponseBody::Stream(stream) => stream,
+            _ => return Err(BridgeError::Blob("r2: get returned no body".into())),
+        };
+        let chunk_cap = expected.saturating_add(1).min(65_552);
+        let Some(reads) = ByobReads::new(&stream, chunk_cap) else {
+            return Err(BridgeError::Blob("r2: get body failed".into()));
+        };
+        let tier = self.tier;
+        let is_range = span.is_some();
+        let out = futures_util::stream::unfold(
+            (reads, expected, 0u64, false),
+            move |(mut reads, expected, read_so_far, done)| async move {
+                if done {
+                    return None;
+                }
+                let rem = expected.saturating_sub(read_so_far);
+                let ask = (rem.saturating_add(1)).min(65_552) as usize;
+                let mut buf = vec![0u8; ask];
+                match reads.read(&mut buf).await {
+                    Ok(0) => {
+                        if read_so_far < expected {
+                            record(tier, Operation::ReadError);
+                            let msg = if is_range {
+                                "r2: short range"
+                            } else {
+                                "r2: short body"
+                            };
+                            Some((
+                                Err(BridgeError::Blob(msg.into())),
+                                (reads, expected, read_so_far, true),
+                            ))
+                        } else {
+                            record(tier, Operation::ReadBytes(read_so_far));
+                            None
+                        }
+                    }
+                    Ok(n) => {
+                        let next_total = read_so_far.saturating_add(n as u64);
+                        if next_total > expected {
+                            record(tier, Operation::ReadError);
+                            return Some((
+                                Err(BridgeError::Blob("r2: long body".into())),
+                                (reads, expected, next_total, true),
+                            ));
+                        }
+                        buf.truncate(n);
+                        Some((Ok(buf), (reads, expected, next_total, false)))
+                    }
+                    Err(_) => {
+                        record(tier, Operation::ReadError);
+                        Some((
+                            Err(BridgeError::Blob("r2: get body failed".into())),
+                            (reads, expected, read_so_far, true),
+                        ))
+                    }
+                }
+            },
+        );
+        Ok(Some(Box::pin(out)))
+    }
+
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         let mut req = self.bucket.get(key);
         match span {

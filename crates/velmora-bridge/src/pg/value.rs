@@ -34,6 +34,39 @@ impl ToSql for Encoded {
 }
 
 impl Params {
+    pub(super) fn encode_owned(values: Vec<SqlValue>) -> Result<Self> {
+        if values.len() > MAX_SQL_PARAMS {
+            return Err(bind_error());
+        }
+        values
+            .into_iter()
+            .map(|p| {
+                let (value, ty) = match p {
+                    SqlValue::Int(v) if (-MAX_SQL_INT..=MAX_SQL_INT).contains(&v) => {
+                        (Some(v.to_be_bytes().to_vec()), Type::INT8)
+                    }
+                    SqlValue::Int(_) => {
+                        return Err(BridgeError::Sql("pg: integer outside JS safe range".into()))
+                    }
+                    SqlValue::Text(v) => {
+                        if v.as_bytes().contains(&0) {
+                            return Err(BridgeError::Invalid("catalog: text contains NUL"));
+                        }
+                        if v.len() > MAX_SQL_VALUE_BYTES {
+                            return Err(bind_error());
+                        }
+                        (Some(v.into_bytes()), Type::TEXT)
+                    }
+                    SqlValue::Blob(v) if v.len() <= MAX_SQL_VALUE_BYTES => (Some(v), Type::BYTEA),
+                    SqlValue::Blob(_) => return Err(bind_error()),
+                    SqlValue::Null => (None, Type::UNKNOWN),
+                };
+                Ok((Encoded(value), ty))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Self)
+    }
+
     pub(super) fn encode(values: &[SqlValue]) -> Result<Self> {
         if values.len() > MAX_SQL_PARAMS {
             return Err(bind_error());

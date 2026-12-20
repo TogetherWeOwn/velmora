@@ -1343,9 +1343,7 @@ async fn the_set_statements_write_no_row_more_than_the_per_extent_ones() {
 
 #[tokio::test]
 async fn completing_from_part_starts_writes_the_same_number_of_rows() {
-    if TestSql::postgres_selected() {
-        return;
-    }
+    let meter = !TestSql::postgres_selected();
     let mut totals = Vec::new();
     for from_parts in [false, true] {
         let fx = Fx::new(false).await;
@@ -1367,7 +1365,9 @@ async fn completing_from_part_starts_writes_the_same_number_of_rows() {
                 })
             })
             .collect();
-        fx.sql().db.sqlite().meter_writes().unwrap();
+        if meter {
+            fx.sql().db.sqlite().meter_writes().unwrap();
+        }
         let applied = if from_parts {
             let commit = CompleteUploadParts {
                 headers_sent: false,
@@ -1385,13 +1385,17 @@ async fn completing_from_part_starts_writes_the_same_number_of_rows() {
         }
         .unwrap();
         assert!(matches!(applied, PublishOutcome::Applied));
-        totals.push(fx.sql().db.sqlite().writes().billed());
+        if meter {
+            totals.push(fx.sql().db.sqlite().writes().billed());
+        }
     }
-    println!(
-        "Complete write count at 233 extents: {} explicit, {} derived from parts",
-        totals[0], totals[1]
-    );
-    assert_eq!(totals[0], totals[1]);
+    if meter {
+        println!(
+            "Complete write count at 233 extents: {} explicit, {} derived from parts",
+            totals[0], totals[1]
+        );
+        assert_eq!(totals[0], totals[1]);
+    }
 }
 
 #[tokio::test]

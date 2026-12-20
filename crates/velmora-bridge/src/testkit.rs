@@ -735,6 +735,22 @@ impl BlobStore for MemBlobStore {
         Ok(())
     }
 
+    async fn get_stream(
+        &self,
+        key: &str,
+        span: Option<ByteSpan>,
+    ) -> Result<Option<crate::types::ByteStream>> {
+        let Some(bytes) = self.get(key, span).await? else {
+            return Ok(None);
+        };
+        let chunks: Vec<Result<Vec<u8>>> = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            bytes.chunks(65_536).map(|c| Ok(c.to_vec())).collect()
+        };
+        Ok(Some(Box::pin(futures_util::stream::iter(chunks))))
+    }
+
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         if let Some((clock, ms)) = self.read_time.borrow().as_ref() {
             clock.advance_ms(*ms);

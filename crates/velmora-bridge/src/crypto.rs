@@ -93,11 +93,15 @@
 use core::fmt;
 use std::io;
 
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::XChaCha20;
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use poly1305::universal_hash::UniversalHash;
+use poly1305::Poly1305;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use velmora::media::{
     self, FileKey, Header, KeyMode, Profile, ReadAt, Sealer, VerifiedHeader, CIPHER_CHUNK_SIZE,
@@ -431,18 +435,135 @@ fn manifest_aad(name: &str, kek_version: u32) -> Result<String> {
     ))
 }
 
+pub const MANIFEST_HEADER_LEN: usize = MANIFEST_VERSION_LEN + 1 + WRAP_NONCE_LEN;
+pub const MANIFEST_SEALED_OVERHEAD: u64 = (MANIFEST_HEADER_LEN + WRAP_TAG_LEN) as u64;
+
+/// Incremental XChaCha20-Poly1305 sealer for recovery records.
+/// Produces the exact wire bytes of [`seal_manifest`] in bounded memory.
+pub struct ManifestSealer {
+    cipher: XChaCha20,
+    mac: Poly1305,
+    aad_len: u64,
+    ct_len: u64,
+    tail: [u8; 16],
+    tail_len: usize,
+    md5: md5::Context,
+    sha256: Sha256,
+}
+
+impl ManifestSealer {
+    pub fn new<K: Kek, R: FillRandom>(
+        kek: &K,
+        name: &str,
+        rng: &mut R,
+    ) -> Result<(Self, [u8; MANIFEST_HEADER_LEN])> {
+        let (version, kek_bytes) = kek.active();
+        let aad = manifest_aad(name, version)?;
+        let mut nonce = XNonce::default();
+        rng.fill_bytes(nonce.as_mut_slice()).map_err(|_| ERR_RNG)?;
+
+        let key = manifest_key(kek_bytes);
+        let mut cipher = XChaCha20::new((&*key).into(), &nonce);
+        let mut mac_key = Zeroizing::new([0u8; 32]);
+        cipher.apply_keystream(mac_key.as_mut());
+        let mut mac = Poly1305::new((&*mac_key).into());
+        cipher.seek(64u64);
+        mac.update_padded(aad.as_bytes());
+
+        let mut header = [0u8; MANIFEST_HEADER_LEN];
+        header[..MANIFEST_VERSION_LEN].copy_from_slice(&version.to_be_bytes());
+        header[MANIFEST_VERSION_LEN] = WRAP_VERSION;
+        header[MANIFEST_VERSION_LEN + 1..].copy_from_slice(nonce.as_slice());
+
+        let mut md5 = md5::Context::new();
+        md5.consume(header);
+        let mut sha256 = Sha256::new();
+        sha256.update(header);
+
+        Ok((
+            Self {
+                cipher,
+                mac,
+                aad_len: aad.len() as u64,
+                ct_len: 0,
+                tail: [0u8; 16],
+                tail_len: 0,
+                md5,
+                sha256,
+            },
+            header,
+        ))
+    }
+
+    pub fn encrypt_in_place(&mut self, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let next_len = self
+            .ct_len
+            .checked_add(buf.len() as u64)
+            .ok_or(ERR_MANIFEST)?;
+        if next_len / 64 >= u64::from(u32::MAX) {
+            return Err(ERR_MANIFEST);
+        }
+        self.cipher.apply_keystream(buf);
+        self.md5.consume(&*buf);
+        self.sha256.update(&*buf);
+        self.ct_len = next_len;
+
+        let mut rest = &*buf;
+        if self.tail_len > 0 {
+            let need = 16 - self.tail_len;
+            let take = need.min(rest.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&rest[..take]);
+            self.tail_len += take;
+            rest = &rest[take..];
+            if self.tail_len == 16 {
+                self.mac.update(&[self.tail.into()]);
+                self.tail_len = 0;
+            }
+        }
+        let (chunks, rem) = rest.as_chunks::<16>();
+        for &block in chunks {
+            self.mac.update(&[block.into()]);
+        }
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> ([u8; WRAP_TAG_LEN], [u8; 16], [u8; 32]) {
+        if self.tail_len > 0 {
+            self.tail[self.tail_len..].fill(0);
+            self.mac.update(&[self.tail.into()]);
+            self.tail_len = 0;
+        }
+        let mut lengths = [0u8; 16];
+        lengths[..8].copy_from_slice(&self.aad_len.to_le_bytes());
+        lengths[8..].copy_from_slice(&self.ct_len.to_le_bytes());
+        self.mac.update(&[lengths.into()]);
+        let tag: [u8; WRAP_TAG_LEN] = self.mac.finalize().into();
+        self.md5.consume(tag);
+        self.sha256.update(tag);
+        (tag, self.md5.finalize().0, self.sha256.finalize().into())
+    }
+}
+
 pub fn seal_manifest<K: Kek, R: FillRandom>(
     kek: &K,
     name: &str,
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>> {
-    let (version, key) = kek.active();
-    let aad = manifest_aad(name, version)?;
-    let sealed = wrap_bytes(&manifest_key(key), &aad, plaintext, rng)?;
-    let mut out = Vec::with_capacity(MANIFEST_VERSION_LEN + sealed.len());
-    out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&sealed);
+    let (mut sealer, header) = ManifestSealer::new(kek, name, rng)?;
+    let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN + plaintext.len() + WRAP_TAG_LEN);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(plaintext);
+    sealer.encrypt_in_place(&mut out[MANIFEST_HEADER_LEN..])?;
+    let (tag, _, _) = sealer.finish();
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 
@@ -750,4 +871,65 @@ fn open_range_inner(
             velmora::Error::Io(_) => ERR_SPAN,
             _ => ERR_AUTH,
         })
+}
+
+#[cfg(test)]
+mod manifest_sealer_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_manifest_sealer_matches_aead_bit_for_bit() {
+        struct DetRng(u8);
+        impl FillRandom for DetRng {
+            fn fill_bytes(&mut self, dst: &mut [u8]) -> velmora::Result<()> {
+                for b in dst.iter_mut() {
+                    *b = self.0;
+                    self.0 = self.0.wrapping_add(1);
+                }
+                Ok(())
+            }
+        }
+        struct OneKek(KekBytes);
+        impl Kek for OneKek {
+            fn active(&self) -> (u32, &KekBytes) {
+                (3, &self.0)
+            }
+            fn version(&self, version: u32) -> Option<&KekBytes> {
+                (version == 3).then_some(&self.0)
+            }
+        }
+        let kek = OneKek(KekBytes::new([0x5Au8; 32]));
+        let name = "m/g_0019b39b93e005f28d73a1d897f97";
+        let aad = manifest_aad(name, 3).unwrap();
+        let mkey = manifest_key(kek.active().1);
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 255, 4097] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ 0xA5) as u8)
+                .collect();
+            let mut rng1 = DetRng(10);
+            let wrapped = wrap_bytes(&mkey, &aad, &plain, &mut rng1).unwrap();
+            let mut expected = Vec::with_capacity(MANIFEST_VERSION_LEN + wrapped.len());
+            expected.extend_from_slice(&3u32.to_be_bytes());
+            expected.extend_from_slice(&wrapped);
+
+            for step in [1usize, 7, 16, 64, 1024] {
+                let mut rng2 = DetRng(10);
+                let (mut sealer, header) = ManifestSealer::new(&kek, name, &mut rng2).unwrap();
+                let mut got = Vec::new();
+                got.extend_from_slice(&header);
+                for chunk in plain.chunks(step) {
+                    let mut c = chunk.to_vec();
+                    sealer.encrypt_in_place(&mut c).unwrap();
+                    got.extend_from_slice(&c);
+                }
+                let (tag, got_md5, got_sha) = sealer.finish();
+                got.extend_from_slice(&tag);
+                assert_eq!(got, expected, "len={len} step={step}");
+                assert_eq!(got_md5, md5::compute(&got).0);
+                assert_eq!(got_sha, <[u8; 32]>::from(Sha256::digest(&got)));
+                let opened = open_manifest(&kek, name, &got).unwrap();
+                assert_eq!(&*opened, &plain);
+            }
+        }
+    }
 }

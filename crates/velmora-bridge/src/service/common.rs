@@ -1547,6 +1547,80 @@ pub(super) async fn send_post_jobs<C, B, N, J, K, T>(
     }
 }
 
+pub(super) async fn send_post_jobs_compact<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    generation: &GenerationId,
+    extents: &crate::types::CompactIds,
+    now: UnixMs,
+) where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let total = extents.len();
+    if total == 0 {
+        return;
+    }
+    let group_size = bridge.cfg.post_batch_size.max(1);
+    let total_jobs = total.div_ceil(group_size);
+    let mut batch: Vec<Job> = Vec::with_capacity(JOB_BATCH.min(total_jobs));
+    let mut refused = false;
+    let mut pos = 0usize;
+    while pos < total {
+        let end = (pos + group_size).min(total);
+        let first = ExtentId::new(extents.get(pos).unwrap_or(""));
+        let job = if end - pos == 1 {
+            Job::Extent {
+                v: JOB_VERSION,
+                extent: first,
+                generation: generation.clone(),
+                stage: OutboxStage::Post,
+            }
+        } else {
+            let mut rest = Vec::with_capacity(end - pos - 1);
+            for i in pos + 1..end {
+                rest.push(ExtentId::new(extents.get(i).unwrap_or("")));
+            }
+            Job::Wake {
+                v: JOB_VERSION,
+                extent: first,
+                generation: generation.clone(),
+                stage: OutboxStage::Post,
+                at: now,
+                additional_extents: rest,
+            }
+        };
+        batch.push(job);
+        pos = end;
+        if batch.len() == JOB_BATCH || pos == total {
+            if total_jobs == 1 {
+                refused |= bridge.jobs.send(&batch[0], 0).await.is_err();
+            } else {
+                refused |= bridge.jobs.send_many(&batch).await.is_err();
+            }
+            batch.clear();
+        }
+    }
+    if refused {
+        let mut unmark = Vec::with_capacity(JOB_BATCH);
+        for i in 0..total {
+            unmark.push(Job::Extent {
+                v: JOB_VERSION,
+                extent: ExtentId::new(extents.get(i).unwrap_or("")),
+                generation: generation.clone(),
+                stage: OutboxStage::Post,
+            });
+            if unmark.len() == JOB_BATCH || i + 1 == total {
+                let _ = bridge.catalog.unmark_sent(&unmark, now).await;
+                unmark.clear();
+            }
+        }
+    }
+}
+
 /// Stores one upload body as one extent in the safety store **while the
 /// body arrives**: each chunk is decoded, sealed and handed to the store
 /// as it comes, so sealing runs beside the store's write instead of

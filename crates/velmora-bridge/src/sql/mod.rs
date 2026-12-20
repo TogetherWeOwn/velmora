@@ -133,12 +133,13 @@ use crate::recovery::Recorded;
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
-    CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
-    ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep, GenerationId, GenerationRow,
-    HotStats, IntentFence, IntentStats, JobExtent, ListEntry, ListPage, ListQuery, ObjectStatus,
-    OpenUpload, OutboxStage, OutboxStats, PartExtent, Perm, Precondition, ProviderConfig,
-    ProviderFault, ProviderLoad, Result, SafetyState, UnixMs, UploadListQuery, UploadPartRow,
-    UploadRow, VerificationRow, VerifyEscalation, WriteId,
+    CommitGeneration, CompleteUpload, CompleteUploadParts, CompleteUploadRanges, CopyGeneration,
+    DueRow, EvictCandidate, ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep,
+    GenerationId, GenerationRow, HotStats, IntentFence, IntentStats, JobExtent, ListEntry,
+    ListPage, ListQuery, ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent,
+    PartExtentMeta, Perm, Precondition, ProviderConfig, ProviderFault, ProviderLoad, Result,
+    SafetyState, UnixMs, UploadListQuery, UploadPartRow, UploadRow, VerificationRow,
+    VerifyEscalation, WriteId,
 };
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
@@ -866,6 +867,20 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
     }
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        uploads::upload_row(self, t).await
+    }
+    async fn upload_parts_page(
+        &self,
+        t: &UploadTarget<'_>,
+        after_part: u16,
+        limit: u16,
+    ) -> Result<Vec<UploadPartRow>> {
+        uploads::upload_parts_page(self, t, after_part, limit).await
+    }
+    async fn upload_has_part_sha256(&self, t: &UploadTarget<'_>) -> Result<bool> {
+        uploads::upload_has_part_sha256(self, t).await
+    }
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
         uploads::upload_status(self, t).await
     }
@@ -930,6 +945,17 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<(PublishOutcome, VersionStamp)> {
         uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
     }
+    async fn complete_upload_ranges_stamped(
+        &self,
+        t: &UploadTarget<'_>,
+        revision: u64,
+        digest: &[u8; 32],
+        c: &CompleteUploadRanges,
+        condition: Option<&Precondition>,
+        record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        uploads::complete_upload(self, t, revision, digest, c.into(), condition, record).await
+    }
     async fn complete_upload_parts(
         &self,
         t: &UploadTarget<'_>,
@@ -954,6 +980,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         limit: u32,
     ) -> Result<Vec<PartExtent>> {
         recovery::upload_extents(self, t, limit, Some((first, last))).await
+    }
+    async fn upload_extents_meta_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtentMeta>> {
+        recovery::upload_extents_meta_between(self, t, first, last, limit).await
     }
     async fn upload_extents_held(
         &self,

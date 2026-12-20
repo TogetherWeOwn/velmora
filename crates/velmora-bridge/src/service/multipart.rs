@@ -32,15 +32,13 @@
 //! all of them have SHA-256 evidence, and saves it in the retry receipt.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora_s3_proto::mutation::{
-    copy_part_response, parse_complete, CommitResult, MultipartChecksum, PartEvidence,
-    UploadMetadata,
+    copy_part_response, CommitResult, CompletePartStream, MultipartChecksum, UploadMetadata,
 };
 use velmora_s3_proto::{
     verify, Authority, ChecksumAlgorithm, Credential, DecodedUpload, ErrorCode, Headers, Limits,
@@ -54,7 +52,7 @@ use velmora::media::HEADER_SIZE;
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
 use crate::ingress::{
-    body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
+    body_is_empty, declared_length, part_stream_charge, stream_upload, upload_lengths,
     upload_part_lengths, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::intents::WRITER_MAX_AGE_MS;
@@ -64,25 +62,30 @@ use crate::ports::{
     BlobMeta, BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector,
     PublishOutcome, StreamMeta, UploadTarget,
 };
-use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS};
+use crate::recovery::{
+    extent_record_json_len, finish_segmented_head, generation_manifest_prefix, id_after,
+    mint_segment_set, segment_prefix, write_generation, write_generation_streamed,
+    write_segment_streamed, SegmentEntry, StreamedRecordEncoder, MAX_SEGMENTS, SEGMENT_EXTENTS,
+};
 use crate::service::common::{
     auth_refused, check_precondition_observed, discard_failure, discard_refused,
     discard_unless_present, header_refused, hold_precondition, host_refused, parse_stored_checksum,
-    precondition, restore_gate_observed, send_post_jobs, serialize_metadata, signed_host,
-    store_streamed, writes_refused, REGION_ALIASES,
+    precondition, restore_gate_observed, send_post_jobs, send_post_jobs_compact,
+    serialize_metadata, signed_host, store_streamed, writes_refused, REGION_ALIASES,
 };
 use crate::service::slices::{SliceError, SliceSink};
 use crate::service::streamed_parts::{store_part_slices, StoredPartSlices};
 use crate::types::{
-    Body, BridgeError, Bucket, CompleteUpload, CompleteUploadParts, ExtentId, ExtentPlacement,
-    ExtentRow, ExtentState, GenerationRow, GenerationState, KeyStatus, PartExtent, PartPlacement,
-    Perm, Precondition, RespBody, S3Request, S3Response, SafetyState, UploadId, UploadPartRow,
-    UploadRow, UploadState, VersionStamp, WriteId,
+    Body, BridgeError, Bucket, ByteStream, CompactIds, CompleteUpload, CompleteUploadRanges,
+    ExtentId, ExtentPlacement, ExtentRow, ExtentState, GenerationRow, GenerationState, KeyStatus,
+    PartExtent, PartExtentMeta, Perm, Precondition, RespBody, S3Request, S3Response, SafetyState,
+    UploadId, UploadPartRow, UploadRow, UploadState, VersionStamp, WriteId,
 };
 
 pub const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_PARTS: u16 = 10_000;
-const SEGMENTED_COMPLETE_BYTES: u64 = 32 * 1024 * 1024;
+const SEGMENTED_COMPLETE_BYTES: u64 = 4 * 1024 * 1024;
+const FLAT_STREAM_THRESHOLD: usize = 256;
 pub const MAX_COMPLETE_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const COMPLETE_ATTEMPTS: u32 = 3;
 /// `KeyMode::Random`.
@@ -567,13 +570,14 @@ fn part_number(target: &Target, max_part_bytes: u64) -> Outcome<u16> {
     }
 }
 
-async fn read_verified_body<C, B, N, J, K, T>(
+async fn stream_complete_parts<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
     req: S3Request,
     max: u64,
+    checksum: MultipartChecksum,
     observed: &mut RequestObservation,
-) -> Outcome<Vec<u8>>
+) -> Outcome<CompactPartList>
 where
     C: Catalog,
     B: BlobStore,
@@ -595,14 +599,39 @@ where
     let mut validator = UploadValidator::new(&body_headers, &a.verified, &a.policy)?;
     let charge = bridge
         .budget
-        .charge_body(lengths.decoded)
+        .charge_stream(lengths.decoded)
         .await
         .inspect_err(observed.on_error(Stage::Budget))?;
-    let body = read_upload(req.body, lengths, &charge, &mut validator).await?;
+    let mut parser = CompletePartStream::new(&a.policy, MAX_PARTS, checksum);
+    let mut parts = CompactPartList::new();
+    let mut parse_err: Option<ErrorCode> = None;
+    stream_upload(req.body, lengths, &mut validator, |decoded| {
+        if parse_err.is_none() {
+            if let Err(err) = parser.push(decoded, |num, etag, sum| {
+                parts.push(num, etag, sum);
+            }) {
+                parse_err = Some(err);
+            }
+        }
+    })
+    .await?;
     validator.finish()?;
-    // Only the small, validated control document outlives the charge.
     drop(charge);
-    Ok(body)
+    let saw_part_open = parser.saw_part_open();
+    let xml_result = match parse_err {
+        Some(err) => Err(err),
+        None => parser.finish(|num, etag, sum| {
+            parts.push(num, etag, sum);
+        }),
+    };
+    xml_result.map_err(|e| match e {
+        ErrorCode::InvalidArgument => part_count_error(bridge.cfg.max_put_bytes).into(),
+        ErrorCode::InvalidPart | ErrorCode::InvalidRequest if !saw_part_open => {
+            ErrorCode::MalformedXML.into()
+        }
+        e => Fail::from(e),
+    })?;
+    Ok(parts)
 }
 
 pub(super) async fn create<
@@ -687,12 +716,12 @@ where
 }
 
 pub(super) async fn upload_part<
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
@@ -730,17 +759,17 @@ fn upload_part_response(part: UploadPartRow) -> S3Response {
 }
 
 async fn upload_part_inner<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
 {
     let a = authenticate(bridge, &req, observed).await?;
     refuse_conditional(&a.headers)?;
@@ -770,7 +799,7 @@ where
     };
 
     // A fresh id per seal: the key wrap binds the id, never a version.
-    let extent_id = ExtentId::mint(random()?);
+    let mut extent_id = ExtentId::mint(random()?);
     let bdk = || {
         unwrap_bdk(
             &bridge.kek,
@@ -780,37 +809,63 @@ where
         )
     };
     let stored = if copy {
-        // Plaintext and ciphertext live together while sealing: the
-        // charge covers both and is held until the ciphertext has been
-        // handed over.
-        let (body, charge) = copied_part(bridge, &a, &req.headers, req.body, observed).await?;
-        let sealed = seal_extent(&bdk()?, &a.bucket.id, &extent_id, &body, &mut SystemRng)?;
-        let plain_size = body.len() as u64;
-        drop(body);
-        let cipher_size = sealed.ciphertext.len() as u64;
-        bridge
-            .safety
-            .put(
-                &extent_id.safety_key(),
-                sealed.ciphertext,
-                &BlobMeta {
-                    bucket: &a.bucket.id,
-                    extent: &extent_id,
-                    cipher_sha256: &sealed.cipher_sha256,
-                },
-            )
-            .await
-            .inspect_err(observed.on_error(Stage::R2))?;
-        drop(charge);
-        StoredPart {
-            plain_size,
-            cipher_size,
-            media_header: sealed.media_header,
-            wrapped_file_key: sealed.wrapped_file_key,
-            plain_md5: sealed.plain_md5,
-            plain_sha256: sealed.plain_sha256,
-            cipher_sha256: sealed.cipher_sha256,
-            checksum_sha256: sha256_composite.then(|| STANDARD.encode(sealed.plain_sha256)),
+        let (extents, start, len) =
+            copied_part_source(bridge, &a, &req.headers, req.body, observed).await?;
+        if let Some(done) = super::get::stream_copy_hot(
+            bridge, &a.bucket, &extents, start, len, &extent_id, observed,
+        )
+        .await?
+        {
+            StoredPart {
+                plain_size: done.plain_size,
+                cipher_size: done.sealed.cipher_size,
+                media_header: done.sealed.media_header,
+                wrapped_file_key: done.sealed.wrapped_file_key,
+                plain_md5: done.plain_md5,
+                plain_sha256: done.plain_sha256,
+                cipher_sha256: done.sealed.cipher_sha256,
+                checksum_sha256: sha256_composite.then(|| STANDARD.encode(done.plain_sha256)),
+            }
+        } else {
+            // Fresh extent id when falling back after an aborted streamed put.
+            extent_id = ExtentId::mint(random()?);
+            let (body, mut charge) =
+                super::get::read_range(bridge, &a.bucket, extents, start, len, observed).await?;
+            charge.absorb(
+                bridge
+                    .budget
+                    .charge(len)
+                    .await
+                    .inspect_err(observed.on_error(Stage::Budget))?,
+            );
+            let sealed = seal_extent(&bdk()?, &a.bucket.id, &extent_id, &body, &mut SystemRng)?;
+            let plain_size = body.len() as u64;
+            drop(body);
+            let cipher_size = sealed.ciphertext.len() as u64;
+            bridge
+                .safety
+                .put(
+                    &extent_id.safety_key(),
+                    sealed.ciphertext,
+                    &BlobMeta {
+                        bucket: &a.bucket.id,
+                        extent: &extent_id,
+                        cipher_sha256: &sealed.cipher_sha256,
+                    },
+                )
+                .await
+                .inspect_err(observed.on_error(Stage::R2))?;
+            drop(charge);
+            StoredPart {
+                plain_size,
+                cipher_size,
+                media_header: sealed.media_header,
+                wrapped_file_key: sealed.wrapped_file_key,
+                plain_md5: sealed.plain_md5,
+                plain_sha256: sealed.plain_sha256,
+                cipher_sha256: sealed.cipher_sha256,
+                checksum_sha256: sha256_composite.then(|| STANDARD.encode(sealed.plain_sha256)),
+            }
         }
     } else {
         // A part may be as long as a PutObject. Above one extent it is
@@ -1163,13 +1218,13 @@ fn copy_range(value: &str, size: u64) -> Outcome<(u64, u64)> {
 /// The source's extents are not referenced, whatever the range: a part
 /// row would then keep an extent of another object in service, which the
 /// part garbage collection does not account for.
-async fn copied_part<C, B, N, J, K, T>(
+async fn copied_part_source<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
     raw: &[(String, String)],
     sent: crate::types::Body,
     observed: &mut RequestObservation,
-) -> Outcome<(Vec<u8>, Charge)>
+) -> Outcome<(Vec<ExtentRow>, u64, u64)>
 where
     C: Catalog,
     B: BlobStore,
@@ -1199,121 +1254,368 @@ where
     if len > bridge.cfg.max_extent_bytes {
         return Err(ErrorCode::EntityTooLarge.into());
     }
-    // The extents of the range alone, by the generation the conditions
-    // were judged on: a source of any size costs the rows of one part.
-    // An empty source has no byte to ask for; its one empty extent
-    // begins at 0, where a range of one byte looks.
     let end = start.checked_add(len.max(1)).ok_or(Fail::Internal)?;
     let extents = bridge
         .catalog
         .extents_in(&source.id, start, end)
         .await
         .inspect_err(observed.on_error(Stage::Lookup))?;
-    // The read holds what it needs piece by piece and hands back the
-    // charge for the plaintext. Charging for the seal before the read
-    // would leave a full-size extent no room to be read in.
-    let (body, mut charge) =
-        super::get::read_range(bridge, &a.bucket, extents, start, len, observed).await?;
-    // Plaintext and ciphertext live together while sealing.
-    charge.absorb(
-        bridge
-            .budget
-            .charge(len)
-            .await
-            .inspect_err(observed.on_error(Stage::Budget))?,
-    );
-    Ok((body, charge))
+    Ok((extents, start, len))
 }
 
-/// SHA-256 of the canonical `(part_number, etag)` list of a Complete
-/// request: one `<number>:<etag without quotes>\n` line per part.
-fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    if listed.iter().any(|part| part.checksum.is_some()) {
-        h.update(b"\0sha256-parts");
-        for part in listed {
-            let etag = bare_etag(&part.etag).as_bytes();
-            h.update(part.number.to_be_bytes());
-            h.update((etag.len() as u64).to_be_bytes());
-            h.update(etag);
-            h.update([u8::from(part.checksum.is_some())]);
-            if let Some(checksum) = &part.checksum {
-                h.update(checksum);
+const PARTS_PAGE_SIZE: u16 = 512;
+
+enum CompactEtags {
+    LowerMd5(Vec<[u8; 16]>),
+    Raw { buf: Vec<u8>, ends: Vec<u32> },
+}
+
+fn lower_hex_md5(bare: &str) -> Option<[u8; 16]> {
+    let raw = bare.as_bytes();
+    if raw.len() != 32 {
+        return None;
+    }
+    let hex_val = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = (hex_val(raw[2 * i])? << 4) | hex_val(raw[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+fn format_lower_hex(md5: &[u8; 16], dst: &mut [u8; 32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in md5.iter().enumerate() {
+        dst[2 * i] = HEX[(b >> 4) as usize];
+        dst[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
+struct CompactPartList {
+    numbers: Vec<u16>,
+    etags: CompactEtags,
+    checksums: Option<Vec<Option<[u8; 32]>>>,
+}
+
+impl CompactPartList {
+    fn new() -> Self {
+        Self {
+            numbers: Vec::new(),
+            etags: CompactEtags::LowerMd5(Vec::new()),
+            checksums: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    fn part_ranges(&self) -> Vec<(u16, u16)> {
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        for &n in &self.numbers {
+            if let Some(last) = ranges.last_mut() {
+                if last.1.checked_add(1) == Some(n) {
+                    last.1 = n;
+                    continue;
+                }
+            }
+            ranges.push((n, n));
+        }
+        ranges
+    }
+
+    fn has_any_checksum(&self) -> bool {
+        self.checksums.is_some()
+    }
+
+    fn push(&mut self, number: u16, raw_etag: &str, checksum: Option<&[u8]>) {
+        let idx = self.numbers.len();
+        self.numbers.push(number);
+        let bare = bare_etag(raw_etag);
+        match &mut self.etags {
+            CompactEtags::LowerMd5(list) => {
+                if let Some(md5) = lower_hex_md5(bare) {
+                    list.push(md5);
+                } else {
+                    let mut buf = Vec::with_capacity(list.len() * 32 + bare.len());
+                    let mut ends = Vec::with_capacity(list.len() + 1);
+                    let mut tmp = [0u8; 32];
+                    for m in list.iter() {
+                        format_lower_hex(m, &mut tmp);
+                        buf.extend_from_slice(&tmp);
+                        ends.push(buf.len() as u32);
+                    }
+                    buf.extend_from_slice(bare.as_bytes());
+                    ends.push(buf.len() as u32);
+                    self.etags = CompactEtags::Raw { buf, ends };
+                }
+            }
+            CompactEtags::Raw { buf, ends } => {
+                buf.extend_from_slice(bare.as_bytes());
+                ends.push(buf.len() as u32);
             }
         }
-        return h.finalize().into();
+        if let Some(sum) = checksum {
+            let arr: [u8; 32] = sum.try_into().expect("validated SHA-256 checksum length");
+            let vec = self.checksums.get_or_insert_with(|| vec![None; idx]);
+            vec.push(Some(arr));
+        } else if let Some(vec) = &mut self.checksums {
+            vec.push(None);
+        }
     }
-    // Keep the receipt digest used by uploads completed before SHA-256 support.
-    for p in listed {
-        h.update(p.number.to_string().as_bytes());
-        h.update(b":");
-        h.update(bare_etag(&p.etag).as_bytes());
-        h.update(b"\n");
+
+    fn with_bare_etag<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        match &self.etags {
+            CompactEtags::LowerMd5(list) => {
+                let mut tmp = [0u8; 32];
+                format_lower_hex(&list[idx], &mut tmp);
+                f(&tmp)
+            }
+            CompactEtags::Raw { buf, ends } => {
+                let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
+                let end = ends[idx] as usize;
+                f(&buf[start..end])
+            }
+        }
     }
-    h.finalize().into()
+
+    fn etag_matches(&self, idx: usize, stored_raw: &str) -> bool {
+        let other = bare_etag(stored_raw).as_bytes();
+        self.with_bare_etag(idx, |want| want == other)
+    }
+
+    fn checksum_at(&self, idx: usize) -> Option<&[u8; 32]> {
+        self.checksums.as_ref()?.get(idx)?.as_ref()
+    }
+
+    fn receipt_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        if self.has_any_checksum() {
+            h.update(b"\0sha256-parts");
+            for i in 0..self.len() {
+                h.update(self.numbers[i].to_be_bytes());
+                self.with_bare_etag(i, |etag| {
+                    h.update((etag.len() as u64).to_be_bytes());
+                    h.update(etag);
+                });
+                let sum = self.checksum_at(i);
+                h.update([u8::from(sum.is_some())]);
+                if let Some(checksum) = sum {
+                    h.update(checksum);
+                }
+            }
+            return h.finalize().into();
+        }
+        // Keep the receipt digest used by uploads completed before SHA-256 support.
+        let mut num_buf = [0u8; 8];
+        for i in 0..self.len() {
+            let n = format_u16_ascii(self.numbers[i], &mut num_buf);
+            h.update(n);
+            h.update(b":");
+            self.with_bare_etag(i, |etag| h.update(etag));
+            h.update(b"\n");
+        }
+        h.finalize().into()
+    }
 }
 
-struct ListedPart {
-    number: u16,
-    first: ExtentId,
-    size: u64,
+fn format_u16_ascii(mut n: u16, buf: &mut [u8; 8]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn hash_extent_id(id: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+enum FirstIds {
+    Strings { buf: Vec<u8>, ends: Vec<u32> },
+    Hashes(Vec<u64>),
+}
+
+struct CompactListedParts {
+    numbers: Vec<u16>,
+    sizes: Vec<u64>,
+    firsts: FirstIds,
+}
+
+impl CompactListedParts {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            numbers: Vec::with_capacity(n),
+            sizes: Vec::with_capacity(n),
+            firsts: FirstIds::Strings {
+                buf: Vec::with_capacity(n * 38),
+                ends: Vec::with_capacity(n),
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    fn push(&mut self, number: u16, first: &str, size: u64) {
+        self.numbers.push(number);
+        self.sizes.push(size);
+        match &mut self.firsts {
+            FirstIds::Strings { buf, ends } => {
+                buf.extend_from_slice(first.as_bytes());
+                ends.push(buf.len() as u32);
+            }
+            FirstIds::Hashes(hashes) => hashes.push(hash_extent_id(first)),
+        }
+    }
+
+    fn compact_to_hashes(&mut self) {
+        let FirstIds::Strings { buf, ends } = &self.firsts else {
+            return;
+        };
+        let mut hashes = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        for &end in ends {
+            let end = end as usize;
+            let s = std::str::from_utf8(&buf[start..end]).unwrap_or("");
+            hashes.push(hash_extent_id(s));
+            start = end;
+        }
+        self.firsts = FirstIds::Hashes(hashes);
+    }
+
+    fn number(&self, idx: usize) -> u16 {
+        self.numbers[idx]
+    }
+
+    fn size(&self, idx: usize) -> u64 {
+        self.sizes[idx]
+    }
+
+    fn into_first_ids(self) -> CompactIds {
+        match self.firsts {
+            FirstIds::Strings { buf, ends } => CompactIds::from_raw(buf, ends),
+            FirstIds::Hashes(_) => CompactIds::with_capacity(0),
+        }
+    }
+
+    fn first(&self, idx: usize) -> &str {
+        match &self.firsts {
+            FirstIds::Strings { buf, ends } => {
+                let start = if idx == 0 { 0 } else { ends[idx - 1] as usize };
+                let end = ends[idx] as usize;
+                std::str::from_utf8(&buf[start..end]).unwrap_or("")
+            }
+            FirstIds::Hashes(_) => "",
+        }
+    }
+
+    fn matches_first(&self, idx: usize, id: &str) -> bool {
+        match &self.firsts {
+            FirstIds::Strings { .. } => self.first(idx) == id,
+            FirstIds::Hashes(hashes) => hashes[idx] == hash_extent_id(id),
+        }
+    }
 }
 
 struct Publication {
-    parts: Vec<ListedPart>,
+    parts: CompactListedParts,
     size: u64,
     etag: String,
     checksum: Option<StoredChecksum>,
 }
 
-fn plan(
-    listed: &[PartEvidence],
-    stored: &[UploadPartRow],
+async fn plan_paged<C: Catalog>(
+    catalog: &C,
+    target: &UploadTarget<'_>,
+    listed: &CompactPartList,
     requires_composite: bool,
+    observed: &mut RequestObservation,
 ) -> Outcome<Publication> {
-    let mut parts = Vec::with_capacity(listed.len());
-    let mut md5s = Vec::with_capacity(listed.len() * 16);
-    let mut checksums = Vec::with_capacity(listed.len());
+    let n = listed.len();
+    let mut parts = CompactListedParts::with_capacity(n);
+    let mut md5_ctx = md5::Context::new();
+    let mut sha_ctx = Sha256::new();
+    let mut checksum_count = 0usize;
     let mut size = 0u64;
     let mut too_small = false;
-    for (i, want) in listed.iter().enumerate() {
-        let have = stored
-            .binary_search_by_key(&want.number, |p| p.part_number)
-            .map(|at| &stored[at])
-            .map_err(|_| ErrorCode::InvalidPart)?;
-        if bare_etag(&want.etag) != bare_etag(&have.etag) {
-            return Err(ErrorCode::InvalidPart.into());
-        }
-        if let Some(checksum) = &want.checksum {
-            if have.checksum_sha256.as_deref() != Some(STANDARD.encode(checksum).as_str()) {
+    let mut consecutive = true;
+    let mut idx = 0usize;
+
+    while idx < n {
+        let after = listed.numbers[idx].saturating_sub(1);
+        let page = catalog
+            .upload_parts_page(target, after, PARTS_PAGE_SIZE)
+            .await
+            .inspect_err(observed.on_error(Stage::Lookup))?;
+        let page_len = page.len();
+        let mut p_i = 0usize;
+        while idx < n {
+            let want_num = listed.numbers[idx];
+            while p_i < page_len && page[p_i].part_number < want_num {
+                p_i += 1;
+            }
+            if p_i == page_len {
+                if page_len < usize::from(PARTS_PAGE_SIZE) {
+                    return Err(ErrorCode::InvalidPart.into());
+                }
+                break;
+            }
+            let have = &page[p_i];
+            if have.part_number > want_num {
                 return Err(ErrorCode::InvalidPart.into());
             }
+            if !listed.etag_matches(idx, &have.etag) {
+                return Err(ErrorCode::InvalidPart.into());
+            }
+            if let Some(checksum) = listed.checksum_at(idx) {
+                if have.checksum_sha256.as_deref() != Some(STANDARD.encode(checksum).as_str()) {
+                    return Err(ErrorCode::InvalidPart.into());
+                }
+            }
+            if let Some(sum) = &have.checksum_sha256 {
+                let raw = STANDARD.decode(sum).map_err(|_| Fail::Internal)?;
+                if raw.len() != 32 {
+                    return Err(Fail::Internal);
+                }
+                sha_ctx.update(&raw);
+                checksum_count += 1;
+            }
+            too_small |= idx + 1 < n && have.size < MIN_PART_BYTES;
+            md5_ctx.consume(part_md5(&have.etag).ok_or(Fail::Internal)?);
+            parts.push(have.part_number, have.extent_id.as_str(), have.size);
+            size = size.checked_add(have.size).ok_or(Fail::Internal)?;
+            consecutive &= usize::from(want_num) == idx + 1;
+            idx += 1;
+            p_i += 1;
         }
-        checksums.extend(have.checksum_sha256.iter().cloned());
-        too_small |= i + 1 < listed.len() && have.size < MIN_PART_BYTES;
-        md5s.extend_from_slice(&part_md5(&have.etag).ok_or(Fail::Internal)?);
-        parts.push(ListedPart {
-            number: have.part_number,
-            first: have.extent_id.clone(),
-            size: have.size,
-        });
-        size = size.checked_add(have.size).ok_or(Fail::Internal)?;
     }
     if too_small {
         return Err(ErrorCode::EntityTooSmall.into());
     }
-    let etag = format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), listed.len());
-    let requires_composite =
-        requires_composite || listed.iter().any(|part| part.checksum.is_some());
-    let consecutive = listed
-        .iter()
-        .enumerate()
-        .all(|(i, part)| usize::from(part.number) == i + 1);
+    let etag = format!("\"{}-{}\"", hex(&md5_ctx.finalize().0), n);
+    let requires_composite = requires_composite || listed.has_any_checksum();
     if requires_composite && !consecutive {
         return Err(ErrorCode::InvalidPartOrder.into());
     }
-    let checksum = if consecutive && checksums.len() == listed.len() {
-        Some(StoredChecksum::composite_sha256(checksums).map_err(|_| Fail::Internal)?)
+    let checksum = if consecutive && checksum_count == n {
+        let value = format!("{}-{n}", STANDARD.encode(sha_ctx.finalize()));
+        Some(StoredChecksum::composite_sha256_from_value(value).map_err(|_| Fail::Internal)?)
     } else {
         if requires_composite {
             return Err(ErrorCode::InvalidPart.into());
@@ -1333,49 +1635,60 @@ fn plan(
 /// part number and piece. `None` when it does not hold exactly the parts
 /// that were listed: a part was replaced after the upload was read.
 fn place(
-    parts: &[ListedPart],
+    parts: &CompactListedParts,
+    range: std::ops::Range<usize>,
     staged: Vec<PartExtent>,
     first_seq: u32,
     mut offset: u64,
-) -> Option<(Vec<ExtentRow>, Vec<PartPlacement>)> {
-    let mut by_part: HashMap<u16, Vec<ExtentRow>> = HashMap::new();
-    for PartExtent {
-        part_number,
-        piece,
-        extent,
-    } in staged
-    {
-        let rows = by_part.entry(part_number).or_default();
-        if usize::try_from(piece).ok() != Some(rows.len()) {
-            return None;
+) -> Option<Vec<ExtentRow>> {
+    let mut out = Vec::with_capacity(staged.len());
+    let mut iter = staged.into_iter().peekable();
+    for idx in range {
+        let want_num = parts.number(idx);
+        while iter.peek().is_some_and(|e| e.part_number < want_num) {
+            let skipped = iter.next()?;
+            let mut next_piece = skipped.piece + 1;
+            while iter
+                .peek()
+                .is_some_and(|e| e.part_number == skipped.part_number)
+            {
+                let more = iter.next()?;
+                if more.piece != next_piece {
+                    return None;
+                }
+                next_piece += 1;
+            }
         }
-        rows.push(extent);
-    }
-    let mut out = Vec::new();
-    let mut starts = Vec::with_capacity(parts.len());
-    for part in parts {
-        let rows = by_part.remove(&part.number)?;
-        if rows.first().map(|e| &e.id) != Some(&part.first) {
+        let first_ext = iter.next()?;
+        if first_ext.part_number != want_num
+            || first_ext.piece != 0
+            || !parts.matches_first(idx, first_ext.extent.id.as_str())
+        {
             return None;
         }
         let start = offset;
-        starts.push(PartPlacement {
-            number: part.number,
-            first: part.first.clone(),
-            seq: first_seq.checked_add(u32::try_from(out.len()).ok()?)?,
-            plain_offset: start,
-        });
-        for mut row in rows {
+        let mut push_row = |mut row: ExtentRow, offset: &mut u64| -> Option<()> {
             row.seq = Some(first_seq.checked_add(u32::try_from(out.len()).ok()?)?);
-            row.plain_offset = Some(offset);
-            offset = offset.checked_add(row.plain_size)?;
+            row.plain_offset = Some(*offset);
+            *offset = offset.checked_add(row.plain_size)?;
             out.push(row);
+            Some(())
+        };
+        push_row(first_ext.extent, &mut offset)?;
+        let mut expected_piece = 1u32;
+        while iter.peek().is_some_and(|e| e.part_number == want_num) {
+            let piece_ext = iter.next()?;
+            if piece_ext.piece != expected_piece {
+                return None;
+            }
+            expected_piece += 1;
+            push_row(piece_ext.extent, &mut offset)?;
         }
-        if offset - start != part.size {
+        if offset - start != parts.size(idx) {
             return None;
         }
     }
-    Some((out, starts))
+    Some(out)
 }
 
 pub(super) async fn complete<
@@ -1425,9 +1738,9 @@ where
     K: Kek,
     T: Clock,
 {
-    if let Some((upload, _)) = bridge
+    if let Some(upload) = bridge
         .catalog
-        .upload(target)
+        .upload_row(target)
         .await
         .inspect_err(observed.on_error(Stage::Lookup))?
     {
@@ -1513,58 +1826,669 @@ struct CompletionRequest {
     authed: Authed,
     id: UploadId,
     condition: Option<Precondition>,
-    listed: Vec<PartEvidence>,
+    listed: CompactPartList,
     deferred: bool,
 }
 
-/// Loads and validates only one window of selected parts at a time.
-/// The SQL transaction later checks the revision from before the first
-/// page, so a change during these reads cannot publish the result.
-async fn gather_segments<C: Catalog, B: BlobStore, K: Kek>(
+struct FlatMetaPlan {
+    sliced_ids: Option<CompactIds>,
+    extents_json_bytes: u64,
+    count: u32,
+    sliced: bool,
+}
+
+async fn gather_flat_meta<C: Catalog>(
     catalog: &C,
     target: &UploadTarget<'_>,
-    listed: &[ListedPart],
-    writer: &mut SegmentWriter<'_, B, K>,
+    parts: &CompactListedParts,
+    limit: u32,
     observed: &mut RequestObservation,
-) -> Outcome<Option<(Vec<PartPlacement>, u32)>> {
-    let mut remaining = listed;
-    let mut starts = Vec::with_capacity(listed.len());
-    let (mut seq, mut offset) = (0u32, 0u64);
-    while !remaining.is_empty() {
-        let mut len = remaining.len().min(128);
+) -> Outcome<Option<FlatMetaPlan>> {
+    const META_PARTS_WINDOW: usize = 512;
+    const META_EXTENTS_LIMIT: u32 = 512;
+    let total = parts.len();
+    let mut pos = 0usize;
+    let mut window = META_PARTS_WINDOW;
+    let mut seq = 0u32;
+    let mut offset = 0u64;
+    let mut sliced = false;
+    let mut extents_json_bytes = 0u64;
+    let mut sliced_ids: Option<CompactIds> = None;
+
+    while pos < total {
+        let mut len = (total - pos).min(window);
         let staged = loop {
             let records = catalog
-                .upload_extents_between(
+                .upload_extents_meta_between(
                     target,
-                    remaining[0].number,
-                    remaining[len - 1].number,
-                    SEGMENT_EXTENTS as u32 + 1,
+                    parts.number(pos),
+                    parts.number(pos + len - 1),
+                    META_EXTENTS_LIMIT + 1,
                 )
                 .await
                 .inspect_err(observed.on_error(Stage::Lookup))?;
-            if records.len() <= SEGMENT_EXTENTS {
+            if records.len() <= META_EXTENTS_LIMIT as usize {
                 break records;
             }
             if len == 1 {
                 return Err(Fail::Internal);
             }
-            len = len.div_ceil(2);
+            len = (len / 2).max(1);
+            window = len;
         };
-        let Some((extents, parts)) = place(&remaining[..len], staged, seq, offset) else {
-            return Ok(None);
-        };
-        starts.extend(parts);
-        seq += extents.len() as u32;
-        for extent in extents {
-            offset += extent.plain_size;
-            writer
-                .push(&extent)
-                .await
-                .inspect_err(|error| observed.mark_error(Stage::storage(error), error))?;
+        let mut iter = staged.into_iter().peekable();
+        for idx in pos..pos + len {
+            let want_num = parts.number(idx);
+            while iter.peek().is_some_and(|e| e.part_number < want_num) {
+                let skipped = iter.next().ok_or(Fail::Internal)?;
+                let mut next_piece = skipped.piece + 1;
+                while iter
+                    .peek()
+                    .is_some_and(|e| e.part_number == skipped.part_number)
+                {
+                    let more = iter.next().ok_or(Fail::Internal)?;
+                    if more.piece != next_piece {
+                        return Ok(None);
+                    }
+                    next_piece += 1;
+                }
+            }
+            let Some(first_ext) = iter.next() else {
+                return Ok(None);
+            };
+            if first_ext.part_number != want_num
+                || first_ext.piece != 0
+                || first_ext.extent_id.as_str() != parts.first(idx)
+            {
+                return Ok(None);
+            }
+            let start = offset;
+            let mut process = |meta: PartExtentMeta| -> Outcome<bool> {
+                if seq >= limit {
+                    return Ok(false);
+                }
+                sliced |= meta.piece > 0;
+                let json_len =
+                    extent_record_json_len(&meta, seq, offset).map_err(|_| Fail::Internal)?;
+                if seq > 0 {
+                    extents_json_bytes = extents_json_bytes.checked_add(1).ok_or(Fail::Internal)?;
+                }
+                extents_json_bytes = extents_json_bytes
+                    .checked_add(json_len)
+                    .ok_or(Fail::Internal)?;
+                if let Some(ids) = sliced_ids.as_mut() {
+                    ids.push(meta.extent_id.as_str());
+                } else if meta.piece > 0 {
+                    let mut ids = CompactIds::with_capacity(parts.len());
+                    for prev_idx in 0..=idx {
+                        ids.push(parts.first(prev_idx));
+                    }
+                    ids.push(meta.extent_id.as_str());
+                    sliced_ids = Some(ids);
+                }
+                offset = offset.checked_add(meta.plain_size).ok_or(Fail::Internal)?;
+                seq = seq.checked_add(1).ok_or(Fail::Internal)?;
+                Ok(true)
+            };
+            if !process(first_ext)? {
+                return Err(too_many_extents(limit).into());
+            }
+            let mut expected_piece = 1u32;
+            while iter.peek().is_some_and(|e| e.part_number == want_num) {
+                let piece_ext = iter.next().ok_or(Fail::Internal)?;
+                if piece_ext.piece != expected_piece {
+                    return Ok(None);
+                }
+                expected_piece += 1;
+                if !process(piece_ext)? {
+                    return Err(too_many_extents(limit).into());
+                }
+            }
+            if offset - start != parts.size(idx) {
+                return Ok(None);
+            }
         }
-        remaining = &remaining[len..];
+        pos += len;
     }
-    Ok(Some((starts, seq)))
+    Ok(Some(FlatMetaPlan {
+        sliced_ids,
+        extents_json_bytes,
+        count: seq,
+        sliced,
+    }))
+}
+
+fn build_flat_manifest_stream<C, B, N, J, K, T>(
+    bridge: Rc<Bridge<C, B, N, J, K, T>>,
+    bucket_id: crate::types::BucketId,
+    key: String,
+    upload_id: UploadId,
+    parts: Rc<CompactListedParts>,
+    encoder: StreamedRecordEncoder,
+    stale: Rc<Cell<bool>>,
+) -> ByteStream
+where
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+{
+    const STREAM_PARTS_WINDOW: usize = 256;
+    const STREAM_EXTENTS_LIMIT: u32 = 256;
+    struct State<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock> {
+        bridge: Rc<Bridge<C, B, N, J, K, T>>,
+        bucket_id: crate::types::BucketId,
+        key: String,
+        upload_id: UploadId,
+        parts: Rc<CompactListedParts>,
+        encoder: Option<StreamedRecordEncoder>,
+        stale: Rc<Cell<bool>>,
+        pos: usize,
+        window: usize,
+        seq: u32,
+        offset: u64,
+        pending_rows: std::vec::IntoIter<ExtentRow>,
+        finished: bool,
+    }
+    let state = State {
+        bridge,
+        bucket_id,
+        key,
+        upload_id,
+        parts,
+        encoder: Some(encoder),
+        stale,
+        pos: 0,
+        window: STREAM_PARTS_WINDOW,
+        seq: 0,
+        offset: 0,
+        pending_rows: Vec::new().into_iter(),
+        finished: false,
+    };
+    Box::pin(futures_util::stream::unfold(state, |mut st| async move {
+        if st.finished {
+            return None;
+        }
+        loop {
+            while let Some(row) = st.pending_rows.next() {
+                let first = row.seq == Some(0);
+                let enc = st.encoder.as_mut()?;
+                if let Err(err) = enc.push_extent(first, &row) {
+                    st.stale.set(true);
+                    st.finished = true;
+                    return Some((Err(err), st));
+                }
+                if let Some(chunk) = enc.take_ready_chunk() {
+                    return Some((Ok(chunk), st));
+                }
+            }
+            if st.pos >= st.parts.len() {
+                st.finished = true;
+                let enc = st.encoder.take()?;
+                return match enc.finish() {
+                    Ok(chunk) => Some((Ok(chunk), st)),
+                    Err(err) => {
+                        st.stale.set(true);
+                        Some((Err(err), st))
+                    }
+                };
+            }
+            let target = UploadTarget {
+                bucket: &st.bucket_id,
+                key: &st.key,
+                id: &st.upload_id,
+            };
+            let mut len = (st.parts.len() - st.pos).min(st.window);
+            let staged = loop {
+                match st
+                    .bridge
+                    .catalog
+                    .upload_extents_between(
+                        &target,
+                        st.parts.number(st.pos),
+                        st.parts.number(st.pos + len - 1),
+                        STREAM_EXTENTS_LIMIT + 1,
+                    )
+                    .await
+                {
+                    Ok(records) if records.len() <= STREAM_EXTENTS_LIMIT as usize => break records,
+                    Ok(_) if len > 1 => {
+                        len = (len / 2).max(1);
+                        st.window = len;
+                    }
+                    Ok(_) => {
+                        st.finished = true;
+                        return Some((Err(BridgeError::Invalid("part exceeds stream page")), st));
+                    }
+                    Err(err) => {
+                        st.finished = true;
+                        return Some((Err(err), st));
+                    }
+                }
+            };
+            let Some(extents) = place(&st.parts, st.pos..st.pos + len, staged, st.seq, st.offset)
+            else {
+                st.stale.set(true);
+                st.finished = true;
+                return Some((
+                    Err(BridgeError::Invalid("upload changed while streaming")),
+                    st,
+                ));
+            };
+            for ext in &extents {
+                st.offset += ext.plain_size;
+            }
+            st.seq += extents.len() as u32;
+            st.pos += len;
+            st.pending_rows = extents.into_iter();
+        }
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_segment_stream<C, B, N, J, K, T>(
+    bridge: Rc<Bridge<C, B, N, J, K, T>>,
+    bucket_id: crate::types::BucketId,
+    key: String,
+    upload_id: UploadId,
+    parts: Rc<CompactListedParts>,
+    start_part: usize,
+    start_piece: u32,
+    first_seq: u32,
+    first_offset: u64,
+    seg_count: u32,
+    window_parts: usize,
+    encoder: StreamedRecordEncoder,
+    stale: Rc<Cell<bool>>,
+) -> ByteStream
+where
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+{
+    const SEG_STREAM_LIMIT: u32 = 256;
+    struct State<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock> {
+        bridge: Rc<Bridge<C, B, N, J, K, T>>,
+        bucket_id: crate::types::BucketId,
+        key: String,
+        upload_id: UploadId,
+        parts: Rc<CompactListedParts>,
+        encoder: Option<StreamedRecordEncoder>,
+        stale: Rc<Cell<bool>>,
+        pos: usize,
+        window: usize,
+        skip_pieces: u32,
+        seq: u32,
+        offset: u64,
+        emitted: u32,
+        seg_count: u32,
+        pending_rows: std::vec::IntoIter<ExtentRow>,
+        finished: bool,
+    }
+    let state = State {
+        bridge,
+        bucket_id,
+        key,
+        upload_id,
+        parts,
+        encoder: Some(encoder),
+        stale,
+        pos: start_part,
+        window: window_parts.max(1),
+        skip_pieces: start_piece,
+        seq: first_seq,
+        offset: first_offset,
+        emitted: 0,
+        seg_count,
+        pending_rows: Vec::new().into_iter(),
+        finished: false,
+    };
+    Box::pin(futures_util::stream::unfold(state, |mut st| async move {
+        if st.finished {
+            return None;
+        }
+        loop {
+            while let Some(mut row) = st.pending_rows.next() {
+                if st.skip_pieces > 0 {
+                    st.skip_pieces -= 1;
+                    continue;
+                }
+                if st.emitted >= st.seg_count {
+                    st.pending_rows = Vec::new().into_iter();
+                    break;
+                }
+                row.seq = Some(st.seq);
+                row.plain_offset = Some(st.offset);
+                let first = st.emitted == 0;
+                st.seq += 1;
+                st.offset += row.plain_size;
+                st.emitted += 1;
+                let enc = st.encoder.as_mut()?;
+                if let Err(err) = enc.push_extent(first, &row) {
+                    st.stale.set(true);
+                    st.finished = true;
+                    return Some((Err(err), st));
+                }
+                if let Some(chunk) = enc.take_ready_chunk() {
+                    return Some((Ok(chunk), st));
+                }
+            }
+            if st.emitted >= st.seg_count {
+                st.finished = true;
+                let enc = st.encoder.take()?;
+                return match enc.finish() {
+                    Ok(chunk) => Some((Ok(chunk), st)),
+                    Err(err) => {
+                        st.stale.set(true);
+                        Some((Err(err), st))
+                    }
+                };
+            }
+            if st.pos >= st.parts.len() {
+                st.stale.set(true);
+                st.finished = true;
+                return Some((
+                    Err(BridgeError::Invalid("upload changed while streaming")),
+                    st,
+                ));
+            }
+            let target = UploadTarget {
+                bucket: &st.bucket_id,
+                key: &st.key,
+                id: &st.upload_id,
+            };
+            let mut len = (st.parts.len() - st.pos).min(st.window);
+            let staged = loop {
+                match st
+                    .bridge
+                    .catalog
+                    .upload_extents_between(
+                        &target,
+                        st.parts.number(st.pos),
+                        st.parts.number(st.pos + len - 1),
+                        SEG_STREAM_LIMIT + 1,
+                    )
+                    .await
+                {
+                    Ok(records) if records.len() <= SEG_STREAM_LIMIT as usize => break records,
+                    Ok(_) if len > 1 => {
+                        len = (len / 2).max(1);
+                        st.window = len;
+                    }
+                    Ok(_) => {
+                        st.finished = true;
+                        return Some((Err(BridgeError::Invalid("part exceeds stream page")), st));
+                    }
+                    Err(err) => {
+                        st.finished = true;
+                        return Some((Err(err), st));
+                    }
+                }
+            };
+            let Some(extents) = place(&st.parts, st.pos..st.pos + len, staged, 0, 0) else {
+                st.stale.set(true);
+                st.finished = true;
+                return Some((
+                    Err(BridgeError::Invalid("upload changed while streaming")),
+                    st,
+                ));
+            };
+            st.pos += len;
+            st.pending_rows = extents.into_iter();
+        }
+    }))
+}
+
+/// Streams segmented recovery records without buffering any segment or
+/// extent list in memory.
+#[allow(clippy::too_many_arguments)]
+async fn stream_segments<C, B, N, J, K, T>(
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
+    bucket: &Bucket,
+    target: &UploadTarget<'_>,
+    parts: &Rc<CompactListedParts>,
+    set: &str,
+    limit: u32,
+    observed: &mut RequestObservation,
+) -> Outcome<Option<(Vec<SegmentEntry>, u32)>>
+where
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+{
+    const SEG_META_PARTS: usize = 256;
+    const SEG_META_LIMIT: u32 = 512;
+    const SEG_STREAM_PARTS: usize = 128;
+    const SEG_STREAM_LIMIT: usize = 256;
+    let total_parts = parts.len();
+    let mut segments: Vec<SegmentEntry> = Vec::new();
+    let mut part_idx = 0usize;
+    let mut piece_skip = 0u32;
+    let mut total_seq = 0u32;
+    let mut total_offset = 0u64;
+    let mut meta_window = SEG_META_PARTS;
+    let mut meta_fetched_until = 0usize;
+    let mut meta_queue: std::collections::VecDeque<PartExtentMeta> =
+        std::collections::VecDeque::new();
+    let mut pending_tail: std::collections::VecDeque<PartExtentMeta> =
+        std::collections::VecDeque::new();
+
+    while part_idx < total_parts {
+        if segments.len() >= MAX_SEGMENTS {
+            return Err(Fail::Internal);
+        }
+        let seg_start_part = part_idx;
+        let seg_start_piece = piece_skip;
+        let seg_first_seq = total_seq;
+        let seg_first_offset = total_offset;
+        let mut seg_count = 0u32;
+        let mut seg_json_bytes = 0u64;
+        let mut max_part_pieces = 1usize;
+        let mut scan_part = part_idx;
+        let mut scan_skip = piece_skip;
+
+        'measure: {
+            if !pending_tail.is_empty() {
+                while let Some(meta) = pending_tail.pop_front() {
+                    if total_seq >= limit {
+                        return Err(too_many_extents(limit).into());
+                    }
+                    let json_len = extent_record_json_len(&meta, total_seq, total_offset)
+                        .map_err(|_| Fail::Internal)?;
+                    if seg_count > 0 {
+                        seg_json_bytes = seg_json_bytes.checked_add(1).ok_or(Fail::Internal)?;
+                    }
+                    seg_json_bytes = seg_json_bytes.checked_add(json_len).ok_or(Fail::Internal)?;
+                    total_seq = total_seq.checked_add(1).ok_or(Fail::Internal)?;
+                    total_offset = total_offset
+                        .checked_add(meta.plain_size)
+                        .ok_or(Fail::Internal)?;
+                    seg_count += 1;
+                    scan_skip += 1;
+                    if (seg_count as usize) == SEGMENT_EXTENTS {
+                        if pending_tail.is_empty() {
+                            scan_part += 1;
+                            scan_skip = 0;
+                        }
+                        break 'measure;
+                    }
+                }
+                scan_part += 1;
+                scan_skip = 0;
+            }
+
+            while scan_part < total_parts && (seg_count as usize) < SEGMENT_EXTENTS {
+                if scan_part >= meta_fetched_until {
+                    let mut len = (total_parts - meta_fetched_until).min(meta_window);
+                    let staged = loop {
+                        let records = bridge
+                            .catalog
+                            .upload_extents_meta_between(
+                                target,
+                                parts.number(meta_fetched_until),
+                                parts.number(meta_fetched_until + len - 1),
+                                SEG_META_LIMIT + 1,
+                            )
+                            .await
+                            .inspect_err(observed.on_error(Stage::Lookup))?;
+                        if records.len() <= SEG_META_LIMIT as usize {
+                            break records;
+                        }
+                        if len == 1 {
+                            return Err(Fail::Internal);
+                        }
+                        len = (len / 2).max(1);
+                        meta_window = len;
+                    };
+                    meta_queue.extend(staged);
+                    meta_fetched_until += len;
+                }
+                let want_num = parts.number(scan_part);
+                while meta_queue.front().is_some_and(|e| e.part_number < want_num) {
+                    let skipped = meta_queue.pop_front().ok_or(Fail::Internal)?;
+                    let mut next_piece = skipped.piece + 1;
+                    while meta_queue
+                        .front()
+                        .is_some_and(|e| e.part_number == skipped.part_number)
+                    {
+                        let more = meta_queue.pop_front().ok_or(Fail::Internal)?;
+                        if more.piece != next_piece {
+                            return Ok(None);
+                        }
+                        next_piece += 1;
+                    }
+                }
+                let Some(first_ext) = meta_queue.pop_front() else {
+                    return Ok(None);
+                };
+                if first_ext.part_number != want_num
+                    || first_ext.piece != 0
+                    || !parts.matches_first(scan_part, first_ext.extent_id.as_str())
+                {
+                    return Ok(None);
+                }
+                let mut part_metas = vec![first_ext];
+                let mut expected_piece = 1u32;
+                while meta_queue
+                    .front()
+                    .is_some_and(|e| e.part_number == want_num)
+                {
+                    let piece_ext = meta_queue.pop_front().ok_or(Fail::Internal)?;
+                    if piece_ext.piece != expected_piece {
+                        return Ok(None);
+                    }
+                    expected_piece += 1;
+                    part_metas.push(piece_ext);
+                }
+                max_part_pieces = max_part_pieces.max(part_metas.len());
+                let part_sum = part_metas
+                    .iter()
+                    .try_fold(0u64, |acc, m| acc.checked_add(m.plain_size))
+                    .ok_or(Fail::Internal)?;
+                if part_sum != parts.size(scan_part) {
+                    return Ok(None);
+                }
+                let mut drained = part_metas.into_iter().enumerate();
+                while let Some((p_i, meta)) = drained.next() {
+                    if total_seq >= limit {
+                        return Err(too_many_extents(limit).into());
+                    }
+                    let json_len = extent_record_json_len(&meta, total_seq, total_offset)
+                        .map_err(|_| Fail::Internal)?;
+                    if seg_count > 0 {
+                        seg_json_bytes = seg_json_bytes.checked_add(1).ok_or(Fail::Internal)?;
+                    }
+                    seg_json_bytes = seg_json_bytes.checked_add(json_len).ok_or(Fail::Internal)?;
+                    total_seq = total_seq.checked_add(1).ok_or(Fail::Internal)?;
+                    total_offset = total_offset
+                        .checked_add(meta.plain_size)
+                        .ok_or(Fail::Internal)?;
+                    seg_count += 1;
+                    if (seg_count as usize) == SEGMENT_EXTENTS {
+                        let rem: Vec<_> = drained.map(|(_, m)| m).collect();
+                        if !rem.is_empty() {
+                            pending_tail.extend(rem);
+                            scan_skip = (p_i + 1) as u32;
+                        } else {
+                            scan_part += 1;
+                            scan_skip = 0;
+                        }
+                        break 'measure;
+                    }
+                }
+                scan_part += 1;
+                scan_skip = 0;
+            }
+        }
+
+        let stream_window = (SEG_STREAM_LIMIT / max_part_pieces).clamp(1, SEG_STREAM_PARTS);
+        meta_window = ((SEG_META_LIMIT as usize) / max_part_pieces).clamp(1, SEG_META_PARTS);
+
+        let index = segments.len() as u32;
+        let seg_key = bridge.cfg.records.segment_key(set, index);
+        let prefix = segment_prefix(set, index).map_err(|_| Fail::Internal)?;
+        let expected_plain = (prefix.len() as u64)
+            .checked_add(seg_json_bytes)
+            .and_then(|v| v.checked_add(2))
+            .ok_or(Fail::Internal)?;
+        let (encoder, digests) =
+            StreamedRecordEncoder::new(&bridge.kek, &seg_key, expected_plain, &prefix)
+                .map_err(|_| Fail::Internal)?;
+        let stale = Rc::new(Cell::new(false));
+        let stream = build_segment_stream(
+            Rc::clone(bridge),
+            target.bucket.clone(),
+            target.key.to_owned(),
+            target.id.clone(),
+            Rc::clone(parts),
+            seg_start_part,
+            seg_start_piece,
+            seg_first_seq,
+            seg_first_offset,
+            seg_count,
+            stream_window,
+            encoder,
+            Rc::clone(&stale),
+        );
+        let sha256 = match write_segment_streamed(
+            &bridge.safety,
+            &bridge.cfg.records,
+            bucket,
+            set,
+            index,
+            expected_plain,
+            stream,
+            digests,
+        )
+        .await
+        {
+            Ok(hash) => hash,
+            Err(_) if stale.get() => return Ok(None),
+            Err(error) => {
+                observed.mark_error(Stage::storage(&error), &error);
+                return Err(error.into());
+            }
+        };
+        segments.push(SegmentEntry {
+            seq: seg_first_seq,
+            count: seg_count,
+            plain_offset: seg_first_offset,
+            plain_size: total_offset - seg_first_offset,
+            sha256: sha256.to_vec(),
+        });
+        part_idx = scan_part;
+        piece_skip = scan_skip;
+    }
+
+    Ok(Some((segments, total_seq)))
 }
 
 async fn complete_inner<C, B, N, J, K, T>(
@@ -1596,27 +2520,12 @@ where
     }
     let id = upload_id(&a.target)?;
     let max = MAX_COMPLETE_BODY_BYTES.min(bridge.cfg.max_extent_bytes);
-    let body = read_verified_body(bridge, &a, req, max, observed).await?;
-    let listed = parse_complete(
-        &body,
-        &a.policy,
-        MAX_PARTS,
-        if sha256_enabled {
-            MultipartChecksum::OptionalCompositeSha256
-        } else {
-            MultipartChecksum::None
-        },
-    )
-    .map_err(|e| match e {
-        ErrorCode::InvalidArgument => part_count_error(bridge.cfg.max_put_bytes).into(),
-        ErrorCode::InvalidPart | ErrorCode::InvalidRequest
-            if !body.windows(5).any(|w| w == b"<Part") =>
-        {
-            ErrorCode::MalformedXML.into()
-        }
-        e => Fail::from(e),
-    })?;
-    drop(body);
+    let checksum_mode = if sha256_enabled {
+        MultipartChecksum::OptionalCompositeSha256
+    } else {
+        MultipartChecksum::None
+    };
+    let listed = stream_complete_parts(bridge, &a, req, max, checksum_mode, observed).await?;
     let target = UploadTarget {
         bucket: &a.bucket.id,
         key: &a.key,
@@ -1638,19 +2547,24 @@ where
     let initial = if large && sha256_enabled {
         bridge
             .catalog
-            .upload(&target)
+            .upload_row(&target)
             .await
             .inspect_err(observed.on_error(Stage::Lookup))?
     } else {
         None
     };
-    let sha256_response = checksum_type.is_some()
-        || listed.iter().any(|part| part.checksum.is_some())
-        || initial.as_ref().is_some_and(|(upload, parts)| {
-            upload.sha256_composite
-                || upload.result_checksum_json.is_some()
-                || parts.iter().any(|part| part.checksum_sha256.is_some())
-        });
+    let mut sha256_response = checksum_type.is_some()
+        || listed.has_any_checksum()
+        || initial
+            .as_ref()
+            .is_some_and(|upload| upload.sha256_composite || upload.result_checksum_json.is_some());
+    if !sha256_response && initial.is_some() {
+        sha256_response = bridge
+            .catalog
+            .upload_has_part_sha256(&target)
+            .await
+            .inspect_err(observed.on_error(Stage::Lookup))?;
+    }
     let deferred = large
         && !sha256_response
         && !(bridge.catalog.bucket_versioning_enabled()
@@ -1707,18 +2621,18 @@ fn complete_document(response: S3Response) -> Vec<u8> {
 }
 
 async fn publish_complete<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     request: &CompletionRequest,
-    mut initial: Option<(UploadRow, Vec<UploadPartRow>)>,
+    mut initial: Option<UploadRow>,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
 {
     let CompletionRequest {
         authed: a,
@@ -1732,7 +2646,7 @@ where
         key: &a.key,
         id,
     };
-    let digest = receipt_digest(listed);
+    let digest = listed.receipt_digest();
 
     let mut lost_at: Option<u64> = None;
     for _ in 0..COMPLETE_ATTEMPTS {
@@ -1740,11 +2654,11 @@ where
             Some(upload) => Some(upload),
             None => bridge
                 .catalog
-                .upload(&target)
+                .upload_row(&target)
                 .await
                 .inspect_err(observed.on_error(Stage::Lookup))?,
         };
-        let Some((upload, parts)) = loaded else {
+        let Some(upload) = loaded else {
             return Err(ErrorCode::NoSuchUpload.into());
         };
         match upload.state {
@@ -1778,11 +2692,14 @@ where
                 .await;
             }
         }
-        let publication = plan(
+        let publication = plan_paged(
+            &bridge.catalog,
+            &target,
             listed,
-            &parts,
             upload.sha256_composite || a.headers.get("x-amz-checksum-type") == Some("COMPOSITE"),
-        )?;
+            observed,
+        )
+        .await?;
         let max = bridge.cfg.max_object_bytes;
         if publication.size > max {
             return Err(super::common::object_too_large(max).into());
@@ -1791,7 +2708,6 @@ where
             return Err(ErrorCode::SlowDown.into());
         }
         observed.record_size(publication.size);
-        drop(parts);
         // The size the client says the object has is its guard against a
         // part that went missing: an object of another size is not
         // published. The header is checked as a decimal before this.
@@ -1812,7 +2728,9 @@ where
             }
         }
         let limit = bridge.cfg.max_object_extents;
-        let held = if limit > SINGLE_RECORD_EXTENTS {
+        let check_held =
+            limit > SINGLE_RECORD_EXTENTS || publication.parts.len() > FLAT_STREAM_THRESHOLD;
+        let held = if check_held {
             bridge
                 .catalog
                 .upload_extents_held(id, 0)
@@ -1824,39 +2742,62 @@ where
         if held > u64::from(limit) {
             return Err(too_many_extents(limit).into());
         }
-        let staged = if held <= u64::from(SINGLE_RECORD_EXTENTS) {
-            bridge
-                .catalog
-                .upload_extents(&target, limit.min(SINGLE_RECORD_EXTENTS) + 1)
-                .await
-                .inspect_err(observed.on_error(Stage::Lookup))?
-        } else {
-            Vec::new()
-        };
-        if staged.len() as u64 > u64::from(limit) {
-            return Err(too_many_extents(limit).into());
+        let use_segments = held > u64::from(SINGLE_RECORD_EXTENTS);
+        let stream_flat = !use_segments
+            && (publication.parts.len() > FLAT_STREAM_THRESHOLD
+                || held > FLAT_STREAM_THRESHOLD as u64);
+
+        enum PreparedComplete {
+            SmallFlat {
+                rows: Vec<ExtentRow>,
+                sliced: bool,
+            },
+            StreamFlat {
+                parts: Rc<CompactListedParts>,
+                plan: FlatMetaPlan,
+            },
+            Segmented {
+                set: String,
+                segments: Vec<SegmentEntry>,
+                _charge: Charge,
+            },
         }
-        let use_segments = held > u64::from(SINGLE_RECORD_EXTENTS)
-            || staged.len() > SINGLE_RECORD_EXTENTS as usize;
-        let sliced = use_segments || staged.iter().any(|p| p.piece > 0);
-        let (count, rows, segments, _charge) = if use_segments {
-            drop(staged);
+
+        let (count, prepared) = if use_segments {
             let charge = bridge
                 .budget
                 .charge_in_turn(SEGMENTED_COMPLETE_BYTES)
                 .await?;
-            let mut writer = SegmentWriter::new(
-                &bridge.safety,
-                &bridge.kek,
-                &bridge.cfg.records,
-                &a.bucket,
-                bridge.clock.now(),
-            )?;
-            let Some((parts, count)) = gather_segments(
+            let set =
+                mint_segment_set(&bridge.cfg.records, bridge.clock.now()).map_err(Fail::from)?;
+            let mut seg_parts = publication.parts;
+            seg_parts.compact_to_hashes();
+            let parts_rc = Rc::new(seg_parts);
+            let Some((segments, count)) =
+                stream_segments(bridge, &a.bucket, &target, &parts_rc, &set, limit, observed)
+                    .await?
+            else {
+                lost_at = Some(upload.revision);
+                continue;
+            };
+            drop(parts_rc);
+            if count > limit {
+                return Err(too_many_extents(limit).into());
+            }
+            (
+                count,
+                PreparedComplete::Segmented {
+                    set,
+                    segments,
+                    _charge: charge,
+                },
+            )
+        } else if stream_flat {
+            let Some(plan) = gather_flat_meta(
                 &bridge.catalog,
                 &target,
                 &publication.parts,
-                &mut writer,
+                limit,
                 observed,
             )
             .await?
@@ -1864,21 +2805,43 @@ where
                 lost_at = Some(upload.revision);
                 continue;
             };
-            if count > limit {
+            let count = plan.count;
+            (
+                count,
+                PreparedComplete::StreamFlat {
+                    parts: Rc::new(publication.parts),
+                    plan,
+                },
+            )
+        } else {
+            let staged = bridge
+                .catalog
+                .upload_extents(&target, limit.min(SINGLE_RECORD_EXTENTS) + 1)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?;
+            if staged.len() as u64 > u64::from(limit) {
                 return Err(too_many_extents(limit).into());
             }
-            (count, Vec::new(), Some((writer, parts)), Some(charge))
-        } else {
-            let Some((extents, _)) = place(&publication.parts, staged, 0, 0) else {
+            let sliced = staged.iter().any(|p| p.piece > 0);
+            let Some(extents) = place(&publication.parts, 0..publication.parts.len(), staged, 0, 0)
+            else {
                 lost_at = Some(upload.revision);
                 continue;
             };
-            (extents.len() as u32, extents, None, None)
+            let count = extents.len() as u32;
+            (
+                count,
+                PreparedComplete::SmallFlat {
+                    rows: extents,
+                    sliced,
+                },
+            )
         };
-        // Any sliced part may have been stored without its rollback
-        // stamp. Raise it before writing a recovery head. A segmented
-        // upload necessarily has slices: S3 permits at most 10,000 parts.
-        if sliced {
+        if match &prepared {
+            PreparedComplete::SmallFlat { sliced, .. } => *sliced,
+            PreparedComplete::StreamFlat { plan, .. } => plan.sliced,
+            PreparedComplete::Segmented { .. } => true,
+        } {
             if let Err(error) = bridge.raise_stamp().await {
                 restore_gate_observed(bridge, observed).await?;
                 observed.mark_error(Stage::stamp(&error), &error);
@@ -1886,9 +2849,6 @@ where
             }
         }
         let now = bridge.clock.now();
-        // The id sorts after everything already on the key, so the order
-        // of ids on a key is the order of its commits; the batch checks
-        // it again, against whatever commits in between.
         let newest = bridge
             .catalog
             .newest_id(&a.bucket.id, &a.key)
@@ -1915,10 +2875,6 @@ where
             created_at: now,
             retired_at: None,
         };
-        // A condition that does not hold ends the request with `412`
-        // or `404`, before a record exists under this id. The upload is
-        // not touched: it stays open with its parts, to be completed
-        // again or aborted.
         if let Err(refusal) = hold_precondition(
             bridge,
             &a.bucket.id,
@@ -1932,75 +2888,177 @@ where
             return refused_unless_completed(bridge, &target, &digest, request, refusal, observed)
                 .await;
         }
-        let outcome = if let Some((writer, parts)) = segments {
-            let record = writer
-                .finish(&bridge.catalog, &generation)
+        enum PostJobIds {
+            None,
+            Vec(Vec<ExtentId>),
+            Compact(CompactIds),
+        }
+        let (outcome, post_ids) = match prepared {
+            PreparedComplete::Segmented {
+                set,
+                segments,
+                _charge,
+            } => {
+                let record = finish_segmented_head(
+                    &bridge.catalog,
+                    &bridge.safety,
+                    &bridge.kek,
+                    &bridge.cfg.records,
+                    &a.bucket,
+                    &generation,
+                    set,
+                    segments,
+                )
                 .await
                 .inspect_err(|error| observed.mark_error(Stage::storage(error), error))?;
-            let commit = CompleteUploadParts {
-                headers_sent: request.deferred,
-                generation: generation.clone(),
-                parts,
-                now,
-            };
-            bridge
-                .catalog
-                .complete_upload_parts_stamped(
-                    &target,
-                    upload.revision,
-                    &digest,
-                    &commit,
-                    condition.as_ref(),
-                    record,
+                let commit = CompleteUploadRanges {
+                    headers_sent: request.deferred,
+                    generation: generation.clone(),
+                    part_ranges: listed.part_ranges(),
+                    mark_post_sent: false,
+                    now,
+                };
+                let outcome = bridge
+                    .catalog
+                    .complete_upload_ranges_stamped(
+                        &target,
+                        upload.revision,
+                        &digest,
+                        &commit,
+                        condition.as_ref(),
+                        record,
+                    )
+                    .await
+                    .inspect_err(observed.on_error(Stage::Commit))?;
+                (outcome, PostJobIds::None)
+            }
+            PreparedComplete::StreamFlat { parts, plan } => {
+                let name = bridge.cfg.records.generation_key(&generation.id);
+                let prefix =
+                    generation_manifest_prefix(&a.bucket, &generation).map_err(Fail::from)?;
+                let expected_plain = (prefix.len() as u64)
+                    .checked_add(plan.extents_json_bytes)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or(Fail::Internal)?;
+                let (encoder, digests) =
+                    StreamedRecordEncoder::new(&bridge.kek, &name, expected_plain, &prefix)
+                        .map_err(Fail::from)?;
+                let stale = Rc::new(Cell::new(false));
+                let stream = build_flat_manifest_stream(
+                    Rc::clone(bridge),
+                    a.bucket.id.clone(),
+                    a.key.clone(),
+                    id.clone(),
+                    Rc::clone(&parts),
+                    encoder,
+                    Rc::clone(&stale),
+                );
+                let record = match write_generation_streamed(
+                    &bridge.catalog,
+                    &bridge.safety,
+                    &bridge.cfg.records,
+                    &a.bucket,
+                    &generation,
+                    expected_plain,
+                    stream,
+                    digests,
                 )
                 .await
-        } else {
-            let record = write_generation(
-                &bridge.catalog,
-                &bridge.safety,
-                &bridge.kek,
-                &bridge.cfg.records,
-                &a.bucket,
-                &generation,
-                &rows,
-            )
-            .await
-            .inspect_err(|error| observed.mark_error(Stage::storage(error), error))?;
-            let placements = rows
-                .iter()
-                .map(|e| {
-                    Ok(ExtentPlacement {
-                        extent_id: e.id.clone(),
-                        seq: e.seq.ok_or(Fail::Internal)?,
-                        plain_offset: e.plain_offset.ok_or(Fail::Internal)?,
+                {
+                    Ok(rec) => rec,
+                    Err(_) if stale.get() => {
+                        lost_at = Some(upload.revision);
+                        continue;
+                    }
+                    Err(error) => {
+                        observed.mark_error(Stage::storage(&error), &error);
+                        return Err(error.into());
+                    }
+                };
+                let post_ids = match plan.sliced_ids {
+                    Some(ids) => {
+                        drop(parts);
+                        ids
+                    }
+                    None => Rc::try_unwrap(parts)
+                        .ok()
+                        .expect("unique parts owner")
+                        .into_first_ids(),
+                };
+                let commit = CompleteUploadRanges {
+                    headers_sent: request.deferred,
+                    generation: generation.clone(),
+                    part_ranges: listed.part_ranges(),
+                    mark_post_sent: true,
+                    now,
+                };
+                let outcome = bridge
+                    .catalog
+                    .complete_upload_ranges_stamped(
+                        &target,
+                        upload.revision,
+                        &digest,
+                        &commit,
+                        condition.as_ref(),
+                        record,
+                    )
+                    .await
+                    .inspect_err(observed.on_error(Stage::Commit))?;
+                (outcome, PostJobIds::Compact(post_ids))
+            }
+            PreparedComplete::SmallFlat { rows, .. } => {
+                let record = write_generation(
+                    &bridge.catalog,
+                    &bridge.safety,
+                    &bridge.kek,
+                    &bridge.cfg.records,
+                    &a.bucket,
+                    &generation,
+                    &rows,
+                )
+                .await
+                .inspect_err(|error| observed.mark_error(Stage::storage(error), error))?;
+                let placements = rows
+                    .iter()
+                    .map(|e| {
+                        Ok(ExtentPlacement {
+                            extent_id: e.id.clone(),
+                            seq: e.seq.ok_or(Fail::Internal)?,
+                            plain_offset: e.plain_offset.ok_or(Fail::Internal)?,
+                        })
                     })
-                })
-                .collect::<Outcome<Vec<_>>>()?;
-            let commit = CompleteUpload {
-                headers_sent: request.deferred,
-                generation: generation.clone(),
-                placements,
-                now,
-            };
-            bridge
-                .catalog
-                .complete_upload_stamped(
-                    &target,
-                    upload.revision,
-                    &digest,
-                    &commit,
-                    condition.as_ref(),
-                    record,
-                )
-                .await
-        }
-        .inspect_err(observed.on_error(Stage::Commit))?;
+                    .collect::<Outcome<Vec<_>>>()?;
+                let commit = CompleteUpload {
+                    headers_sent: request.deferred,
+                    generation: generation.clone(),
+                    placements,
+                    now,
+                };
+                let outcome = bridge
+                    .catalog
+                    .complete_upload_stamped(
+                        &target,
+                        upload.revision,
+                        &digest,
+                        &commit,
+                        condition.as_ref(),
+                        record,
+                    )
+                    .await
+                    .inspect_err(observed.on_error(Stage::Commit))?;
+                let ids = rows.into_iter().map(|e| e.id).collect();
+                (outcome, PostJobIds::Vec(ids))
+            }
+        };
         let (outcome, version) = outcome;
         match outcome {
             PublishOutcome::Applied => {
-                if !use_segments {
-                    let ids = rows.into_iter().map(|e| e.id).collect();
-                    send_post_jobs(bridge, &generation.id, ids, now).await;
+                match post_ids {
+                    PostJobIds::None => {}
+                    PostJobIds::Vec(ids) => send_post_jobs(bridge, &generation.id, ids, now).await,
+                    PostJobIds::Compact(ids) => {
+                        send_post_jobs_compact(bridge, &generation.id, &ids, now).await
+                    }
                 }
                 let mut response =
                     complete_response(a, publication.etag, publication.checksum, now.0)?;

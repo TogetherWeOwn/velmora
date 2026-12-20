@@ -4,7 +4,10 @@ use super::objects::{
 use super::replay::guard_no_replay;
 use super::SqlCatalog;
 use crate::ports::{Dialect, Sql, SqlValue, UploadTarget};
-use crate::types::{BridgeError, BucketId, GenerationId, PartExtent, Precondition, Result, UnixMs};
+use crate::types::{
+    BridgeError, BucketId, ExtentId, GenerationId, PartExtent, PartExtentMeta, Precondition,
+    Result, UnixMs,
+};
 
 /// Retires the live generation of `(bucket, key)` if its id sorts before
 /// `before`. One batch: the guard and the delete see the same pointer.
@@ -199,8 +202,79 @@ macro_rules! upload_extents {
     };
 }
 
+pub(super) async fn upload_extents_meta_between<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+    first: u16,
+    last: u16,
+    limit: u32,
+) -> Result<Vec<PartExtentMeta>> {
+    let params = vec![
+        text(t.id.as_str()),
+        text(t.bucket.as_str()),
+        text(t.key),
+        SqlValue::Int(i64::from(limit)),
+        SqlValue::Int(i64::from(first)),
+        SqlValue::Int(i64::from(last)),
+    ];
+    let rows = c.sql.query(UPLOAD_EXTENTS_META_BETWEEN, &params).await?;
+    rows.into_iter()
+        .map(|row| {
+            let mut r = Cols::new(row);
+            let part_number = r.num()?;
+            let piece = r.num()?;
+            let extent_id = ExtentId::new(r.text()?);
+            let plain_size = r.num()?;
+            let cipher_size = r.num()?;
+            let key_mode = r.num()?;
+            let created_at = UnixMs(r.num()?);
+            let media_header_len = r.num()?;
+            let wfk_raw: i64 = r.num()?;
+            let wrapped_file_key_len = if wfk_raw < 0 {
+                None
+            } else {
+                Some(
+                    u32::try_from(wfk_raw)
+                        .map_err(|_| BridgeError::Sql("row decode: wfk len".into()))?,
+                )
+            };
+            let plain_md5_len = r.num()?;
+            let plain_sha256_len = r.num()?;
+            let cipher_sha256_len = r.num()?;
+            Ok(PartExtentMeta {
+                part_number,
+                piece,
+                extent_id,
+                plain_size,
+                cipher_size,
+                key_mode,
+                created_at,
+                media_header_len,
+                wrapped_file_key_len,
+                plain_md5_len,
+                plain_sha256_len,
+                cipher_sha256_len,
+            })
+        })
+        .collect()
+}
+
 const UPLOAD_EXTENTS: &str = upload_extents!("");
 const UPLOAD_EXTENTS_BETWEEN: &str = upload_extents!(" AND part_number BETWEEN ?5 AND ?6");
+
+const UPLOAD_EXTENTS_META_BETWEEN: &str =
+    "SELECT p.part_number, p.piece, extents.id, extents.plain_size, extents.cipher_size, \
+            extents.key_mode, extents.created_at, length(extents.media_header), \
+            COALESCE(length(extents.wrapped_file_key), -1), length(extents.plain_md5), \
+            length(extents.plain_sha256), length(extents.cipher_sha256) FROM \
+       (SELECT part_number, 0 AS piece, extent_id FROM upload_parts \
+         WHERE upload_id = ?1 AND part_number BETWEEN ?5 AND ?6 \
+        UNION ALL SELECT part_number, piece, extent_id FROM upload_part_extents \
+         WHERE upload_id = ?1 AND part_number BETWEEN ?5 AND ?6) p \
+     JOIN extents ON extents.id = p.extent_id \
+     WHERE extents.bucket_id = ?2 AND EXISTS \
+       (SELECT 1 FROM uploads u WHERE u.id = ?1 AND u.bucket_id = ?2 AND u.key = ?3) \
+     ORDER BY p.part_number, p.piece LIMIT ?4";
 
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<Stmt> {
@@ -212,5 +286,6 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (DELETE_POINTER, "TT"),
         (UPLOAD_EXTENTS, "TTTI"),
         (UPLOAD_EXTENTS_BETWEEN, "TTTIII"),
+        (UPLOAD_EXTENTS_META_BETWEEN, "TTTIII"),
     ])
 }

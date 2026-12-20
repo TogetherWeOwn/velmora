@@ -16,9 +16,10 @@ use super::SqlCatalog;
 use crate::ports::{Dialect, Guard, PublishOutcome, Row, Sql, SqlValue, UploadTarget};
 use crate::recovery::Recorded;
 use crate::types::{
-    BridgeError, BucketId, CompleteUpload, CompleteUploadParts, ExtentId, ExtentRow, ExtentState,
-    GenerationId, GenerationState, OpenUpload, Precondition, Result, UnixMs, UploadId,
-    UploadListQuery, UploadPartRow, UploadRow, UploadState, VersionStamp, WriteId,
+    BridgeError, BucketId, CompleteUpload, CompleteUploadParts, CompleteUploadRanges, ExtentId,
+    ExtentRow, ExtentState, GenerationId, GenerationState, OpenUpload, Precondition, Result,
+    UnixMs, UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState, VersionStamp,
+    WriteId,
 };
 
 /// A retired extent's key is shredded this long after retirement; its
@@ -292,21 +293,39 @@ pub(super) async fn upload_status<S: Sql>(
     }
 }
 
-pub(super) async fn upload<S: Sql>(
+fn decode_upload_part(row: Row) -> Result<UploadPartRow> {
+    let mut r = Cols::new(row);
+    let mut part = UploadPartRow {
+        upload_id: UploadId::new(r.text()?),
+        part_number: r.num()?,
+        extent_id: ExtentId::new(r.text()?),
+        size: r.num()?,
+        etag: r.text()?,
+        uploaded_at: UnixMs(r.num()?),
+        checksum_sha256: None,
+    };
+    part.checksum_sha256 = r.opt_text()?.and_then(|value| {
+        let (extent, checksum) = value.split_once(':')?;
+        (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
+    });
+    Ok(part)
+}
+
+pub(super) async fn upload_row<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
-) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
-    let (upload_stmt, parts_stmt) = if c.sql.supports_multipart_sha256() {
-        (READ_UPLOAD, READ_PARTS)
+) -> Result<Option<UploadRow>> {
+    let stmt = if c.sql.supports_multipart_sha256() {
+        READ_UPLOAD
     } else {
-        (READ_UPLOAD_D1, READ_PARTS_D1)
+        READ_UPLOAD_D1
     };
-    let rows = c.sql.query(upload_stmt, &target(t)).await?;
+    let rows = c.sql.query(stmt, &target(t)).await?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
     let mut r = Cols::new(row);
-    let upload = UploadRow {
+    Ok(Some(UploadRow {
         id: UploadId::new(r.text()?),
         bucket_id: BucketId::new(r.text()?),
         key: r.text()?,
@@ -323,26 +342,65 @@ pub(super) async fn upload<S: Sql>(
         initiated_at: UnixMs(r.num()?),
         result_checksum_json: r.opt_text()?,
         sha256_composite: r.num::<i64>()? != 0,
+    }))
+}
+
+pub(super) async fn upload_parts_page<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+    after_part: u16,
+    limit: u16,
+) -> Result<Vec<UploadPartRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let stmt = if c.sql.supports_multipart_sha256() {
+        READ_PARTS_PAGE
+    } else {
+        READ_PARTS_PAGE_D1
+    };
+    let rows = c
+        .sql
+        .query(
+            stmt,
+            &[
+                text(t.id.as_str()),
+                SqlValue::Int(i64::from(after_part)),
+                SqlValue::Int(i64::from(limit)),
+            ],
+        )
+        .await?;
+    rows.into_iter().map(decode_upload_part).collect()
+}
+
+pub(super) async fn upload_has_part_sha256<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+) -> Result<bool> {
+    if !c.sql.supports_multipart_sha256() {
+        return Ok(false);
+    }
+    let rows = c.sql.query(HAS_PART_SHA256, &[text(t.id.as_str())]).await?;
+    Ok(!rows.is_empty())
+}
+
+pub(super) async fn upload<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
+    let Some(upload) = upload_row(c, t).await? else {
+        return Ok(None);
+    };
+    let parts_stmt = if c.sql.supports_multipart_sha256() {
+        READ_PARTS
+    } else {
+        READ_PARTS_D1
     };
     let rows = c.sql.query(parts_stmt, &[text(t.id.as_str())]).await?;
-    let mut parts = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut r = Cols::new(row);
-        let mut part = UploadPartRow {
-            upload_id: UploadId::new(r.text()?),
-            part_number: r.num()?,
-            extent_id: ExtentId::new(r.text()?),
-            size: r.num()?,
-            etag: r.text()?,
-            uploaded_at: UnixMs(r.num()?),
-            checksum_sha256: None,
-        };
-        part.checksum_sha256 = r.opt_text()?.and_then(|value| {
-            let (extent, checksum) = value.split_once(':')?;
-            (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
-        });
-        parts.push(part);
-    }
+    let parts = rows
+        .into_iter()
+        .map(decode_upload_part)
+        .collect::<Result<Vec<_>>>()?;
     Ok(Some((upload, parts)))
 }
 
@@ -555,6 +613,7 @@ macro_rules! adopted_pg {
 pub(super) enum Completion<'a> {
     Extents(&'a CompleteUpload),
     Parts(&'a CompleteUploadParts),
+    Ranges(&'a CompleteUploadRanges),
 }
 
 impl<'a> From<&'a CompleteUpload> for Completion<'a> {
@@ -569,6 +628,12 @@ impl<'a> From<&'a CompleteUploadParts> for Completion<'a> {
     }
 }
 
+impl<'a> From<&'a CompleteUploadRanges> for Completion<'a> {
+    fn from(commit: &'a CompleteUploadRanges) -> Self {
+        Self::Ranges(commit)
+    }
+}
+
 pub(super) async fn complete_upload<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
@@ -578,7 +643,7 @@ pub(super) async fn complete_upload<S: Sql>(
     condition: Option<&Precondition>,
     record: Recorded,
 ) -> Result<(PublishOutcome, VersionStamp)> {
-    let (g, now, valid) = match &commit {
+    let (g, now, headers_sent, is_extents, valid) = match &commit {
         Completion::Extents(commit) => {
             let valid = usize::try_from(commit.generation.extent_count).ok()
                 == Some(commit.placements.len())
@@ -587,7 +652,13 @@ pub(super) async fn complete_upload<S: Sql>(
                     .iter()
                     .enumerate()
                     .all(|(i, p)| u32::try_from(i).ok() == Some(p.seq));
-            (&commit.generation, commit.now, valid)
+            (
+                commit.generation.clone(),
+                commit.now,
+                commit.headers_sent,
+                true,
+                valid,
+            )
         }
         Completion::Parts(commit) => {
             let valid = commit
@@ -598,7 +669,28 @@ pub(super) async fn complete_upload<S: Sql>(
                     .parts
                     .windows(2)
                     .all(|p| p[0].number < p[1].number && p[0].seq < p[1].seq);
-            (&commit.generation, commit.now, valid)
+            (
+                commit.generation.clone(),
+                commit.now,
+                commit.headers_sent,
+                false,
+                valid,
+            )
+        }
+        Completion::Ranges(commit) => {
+            let valid = !commit.part_ranges.is_empty()
+                && commit
+                    .part_ranges
+                    .iter()
+                    .all(|&(lo, hi)| lo >= 1 && lo <= hi)
+                && commit.part_ranges.windows(2).all(|w| w[0].1 < w[1].0);
+            (
+                commit.generation.clone(),
+                commit.now,
+                commit.headers_sent,
+                commit.mark_post_sent,
+                valid,
+            )
         }
     };
     if &g.bucket_id != t.bucket
@@ -612,10 +704,6 @@ pub(super) async fn complete_upload<S: Sql>(
             "completion does not describe one live generation of this target",
         ));
     }
-    let headers_sent = match &commit {
-        Completion::Extents(commit) => commit.headers_sent,
-        Completion::Parts(commit) => commit.headers_sent,
-    };
     let gen_id = || text(g.id.as_str());
     let key = || vec![text(t.bucket.as_str()), text(t.key)];
 
@@ -636,6 +724,13 @@ pub(super) async fn complete_upload<S: Sql>(
         Completion::Parts(commit) => {
             super::publish::adopt_parts_in(dialect, &g.id, t.bucket, t.id, &commit.parts)?
         }
+        Completion::Ranges(commit) => super::publish::adopt_part_ranges_in(
+            dialect,
+            &g.id,
+            t.bucket,
+            t.id,
+            &commit.part_ranges,
+        )?,
     };
 
     let mut stmts: Vec<Stmt> = Vec::with_capacity(17 + adopt.len());
@@ -701,7 +796,7 @@ pub(super) async fn complete_upload<S: Sql>(
             .pick(GUARD_COMPLETE_PIECES, GUARD_COMPLETE_PIECES_PG),
         vec![text(t.id.as_str()), gen_id()],
     ));
-    let sent = matches!(commit, Completion::Extents(_)).then_some(now);
+    let sent = is_extents.then_some(now);
     stmts.push((
         c.sql.dialect().pick(POST_ADOPTED, POST_ADOPTED_PG),
         vec![gen_id(), ms(now), sent.map_or(SqlValue::Null, ms)],
@@ -826,6 +921,18 @@ const READ_PARTS: &str =
 const READ_PARTS_D1: &str =
     "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at, NULL \
              FROM upload_parts WHERE upload_id = ?1 ORDER BY part_number";
+
+const READ_PARTS_PAGE: &str =
+    "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at, sha256_evidence \
+       FROM upload_parts WHERE upload_id = ?1 AND part_number > ?2 ORDER BY part_number LIMIT ?3";
+
+const READ_PARTS_PAGE_D1: &str =
+    "SELECT upload_id, part_number, extent_id, size, etag, uploaded_at, NULL \
+       FROM upload_parts WHERE upload_id = ?1 AND part_number > ?2 ORDER BY part_number LIMIT ?3";
+
+const HAS_PART_SHA256: &str =
+    "SELECT 1 FROM upload_parts WHERE upload_id = ?1 AND sha256_evidence IS NOT NULL \
+       AND substr(sha256_evidence, 1, length(extent_id) + 1) = extent_id || ':' LIMIT 1";
 
 const INSERT_STAGED: &str =
     "INSERT INTO extents(id, bucket_id, generation_id, state, seq, plain_offset, \
@@ -1018,6 +1125,8 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (UPLOAD_STATE, "TTT"),
         (READ_UPLOAD, "TTT"),
         (READ_PARTS, "T"),
+        (READ_PARTS_PAGE, "TII"),
+        (HAS_PART_SHA256, "T"),
         (INSERT_STAGED, "TTIIBIBBBBTII"),
         (INSERT_STAGED, "TTIIBINBBBTII"),
         (UPSERT_PART, "TITITIT"),

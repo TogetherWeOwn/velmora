@@ -15,13 +15,13 @@ use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, Backlog, Bucket, BucketId,
-    ByteSpan, CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow,
-    EvictCandidate, EvictCheck, ExtentId, ExtentPlacement, ExtentRow, FailClass, GcRow, GcStep,
-    GenerationId, GenerationRow, HotStats, IntentFence, IntentStats, Job, JobExtent, KekBytes,
-    ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload, OutboxStage, OutboxStats, PartExtent,
-    Perm, Precondition, ProviderConfig, ProviderFault, ProviderLoad, Resend, SafetyState,
-    SizeCommand, UnixMs, UploadId, UploadListQuery, UploadPartRow, UploadRow, UploadState,
-    VerificationRow, VerifyEscalation, WriteId,
+    ByteSpan, CommitGeneration, CompleteUpload, CompleteUploadParts, CompleteUploadRanges,
+    CopyGeneration, DueRow, EvictCandidate, EvictCheck, ExtentId, ExtentPlacement, ExtentRow,
+    FailClass, GcRow, GcStep, GenerationId, GenerationRow, HotStats, IntentFence, IntentStats, Job,
+    JobExtent, KekBytes, ListEntry, ListPage, ListQuery, ObjectStatus, OpenUpload, OutboxStage,
+    OutboxStats, PartExtent, PartExtentMeta, Perm, Precondition, ProviderConfig, ProviderFault,
+    ProviderLoad, Resend, SafetyState, SizeCommand, UnixMs, UploadId, UploadListQuery,
+    UploadPartRow, UploadRow, UploadState, VerificationRow, VerifyEscalation, WriteId,
 };
 use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
@@ -247,6 +247,39 @@ pub async fn put_stream_whole<B: BlobStore + ?Sized>(
     Ok(stored)
 }
 
+pub async fn put_new_stream_whole<B: BlobStore + ?Sized>(
+    store: &B,
+    key: &str,
+    len: u64,
+    mut body: ByteStream,
+    meta: &StreamMeta<'_>,
+) -> Result<Option<PutReceipt>> {
+    let cap = usize::try_from(len).map_err(|_| stream_length())?;
+    let mut bytes = Vec::with_capacity(cap);
+    while let Some(piece) = body.next().await {
+        let piece = piece?;
+        if piece.len() > cap - bytes.len() {
+            return Err(stream_length());
+        }
+        bytes.extend_from_slice(&piece);
+    }
+    if bytes.len() != cap {
+        return Err(stream_length());
+    }
+    drop(body);
+    let stored = PutReceipt {
+        size: len,
+        md5: md5::compute(&bytes).0,
+    };
+    let cipher_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    let meta = BlobMeta {
+        bucket: meta.bucket,
+        extent: meta.extent,
+        cipher_sha256: &cipher_sha256,
+    };
+    Ok(store.put_new(key, bytes, &meta).await?.then_some(stored))
+}
+
 pub enum ReadAheadBlob {
     Missing,
     Skipped,
@@ -290,7 +323,21 @@ pub trait BlobStore {
     ) -> Result<PutReceipt> {
         put_stream_whole(self, key, len, body, meta).await
     }
+    async fn put_new_stream(
+        &self,
+        key: &str,
+        len: u64,
+        body: ByteStream,
+        meta: &StreamMeta<'_>,
+    ) -> Result<Option<PutReceipt>> {
+        put_new_stream_whole(self, key, len, body, meta).await
+    }
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>>;
+    async fn get_stream(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<ByteStream>> {
+        Ok(self.get(key, span).await?.map(|bytes| {
+            Box::pin(futures_util::stream::once(std::future::ready(Ok(bytes)))) as ByteStream
+        }))
+    }
     /// Speculative whole-object read. Call `reserve` with the size of
     /// the same response before buffering its body and validate that size.
     /// An adapter without that guarantee, or a refused reservation,
@@ -973,6 +1020,17 @@ pub trait Catalog {
             VersionStamp::Unversioned,
         ))
     }
+    async fn complete_upload_ranges_stamped(
+        &self,
+        _t: &UploadTarget<'_>,
+        _revision: u64,
+        _digest: &[u8; 32],
+        _c: &CompleteUploadRanges,
+        _condition: Option<&Precondition>,
+        _record: Recorded,
+    ) -> Result<(PublishOutcome, VersionStamp)> {
+        Err(BridgeError::NotImplemented("range upload completion"))
+    }
 
     /// This catalogue is frozen. Check before starting operations whose
     /// side effects must not outlive a refused catalogue mutation.
@@ -1442,6 +1500,33 @@ pub trait Catalog {
     async fn create_upload(&self, u: &UploadRow) -> Result<()>;
     async fn upload(&self, t: &UploadTarget<'_>)
         -> Result<Option<(UploadRow, Vec<UploadPartRow>)>>;
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        Ok(self.upload(t).await?.map(|(u, _)| u))
+    }
+    async fn upload_parts_page(
+        &self,
+        t: &UploadTarget<'_>,
+        after_part: u16,
+        limit: u16,
+    ) -> Result<Vec<UploadPartRow>> {
+        Ok(self
+            .upload(t)
+            .await?
+            .map(|(_, parts)| {
+                parts
+                    .into_iter()
+                    .filter(|p| p.part_number > after_part)
+                    .take(usize::from(limit))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+    async fn upload_has_part_sha256(&self, t: &UploadTarget<'_>) -> Result<bool> {
+        Ok(self
+            .upload(t)
+            .await?
+            .is_some_and(|(_, parts)| parts.iter().any(|p| p.checksum_sha256.is_some())))
+    }
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>>;
     async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
         Ok(self.upload_status(t).await?.map(|(state, _)| state))
@@ -1494,6 +1579,32 @@ pub trait Catalog {
         last: u16,
         limit: u32,
     ) -> Result<Vec<PartExtent>>;
+    async fn upload_extents_meta_between(
+        &self,
+        t: &UploadTarget<'_>,
+        first: u16,
+        last: u16,
+        limit: u32,
+    ) -> Result<Vec<PartExtentMeta>> {
+        let rows = self.upload_extents_between(t, first, last, limit).await?;
+        Ok(rows
+            .into_iter()
+            .map(|p| PartExtentMeta {
+                part_number: p.part_number,
+                piece: p.piece,
+                extent_id: p.extent.id,
+                plain_size: p.extent.plain_size,
+                cipher_size: p.extent.cipher_size,
+                key_mode: p.extent.key_mode,
+                created_at: p.extent.created_at,
+                media_header_len: p.extent.media_header.len() as u32,
+                wrapped_file_key_len: p.extent.wrapped_file_key.as_ref().map(|k| k.len() as u32),
+                plain_md5_len: p.extent.plain_md5.len() as u32,
+                plain_sha256_len: p.extent.plain_sha256.len() as u32,
+                cipher_sha256_len: p.extent.cipher_sha256.len() as u32,
+            })
+            .collect())
+    }
     async fn upload_extents_held(&self, upload: &UploadId, except: u16) -> Result<u64>;
     async fn abort_upload(&self, t: &UploadTarget<'_>, now: UnixMs) -> Result<Guard<()>>;
 
