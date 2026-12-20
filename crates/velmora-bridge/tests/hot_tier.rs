@@ -3092,13 +3092,12 @@ thread_local! {
     static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+fn alerts(prefix: &str) -> usize {
+    ALERTS.with_borrow(|lines| lines.iter().filter(|l| l.starts_with(prefix)).count())
+}
+
 fn unsure_alerts() -> usize {
-    ALERTS.with_borrow(|lines| {
-        lines
-            .iter()
-            .filter(|l| l.starts_with("hot-counters-unsure"))
-            .count()
-    })
+    alerts("hot-counters-unsure")
 }
 
 /// What a counter flush does when it reaches the catalogue.
@@ -3117,6 +3116,9 @@ struct Counted {
     extent: ExtentRow,
     tasks: Rc<std::cell::RefCell<Vec<futures_util::future::LocalBoxFuture<'static, ()>>>>,
     spawner: velmora_bridge::ingress::Spawner,
+    /// Waits of a second or more outside a GET: they move the clock at once.
+    slept: Rc<std::cell::RefCell<Vec<u32>>>,
+    in_get: Rc<std::cell::Cell<bool>>,
 }
 
 impl Counted {
@@ -3128,7 +3130,28 @@ impl Counted {
             cfg.inflight_budget_bytes = 48 << 20;
         })
         .await;
-        hot.enable_cold_wait();
+        let slept = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let in_get = Rc::new(std::cell::Cell::new(false));
+        {
+            let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+            let (clock, slept, in_get) =
+                (bridge.clock.clone(), Rc::clone(&slept), Rc::clone(&in_get));
+            bridge.budget =
+                velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
+                    .with_sleeper(Rc::new(move |ms| {
+                        let (clock, slept) = (clock.clone(), Rc::clone(&slept));
+                        let real = ms < 1_000 || in_get.get();
+                        Box::pin(async move {
+                            if real {
+                                let ms = std::time::Duration::from_millis(u64::from(ms));
+                                return tokio::time::sleep(ms).await;
+                            }
+                            slept.borrow_mut().push(ms);
+                            clock.advance_ms(i64::from(ms));
+                            tokio::task::yield_now().await;
+                        })
+                    }));
+        }
         velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
         let extent = hot.released("counted").await;
         hot.bridge().evict_batch(0).await.unwrap();
@@ -3145,7 +3168,15 @@ impl Counted {
             extent,
             tasks,
             spawner,
+            slept,
+            in_get,
         }
+    }
+
+    async fn cold_read(&self) {
+        self.in_get.set(true);
+        self.hot.get_ok("counted").await;
+        self.in_get.set(false);
     }
 
     async fn other(&self) {
@@ -3161,6 +3192,7 @@ impl Counted {
     /// One GET as the Worker serves it: the bytes, and the flush it left
     /// to run after the response, if any.
     async fn get(&self) -> Option<futures_util::future::LocalBoxFuture<'static, ()>> {
+        self.in_get.set(true);
         let hot = &self.hot;
         let req = hot
             .signer
@@ -3181,6 +3213,7 @@ impl Counted {
             )
             .await;
         let resp = Resp::collect(resp).await;
+        self.in_get.set(false);
         resp.expect(200);
         assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
         assert!(
@@ -3209,7 +3242,7 @@ impl Counted {
     /// the hit. `first` is what happens to the first.
     async fn hour(&self, first: Flush) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
         self.other().await;
-        self.hot.get_ok("counted").await;
+        self.cold_read().await;
         let clock = &self.hot.bridge().clock;
         for how in [first, Flush::Lands] {
             let flush = self.get().await.expect("a flush is queued");
@@ -3282,7 +3315,7 @@ async fn a_flush_that_lost_its_reply_skips_its_sample() {
 async fn overlapping_flushes_keep_their_own_outcomes() {
     let run = Counted::new().await;
     run.other().await;
-    run.hot.get_ok("counted").await;
+    run.cold_read().await;
     let clock = &run.hot.bridge().clock;
     let first = run.get().await.expect("a flush is queued");
     clock.advance_secs(1800);
@@ -3304,10 +3337,11 @@ async fn overlapping_flushes_keep_their_own_outcomes() {
 async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
     let run = Counted::new().await;
     run.other().await;
-    run.hot.get_ok("counted").await;
+    run.cold_read().await;
     let sql = &run.hot.bridge().catalog.sql;
     let first = run.get().await.expect("a flush is queued");
-    sql.fail_batches.set(2);
+    // The flush and every write of its doubt fail.
+    sql.fail_batches.set(6);
     first.await;
     sql.fail_batches.set(0);
     // A second later, not fifteen minutes: the doubt goes with this GET.
@@ -3320,12 +3354,12 @@ async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
     assert_eq!(unsure_alerts(), 1);
 }
 
-/// The flush fails, and so does its first report, and this isolate gets
-/// no more requests. Another one records a hit.
-async fn a_doubt_with_no_later_request(failures: u32) {
+/// The flush fails, and so do the first `failures - 1` writes of its
+/// doubt, and this isolate gets no more requests. Another records a hit.
+async fn a_doubt_with_no_later_request(failures: u32) -> Counted {
     let run = Counted::new().await;
     run.other().await;
-    run.hot.get_ok("counted").await;
+    run.cold_read().await;
     let sql = &run.hot.bridge().catalog.sql;
     let first = run.get().await.expect("a flush is queued");
     sql.fail_batches.set(failures);
@@ -3342,17 +3376,115 @@ async fn a_doubt_with_no_later_request(failures: u32) {
         .hot_counters_add(&hit)
         .await
         .unwrap();
+    // The hour is an hour, however long the report took.
+    let slept: u32 = run.slept.borrow().iter().sum();
+    run.hot.bridge().clock.advance_secs(3600 - slept / 1000);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    run
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_with_no_later_request_holds() {
+    let run = a_doubt_with_no_later_request(1).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [] as [u32; 0]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_report_with_no_later_request_still_holds() {
+    let mut run = a_doubt_with_no_later_request(2).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 0);
+
+    // The next hour has every count again and decides from it alone.
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 1));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_that_loses_its_reply_is_written_again_without_credit() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(1);
+    sql.lose_batch_matching.set(Some(COUNT_MISS));
+    first.await;
+    assert_eq!(sql.lose_batch_matching.get(), None);
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_failures_share_one_bounded_report() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    let sql = &run.hot.bridge().catalog.sql;
+    // Both flushes and the first doubt fail.
+    sql.fail_batches.set(3);
+    let ((), ()) = tokio::join!(first, second);
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 2);
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    clock.advance_secs(1800);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sustained_outage_stops_reporting_and_the_next_request_reports() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(u32::MAX);
+    first.await;
+    // The flush, then its doubt five times over 15 s, and no more.
+    assert_eq!(u32::MAX - sql.fail_batches.get(), 6);
+    assert_eq!(*run.slept.borrow(), [1_000, 2_000, 4_000, 8_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 1);
+    // The hour passes with the catalogue unable to write: nothing decided.
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_err", "hold", 100 * GIB));
+
+    // Back again. The next request on this isolate carries the doubt.
+    sql.fail_batches.set(0);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
     run.hot.bridge().clock.advance_secs(3600);
     assert_eq!(run.stored().await, run.counted(1, 1, 0));
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_failed_flush_with_no_later_request_holds() {
-    a_doubt_with_no_later_request(1).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_failed_report_with_no_later_request_still_holds() {
-    a_doubt_with_no_later_request(2).await;
+async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(6);
+    first.await;
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(3600);
+    // The doubt has not landed: this hour decides from what reached it.
+    assert_eq!(run.decide().await, ("shrink", "shrink", 90 * GIB));
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.other().await;
+    clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
 }

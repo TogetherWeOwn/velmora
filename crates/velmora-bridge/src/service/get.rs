@@ -44,6 +44,9 @@ pub const READ_STAMP_MS: i64 = 3_600_000;
 const SMALL_EXTENT_BYTES: u64 = 1024 * 1024;
 const HIT_FLUSH_MS: i64 = 15 * 60 * 1_000;
 const HIT_FLUSH_BYTES: u64 = 1 << 30;
+/// Waits before each further write of a doubt: 15 s in all, inside the
+/// 30 s the runtime gives background work after its response.
+const DOUBT_RETRY_MS: [u32; 4] = [1_000, 2_000, 4_000, 8_000];
 
 /// What this isolate counted and has not sent. It is sent by the next
 /// request once due, so an isolate that serves nothing more holds it, and
@@ -52,6 +55,9 @@ const HIT_FLUSH_BYTES: u64 = 1 << 30;
 struct HitAccumulator {
     counters: Counters,
     last_flush: Option<UnixMs>,
+    /// A doubt is being written. It lands after any flush that fails
+    /// meanwhile, so it reports that one too.
+    doubting: bool,
 }
 
 impl HitAccumulator {
@@ -70,7 +76,7 @@ impl HitAccumulator {
 }
 
 thread_local! {
-    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { counters: Counters::NONE, last_flush: None }) };
+    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { counters: Counters::NONE, last_flush: None, doubting: false }) };
 }
 
 /// Takes what this isolate counted and has not sent, as a flush would.
@@ -108,29 +114,69 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
     if let Some(counters) = flush {
         let bridge = Rc::clone(bridge);
         // A transport error may have committed. Never retry an add: count
-        // the doubt instead, now or with the next request.
+        // the doubt instead.
         spawner(
             async move {
                 let Err(error) = bridge.catalog.hot_counters_add(&counters).await else {
                     return;
                 };
                 crate::trace::alert(|| format!("hot-counters-unsure {error}"));
-                let doubt = Counters {
-                    unsure: 1,
-                    ..Counters::NONE
-                };
-                if bridge.catalog.hot_counters_add(&doubt).await.is_err() {
-                    HOT_HITS.with(|slot| {
-                        let mut pending = slot.get();
-                        pending.counters.unsure = pending.counters.unsure.saturating_add(1);
-                        slot.set(pending);
-                    });
-                }
+                report_doubt(&bridge).await;
             }
             .boxed_local(),
         );
     }
 }
+fn set_doubting(doubting: bool) -> bool {
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        let was = std::mem::replace(&mut pending.doubting, doubting);
+        slot.set(pending);
+        was
+    })
+}
+
+/// Writes one doubt a bounded number of times, so it lands without
+/// waiting for another request. Doubts are never too many: the controller
+/// only asks whether the count moved. If none lands, the next request
+/// sends it.
+async fn report_doubt<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>)
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    if set_doubting(true) {
+        return;
+    }
+    let doubt = Counters {
+        unsure: 1,
+        ..Counters::NONE
+    };
+    let sleeper = bridge.budget.sleeper();
+    let mut waits = DOUBT_RETRY_MS.into_iter();
+    loop {
+        if bridge.catalog.hot_counters_add(&doubt).await.is_ok() {
+            set_doubting(false);
+            return;
+        }
+        match (sleeper, waits.next()) {
+            (Some(sleep), Some(ms)) => sleep(ms).await,
+            _ => break,
+        }
+    }
+    crate::trace::alert(|| "hot-counters-doubt-unsent".to_string());
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        pending.counters.unsure = pending.counters.unsure.saturating_add(1);
+        pending.doubting = false;
+        slot.set(pending);
+    });
+}
+
 const STAMP_MEMO: usize = 4096;
 
 thread_local! {
