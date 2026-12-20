@@ -372,7 +372,7 @@ mod tests {
         for (miss, expected) in [
             (None, vec![]),
             (Some(uncounted_miss as fn()), vec![(1., 0.)]),
-            (Some(unsure_miss), vec![(0., 1.)]),
+            (Some(unsure_miss), vec![(1., 1.)]),
         ] {
             let mut unfilled = Box::pin(observe(
                 Scope::Front,
