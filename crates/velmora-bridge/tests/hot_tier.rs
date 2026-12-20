@@ -2661,6 +2661,12 @@ enum MissCount {
     Fails,
     FailsFromThird,
     Hangs,
+    /// Each count answers after 450 ms.
+    Slow,
+    SlowFails,
+    /// Fast, after 350 ms, fast, then never. The 150 ms left is not a
+    /// backoff to the sleeper of [`cold_get`].
+    Mixed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2686,7 +2692,11 @@ struct ColdGot {
 struct ColdRun {
     got: ColdGot,
     counted: u64,
+    /// The bytes of the cold reads that the `get.r2.v1` points report as
+    /// not counted. Every extent has the same size.
+    lost: u64,
     read: u64,
+    sql_trips: u32,
     waited_ms: i64,
 }
 
@@ -2695,7 +2705,16 @@ struct ColdRun {
 /// the 12 s a fill may take while a slow PUT is held.
 async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
     use config::{ColdFill, COLD_FILL_REREAD_MS};
-    use velmora_bridge::ingress::ByteBudget;
+    use velmora_bridge::ingress::{ByteBudget, CHARGE_POLL_MS};
+    use velmora_bridge::metrics::{download, Point};
+    thread_local! {
+        static LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    fn lost(point: &Point) {
+        if point.index == "get.r2.v1" {
+            LOST.set(LOST.get() + point.doubles[18] as u64);
+        }
+    }
     let mut hot = hot_with(|cfg| {
         cfg.hot_ctl.mode = mode;
         cfg.max_extent_bytes = LEN as u64 / 4;
@@ -2712,7 +2731,7 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
             let clock = clock.clone();
             let due = clock.now().plus_ms(i64::from(ms));
             Box::pin(async move {
-                if ms < 500 || cold_get_backoff(ms) {
+                if ms == CHARGE_POLL_MS || cold_get_backoff(ms) {
                     return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
                 while clock.now() < due {
@@ -2751,7 +2770,25 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         MissCount::Works => {}
         MissCount::Fails => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0)),
         MissCount::FailsFromThird => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 2)),
-        MissCount::Hangs => cat.sql.hang_exec_matching.set(Some(COUNT_MISS)),
+        MissCount::Hangs | MissCount::Slow | MissCount::SlowFails | MissCount::Mixed => {
+            let after = |ms, fails| SlowAnswer::After { ms, fails };
+            let answers = match misses {
+                MissCount::Slow => vec![after(450, false)],
+                MissCount::SlowFails => vec![after(450, true)],
+                MissCount::Mixed => vec![
+                    after(0, false),
+                    after(350, false),
+                    after(0, false),
+                    SlowAnswer::Never,
+                ],
+                _ => vec![SlowAnswer::Never],
+            };
+            *cat.sql.slow_execs.borrow_mut() = Some(SlowExecs {
+                matching: COUNT_MISS,
+                clock: hot.bridge().clock.clone(),
+                answers,
+            });
+        }
     }
 
     let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
@@ -2760,7 +2797,7 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     }
     let r2_gets = || cache.gets_under("") + safety.gets_under("");
     let r2_puts = || cache.puts.borrow().len() + safety.puts.borrow().len();
-    let before = (r2_gets(), r2_puts());
+    let before = (r2_gets(), r2_puts(), cat.sql.round_trips.get());
     let stamps: Vec<_> = xs.iter().map(|x| hot.num(x, "last_read_at")).collect();
     let (from, to) = ask.range.unwrap_or((0, LEN - 1));
     let range = format!("bytes={from}-{to}");
@@ -2773,6 +2810,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         .rig
         .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
     let mut waited_ms = 0;
+    LOST.set(0);
+    download::set_sink(Some(lost));
     let resp = {
         let hang = async {
             let mut put_ms = 0;
@@ -2790,11 +2829,14 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                 tokio::task::yield_now().await;
             }
         };
+        // The GET sees each step of the clock before the next.
         tokio::select! {
+            biased;
             resp = asked => resp,
             () = hang => unreachable!(),
         }
     };
+    download::set_sink(None);
     if resp.status < 300 {
         assert!(body[from..=to].starts_with(&resp.body), "other bytes");
     }
@@ -2813,15 +2855,18 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
             .map(|(x, before)| hot.num(x, "last_read_at") != before)
             .collect(),
     };
+    let sql_trips = cat.sql.round_trips.get() - before.2;
     let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
     ColdRun {
         counted: misses.into_iter().flatten().sum::<i64>() as u64,
+        lost: LOST.get() * xs[0].cipher_size,
         read: xs
             .iter()
             .zip(&got.stamped)
             .filter_map(|(x, read)| read.then_some(x.cipher_size))
             .sum(),
         got,
+        sql_trips,
         waited_ms,
     }
 }
@@ -2875,14 +2920,30 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
             MissCount::Fails,
             MissCount::FailsFromThird,
             MissCount::Hangs,
+            MissCount::Slow,
+            MissCount::SlowFails,
+            MissCount::Mixed,
         ] {
             let run = local.run_until(cold_get(Shadow, misses, ask)).await;
             assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
-            assert!(run.waited_ms <= 600, "{} ms, {ask:?}", run.waited_ms);
+            assert!(
+                run.waited_ms <= 500,
+                "{} ms, {misses:?} {ask:?}",
+                run.waited_ms
+            );
+            assert_eq!(run.counted + run.lost, run.read, "{misses:?} {ask:?}");
+            let cold_reads = run.got.stamped.iter().filter(|&&read| read).count();
+            assert!(
+                run.sql_trips <= fixed.sql_trips + cold_reads as u32,
+                "one count at most for each cold read: {misses:?} {ask:?}"
+            );
             match misses {
-                MissCount::Works => assert_eq!(run.counted, run.read, "{ask:?}"),
+                MissCount::Works => assert_eq!(run.lost, 0, "{ask:?}"),
                 MissCount::Fails | MissCount::Hangs => assert_eq!(run.counted, 0),
-                MissCount::FailsFromThird => {}
+                MissCount::Slow | MissCount::Mixed if run.read > 0 => {
+                    assert!(run.counted > 0, "a slow count is kept: {misses:?} {ask:?}");
+                }
+                _ => {}
             }
         }
     }

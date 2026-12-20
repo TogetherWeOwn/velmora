@@ -606,7 +606,7 @@ pub struct FailSql {
     pub fail_read_for: RefCell<Option<(&'static str, String)>>,
     pub stall_exec_matching: Cell<Option<&'static str>>,
     pub selected_exec: Tripwire,
-    pub hang_exec_matching: Cell<Option<&'static str>>,
+    pub slow_execs: RefCell<Option<SlowExecs>>,
     pub hanging_execs: Cell<u32>,
     pub stall_query_matching: Cell<Option<(&'static str, u32)>>,
     pub selected_query: Tripwire,
@@ -645,7 +645,36 @@ pub enum PublishFault {
 pub const OVERLOADED: &str =
     "D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.";
 
+/// Statements that contain `matching` wait, counted in
+/// [`FailSql::hanging_execs`], for the next of `answers`. The last one
+/// answers every statement after it.
+pub struct SlowExecs {
+    pub matching: &'static str,
+    pub clock: FixedClock,
+    pub answers: Vec<SlowAnswer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlowAnswer {
+    Never,
+    /// After `ms` of the clock, with an error if `fails`.
+    After {
+        ms: i64,
+        fails: bool,
+    },
+}
+
 impl FailSql {
+    fn slow_answer(&self, sql: &str) -> Option<(SlowAnswer, FixedClock)> {
+        let mut slow = self.slow_execs.borrow_mut();
+        let slow = slow.as_mut().filter(|slow| sql.contains(slow.matching))?;
+        let answer = match slow.answers.as_slice() {
+            [last] => *last,
+            _ => slow.answers.remove(0),
+        };
+        Some((answer, slow.clock.clone()))
+    }
+
     fn refused(&self, sql: &str) -> bool {
         let mut rule = self.fail_matching.borrow_mut();
         match rule.as_mut() {
@@ -768,14 +797,20 @@ impl Sql for FailSql {
         if self.fail_writes.get() || self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
         }
-        if self
-            .hang_exec_matching
-            .get()
-            .is_some_and(|text| sql.contains(text))
-        {
+        if let Some((answer, clock)) = self.slow_answer(sql) {
             self.hanging_execs.set(self.hanging_execs.get() + 1);
-            let _hanging = Reading(&self.hanging_execs);
-            return std::future::pending().await;
+            let hanging = Reading(&self.hanging_execs);
+            let SlowAnswer::After { ms, fails } = answer else {
+                return std::future::pending().await;
+            };
+            let due = clock.now().plus_ms(ms);
+            while clock.now() < due {
+                tokio::task::yield_now().await;
+            }
+            drop(hanging);
+            if fails {
+                return Err(BridgeError::Sql("database down".into()));
+            }
         }
         let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
         if self
@@ -993,7 +1028,7 @@ fn rig_on<N: NntpConnector + 'static>(
         fail_read_for: RefCell::new(None),
         stall_exec_matching: Cell::new(None),
         selected_exec: Tripwire::default(),
-        hang_exec_matching: Cell::new(None),
+        slow_execs: RefCell::new(None),
         hanging_execs: Cell::new(0),
         stall_query_matching: Cell::new(None),
         selected_query: Tripwire::default(),
