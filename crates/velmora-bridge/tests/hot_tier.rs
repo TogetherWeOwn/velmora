@@ -3757,6 +3757,29 @@ async fn older_controller_state_is_read(mode: config::HotCtlMode) {
     if reasons[0] != "hold_err" || reasons[1] == "hold_err" {
         wrong.push(format!("{mode:?} stale unsure snapshot: {reasons:?}"));
     }
+    // Rolled back and forward: an older controller took a sample at the
+    // hour, with unsure misses since, and left the unsure fields of the one
+    // before. The next check takes a new baseline and keeps the target.
+    script("DELETE FROM meta WHERE k LIKE 'hot_ctl_%'");
+    hour().await;
+    let before = hour().await;
+    assert!(renews(&before));
+    let now = hot.bridge().clock.now().0;
+    script(&format!(
+        "UPDATE meta SET v = {now} WHERE k IN ('hot_ctl_at', 'hot_ctl_sample_at')"
+    ));
+    script(
+        "INSERT INTO meta(k, v) VALUES('hotg_unsure', 1000000000) \
+         ON CONFLICT(k) DO UPDATE SET v = meta.v + excluded.v",
+    );
+    hot.bridge().clock.advance_secs(3600);
+    let (forward, after) = (hour().await, hour().await);
+    if (forward.reason, forward.target) != ("hold_err", before.target) || !renews(&after) {
+        wrong.push(format!(
+            "{mode:?} rolled forward: {} to {}, then {}",
+            forward.reason, forward.target, after.reason
+        ));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
