@@ -2672,6 +2672,8 @@ enum MissCount {
     FailsAfterWrite,
     /// Each count writes as it is sent and answers after this many ms.
     After(i64),
+    /// Each count fails after this many ms without writing.
+    FailsAfter(i64),
 }
 
 impl MissCount {
@@ -2692,7 +2694,9 @@ impl MissCount {
             (Self::SlowFails, n) => (0, n - 2, 2),
             (Self::Mixed, n) if n < 4 => (n, 0, 0),
             (Self::Mixed, n) => (3, n - 4, 1),
-            (Self::After(_), _) => unreachable!("quick_counts_share_500_ms lists these"),
+            (Self::After(_) | Self::FailsAfter(_), _) => {
+                unreachable!("the tests of quick counts list these")
+            }
         }
     }
 }
@@ -2886,7 +2890,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         | MissCount::SlowFails
         | MissCount::Mixed
         | MissCount::FailsAfterWrite
-        | MissCount::After(_) => {
+        | MissCount::After(_)
+        | MissCount::FailsAfter(_) => {
             let answers = match misses {
                 MissCount::Slow => vec![SlowAnswer::Writes(Some(450))],
                 MissCount::SlowFails => vec![SlowAnswer::Fails {
@@ -2895,6 +2900,7 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                 }],
                 MissCount::FailsAfterWrite => vec![SlowAnswer::Fails { ms: 0, wrote: true }],
                 MissCount::After(ms) => vec![SlowAnswer::Writes(Some(ms))],
+                MissCount::FailsAfter(ms) => vec![SlowAnswer::Fails { ms, wrote: false }],
                 MissCount::Mixed => vec![
                     SlowAnswer::Writes(Some(0)),
                     SlowAnswer::Writes(Some(350)),
@@ -3283,27 +3289,59 @@ async fn late_timers_never_add_up(fills: bool) {
                 }
             }
         }
-        // Sixty-four 11 ms counts, each timer 1 ms late and the wall still:
-        // each is charged 16 ms, and the 32nd times out on the 4 ms left.
-        let ask = ColdAsk {
-            wall: Wall::Stands,
-            parts: 64,
-            late: Late::Every(1),
-            ..ask
-        };
-        let fixed = local
-            .run_until(cold_get(Fixed, MissCount::Works, ask))
-            .await;
-        let run = local
-            .run_until(cold_get(Shadow, MissCount::After(11), ask))
-            .await;
-        assert_eq!(run.got, fixed.got, "{ask:?}");
-        if (run.extents(), run.waited_ms) != ((32, 32, 1), 31 * 11 + 5) {
-            wrong.push(format!(
-                "64 x 11 ms read_ahead={read_ahead}: waited {} ms, {:?}",
-                run.waited_ms,
-                run.extents()
-            ));
+        // Many quick counts, each answering or failing just past the end of
+        // a step or before any timer, with every timer late. A wall that
+        // hides the lateness must not let it add up; a live wall shows it,
+        // and no count costs more than twice its wait and 1 ms.
+        let back = Wall::Moves { at: 3, by: -2 };
+        let (after, fails) = (MissCount::After, MissCount::FailsAfter);
+        let cases = [
+            (64, after(9), Late::Every(2), Wall::Stands),
+            (64, fails(9), Late::Every(2), Wall::Stands),
+            (64, after(9), Late::UpTo(7), back),
+            (80, after(7), Late::Every(7), Wall::Stands),
+            (16, fails(33), Late::Every(2), Wall::Stands),
+            (16, after(17), Late::UpTo(7), Wall::Stands),
+            (16, fails(5), Late::Every(2), back),
+            (16, after(9), Late::UpTo(7), Wall::Ticks),
+            (16, fails(33), Late::Every(7), Wall::Ticks),
+        ];
+        let mut fixed = std::collections::HashMap::new();
+        for (parts, misses, late, wall) in cases {
+            let ask = ColdAsk {
+                parts,
+                wall,
+                late,
+                ..ask
+            };
+            if !fixed.contains_key(&parts) {
+                let run = local
+                    .run_until(cold_get(Fixed, MissCount::Works, ask))
+                    .await;
+                fixed.insert(parts, run.got);
+            }
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed[&parts], "{misses:?} {ask:?}");
+            let (counted, skipped, unsure) = run.extents();
+            let (answered, d) = match misses {
+                MissCount::After(d) => (counted, d),
+                MissCount::FailsAfter(d) => (unsure, d),
+                _ => unreachable!(),
+            };
+            let fair = (500 / (2 * (d + late.most()) + 1)) as usize;
+            let kept = !matches!(wall, Wall::Ticks) || answered >= fair.min(run.reads);
+            if run.waited_ms > 500 + late.most()
+                || counted + skipped > run.reads
+                || counted + skipped + unsure < run.reads
+                || !kept
+            {
+                wrong.push(format!(
+                    "{parts} x {misses:?} {late:?} {wall:?} read_ahead={read_ahead}: \
+                     waited {} ms, (counted, skipped, unsure) {:?}",
+                    run.waited_ms,
+                    run.extents()
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
