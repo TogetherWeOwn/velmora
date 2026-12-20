@@ -72,11 +72,12 @@ const HOT_REPORT_KEYS: [&str; 11] = [
     "hot_ctl_reads",
     "hot_ctl_saving",
 ];
-const HOT_STATE_KEYS: [&str; 4] = [
+const HOT_STATE_KEYS: [&str; 5] = [
     "hot_ctl_grow_at",
     "hot_ctl_shrink_at",
     "hot_ctl_sample_at",
     "hot_ctl_has_rates",
+    "hot_ctl_unsure_at",
 ];
 const HOT_SNAPSHOT_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_snap_hit",
@@ -231,6 +232,7 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
         ),
     ];
     if let Some(sample) = decision.next.sample {
+        rows.push(("hot_ctl_unsure_at", sample.observed_at.0));
         rows.extend(
             HOT_SNAPSHOT_KEYS
                 .into_iter()
@@ -1254,7 +1256,12 @@ where
             last_shrink_at: last_step("hot_ctl_shrink_at"),
             sample: None,
         };
-        let sample_at = hot_time(&rows, "hot_ctl_sample_at");
+        // A controller from before the unsure counter rewrote the sample and
+        // left the unsure fields of an earlier one: take a new baseline.
+        let sample_at = hot_time(&rows, "hot_ctl_sample_at").filter(|at| {
+            rows.get("hot_ctl_unsure_at")
+                .is_none_or(|&unsure| unsure == at.0)
+        });
         if let Some(observed_at) = sample_at {
             state.sample = hot_sample(&rows, observed_at);
         }
