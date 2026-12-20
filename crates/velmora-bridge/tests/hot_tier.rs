@@ -2714,6 +2714,9 @@ struct ColdAsk {
     /// Takes the controller's baseline at a 100 GiB cap before the GET.
     baseline: bool,
     late: Late,
+    /// Time moves 1 ms each real ms, so a body read ahead can come while a
+    /// count waits; unfilled, the first extent alone was read again lately.
+    overlap: bool,
 }
 
 /// How late the timers of the counts fire.
@@ -2917,6 +2920,14 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         }
     }
 
+    if ask.overlap && !ask.fills {
+        let now = hot.bridge().clock.now().0 - 1_000;
+        let sql = format!(
+            "UPDATE extents SET last_read_at = {now} WHERE id = '{}'",
+            xs[0].id
+        );
+        cat.sql.inner.fixture_script(&sql).unwrap();
+    }
     let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
     if ask.slow_put {
         *cache.hold_put_prefix.borrow_mut() = Some(xs[0].id.cache_key());
@@ -2961,7 +2972,11 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                         Wall::Stands => {}
                     }
                 }
-                tokio::task::yield_now().await;
+                if ask.overlap {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
             }
         };
         // The GET sees each step of the clock before the next.
@@ -3025,6 +3040,7 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
         parts: 4,
         baseline: false,
         late: Late::NONE,
+        overlap: false,
     };
     let within = |from, to| ColdAsk {
         range: Some((from, to)),
@@ -3123,6 +3139,7 @@ async fn cold_counts_ignore_a_wall_clock_that_drifts(fills: bool) {
             parts: 4,
             baseline: false,
             late: Late::NONE,
+            overlap: false,
         };
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
@@ -3192,6 +3209,7 @@ async fn quick_counts_share_500_ms(fills: bool) {
             parts: 16,
             baseline: false,
             late: Late::NONE,
+            overlap: false,
         };
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
@@ -3255,6 +3273,7 @@ async fn late_timers_never_add_up(fills: bool) {
             parts: 4,
             baseline: false,
             late: Late::NONE,
+            overlap: false,
         };
         let fixed = local
             .run_until(cold_get(Fixed, MissCount::Works, ask))
@@ -3347,6 +3366,44 @@ async fn late_timers_never_add_up(fills: bool) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A count that comes while another of the same body waits takes its
+/// turn and is counted from what that one leaves, after a fill's count on
+/// read-ahead, whether the next extent fills too or is read without.
+async fn overlapping_counts_take_turns(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let ask = ColdAsk {
+        fills,
+        read_ahead: true,
+        range: None,
+        lost_extent: None,
+        slow_put: false,
+        wall: Wall::Ticks,
+        parts: 2,
+        baseline: false,
+        late: Late::NONE,
+        overlap: true,
+    };
+    let fixed = local
+        .run_until(cold_get(Fixed, MissCount::Works, ask))
+        .await;
+    let run = local
+        .run_until(cold_get(Shadow, MissCount::After(200), ask))
+        .await;
+    assert_eq!(run.got, fixed.got);
+    assert_eq!((run.extents(), run.waited_ms), ((2, 0, 0), 2 * 200));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_counts_take_turns_after_a_fill_that_fills_next() {
+    overlapping_counts_take_turns(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_counts_take_turns_after_a_fill_that_reads_next_without() {
+    overlapping_counts_take_turns(false).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn late_timers_never_add_up_on_a_filled_cold_get() {
     late_timers_never_add_up(true).await;
@@ -3377,6 +3434,7 @@ async fn unsure_counts_reach_the_controller(
         parts: 4,
         baseline: true,
         late: Late::NONE,
+        overlap: false,
     };
     let local = tokio::task::LocalSet::new();
     let run = local.run_until(cold_get(mode, misses, ask)).await;
