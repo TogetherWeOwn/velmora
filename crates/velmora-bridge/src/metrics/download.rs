@@ -235,7 +235,7 @@ impl Drop for ReadActivity {
                         safety.read_errors,
                         *stalls,
                         *provider_retries,
-                        *uncounted_misses,
+                        *uncounted_misses + *unsure_misses,
                         *unsure_misses,
                     ])
                     .map(|n| n as f64)

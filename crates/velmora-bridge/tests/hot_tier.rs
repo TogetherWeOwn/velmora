@@ -2776,8 +2776,8 @@ struct ColdRun {
     /// Bytes in the miss buckets that the ghost writes fill.
     counted: u64,
     /// The bytes of the cold reads that the `get.r2.v1` points report as
-    /// skipped (double 19) and unsure (double 20). Every extent has the
-    /// same size.
+    /// skipped (double 19 less double 20) and unsure (double 20). Every
+    /// extent has the same size.
     lost: u64,
     unsure: u64,
     reads: usize,
@@ -2812,7 +2812,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         if point.index == "get.r2.v1" {
             let (skipped, unsure) = LOST.get();
             let double = |i| point.doubles.get(i).map_or(0, |&n| n as u64);
-            LOST.set((skipped + double(18), unsure + double(19)));
+            let (uncounted, unsure_now) = (double(18), double(19));
+            LOST.set((skipped + uncounted - unsure_now, unsure + unsure_now));
         }
     }
     let mut hot = hot_with(|cfg| {
