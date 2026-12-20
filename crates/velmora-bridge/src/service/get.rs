@@ -252,11 +252,11 @@ impl CountWait {
     }
 
     /// A wall clock that hid time a timer proved cannot charge the next
-    /// count, so the body counts no more.
-    fn check(&mut self, now: UnixMs) {
+    /// count, so the body counts no more. The wall is read once it fired.
+    fn check(&mut self, now: impl Fn() -> UnixMs) {
         if let Some((began, timer)) = &mut self.probe {
             if timer.now_or_never().is_some() {
-                if now.0 - began.0 < 1 {
+                if now().0 - began.0 < 1 {
                     self.left = 0;
                 }
                 self.probe = None;
@@ -328,7 +328,7 @@ async fn count_miss<C, B, N, J, K, T>(
     T: Clock,
 {
     let mut turn = counts.lock().await;
-    turn.check(bridge.clock.now());
+    turn.check(|| bridge.clock.now());
     let wait = core::mem::take(&mut turn.left);
     let sent = wait > 0;
     if sent {
@@ -343,7 +343,7 @@ async fn count_miss<C, B, N, J, K, T>(
         if turn.probe.is_none() {
             turn.probe = probe.map(|timer| (began, timer));
         }
-        turn.check(bridge.clock.now());
+        turn.check(|| bridge.clock.now());
         drop(turn);
         if let Some(Ok(())) = counted {
             return;
