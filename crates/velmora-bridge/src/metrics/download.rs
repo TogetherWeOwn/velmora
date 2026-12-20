@@ -58,6 +58,7 @@ struct Counts {
     safety: TierCounts,
     stalls: u64,
     provider_retries: u64,
+    uncounted_misses: u64,
 }
 
 pub(crate) struct ReadActivity {
@@ -166,6 +167,14 @@ pub(crate) fn provider_retry() {
     });
 }
 
+pub(crate) fn uncounted_miss() {
+    CURRENT.with_borrow(|slot| {
+        if let Some(activity) = slot {
+            activity.counts.borrow_mut().uncounted_misses += 1;
+        }
+    });
+}
+
 impl Drop for ReadActivity {
     fn drop(&mut self) {
         let Counts {
@@ -173,6 +182,7 @@ impl Drop for ReadActivity {
             safety,
             stalls,
             provider_retries,
+            uncounted_misses,
         } = self.counts.get_mut();
         let attempts = [
             cache.gets,
@@ -194,7 +204,7 @@ impl Drop for ReadActivity {
                     .collect(),
             )
         } else {
-            if attempts.iter().all(|&count| count == 0) {
+            if attempts.iter().all(|&count| count == 0) && *uncounted_misses == 0 {
                 return;
             }
             (
@@ -212,6 +222,7 @@ impl Drop for ReadActivity {
                         safety.read_errors,
                         *stalls,
                         *provider_retries,
+                        *uncounted_misses,
                     ])
                     .map(|n| n as f64)
                     .collect(),
@@ -343,6 +354,22 @@ mod tests {
         assert_eq!(points[0].blobs, ["get.r2.v1", "front"]);
         assert_eq!(points[0].doubles[0], 1.);
         assert_eq!(points[0].doubles[6], 0.);
+
+        for (uncounted, expected) in [(false, vec![]), (true, vec![1.])] {
+            let mut unfilled = Box::pin(observe(
+                Scope::Front,
+                Box::pin(async move {
+                    if uncounted {
+                        uncounted_miss();
+                    }
+                }),
+            ));
+            assert!(unfilled.as_mut().poll(&mut cx).is_ready());
+            drop(unfilled);
+            let points = POINTS.with_borrow_mut(std::mem::take);
+            let lost: Vec<_> = points.iter().map(|point| point.doubles[18]).collect();
+            assert_eq!(lost, expected, "a read without R2 calls");
+        }
         set_sink(None);
     }
 }

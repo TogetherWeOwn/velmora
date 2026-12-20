@@ -68,13 +68,21 @@ pub(super) async fn ghost<S: Sql>(c: &SqlCatalog<S>, extent: &ExtentId, now: Uni
     Ok(())
 }
 
-pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, hit_bytes: u64) -> Result<()> {
-    if hit_bytes != 0 {
-        let bytes =
-            i64::try_from(hit_bytes).map_err(|_| BridgeError::Invalid("hot hit counter"))?;
-        c.sql
-            .exec(COUNTER_ADD, &[text(HIT_KEY), SqlValue::Int(bytes)])
-            .await?;
+pub(super) async fn add<S: Sql>(
+    c: &SqlCatalog<S>,
+    hit_bytes: u64,
+    uncounted_miss_bytes: u64,
+) -> Result<()> {
+    let first_read = MISS_KEYS[crate::hotctl::FIRST];
+    let mut stmts = Vec::new();
+    for (key, bytes) in [(HIT_KEY, hit_bytes), (first_read, uncounted_miss_bytes)] {
+        if bytes != 0 {
+            let bytes = i64::try_from(bytes).map_err(|_| BridgeError::Invalid("hot counter"))?;
+            stmts.push((COUNTER_ADD, vec![text(key), SqlValue::Int(bytes)]));
+        }
+    }
+    if !stmts.is_empty() {
+        c.sql.batch(stmts).await?;
     }
     Ok(())
 }

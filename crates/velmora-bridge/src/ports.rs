@@ -2184,7 +2184,10 @@ pub trait Catalog {
     async fn evictable_bytes(&self) -> Result<u64>;
     async fn hot_shape(&self) -> Result<crate::types::HotShape>;
     async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
-    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()>;
+    /// Adds R2 hits, and cold reads that [`Catalog::hot_ghost`] did not
+    /// count. The age of those is unknown, so they count as first reads:
+    /// these lower the hit ratio and never grow the cache.
+    async fn hot_counters_add(&self, hit_bytes: u64, uncounted_miss_bytes: u64) -> Result<()>;
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>>;
     async fn hot_ctl_store(
         &self,

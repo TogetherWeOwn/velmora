@@ -1122,7 +1122,7 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     hot.check_due();
     let bridge = hot.bridge();
     let cat = &bridge.catalog;
-    cat.hot_counters_add(96 * GIB).await.unwrap();
+    cat.hot_counters_add(96 * GIB, 0).await.unwrap();
     cat.sql
         .inner
         .fixture_exec(

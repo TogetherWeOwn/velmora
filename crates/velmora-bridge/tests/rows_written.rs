@@ -355,9 +355,9 @@ fn hot_signal_statements_meter_one_row_per_miss_or_hit_flush() {
             vec![Some(1)]
         );
         catalog.sql.reset_writes();
-        catalog.hot_counters_add(0).await.unwrap();
+        catalog.hot_counters_add(0, 0).await.unwrap();
         assert_eq!(catalog.sql.writes().billed(), 0);
-        catalog.hot_counters_add(10).await.unwrap();
+        catalog.hot_counters_add(10, 0).await.unwrap();
         assert_eq!(catalog.sql.writes().billed(), 1);
         assert_eq!(
             catalog.hot_ctl_load(&[HIT_KEY]).await.unwrap(),
