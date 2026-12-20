@@ -223,18 +223,19 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
     }
 }
 
-/// How long a cold read waits for its miss to be counted. The count goes
-/// before the read's own stamp, which would hide the age of the reuse.
+/// How long the cold reads of one body wait for their misses to be
+/// counted, in all. The count goes before the read's own stamp, which
+/// would hide the age of the reuse.
 const COUNT_WAIT_MS: u32 = 500;
 
-/// Counts a cold read for the hot-tier controller. The read is served
-/// whatever becomes of the count. After one timeout (`stalled`) the rest
-/// of the body does not wait again. A miss that was not counted goes out
-/// with the next hits, so that the hit ratio does not rise by its loss.
+/// Counts a cold read for the hot-tier controller, which is served anyway.
+/// It may wait all the body has `left` (ms) and gives back the rest, so
+/// overlapping counts never wait longer together. An uncounted miss goes
+/// out with the next hits, so the hit ratio does not rise by its loss.
 async fn count_miss<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentRow,
-    stalled: &Cell<bool>,
+    left: &Cell<u32>,
 ) where
     C: Catalog,
     B: BlobStore,
@@ -243,16 +244,18 @@ async fn count_miss<C, B, N, J, K, T>(
     K: Kek,
     T: Clock,
 {
-    if !stalled.get() {
-        let count = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
+    let wait = left.take();
+    if wait > 0 {
+        let began = bridge.clock.now();
+        let count = bridge.catalog.hot_ghost(&extent.id, began);
         let counted = match bridge.budget.sleeper() {
-            Some(sleep) => bounded(Some(sleep), COUNT_WAIT_MS, count).await,
+            Some(sleep) => bounded(Some(sleep), wait, count).await,
             None => count.now_or_never(),
         };
-        match counted {
-            Some(Ok(())) => return,
-            Some(Err(_)) => {}
-            None => stalled.set(true),
+        let waited = bridge.clock.now().0.saturating_sub(began.0);
+        left.set(u32::try_from(i64::from(wait) - waited).unwrap_or(0));
+        if let Some(Ok(())) = counted {
+            return;
         }
     }
     download::uncounted_miss();
@@ -1690,7 +1693,8 @@ where
     room: Rc<ByteBudget>,
     mid: bool,
     measure: bool,
-    count_stalled: Rc<Cell<bool>>,
+    /// What is left of [`COUNT_WAIT_MS`] for this body.
+    count_wait: Rc<Cell<u32>>,
     no_cold_fill: bool,
     fill_always: bool,
     /// How far the fills of this body wrote, by extent. Kept by the fill
@@ -1742,7 +1746,7 @@ where
             room: Rc::new(bridge.budget.for_request()),
             mid: false,
             measure: false,
-            count_stalled: Rc::default(),
+            count_wait: Rc::new(Cell::new(COUNT_WAIT_MS)),
             no_cold_fill: false,
             fill_always: false,
             tier: None,
@@ -2041,8 +2045,8 @@ where
             retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
         };
         if self.measure {
-            let stalled = Rc::clone(&self.count_stalled);
-            self.wait(count_miss(bridge, extent, &stalled)).await;
+            let left = Rc::clone(&self.count_wait);
+            self.wait(count_miss(bridge, extent, &left)).await;
         }
         let stamp = bounded(
             bridge.budget.sleeper(),
@@ -2233,7 +2237,7 @@ where
                         .try_charge((cipher.len() as u64).saturating_mul(2))
                         .ok_or(ReadFail::ColdBusy(Stage::Budget))?;
                     let spent = Rc::clone(&self.spent);
-                    let count = self.measure.then(|| Rc::clone(&self.count_stalled));
+                    let count = self.measure.then(|| Rc::clone(&self.count_wait));
                     let wrote = Rc::clone(
                         self.writes
                             .borrow_mut()
@@ -2281,8 +2285,8 @@ where
                     };
                     let fill = async move {
                         // Before the deadline of the fill begins.
-                        if let Some(stalled) = count {
-                            count_miss(bridge, extent, &stalled).await;
+                        if let Some(left) = count {
+                            count_miss(bridge, extent, &left).await;
                         }
                         // A write with a lost result may still land. Do not
                         // repeat it automatically, or serve from its input.
