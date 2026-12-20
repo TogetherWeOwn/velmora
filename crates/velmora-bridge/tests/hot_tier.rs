@@ -2674,6 +2674,9 @@ enum MissCount {
     After(i64),
     /// Each count fails after this many ms without writing.
     FailsAfter(i64),
+    /// The first count writes and answers after this many ms; the rest
+    /// never answer.
+    OnceThenHangs(i64),
 }
 
 impl MissCount {
@@ -2694,7 +2697,7 @@ impl MissCount {
             (Self::SlowFails, n) => (0, n - 2, 2),
             (Self::Mixed, n) if n < 4 => (n, 0, 0),
             (Self::Mixed, n) => (3, n - 4, 1),
-            (Self::After(_) | Self::FailsAfter(_), _) => {
+            (Self::After(_) | Self::FailsAfter(_) | Self::OnceThenHangs(_), _) => {
                 unreachable!("the tests of quick counts list these")
             }
         }
@@ -2756,6 +2759,8 @@ enum Wall {
     Ticks,
     /// Keeps step, and moves by `by` ms once counts have waited `at` ms.
     Moves { at: i64, by: i64 },
+    /// As `Moves`, again in every `every` ms the counts wait.
+    Repeats { at: i64, by: i64, every: i64 },
     /// Stands still.
     Stands,
 }
@@ -2906,7 +2911,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         | MissCount::Mixed
         | MissCount::FailsAfterWrite
         | MissCount::After(_)
-        | MissCount::FailsAfter(_) => {
+        | MissCount::FailsAfter(_)
+        | MissCount::OnceThenHangs(_) => {
             let answers = match misses {
                 MissCount::Slow => vec![SlowAnswer::Writes(Some(450))],
                 MissCount::SlowFails => vec![SlowAnswer::Fails {
@@ -2916,6 +2922,9 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                 MissCount::FailsAfterWrite => vec![SlowAnswer::Fails { ms: 0, wrote: true }],
                 MissCount::After(ms) => vec![SlowAnswer::Writes(Some(ms))],
                 MissCount::FailsAfter(ms) => vec![SlowAnswer::Fails { ms, wrote: false }],
+                MissCount::OnceThenHangs(ms) => {
+                    vec![SlowAnswer::Writes(Some(ms)), SlowAnswer::Never]
+                }
                 MissCount::Mixed => vec![
                     SlowAnswer::Writes(Some(0)),
                     SlowAnswer::Writes(Some(350)),
@@ -2980,6 +2989,10 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
                         Wall::Ticks => wall.advance_ms(1),
                         Wall::Moves { at, by } => {
                             wall.advance_ms(if at == waited_ms { 1 + by } else { 1 });
+                        }
+                        Wall::Repeats { at, by, every } => {
+                            let due = (waited_ms - 1) % every + 1 == at;
+                            wall.advance_ms(if due { 1 + by } else { 1 });
                         }
                         Wall::Stands => {}
                     }
@@ -3389,14 +3402,7 @@ async fn late_timers_never_add_up(fills: bool) {
             };
             let fair = (500 / (2 * (d + late.most()) + 1)) as usize;
             let kept = !matches!(wall, Wall::Ticks) || answered >= fair.min(run.reads);
-            // A wall that steps back by b during a reply looks like a reply
-            // b ms sooner: no rule that keeps quick counts can charge the
-            // min(b, lateness) it hides, once.
-            let hidden = match wall {
-                Wall::Moves { by, .. } if by < 0 => late.most(),
-                _ => 0,
-            };
-            if run.waited_ms > 500 + late.most() + hidden
+            if run.waited_ms > 500 + late.most()
                 || counted + skipped > run.reads
                 || counted + skipped + unsure < run.reads
                 || !kept
@@ -3411,6 +3417,97 @@ async fn late_timers_never_add_up(fills: bool) {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Eight counts that answer, fail or stall while the wall steps back or
+/// ahead again and again, or stands, with every timer late: the body
+/// waits at most 500 ms and one timer's lateness, and serves the bytes.
+async fn wall_steps_never_add_up(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut wrong = Vec::new();
+    let walls = [
+        Wall::Repeats {
+            at: 60,
+            by: -10,
+            every: 70,
+        },
+        Wall::Repeats {
+            at: 5,
+            by: -3,
+            every: 9,
+        },
+        Wall::Repeats {
+            at: 30,
+            by: -20,
+            every: 40,
+        },
+        Wall::Repeats {
+            at: 50,
+            by: 40,
+            every: 100,
+        },
+        Wall::Moves { at: 60, by: -10 },
+        Wall::Stands,
+        Wall::Ticks,
+    ];
+    let (after, fails) = (MissCount::After, MissCount::FailsAfter);
+    let scripts = [
+        after(9),
+        after(70),
+        fails(70),
+        after(130),
+        MissCount::OnceThenHangs(70),
+    ];
+    for read_ahead in [false, true] {
+        let ask = ColdAsk {
+            fills,
+            read_ahead,
+            range: None,
+            lost_extent: None,
+            slow_put: false,
+            wall: Wall::Ticks,
+            parts: 8,
+            baseline: false,
+            late: Late::NONE,
+            overlap: false,
+        };
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        for (misses, late, wall) in scripts.into_iter().flat_map(|misses| {
+            [Late::Every(7), Late::UpTo(7)]
+                .into_iter()
+                .flat_map(move |late| walls.map(move |wall| (misses, late, wall)))
+        }) {
+            let ask = ColdAsk { wall, late, ..ask };
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+            let (counted, skipped, unsure) = run.extents();
+            if run.waited_ms > 500 + late.most()
+                || counted + skipped > run.reads
+                || counted + skipped + unsure < run.reads
+            {
+                wrong.push(format!(
+                    "{misses:?} {late:?} {wall:?} read_ahead={read_ahead}: waited {} ms, \
+                     (counted, skipped, unsure) {:?}",
+                    run.waited_ms,
+                    run.extents()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_a_filled_cold_get() {
+    wall_steps_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_an_unfilled_cold_get() {
+    wall_steps_never_add_up(false).await;
 }
 
 /// A count that comes while another of the same body waits takes its
