@@ -3565,3 +3565,35 @@ async fn a_report_stalled_in_its_write_is_sent_by_the_next_request() {
 async fn a_flush_dropped_in_its_write_is_reported_by_the_next_request() {
     a_cancelled_flush_then(Cancel::CountsWrite, Flush::Lands).await;
 }
+
+/// A counts write is suspended, never dropped, while the isolate serves
+/// on. The next due flush carries its doubt; when it lands an hour late,
+/// it is credited once and the hour it lands in is skipped too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(sql.stall_batch_key.get(), None);
+    sql.selected_batch.release();
+    let clock = &run.hot.bridge().clock;
+    for _ in 0..2 {
+        clock.advance_secs(1800);
+        let next = run.get().await.expect("a flush is queued");
+        run.run(next, Flush::Lands).await;
+    }
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+
+    run.other().await;
+    first.await;
+    clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(2, 2, 1));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(alerts("hot-counters-late"), 1);
+}
