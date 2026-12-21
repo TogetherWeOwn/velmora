@@ -598,6 +598,11 @@ fn segmented_format2_detects_every_segment_fault_and_wrong_outranks_damaged() {
             reasons.get(reason).is_some(),
             "fault={fault} missing reason {reason} in {reasons}"
         );
+        assert_eq!(
+            report["inventory"]["records_with_wrapped_keys"]["actual"]["count"],
+            json!(0),
+            "unreadable segmented record must not count as key_covered"
+        );
     }
 
     // Sealed segment with record=null is refused fail-closed.

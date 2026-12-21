@@ -2306,7 +2306,7 @@ fn summarize_generation<'a>(
         content_json: raw.gen.content_json,
         user_meta_json: raw.gen.user_meta_json,
         checksum_json: raw.gen.checksum_json,
-        key_covered: covered,
+        key_covered: unreadable.is_empty() && covered,
         unreadable,
     }
 }
