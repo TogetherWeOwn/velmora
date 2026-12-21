@@ -1162,6 +1162,63 @@ class Catalogue(unittest.TestCase):
         missing.chmod(0o600)
         self.assertEqual(self.run_tool(env=missing, refused=True), (1, None))
 
+    def test_native_and_python_agree_on_clean_identity_segment_and_refusal(self):
+        native = next(
+            (
+                c for c in (
+                    os.environ.get("VELMORA_INVENTORY_BIN"),
+                    str(OPS / "velmora-inventory"),
+                    str((OPS / "../../../target/release/velmora-inventory").resolve()),
+                )
+                if c and os.path.isfile(c) and os.access(c, os.X_OK)
+            ),
+            None,
+        )
+        if not native:
+            self.skipTest("native velmora-inventory binary not built")
+
+        def run_both(lines, records):
+            ledger, listing = self.tmp / "parity_ledger.jsonl", self.tmp / "parity_records.jsonl"
+            ledger.write_text("\n".join(lines) + "\n")
+            listing.write_text("\n".join(records) + "\n")
+            cmd = [
+                sys.executable, str(TOOL),
+                "--pg-env", str(self.tmp / "kofra_ro.env"),
+                "--ledger", str(ledger), "--records", str(listing),
+            ]
+            py_env = dict(os.environ, VELMORA_INVENTORY_ENGINE="python")
+            nat_env = dict(os.environ, VELMORA_INVENTORY_ENGINE="native", VELMORA_INVENTORY_BIN=native)
+            py = subprocess.run(cmd, env=py_env, capture_output=True, text=True)
+            nat = subprocess.run(cmd, env=nat_env, capture_output=True, text=True)
+            self.assertEqual(nat.returncode, py.returncode, f"py={py.stderr!r} nat={nat.stderr!r}")
+            self.assertEqual(nat.stdout, py.stdout)
+            return nat.returncode, json.loads(nat.stdout) if nat.stdout else None
+
+        # Clean kit.
+        code, report = run_both(self.world.ledger_lines(), self.world.record_lines())
+        self.assertEqual((code, report["result"]), (0, "confirmed"))
+
+        # Equal totals with wrong identity: swap two equal-sized live versions in ledger.
+        ledger_rows = [json.loads(line) for line in self.world.ledger_lines()]
+        ten_byte = [
+            i for i, r in enumerate(ledger_rows)
+            if r.get("kind") == "version" and r["attrs"]["state"] == "live"
+            and r["attrs"]["current"] and r["attrs"]["size"] == 10
+        ]
+        self.assertGreaterEqual(len(ten_byte), 2)
+        a, b = ten_byte[0], ten_byte[1]
+        ledger_rows[a]["id"][2], ledger_rows[b]["id"][2] = ledger_rows[b]["id"][2], ledger_rows[a]["id"][2]
+        code, report = run_both([json.dumps(r) for r in ledger_rows], self.world.record_lines())
+        self.assertEqual((code, report["result"]), (3, "wrong"))
+        self.assertEqual(
+            report["inventory"]["current_versions"]["expected"],
+            report["inventory"]["current_versions"]["actual"],
+        )
+
+        # Truncated ledger is refused identically with empty stdout.
+        code, report = run_both(self.world.ledger_lines()[:-1], self.world.record_lines())
+        self.assertEqual((code, report), (1, None))
+
     def test_without_complete_recovery_evidence_nothing_is_compared(self):
         """No listing, a cut listing, an old one or a head it cannot verify: unknown, never a match."""
         records = self.world.record_lines()

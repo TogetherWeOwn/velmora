@@ -72,6 +72,31 @@ object repeats a field. Every cutoff_ms is the operator's clock when that
 input was cut: the ledger first, then the snapshot, then the listings.
 """
 
+import os
+import sys
+
+
+def _maybe_exec_native():
+    if os.environ.get("VELMORA_INVENTORY_ENGINE") == "python":
+        return
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = []
+    explicit = os.environ.get("VELMORA_INVENTORY_BIN")
+    if explicit:
+        candidates.append(explicit)
+    candidates.append(os.path.join(here, "velmora-inventory"))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "..", "..", "target", "release", "velmora-inventory")))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            candidates.append(os.path.join(d, "velmora-inventory"))
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            os.execv(path, [sys.argv[0], *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    _maybe_exec_native()
+
 import argparse
 import base64
 from collections import Counter, defaultdict
