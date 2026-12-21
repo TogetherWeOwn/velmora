@@ -1770,6 +1770,9 @@ impl Catalog for MemCatalog {
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         unused()
     }
+    async fn upload_parts(&self, _: &velmora_bridge::UploadId) -> Result<Vec<UploadPartRow>> {
+        unused()
+    }
     async fn upload_status(&self, _: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
         unused()
     }

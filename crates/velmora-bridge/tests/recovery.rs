@@ -2291,7 +2291,7 @@ async fn a_complete_that_applied_without_an_answer_keeps_its_record() {
         .set(Some(PublishFault::Applied));
     complete(&rig, &signer, "big", &id, &etags)
         .await
-        .expect(500);
+        .expect(200);
     assert_eq!(records(&rig).len(), before + 1);
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
     tick(&rig);
@@ -4371,4 +4371,71 @@ async fn plan_keys_are_named_in_the_layout_asked_for() {
     ] {
         assert_eq!(other_plan_key(none), None, "{none}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unconditional_refused_complete_fails_closed_when_record_delete_fails() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = create_upload(&rig, &signer, "big").await;
+    let etag = upload_part(&rig, &signer, "big", &id, 1, b"part one").await;
+    tick(&rig);
+
+    let bridge = rig.bridge.clone();
+    let upload = id.clone();
+    let hook = move |key: &str| {
+        bridge
+            .catalog
+            .sql
+            .inner
+            .fixture_script(&format!(
+                "UPDATE uploads SET state = 'aborted', revision = revision + 1 WHERE id = '{upload}'"
+            ))
+            .unwrap();
+        *bridge.safety.fail_delete.borrow_mut() = Some(key.to_owned());
+    };
+    rig.bridge.safety.before_put.replace(Some(Box::new(hook)));
+    complete(&rig, &signer, "big", &id, std::slice::from_ref(&etag))
+        .await
+        .expect_error(500, "InternalError");
+    *rig.bridge.safety.fail_delete.borrow_mut() = None;
+    assert_eq!(records(&rig).len(), 1);
+    get(&rig, &signer, "big").await.expect(404);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_complete_settles_after_final_attempt_when_aborted_concurrently() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let (id, etags, _) = two_parts(&rig, &signer, "big").await;
+    tick(&rig);
+
+    fn arm<N: 'static + velmora_bridge::NntpConnector>(
+        bridge: std::rc::Rc<TestBridge<N>>,
+        upload: String,
+        step: u8,
+    ) {
+        let next = std::rc::Rc::clone(&bridge);
+        bridge
+            .safety
+            .before_put
+            .replace(Some(Box::new(move |_: &str| {
+                let sql = if step < 3 {
+                    format!("UPDATE uploads SET revision = revision + 1 WHERE id = '{upload}'")
+                } else {
+                    format!(
+                        "UPDATE uploads SET state = 'aborted', revision = revision + 1 WHERE id = '{upload}'"
+                    )
+                };
+                next.catalog.sql.inner.fixture_script(&sql).unwrap();
+                if step < 3 {
+                    arm(next, upload, step + 1);
+                }
+            })));
+    }
+    arm(rig.bridge.clone(), id.clone(), 1);
+    complete(&rig, &signer, "big", &id, &etags)
+        .await
+        .expect_error(404, "NoSuchUpload");
+    assert!(records(&rig).is_empty());
 }

@@ -98,6 +98,8 @@ struct Probe {
     simulate_large_once: Cell<bool>,
     recorded: RefCell<Option<Vec<Recorded>>>,
     overload: Cell<Option<(&'static str, Option<&'static str>)>>,
+    lose_complete_ack: Cell<bool>,
+    fail_complete_after_gate: Cell<bool>,
 }
 
 impl Probe {
@@ -164,6 +166,9 @@ impl Sql for Probe {
             })
             .ok()
             .flatten();
+        let is_complete = stmts
+            .iter()
+            .any(|(sql, _)| RaceWrite::Complete.matches(sql));
         if let Some(BatchPause {
             arrived,
             release,
@@ -172,11 +177,18 @@ impl Sql for Probe {
         {
             arrived.send(()).expect("race controller watches arrivals");
             release.await.expect("race controller releases the batch");
-            let result = self.db.batch(stmts).await;
+            let result = if is_complete && self.fail_complete_after_gate.take() {
+                Err(BridgeError::Sql("connection lost".into()))
+            } else {
+                self.db.batch(stmts).await
+            };
             finished
                 .send(())
                 .expect("race controller watches database results");
             result
+        } else if is_complete && self.lose_complete_ack.take() {
+            self.db.batch(stmts).await?;
+            Err(BridgeError::Sql("connection lost".into()))
         } else {
             self.db.batch(stmts).await
         }
@@ -482,6 +494,8 @@ impl Rig {
             simulate_large_once: Cell::new(false),
             recorded: RefCell::new(None),
             overload: Cell::new(None),
+            lose_complete_ack: Cell::new(false),
+            fail_complete_after_gate: Cell::new(false),
         });
         let mut buckets = Vec::new();
         for (name, seed) in [("alpha", 0xa1u8), ("beta", 0xb2)] {
@@ -2568,4 +2582,139 @@ async fn a_deferred_complete_refuses_a_versioned_receipt() {
     assert_eq!(retry.outcome(), "200");
     assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
     assert_eq!(retry.body, won.body);
+}
+
+#[tokio::test]
+async fn complete_retry_reads_upload_row_without_scanning_parts() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let body1 = vec![b'a'; 5 * MIB];
+    let etag1 = rig.part("alpha", KEY, &id, 1, &body1).await;
+    let etag2 = rig.part("alpha", KEY, &id, 2, b"part two").await;
+    let parts = [(1, etag1.as_str()), (2, etag2.as_str())];
+    let first = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &parts, &[]))
+        .await;
+    assert_eq!(first.outcome(), "200", "{}", first.body);
+
+    rig.bridge.catalog.sql.recorded.replace(Some(Vec::new()));
+    let retry = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &parts, &[]))
+        .await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    assert_eq!(retry.body, first.body);
+    let queries = rig.bridge.catalog.sql.recorded.take().unwrap();
+    assert!(
+        !queries
+            .iter()
+            .any(|(sql, _)| sql.contains("FROM upload_parts")),
+        "completed retry scanned upload_parts: {queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn complete_settles_applied_commit_after_lost_ack_and_wakes_outbox() {
+    let rig = Rig::new().await;
+    rig.bridge
+        .catalog
+        .sql
+        .db
+        .fixture_exec(
+            "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) VALUES (?1, 'Enabled', 1)",
+            &[SqlValue::Text(rig.alpha.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"applied payload").await;
+    let jobs_before = rig.bridge.jobs.take().len();
+    rig.bridge.catalog.sql.lose_complete_ack.set(true);
+
+    let first = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]))
+        .await;
+    assert_eq!(first.outcome(), "200", "{}", first.body);
+    let version = first.header("x-amz-version-id").unwrap().to_owned();
+    assert_ne!(version, "null");
+    let jobs_after_first = rig.bridge.jobs.take();
+    assert_eq!(jobs_after_first.len(), jobs_before + 1);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        1
+    );
+
+    let retry = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]))
+        .await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
+    assert_eq!(retry.body, first.body);
+    assert!(rig.bridge.jobs.take().is_empty());
+}
+
+#[tokio::test]
+async fn ambiguous_complete_discards_record_when_concurrent_op_moved_upload() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"aborted payload").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.fail_complete_after_gate.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let inflight = RACE_BATCH.scope(gate, rig.send(complete()));
+    let abort = async {
+        control.arrived.await.expect("Complete reached batch");
+        let aborted = rig.send(abort_req(RW_KEY, "alpha", KEY, &id)).await;
+        assert_eq!(aborted.outcome(), "204", "{}", aborted.body);
+        control.release.send(()).expect("Complete waits");
+        control.finished.await.expect("Complete finished");
+    };
+    let (res, ()) = tokio::time::timeout(Duration::from_secs(20), join(inflight, abort))
+        .await
+        .expect("race completed");
+    assert_eq!(res.outcome(), "404 NoSuchUpload", "{}", res.body);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        0,
+        "orphan recovery record remained after concurrent Abort"
+    );
+
+    let rig = Rig::new().await;
+    rig.bridge
+        .catalog
+        .sql
+        .db
+        .fixture_exec(
+            "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) VALUES (?1, 'Enabled', 1)",
+            &[SqlValue::Text(rig.alpha.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"winner payload").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.fail_complete_after_gate.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let loser = RACE_BATCH.scope(gate, rig.send(complete()));
+    let winner = async {
+        control.arrived.await.expect("loser reached batch");
+        let won = rig.send(complete()).await;
+        control.release.send(()).expect("loser waits");
+        control.finished.await.expect("loser finished");
+        won
+    };
+    let (lost, won) = tokio::time::timeout(Duration::from_secs(20), join(loser, winner))
+        .await
+        .expect("race completed");
+    assert_eq!(won.outcome(), "200", "{}", won.body);
+    assert_eq!(lost.outcome(), "200", "{}", lost.body);
+    assert_eq!(
+        lost.header("x-amz-version-id"),
+        won.header("x-amz-version-id")
+    );
+    assert_eq!(lost.body, won.body);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        1,
+        "orphan recovery record remained after concurrent identical Complete"
+    );
 }

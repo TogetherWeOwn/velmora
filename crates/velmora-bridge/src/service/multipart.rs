@@ -1425,9 +1425,9 @@ where
     K: Kek,
     T: Clock,
 {
-    if let Some((upload, _)) = bridge
+    if let Some(upload) = bridge
         .catalog
-        .upload(target)
+        .upload_row(target)
         .await
         .inspect_err(observed.on_error(Stage::Lookup))?
     {
@@ -1515,6 +1515,12 @@ struct CompletionRequest {
     condition: Option<Precondition>,
     listed: Vec<PartEvidence>,
     deferred: bool,
+}
+
+enum InitialUpload {
+    Unloaded,
+    Row(UploadRow),
+    Loaded(UploadRow, Vec<UploadPartRow>),
 }
 
 /// Loads and validates only one window of selected parts at a time.
@@ -1622,35 +1628,49 @@ where
         key: &a.key,
         id: &id,
     };
-    let large = bridge.cfg.max_object_extents > SINGLE_RECORD_EXTENTS
-        && bridge
+    let (large, initial) = if bridge.cfg.max_object_extents > SINGLE_RECORD_EXTENTS {
+        let Some(upload) = bridge
             .catalog
-            .upload_state(&target)
+            .upload_row(&target)
             .await
             .inspect_err(observed.on_error(Stage::Lookup))?
-            == Some(UploadState::Open)
-        && bridge
-            .catalog
-            .upload_extents_held(&id, 0)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
-            > u64::from(SINGLE_RECORD_EXTENTS);
-    let initial = if large && sha256_enabled {
-        bridge
-            .catalog
-            .upload(&target)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
+        else {
+            return Err(ErrorCode::NoSuchUpload.into());
+        };
+        let large = upload.state == UploadState::Open
+            && bridge
+                .catalog
+                .upload_extents_held(&id, 0)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?
+                > u64::from(SINGLE_RECORD_EXTENTS);
+        let initial = if large && sha256_enabled {
+            let parts = bridge
+                .catalog
+                .upload_parts(&id)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?;
+            InitialUpload::Loaded(upload, parts)
+        } else {
+            InitialUpload::Row(upload)
+        };
+        (large, initial)
     } else {
-        None
+        (false, InitialUpload::Unloaded)
     };
     let sha256_response = checksum_type.is_some()
         || listed.iter().any(|part| part.checksum.is_some())
-        || initial.as_ref().is_some_and(|(upload, parts)| {
-            upload.sha256_composite
-                || upload.result_checksum_json.is_some()
-                || parts.iter().any(|part| part.checksum_sha256.is_some())
-        });
+        || match &initial {
+            InitialUpload::Loaded(upload, parts) => {
+                upload.sha256_composite
+                    || upload.result_checksum_json.is_some()
+                    || parts.iter().any(|part| part.checksum_sha256.is_some())
+            }
+            InitialUpload::Row(upload) => {
+                upload.sha256_composite || upload.result_checksum_json.is_some()
+            }
+            InitialUpload::Unloaded => false,
+        };
     let deferred = large
         && !sha256_response
         && !(bridge.catalog.bucket_versioning_enabled()
@@ -1709,7 +1729,7 @@ fn complete_document(response: S3Response) -> Vec<u8> {
 async fn publish_complete<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     request: &CompletionRequest,
-    mut initial: Option<(UploadRow, Vec<UploadPartRow>)>,
+    mut initial: InitialUpload,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
@@ -1736,16 +1756,21 @@ where
 
     let mut lost_at: Option<u64> = None;
     for _ in 0..COMPLETE_ATTEMPTS {
-        let loaded = match initial.take() {
-            Some(upload) => Some(upload),
-            None => bridge
-                .catalog
-                .upload(&target)
-                .await
-                .inspect_err(observed.on_error(Stage::Lookup))?,
-        };
-        let Some((upload, parts)) = loaded else {
-            return Err(ErrorCode::NoSuchUpload.into());
+        let (upload, loaded_parts) = match std::mem::replace(&mut initial, InitialUpload::Unloaded)
+        {
+            InitialUpload::Loaded(upload, parts) => (upload, Some(parts)),
+            InitialUpload::Row(upload) => (upload, None),
+            InitialUpload::Unloaded => {
+                let Some(upload) = bridge
+                    .catalog
+                    .upload_row(&target)
+                    .await
+                    .inspect_err(observed.on_error(Stage::Lookup))?
+                else {
+                    return Err(ErrorCode::NoSuchUpload.into());
+                };
+                (upload, None)
+            }
         };
         match upload.state {
             UploadState::Open => {}
@@ -1778,6 +1803,14 @@ where
                 .await;
             }
         }
+        let parts = match loaded_parts {
+            Some(parts) => parts,
+            None => bridge
+                .catalog
+                .upload_parts(id)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?,
+        };
         let publication = plan(
             listed,
             &parts,
@@ -2034,18 +2067,13 @@ where
                 {
                     return Err(ErrorCode::SlowDown.into());
                 }
+                if !discarded
+                    .inspect_err(|error| observed.mark_error(discard_failure(error), error))?
+                {
+                    observed.mark_fault(Stage::Commit, Fault::named("RecordKept"));
+                    return Err(Fail::Internal);
+                }
                 if let Some(condition) = &condition {
-                    // A conditional Complete says `412` or `404` only
-                    // when no record of it is left: with one, a replay
-                    // could publish what the answer says was refused.
-                    // The same for a record that was kept because a row
-                    // exists under its id: a replay may have published it.
-                    if !discarded
-                        .inspect_err(|error| observed.mark_error(discard_failure(error), error))?
-                    {
-                        observed.mark_stage(Stage::Commit);
-                        return Err(Fail::Internal);
-                    }
                     if let Err(refusal) = check_precondition_observed(
                         bridge,
                         &a.bucket.id,
@@ -2087,6 +2115,25 @@ where
                 return Err(ErrorCode::SlowDown.into());
             }
         }
+    }
+    if let Some(upload) = bridge
+        .catalog
+        .upload_row(&target)
+        .await
+        .inspect_err(observed.on_error(Stage::Lookup))?
+    {
+        match upload.state {
+            UploadState::Completed if upload.complete_digest == Some(digest) => {
+                let version = receipt_version(bridge, &upload, observed).await?;
+                return complete_from_receipt(request, upload, bridge.clock.now().0, &version);
+            }
+            UploadState::Completed | UploadState::Aborted => {
+                return Err(ErrorCode::NoSuchUpload.into());
+            }
+            UploadState::Open => {}
+        }
+    } else {
+        return Err(ErrorCode::NoSuchUpload.into());
     }
     observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(ErrorCode::SlowDown.into())

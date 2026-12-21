@@ -866,6 +866,12 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
     }
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        uploads::upload_row(self, t).await
+    }
+    async fn upload_parts(&self, id: &crate::types::UploadId) -> Result<Vec<UploadPartRow>> {
+        uploads::upload_parts(self, id).await
+    }
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
         uploads::upload_status(self, t).await
     }
