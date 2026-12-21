@@ -16,6 +16,7 @@ log = { version = "0.4", default-features = false, features = ["max_level_off"] 
 memchr = "2"
 native-tls = "0.2"
 postgres-native-tls = "0.5"
+postgres-protocol = "0.6"
 rayon = "1"
 rustc-hash = "2"
 serde = "1"

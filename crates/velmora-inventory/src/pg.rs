@@ -198,16 +198,8 @@ fn build_tls_connector(
     sslrootcert: Option<&str>,
 ) -> Result<MakeTlsConnector, Failure> {
     let mut builder = TlsConnector::builder();
-    match sslmode {
-        "require" => {
-            builder.danger_accept_invalid_certs(true);
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        "verify-ca" => {
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        "verify-full" => {}
-        _ => return Err(fail("unsupported PGSSLMODE")),
+    if sslmode != "verify-full" {
+        return Err(fail("unsupported PGSSLMODE"));
     }
     if let Some(cert_path) = sslrootcert {
         let pem = std::fs::read(cert_path)
@@ -260,8 +252,11 @@ async fn connect_pg(cfg: &PgConfig) -> Result<Client, Failure> {
         } else {
             "prefer"
         });
-    let use_tls =
-        !cfg.host.starts_with('/') && matches!(mode, "require" | "verify-ca" | "verify-full");
+    if !cfg.host.starts_with('/') && !matches!(mode, "disable" | "prefer" | "allow" | "verify-full")
+    {
+        return Err(fail("unsupported PGSSLMODE"));
+    }
+    let use_tls = !cfg.host.starts_with('/') && mode == "verify-full";
     if use_tls {
         pg.ssl_mode(SslMode::Require);
         let tls = build_tls_connector(mode, cfg.sslrootcert.as_deref())?;

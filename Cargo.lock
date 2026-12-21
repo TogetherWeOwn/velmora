@@ -2643,6 +2643,7 @@ dependencies = [
  "memchr",
  "native-tls",
  "postgres-native-tls",
+ "postgres-protocol",
  "rayon",
  "rustc-hash",
  "serde",

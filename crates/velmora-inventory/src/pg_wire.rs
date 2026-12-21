@@ -1,8 +1,7 @@
 use crate::pg::PgConfig;
 use crate::types::{fail, Failure};
-use base64::Engine;
 use native_tls::{Certificate, TlsConnector, TlsStream};
-use sha2::{Digest, Sha256};
+use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
@@ -61,60 +60,6 @@ impl Write for Transport {
     }
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let d = Sha256::digest(key);
-        k[..32].copy_from_slice(&d);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut hi = Sha256::new();
-    hi.update(ipad);
-    hi.update(msg);
-    let inner = hi.finalize();
-    let mut ho = Sha256::new();
-    ho.update(opad);
-    ho.update(inner);
-    ho.finalize().into()
-}
-
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(salt.len() + 4);
-    msg.extend_from_slice(salt);
-    msg.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &msg);
-    let mut out = u;
-    for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
-        for i in 0..32 {
-            out[i] ^= u[i];
-        }
-    }
-    out
-}
-
-fn make_nonce() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let mut h = Sha256::new();
-    h.update(now.to_be_bytes());
-    h.update(pid.to_be_bytes());
-    let tid = format!("{:?}", std::thread::current().id());
-    h.update(tid.as_bytes());
-    let d = h.finalize();
-    base64::engine::general_purpose::STANDARD.encode(&d[..18])
-}
-
 fn open_transport(cfg: &PgConfig) -> Result<Transport, WireError> {
     if cfg.host.starts_with('/') {
         #[cfg(unix)]
@@ -144,8 +89,10 @@ fn open_transport(cfg: &PgConfig) -> Result<Transport, WireError> {
     let _ = tcp.set_nodelay(true);
 
     let mode = cfg.sslmode.as_deref().unwrap_or("prefer");
-    let use_tls = matches!(mode, "require" | "verify-ca" | "verify-full");
-    if !use_tls {
+    if !matches!(mode, "disable" | "prefer" | "allow" | "verify-full") {
+        return Err(fail("unsupported PGSSLMODE").into());
+    }
+    if mode != "verify-full" {
         return Ok(Transport::Tcp(tcp));
     }
 
@@ -166,15 +113,26 @@ fn open_transport(cfg: &PgConfig) -> Result<Transport, WireError> {
     if let Some(ref root) = cfg.sslrootcert {
         let pem = std::fs::read(root)
             .map_err(|_| fail("catalogue read failed (sslrootcert cannot be read)"))?;
-        let cert = Certificate::from_pem(&pem)
+        builder.disable_built_in_roots(true);
+        let text = std::str::from_utf8(&pem)
             .map_err(|_| fail("catalogue read failed (invalid sslrootcert)"))?;
-        builder.add_root_certificate(cert);
-    }
-    if mode == "require" {
-        builder.danger_accept_invalid_certs(true);
-        builder.danger_accept_invalid_hostnames(true);
-    } else if mode == "verify-ca" {
-        builder.danger_accept_invalid_hostnames(true);
+        let mut added = 0usize;
+        let mut rest = text;
+        while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+            let after_begin = &rest[begin..];
+            let Some(end_pos) = after_begin.find("-----END CERTIFICATE-----") else {
+                return Err(fail("catalogue read failed (invalid sslrootcert)").into());
+            };
+            let block = &after_begin[..end_pos + "-----END CERTIFICATE-----".len()];
+            let cert = Certificate::from_pem(block.as_bytes())
+                .map_err(|_| fail("catalogue read failed (invalid sslrootcert)"))?;
+            builder.add_root_certificate(cert);
+            added += 1;
+            rest = &after_begin[end_pos + "-----END CERTIFICATE-----".len()..];
+        }
+        if added == 0 {
+            return Err(fail("catalogue read failed (invalid sslrootcert)").into());
+        }
     }
     let connector = builder
         .build()
@@ -276,7 +234,7 @@ impl PgWireConn {
     }
 
     fn authenticate(&mut self, cfg: &PgConfig) -> Result<(), WireError> {
-        let mut scram_state: Option<(String, String, [u8; 32])> = None;
+        let mut scram_state: Option<ScramSha256> = None;
         loop {
             let (tag, plen) = self.read_msg()?;
             let start = self.pos;
@@ -295,7 +253,9 @@ impl PgWireConn {
                     match code {
                         0 => {}
                         3 => {
-                            let pw = cfg.password.as_deref().unwrap_or("");
+                            let Some(pw) = cfg.password.as_deref() else {
+                                return Err(fail("catalogue read failed (missing password)").into());
+                            };
                             let mut payload = Vec::with_capacity(pw.len() + 1);
                             payload.extend_from_slice(pw.as_bytes());
                             payload.push(0);
@@ -306,79 +266,36 @@ impl PgWireConn {
                             if !mechs.windows(13).any(|w| w == b"SCRAM-SHA-256") {
                                 return Err(WireError::Fallback);
                             }
-                            let c_nonce = make_nonce();
-                            let c_first_bare = format!("n=,r={c_nonce}");
-                            let c_first = format!("n,,{c_first_bare}");
-                            let mut payload = Vec::with_capacity(64 + c_first.len());
+                            let Some(pw) = cfg.password.as_deref() else {
+                                return Err(fail("catalogue read failed (missing password)").into());
+                            };
+                            let scram =
+                                ScramSha256::new(pw.as_bytes(), ChannelBinding::unsupported());
+                            let msg = scram.message();
+                            let mut payload = Vec::with_capacity(20 + msg.len());
                             payload.extend_from_slice(b"SCRAM-SHA-256\0");
-                            payload.extend_from_slice(&(c_first.len() as u32).to_be_bytes());
-                            payload.extend_from_slice(c_first.as_bytes());
+                            payload.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                            payload.extend_from_slice(msg);
                             self.send_tagged(b'p', &payload)?;
-                            scram_state = Some((c_nonce, c_first_bare, [0u8; 32]));
+                            scram_state = Some(scram);
                         }
                         11 => {
-                            let Some((c_nonce, c_first_bare, _)) = scram_state.take() else {
+                            let Some(mut scram) = scram_state.take() else {
                                 return Err(WireError::Fallback);
                             };
-                            let s_first = std::str::from_utf8(&self.rx[start + 4..start + plen])
-                                .map_err(|_| fail("catalogue read failed (scram utf8)"))?
-                                .to_owned();
-                            let mut r_val = None;
-                            let mut s_val = None;
-                            let mut i_val = None;
-                            for part in s_first.split(',') {
-                                if let Some(v) = part.strip_prefix("r=") {
-                                    r_val = Some(v);
-                                } else if let Some(v) = part.strip_prefix("s=") {
-                                    s_val = Some(v);
-                                } else if let Some(v) = part.strip_prefix("i=") {
-                                    i_val = v.parse::<u32>().ok();
-                                }
-                            }
-                            let (Some(srv_nonce), Some(salt_b64), Some(iters)) =
-                                (r_val, s_val, i_val)
-                            else {
-                                return Err(
-                                    fail("catalogue read failed (bad scram challenge)").into()
-                                );
-                            };
-                            if !srv_nonce.starts_with(&c_nonce) || iters == 0 {
-                                return Err(fail("catalogue read failed (bad scram nonce)").into());
-                            }
-                            let salt =
-                                base64::engine::general_purpose::STANDARD
-                                    .decode(salt_b64)
-                                    .map_err(|_| fail("catalogue read failed (bad scram salt)"))?;
-                            let pw = cfg.password.as_deref().unwrap_or("");
-                            let salted = pbkdf2_hmac_sha256(pw.as_bytes(), &salt, iters);
-                            let client_key = hmac_sha256(&salted, b"Client Key");
-                            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
-                            let c_final_no_proof = format!("c=biws,r={srv_nonce}");
-                            let auth_msg = format!("{c_first_bare},{s_first},{c_final_no_proof}");
-                            let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
-                            let mut proof = [0u8; 32];
-                            for i in 0..32 {
-                                proof[i] = client_key[i] ^ client_sig[i];
-                            }
-                            let proof_b64 = base64::engine::general_purpose::STANDARD.encode(proof);
-                            let server_key = hmac_sha256(&salted, b"Server Key");
-                            let server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
-                            let c_final = format!("{c_final_no_proof},p={proof_b64}");
-                            self.send_tagged(b'p', c_final.as_bytes())?;
-                            scram_state = Some((c_nonce, c_first_bare, server_sig));
+                            let s_first = &self.rx[start + 4..start + plen];
+                            scram
+                                .update(s_first)
+                                .map_err(|_| fail("catalogue read failed (scram challenge)"))?;
+                            self.send_tagged(b'p', scram.message())?;
+                            scram_state = Some(scram);
                         }
                         12 => {
-                            if let Some((_, _, expected_sig)) = scram_state.take() {
-                                let s_final =
-                                    std::str::from_utf8(&self.rx[start + 4..start + plen])
-                                        .map_err(|_| fail("catalogue read failed (scram final)"))?;
-                                let want = format!(
-                                    "v={}",
-                                    base64::engine::general_purpose::STANDARD.encode(expected_sig)
-                                );
-                                if s_final != want {
-                                    return Err(fail("catalogue read failed (scram verify)").into());
-                                }
+                            if let Some(mut scram) = scram_state.take() {
+                                let s_final = &self.rx[start + 4..start + plen];
+                                scram
+                                    .finish(s_final)
+                                    .map_err(|_| fail("catalogue read failed (scram verify)"))?;
                             }
                         }
                         _ => return Err(WireError::Fallback),
@@ -538,41 +455,5 @@ impl PgWireConn {
                 _ => {}
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scram_sha256_matches_rfc7677_vector() {
-        let salt = base64::engine::general_purpose::STANDARD
-            .decode("W22ZaJ0SNY7soEsUEjb6gQ==")
-            .expect("valid rfc7677 salt");
-        let salted = pbkdf2_hmac_sha256(b"pencil", &salt, 4096);
-        let client_key = hmac_sha256(&salted, b"Client Key");
-        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
-        let auth_msg = concat!(
-            "n=user,r=rOprNGfwEbeRWgbNEkqO,",
-            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,",
-            "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,",
-            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
-        );
-        let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
-        let mut proof = [0u8; 32];
-        for i in 0..32 {
-            proof[i] = client_key[i] ^ client_sig[i];
-        }
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD.encode(proof),
-            "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-        );
-        let server_key = hmac_sha256(&salted, b"Server Key");
-        let server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD.encode(server_sig),
-            "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
-        );
     }
 }
