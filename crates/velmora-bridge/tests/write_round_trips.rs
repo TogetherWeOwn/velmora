@@ -118,3 +118,31 @@ async fn upload_part_reads_the_upload_state_with_its_authority() {
     }
     upload_part(&rig, &signer, "open", &open).await.expect(200);
 }
+
+/// A refusal that does not depend on the upload does not wait for it: the
+/// answer is the same while no upload can be read.
+#[tokio::test(flavor = "current_thread")]
+async fn upload_part_is_refused_before_its_upload_is_read() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let id = create_upload(&rig, &signer, "k").await;
+    let reader = rig
+        .key("AKIDTESTREADER000001", secret(), KeyStatus::Active)
+        .await;
+    rig.grant(&reader.akid, &bucket, Perm::Ro).await;
+    let forged = Signer {
+        secret: format!("{}x", signer.secret),
+        ..signer.clone()
+    };
+
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
+    for (who, status, code) in [
+        (&forged, 403, "SignatureDoesNotMatch"),
+        (&reader, 403, "AccessDenied"),
+        (&signer, 500, "InternalError"),
+    ] {
+        upload_part(&rig, who, "k", &id)
+            .await
+            .expect_error(status, code);
+    }
+}
