@@ -117,6 +117,16 @@ impl Hot {
             }));
     }
 
+    /// Sends what this isolate's GETs counted, as the next request would.
+    async fn flush_counts(&self) {
+        let counters = velmora_bridge::testkit::take_hot_counters();
+        self.bridge()
+            .catalog
+            .hot_counters_add(&counters)
+            .await
+            .unwrap();
+    }
+
     fn cfg_mut(&mut self) -> &mut BridgeConfig {
         &mut Rc::get_mut(&mut self.rig.bridge)
             .expect("no request in flight")
@@ -1122,7 +1132,11 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     hot.check_due();
     let bridge = hot.bridge();
     let cat = &bridge.catalog;
-    cat.hot_counters_add(96 * GIB, 0).await.unwrap();
+    let hits = hotctl::Counters {
+        hit: 96 * GIB,
+        ..hotctl::Counters::NONE
+    };
+    cat.hot_counters_add(&hits).await.unwrap();
     cat.sql
         .inner
         .fixture_exec(
@@ -1209,6 +1223,7 @@ async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nn
     hot.get_ok("p3-roundtrip").await;
     assert!(hot.bridge().nntp.connects() > connects);
     assert!(hot.has_cache(&x));
+    hot.flush_counts().await;
 
     hot.bridge().clock.advance_secs(3600);
     let (measured, _) = hot.dispatch_and_evict().await;
@@ -1355,7 +1370,7 @@ async fn meta_write_meter_preserves_postgres_rollback_counts() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_write_meta() {
+async fn customer_cold_fill_records_reuse_before_stamping_and_writes_no_meta_on_the_read() {
     let mut hot =
         hot_with(|cfg| cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow).await;
     hot.enable_cold_wait();
@@ -1365,12 +1380,15 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
     let cat = &hot.bridge().catalog;
     let writes = MetaWrites::start(&cat.sql.inner);
     hot.get_ok("signal").await;
+    assert_eq!(writes.count().await, 0);
+    hot.flush_counts().await;
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
         vec![Some(x.cipher_size as i64), None]
     );
     assert_eq!(writes.count().await, 1);
     hot.get_ok("signal").await;
+    hot.flush_counts().await;
     assert_eq!(writes.count().await, 1);
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
@@ -1384,86 +1402,6 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
         velmora_bridge::fetch::ColdFetch::Filled(_)
     ));
     assert_eq!(writes.count().await, before);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
-    use std::time::Duration;
-    use velmora_bridge::ingress::ByteBudget;
-    let mut hot = hot_with(|cfg| {
-        cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow;
-        cfg.max_extent_bytes = LEN as u64 / 2;
-        cfg.slice_bytes = cfg.max_extent_bytes;
-    })
-    .await;
-    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
-    let clock = bridge.clock.clone();
-    bridge.budget =
-        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
-            let clock = clock.clone();
-            let due = clock.now().0 + i64::from(ms);
-            Box::pin(std::future::poll_fn(move |_| {
-                if clock.now().0 >= due {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }))
-        }));
-    hot.rig
-        .put(&hot.signer, BUCKET, "cold-drop", &Hot::body("cold-drop"))
-        .await
-        .expect(200);
-    let (_, xs) = hot.rig.live(&hot.bucket, "cold-drop").await.unwrap();
-    assert_eq!(xs.len(), 2);
-    hot.pump().await;
-    hot.bridge().evict_batch(0).await.unwrap();
-    assert!(!hot.has_cache(&xs[0]) && !hot.has_safety(&xs[0]));
-    let cat = &hot.bridge().catalog;
-    cat.sql.trip.jitter(42);
-    cat.sql
-        .stall_exec_matching
-        .set(Some("INSERT INTO meta(k, v) SELECT CASE"));
-    let req = hot
-        .signer
-        .sign(
-            hot.rig.now(),
-            Method::Get,
-            &path(BUCKET, "cold-drop"),
-            &[],
-            &[],
-            Vec::new(),
-        )
-        .into_request();
-    let mut handle = pin!(Rc::clone(&hot.rig.bridge).handle(req));
-    let at_miss = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|cx| {
-            let response = handle.as_mut().poll(cx);
-            if response.is_ready() || cat.sql.stall_exec_matching.get().is_none() {
-                Poll::Ready(response)
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await
-    .expect("GET reached the selected ghost write");
-    assert!(
-        at_miss.is_pending(),
-        "a served miss must not depend on the body continuing to drive its cache refill"
-    );
-    assert!(hot.bridge().nntp.live() > 0);
-    assert!(
-        !hot.has_cache(&xs[0]),
-        "refill must not race the ghost write"
-    );
-    cat.sql.selected_exec.release();
-    assert_eq!(handle.await.status, 200);
-    assert_eq!(
-        cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
-        vec![Some(xs[0].cipher_size as i64)]
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2643,6 +2581,7 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     assert!(resp.body == Hot::body("miss"));
     assert!(!hot.has_cache(&x));
     assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
+    hot.flush_counts().await;
     assert_eq!(
         hot.bridge()
             .catalog
@@ -2653,13 +2592,15 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     );
 }
 
-const COUNT_MISS: &str = "INSERT INTO meta(k, v) SELECT CASE";
+/// The hot-tier counter write: the one statement a counted miss makes,
+/// with the hits, on a request after its GET.
+const COUNT_MISS: &str = "INSERT INTO meta(k, v) VALUES";
 
+/// How the catalogue takes hot-tier counter writes while a GET runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MissCount {
     Works,
-    Fails,
-    FailsFromThird,
+    /// Never answers one.
     Hangs,
 }
 
@@ -2670,6 +2611,40 @@ struct ColdAsk {
     range: Option<(usize, usize)>,
     lost_extent: Option<usize>,
     slow_put: bool,
+    /// Extents of the object.
+    parts: usize,
+    late: Late,
+    wall: Wall,
+}
+
+/// How late the GET's timers fire.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Each by this many ms.
+    Every(i64),
+    /// By 0, 1 and so on up to this many ms, one timer after another.
+    UpTo(i64),
+}
+
+impl Late {
+    fn most(self) -> i64 {
+        match self {
+            Self::Every(ms) | Self::UpTo(ms) => ms,
+        }
+    }
+}
+
+/// What the bridge's wall clock does while time moves.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    /// Keeps step with the timers.
+    Ticks,
+    /// Keeps step, and moves by `by` ms once `at` ms have passed.
+    Moves { at: i64, by: i64 },
+    /// As `Moves`, again in every `every` ms.
+    Repeats { at: i64, by: i64, every: i64 },
+    /// Stands still.
+    Stands,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2685,20 +2660,25 @@ struct ColdGot {
 
 struct ColdRun {
     got: ColdGot,
+    /// Bytes in the miss buckets once the isolate sent what it counted.
     counted: u64,
+    /// Bytes of the extents read cold.
     read: u64,
+    /// What the GET waited for counter writes, by the timers.
     waited_ms: i64,
 }
 
-/// One GET of a released object of four extents that R2 does not hold.
-/// The fixture clock moves only while a miss count hangs, and for 11.6 of
-/// the 12 s a fill may take while a slow PUT is held.
+/// One GET of a released object that R2 does not hold. Time moves 1 ms
+/// at a time, only while a counter write hangs and for 11.6 of the 12 s a
+/// fill may take while a slow PUT is held. The timers follow their own
+/// clock; `ask.wall` says what the wall does.
 async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
     use config::{ColdFill, COLD_FILL_REREAD_MS};
     use velmora_bridge::ingress::ByteBudget;
+    use velmora_bridge::testkit::FixedClock;
     let mut hot = hot_with(|cfg| {
         cfg.hot_ctl.mode = mode;
-        cfg.max_extent_bytes = LEN as u64 / 4;
+        cfg.max_extent_bytes = (LEN / ask.parts) as u64;
         cfg.slice_bytes = cfg.max_extent_bytes;
         if !ask.fills {
             cfg.cold_fill = ColdFill::Reread;
@@ -2706,11 +2686,17 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     })
     .await;
     let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
-    let clock = bridge.clock.clone();
+    let timer = FixedClock::new(bridge.clock.now());
+    let clock = timer.clone();
+    let timers = std::cell::Cell::new(0);
     let mut budget =
         ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
             let clock = clock.clone();
-            let due = clock.now().plus_ms(i64::from(ms));
+            let late = match ask.late {
+                Late::Every(late) => late,
+                Late::UpTo(most) => timers.replace(timers.get() + 1) % (most + 1),
+            };
+            let due = clock.now().plus_ms(i64::from(ms) + late);
             Box::pin(async move {
                 if ms < 500 || cold_get_backoff(ms) {
                     return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -2733,10 +2719,19 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         .await
         .expect(200);
     let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
-    assert_eq!(xs.len(), 4);
+    assert_eq!(xs.len(), ask.parts);
     hot.pump().await;
-    hot.bridge().evict_batch(0).await.unwrap();
-    assert!(xs.iter().all(|x| !hot.has_cache(x) && !hot.has_safety(x)));
+    // Adaptive mode keeps at least its minimum; the GET starts from none.
+    let ctl = std::mem::replace(&mut hot.cfg_mut().hot_ctl.mode, config::HotCtlMode::Fixed);
+    let held = |hot: &Hot| xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
+    for _ in 0..ask.parts {
+        if !held(&hot) {
+            break;
+        }
+        hot.bridge().evict_batch(0).await.unwrap();
+    }
+    assert!(!held(&hot));
+    hot.cfg_mut().hot_ctl.mode = ctl;
     if !ask.fills {
         let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
         hot.bridge().clock.advance_secs(reread_secs + 60);
@@ -2747,11 +2742,8 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
             hot.server.hide(&row.message_id).await;
         }
     }
-    match misses {
-        MissCount::Works => {}
-        MissCount::Fails => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0)),
-        MissCount::FailsFromThird => *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 2)),
-        MissCount::Hangs => cat.sql.hang_exec_matching.set(Some(COUNT_MISS)),
+    if misses == MissCount::Hangs {
+        cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
     }
 
     let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
@@ -2774,23 +2766,40 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
         .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
     let mut waited_ms = 0;
     let resp = {
+        let wall = &hot.bridge().clock;
+        let mut moved = 0;
+        let mut tick = || {
+            timer.advance_ms(1);
+            moved += 1;
+            match ask.wall {
+                Wall::Ticks => wall.advance_ms(1),
+                Wall::Moves { at, by } => wall.advance_ms(if at == moved { 1 + by } else { 1 }),
+                Wall::Repeats { at, by, every } => {
+                    let due = (moved - 1) % every + 1 == at;
+                    wall.advance_ms(if due { 1 + by } else { 1 });
+                }
+                Wall::Stands => {}
+            }
+        };
         let hang = async {
             let mut put_ms = 0;
             loop {
                 if cache.held.get() && put_ms < 11_600 {
-                    hot.bridge().clock.advance_ms(50);
-                    put_ms += 50;
+                    tick();
+                    put_ms += 1;
                 } else if cache.held.get() {
                     *cache.hold_put_prefix.borrow_mut() = None;
                 }
                 if cat.sql.hanging_execs.get() > 0 {
-                    hot.bridge().clock.advance_ms(50);
-                    waited_ms += 50;
+                    tick();
+                    waited_ms += 1;
                 }
                 tokio::task::yield_now().await;
             }
         };
+        // The GET sees each step of the clock before the next.
         tokio::select! {
+            biased;
             resp = asked => resp,
             () = hang => unreachable!(),
         }
@@ -2800,6 +2809,12 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     }
     assert_eq!(hot.bridge().nntp.live(), 0);
     assert_eq!(hot.bridge().budget.in_use(), 0);
+    assert_eq!(
+        cat.sql.hanging_execs.get(),
+        0,
+        "a GET sends no counter write"
+    );
+    cat.sql.hang_exec_matching.set(None);
     let got = ColdGot {
         status: resp.status,
         body_len: resp.body.len(),
@@ -2813,6 +2828,7 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
             .map(|(x, before)| hot.num(x, "last_read_at") != before)
             .collect(),
     };
+    hot.flush_counts().await;
     let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
     ColdRun {
         counted: misses.into_iter().flatten().sum::<i64>() as u64,
@@ -2826,6 +2842,9 @@ async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> 
     }
 }
 
+/// Whole bodies read ahead or pulled, a fill held for 11.6 of its 12 s,
+/// ranges and lost extents: a GET in shadow mode serves what fixed mode
+/// serves, waits for no counter write, and counts each cold read once.
 async fn cold_gets_match_fixed_mode(fills: bool) {
     use config::HotCtlMode::{Fixed, Shadow};
     let whole = ColdAsk {
@@ -2834,6 +2853,9 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
         range: None,
         lost_extent: None,
         slow_put: false,
+        parts: 4,
+        late: Late::Every(0),
+        wall: Wall::Ticks,
     };
     let within = |from, to| ColdAsk {
         range: Some((from, to)),
@@ -2870,36 +2892,140 @@ async fn cold_gets_match_fixed_mode(fills: bool) {
         }
         assert_eq!(fixed.got.broke_off, ask.lost_extent == Some(2), "{ask:?}");
         assert_eq!(fixed.counted, 0);
-        for misses in [
-            MissCount::Works,
-            MissCount::Fails,
-            MissCount::FailsFromThird,
-            MissCount::Hangs,
-        ] {
+        for misses in [MissCount::Works, MissCount::Hangs] {
             let run = local.run_until(cold_get(Shadow, misses, ask)).await;
             assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
-            assert!(run.waited_ms <= 600, "{} ms, {ask:?}", run.waited_ms);
-            match misses {
-                MissCount::Works => assert_eq!(run.counted, run.read, "{ask:?}"),
-                MissCount::Fails | MissCount::Hangs => assert_eq!(run.counted, 0),
-                MissCount::FailsFromThird => {}
-            }
+            assert_eq!(run.waited_ms, 0, "{misses:?} {ask:?}");
+            assert_eq!(run.counted, run.read, "{misses:?} {ask:?}");
         }
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_lost_miss_count_leaves_a_filled_cold_get_as_in_fixed_mode() {
+async fn a_filled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
     cold_gets_match_fixed_mode(true).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_lost_miss_count_leaves_an_unfilled_cold_get_as_in_fixed_mode() {
+async fn an_unfilled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
     cold_gets_match_fixed_mode(false).await;
 }
 
+/// Bodies of `parts` extents with timers `late` and the wall doing `wall`,
+/// with counter writes taken or never answered: the body waits at most
+/// 500 ms and one timer's lateness for its counts, serves fixed mode's
+/// bytes and counts every cold read once.
+async fn counts_never_hold_the_body(fills: bool, cases: &[(usize, Late, Wall)]) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut fixed = std::collections::HashMap::new();
+    let mut wrong = Vec::new();
+    for read_ahead in [false, true] {
+        for &(parts, late, wall) in cases {
+            let ask = ColdAsk {
+                fills,
+                read_ahead,
+                range: None,
+                lost_extent: None,
+                slow_put: false,
+                parts,
+                late,
+                wall,
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                fixed.entry((parts, read_ahead))
+            {
+                let run = local
+                    .run_until(cold_get(Fixed, MissCount::Works, ask))
+                    .await;
+                slot.insert(run.got);
+            }
+            for misses in [MissCount::Works, MissCount::Hangs] {
+                let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+                assert_eq!(run.got, fixed[&(parts, read_ahead)], "{misses:?} {ask:?}");
+                if run.waited_ms > 500 + late.most() || run.counted != run.read {
+                    wrong.push(format!(
+                        "{misses:?} {ask:?}: waited {} ms, counted {} of {} bytes",
+                        run.waited_ms, run.counted, run.read
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Many quick reads, every timer late, the wall still, stepping back or
+/// ticking.
+async fn late_timers_never_add_up(fills: bool) {
+    let back = Wall::Moves { at: 3, by: -2 };
+    let cases = [
+        (64, Late::Every(2), Wall::Stands),
+        (16, Late::UpTo(7), back),
+        (16, Late::Every(7), Wall::Ticks),
+    ];
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
+async fn late_timers_never_add_up_on_a_filled_cold_get() {
+    late_timers_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_an_unfilled_cold_get() {
+    late_timers_never_add_up(false).await;
+}
+
+/// The wall steps back or ahead again and again, once, or stands, with
+/// every timer late.
+async fn wall_steps_never_add_up(fills: bool) {
+    let walls = [
+        Wall::Repeats {
+            at: 60,
+            by: -10,
+            every: 70,
+        },
+        Wall::Repeats {
+            at: 5,
+            by: -3,
+            every: 9,
+        },
+        Wall::Repeats {
+            at: 30,
+            by: -20,
+            every: 40,
+        },
+        Wall::Repeats {
+            at: 50,
+            by: 40,
+            every: 100,
+        },
+        Wall::Moves { at: 60, by: -10 },
+        Wall::Moves { at: 120, by: 300 },
+        Wall::Stands,
+        Wall::Ticks,
+    ];
+    let cases: Vec<_> = [Late::Every(7), Late::UpTo(7)]
+        .into_iter()
+        .flat_map(|late| walls.map(|wall| (8, late, wall)))
+        .chain([(4, Late::Every(7), Wall::Moves { at: 60, by: -10 })])
+        .collect();
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_a_filled_cold_get() {
+    wall_steps_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_an_unfilled_cold_get() {
+    wall_steps_never_add_up(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_counter_write_holds_no_get_and_its_miss_reaches_the_controller() {
     use std::cell::RefCell;
     let mut hot = hot_with(|cfg| {
         cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
@@ -2914,9 +3040,10 @@ async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
     assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
 
     let cat = &hot.bridge().catalog;
-    *cat.sql.fail_matching.borrow_mut() = Some((COUNT_MISS, 0));
+    cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
     hot.get_ok("lost").await;
-    *cat.sql.fail_matching.borrow_mut() = None;
+    assert_eq!(cat.sql.hanging_execs.get(), 0);
+    cat.sql.hang_exec_matching.set(None);
 
     let tasks = Rc::new(RefCell::new(Vec::new()));
     let spawner: velmora_bridge::ingress::Spawner = {
@@ -2947,17 +3074,526 @@ async fn a_lost_miss_count_does_not_make_the_controller_shrink_the_cache() {
         task.await;
         hot.bridge().clock.advance_secs(1800);
     }
+    // The fixture read it within the hour: its miss is a reuse, not a first read.
     let bytes = Some(x.cipher_size as i64);
-    assert_eq!(
-        cat.hot_ctl_load(&[hotctl::HIT_KEY, "hotg_first"])
-            .await
-            .unwrap(),
-        vec![bytes, bytes]
-    );
+    let mut misses = vec![None; hotctl::MISS_KEYS.len()];
+    misses[0] = bytes;
+    assert_eq!(cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(), [bytes]);
+    assert_eq!(cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(), misses);
     let (hour, _) = hot.dispatch_and_evict().await;
     let ctl = hour.hot_ctl.unwrap();
     assert_eq!(
         (ctl.reason, ctl.step, ctl.target),
-        ("first_read", "hold", 100 * GIB)
+        ("hold", "hold", 100 * GIB)
     );
+}
+
+thread_local! {
+    static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn alerts(prefix: &str) -> usize {
+    ALERTS.with_borrow(|lines| lines.iter().filter(|l| l.starts_with(prefix)).count())
+}
+
+fn unsure_alerts() -> usize {
+    alerts("hot-counters-unsure")
+}
+
+/// What a counter flush does when it reaches the catalogue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flush {
+    Lands,
+    FailsBeforeCommit,
+    LosesItsReply,
+}
+
+/// A shadow controller at #505's bounds, a baseline taken, and an object
+/// whose only extent was evicted. Other isolates count 200 MB an hour
+/// (`other`), so a lost cold read decides between hold and shrink.
+struct Counted {
+    hot: Hot,
+    extent: ExtentRow,
+    tasks: Rc<std::cell::RefCell<Vec<futures_util::future::LocalBoxFuture<'static, ()>>>>,
+    spawner: velmora_bridge::ingress::Spawner,
+    /// Waits of a second or more outside a GET: they move the clock at once.
+    slept: Rc<std::cell::RefCell<Vec<u32>>>,
+    in_get: Rc<std::cell::Cell<bool>>,
+}
+
+impl Counted {
+    async fn new() -> Self {
+        let mut hot = hot_with(|cfg| {
+            cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+            cfg.hot_ctl.min_reads = 200;
+            cfg.hot_ctl.max_bytes = Some(100 * GIB);
+            cfg.inflight_budget_bytes = 48 << 20;
+        })
+        .await;
+        let slept = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let in_get = Rc::new(std::cell::Cell::new(false));
+        {
+            let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+            let (clock, slept, in_get) =
+                (bridge.clock.clone(), Rc::clone(&slept), Rc::clone(&in_get));
+            bridge.budget =
+                velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
+                    .with_sleeper(Rc::new(move |ms| {
+                        let (clock, slept) = (clock.clone(), Rc::clone(&slept));
+                        let real = ms < 1_000 || in_get.get();
+                        Box::pin(async move {
+                            if real {
+                                let ms = std::time::Duration::from_millis(u64::from(ms));
+                                return tokio::time::sleep(ms).await;
+                            }
+                            slept.borrow_mut().push(ms);
+                            clock.advance_ms(i64::from(ms));
+                            tokio::task::yield_now().await;
+                        })
+                    }));
+        }
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
+        let extent = hot.released("counted").await;
+        hot.bridge().evict_batch(0).await.unwrap();
+        hot.set_cap(100 * GIB);
+        let (baseline, _) = hot.dispatch_and_evict().await;
+        assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+        let tasks = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spawner: velmora_bridge::ingress::Spawner = {
+            let tasks = Rc::clone(&tasks);
+            Rc::new(move |task| tasks.borrow_mut().push(task))
+        };
+        Self {
+            hot,
+            extent,
+            tasks,
+            spawner,
+            slept,
+            in_get,
+        }
+    }
+
+    async fn cold_read(&self) {
+        self.in_get.set(true);
+        self.hot.get_ok("counted").await;
+        self.in_get.set(false);
+    }
+
+    async fn other(&self) {
+        let mut other = hotctl::Counters {
+            hit: 194_000_000,
+            ..hotctl::Counters::NONE
+        };
+        other.miss[0] = 6_000_000;
+        let cat = &self.hot.bridge().catalog;
+        cat.hot_counters_add(&other).await.unwrap();
+    }
+
+    /// One GET as the Worker serves it: the bytes, and the flush it left
+    /// to run after the response, if any.
+    async fn get(&self) -> Option<futures_util::future::LocalBoxFuture<'static, ()>> {
+        self.in_get.set(true);
+        let hot = &self.hot;
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "counted"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&self.spawner)),
+            )
+            .await;
+        let resp = Resp::collect(resp).await;
+        self.in_get.set(false);
+        resp.expect(200);
+        assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+        assert!(
+            resp.body == Hot::body("counted"),
+            "GET returned other bytes"
+        );
+        let mut tasks = self.tasks.borrow_mut();
+        assert!(tasks.len() <= 1, "one flush per GET");
+        tasks.pop()
+    }
+
+    async fn run(&self, flush: futures_util::future::LocalBoxFuture<'static, ()>, how: Flush) {
+        let sql = &self.hot.bridge().catalog.sql;
+        match how {
+            Flush::Lands => {}
+            Flush::FailsBeforeCommit => sql.fail_batches.set(1),
+            Flush::LosesItsReply => sql.lose_batch_matching.set(Some(COUNT_MISS)),
+        }
+        flush.await;
+        assert_eq!(sql.fail_batches.get(), 0);
+        assert_eq!(sql.lose_batch_matching.get(), None);
+    }
+
+    /// A cold read, then two GETs of it half an hour apart. Each request
+    /// first sends what is due: the first only the miss, the second only
+    /// the hit. `first` is what happens to the first.
+    async fn hour(&self, first: Flush) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        self.other().await;
+        self.cold_read().await;
+        let clock = &self.hot.bridge().clock;
+        for how in [first, Flush::Lands] {
+            let flush = self.get().await.expect("a flush is queued");
+            self.run(flush, how).await;
+            clock.advance_secs(1800);
+        }
+        self.stored().await
+    }
+
+    async fn stored(&self) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let cat = &self.hot.bridge().catalog;
+        (
+            cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(),
+            cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(),
+        )
+    }
+
+    async fn decide(&self) -> (&'static str, &'static str, u64) {
+        let (hour, _) = self.hot.dispatch_and_evict().await;
+        let ctl = hour.hot_ctl.unwrap();
+        (ctl.reason, ctl.step, ctl.target)
+    }
+
+    /// The other isolates' `hours` and these GETs' `hits` and `misses`.
+    fn counted(&self, hours: i64, hits: i64, misses: i64) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let bytes = self.extent.cipher_size as i64;
+        let mut miss = vec![None; hotctl::MISS_KEYS.len()];
+        miss[0] = Some(hours * 6_000_000 + misses * bytes);
+        (vec![Some(hours * 194_000_000 + hits * bytes)], miss)
+    }
+}
+
+/// A first flush that lands, fails or may have landed, then an hour with
+/// every count. A failed flush is not sent again, and none lands twice.
+async fn first_flush_then_a_full_hour(first: Flush) {
+    let mut run = Counted::new().await;
+    let lost = i64::from(first == Flush::FailsBeforeCommit);
+    assert_eq!(run.hour(first).await, run.counted(1, 1, 1 - lost));
+    let reason = if first == Flush::Lands {
+        "hold"
+    } else {
+        "hold_unsure"
+    };
+    assert_eq!(run.decide().await, (reason, "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), usize::from(first != Flush::Lands));
+
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 2 - lost));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn counted_hours_hold_at_the_505_bounds() {
+    first_flush_then_a_full_hour(Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_failed_skips_its_sample_instead_of_shrinking() {
+    first_flush_then_a_full_hour(Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_lost_its_reply_skips_its_sample() {
+    first_flush_then_a_full_hour(Flush::LosesItsReply).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_flushes_keep_their_own_outcomes() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let sql = &run.hot.bridge().catalog.sql;
+    sql.fail_batches.set(1);
+    let ((), ()) = tokio::join!(first, async {
+        tokio::task::yield_now().await;
+        second.await
+    });
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    // The flush and every write of its doubt fail.
+    sql.fail_batches.set(6);
+    first.await;
+    sql.fail_batches.set(0);
+    // A second later, not fifteen minutes: the doubt goes with this GET.
+    run.hot.bridge().clock.advance_secs(1);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+/// The flush fails, and so do the first `failures - 1` writes of its
+/// doubt, and this isolate gets no more requests. Another records a hit.
+async fn a_doubt_with_no_later_request(failures: u32) -> Counted {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(failures);
+    first.await;
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 1);
+    let hit = hotctl::Counters {
+        hit: run.extent.cipher_size,
+        ..hotctl::Counters::NONE
+    };
+    run.hot
+        .bridge()
+        .catalog
+        .hot_counters_add(&hit)
+        .await
+        .unwrap();
+    // The hour is an hour, however long the report took.
+    let slept: u32 = run.slept.borrow().iter().sum();
+    run.hot.bridge().clock.advance_secs(3600 - slept / 1000);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    run
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_with_no_later_request_holds() {
+    let run = a_doubt_with_no_later_request(1).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [] as [u32; 0]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_report_with_no_later_request_still_holds() {
+    let mut run = a_doubt_with_no_later_request(2).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 0);
+
+    // The next hour has every count again and decides from it alone.
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 1));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_that_loses_its_reply_is_written_again_without_credit() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(1);
+    sql.lose_batch_matching.set(Some(COUNT_MISS));
+    first.await;
+    assert_eq!(sql.lose_batch_matching.get(), None);
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_failures_share_one_bounded_report() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    let sql = &run.hot.bridge().catalog.sql;
+    // Both flushes and the first doubt fail.
+    sql.fail_batches.set(3);
+    let ((), ()) = tokio::join!(first, second);
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 2);
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    clock.advance_secs(1800);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sustained_outage_stops_reporting_and_the_next_request_reports() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(u32::MAX);
+    first.await;
+    // The flush, then its doubt five times over 15 s, and no more.
+    assert_eq!(u32::MAX - sql.fail_batches.get(), 6);
+    assert_eq!(*run.slept.borrow(), [1_000, 2_000, 4_000, 8_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 1);
+    // The hour passes with the catalogue unable to write: nothing decided.
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_err", "hold", 100 * GIB));
+
+    // Back again. The next request on this isolate carries the doubt.
+    sql.fail_batches.set(0);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(6);
+    first.await;
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(3600);
+    // The doubt has not landed: this hour decides from what reached it.
+    assert_eq!(run.decide().await, ("shrink", "shrink", 90 * GIB));
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.other().await;
+    clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
+}
+
+/// Where a flush's background task stops while its isolate lives on.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    RetrySleep,
+    DoubtWrite,
+    CountsWrite,
+    /// Never polled again, and never dropped either.
+    StalledDoubtWrite,
+}
+
+/// A flush's task is dropped at `at`, and the catalogue is well again.
+/// Half an hour later a flush fails (`later`), and half an hour after that
+/// one lands. However the first ended, the hour must not shrink.
+async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    match at {
+        Cancel::RetrySleep => sql.fail_batches.set(2),
+        Cancel::DoubtWrite | Cancel::StalledDoubtWrite => {
+            sql.fail_batches.set(1);
+            sql.stall_batch_key.set(Some(hotctl::UNSURE_KEY));
+        }
+        Cancel::CountsWrite => sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0])),
+    }
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending(), "{at:?}");
+    assert_eq!(sql.stall_batch_key.get(), None, "{at:?}");
+    match at {
+        Cancel::StalledDoubtWrite => std::mem::forget(first),
+        _ => drop(first),
+    }
+    sql.selected_batch.release();
+    sql.fail_batches.set(0);
+
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(1800);
+    let next = run.get().await.expect("a flush is queued");
+    run.run(next, later).await;
+    clock.advance_secs(1800);
+    let last = run.get().await.expect("a flush is queued");
+    run.run(last, Flush::Lands).await;
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1, "{at:?}");
+    assert_eq!(
+        run.decide().await,
+        ("hold_unsure", "hold", 100 * GIB),
+        "{at:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_wait_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_write_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::DoubtWrite, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_before_it_landed_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_stalled_in_its_write_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::StalledDoubtWrite, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_dropped_in_its_write_is_reported_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::CountsWrite, Flush::Lands).await;
+}
+
+/// A counts write is suspended, never dropped, while the isolate serves
+/// on. The next due flush carries its doubt; when it lands an hour late,
+/// it is credited once and the hour it lands in is skipped too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(sql.stall_batch_key.get(), None);
+    sql.selected_batch.release();
+    let clock = &run.hot.bridge().clock;
+    for _ in 0..2 {
+        clock.advance_secs(1800);
+        let next = run.get().await.expect("a flush is queued");
+        run.run(next, Flush::Lands).await;
+    }
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+
+    run.other().await;
+    first.await;
+    clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(2, 2, 1));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(alerts("hot-counters-late"), 1);
 }

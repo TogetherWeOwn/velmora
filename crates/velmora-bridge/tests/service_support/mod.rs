@@ -800,6 +800,15 @@ impl Sql for FailSql {
         if self.fail_writes.get() {
             return Err(BridgeError::Sql("database down".into()));
         }
+        let hang = self.hang_exec_matching.get();
+        if stmts
+            .iter()
+            .any(|(sql, _)| hang.is_some_and(|text| sql.contains(text)))
+        {
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
+            return std::future::pending().await;
+        }
         if self.fail_batches.get() > 0 {
             self.fail_batches.set(self.fail_batches.get() - 1);
             return Err(BridgeError::Sql("database down".into()));

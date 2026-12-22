@@ -22,6 +22,13 @@ use crate::types::{
 #[cfg(feature = "testkit-pg")]
 #[path = "testkit_pg.rs"]
 mod postgres;
+
+/// Takes what this isolate's GETs counted for the hot-tier controller and
+/// have not yet sent with their hits.
+pub fn take_hot_counters() -> crate::hotctl::Counters {
+    crate::service::take_hot_counters()
+}
+
 #[cfg(all(
     test,
     feature = "testkit-pg",
