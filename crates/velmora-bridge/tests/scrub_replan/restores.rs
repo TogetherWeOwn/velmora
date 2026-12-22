@@ -102,6 +102,47 @@ async fn a_restored_job_cut_off_at_any_call_leaves_the_newer_plan_on_record() {
     }
 }
 
+/// The catalogue is lost while the job after the swap has stored the record
+/// in one of the two layouts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replacement_recorded_in_one_layout_only_is_found_from_the_other() {
+    for (at, [stored, now]) in layouts().into_iter().enumerate() {
+        for after in [&stored, &now] {
+            let case = format!("{stored:?}, {now:?}, then {after:?}");
+            let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+            cfg_mut(&mut r.w).records = stored.clone();
+            let o = r.uploaded("a", 237).await;
+            let first = hold_record(&r, 0);
+            let mut job = Box::pin(r.w.run(&o, OutboxStage::Post));
+            assert!(!ended(job.as_mut(), || first.held.get()).await);
+            let saved = r.save();
+            first.go.send(()).unwrap();
+            job.await;
+            r.release(&o).await;
+            r.lose_on_beta(std::slice::from_ref(&o)).await;
+            cfg_mut(&mut r.w).records = now.clone();
+            while r.w.stage(&o).await != "post" {
+                r.step(&o).await;
+                r.carry(0).await;
+                r.carry(1).await;
+            }
+            let fresh = ids(&r.w.plan(&o).await);
+            let second = hold_record(&r, 1);
+            r.due(&o).await;
+            let mut job = Box::pin(r.job(&o));
+            assert!(!ended(job.as_mut(), || second.held.get()).await);
+            drop(job);
+
+            cfg_mut(&mut r.w).records = after.clone();
+            r.restore(if at % 2 == 0 { 0 } else { saved }).await;
+            assert_eq!(r.plan_rev(&o).await, "1");
+            assert_eq!(r.finish(&o, &[0, 1]).await, "done", "{case}");
+            assert_eq!(ids(&r.w.plan(&o).await), fresh, "{case}");
+            r.recovers(&o, &fresh, &case).await;
+        }
+    }
+}
+
 /// The catalogue is of the moment the first replacement went live, and the
 /// extent was replaced once more since.
 #[tokio::test(flavor = "current_thread")]
