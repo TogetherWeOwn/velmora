@@ -1,4 +1,5 @@
 mod nntp_support;
+mod scrub_replan;
 mod service_support;
 
 use std::cell::{Cell, RefCell};
