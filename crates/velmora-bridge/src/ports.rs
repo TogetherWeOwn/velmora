@@ -496,6 +496,10 @@ pub struct UploadTarget<'a> {
     pub id: &'a UploadId,
 }
 
+/// An upload's status as read with an authority
+/// ([`Catalog::part_authority`]): `None` when it was not read.
+pub type StatusRead = Option<Result<Option<(UploadState, bool)>>>;
+
 /// How long a claim or a renewal holds an outbox row. Every [`Catalog`]
 /// grants exactly this, so a job can tell from its own clock how long the
 /// lease it last renewed is still safe from a takeover.
@@ -1128,29 +1132,18 @@ pub trait Catalog {
         Ok((authority, self.restore_pending().await?))
     }
     /// [`Self::write_authority`] for an UploadPart of `id`, with its
-    /// [`Self::upload_status`] in the bucket found. Like the flag, the
-    /// status is used only once the request is judged. By default these
-    /// are read in turn; a catalogue may read them with one statement.
+    /// [`Self::upload_status`]. The status, or the failure to read it, is
+    /// used only once the request is judged. It is not read for a key that
+    /// may carry limits the caller has yet to check, nor by default.
     async fn part_authority(
         &self,
         akid: &str,
         bucket: &str,
-        key: &str,
-        id: &UploadId,
-    ) -> Result<(Authority, bool, Option<(UploadState, bool)>)> {
+        _key: &str,
+        _id: &UploadId,
+    ) -> Result<(Authority, bool, StatusRead)> {
         let (authority, replaying) = self.write_authority(akid, bucket).await?;
-        let status = match &authority.bucket {
-            Some(b) => {
-                let target = UploadTarget {
-                    bucket: &b.id,
-                    key,
-                    id,
-                };
-                self.upload_status(&target).await?
-            }
-            None => None,
-        };
-        Ok((authority, replaying, status))
+        Ok((authority, replaying, None))
     }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents

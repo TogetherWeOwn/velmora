@@ -62,7 +62,7 @@ use crate::keepalive::{Deferred, XML_DECLARATION};
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
     BlobMeta, BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector,
-    PublishOutcome, StreamMeta, UploadTarget,
+    PublishOutcome, StatusRead, StreamMeta, UploadTarget,
 };
 use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS};
 use crate::service::common::{
@@ -369,10 +369,9 @@ struct Authed {
     verified: VerifiedRequest,
     bucket: Bucket,
     key: String,
-    /// The status of the upload the request names, read with its
-    /// authority when the request asked for it ([`Catalog::part_authority`]):
-    /// `Some(None)` is an upload that is not there.
-    upload_status: Option<Option<(UploadState, bool)>>,
+    /// The status of the upload the request names, if it was read with the
+    /// request's authority ([`Catalog::part_authority`]).
+    upload_status: StatusRead,
 }
 
 /// [`authenticate`] of a request that does not read an upload's status
@@ -463,7 +462,7 @@ where
                     .part_authority(&akid, &target.bucket, key, &id)
                     .await
                     .inspect_err(observed.on_error(Stage::Auth))?;
-                upload_status = Some(status);
+                upload_status = status;
                 (found, flag)
             }
             None => bridge
@@ -790,7 +789,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let a = authenticate_asking(bridge, &req, true, observed).await?;
+    let mut a = authenticate_asking(bridge, &req, true, observed).await?;
     refuse_conditional(&a.headers)?;
     let copy = a.headers.get("x-amz-copy-source").is_some();
     if !copy && a.headers.get("x-amz-copy-source-range").is_some() {
@@ -806,16 +805,15 @@ where
     // Refuse an unknown or closed upload before the body is read or
     // anything is stored. The guarded batch below decides for real.
     // The state alone: reading the parts here would cost a row per part
-    // already uploaded, on every part. It came with the authority.
-    let status = match a.upload_status {
-        Some(status) => status,
-        None => bridge
-            .catalog
-            .upload_status(&target)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?,
+    // already uploaded, on every part. It came with the authority, unless
+    // the key had limits to check first.
+    let status = match a.upload_status.take() {
+        Some(read) => read,
+        None => bridge.catalog.upload_status(&target).await,
     };
-    let Some((UploadState::Open, sha256_composite)) = status else {
+    let Some((UploadState::Open, sha256_composite)) =
+        status.inspect_err(observed.on_error(Stage::Lookup))?
+    else {
         return Err(ErrorCode::NoSuchUpload.into());
     };
 

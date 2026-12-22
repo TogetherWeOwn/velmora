@@ -544,11 +544,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         bucket: &str,
         key: &str,
         id: &crate::types::UploadId,
-    ) -> Result<(
-        crate::ports::Authority,
-        bool,
-        Option<(crate::types::UploadState, bool)>,
-    )> {
+    ) -> Result<(crate::ports::Authority, bool, crate::ports::StatusRead)> {
         auth::part_authority(self, akid, bucket, key, id).await
     }
     async fn read_lookup(

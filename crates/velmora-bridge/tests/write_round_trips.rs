@@ -146,3 +146,37 @@ async fn upload_part_is_refused_before_its_upload_is_read() {
             .expect_error(status, code);
     }
 }
+
+/// A key whose stored secret has another form than the plain one may carry
+/// limits, which are checked after this read: its upload is left alone.
+#[tokio::test(flavor = "current_thread")]
+async fn the_upload_of_a_key_that_may_be_limited_is_not_read_with_its_authority() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = UploadId::new(create_upload(&rig, &signer, "k").await);
+    let catalog = &rig.bridge.catalog;
+
+    let (authority, _, status) = catalog
+        .part_authority(&signer.akid, BUCKET, "k", &id)
+        .await
+        .unwrap();
+    assert!(matches!(status, Some(Ok(Some((UploadState::Open, false))))));
+
+    let mut limited = authority.key.unwrap().secret_wrapped;
+    limited.insert(0, 2);
+    catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE access_keys SET secret_wrapped = ?1",
+            &[SqlValue::Blob(limited)],
+        )
+        .await
+        .unwrap();
+    let (authority, _, status) = catalog
+        .part_authority(&signer.akid, BUCKET, "k", &id)
+        .await
+        .unwrap();
+    assert!(authority.key.is_some() && authority.bucket.is_some());
+    assert!(status.is_none());
+}
