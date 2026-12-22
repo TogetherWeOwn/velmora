@@ -126,10 +126,14 @@ Limits to know:
   has the older plan in the saved catalogue, and the newer one on record.
   The older one is never written over the newer. A row in `post` takes the
   recorded plan when its job runs. It posts nothing for that, needs neither
-  `SCRUB_REPLAN` switch, and verify decides its release as ever. Any other
+  `SCRUB_REPLAN` switch, and verify decides its release as ever. `undo`
+  does not put the older plan back there: it answers `released` or
+  `another-plan`, and changes nothing. A row from before `PACKED_PLANS`
+  cannot take the recorded plan and ends `dead` with `internal`. Any other
   row keeps the older plan, which the networks that did not lose it still
   serve, until a scrub finds the loss again. A row in `verify` can end
-  `dead` for that loss, with its copy held: report it to Engineering.
+  `dead` for that loss. Both have their copy held: report them to
+  Engineering.
 - An extent with neither a pinned copy nor an article plan record cannot
   be read. Its object is restored anyway, reads of it fail, and the replay
   lists it under `damaged`. The exception: when the key has an older

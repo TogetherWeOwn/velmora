@@ -889,12 +889,13 @@ where
         plan: &StoredPlan,
         known: u32,
     ) -> Result<OnRecord> {
-        for layout in Layout::all() {
-            if known > 1 || layout == self.cfg.records {
-                let stored = self.record_in(&layout, extent, plan, known).await?;
-                if !matches!(stored, OnRecord::Stored) {
-                    return Ok(stored);
-                }
+        let here = &self.cfg.records;
+        let all = Layout::all().into_iter();
+        let others = all.filter(|layout| known > 1 && layout != here);
+        for layout in std::iter::once(here.clone()).chain(others) {
+            let stored = self.record_in(&layout, extent, plan, known).await?;
+            if !matches!(stored, OnRecord::Stored) {
+                return Ok(stored);
             }
         }
         Ok(OnRecord::Stored)
@@ -924,9 +925,13 @@ where
                 }
             }
             if seen.is_some() {
-                let there = read_plan_record(&self.safety, &self.kek, &name, &extent.id).await?;
-                if let Some(newer) = there.filter(|there| there.plan_rev > known.max(1)) {
-                    return Ok(OnRecord::Newer(newer));
+                // A job that ended between its two puts left the newer one
+                // in a single layout, which may be the other.
+                for at in Layout::all().map(|at| at.article_key(&extent.id)) {
+                    let there = read_plan_record(&self.safety, &self.kek, &at, &extent.id).await?;
+                    if let Some(newer) = there.filter(|there| there.plan_rev > known.max(1)) {
+                        return Ok(OnRecord::Newer(newer));
+                    }
                 }
             }
             let (safety, kek, seen) = (&self.safety, &self.kek, seen.as_deref());

@@ -143,6 +143,72 @@ async fn a_replacement_recorded_in_one_layout_only_is_found_from_the_other() {
     }
 }
 
+/// The plan taken from the record is the newest, one or two replacements
+/// on. The restored catalogue has no loss to put the older one back for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_taken_from_the_record_is_not_undone() {
+    for (rev, outcome) in [("2", "released"), ("3", "another-plan")] {
+        let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+        let (o, saved) = r.saved_before_the_post(&Layout::flat(), 238).await;
+        if rev == "3" {
+            assert_eq!(r.finish(&o, &[0, 1]).await, "done");
+            r.w.align_clocks(&o).await;
+            r.lose_on_beta(std::slice::from_ref(&o)).await;
+            while r.plan_rev(&o).await != rev || r.w.stage(&o).await != "verify" {
+                r.step(&o).await;
+                r.carry(0).await;
+                r.carry(1).await;
+            }
+        }
+        let fresh = ids(&r.w.plan(&o).await);
+        r.restore(saved).await;
+        let mut target = r.target(&o).await;
+        assert_eq!(r.step(&o).await, "post");
+        assert_eq!(r.plan_rev(&o).await, rev);
+        assert_eq!(r.w.safety_state(&o).await, "held");
+
+        let taken = r.rows(&o).await;
+        let said = r.answer("inspect", std::slice::from_ref(&target)).await.1;
+        target["live_at"] = said["rows"][0]["live_at"].clone();
+        assert_eq!(r.admin("undo", &[target]).await, [outcome]);
+        assert_eq!(r.rows(&o).await, taken);
+        assert_eq!(r.finish(&o, &[0, 1]).await, "done");
+        r.recovers(&o, &fresh, rev).await;
+    }
+}
+
+/// The restored row is from before `PACKED_PLANS`: a replacement needs a
+/// packed plan, so its job ends without a plan or a record changed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restored_row_whose_plan_is_not_packed_leaves_the_newer_plan_on_record() {
+    let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    cfg_mut(&mut r.w).packed_plans = false;
+    let o = r.uploaded("a", 239).await;
+    let first = hold_record(&r, 0);
+    let mut job = Box::pin(r.w.run(&o, OutboxStage::Post));
+    assert!(!ended(job.as_mut(), || first.held.get()).await);
+    let saved = r.save();
+    first.go.send(()).unwrap();
+    job.await;
+    r.release(&o).await;
+    cfg_mut(&mut r.w).packed_plans = true;
+    let packed = r.w.bridge().catalog.pack_plans(10).await.unwrap();
+    assert_eq!(packed.packed, 1);
+    r.lose_on_beta(std::slice::from_ref(&o)).await;
+    r.replaced(&o).await;
+    let fresh = ids(&r.w.plan(&o).await);
+    let posted = r.relay.posted_count().await;
+
+    r.restore(saved).await;
+    let old = ids(&r.w.plan(&o).await);
+    assert_eq!(r.finish(&o, &[0, 1]).await, "dead");
+    assert_eq!(r.outbox(&o, "last_error").await, "internal");
+    assert_eq!(ids(&r.w.plan(&o).await), old);
+    assert!(r.w.has_safety(&o));
+    assert_eq!(r.relay.posted_count().await, posted);
+    r.recovers(&o, &fresh, "not packed").await;
+}
+
 /// The catalogue is of the moment the first replacement went live, and the
 /// extent was replaced once more since.
 #[tokio::test(flavor = "current_thread")]
