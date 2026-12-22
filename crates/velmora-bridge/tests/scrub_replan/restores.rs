@@ -103,11 +103,11 @@ async fn a_restored_job_cut_off_at_any_call_leaves_the_newer_plan_on_record() {
 }
 
 /// The catalogue is lost while the job after the swap has stored the record
-/// in one of the two layouts.
+/// in one of the two layouts. New records may get the other one since.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replacement_recorded_in_one_layout_only_is_found_from_the_other() {
     for (at, [stored, now]) in layouts().into_iter().enumerate() {
-        for after in [&stored, &now] {
+        for after in &Layout::all() {
             let case = format!("{stored:?}, {now:?}, then {after:?}");
             let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
             cfg_mut(&mut r.w).records = stored.clone();
