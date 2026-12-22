@@ -1,7 +1,27 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 from unittest.mock import call, patch
 
 import deploy
+
+CREDENTIALS = {
+    "CLOUDFLARE_ACCOUNT_ID": "0123456789abcdef0123456789abcdef",
+    "CLOUDFLARE_API_TOKEN": "fake-cloudflare-token",
+}
+UNRELATED = {
+    name: f"sentinel-{name}"
+    for name in ("GITHUB_TOKEN", "ADMIN_TOKEN", "NODE_OPTIONS", "CLOUDFLARE_API_BASE_URL", "SOME_FUTURE_SECRET")
+}
+# Stands in for Wrangler: records the environment it received.
+FAKE_WRANGLER = """#!{python}
+import json, os, sys
+open({dump!r}, "w").write(json.dumps(dict(os.environ)))
+sys.exit({status})
+"""
 
 
 class CollectorRollbackTests(unittest.TestCase):
@@ -38,3 +58,46 @@ class CollectorRollbackTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, "different collector release"):
                 deploy.deploy(name, stage=False)
         wrangler.assert_called_once_with(name, "deploy", "--message", "release")
+
+
+class SettingsTests(unittest.TestCase):
+    def test_wrangler_gets_only_its_settings_when_it_passes_or_fails(self):
+        for action, status in (("deploy", 0), ("deploy", 7), ("rollback", 0), ("rollback", 7)):
+            with self.subTest(action=action, status=status), tempfile.TemporaryDirectory() as directory:
+                dump = Path(directory) / "env.json"
+                fake = Path(directory) / "wrangler"
+                fake.write_text(FAKE_WRANGLER.format(python=sys.executable, dump=str(dump), status=status))
+                fake.chmod(0o755)
+                environment = {**UNRELATED, **CREDENTIALS, "PATH": os.environ["PATH"], "HOME": directory}
+                with patch.dict(os.environ, environment, clear=True), patch.object(deploy, "WRANGLER", fake):
+                    if status:
+                        with self.assertRaisesRegex(deploy.DeployError, f"{action} failed .*exit 7"):
+                            deploy.wrangler(deploy.PRODUCTION, action)
+                    else:
+                        deploy.wrangler(deploy.PRODUCTION, action)
+                received = json.loads(dump.read_text())
+                self.assertFalse(set(UNRELATED) & set(received))
+                expected = {**CREDENTIALS, "PATH": os.environ["PATH"], "HOME": directory,
+                            "WRANGLER_SEND_METRICS": "false"}
+                self.assertEqual({name: received.get(name) for name in expected}, expected)
+
+    def test_malformed_credentials_stop_before_any_request(self):
+        account, token = CREDENTIALS
+        for name, value in (
+            (account, ""), (account, CREDENTIALS[account] + "/../other"), (account, CREDENTIALS[account] + "\n"),
+            (token, ""), (token, CREDENTIALS[token] + "\n"), (token, CREDENTIALS[token] + " extra"),
+        ):
+            with self.subTest(name=name, value=value), \
+                    patch.dict(os.environ, {**CREDENTIALS, name: value}, clear=True), \
+                    patch.object(deploy, "urlopen") as urlopen:
+                with self.assertRaises(deploy.DeployError):
+                    deploy.api("workers/domains")
+                urlopen.assert_not_called()
+
+    def test_valid_credentials_reach_the_provider(self):
+        with patch.dict(os.environ, CREDENTIALS, clear=True), patch.object(deploy, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b'{"success": true, "result": []}'
+            self.assertEqual(deploy.api("workers/domains"), [])
+        request = urlopen.call_args.args[0]
+        self.assertIn(CREDENTIALS["CLOUDFLARE_ACCOUNT_ID"], request.full_url)
+        self.assertEqual(request.get_header("Authorization"), "Bearer fake-cloudflare-token")
