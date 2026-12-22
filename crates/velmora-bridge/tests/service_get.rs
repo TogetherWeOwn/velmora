@@ -2028,6 +2028,11 @@ async fn a_connection_whose_renewal_hangs_is_closed_during_a_goodbye() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_does_not_wait_for_a_renewal() {
+    idle_through_a_goodbye(Renewal::TooLate).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_piece_read_ahead_ends_its_connections() {
     read_ahead_ends_its_connections(false).await;
 }
@@ -2134,11 +2139,13 @@ enum Renewal {
     Works,
     FailsOnce,
     Hangs,
+    /// Hangs without a limit, and begins when the slot has run out.
+    TooLate,
 }
 
 /// The second extent is read from p0 alone, and p0's idle time ends while
-/// p1 says goodbye. No slot can be had, except after a renewal that hangs:
-/// then the first request for one fails.
+/// p1 says goodbye. No slot can be had, except once a renewal that hangs is
+/// given up: then the first request for one fails.
 async fn idle_through_a_goodbye(renewal: Renewal) {
     const TAKE: &str = "UPDATE provider_permits SET token = token + 1";
     const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
@@ -2198,11 +2205,14 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
             _ => TAKE,
         };
         *sql.fail_matching.borrow_mut() = Some((failing, 0));
-        if renewal == Renewal::Hangs {
-            hangs.set(true);
+        if matches!(renewal, Renewal::Hangs | Renewal::TooLate) {
+            hangs.set(renewal == Renewal::Hangs);
             sql.hang_exec_matching.set(Some(RENEW));
         }
-        rig.bridge.clock.advance_ms(IDLE_MS.into());
+        rig.bridge.clock.advance_ms(match renewal {
+            Renewal::TooLate => i64::from(READ_PERMIT_SECS) * 1000,
+            _ => IDLE_MS.into(),
+        });
         idle.notify_waiters();
         match renewal {
             Renewal::Works => goodbye.send(()).unwrap(),
@@ -2211,7 +2221,7 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
                 *sql.fail_matching.borrow_mut() = Some((TAKE, 0));
                 goodbye.send(()).unwrap();
             }
-            Renewal::Hangs => {
+            Renewal::Hangs | Renewal::TooLate => {
                 eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
                 sql.hang_exec_matching.set(None);
                 hangs.set(false);
