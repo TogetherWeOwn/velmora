@@ -2139,7 +2139,7 @@ enum Renewal {
     Works,
     FailsOnce,
     Hangs,
-    /// Hangs without a limit, and begins when the slot has run out.
+    /// Hangs, and begins when the slot has run out.
     TooLate,
 }
 
@@ -2154,6 +2154,8 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
     let test = async {
         let idle = Rc::new(tokio::sync::Notify::new());
         let idled = Rc::clone(&idle);
+        let given_up = Rc::new(tokio::sync::Notify::new());
+        let limit = Rc::clone(&given_up);
         let hangs = Rc::new(Cell::new(false));
         let hung = Rc::clone(&hangs);
         let pauses = Rc::new(Cell::new(0));
@@ -2163,13 +2165,16 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
                 paused.set(paused.get() + 1);
                 1
             }
-            _ if hung.get() && ms == READ_RENEW_SECS * 1000 => 1,
             _ => 60_000,
         });
         let sleeper: Sleeper = Rc::new(move |ms| match ms {
             IDLE_MS => {
                 let idled = Rc::clone(&idled);
                 Box::pin(async move { idled.notified().await })
+            }
+            _ if hung.get() && ms == READ_RENEW_SECS * 1000 => {
+                let limit = Rc::clone(&limit);
+                Box::pin(async move { limit.notified().await })
             }
             _ => timers(ms),
         });
@@ -2206,7 +2211,7 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
         };
         *sql.fail_matching.borrow_mut() = Some((failing, 0));
         if matches!(renewal, Renewal::Hangs | Renewal::TooLate) {
-            hangs.set(renewal == Renewal::Hangs);
+            hangs.set(true);
             sql.hang_exec_matching.set(Some(RENEW));
         }
         rig.bridge.clock.advance_ms(match renewal {
@@ -2222,7 +2227,11 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
                 goodbye.send(()).unwrap();
             }
             Renewal::Hangs | Renewal::TooLate => {
+                if renewal == Renewal::Hangs {
+                    given_up.notify_one();
+                }
                 eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
+                given_up.notify_one();
                 sql.hang_exec_matching.set(None);
                 hangs.set(false);
                 goodbye.send(()).unwrap();

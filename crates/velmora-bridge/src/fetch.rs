@@ -203,13 +203,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             return Ok(());
         }
         self.kept = None;
-        // After a timer that fired late the permit may have run out, which
-        // no renewal undoes, or run out while a renewal is under way.
-        let left = self.ms_until_last(0);
-        if left == 0 && self.permit.class.renew_secs().is_some() {
+        // After a timer that fired late the permit may have run out, or run
+        // out during the renewal. No socket is kept open past its end.
+        if self.permit.class.renew_secs().is_some() && self.ms_until_last(0) == 0 {
             self.session = None;
-            return Err(Stop::NoPermit);
         }
+        let left = match self.session {
+            Some(_) => self.ms_until_last(0),
+            None => u32::MAX,
+        };
         if let Some(lease) = lease {
             if !self.catalog.renew(lease, now).await? {
                 return Err(Stop::Fenced);
