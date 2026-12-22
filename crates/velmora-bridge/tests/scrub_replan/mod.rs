@@ -186,9 +186,8 @@ impl Relayed {
         let said = self.answer("inspect", std::slice::from_ref(&target)).await;
         let row = &said.1["rows"][0];
         assert_eq!(row["step"], "live", "{row}");
-        if let Some(at) = row.get("live_at") {
-            target["live_at"] = at.clone();
-        }
+        assert!(row["live_at"].is_i64(), "{row}");
+        target["live_at"] = row["live_at"].clone();
         target
     }
 
@@ -617,6 +616,47 @@ async fn a_dead_row_is_armed_only_as_the_operator_saw_it_and_with_its_copy() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_row_that_changes_under_an_operators_call_is_left_alone() {
+    let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let [o] = &r.dead(&[("a", 237)]).await[..] else {
+        panic!("one object");
+    };
+    let (id, g) = (o.extent.as_str(), o.generation.as_str());
+    let extent = |set: &str| format!("UPDATE extents SET {set} WHERE id = '{id}'");
+    let generation =
+        |state: &str| format!("UPDATE generations SET state = '{state}' WHERE id = '{g}'");
+    let lease = |until: &str| format!("UPDATE outbox SET lease_until = {until}");
+    let target = [r.target(o).await];
+    for action in ["arm", "undo"] {
+        let mut call = target.clone();
+        if action == "undo" {
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+            r.replaced(o).await;
+            call = [r.live(o).await];
+        }
+        for (change, back) in [
+            (
+                extent("safety_state = 'released'"),
+                extent("safety_state = 'held'"),
+            ),
+            (
+                extent("scrub_result = 'ok'"),
+                extent("scrub_result = 'repairing'"),
+            ),
+            (generation("superseded"), generation("live")),
+            (lease("9000000000000000"), lease("NULL")),
+        ] {
+            let before = r.rows(o).await;
+            let row = ("UPDATE outbox SET stage = ?3", 0, change.clone());
+            r.w.bridge().catalog.sql.before_matching.replace(Some(row));
+            assert_eq!(r.admin(action, &call).await, ["changed"], "{change}");
+            r.change(&back);
+            assert_eq!(r.rows(o).await, before, "{action}: {change}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn nothing_is_posted_until_the_copy_is_back_and_has_its_bytes() {
     for lost in [true, false] {
         let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
@@ -865,19 +905,23 @@ async fn a_replaced_plan_is_put_back_while_the_copy_is_held() {
     let fresh = ids(&r.w.plan(o).await);
     let posted = r.relay.posted_count().await;
     assert_eq!(r.rebuilt_plan(o).await, fresh);
+    let undo = [r.live(o).await];
 
+    let live = r.rows(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["another-activation"]);
+    assert_eq!(r.rows(o).await, live, "it names no activation");
     let lease = |until: &str| format!("UPDATE outbox SET lease_until = {until}");
     r.change(&lease("9000000000000000"));
     let leased = r.rows(o).await;
-    assert_eq!(r.admin("undo", &target).await, ["leased"]);
+    assert_eq!(r.admin("undo", &undo).await, ["leased"]);
     assert_eq!(r.rows(o).await, leased, "a job is at the row");
     r.change(&lease("NULL"));
 
     r.change("UPDATE outbox SET stage = 'dead', last_error = 'blob-error'");
     assert_eq!(r.admin("arm", &target).await, ["replaced"]);
-    assert_eq!(r.admin("undo", &target).await, ["undone"]);
+    assert_eq!(r.admin("undo", &undo).await, ["undone"]);
     let undone = r.rows(o).await;
-    assert_eq!(r.admin("undo", &target).await, ["undone"]);
+    assert_eq!(r.admin("undo", &undo).await, ["undone"]);
     assert_eq!(r.rows(o).await, undone, "a second call does nothing");
     assert_eq!(
         (r.w.plan(o).await, r.plan_rev(o).await),
@@ -893,7 +937,7 @@ async fn a_replaced_plan_is_put_back_while_the_copy_is_held() {
     assert_eq!(ids(&r.w.plan(o).await), fresh, "the plan proven before");
     assert_eq!(r.relay.posted_count().await, posted, "nothing sent again");
     let done = r.rows(o).await;
-    assert_eq!(r.admin("undo", &target).await, ["released"]);
+    assert_eq!(r.admin("undo", &[r.live(o).await]).await, ["released"]);
     assert_eq!(r.rows(o).await, done);
 }
 
@@ -914,12 +958,13 @@ async fn an_undo_sent_again_leaves_the_plan_that_went_live_since() {
     // the row, and its plan is proven and live again.
     assert_eq!(r.admin("arm", &target).await, ["armed"]);
     let armed = r.rows(o).await;
-    r.admin("undo", &undo).await;
+    assert_eq!(r.admin("undo", &undo).await, ["another-activation"]);
     assert_eq!(r.rows(o).await, armed, "the row is on its way again");
     r.replaced(o).await;
     let live = r.rows(o).await;
     let said = r.admin("undo", &undo).await;
     assert_eq!(r.rows(o).await, live, "{said:?} for the first activation");
+    assert_eq!(said, ["another-activation"]);
     assert_eq!(r.rebuilt_plan(o).await, fresh);
 
     assert_eq!(r.admin("undo", &[r.live(o).await]).await, ["undone"]);
@@ -952,7 +997,7 @@ async fn what_an_operator_did_for_one_loss_does_not_count_for_the_next() {
     r.w.align_clocks(o).await;
     r.lose_on_beta(&objs).await;
     let held = r.rows(o).await;
-    assert_eq!(r.admin("undo", &target).await, ["released"]);
+    assert_eq!(r.admin("undo", &[r.live(o).await]).await, ["released"]);
     assert_eq!(
         r.rows(o).await,
         held,

@@ -74,11 +74,15 @@ const GUARD_IDLE: &str =
       AND (lease_until IS NULL OR lease_until < ?4))";
 const GUARD_RECORD: &str = "INSERT INTO tx_guard(ok) SELECT 0 \
     WHERE COALESCE((SELECT v FROM scan_cursors WHERE k = ?1), '') <> ?2";
-const GUARD_PLAN: &str = concat!(
+const GUARD_PLAN: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM extents \
-       WHERE id = ?1 AND safety_state = 'held' AND scrub_result IN ",
+       WHERE id = ?1 AND safety_state = 'held' \
+         AND plan_rev = ?2 AND plan = ?3 AND cipher_sha256 = ?4)";
+const GUARD_REPAIR: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM extents \
+       WHERE id = ?1 AND scrub_result IN ",
     repairs!(),
-    " AND plan_rev = ?2 AND plan = ?3 AND cipher_sha256 = ?4) OR NOT ",
+    ") OR NOT ",
     live_ref!("?1")
 );
 
@@ -170,7 +174,7 @@ pub(super) async fn facts<S: Sql>(
     let posted_at: Option<i64> = r.opt_num()?;
     let reposted_at = r.opt_num()?;
     let plan = match (articles, packed) {
-        (Some(articles), Some(packed)) if posted_at.is_some() => Some(PlanForm {
+        (Some(articles), Some(packed)) => Some(PlanForm {
             rev,
             articles,
             packed,
@@ -245,24 +249,27 @@ pub(super) async fn cut_over<S: Sql>(
     let guard = (GUARD_LEASE, lease.clone());
     lease.truncate(4);
     lease.extend([text(OutboxStage::Post.as_str()), ms(now), ms(now)]);
-    let stmts = vec![
+    let mut stmts = vec![
         guard,
         (GUARD_RECORD, vec![k.clone(), text(cut.was)]),
         plan_is(&l.extent, cut.from, cut.cipher_sha256),
-        (
+    ];
+    if let Some((counting, required)) = cut.proof {
+        stmts.push((GUARD_REPAIR, vec![text(l.extent.as_str())]));
+        stmts.push((
             c.sql.dialect().pick(GUARD_PASSES, GUARD_PASSES_PG),
             vec![
                 text(l.extent.as_str()),
                 num(cut.to.rev),
                 num(cut.to.total()),
-                labels(cut.counting)?,
-                num(cut.required),
+                labels(counting)?,
+                num(required),
             ],
-        ),
-        set_plan(&l.extent, cut.to),
-        (SAVE, vec![k, text(cut.is)]),
-        (ADVANCE, lease),
-    ];
+        ));
+    }
+    stmts.push(set_plan(&l.extent, cut.to));
+    stmts.push((SAVE, vec![k, text(cut.is)]));
+    stmts.push((ADVANCE, lease));
     Ok(guarded(c, stmts).await? == Guard::Applied(()))
 }
 
@@ -287,6 +294,7 @@ pub(super) async fn move_row<S: Sql>(
         (GUARD_IDLE, idle),
         (GUARD_RECORD, vec![k.clone(), text(m.was)]),
         plan_is(extent, m.plan, m.cipher_sha256),
+        (GUARD_REPAIR, vec![text(extent.as_str())]),
     ];
     stmts.extend(m.restore.map(|plan| set_plan(extent, plan)));
     stmts.push((SAVE, vec![k, text(m.is)]));
@@ -304,6 +312,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (GUARD_IDLE, "TTTI"),
         (GUARD_RECORD, "TT"),
         (GUARD_PLAN, "TIBB"),
+        (GUARD_REPAIR, "T"),
         (SAVE, "TT"),
         (SET_PLAN, "TIIBBIII"),
         (MOVE_ROW, "TTTIIT"),

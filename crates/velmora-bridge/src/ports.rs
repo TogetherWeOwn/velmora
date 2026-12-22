@@ -2188,9 +2188,9 @@ pub trait Catalog {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Makes the replacement the extent's plan and the row's stage `post`.
-    /// One batch, or nothing: the lease is unexpired, a live generation
-    /// references the extent, its safety copy is held, its plan and digest
-    /// and the record are the ones given, and the passes are there.
+    /// One batch, or nothing: the lease is unexpired, the safety copy held,
+    /// plan, digest and record are the ones given and, with a `proof`, a live
+    /// generation references the extent in a scrub repair and it was passed.
     async fn replan_cut_over(
         &self,
         _l: &Lease,

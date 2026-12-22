@@ -122,6 +122,14 @@ Limits to know:
   it is not counted in `damaged`. When it has no pinned copy either and
   its key has an older generation, its record is not published over
   that generation and is listed under `damaged_unpublished`, as below.
+- An extent whose plan a scrub repair replaced after the restore point
+  has the older plan in the saved catalogue, and the newer one on record.
+  The older one is never written over the newer. A row in `post` takes the
+  recorded plan when its job runs. It posts nothing for that, needs neither
+  `SCRUB_REPLAN` switch, and verify decides its release as ever. Any other
+  row keeps the older plan, which the networks that did not lose it still
+  serve, until a scrub finds the loss again. A row in `verify` can end
+  `dead` for that loss, with its copy held: report it to Engineering.
 - An extent with neither a pinned copy nor an article plan record cannot
   be read. Its object is restored anyway, reads of it fail, and the replay
   lists it under `damaged`. The exception: when the key has an older
@@ -743,7 +751,7 @@ it. No build writes them yet. Any other value of the variable refuses to start.
 
 - A record is never renamed or moved: it is sealed under its
   whole name and would not open under another. Only an article plan is
-  rewritten, in every layout the extent has one in. Changing the setting
+  rewritten, and one that was replaced is in both layouts. Changing the setting
   changes where the next record goes, nothing else. It can be changed
   in either direction until a build has written segments (below); from
   then on `flat` is set only under the conditions of "Turning it off
@@ -2505,9 +2513,16 @@ A row has the attempts of any verify row for all of it. It posts one plan at mos
 
 Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
-*Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, name the row with `"action": "undo"` and the `plan_rev` of the plan that was replaced. That works while the safety copy is held, that is, until the release (`released` afterwards). The row is then `dead` again, and `arm` proves and uses the same new plan. Send `undo` again after a call without an answer. The outcome `changed` means that another call or job changed the row meanwhile: send `inspect` before anything else.
+*Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, send `inspect` with the `plan_rev` of the plan that was replaced, add the `live_at` it answers to the row, and send that with `"action": "undo"`:
 
-*The recovery record* (`m/art/<extent>`) follows the catalogue. A replacement is on record when its row leaves `post`, and an `undo` when it answered `undone`. Until then the record still names the plan before. A rebuild from the records in that time gives that plan, with the safety copy held: the new plan was read in full, and the old one is served by the networks that did not lose it. The next `post` job, `undo` or `arm` stores a record that a call left behind. Each put names the record it replaces, and R2 refuses it when another one is there by then. A put that arrives late therefore never brings back a plan that was replaced or undone since.
+```json
+{"action": "undo", "extents": [{"extent": "<extent>", "generation": "<generation>",
+  "plan_rev": 1, "cipher_sha256": "<64 hex digits>", "live_at": 1800000000000}]}
+```
+
+That works while the safety copy is held, that is, until the release (`released` afterwards). The row is then `dead` again, and `arm` proves and uses the same new plan. After a call without an answer send the same file again, with the same `live_at`: it finishes that undo and no other. When the row was armed again since, or the file has no `live_at`, the outcome is `another-activation` and nothing is changed. Take a new `live_at` only to undo the plan that is live now. The outcome `changed` means that another call or job changed the row meanwhile: send `inspect` before anything else.
+
+*The recovery record* (`m/art/<extent>`) follows the catalogue. A replacement is on record when its row leaves `post`, and an `undo` when it answered `undone`. Until then the record still names the plan before. A rebuild from the records in that time gives that plan, with the safety copy held: the new plan was read in full, and the old one is served by the networks that did not lose it. The next `post` job, `undo` or `arm` stores a record that a call left behind. Each put names the record it replaces, and R2 refuses it when another one is there by then. A put that arrives late therefore never brings back a plan that was replaced or undone since. A record of a later revision than the catalogue has had stays as it is, also after an `undo`: the catalogue was restored from before it.
 
 *Going back to an older Worker.* It reads a replaced plan as any packed plan. A row it finds in `verify` halfway ends its round and starts over on the plan the extent has. It stores a plan's record under the current `RECORD_LAYOUT` only, and over whatever is there. So turn both switches off first, and deploy it when this is `0`, usually within minutes:
 
@@ -2516,7 +2531,7 @@ SELECT count(*) FROM outbox o JOIN extents e ON e.id = o.extent_id
  WHERE o.stage = 'post' AND e.plan_rev > 1;
 ```
 
-After the newer Worker is back, send no `undo` for 15 minutes. A job of the older one can run that long. A catalogue restored from an export from before the replacement has the old plan, which the networks that did not lose it still serve.
+After the newer Worker is back, send no `undo` for 15 minutes. A job of the older one can run that long. Do not let an older Worker run the jobs of a catalogue restored from before a replacement: it writes the old plan over the record of the new one.
 
 **Watching it.** One row:
 

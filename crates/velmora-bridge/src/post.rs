@@ -52,7 +52,7 @@ use crate::ports::{
     NntpSession, Permit, PermitClass, SizeOutcome, LEASE_SECS, MAX_QUEUE_DELAY_SECS,
     NNTP_CALL_SECS, PERMIT_SECS,
 };
-use crate::recovery::{write_stored_plan, Layout};
+use crate::recovery::{read_plan_record, write_stored_plan, ArticleManifest, Layout};
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ExtentRow, FailClass, JobExtent,
     JobOutcome, OutboxStage, ProviderConfig, Result, SafetyState, SizeCommand, UnixMs,
@@ -345,6 +345,16 @@ impl From<BridgeError> for Stop {
 /// before it leaves that to its next run.
 const RECORD_TRIES: u32 = 4;
 
+/// What became of the recovery record of a plan.
+pub(crate) enum OnRecord {
+    Stored,
+    /// The catalogue has another plan by now.
+    Changed,
+    /// It names a later revision than this catalogue has had, which was
+    /// restored from before that one. It stays.
+    Newer(ArticleManifest),
+}
+
 pub(crate) fn backoff_secs(attempts: u32) -> u32 {
     let shift = attempts.saturating_sub(1).min(6);
     (RETRY_BASE_SECS << shift).min(RETRY_MAX_SECS)
@@ -446,7 +456,11 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn payload_of<'a>(cipher: &'a [u8], parity: &'a [Vec<u8>], row: &ArticleRow) -> Option<&'a [u8]> {
+pub(crate) fn payload_of<'a>(
+    cipher: &'a [u8],
+    parity: &'a [Vec<u8>],
+    row: &ArticleRow,
+) -> Option<&'a [u8]> {
     let start = usize::try_from(row.cipher_offset).ok()?;
     let len = usize::try_from(row.cipher_len).ok()?;
     match start.checked_sub(cipher.len()) {
@@ -852,9 +866,7 @@ where
         // The message-ids exist nowhere but the catalogue until this
         // record is stored: without it, a lost catalogue could not find
         // the extent on Usenet. Nothing is posted before it is durable.
-        if !self.record_plan(extent, &plan, extent.plan_rev > 1).await? {
-            return Err(Stop::Fenced);
-        }
+        self.put_on_record(lease, extent, &plan, &cipher).await?;
         let load_ms = self.clock.now().0 - started.0;
         crate::trace::note(&lease.extent, |t| t.load_ms = load_ms);
         let mut rows = plan.rows;
@@ -867,23 +879,25 @@ where
         })
     }
 
-    /// Stores the recovery record of the extent's `plan` where one is
-    /// written now and, if the plan was changed before (`replaced`), over
-    /// any other the extent has: a reader takes the first it finds.
-    /// `false`: the catalogue has another plan by now.
+    /// Stores the recovery record of the extent's `plan`. `known` is the
+    /// last revision this catalogue has had: past the first one the record
+    /// goes to every layout, because a reader takes the first it finds and
+    /// the first record of an upload may still arrive in either.
     pub(crate) async fn record_plan(
         &self,
         extent: &ExtentRow,
         plan: &StoredPlan,
-        replaced: bool,
-    ) -> Result<bool> {
+        known: u32,
+    ) -> Result<OnRecord> {
         for layout in Layout::all() {
-            let here = layout == self.cfg.records;
-            if (here || replaced) && !self.record_in(&layout, extent, plan, replaced).await? {
-                return Ok(false);
+            if known > 1 || layout == self.cfg.records {
+                let stored = self.record_in(&layout, extent, plan, known).await?;
+                if !matches!(stored, OnRecord::Stored) {
+                    return Ok(stored);
+                }
             }
         }
-        Ok(true)
+        Ok(OnRecord::Stored)
     }
 
     /// A put may reach the store long after its call was given up. Whoever
@@ -895,26 +909,29 @@ where
         layout: &Layout,
         extent: &ExtentRow,
         plan: &StoredPlan,
-        replaced: bool,
-    ) -> Result<bool> {
+        known: u32,
+    ) -> Result<OnRecord> {
         let name = layout.article_key(&extent.id);
         for run in 0..RECORD_TRIES {
             let mut seen = None;
             // The first record of an extent only has to find none.
-            if replaced || run > 0 {
+            if known > 1 || run > 0 {
                 seen = self.safety.tag(&name).await?;
                 let now = self.catalog.stored_plan(&extent.id).await?;
                 let [ids, wanted] = [&now, plan].map(|p| p.rows.iter().map(|a| &a.message_id));
                 if now.parity != plan.parity || !ids.eq(wanted) {
-                    return Ok(false);
+                    return Ok(OnRecord::Changed);
                 }
             }
-            if seen.is_none() && *layout != self.cfg.records {
-                return Ok(true);
+            if seen.is_some() {
+                let there = read_plan_record(&self.safety, &self.kek, &name, &extent.id).await?;
+                if let Some(newer) = there.filter(|there| there.plan_rev > known.max(1)) {
+                    return Ok(OnRecord::Newer(newer));
+                }
             }
             let (safety, kek, seen) = (&self.safety, &self.kek, seen.as_deref());
             if write_stored_plan(safety, kek, layout, extent, plan, seen).await? {
-                return Ok(true);
+                return Ok(OnRecord::Stored);
             }
         }
         Err(BridgeError::Blob("the plan record is being written".into()))

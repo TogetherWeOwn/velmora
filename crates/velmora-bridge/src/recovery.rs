@@ -1526,6 +1526,21 @@ pub struct PlanRead {
     pub unreadable: Vec<String>,
 }
 
+/// The plan record at `name`; `None` also for one that does not open or is
+/// of another extent.
+pub(crate) async fn read_plan_record<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+    extent: &ExtentId,
+) -> Result<Option<ArticleManifest>> {
+    match read::<B, K, ArticleManifest>(safety, kek, name).await {
+        Err(BridgeError::Blob(e)) => Err(BridgeError::Blob(e)),
+        Err(_) => Ok(None),
+        Ok(found) => Ok(found.filter(|r| r.extent_id == extent.as_str())),
+    }
+}
+
 pub async fn read_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,

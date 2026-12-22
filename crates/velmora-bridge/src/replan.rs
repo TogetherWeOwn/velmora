@@ -9,16 +9,18 @@ use velmora::rng::SystemRng;
 use crate::fetch::job_holder;
 use crate::jobs::{parity_job_bytes, JOB_OVERHEAD_BYTES};
 use crate::parity::{parity_count, ParityPlan};
-use crate::plan::{expand, plan_seeded, StoredPlan};
+use crate::plan::{expand, plan_seeded, repack, StoredPlan};
 use crate::pool::Pool;
 use crate::ports::{
     BlobStore, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector, PermitClass,
 };
-use crate::post::{sha256, stored_shards, Record, Round, Stop, POST_SOCKET_BYTES};
-use crate::recovery::{b64, opt_b64};
+use crate::post::{
+    payload_of, sha256, stored_shards, OnRecord, Record, Round, Stop, POST_SOCKET_BYTES,
+};
+use crate::recovery::{b64, opt_b64, ArticleManifest};
 use crate::types::{
-    BridgeError, ExtentId, ExtentRow, FailClass, GenerationId, OutboxStage, ProviderConfig, Result,
-    SafetyState, UnixMs, VerifyKind, VerifyResult,
+    ArticleState, BridgeError, ExtentId, ExtentRow, FailClass, GenerationId, OutboxStage,
+    ProviderConfig, Result, SafetyState, UnixMs, VerifyKind, VerifyResult,
 };
 use crate::verify::{
     label, release_backbones, release_labels, result_of, Staged, CURSOR_STEPS, MISSING_BACKOFF_SECS,
@@ -66,6 +68,40 @@ impl PlanForm {
         let parity = plan.parity_plan(id, size)?;
         Ok((plan, parity))
     }
+
+    /// With its parity articles counted.
+    fn counted(mut self, extent: &ExtentRow) -> Option<PlanForm> {
+        let (_, parity) = self.stored(extent).ok()?;
+        self.parity_articles = match parity {
+            Some(parity) => Some(u32::try_from(parity.articles.len()).ok()?),
+            None => None,
+        };
+        Some(self)
+    }
+
+    /// The plan of a recovery record, when it is one of these bytes.
+    fn recorded(
+        extent: &ExtentRow,
+        record: ArticleManifest,
+        cipher: &[u8],
+        now: UnixMs,
+    ) -> Option<PlanForm> {
+        let (id, size) = (&extent.id, extent.cipher_size);
+        let rows = record.rows(ArticleState::Posted).ok()?;
+        let of_cipher =
+            |a| payload_of(cipher, &[], a).is_some_and(|p| sha256(p) == a.payload_sha256);
+        let plan = PlanForm {
+            rev: record.plan_rev,
+            articles: u32::try_from(rows.len()).ok()?,
+            packed: repack(id, size, &rows, record.packed.as_deref())?,
+            parity: record.parity,
+            parity_articles: None,
+            // The record has no times.
+            posted_at: Some(now.0),
+            reposted_at: Some(now.0),
+        };
+        plan.counted(extent).filter(|_| rows.iter().all(of_cipher))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +144,10 @@ pub struct Replan {
     /// Set on a row an operator armed: the attempts it was dead with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<u32>,
+    /// When the plan of `Live` or `Undone` became the extent's. An undo
+    /// names it, so that one sent again undoes no later turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_at: Option<i64>,
     /// When the record was last written.
     at: i64,
 }
@@ -141,7 +181,7 @@ pub struct ReplanFacts {
     pub cipher_size: u64,
     pub cipher_sha256: [u8; 32],
     pub rev: u32,
-    /// The extent's plan, when it is packed and posted.
+    /// The extent's plan, when it is packed.
     pub plan: Option<PlanForm>,
     /// The record for the plan the extent has, as stored; empty: none.
     pub record: String,
@@ -155,6 +195,10 @@ impl ReplanFacts {
     fn released_since(&self, replan: &Replan) -> bool {
         self.released_at.is_some_and(|at| at.0 >= replan.at)
     }
+
+    fn posted_plan(&self) -> Option<&PlanForm> {
+        self.plan.as_ref().filter(|plan| plan.posted_at.is_some())
+    }
 }
 
 /// The replacement of `from` by `to`, for one guarded batch.
@@ -162,8 +206,9 @@ pub struct ReplanCut<'a> {
     pub from: &'a PlanForm,
     pub to: &'a PlanForm,
     pub cipher_sha256: &'a [u8; 32],
-    pub counting: &'a [String],
-    pub required: u32,
+    /// For a scrub repair: the networks that count, and how many of them
+    /// must have read all of `to`. `None`: `to` was on record already.
+    pub proof: Option<(&'a [String], u32)>,
     pub was: &'a str,
     pub is: &'a str,
 }
@@ -195,6 +240,8 @@ pub struct Target {
     pub generation: GenerationId,
     pub plan_rev: u32,
     pub cipher_sha256: String,
+    /// For `Undo`: the `live_at` that `Inspect` reported.
+    pub live_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +267,8 @@ pub struct RowReport {
     pub plan_rev: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_at: Option<i64>,
 }
 
 /// A replacement a job may work on, and its record as stored.
@@ -250,11 +299,11 @@ where
         if !cfg.replan && cfg.replan_recovery == 0 {
             return Ok(None);
         }
-        let Some(mut facts) = self.catalog.replan_facts(&extent.id).await? else {
+        let Some(facts) = self.catalog.replan_facts(&extent.id).await? else {
             return Ok(None);
         };
         let ready = facts.live && facts.repairing && facts.safety_state == SafetyState::Held;
-        let Some(plan) = facts.plan.take().filter(|_| ready) else {
+        let Some(plan) = facts.posted_plan().filter(|_| ready).cloned() else {
             return Ok(None);
         };
         let mut replan = match facts.record.is_empty() {
@@ -264,6 +313,7 @@ where
                 old: plan.clone(),
                 step: Step::Armed,
                 dead: None,
+                live_at: None,
                 at: self.clock.now().0,
             }),
             false => Replan::read(&facts.record),
@@ -412,7 +462,7 @@ where
             ),
             false => None,
         };
-        let mut next = PlanForm {
+        let next = PlanForm {
             rev: old.rev.checked_add(1)?,
             articles: u32::try_from(rows.len()).ok()?,
             packed,
@@ -421,12 +471,7 @@ where
             posted_at: None,
             reposted_at: None,
         };
-        let (_, parity) = next.stored(extent).ok()?;
-        next.parity_articles = match parity {
-            Some(parity) => Some(u32::try_from(parity.articles.len()).ok()?),
-            None => None,
-        };
-        Some(next)
+        next.counted(extent)
     }
 
     /// Sends every article of `next`, each asked for first, to the first
@@ -543,6 +588,7 @@ where
         let now = self.clock.now();
         let live = Replan {
             step: Step::Live(to.clone()),
+            live_at: Some(now.0),
             at: now.0,
             ..open.replan.clone()
         };
@@ -550,8 +596,7 @@ where
             from: &open.replan.old,
             to: &to,
             cipher_sha256: &extent.cipher_sha256,
-            counting: &counting,
-            required,
+            proof: Some((&counting, required)),
             was: &open.was,
             is: &live.text()?,
         };
@@ -564,13 +609,68 @@ where
         Ok(())
     }
 
-    /// Stores the recovery record of `old`, the extent's plan again after an
-    /// undo. `false`: it is not by now.
+    /// Stores the recovery record of the extent's `plan` for a post job. A
+    /// catalogue restored from before a replacement finds the replacement
+    /// there, which was proven before it was stored: the extent takes it
+    /// back, and the next job goes on with that.
+    pub(crate) async fn put_on_record(
+        &self,
+        lease: &Lease,
+        extent: &ExtentRow,
+        plan: &StoredPlan,
+        cipher: &[u8],
+    ) -> Staged<()> {
+        let record = match self.record_plan(extent, plan, extent.plan_rev).await? {
+            OnRecord::Stored => return Ok(()),
+            OnRecord::Changed => return Err(Stop::Fenced),
+            OnRecord::Newer(record) => record,
+        };
+        let facts = self.catalog.replan_facts(&extent.id).await?;
+        let facts = facts.ok_or(Stop::Fenced)?;
+        if let Some(Step::Undone(next)) = Replan::read(&facts.record).map(|replan| replan.step) {
+            // It was undone here, and that call ended before its record.
+            if record.packed.as_ref() == Some(&next.packed) {
+                return match self.record_plan(extent, plan, next.rev).await? {
+                    OnRecord::Stored => Ok(()),
+                    _ => Err(Stop::Fenced),
+                };
+            }
+        }
+        let now = self.clock.now();
+        let from = facts.plan.ok_or(Stop::fail(FailClass::Internal))?;
+        let to = PlanForm::recorded(extent, record, cipher, now)
+            .ok_or(Stop::fail(FailClass::Corrupt))?;
+        let live = Replan {
+            v: RECORD_VERSION,
+            cipher_sha256: extent.cipher_sha256.to_vec(),
+            old: from.clone(),
+            step: Step::Live(to.clone()),
+            dead: None,
+            live_at: Some(now.0),
+            at: now.0,
+        };
+        let cut = ReplanCut {
+            from: &from,
+            to: &to,
+            cipher_sha256: &extent.cipher_sha256,
+            proof: None,
+            was: &facts.record,
+            is: &live.text()?,
+        };
+        if self.catalog.replan_cut_over(lease, &cut, now).await? {
+            self.notify_at(lease, OutboxStage::Post, now).await;
+        }
+        Err(Stop::Fenced)
+    }
+
+    /// Stores the recovery record of `old`, the extent's plan again after
+    /// `undone` was. `false`: it is not by now.
     async fn record_undone(
         &self,
         extent: &ExtentId,
         generation: &GenerationId,
         old: &PlanForm,
+        undone: &PlanForm,
     ) -> Result<bool> {
         let Some(job) = self.catalog.job_extent(extent, generation).await? else {
             return Ok(false);
@@ -580,7 +680,8 @@ where
             ..job.extent
         };
         let (plan, _) = old.stored(&row)?;
-        self.record_plan(&row, &plan, true).await
+        let on = self.record_plan(&row, &plan, undone.rev).await?;
+        Ok(!matches!(on, OnRecord::Changed))
     }
 
     /// One named row. Everything is read again and checked against what
@@ -595,6 +696,7 @@ where
             attempts: None,
             plan_rev: None,
             step: None,
+            live_at: None,
         };
         let Some(facts) = facts else {
             return Ok(report);
@@ -609,6 +711,7 @@ where
         report.attempts = Some(facts.attempts);
         report.plan_rev = Some(facts.rev);
         report.step = replan.as_ref().map(|r| r.step.name());
+        report.live_at = replan.as_ref().and_then(|r| r.live_at);
         report.outcome = if facts.generation != target.generation {
             "another-generation"
         } else if hex(&facts.cipher_sha256) != target.cipher_sha256 {
@@ -657,7 +760,7 @@ where
         if let Some(refused) = refused {
             return Ok(refused);
         }
-        let Some(plan) = &facts.plan else {
+        let Some(plan) = facts.posted_plan() else {
             return Ok("no-packed-plan");
         };
         let counting = release_labels(&self.cfg.providers);
@@ -681,7 +784,7 @@ where
             // proven again, not drawn again. The undo may have ended before
             // it stored the plan record.
             Some(Step::Undone(next)) => {
-                let recorded = self.record_undone(&target.extent, &facts.generation, plan);
+                let recorded = self.record_undone(&target.extent, &facts.generation, plan, &next);
                 if !recorded.await? {
                     return Ok("changed");
                 }
@@ -696,6 +799,7 @@ where
             old: plan.clone(),
             step,
             dead: Some(facts.attempts),
+            live_at: None,
             at: now.0,
         };
         let row = ReplanMove {
@@ -724,14 +828,17 @@ where
         let (Some(mut replan), Some(plan)) = (replan, &facts.plan) else {
             return Ok("not-replaced");
         };
-        match &replan.step {
-            Step::Undone(_) => {}
+        if replan.live_at != target.live_at {
+            return Ok("another-activation");
+        }
+        let undone = match replan.step.clone() {
+            Step::Undone(_) | Step::Live(_) if facts.safety_state != SafetyState::Held => {
+                return Ok("released");
+            }
+            Step::Undone(next) => next,
             Step::Live(next) if next.same(plan) => {
                 let now = self.clock.now();
-                if facts.safety_state != SafetyState::Held
-                    || !facts.repairing
-                    || facts.released_since(&replan)
-                {
+                if !facts.repairing || facts.released_since(&replan) {
                     return Ok("released");
                 }
                 if facts.lease_until.is_some_and(|until| until >= now) {
@@ -754,13 +861,15 @@ where
                 if !self.catalog.replan_move(&target.extent, &row, now).await? {
                     return Ok("changed");
                 }
+                next
             }
             _ => return Ok("not-replaced"),
-        }
+        };
         // The recovery record last: until it is written it names the plan
         // that was undone, which was proven. A call that ends before that
         // is finished by the next one, or by `arm`.
-        let recorded = self.record_undone(&target.extent, &facts.generation, &replan.old);
+        let (row, old) = (&target.extent, &replan.old);
+        let recorded = self.record_undone(row, &facts.generation, old, &undone);
         Ok(match recorded.await? {
             true => "undone",
             false => "changed",

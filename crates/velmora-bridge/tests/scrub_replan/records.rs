@@ -20,11 +20,6 @@ pub(super) fn layouts() -> [Under; 4] {
     ]
 }
 
-/// How many records a repair under `under` keeps equal.
-fn copies([stored, now]: &Under) -> u32 {
-    1 + u32::from(stored != now)
-}
-
 async fn lost_under([stored, now]: &Under, set: &[(&str, &str)], seed: u8) -> (Relayed, Obj) {
     let mut r = relayed(set).await;
     cfg_mut(&mut r.w).records = stored.clone();
@@ -165,8 +160,9 @@ async fn an_undo_cut_off_anywhere_is_finished_by_the_next_call() {
                 assert_eq!(r.admin("arm", &target).await, ["armed"], "{case}");
             }
             r.replaced(&o).await;
+            let undo = [r.live(&o).await];
             wire.arm(after, trip);
-            let said = r.admin("undo", &target).await;
+            let said = r.admin("undo", &undo).await;
             let cut = wire.tripped();
             wire.disarm();
             if !cut {
@@ -174,7 +170,8 @@ async fn an_undo_cut_off_anywhere_is_finished_by_the_next_call() {
                 break;
             }
             if r.plan_rev(&o).await == "1" {
-                assert_eq!(r.admin(next[0], &target).await, [next[1]], "{case}");
+                let again = if next[0] == "undo" { &undo } else { &target };
+                assert_eq!(r.admin(next[0], again).await, [next[1]], "{case}");
                 assert_eq!(ids(&r.w.plan(&o).await), old, "{case}");
             }
             let plan = ids(&r.w.plan(&o).await);
@@ -269,8 +266,8 @@ fn before_record(
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_undo_that_writes_late_leaves_the_plan_released_since_on_record() {
-    for under in layouts() {
-        for (skip, again) in (0..copies(&under)).flat_map(|n| [(n, true), (n, false)]) {
+    for (at, under) in layouts().into_iter().enumerate() {
+        for (skip, again) in [(0, at % 2 == 0), (1, at % 2 == 1)] {
             let case = format!("{under:?}, write {skip}, a second undo: {again}");
             let (r, o) = dead_under(&under, 221).await;
             let target = [r.target(&o).await];
@@ -278,12 +275,13 @@ async fn an_undo_that_writes_late_leaves_the_plan_released_since_on_record() {
             r.replaced(&o).await;
             let fresh = ids(&r.w.plan(&o).await);
 
+            let live = [r.live(&o).await];
             let late = hold_record(&r, skip);
-            let mut undo = Box::pin(r.admin("undo", &target));
+            let mut undo = Box::pin(r.admin("undo", &live));
             assert!(!ended(undo.as_mut(), || late.held.get()).await, "{case}");
             assert_eq!(r.plan_rev(&o).await, "1");
             if again {
-                assert_eq!(r.admin("undo", &target).await, ["undone"]);
+                assert_eq!(r.admin("undo", &live).await, ["undone"]);
             }
             assert_eq!(r.admin("arm", &target).await, ["armed"]);
             assert_eq!(r.finish(&o, &[0, 1]).await, "done");
@@ -301,7 +299,7 @@ async fn an_undo_that_writes_late_leaves_the_plan_released_since_on_record() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_job_that_writes_late_leaves_the_plan_put_back_since_on_record() {
     for under in layouts() {
-        for skip in 0..copies(&under) {
+        for skip in [0, 1] {
             let case = format!("{under:?}, write {skip}");
             let (r, o) = dead_under(&under, 222).await;
             let target = [r.target(&o).await];
@@ -318,7 +316,7 @@ async fn a_job_that_writes_late_leaves_the_plan_put_back_since_on_record() {
                 r.carry(1).await;
             };
             r.replaced(&o).await;
-            assert_eq!(r.admin("undo", &target).await, ["undone"]);
+            assert_eq!(r.admin("undo", &[r.live(&o).await]).await, ["undone"]);
 
             late.go.send(()).unwrap();
             job.await;
@@ -352,10 +350,11 @@ async fn a_call_overtaken_anywhere_leaves_the_plan_of_the_others_on_record() {
                 r.replaced(&o).await;
             }
             r.due(&o).await;
+            let live = [r.live(&o).await];
             let wire = r.w.rig.trip();
             let mut late = Box::pin(async {
                 match undo {
-                    true => drop(r.admin("undo", &target).await),
+                    true => drop(r.admin("undo", &live).await),
                     false => drop(r.job(&o).await),
                 }
             });
@@ -365,7 +364,7 @@ async fn a_call_overtaken_anywhere_leaves_the_plan_of_the_others_on_record() {
                 break;
             }
             r.due(&o).await;
-            assert_eq!(r.admin("undo", &target).await, ["undone"], "{case}");
+            assert_eq!(r.admin("undo", &live).await, ["undone"], "{case}");
             if undo {
                 assert_eq!(r.admin("arm", &target).await, ["armed"], "{case}");
                 r.replaced(&o).await;
@@ -373,15 +372,11 @@ async fn a_call_overtaken_anywhere_leaves_the_plan_of_the_others_on_record() {
             let plan = ids(&r.w.plan(&o).await);
             wire.release();
             late.await;
-            if r.plan_rev(&o).await == "1" && undo {
-                // It had not looked at the row yet, and undid this one too.
-                assert_eq!(r.w.stage(&o).await, "dead", "{case}");
-            } else {
-                assert_eq!(ids(&r.w.plan(&o).await), plan, "{case}");
-            }
-            r.recovers(&o, &ids(&r.w.plan(&o).await), &case).await;
-            if r.plan_rev(&o).await == "2" {
-                assert_eq!(r.admin("undo", &target).await, ["undone"], "{case}");
+            assert_eq!(ids(&r.w.plan(&o).await), plan, "{case}");
+            r.recovers(&o, &plan, &case).await;
+            if undo {
+                let undone = r.admin("undo", &[r.live(&o).await]).await;
+                assert_eq!(undone, ["undone"], "{case}");
             }
         }
     }
