@@ -789,7 +789,35 @@ impl Sql for FailSql {
         }
         call.await
     }
-    async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+    async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        self.faulted_batch(stmts, true).await
+    }
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.faulted_batch(stmts, false).await
+    }
+}
+
+impl FailSql {
+    async fn send_batch(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+        serialized: bool,
+    ) -> Result<Vec<u64>> {
+        if serialized {
+            self.inner.batch(stmts).await
+        } else {
+            self.inner.batch_unserialized(stmts).await
+        }
+    }
+
+    async fn faulted_batch(
+        &self,
+        mut stmts: Vec<(&'static str, Vec<SqlValue>)>,
+        serialized: bool,
+    ) -> Result<Vec<u64>> {
         self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() && !stmts.is_empty() {
             self.frozen_write_attempts
@@ -859,7 +887,7 @@ impl Sql for FailSql {
             .is_some_and(|text| stmts.iter().any(|(sql, _)| sql.contains(text)));
         if lose {
             self.lose_batch_matching.set(None);
-            self.inner.batch(stmts).await?;
+            self.send_batch(stmts, serialized).await?;
             return Err(BridgeError::Sql("no answer".into()));
         }
         let stall = self.stall_batch_key.get().is_some_and(|key| {
@@ -867,7 +895,9 @@ impl Sql for FailSql {
                 |(_, params)| matches!(params.first(), Some(SqlValue::Text(found)) if found == key),
             )
         });
-        let call = self.trip.guard(sql_down, self.inner.batch(stmts));
+        let call = self
+            .trip
+            .guard(sql_down, self.send_batch(stmts, serialized));
         if stall {
             self.stall_batch_key.set(None);
             self.selected_batch.arm(0, Trip::Stall);
