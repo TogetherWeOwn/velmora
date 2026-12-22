@@ -7,11 +7,13 @@ use super::{
     equal, generation, md5_hex, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget,
     Clock, Copied, Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Plan, Read,
     ReadChunk, Span, UnixMs, Walked, What, CONCURRENCY, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS,
-    WANT_KEY,
+    WALK_INTERVAL_MS, WANT_KEY,
 };
 
 const PREFIX: &str = "h:";
 const AFTER_KEY: &str = "rc/held-after";
+/// When a pass last left an expired hold to the walk.
+const LEFT_KEY: &str = "rc/held-left";
 const QUOTA: usize = JOB_COPIES / 4;
 const MAX_AGE_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -109,9 +111,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known.changed = true;
     }
 
-    /// The walk can send an old generation while a plan is still absent.
-    /// Do that here only after checking every dependency, including plans
-    /// that arrived without a hint. A failed check is left to the walk.
+    /// Sends an old generation once every plan it names is over there,
+    /// including plans that arrived without a hint. A plan that is still
+    /// absent can lose its hint when it is written, so that hold is left to
+    /// the walk, as is one whose check fails.
     async fn repair_expired(
         &self,
         key: &str,
@@ -136,7 +139,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             counts.copied += results.iter().filter(|&&plan| plan == Plan::Sent).count() as u64;
             if results
                 .iter()
-                .any(|plan| !matches!(plan, Plan::There | Plan::Sent | Plan::Absent))
+                .any(|plan| !matches!(plan, Plan::There | Plan::Sent))
             {
                 return None;
             }
@@ -154,6 +157,13 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         };
         budget.timing.generation_ms += self.elapsed_ms(started);
         Some(result)
+    }
+
+    async fn left_lately(&self, pass: UnixMs) -> bool {
+        match self.read_time(LEFT_KEY).await {
+            Ok(left) => left.is_some_and(|at| pass.0.saturating_sub(at) < WALK_INTERVAL_MS),
+            Err(_) => true,
+        }
     }
 
     pub(super) async fn retry_held(
@@ -294,18 +304,27 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         // Once a hold has expired, later slices can take longer than the walk
         // to settle what this one left. An expired hold goes only when that
-        // walk is asked for.
+        // walk is asked for. The walk can run before a missing plan is written,
+        // so for a day each hold that expires asks for another.
         let unrepaired = keys[..done]
             .iter()
             .filter(|(key, written)| has_expired(*written) && known.holds(key));
         let left: Vec<_> = unrepaired.chain(&keys[done..]).collect();
         let late = keys.iter().any(|(_, written)| has_expired(*written));
-        if late && !left.is_empty() && self.ask_for_held_walk(known).await {
-            for (key, _) in left.iter().filter(|(_, written)| has_expired(*written)) {
-                known.forget(key);
-                known.forget_hold(key);
+        if late
+            && (!left.is_empty() || self.left_lately(pass).await)
+            && self.ask_for_held_walk(known).await
+        {
+            let expired: Vec<_> = left.iter().filter(|(_, at)| has_expired(*at)).collect();
+            if !expired.is_empty() && self.save_time(LEFT_KEY, pass).await.is_err() {
+                known.mark_failed = true;
+            } else {
+                for (key, _) in expired {
+                    known.forget(key);
+                    known.forget_hold(key);
+                }
             }
-            budget.timing.held_walk_requested += left.len() as u64;
+            budget.timing.held_walk_requested += left.len().max(1) as u64;
         }
         if let Some((key, _)) = keys[..done].last() {
             let mark = Rotation {

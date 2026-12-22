@@ -59,10 +59,12 @@
 //!   answer, the record is read and its plans are looked at as above.
 //!   A plan that is written but whose hint was lost is so left to the
 //!   walk, which a hint that is given up asks for. The opt-in sweep
-//!   also rechecks a small expired hold directly, sending any plans
-//!   it can find before the generation. If a hold has expired and the
-//!   pass cannot repair it, or does not come to every hold, it asks
-//!   for the walk ([`WANT_KEY`]).
+//!   also rechecks a small expired hold directly, and sends the record
+//!   once every plan it names is over there. If a hold has expired and
+//!   the pass cannot repair it, or does not come to every hold, it asks
+//!   for the walk ([`WANT_KEY`]). That walk can run before a missing
+//!   plan is written, so for a day after it leaves an expired hold,
+//!   every hold that expires asks for the walk too.
 //! - **A segmented generation record is sent after its segments.** Its
 //!   head stands where a record of one document stands, and names the
 //!   segments that hold its extents ([`GenerationHead`]). The job that
