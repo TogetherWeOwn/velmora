@@ -66,11 +66,10 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
-/// An acquire counts the slots of its provider and of its pool, so it names
-/// both, and two that share a limit follow each other. A renewal names nothing:
-/// an acquire frees the expired slots that it does not count, and takes a slot
-/// only if it is still expired, so the row orders the two. A count that misses
-/// a release refuses, and never grants too much.
+/// An acquire names its provider and its pool, whose slots it counts. A renewal
+/// names nothing: an acquire frees every expired slot of theirs, or takes one
+/// only if it is still expired, so the slot's row orders the two. A count that
+/// misses a release refuses, and never grants too much.
 const PERMITS: &str = "provider_permits";
 
 const fn ttl_ms(class: PermitClass) -> i64 {
