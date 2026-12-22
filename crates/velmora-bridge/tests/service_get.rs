@@ -1940,17 +1940,22 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT 0 AS packed").await;
+    stalled_lookup_closes_connections("SELECT 0 AS packed", false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
+    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)", false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_slot_request_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("UPDATE provider_permits SET token = token + 1").await;
+    stalled_lookup_closes_connections("UPDATE provider_permits SET token = token + 1", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_is_dropped_without_a_goodbye() {
+    stalled_lookup_closes_connections("SELECT 0 AS packed", true).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2250,7 +2255,8 @@ async fn slow_goodbye_closes_connections(
     local.run_until(test).await;
 }
 
-async fn stalled_lookup_closes_connections(stalled: &'static str) {
+/// `outlived`: the slots run out before the lookup, and no goodbye ends.
+async fn stalled_lookup_closes_connections(stalled: &'static str, outlived: bool) {
     let local = tokio::task::LocalSet::new();
     let test = async {
         let cold = cold_rig_on(2, Some(short_idle_sleeper()), Some(local_spawner())).await;
@@ -2262,6 +2268,14 @@ async fn stalled_lookup_closes_connections(stalled: &'static str) {
         }
         let sql = &rig.bridge.catalog.sql;
         sql.stall_query_matching.set(Some((stalled, 1)));
+        if outlived {
+            let bridge = Rc::downgrade(&rig.bridge);
+            rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+                before_quit(|_| Some(Box::pin(std::future::pending())));
+                let clock = &bridge.upgrade().unwrap().clock;
+                clock.advance_ms(i64::from(READ_PERMIT_SECS) * 1000);
+            })));
+        }
         let req = cold.signer.sign(
             rig.now(),
             Method::Get,
