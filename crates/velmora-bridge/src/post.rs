@@ -53,6 +53,7 @@ use crate::ports::{
     NNTP_CALL_SECS, PERMIT_SECS,
 };
 use crate::recovery::{read_plan_record, write_stored_plan, ArticleManifest, Layout};
+use crate::scrub::REPIN_MIN_LOSS_AGE_MS;
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ExtentRow, FailClass, JobExtent,
     JobOutcome, OutboxStage, ProviderConfig, Result, SafetyState, SizeCommand, UnixMs,
@@ -913,18 +914,19 @@ where
         known: u32,
     ) -> Result<OnRecord> {
         let name = layout.article_key(&extent.id);
+        // The scrub repairs no loss before it is this old, so no plan of a
+        // younger extent was replaced.
+        let replaceable = extent.created_at.plus_ms(REPIN_MIN_LOSS_AGE_MS) <= self.clock.now();
         for run in 0..RECORD_TRIES {
             let mut seen = None;
-            // The first record of an extent only has to find none.
-            if known > 1 || run > 0 {
+            // The first record of a new extent only has to find none.
+            if known > 1 || run > 0 || replaceable {
                 seen = self.safety.tag(&name).await?;
                 let now = self.catalog.stored_plan(&extent.id).await?;
                 let [ids, wanted] = [&now, plan].map(|p| p.rows.iter().map(|a| &a.message_id));
                 if now.parity != plan.parity || !ids.eq(wanted) {
                     return Ok(OnRecord::Changed);
                 }
-            }
-            if seen.is_some() {
                 // A job that ended between its two puts left the newer one
                 // in a single layout, which may be the other.
                 for at in Layout::all().map(|at| at.article_key(&extent.id)) {
