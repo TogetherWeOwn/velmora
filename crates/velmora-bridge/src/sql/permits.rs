@@ -26,19 +26,11 @@
 //! read in flight does not take an address away from the jobs, and the
 //! jobs never take the last one from the reads.
 //!
-//! # Late renewals
-//!
-//! Before a slot is taken on a provider with `max_ips` or in a pool,
-//! every slot there that has expired is freed. A renewal carries the time
-//! its caller read before the round trip, so one that arrives late could
-//! otherwise extend a slot that had expired by the time another holder
-//! was let in, and put one too many there. A freed slot cannot be renewed.
-//!
-//! An older Worker frees no slots of a pool, so a renewal also looks for
-//! itself. An expiry less the lifetime of its class is the time of the
-//! last acquire or renewal: if that is past the end of this lease on
-//! another slot of the pool, this lease has ended and its place may be
-//! taken. The slots a gate has seized carry no such time.
+//! Before a slot is taken on such a provider or in a pool, every slot
+//! there that has expired is freed. A renewal carries the time read before
+//! the round trip, so one that arrives late could otherwise extend a
+//! slot that had expired by the time another holder was let in, and put
+//! one too many there. A freed slot cannot be renewed.
 //!
 //! # Lifetimes
 //!
@@ -352,6 +344,10 @@ const ACQUIRE_DRILL: &str = "UPDATE provider_permits SET token = token + 1, hold
 const REAP_EXPIRED: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
              WHERE (provider_id = ?1 OR pool = ?3) AND lease_until > 0 AND lease_until < ?2";
 
+// An older Worker's acquire frees no slots of a pool. An expiry less the
+// lifetime of its class is the time of the slot's last acquire or renewal, so
+// a later time in the pool means that this lease has ended. `?7` leaves out
+// the slots that a gate has seized.
 const RENEW_PERMIT: &str = "UPDATE provider_permits \
          SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
          WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5 \
