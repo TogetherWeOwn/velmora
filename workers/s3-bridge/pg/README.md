@@ -27,8 +27,9 @@ write:
 - a download's one-row writes, with no lock: cache fill, safety-copy repair, read
   time, provider health and permit release;
 - a permit acquire or renewal, which shares W1. An acquire also takes a key for
-  its provider and one for its pool. While another session holds or awaits W1
-  alone, both lock `provider_permits` instead.
+  its provider and one for its pool, and passes over a slot whose renewal is still
+  open. While another session holds or awaits W1 alone, both lock
+  `provider_permits` instead.
 
 A download that repairs a safety copy joins the queue only if the object was
 deleted in the meantime. The read-only login has

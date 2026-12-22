@@ -1305,8 +1305,8 @@ mod renewal_beside_an_acquire {
     use std::{future::Future, pin::pin, time::Duration};
 
     /// A Worker from before permits left the catalogue's writer lock, before an
-    /// acquire freed the expired permits of its pool or looked again at the slot
-    /// it takes, and before a renewal looked for a later caller in its pool.
+    /// acquire freed the expired permits of its pool or locked the slot that it
+    /// takes, and before a renewal looked for a later caller in its pool.
     struct Older<'a>(&'a TestSql);
 
     impl Older<'_> {
@@ -1323,8 +1323,7 @@ mod renewal_beside_an_acquire {
         }
     }
 
-    const TAKE: &str = "AND lease_until < ?5 AND slot = (";
-    const OLDER_TAKE: &str = "AND slot = (";
+    const LOCKED: &str = " FOR UPDATE SKIP LOCKED";
     const RENEWAL: &str = "THEN ?4 ELSE ?6";
     const OLDER_RENEWAL: &str = "UPDATE provider_permits \
         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
@@ -1335,11 +1334,11 @@ mod renewal_beside_an_acquire {
             self.0.dialect()
         }
         async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-            if !sql.contains(TAKE) {
+            if !sql.contains(LOCKED) {
                 return self.0.query(sql, params).await;
             }
             // A batch returns no rows, so the slot it took is read after it.
-            let take: &'static str = sql.replacen(TAKE, OLDER_TAKE, 1).leak();
+            let take: &'static str = sql.replacen(LOCKED, "", 1).leak();
             if self.alone(vec![(take, params.to_vec())]).await? == [0] {
                 return Ok(Vec::new());
             }
