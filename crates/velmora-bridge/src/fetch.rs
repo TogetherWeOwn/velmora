@@ -1836,12 +1836,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         });
                     }
                 }
-                // After `held` was asked: this may end the live sessions.
-                self.close_rest(dead).await;
-                if fatal {
-                    failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
-                    break 'phases;
-                }
                 for i in 0..order.len() {
                     full[i] &= !slow.iter().any(|s| s.provider.id == order[i].id);
                 }
@@ -1851,7 +1845,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &slow {
                     free_pool_slot(s.provider, order, full);
                 }
-                self.close_rest(slow).await;
+                // In one wait, so that no open session is out of its sight,
+                // and after `held` was asked: it may end the live ones.
+                dead.append(&mut slow);
+                self.close_rest(dead).await;
+                if fatal {
+                    failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
+                    break 'phases;
+                }
             }
         }
         match failure {
