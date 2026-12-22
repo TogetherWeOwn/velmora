@@ -418,6 +418,25 @@ test("analytics instruments authenticated HTML, including a conditional navigati
   assert.doesNotMatch(invalid.headers.get("content-security-policy"), /cloudflareinsights/);
 });
 
+test("only the release check is told which version answered", async () => {
+  const smokeId = "0123456789abcdef.access";
+  const up = fakeUpstream(() => new Response("<ListAllMyBucketsResult></ListAllMyBucketsResult>"));
+  const down = fakeUpstream(() => new Response("", { status: 500 }));
+  const settings = { SMOKE_ACCESS_CLIENT_ID: smokeId, CF_VERSION_METADATA: { id: "this-version" } };
+  const smoke = { "cf-access-jwt-assertion": await issuer.token({ type: "app", common_name: smokeId, email: undefined }) };
+  const version = async (upstream, path, headers, extra = settings) => {
+    const res = await call(upstream, path, { headers }, extra);
+    return [res.status, res.headers.get("x-console-version")];
+  };
+  for (const path of ["/", "/app.js", "/api/session", "/api/buckets"]) {
+    assert.deepEqual(await version(up, path, smoke), [200, "this-version"], path);
+    assert.deepEqual(await version(up, path, {}), [200, null], `${path} for a person`);
+  }
+  assert.deepEqual(await version(down, "/api/buckets", smoke), [502, "this-version"]);
+  assert.deepEqual(await version(up, "/api/list?bucket=files", smoke), [403, null]);
+  assert.deepEqual(await version(up, "/", smoke, { SMOKE_ACCESS_CLIENT_ID: smokeId }), [200, null]);
+});
+
 test("a query value with ( ) ! * is sent encoded exactly as it was signed", async () => {
   const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
   await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("Photos (2019)!*/"));

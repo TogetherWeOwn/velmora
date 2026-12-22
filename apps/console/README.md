@@ -111,12 +111,21 @@ plain-text Worker variable `SMOKE_ACCESS_CLIENT_ID` on `velmora-console` is set
 to the same client id. While any of the three secrets is unset, `deploy-console`
 skips with a warning and the S3 Worker still deploys, and the
 `deploy / production` status says so. The smoke runs as a machine identity,
-never a human session: the deploy exchanges the token for a `CF_Authorization`
-cookie for each smoke attempt and never passes it to a child process. The job
+never a human session: every authenticated check sends the token as Access
+headers straight to the console hostname. It relies on no cookie, follows no
+redirect and never passes the token to a child process. The job
 checks the workflow's version and Access smoke readback before and after
 promotion and rolls back automatically if verification of the new version
 fails. After a deploy, watch production errors and health; on a regression, fix
 forward or merge a revert, which deploys the same way.
+
+For a while after a promotion Cloudflare still sends some requests to the
+previous version. The console therefore names its version in the
+`x-console-version` header, only on answers to the smoke token. The release
+passes when one complete attempt gets that header from the new version on every
+authenticated check. It retries for up to three minutes and keeps enough of the
+job's time to roll back. Failures print the checked path, the status and whether
+the new version answered.
 
 The first release that carries the service-token check runs while the active
 version cannot yet accept the token. Create the Access service token, its
