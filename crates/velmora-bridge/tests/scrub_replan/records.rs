@@ -1,0 +1,328 @@
+//! What the recovery records say of a plan that is replaced or put back:
+//! the plan the catalogue has, also when a job or a call writes late.
+
+use futures_util::FutureExt as _;
+use tokio::sync::oneshot;
+use velmora_bridge::recovery::read_article_plan;
+
+use super::*;
+
+/// The layout at the upload, and the one new records get at the repair.
+type Under = [Layout; 2];
+
+fn layouts() -> [Under; 4] {
+    let [flat, tenant] = Layout::all();
+    [
+        [flat.clone(), flat.clone()],
+        [tenant.clone(), tenant.clone()],
+        [flat.clone(), tenant.clone()],
+        [tenant, flat],
+    ]
+}
+
+/// How many records a repair under `under` keeps equal.
+fn copies([stored, now]: &Under) -> u32 {
+    1 + u32::from(stored != now)
+}
+
+async fn lost_under([stored, now]: &Under, set: &[(&str, &str)], seed: u8) -> (Relayed, Obj) {
+    let mut r = relayed(set).await;
+    cfg_mut(&mut r.w).records = stored.clone();
+    let o = r.lost_on_beta(&[("a", seed)]).await.remove(0);
+    cfg_mut(&mut r.w).records = now.clone();
+    (r, o)
+}
+
+async fn dead_under(under: &Under, seed: u8) -> (Relayed, Obj) {
+    let (r, o) = lost_under(under, &[("SCRUB_REPLAN_RECOVERY", "1")], seed).await;
+    assert_eq!(r.finish(&o, &[0, 1]).await, "dead");
+    (r, o)
+}
+
+impl Relayed {
+    /// The plan in the recovery records, for a reader that looks in the
+    /// layout `first` first.
+    pub(super) async fn recorded(&self, o: &Obj, first: &Layout) -> Vec<String> {
+        let b = self.w.bridge();
+        let read = read_article_plan(&b.safety.inner, &b.kek, &o.extent, first);
+        let read = read.await.unwrap();
+        assert!(read.unreadable.is_empty(), "{:?}", read.unreadable);
+        ids(&read.record.unwrap().rows(ArticleState::Posted).unwrap())
+    }
+
+    /// The records say `plan`, a catalogue rebuilt from them has it, and
+    /// the object reads back through that one from the networks alone.
+    async fn recovers(&self, o: &Obj, plan: &[String], case: &str) {
+        for first in Layout::all() {
+            assert_eq!(self.recorded(o, &first).await, plan, "{case}: {first:?}");
+        }
+        let other = self.rebuilt().await;
+        let catalogue = &other.bridge.catalog;
+        let rebuilt = catalogue.articles(&o.extent).await.unwrap();
+        assert_eq!(ids(&rebuilt), plan, "{case}");
+        let providers = &other.bridge.cfg.providers;
+        catalogue.seed_permits(providers).await.unwrap();
+        let signer = other.key(AKID, secret(), KeyStatus::Active).await;
+        other.grant(AKID, &self.w.bucket, Perm::Rw).await;
+        let object = path(BUCKET, "a");
+        let got = other.call(&signer, Method::Get, &object, &[], &[], b"");
+        let got = got.await;
+        got.expect(200);
+        assert_eq!(got.body, o.plain, "{case}");
+    }
+}
+
+/// Runs `sql` when the next recovery record of a plan is written.
+fn change_at_record(bridge: &Rc<TestBridge<TcpConnector>>, sql: String) {
+    let to = Rc::clone(bridge);
+    let hook = move |name: &str| match is_plan_record(name) {
+        true => to.catalog.sql.inner.fixture_script(&sql).unwrap(),
+        false => change_at_record(&to, sql),
+    };
+    bridge.safety.before_put.replace(Some(Box::new(hook)));
+}
+
+/// A write of a plan record that is on its way to the store.
+struct Late {
+    held: Rc<Cell<bool>>,
+    go: oneshot::Sender<()>,
+}
+
+/// Holds the plan record write that comes after `skip` others.
+fn hold_record(r: &Relayed, skip: u32) -> Late {
+    fn hold(
+        bridge: &Rc<TestBridge<TcpConnector>>,
+        skip: u32,
+        held: Rc<Cell<bool>>,
+        gate: oneshot::Receiver<()>,
+    ) {
+        let to = Rc::clone(bridge);
+        let hook = move |name: String| {
+            let found = is_plan_record(&name);
+            if !found || skip > 0 {
+                hold(&to, skip - u32::from(found), held, gate);
+                return async {}.boxed_local();
+            }
+            held.set(true);
+            async { gate.await.unwrap() }.boxed_local()
+        };
+        bridge.safety.before_put_async.replace(Some(Box::new(hook)));
+    }
+    let held = Rc::new(Cell::new(false));
+    let (go, gate) = oneshot::channel();
+    hold(&r.w.rig.bridge, skip, Rc::clone(&held), gate);
+    Late { held, go }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_the_catalogue_refused_is_in_no_recovery_record() {
+    let taken = "UPDATE outbox SET lease_token = lease_token + 1";
+    for under in layouts() {
+        for at_record in [true, false] {
+            let case = format!("{under:?}, lease lost at the record: {at_record}");
+            let (r, o) = lost_under(&under, &[("SCRUB_REPLAN", "on")], 220).await;
+            let old = ids(&r.w.plan(&o).await);
+            match at_record {
+                true => change_at_record(&r.w.rig.bridge, taken.to_owned()),
+                false => change_at_swap(&r, taken),
+            }
+            let b = r.w.bridge();
+            loop {
+                r.step(&o).await;
+                let swap = b.catalog.sql.before_matching.borrow().is_some();
+                if !swap && b.safety.before_put.borrow().is_none() {
+                    break;
+                }
+                r.carry(0).await;
+                r.carry(1).await;
+            }
+            let plan = ids(&r.w.plan(&o).await);
+            assert!(at_record || plan == old, "{case}: the swap was refused");
+            assert_eq!(r.w.safety_state(&o).await, "held");
+            r.recovers(&o, &plan, &case).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_undo_cut_off_anywhere_is_finished_by_the_next_call() {
+    let [flat, tenant] = Layout::all();
+    let mixed = [[flat.clone(), tenant.clone()], [tenant, flat]];
+    for (trip, next) in [
+        (Trip::Fail, ["undo", "undone"]),
+        (Trip::Lost, ["undo", "undone"]),
+        (Trip::Fail, ["arm", "armed"]),
+        (Trip::Lost, ["arm", "armed"]),
+    ] {
+        let under = &mixed[usize::from(trip == Trip::Fail)];
+        let (r, o) = dead_under(under, 215).await;
+        let target = [r.target(&o).await];
+        let old = ids(&r.w.plan(&o).await);
+        let wire = r.w.rig.trip();
+        for after in 0.. {
+            let case = format!("{trip:?} {after}, then {}", next[0]);
+            if r.w.stage(&o).await == "dead" {
+                assert_eq!(r.admin("arm", &target).await, ["armed"], "{case}");
+            }
+            r.replaced(&o).await;
+            wire.arm(after, trip);
+            let said = r.admin("undo", &target).await;
+            let cut = wire.tripped();
+            wire.disarm();
+            if !cut {
+                assert_eq!(said, ["undone"]);
+                break;
+            }
+            if r.plan_rev(&o).await == "1" {
+                assert_eq!(r.admin(next[0], &target).await, [next[1]], "{case}");
+                assert_eq!(ids(&r.w.plan(&o).await), old, "{case}");
+            }
+            let plan = ids(&r.w.plan(&o).await);
+            r.recovers(&o, &plan, &case).await;
+        }
+        assert_eq!(r.plan_rev(&o).await, "1");
+        r.recovers(&o, &old, "no call was cut off").await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_that_writes_late_leaves_the_plan_that_replaced_its_own_on_record() {
+    for records in Layout::all() {
+        let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+        cfg_mut(&mut r.w).records = records.clone();
+        let o = r.uploaded("a", 223).await;
+        let late = hold_record(&r, 0);
+        let mut job = Box::pin(r.w.run(&o, OutboxStage::Post));
+        assert!(!ended(job.as_mut(), || late.held.get()).await);
+        r.due(&o).await;
+        r.release(&o).await;
+        r.lose_on_beta(std::slice::from_ref(&o)).await;
+        assert_eq!(r.finish(&o, &[0, 1]).await, "done");
+        assert_eq!(r.plan_rev(&o).await, "2");
+
+        late.go.send(()).unwrap();
+        job.await;
+        let plan = ids(&r.w.plan(&o).await);
+        r.recovers(&o, &plan, &format!("{records:?}")).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_undo_that_writes_late_leaves_the_plan_released_since_on_record() {
+    for under in layouts() {
+        for (skip, again) in (0..copies(&under)).flat_map(|n| [(n, true), (n, false)]) {
+            let case = format!("{under:?}, write {skip}, a second undo: {again}");
+            let (r, o) = dead_under(&under, 221).await;
+            let target = [r.target(&o).await];
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+            r.replaced(&o).await;
+            let fresh = ids(&r.w.plan(&o).await);
+
+            let late = hold_record(&r, skip);
+            let mut undo = Box::pin(r.admin("undo", &target));
+            assert!(!ended(undo.as_mut(), || late.held.get()).await, "{case}");
+            assert_eq!(r.plan_rev(&o).await, "1");
+            if again {
+                assert_eq!(r.admin("undo", &target).await, ["undone"]);
+            }
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+            assert_eq!(r.finish(&o, &[0, 1]).await, "done");
+            assert_eq!(r.w.safety_state(&o).await, "released");
+            assert_eq!(ids(&r.w.plan(&o).await), fresh);
+
+            late.go.send(()).unwrap();
+            let said = undo.await;
+            r.recovers(&o, &fresh, &case).await;
+            assert_eq!(said, ["changed"], "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_job_that_writes_late_leaves_the_plan_put_back_since_on_record() {
+    for under in layouts() {
+        for skip in 0..copies(&under) {
+            let case = format!("{under:?}, write {skip}");
+            let (r, o) = dead_under(&under, 222).await;
+            let target = [r.target(&o).await];
+            let old = ids(&r.w.plan(&o).await);
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+
+            let late = hold_record(&r, skip);
+            let job = loop {
+                let mut job = Box::pin(r.step(&o));
+                if !ended(job.as_mut(), || late.held.get()).await {
+                    break job;
+                }
+                r.carry(0).await;
+                r.carry(1).await;
+            };
+            r.replaced(&o).await;
+            assert_eq!(r.admin("undo", &target).await, ["undone"]);
+
+            late.go.send(()).unwrap();
+            job.await;
+            assert_eq!(r.w.stage(&o).await, "dead");
+            assert_eq!(ids(&r.w.plan(&o).await), old, "{case}");
+            r.recovers(&o, &old, &case).await;
+        }
+    }
+}
+
+/// The undo, or the job right after the swap, waits at each of its calls to
+/// the catalogue and the stores in turn, while others change the plan.
+#[tokio::test(flavor = "current_thread")]
+async fn a_call_overtaken_anywhere_leaves_the_plan_of_the_others_on_record() {
+    let [flat, tenant] = Layout::all();
+    for (undo, under) in [
+        (true, [flat.clone(), tenant.clone()]),
+        (false, [tenant, flat]),
+    ] {
+        let (r, o) = dead_under(&under, 225).await;
+        let target = [r.target(&o).await];
+        for at in 0.. {
+            let case = format!("undo: {undo}, waits at call {at}");
+            assert_eq!(r.admin("arm", &target).await, ["armed"], "{case}");
+            while r.plan_rev(&o).await == "1" {
+                r.step(&o).await;
+                r.carry(0).await;
+                r.carry(1).await;
+            }
+            if undo {
+                r.replaced(&o).await;
+            }
+            r.due(&o).await;
+            let wire = r.w.rig.trip();
+            let mut late = Box::pin(async {
+                match undo {
+                    true => drop(r.admin("undo", &target).await),
+                    false => drop(r.job(&o).await),
+                }
+            });
+            wire.arm(at, Trip::Stall);
+            if ended(late.as_mut(), || wire.tripped()).await {
+                assert!(at > 5, "{case}: there are more calls");
+                break;
+            }
+            r.due(&o).await;
+            assert_eq!(r.admin("undo", &target).await, ["undone"], "{case}");
+            if undo {
+                assert_eq!(r.admin("arm", &target).await, ["armed"], "{case}");
+                r.replaced(&o).await;
+            }
+            let plan = ids(&r.w.plan(&o).await);
+            wire.release();
+            late.await;
+            if r.plan_rev(&o).await == "1" && undo {
+                // It had not looked at the row yet, and undid this one too.
+                assert_eq!(r.w.stage(&o).await, "dead", "{case}");
+            } else {
+                assert_eq!(ids(&r.w.plan(&o).await), plan, "{case}");
+            }
+            r.recovers(&o, &ids(&r.w.plan(&o).await), &case).await;
+            if r.plan_rev(&o).await == "2" {
+                assert_eq!(r.admin("undo", &target).await, ["undone"], "{case}");
+            }
+        }
+    }
+}

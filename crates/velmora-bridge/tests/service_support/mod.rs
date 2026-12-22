@@ -816,6 +816,9 @@ impl Sql for FailSql {
         if self.fail_next_batch.take() {
             return Err(BridgeError::Sql("no answer".into()));
         }
+        for (sql, _) in &stmts {
+            self.interleave(sql);
+        }
         let publishes = stmts
             .iter()
             .any(|(sql, _)| sql.starts_with("INSERT INTO generations"));
