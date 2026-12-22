@@ -13,6 +13,7 @@ use velmora_bridge::replay::ReplayCursor;
 use super::*;
 
 mod records;
+mod restores;
 
 const VARS: [(&str, &str); 18] = [
     ("ENVIRONMENT", "dev"),
@@ -178,9 +179,34 @@ impl Relayed {
         })
     }
 
+    /// `target` for an undo of the plan that is live now, as an operator
+    /// takes it from what `inspect` answers.
+    async fn live(&self, o: &Obj) -> Value {
+        let mut target = self.target(o).await;
+        let said = self.answer("inspect", std::slice::from_ref(&target)).await;
+        let row = &said.1["rows"][0];
+        assert_eq!(row["step"], "live", "{row}");
+        if let Some(at) = row.get("live_at") {
+            target["live_at"] = at.clone();
+        }
+        target
+    }
+
     /// What `/_admin/replan` answers: the outcome of each row, or the code
     /// of the refusal.
     async fn admin(&self, action: &str, extents: &[Value]) -> Vec<String> {
+        let (status, said) = self.answer(action, extents).await;
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        match status {
+            200 => {
+                let rows = said["rows"].as_array().unwrap();
+                rows.iter().map(|row| text(&row["outcome"])).collect()
+            }
+            status => vec![format!("{status} {}", text(&said["error"]))],
+        }
+    }
+
+    async fn answer(&self, action: &str, extents: &[Value]) -> (u16, Value) {
         let token = self.w.bridge().cfg.admin_token.expose().to_string();
         let body = json!({ "action": action, "extents": extents }).to_string();
         let sent = self.w.rig.send(Req {
@@ -193,15 +219,8 @@ impl Relayed {
             body: body.into_bytes(),
         });
         let answer = sent.await;
-        let said: Value = serde_json::from_slice(&answer.body).unwrap();
-        let text = |v: &Value| v.as_str().unwrap().to_owned();
-        match answer.status {
-            200 => {
-                let rows = said["rows"].as_array().unwrap();
-                rows.iter().map(|row| text(&row["outcome"])).collect()
-            }
-            status => vec![format!("{status} {}", text(&said["error"]))],
-        }
+        let said = serde_json::from_slice(&answer.body).unwrap();
+        (answer.status, said)
     }
 
     /// Every row of the catalogue about `o` that a repair may change.
@@ -876,6 +895,36 @@ async fn a_replaced_plan_is_put_back_while_the_copy_is_held() {
     let done = r.rows(o).await;
     assert_eq!(r.admin("undo", &target).await, ["released"]);
     assert_eq!(r.rows(o).await, done);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_undo_sent_again_leaves_the_plan_that_went_live_since() {
+    let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let [o] = &r.dead(&[("a", 226)]).await[..] else {
+        panic!("one object");
+    };
+    let target = [r.target(o).await];
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    r.replaced(o).await;
+    let fresh = ids(&r.w.plan(o).await);
+    let undo = [r.live(o).await];
+    assert_eq!(r.admin("undo", &undo).await, ["undone"]);
+
+    // Its answer was lost. Before it is sent again, another operator arms
+    // the row, and its plan is proven and live again.
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    let armed = r.rows(o).await;
+    r.admin("undo", &undo).await;
+    assert_eq!(r.rows(o).await, armed, "the row is on its way again");
+    r.replaced(o).await;
+    let live = r.rows(o).await;
+    let said = r.admin("undo", &undo).await;
+    assert_eq!(r.rows(o).await, live, "{said:?} for the first activation");
+    assert_eq!(r.rebuilt_plan(o).await, fresh);
+
+    assert_eq!(r.admin("undo", &[r.live(o).await]).await, ["undone"]);
+    assert_eq!(r.w.stage(o).await, "dead");
+    assert_eq!(r.plan_rev(o).await, "1");
 }
 
 #[tokio::test(flavor = "current_thread")]

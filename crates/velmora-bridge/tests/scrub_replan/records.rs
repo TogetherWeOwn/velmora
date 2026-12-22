@@ -3,14 +3,14 @@
 
 use futures_util::FutureExt as _;
 use tokio::sync::oneshot;
-use velmora_bridge::recovery::read_article_plan;
+use velmora_bridge::recovery::{read_article_plan, write_stored_plan};
 
 use super::*;
 
 /// The layout at the upload, and the one new records get at the repair.
-type Under = [Layout; 2];
+pub(super) type Under = [Layout; 2];
 
-fn layouts() -> [Under; 4] {
+pub(super) fn layouts() -> [Under; 4] {
     let [flat, tenant] = Layout::all();
     [
         [flat.clone(), flat.clone()],
@@ -33,7 +33,7 @@ async fn lost_under([stored, now]: &Under, set: &[(&str, &str)], seed: u8) -> (R
     (r, o)
 }
 
-async fn dead_under(under: &Under, seed: u8) -> (Relayed, Obj) {
+pub(super) async fn dead_under(under: &Under, seed: u8) -> (Relayed, Obj) {
     let (r, o) = lost_under(under, &[("SCRUB_REPLAN_RECOVERY", "1")], seed).await;
     assert_eq!(r.finish(&o, &[0, 1]).await, "dead");
     (r, o)
@@ -52,7 +52,7 @@ impl Relayed {
 
     /// The records say `plan`, a catalogue rebuilt from them has it, and
     /// the object reads back through that one from the networks alone.
-    async fn recovers(&self, o: &Obj, plan: &[String], case: &str) {
+    pub(super) async fn recovers(&self, o: &Obj, plan: &[String], case: &str) {
         for first in Layout::all() {
             assert_eq!(self.recorded(o, &first).await, plan, "{case}: {first:?}");
         }
@@ -83,13 +83,13 @@ fn change_at_record(bridge: &Rc<TestBridge<TcpConnector>>, sql: String) {
 }
 
 /// A write of a plan record that is on its way to the store.
-struct Late {
-    held: Rc<Cell<bool>>,
-    go: oneshot::Sender<()>,
+pub(super) struct Late {
+    pub(super) held: Rc<Cell<bool>>,
+    pub(super) go: oneshot::Sender<()>,
 }
 
 /// Holds the plan record write that comes after `skip` others.
-fn hold_record(r: &Relayed, skip: u32) -> Late {
+pub(super) fn hold_record(r: &Relayed, skip: u32) -> Late {
     fn hold(
         bridge: &Rc<TestBridge<TcpConnector>>,
         skip: u32,
@@ -205,6 +205,66 @@ async fn an_upload_that_writes_late_leaves_the_plan_that_replaced_its_own_on_rec
         let plan = ids(&r.w.plan(&o).await);
         r.recovers(&o, &plan, &format!("{records:?}")).await;
     }
+}
+
+/// The Worker of an upload is gone when its first plan record is on its way
+/// to one layout. The next one runs with the other layout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_record_that_arrives_late_in_the_other_layout_is_refused() {
+    let [flat, tenant] = Layout::all();
+    for (stored, now) in [(&flat, &tenant), (&tenant, &flat)] {
+        for at_the_put in [false, true] {
+            let case = format!("{stored:?} then {now:?}, at the put there: {at_the_put}");
+            let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+            cfg_mut(&mut r.w).records = stored.clone();
+            let o = r.uploaded("a", 227).await;
+            let sent = hold_record(&r, 0);
+            let mut job = Box::pin(r.w.run(&o, OutboxStage::Post));
+            assert!(!ended(job.as_mut(), || sent.held.get()).await);
+            drop(job);
+            let catalogue = &r.w.bridge().catalog;
+            let first = catalogue.stored_plan(&o.extent).await.unwrap();
+            let row = catalogue.job_extent(&o.extent, &o.generation).await;
+            let row = row.unwrap().unwrap().extent;
+
+            cfg_mut(&mut r.w).records = now.clone();
+            r.due(&o).await;
+            r.release(&o).await;
+            r.lose_on_beta(std::slice::from_ref(&o)).await;
+            let to = Rc::clone(&r.w.rig.bridge);
+            let layout = stored.clone();
+            let arrives = async move || {
+                let (safety, kek) = (&to.safety.inner, &to.kek);
+                write_stored_plan(safety, kek, &layout, &row, &first, None).await
+            };
+            if at_the_put {
+                before_record(&r.w.rig.bridge, stored.article_key(&o.extent), move || {
+                    assert!(arrives().now_or_never().unwrap().unwrap());
+                });
+                assert_eq!(r.finish(&o, &[0, 1]).await, "done", "{case}");
+            } else {
+                assert_eq!(r.finish(&o, &[0, 1]).await, "done", "{case}");
+                arrives().await.unwrap();
+            }
+            assert_eq!(r.plan_rev(&o).await, "2");
+            let plan = ids(&r.w.plan(&o).await);
+            r.recovers(&o, &plan, &case).await;
+        }
+    }
+}
+
+/// Runs `then` right before the next put of the record `name`.
+fn before_record(
+    bridge: &Rc<TestBridge<TcpConnector>>,
+    name: String,
+    then: impl FnOnce() + 'static,
+) {
+    let to = Rc::clone(bridge);
+    let hook = move |put: &str| match put == name {
+        true => then(),
+        false => before_record(&to, name, then),
+    };
+    bridge.safety.before_put.replace(Some(Box::new(hook)));
 }
 
 #[tokio::test(flavor = "current_thread")]
