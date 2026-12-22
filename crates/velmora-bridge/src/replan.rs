@@ -2,7 +2,6 @@
 //! the same sealed bytes under message-ids no network has seen, by the
 //! providers that do post. The extent keeps its plan until the new one was
 //! read in full from `REQUIRED_BACKBONES` networks (ops/README.md, Scrub).
-//! The catalogue changes first and the recovery record after it.
 
 use serde::{Deserialize, Serialize};
 use velmora::rng::SystemRng;
