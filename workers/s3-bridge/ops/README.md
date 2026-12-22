@@ -2528,14 +2528,16 @@ That works while the safety copy is held, that is, until the release (`released`
 
 *The recovery record* (`m/art/<extent>`) follows the catalogue. A replacement is on record when its row leaves `post`, and an `undo` when it answered `undone`. Until then the record still names the plan before. A rebuild from the records in that time gives that plan, with the safety copy held: the new plan was read in full, and the old one is served by the networks that did not lose it. The next `post` job, `undo` or `arm` stores a record that a call left behind. Each put names the record it replaces, and R2 refuses it when another one is there by then. A put that arrives late therefore never brings back a plan that was replaced or undone since. A record of a later revision than the catalogue has had stays as it is, also after an `undo`: the catalogue was restored from before it.
 
-*Going back to an older Worker.* It reads a replaced plan as any packed plan. A row it finds in `verify` halfway ends its round and starts over on the plan the extent has. It stores a plan's record under the current `RECORD_LAYOUT` only, and over whatever is there. So turn both switches off first, and deploy it when this is `0`, usually within minutes:
+With the recovery copy on (`RECOVERY_COPY`), the `post` job also queues a job that sends the new record to the other store, in both layouts. That job can be lost, and an `undo` queues none. The copy then keeps the plan it has until its next walk, once a day. A restore from the copy alone gives that plan until then: the one that was replaced after a lost job, which can lack articles by that time, and the replacement after an `undo`, which was read in full.
+
+*Going back to an older Worker.* It reads a replaced plan as any packed plan. A row it finds in `verify` halfway ends its round and starts over on the plan the extent has. It stores a plan's record under the current `RECORD_LAYOUT` only, and over whatever is there. So turn both switches off first and wait 15 minutes: a job that started before can run that long, and still replace a plan. Then deploy the older Worker when this is `0`:
 
 ```sql
 SELECT count(*) FROM outbox o JOIN extents e ON e.id = o.extent_id
  WHERE o.stage = 'post' AND e.plan_rev > 1;
 ```
 
-After the newer Worker is back, send no `undo` for 15 minutes. A job of the older one can run that long. Do not let an older Worker run the jobs of a catalogue restored from before a replacement: it writes the old plan over the record of the new one.
+The automatic rollback of a deploy does not wait for this. So turn no switch on in the deploy that first brings this Worker, only in a later one: a rollback of that one leaves this Worker in place. After the newer Worker is back, send no `undo` for 15 minutes. A job of the older one can run that long. Do not let an older Worker run the jobs of a catalogue restored from before a replacement: it writes the old plan over the record of the new one.
 
 **Watching it.** One row:
 

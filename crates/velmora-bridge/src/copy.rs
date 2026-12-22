@@ -31,8 +31,9 @@
 //!
 //! - **An article plan is sent when its extent is posted.** A post job
 //!   that is done sends a hint ([`Copier::hint`]): a job of its own
-//!   that makes that one plan equal over there. A plan written long
-//!   after its generation record is so not left to the walk. A hint is
+//!   that makes that one plan equal over there, in both layouts. A plan
+//!   written long after its generation record is so not left to the
+//!   walk, nor one that was replaced ([`crate::replan`]). A hint is
 //!   only a hint: one that is lost, or that finds the store down for
 //!   longer than [`HINT_RETRY_MS`], leaves the plan to the walk and
 //!   asks for it to come soon. While the store is known to be down
@@ -1328,38 +1329,29 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Ok(Some(at)) if (0..HINT_PAUSE_MS).contains(&(now - at))
         );
         let mut counts = CopyCounts::default();
-        let why = if paused {
-            Some(down)
-        } else {
-            match self.plan(key).await {
-                Plan::There => {
-                    counts.same = 1;
-                    None
-                }
-                Plan::Sent => {
-                    counts.copied = 1;
-                    None
-                }
-                Plan::Absent => None,
-                Plan::Unreadable => {
-                    counts.source_unreadable = 1;
-                    None
-                }
-                Plan::Refused => {
-                    counts.refused = 1;
-                    None
-                }
+        let mut why = paused.then_some(down);
+        // A plan that was replaced is stored again in both layouts, and a
+        // restore reads the one its generation record is in.
+        let names = std::iter::once(key.to_owned()).chain(other_plan_key(key));
+        for name in names.filter(|_| !paused) {
+            match self.plan_at(&name).await {
+                Plan::There => counts.same += 1,
+                Plan::Sent => counts.copied += 1,
+                Plan::Absent => {}
+                Plan::Unreadable => counts.source_unreadable += 1,
+                Plan::Refused => counts.refused += 1,
                 Plan::Failed => {
-                    counts.failed = 1;
-                    Some(StepError::Hint)
+                    counts.failed += 1;
+                    why = Some(StepError::Hint);
                 }
                 Plan::Down => {
-                    counts.failed = 1;
+                    counts.failed += 1;
                     let _ = self.save_time(DOWN_KEY, self.clock.now()).await;
-                    Some(down)
+                    why = Some(down);
+                    break;
                 }
             }
-        };
+        }
         let counts = (!paused).then_some(counts);
         if why.is_some() && young {
             let again = JobOutcome::Retry {

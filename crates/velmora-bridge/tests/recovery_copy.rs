@@ -4541,6 +4541,14 @@ async fn a_hint_makes_an_article_plan_equal_in_both_layouts() {
     assert_eq!(hinted().await, done([1, 1, 0, 0]));
     assert_eq!(equal(), [true, true]);
     assert_eq!(hinted().await, done([0, 2, 0, 0]));
+
+    // The first one arrives damaged. The second one is in order.
+    w.record(&names[0], b"the plan of today again").await;
+    w.e2.damage_puts.set(true);
+    let failed = Some(StepError::Hint);
+    assert_eq!(hinted().await, (again, failed, [0, 1, 1, 0]));
+    w.e2.damage_puts.set(false);
+    assert_eq!(hinted().await, done([1, 1, 0, 0]));
     assert_eq!(time_at(&w, WANT_KEY).await, None);
 
     w.raw(&names[0], b"does not open".to_vec()).await;
