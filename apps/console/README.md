@@ -108,9 +108,10 @@ for the console hostname (keep automatic injection disabled for the site so it
 serves one beacon), and the smoke service token as the secrets
 `CONSOLE_SMOKE_ACCESS_CLIENT_ID` and `CONSOLE_SMOKE_ACCESS_CLIENT_SECRET`. The
 plain-text Worker variable `SMOKE_ACCESS_CLIENT_ID` on `velmora-console` is set
-to the same client id. While any of the three secrets is unset, `deploy-console`
-skips with a warning and the S3 Worker still deploys, and the
-`deploy / production` status says so. The smoke runs as a machine identity,
+to the same client id. While any of the three secrets is unset, the S3 Worker
+still deploys, but `deploy-console` fails and names the missing one, and the
+`deploy / production` status is a failure that says so. A run superseded by a
+newer push skips the console instead. The smoke runs as a machine identity,
 never a human session: every authenticated check sends the token as Access
 headers straight to the console hostname. It relies on no cookie, follows no
 redirect and never passes the token to a child process. The job
