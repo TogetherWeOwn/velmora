@@ -301,12 +301,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
     }
 
     pub(crate) fn idle_ms(&self) -> u32 {
-        let life = i64::from(
-            self.permit
-                .class
-                .permit_secs()
-                .saturating_sub(QUIT_SECS + READ_SLACK_SECS),
-        ) * 1000;
+        self.ms_until_last(QUIT_SECS + READ_SLACK_SECS)
+    }
+
+    /// Time until the permit has only its last `secs` to run.
+    fn ms_until_last(&self, secs: u32) -> u32 {
+        let life = i64::from(self.permit.class.permit_secs().saturating_sub(secs)) * 1000;
         let left = self
             .held_from
             .0
@@ -353,9 +353,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         let (catalog, clock) = (first.catalog, first.clock);
         let mut sessions = sessions;
         join_all(sessions.iter_mut().map(|session| async move {
-            if let Some(open) = session.session.take() {
-                open.quit().await;
-            }
+            session.say_goodbye().await;
         }))
         .await;
         let ended = join_all(sessions.into_iter().map(|session| {
@@ -379,10 +377,17 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
-    pub(crate) async fn finish(mut self) -> Health {
-        if let Some(session) = self.session.take() {
-            session.quit().await;
+    /// Drops the socket instead when the permit could end before the
+    /// goodbye does, as it can after a timer that fired late.
+    async fn say_goodbye(&mut self) {
+        let in_time = self.ms_until_last(QUIT_SECS) > 0;
+        if let Some(open) = self.session.take().filter(|_| in_time) {
+            open.quit().await;
         }
+    }
+
+    pub(crate) async fn finish(mut self) -> Health {
+        self.say_goodbye().await;
         // A failed release is safe: the permit expires on its own.
         self.freed = self.catalog.release_permit(&self.permit).await.is_ok();
         if self.freed {
