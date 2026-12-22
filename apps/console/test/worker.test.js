@@ -260,6 +260,25 @@ test("unfinished uploads are listed across pages", async () => {
   await assertSigned(up.calls[1], EMPTY_SHA256);
 });
 
+test("a listing velmora leaves unfinished is an error, never a short listing", async () => {
+  const page = (rows, marker = "") => `<Result><IsTruncated>true</IsTruncated>${marker}${rows}</Result>`;
+  const contents = page("<Contents><Key>a/1</Key><Size>1</Size></Contents>");
+  const parts = "<Part><PartNumber>1</PartNumber><ETag>e</ETag><Size>1</Size></Part>";
+  const uploads = "<Upload><Key>k</Key><UploadId>u</UploadId></Upload>";
+  const mpuParts = `/api/mpu/parts?bucket=files&key=a&uploadId=${"0".repeat(32)}`;
+  for (const [path, body] of [
+    ["/api/list?bucket=files&prefix=a/&recursive=1", contents],
+    [mpuParts, page(parts)],
+    [mpuParts, page(parts, "<NextPartNumberMarker>1</NextPartNumberMarker>")],
+    ["/api/mpu/list?bucket=files", page(uploads)],
+    ["/api/mpu/list?bucket=files", page(uploads, "<NextKeyMarker>k</NextKeyMarker>")],
+  ]) {
+    const res = await call(fakeUpstream(() => new Response(body)), path);
+    assert.equal(res.status, 502, `${path} ${body}`);
+    assert.equal((await res.json()).error, "IncompleteListing");
+  }
+});
+
 test("create bucket: admin create (non-disposable) then grant of the console key", async () => {
   const up = fakeUpstream(() => Response.json({ ok: true }));
   const res = await call(up, "/api/buckets", { method: "POST", body: { name: "photos" } });
