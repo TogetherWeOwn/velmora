@@ -55,6 +55,13 @@ impl TestSql {
         std::env::var_os("VELMORA_TEST_PG_URL").is_some()
     }
 
+    /// Whether each write first runs over both transports and is rolled back.
+    /// Beside another caller that compares two states of a table and changes
+    /// who comes first, so a test with callers at once has to step aside.
+    pub fn compares_transports() -> bool {
+        std::env::var_os("VELMORA_TEST_PG_DIFFERENTIAL").is_some()
+    }
+
     pub fn with_schema() -> Result<Self> {
         Self::open(true, true)
     }

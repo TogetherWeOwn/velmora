@@ -3416,6 +3416,12 @@ mod open_write {
         }
 
         let started = hot.rig.now().0;
+        // Each call outlasts a renewal, so a read renews its slot before the next.
+        let nntp = &hot.bridge().nntp;
+        nntp.slow(
+            &hot.bridge().clock,
+            i64::from(ports::READ_RENEW_SECS) * 1000,
+        );
         hot.get_ok("slow").await;
         hot.get_ok("repair").await;
         hot.get("gone")
