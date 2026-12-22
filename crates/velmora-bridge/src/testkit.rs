@@ -721,6 +721,25 @@ impl BlobStore for MemBlobStore {
         Ok(true)
     }
 
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        let md5 = |b: &StoredBlob| format!("{:x}", md5::compute(&b.bytes));
+        Ok(self.blobs.borrow().get(key).map(md5))
+    }
+
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        if self.tag(key).await?.as_deref() != Some(seen) {
+            return Ok(false);
+        }
+        self.put(key, bytes, meta).await?;
+        Ok(true)
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         if digest != *meta.cipher_sha256 {

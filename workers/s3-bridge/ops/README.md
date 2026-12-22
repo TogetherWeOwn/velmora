@@ -12,6 +12,7 @@ kept outside it:
    - `m/del/<tombstone id>`: one per DeleteObject that found an object.
    - `m/art/<extent id>`: the article plan of an extent (message ids,
      newsgroup, headers, spans, digests), written before its first POST.
+     Written over only when a scrub repair replaces the plan or undoes that.
    - `m/rk/<access key id>`: one per revoked access key (the id and the
      time, never the secret), written before the key's row is deleted.
    - `m/tc/<tenant id>`: one per tenant (id, external reference,
@@ -740,8 +741,9 @@ it; the recovery copy also sends it to the remote store as a key of its
 own, like any other key under `m/`, and before the record that names
 it. No build writes them yet. Any other value of the variable refuses to start.
 
-- A record is never renamed, moved or rewritten: it is sealed under its
-  whole name and would not open under another. Changing the setting
+- A record is never renamed or moved: it is sealed under its
+  whole name and would not open under another. Only an article plan is
+  rewritten, in every layout the extent has one in. Changing the setting
   changes where the next record goes, nothing else. It can be changed
   in either direction until a build has written segments (below); from
   then on `flat` is set only under the conditions of "Turning it off
@@ -2462,7 +2464,7 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
-**A repair no provider can post (`SCRUB_REPLAN`, `SCRUB_REPLAN_RECOVERY`).** Verify repairs a loss by posting the article again to the network that lost it. A network that only takes reads has no provider to post to, and the same message-id posted elsewhere does not reach it, because the networks that still have the article take it for a duplicate. Verify then reads the loss again round after round until the row is out of attempts and `dead`, with the safety copy still held (`scrub-unpostable`, then `scrub-stalled`). For such an extent verify can replace the article plan (`src/replan.rs` in the bridge crate): the sealed bytes of the safety copy, checked against the extent's SHA-256, are posted under new message-ids by the providers that do post. The extent keeps its plan until every article of the new one was read in full from `REQUIRED_BACKBONES` networks that count. One guarded batch then replaces the plan, and verify decides the release on it by the usual rules. The safety copy is held up to that release.
+**A repair no provider can post (`SCRUB_REPLAN`, `SCRUB_REPLAN_RECOVERY`).** Verify repairs a loss by posting the article again to the network that lost it. A network that only takes reads has no provider to post to, and the same message-id posted elsewhere does not reach it, because the networks that still have the article take it for a duplicate. Verify then reads the loss again round after round until the row is out of attempts and `dead`, with the safety copy still held (`scrub-unpostable`, then `scrub-stalled`). For such an extent verify can replace the article plan (`src/replan.rs` in the bridge crate): the sealed bytes of the safety copy, checked against the extent's SHA-256, are posted under new message-ids by the providers that do post. The extent keeps its plan until every article of the new one was read in full from `REQUIRED_BACKBONES` networks that count. One guarded batch then replaces the plan. The row goes back to `post`, whose job posts nothing here and stores the plan's recovery record, and then to `verify`, which decides the release by the usual rules. The safety copy is held up to that release.
 
 Both switches are off by default and a deploy starts nothing. Neither changes the release rule, so neither needs the durability fence.
 
@@ -2498,14 +2500,23 @@ A row has the attempts of any verify row for all of it. It posts one plan at mos
 
    Go on only with the outcome `ready`. Any other outcome names what keeps the row from it, such as `no-safety-copy`, `no-unpostable-loss` or `another-generation`. Leave that row as it is and report it.
 4. Send the same file with `"action": "arm"`. The outcome is `armed`. A second call answers `running` and changes nothing, so a call without an answer can be sent again.
-5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The row is done, and its extent released, when the outcome is `replaced` and `stage` is `done`. Read its object back from Usenet with `POST /_admin/drill/<bucket>/<key>`.
+5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `done`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The row is done, and its extent released, when the outcome is `replaced` and `stage` is `done`. Read its object back from Usenet with `POST /_admin/drill/<bucket>/<key>`.
 6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every row of the last one is `done`.
 
-Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its old plan and its copy. A row armed again goes on with the articles it has already posted. It does not post others.
+Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
-*Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, name the row with `"action": "undo"` and the `plan_rev` of the plan that was replaced. That works while the safety copy is held, that is, until the release (`released` afterwards). The row is then `dead` again, and `arm` proves and uses the same new plan. Send `undo` again after a call without an answer.
+*Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, name the row with `"action": "undo"` and the `plan_rev` of the plan that was replaced. That works while the safety copy is held, that is, until the release (`released` afterwards). The row is then `dead` again, and `arm` proves and uses the same new plan. Send `undo` again after a call without an answer. The outcome `changed` means that another call or job changed the row meanwhile: send `inspect` before anything else.
 
-An older Worker can take over at any point. It reads a replaced plan as any packed plan. A row it finds halfway ends its round and starts over on the plan the extent has. The new plan's recovery record is written just before the batch that makes it the extent's plan, and the old one's just after an `undo`. A job or call that ends between the two leaves a record one revision ahead of the catalogue. That record names a plan that was read in full, and the next job or the next `undo` brings the two together. A catalogue restored from an export from before the replacement has the old plan, which the networks that did not lose it still serve.
+*The recovery record* (`m/art/<extent>`) follows the catalogue. A replacement is on record when its row leaves `post`, and an `undo` when it answered `undone`. Until then the record still names the plan before. A rebuild from the records in that time gives that plan, with the safety copy held: the new plan was read in full, and the old one is served by the networks that did not lose it. The next `post` job, `undo` or `arm` stores a record that a call left behind. Each put names the record it replaces, and R2 refuses it when another one is there by then. A put that arrives late therefore never brings back a plan that was replaced or undone since.
+
+*Going back to an older Worker.* It reads a replaced plan as any packed plan. A row it finds in `verify` halfway ends its round and starts over on the plan the extent has. It stores a plan's record under the current `RECORD_LAYOUT` only, and over whatever is there. So turn both switches off first, and deploy it when this is `0`, usually within minutes:
+
+```sql
+SELECT count(*) FROM outbox o JOIN extents e ON e.id = o.extent_id
+ WHERE o.stage = 'post' AND e.plan_rev > 1;
+```
+
+After the newer Worker is back, send no `undo` for 15 minutes. A job of the older one can run that long. A catalogue restored from an export from before the replacement has the old plan, which the networks that did not lose it still serve.
 
 **Watching it.** One row:
 

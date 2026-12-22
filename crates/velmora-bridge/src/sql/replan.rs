@@ -244,7 +244,7 @@ pub(super) async fn cut_over<S: Sql>(
     let mut lease = lease_and(l, now)?.1;
     let guard = (GUARD_LEASE, lease.clone());
     lease.truncate(4);
-    lease.extend([text(OutboxStage::Verify.as_str()), ms(now), ms(now)]);
+    lease.extend([text(OutboxStage::Post.as_str()), ms(now), ms(now)]);
     let stmts = vec![
         guard,
         (GUARD_RECORD, vec![k.clone(), text(cut.was)]),

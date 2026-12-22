@@ -52,7 +52,7 @@ use crate::ports::{
     NntpSession, Permit, PermitClass, SizeOutcome, LEASE_SECS, MAX_QUEUE_DELAY_SECS,
     NNTP_CALL_SECS, PERMIT_SECS,
 };
-use crate::recovery::write_stored_plan;
+use crate::recovery::{write_stored_plan, Layout};
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ExtentRow, FailClass, JobExtent,
     JobOutcome, OutboxStage, ProviderConfig, Result, SafetyState, SizeCommand, UnixMs,
@@ -340,6 +340,10 @@ impl From<BridgeError> for Stop {
         }
     }
 }
+
+/// How often a call puts the record of a plan while others put theirs,
+/// before it leaves that to its next run.
+const RECORD_TRIES: u32 = 4;
 
 pub(crate) fn backoff_secs(attempts: u32) -> u32 {
     let shift = attempts.saturating_sub(1).min(6);
@@ -848,9 +852,9 @@ where
         // The message-ids exist nowhere but the catalogue until this
         // record is stored: without it, a lost catalogue could not find
         // the extent on Usenet. Nothing is posted before it is durable.
-        write_stored_plan(&self.safety, &self.kek, &self.cfg.records, extent, &plan)
-            .await
-            .map_err(|_| Stop::fail(FailClass::BlobError))?;
+        if !self.record_plan(extent, &plan, extent.plan_rev > 1).await? {
+            return Err(Stop::Fenced);
+        }
         let load_ms = self.clock.now().0 - started.0;
         crate::trace::note(&lease.extent, |t| t.load_ms = load_ms);
         let mut rows = plan.rows;
@@ -861,6 +865,59 @@ where
             parity: shards,
             drawn,
         })
+    }
+
+    /// Stores the recovery record of the extent's `plan` where one is
+    /// written now and, if the plan was changed before (`replaced`), over
+    /// any other the extent has: a reader takes the first it finds.
+    /// `false`: the catalogue has another plan by now.
+    pub(crate) async fn record_plan(
+        &self,
+        extent: &ExtentRow,
+        plan: &StoredPlan,
+        replaced: bool,
+    ) -> Result<bool> {
+        for layout in Layout::all() {
+            let here = layout == self.cfg.records;
+            if (here || replaced) && !self.record_in(&layout, extent, plan, replaced).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A put may reach the store long after its call was given up. Whoever
+    /// changes the plan stores its record after that, so the order here is
+    /// the tag, the catalogue, the put: one sent for a plan that was changed
+    /// since has a tag from before the later record, and the store refuses it.
+    async fn record_in(
+        &self,
+        layout: &Layout,
+        extent: &ExtentRow,
+        plan: &StoredPlan,
+        replaced: bool,
+    ) -> Result<bool> {
+        let name = layout.article_key(&extent.id);
+        for run in 0..RECORD_TRIES {
+            let mut seen = None;
+            // The first record of an extent only has to find none.
+            if replaced || run > 0 {
+                seen = self.safety.tag(&name).await?;
+                let now = self.catalog.stored_plan(&extent.id).await?;
+                let [ids, wanted] = [&now, plan].map(|p| p.rows.iter().map(|a| &a.message_id));
+                if now.parity != plan.parity || !ids.eq(wanted) {
+                    return Ok(false);
+                }
+            }
+            if seen.is_none() && *layout != self.cfg.records {
+                return Ok(true);
+            }
+            let (safety, kek, seen) = (&self.safety, &self.kek, seen.as_deref());
+            if write_stored_plan(safety, kek, layout, extent, plan, seen).await? {
+                return Ok(true);
+            }
+        }
+        Err(BridgeError::Blob("the plan record is being written".into()))
     }
 
     pub(crate) fn draw_parity(

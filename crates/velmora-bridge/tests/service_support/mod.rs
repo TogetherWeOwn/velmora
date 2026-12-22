@@ -335,6 +335,37 @@ impl Blobs {
         }
         Ok(())
     }
+
+    /// All a put waits for and may fail on before the store looks at it.
+    async fn put_arrives(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.puts
+            .borrow_mut()
+            .push((key.to_string(), Sha256::digest(bytes).into()));
+        fire(&self.before_put, key);
+        fire_async(&self.before_put_async, key).await;
+        let holds = |key: &str| {
+            let prefix = self.hold_put_prefix.borrow();
+            prefix.as_deref().is_some_and(|p| key.starts_with(p))
+        };
+        let deadline = Instant::now() + HOLD_TIMEOUT;
+        while holds(key) {
+            assert!(
+                Instant::now() < deadline,
+                "the held put call was never let go: {key}"
+            );
+            self.held.set(true);
+            tokio::task::yield_now().await;
+        }
+        let refused = self
+            .fail_put_prefix
+            .borrow()
+            .as_deref()
+            .is_some_and(|p| key.starts_with(p));
+        if self.fail_put.get() || refused {
+            return Err(BridgeError::Blob("store down".into()));
+        }
+        Ok(())
+    }
 }
 
 impl BlobStore for Blobs {
@@ -345,66 +376,32 @@ impl BlobStore for Blobs {
         if wait_us > 0 {
             tokio::time::sleep(std::time::Duration::from_micros(wait_us)).await;
         }
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put(key, bytes, meta))
             .await
     }
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         self.allow_write()?;
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put_new(key, bytes, meta))
+            .await
+    }
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        self.trip.guard(blob_down, self.inner.tag(key)).await
+    }
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        self.allow_write()?;
+        self.put_arrives(key, &bytes).await?;
+        self.trip
+            .guard(blob_down, self.inner.put_over(key, bytes, meta, seen))
             .await
     }
     async fn put_stream(

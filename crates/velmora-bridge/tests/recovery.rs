@@ -3708,15 +3708,17 @@ async fn plan_record(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &Layout::flat(),
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 
@@ -3752,7 +3754,7 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
         .safety
         .inner
         .lose(&layout.article_key(&extent.id));
-    velmora_bridge::recovery::write_stored_plan(
+    let written = velmora_bridge::recovery::write_stored_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &layout,
@@ -3762,9 +3764,11 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
             packed: Some(packed.clone()),
             parity: Some(parity.clone()),
         },
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     wipe(&rig);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!((report.published, report.article_plans), (1, 1));
@@ -3964,15 +3968,17 @@ async fn plan_record_in(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         layout,
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 

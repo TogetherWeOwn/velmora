@@ -2,6 +2,7 @@
 //! the same sealed bytes under message-ids no network has seen, by the
 //! providers that do post. The extent keeps its plan until the new one was
 //! read in full from `REQUIRED_BACKBONES` networks (ops/README.md, Scrub).
+//! The catalogue changes first and the recovery record after it.
 
 use serde::{Deserialize, Serialize};
 use velmora::rng::SystemRng;
@@ -15,10 +16,10 @@ use crate::ports::{
     BlobStore, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector, PermitClass,
 };
 use crate::post::{sha256, stored_shards, Record, Round, Stop, POST_SOCKET_BYTES};
-use crate::recovery::{b64, opt_b64, write_stored_plan, Layout};
+use crate::recovery::{b64, opt_b64};
 use crate::types::{
-    ArticleRow, BridgeError, ExtentId, ExtentRow, FailClass, GenerationId, OutboxStage,
-    ProviderConfig, Result, SafetyState, UnixMs, VerifyKind, VerifyResult,
+    BridgeError, ExtentId, ExtentRow, FailClass, GenerationId, OutboxStage, ProviderConfig, Result,
+    SafetyState, UnixMs, VerifyKind, VerifyResult,
 };
 use crate::verify::{
     label, release_backbones, release_labels, result_of, Staged, CURSOR_STEPS, MISSING_BACKOFF_SECS,
@@ -487,7 +488,8 @@ where
 
     /// Reads the replacement back in full from every backbone that counts,
     /// from where the lease's cursor is on, and makes it the extent's plan
-    /// once enough of them have all of it.
+    /// once enough of them have all of it. The row goes back to `post`,
+    /// whose job stores the recovery record before the row can be released.
     async fn prove_replacement(
         &self,
         lease: &Lease,
@@ -503,7 +505,7 @@ where
             ..extent.clone()
         };
         let (plan, parity) = next.stored(extent)?;
-        let mut rows: Vec<ArticleRow> = plan.rows.clone();
+        let mut rows = plan.rows;
         rows.extend(parity.into_iter().flat_map(|p| p.articles));
         let groups = release_backbones(&self.cfg.providers);
         let first = at / CURSOR_STEPS;
@@ -535,7 +537,6 @@ where
                 .start_over(lease, FailClass::MissingPending, reached)
                 .await;
         }
-        self.record_plan(&candidate, &plan).await?;
         let to = PlanForm {
             reposted_at: next.posted_at,
             ..next
@@ -560,22 +561,27 @@ where
                 .start_over(lease, FailClass::MissingPending, reached)
                 .await;
         }
-        self.notify_at(lease, OutboxStage::Verify, now).await;
+        self.notify_at(lease, OutboxStage::Post, now).await;
         Ok(())
     }
 
-    /// Stores the plan's recovery record where one is written now and
-    /// wherever the extent has one: a reader takes the first it finds.
-    async fn record_plan(&self, extent: &ExtentRow, plan: &StoredPlan) -> Staged<()> {
-        for layout in Layout::all() {
-            let name = layout.article_key(&extent.id);
-            if layout == self.cfg.records || self.safety.head(&name).await?.is_some() {
-                write_stored_plan(&self.safety, &self.kek, &layout, extent, plan)
-                    .await
-                    .map_err(|_| Stop::fail(FailClass::BlobError))?;
-            }
-        }
-        Ok(())
+    /// Stores the recovery record of `old`, the extent's plan again after an
+    /// undo. `false`: it is not by now.
+    async fn record_undone(
+        &self,
+        extent: &ExtentId,
+        generation: &GenerationId,
+        old: &PlanForm,
+    ) -> Result<bool> {
+        let Some(job) = self.catalog.job_extent(extent, generation).await? else {
+            return Ok(false);
+        };
+        let row = ExtentRow {
+            plan_rev: old.rev,
+            ..job.extent
+        };
+        let (plan, _) = old.stored(&row)?;
+        self.record_plan(&row, &plan, true).await
     }
 
     /// One named row. Everything is read again and checked against what
@@ -673,8 +679,15 @@ where
         }
         let step = match replan.map(|r| r.step) {
             // The plan that was undone was posted and proven once: it is
-            // proven again, not drawn again.
-            Some(Step::Undone(next)) => Step::Posted(next),
+            // proven again, not drawn again. The undo may have ended before
+            // it stored the plan record.
+            Some(Step::Undone(next)) => {
+                let recorded = self.record_undone(&target.extent, &facts.generation, plan);
+                if !recorded.await? {
+                    return Ok("changed");
+                }
+                Step::Posted(next)
+            }
             Some(step) => step,
             None => Step::Armed,
         };
@@ -747,21 +760,12 @@ where
         }
         // The recovery record last: until it is written it names the plan
         // that was undone, which was proven. A call that ends before that
-        // is finished by the next one.
-        let (id, generation) = (&target.extent, &facts.generation);
-        let Some(job) = self.catalog.job_extent(id, generation).await? else {
-            return Ok("unknown-extent");
-        };
-        let old = ExtentRow {
-            plan_rev: replan.old.rev,
-            article_count: Some(replan.old.articles),
-            ..job.extent
-        };
-        let (stored, _) = replan.old.stored(&old)?;
-        self.record_plan(&old, &stored)
-            .await
-            .map_err(|_| BridgeError::Blob("the plan record was not stored".into()))?;
-        Ok("undone")
+        // is finished by the next one, or by `arm`.
+        let recorded = self.record_undone(&target.extent, &facts.generation, &replan.old);
+        Ok(match recorded.await? {
+            true => "undone",
+            false => "changed",
+        })
     }
 }
 

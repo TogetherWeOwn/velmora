@@ -326,3 +326,43 @@ async fn a_call_overtaken_anywhere_leaves_the_plan_of_the_others_on_record() {
         }
     }
 }
+
+/// Another call stores the plan record between the look at it and the put,
+/// `times` times.
+fn outrun(bridge: &Rc<TestBridge<TcpConnector>>, times: u32) {
+    let to = Rc::clone(bridge);
+    let hook = move |name: &str| {
+        let found = is_plan_record(name);
+        if found {
+            assert!(to.safety.inner.corrupt(name, |b| b.push(0)));
+        }
+        let left = times - u32::from(found);
+        if left > 0 {
+            outrun(&to, left);
+        }
+    };
+    bridge.safety.before_put.replace(Some(Box::new(hook)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_record_that_others_write_too_is_written_again_and_else_by_the_next_job() {
+    for (times, stage) in [(1, "verify"), (3, "verify"), (4, "post")] {
+        let (r, o) = lost_under(&layouts()[0], &[("SCRUB_REPLAN", "on")], 224).await;
+        while r.w.stage(&o).await != "post" {
+            assert_eq!(r.w.stage(&o).await, "verify");
+            r.step(&o).await;
+            r.carry(0).await;
+            r.carry(1).await;
+        }
+        outrun(&r.w.rig.bridge, times);
+        assert_eq!(r.step(&o).await, stage, "outrun {times} times");
+        assert!(r.w.has_safety(&o));
+        if stage == "post" {
+            assert_eq!(r.outbox(&o, "last_error").await, "blob-error");
+            assert_eq!(r.step(&o).await, "verify");
+        }
+        let plan = ids(&r.w.plan(&o).await);
+        assert_eq!(r.plan_rev(&o).await, "2");
+        r.recovers(&o, &plan, "written in the end").await;
+    }
+}

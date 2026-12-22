@@ -264,6 +264,22 @@ pub trait BlobStore {
     async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
         Err(BridgeError::NotImplemented("create-only put"))
     }
+    /// The store's name for the blob it has under `key` now, another one
+    /// after every put of other bytes; `None`: no blob is there.
+    async fn tag(&self, _key: &str) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("blob tag"))
+    }
+    /// [`BlobStore::put_new`], but over the blob that has the tag `seen`:
+    /// `false` = another one is there by now, or none, and it stays.
+    async fn put_over(
+        &self,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _meta: &BlobMeta<'_>,
+        _seen: &str,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("compare-and-swap put"))
+    }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
     ///
@@ -2171,7 +2187,7 @@ pub trait Catalog {
     ) -> Result<u32> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
-    /// Makes the replacement the extent's plan and starts verify afresh.
+    /// Makes the replacement the extent's plan and the row's stage `post`.
     /// One batch, or nothing: the lease is unexpired, a live generation
     /// references the extent, its safety copy is held, its plan and digest
     /// and the record are the ones given, and the passes are there.
