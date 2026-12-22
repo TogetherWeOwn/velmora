@@ -63,6 +63,26 @@ impl Sql for Db {
         }
         self.0.batch(stmts).await
     }
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        names: &[&str],
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.record(sql);
+        self.0.exec_locking(table, names, sql, params).await
+    }
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        names: &[&str],
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.record(sql);
+        self.0.query_locking(table, names, sql, params).await
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1130,6 +1150,70 @@ async fn a_pool_changes_hands_as_a_whole() {
         w.held("permits:pool.bundle:0", "a").await + w.held("permits:pool.bundle:0", "b").await,
         3
     );
+}
+
+/// The renewals of a job, the seizure of a gate and an acquire each change
+/// several slots, and at once each could hold a row that another one needs.
+#[tokio::test]
+async fn writes_of_several_slots_at_once_all_end() {
+    if !TestSql::postgres_selected() || TestSql::compares_transports() {
+        return;
+    }
+    let w = World::new();
+    let [a, b] = ["a", "b"].map(|id| pooled(id, 4, "bundle", 8));
+    let old = w.old_catalog();
+    old.seed_permits(&[a.clone(), b.clone()]).await.unwrap();
+    // Each row that a statement changes keeps it busy for a while.
+    let slow_rows = "CREATE SEQUENCE row_taken; \
+        CREATE FUNCTION slow_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            PERFORM nextval('row_taken'), pg_sleep(0.3); RETURN NEW; END $$; \
+        CREATE TRIGGER slow_row BEFORE UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (OLD.lease_until > 0) EXECUTE FUNCTION slow_row()";
+    w.db.0.fixture_script(slow_rows).unwrap();
+    // A scan of the table finds the last slot first.
+    let turn = "CREATE TABLE turned AS TABLE provider_permits; TRUNCATE provider_permits; \
+        INSERT INTO provider_permits SELECT * FROM turned ORDER BY slot DESC; \
+        DROP TABLE turned; ALTER SEQUENCE row_taken RESTART";
+    // The acquire comes once the other write has its first row.
+    let ask = |class| {
+        let (w, old, b) = (&w, &old, &b);
+        async move {
+            while w
+                .count("SELECT count(*) FROM row_taken WHERE is_called")
+                .await
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            take(old, w, b, class, "other").await
+        }
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.insert(0, take(&old, &w, &a, JOB, "job").await.unwrap());
+    }
+    w.db.0.fixture_script(turn).unwrap();
+    w.pass(JOB_MS + 1);
+    let (lease, late) = (no_lease(), UnixMs(w.now().0 - 2));
+    let renewals = old.renew_all(&lease, &held, late);
+    let (renewed, asked) = futures_util::future::join(renewals, ask(JOB)).await;
+    assert_eq!(renewed.unwrap().1, [true, true]);
+    assert!(asked.is_some());
+
+    w.pass(JOB_MS + 1);
+    for _ in 0..2 {
+        take(&old, &w, &a, READ, "read").await.unwrap();
+    }
+    w.db.0.fixture_script(turn).unwrap();
+    w.pass(READ_MS + 1);
+    let new = w.catalog(
+        PermitMode::Gate,
+        GateSharding::Account,
+        &[a.clone(), b.clone()],
+    );
+    let seizure = take(&new, &w, &a, READ, "gated");
+    futures_util::future::join(seizure, ask(READ)).await;
 }
 
 #[tokio::test]

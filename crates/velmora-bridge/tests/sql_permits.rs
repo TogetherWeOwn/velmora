@@ -1305,10 +1305,25 @@ mod renewal_beside_an_acquire {
     use std::{future::Future, pin::pin, time::Duration};
 
     /// A Worker from before permits left the catalogue's writer lock, before an
-    /// acquire freed the expired permits of its pool, and before a renewal
-    /// looked for a later caller in it.
+    /// acquire freed the expired permits of its pool or looked again at the slot
+    /// it takes, and before a renewal looked for a later caller in its pool.
     struct Older<'a>(&'a TestSql);
 
+    impl Older<'_> {
+        /// Sends `stmts` as that Worker does: it holds the writer lock alone.
+        async fn alone(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+            let Some(key) = self.0.postgres_lock_key() else {
+                return self.0.batch(stmts).await;
+            };
+            let lock = format!("SELECT pg_advisory_xact_lock('{key}'::bigint)");
+            let mut all = vec![(&*lock.leak(), Vec::new())];
+            all.extend(stmts);
+            Ok(self.0.batch_unserialized(all).await?.split_off(1))
+        }
+    }
+
+    const TAKE: &str = "AND lease_until < ?5 AND slot = (";
+    const OLDER_TAKE: &str = "AND slot = (";
     const RENEWAL: &str = "THEN ?4 ELSE ?6";
     const OLDER_RENEWAL: &str = "UPDATE provider_permits \
         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
@@ -1319,23 +1334,35 @@ mod renewal_beside_an_acquire {
             self.0.dialect()
         }
         async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-            self.0.query(sql, params).await
+            if !sql.contains(TAKE) {
+                return self.0.query(sql, params).await;
+            }
+            // A batch returns no rows, so the slot it took is read after it.
+            let take: &'static str = sql.replacen(TAKE, OLDER_TAKE, 1).leak();
+            if self.alone(vec![(take, params.to_vec())]).await? == [0] {
+                return Ok(Vec::new());
+            }
+            let taken = "SELECT slot, token FROM provider_permits \
+                WHERE provider_id = ?1 AND holder = ?2 AND lease_until = ?3";
+            self.0.query(taken, &params[..3]).await
         }
         async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-            if sql.contains(RENEWAL) {
-                return self.0.exec(OLDER_RENEWAL, &params[..6]).await;
-            }
+            let (sql, params) = match sql.contains(RENEWAL) {
+                true => (OLDER_RENEWAL, &params[..6]),
+                false => (sql, params),
+            };
             if sql.contains("pool = ?3") && params[2] != SqlValue::Null {
                 return Ok(0);
             }
-            self.0.exec(sql, params).await
+            let sql: &'static str = sql.to_owned().leak();
+            Ok(self.alone(vec![(sql, params.to_vec())]).await?[0])
         }
         async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
             for (sql, params) in stmts.iter_mut().filter(|(sql, _)| sql.contains(RENEWAL)) {
                 *sql = OLDER_RENEWAL;
                 params.truncate(6);
             }
-            self.0.batch(stmts).await
+            self.alone(stmts).await
         }
     }
 

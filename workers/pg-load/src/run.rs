@@ -13,7 +13,7 @@ use std::{
 };
 use tokio_postgres::{types::Type, Client};
 use velmora_bridge::{
-    pg::{PgConfig, PgConnect, PgSql},
+    pg::{queue_key, PgConfig, PgConnect, PgSql},
     sql::SqlCatalog,
     types::UnixMs,
 };
@@ -473,9 +473,9 @@ async fn advisory(
              FROM pg_catalog.pg_stat_activity a JOIN pg_catalog.pg_locks l USING(pid) \
              WHERE a.datname=current_database() AND a.wait_event='advisory' \
              AND l.locktype='advisory' AND NOT l.granted AND l.waitstart IS NOT NULL AND l.objsubid=1 \
-             AND l.classid::bigint=($1::bigint >> 32) AND l.objid::bigint=($1::bigint & 4294967295) \
+             AND ((l.classid::bigint << 32) | l.objid::bigint) IN ($1::bigint, $3::bigint) \
              AND NOT (l.classid::bigint=($2::bigint >> 32) AND l.objid::bigint=($2::bigint & 4294967295))",
-             &[(&lock, Type::INT8), (&DRILL_EXCLUSIVE_LOCK, Type::INT8)])
+             &[(&lock, Type::INT8), (&DRILL_EXCLUSIVE_LOCK, Type::INT8), (&queue_key(lock), Type::INT8)])
             .await
             .map(|rows| rows.into_iter().map(|row| row.get::<_, f64>(0).max(0.0)).collect())
             .map_err(|e| fixture::sql_error("sample advisory waits", e))

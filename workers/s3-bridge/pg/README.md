@@ -16,16 +16,22 @@ The migration login owns the schema
 and its objects. The app role gets DML, sequence access, and trigger function
 access, but cannot reach the schema until activation. Its sessions default to
 read-only transactions so writes cannot autocommit if a proxy rejects `BEGIN`.
-The adapter uses `BEGIN READ WRITE` and takes W1 before any write except these,
-so a download does not wait for an unrelated write:
+The adapter uses `BEGIN READ WRITE`. A catalogue write shares W1, then takes the
+queue key (W1 XOR `2^61`) alone, so these writes follow each other. The host tools
+take W1 alone, and so did older Workers. They keep every write that shares W1 out.
+These writes stay out of the queue, so a download does not wait for an unrelated
+write:
 
-- the hot-tier counts (`hotc_*` and `hotg_*` in `meta`), which only add;
-- a download's one-row writes: cache fill, safety-copy repair, read time,
-  provider health and permit release;
-- a permit acquire or renewal, which locks `provider_permits` instead.
+- the hot-tier counts (`hotc_*` and `hotg_*` in `meta`), which only add, with no
+  lock;
+- a download's one-row writes, with no lock: cache fill, safety-copy repair, read
+  time, provider health and permit release;
+- a permit acquire or renewal, which shares W1. An acquire also takes a key for
+  its provider and one for its pool. While another session holds or awaits W1
+  alone, both lock `provider_permits` instead.
 
-A download that repairs a safety copy takes W1 only if the object was deleted in
-the meantime. The read-only login has
+A download that repairs a safety copy joins the queue only if the object was
+deleted in the meantime. The read-only login has
 `pg_read_all_data` and is for trusted host tooling, not application traffic.
 
 Pass the path of a regular, caller-owned `0600` file to `ops/pg-migrate.sh`.
@@ -43,7 +49,7 @@ No value is passed in command-line arguments. Keep the file outside the repo.
 is `7413000001`; the migrator-only session key (`PGMIGRATELOCKKEY`) is
 `7413000002`. For an isolated lane, set `PGSCHEMA` and a unique `PGLOCKKEY`
 (signed bigint); the default migration key is the writer key XOR `2^62`.
-If overriding a lane's migrator key, keep it distinct from all writer and
+If overriding a lane's migrator key, keep it distinct from all writer, queue and
 other lane keys. Use the same schema and W1 key in every catalogue writer.
 To apply the SQL directly in standalone tests, set `search_path` to the test
 schema followed by `pg_temp` before
