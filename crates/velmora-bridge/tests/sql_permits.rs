@@ -1126,7 +1126,7 @@ async fn an_acquire_under_every_limit_is_one_statement() {
 
     let granted = c.acquire_permit(&p, PermitClass::Read, "a", T0).await;
     assert!(granted.unwrap().is_some());
-    assert_eq!(sent(), (seeded.0 + 2, seeded.1));
+    assert_eq!(sent(), (seeded.0 + 1, seeded.1 + 1));
     c.acquire_permit(&p, PermitClass::Read, "b", T0)
         .await
         .unwrap()
@@ -1134,7 +1134,7 @@ async fn an_acquire_under_every_limit_is_one_statement() {
     let before = sent();
     let refused = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
     assert!(refused.unwrap().is_none());
-    assert_eq!(sent(), (before.0 + 2, before.1 + 1));
+    assert_eq!(sent(), (before.0 + 1, before.1 + 2));
     let slots = c
         .sql
         .db

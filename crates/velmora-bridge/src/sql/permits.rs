@@ -66,9 +66,10 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
-/// The table whose writes an acquire is ordered with: it counts slots over a
-/// provider and a pool. A renewal or a release writes one fenced row, and
-/// needs no order of its own.
+/// The table that orders an acquire with every renewal: one counts the slots
+/// that the other keeps. An older Worker's acquire holds only the writer lock,
+/// but its UPDATE waits for this lock before it reads. A release needs no
+/// order: a count that misses it refuses, and never grants too much.
 const PERMITS: &str = "provider_permits";
 
 const fn ttl_ms(class: PermitClass) -> i64 {
@@ -272,7 +273,7 @@ async fn acquire_drill<S: Sql>(
 
 async fn free_expired<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig, now: UnixMs) -> Result<()> {
     c.sql
-        .query_locking(PERMITS, REAP_EXPIRED, &[text(&p.id), ms(now)])
+        .exec_locking(PERMITS, REAP_EXPIRED, &[text(&p.id), ms(now)])
         .await?;
     Ok(())
 }
@@ -302,7 +303,7 @@ pub(super) async fn renew_permit<S: Sql>(
     now: UnixMs,
 ) -> Result<bool> {
     let (sql, params) = renew_stmt(p, now)?;
-    Ok(c.sql.exec_unserialized(sql, &params).await? > 0)
+    Ok(c.sql.exec_locking(PERMITS, sql, &params).await? > 0)
 }
 
 pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {

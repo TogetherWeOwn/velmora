@@ -21,8 +21,8 @@ so a download does not wait for an unrelated write:
 
 - the hot-tier counts (`hotc_*` and `hotg_*` in `meta`), which only add;
 - a download's one-row writes: cache fill, safety-copy repair, read time,
-  provider health, permit renewal and permit release;
-- a permit acquire, which locks `provider_permits` instead.
+  provider health and permit release;
+- a permit acquire or renewal, which locks `provider_permits` instead.
 
 A download that repairs a safety copy takes W1 only if the object was deleted in
 the meantime. The read-only login has

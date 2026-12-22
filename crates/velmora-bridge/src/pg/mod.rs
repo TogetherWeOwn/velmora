@@ -365,6 +365,15 @@ impl<C: PgConnect> Sql for PgSql<C> {
         self.exec_under(None, sql, params).await
     }
 
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.exec_under(Some(Lock::Table(table)), sql, params).await
+    }
+
     async fn query_locking(
         &self,
         table: &'static str,

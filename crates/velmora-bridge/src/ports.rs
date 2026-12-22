@@ -94,9 +94,18 @@ pub trait Sql {
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.exec(sql, params).await
     }
-    /// [`Self::query`] for a write that depends on other rows of `table`, and
-    /// on no other table. PostgreSQL orders it with every other write of
-    /// `table`, by that table's lock instead of the catalogue's writer lock.
+    /// [`Self::exec`] for a write whose order matters to other writes of
+    /// `table`, and to no other table. PostgreSQL orders it with all of them,
+    /// by that table's lock instead of the catalogue's writer lock.
+    async fn exec_locking(
+        &self,
+        _table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.exec(sql, params).await
+    }
+    /// [`Self::exec_locking`] for a write that returns rows.
     async fn query_locking(
         &self,
         _table: &'static str,
