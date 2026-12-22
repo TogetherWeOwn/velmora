@@ -112,8 +112,9 @@ to the same client id. While any of the three secrets is unset, the S3 Worker
 still deploys, but `deploy-console` fails and names the missing one, and the
 `deploy / production` status is a failure that says so. A run superseded by a
 newer push skips the console instead. The smoke runs as a machine identity,
-never a human session: the deploy exchanges the token for a `CF_Authorization`
-cookie for each smoke attempt and never passes it to a child process. The job
+never a human session: every authenticated check sends the token as Access
+headers straight to the console hostname. It relies on no cookie, follows no
+redirect and never passes the token to a child process. The job
 checks the workflow's version and Access smoke readback before and after
 promotion and rolls back automatically if verification of the new version
 fails. After a deploy, watch production errors and health; on a regression, fix

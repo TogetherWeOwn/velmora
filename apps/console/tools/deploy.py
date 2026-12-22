@@ -23,7 +23,7 @@ WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
 COLLECTOR = "velmora-telemetry"
 COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
 # The collector tool talks to Cloudflare and runs Wrangler. It gets these
-# variables and nothing else, so the smoke Access session and the Web Analytics
+# variables and nothing else, so the smoke service token and the Web Analytics
 # token in this job's environment never reach it.
 COLLECTOR_ENVIRONMENT = (
     "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
@@ -133,20 +133,6 @@ def probe(hostname, path, headers=None, *, read_limit=32):
         connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
         return response.status, response.headers, response.read(read_limit)
-
-
-def access_cookie(hostname, client_id, client_secret):
-    """Exchanges the smoke service token for a CF_Authorization cookie, or None."""
-    status, headers, _ = probe(
-        hostname, "/api/session", {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
-    )
-    if status != 200:
-        return None
-    for value in headers.get_all("Set-Cookie") or []:
-        match = re.match(r"CF_Authorization=([\w-]+\.[\w-]+\.[\w-]+)(?:;|$)", value, re.ASCII)
-        if match and len(match.group(1)) <= 16384:
-            return {"Cookie": f"CF_Authorization={match.group(1)}"}
-    return None
 
 
 def wait_for_smoke(check):
@@ -270,17 +256,16 @@ def production():
             return False
         if bootstrap and not strict:
             return True
-        # Mint the Access session from the service token for each attempt.
-        cookie = access_cookie(hostname, client_id, client_secret)
-        if cookie is None:
-            return False
+        # Access can refuse its own session cookie from a machine identity, so
+        # every authenticated request carries the service token itself.
+        service_token = {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
         for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript"),
                                    ("/api/buckets", "application/json")):
-            status, headers, body = probe(hostname, path, cookie)
+            status, headers, body = probe(hostname, path, service_token)
             if status != 200 or content_type not in headers.get("Content-Type", "") or not body:
                 return False
         if expected_token is not None:
-            status, headers, body = probe(hostname, "/", cookie, read_limit=65537)
+            status, headers, body = probe(hostname, "/", service_token, read_limit=65537)
             expected = f"""src="{BEACON_SCRIPT}" data-cf-beacon='{{"token":"{expected_token}","spa":false}}'""".encode()
             directives = {
                 parts[0]: parts[1:]
