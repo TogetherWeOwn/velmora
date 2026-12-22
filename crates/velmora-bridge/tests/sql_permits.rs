@@ -1361,6 +1361,7 @@ mod renewal_beside_an_acquire {
     /// sequence tells which session it is.
     const HOLD_FIRST: &str = "CREATE SEQUENCE first_pid; CREATE TABLE gate (); \
         CREATE FUNCTION hold_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            IF (SELECT is_called FROM first_pid) THEN RETURN NULL; END IF; \
             PERFORM setval('first_pid', pg_backend_pid()); \
             WHILE NOT EXISTS (SELECT FROM gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
             RETURN NULL; END $$; \
