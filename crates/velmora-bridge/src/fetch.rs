@@ -216,7 +216,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
                     // An error is no refusal: the permit still runs.
                     let renewal = core::pin::pin!(async {
                         let mut renewed = renew(now).await;
-                        while renewed.1.is_err() && asks_again(now, self.clock.now()) {
+                        for _ in 1..PERMIT_TRIES {
+                            if renewed.1.is_ok() {
+                                break;
+                            }
                             sleep(ASK_AGAIN_MS).await;
                             renewed = renew(self.clock.now()).await;
                         }
@@ -406,13 +409,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
     }
 }
 
+/// How often a read makes a permit call that fails, one second apart: an
+/// outage of the catalogue may be shorter than the time a renewal has anyway.
+const PERMIT_TRIES: u32 = READ_RENEW_SECS;
 const ASK_AGAIN_MS: u32 = 1_000;
-
-/// Whether a read whose permit call failed makes it again: an outage of
-/// the catalogue may be shorter than the time a renewal has anyway.
-fn asks_again(from: UnixMs, now: UnixMs) -> bool {
-    now.0.saturating_sub(from.0) + i64::from(ASK_AGAIN_MS) < i64::from(READ_RENEW_SECS) * 1000
-}
 
 pub(crate) type Health = Option<core::result::Result<(), ProviderFault>>;
 
@@ -1585,6 +1585,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     ) -> Result<()> {
         let drill = self.drill;
         let mut failing = None;
+        let mut tries = 0;
         loop {
             // A drill opens several connections on one account at once,
             // and an account that refuses the login would refuse each of
@@ -1688,11 +1689,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             }
             let mut pause = None;
             if let Some(e) = failed {
-                let from = *failing.get_or_insert(began);
-                let timer = self.timer.as_ref().filter(|_| !self.background);
-                match timer.filter(|_| asks_again(from, self.clock.now())) {
-                    Some(sleep) => pause = Some(sleep(ASK_AGAIN_MS)),
-                    None => return Err(e),
+                tries += 1;
+                let from: UnixMs = *failing.get_or_insert(began);
+                let spent = self.clock.now().0 - from.0 >= i64::from(READ_RENEW_SECS) * 1000;
+                match &self.timer {
+                    Some(sleep) if !self.background && !spent && tries < PERMIT_TRIES => {
+                        pause = Some(sleep(ASK_AGAIN_MS));
+                    }
+                    _ => return Err(e),
                 }
             }
             if !first.is_empty() && self.first_logins(&first, order, out, full).await {
