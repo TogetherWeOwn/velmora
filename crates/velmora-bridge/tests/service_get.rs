@@ -2014,12 +2014,17 @@ async fn a_slow_goodbye_within_an_extent_closes_every_connection() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_connection_in_use_next_outlasts_another_ones_goodbye() {
-    idle_through_a_goodbye(true).await;
+    idle_through_a_goodbye(Renewal::Works).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_fails_once_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(Renewal::FailsOnce).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_connection_whose_renewal_hangs_is_closed_during_a_goodbye() {
-    idle_through_a_goodbye(false).await;
+    idle_through_a_goodbye(Renewal::Hangs).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2124,9 +2129,19 @@ fn one_connection_each(p: ProviderConfig) -> Vec<ProviderConfig> {
     vec![p0, p1]
 }
 
+#[derive(PartialEq)]
+enum Renewal {
+    Works,
+    FailsOnce,
+    Hangs,
+}
+
 /// The second extent is read from p0 alone, and p0's idle time ends while
-/// p1 says goodbye. No slot can be had when p0 `renews`.
-async fn idle_through_a_goodbye(renews: bool) {
+/// p1 says goodbye. No slot can be had, except after a renewal that hangs:
+/// then the first request for one fails.
+async fn idle_through_a_goodbye(renewal: Renewal) {
+    const TAKE: &str = "UPDATE provider_permits SET token = token + 1";
+    const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
     const IDLE_MS: u32 = (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
     let local = tokio::task::LocalSet::new();
     let test = async {
@@ -2134,8 +2149,14 @@ async fn idle_through_a_goodbye(renews: bool) {
         let idled = Rc::clone(&idle);
         let hangs = Rc::new(Cell::new(false));
         let hung = Rc::clone(&hangs);
-        let timers = timed_sleeper(move |ms| match ms == READ_RENEW_SECS * 1000 {
-            true if hung.get() => 1,
+        let pauses = Rc::new(Cell::new(0));
+        let paused = Rc::clone(&pauses);
+        let timers = timed_sleeper(move |ms| match ms {
+            1_000 => {
+                paused.set(paused.get() + 1);
+                1
+            }
+            _ if hung.get() && ms == READ_RENEW_SECS * 1000 => 1,
             _ => 60_000,
         });
         let sleeper: Sleeper = Rc::new(move |ms| match ms {
@@ -2172,25 +2193,33 @@ async fn idle_through_a_goodbye(renews: bool) {
             Resp::collect(bridge.handle(req.into_request()).await).await
         });
         eventually("p1 says goodbye", || leaving.get()).await;
-        match renews {
-            true => {
-                *sql.fail_matching.borrow_mut() =
-                    Some(("UPDATE provider_permits SET token = token + 1", 0));
-            }
-            false => {
-                hangs.set(true);
-                sql.hang_exec_matching
-                    .set(Some("UPDATE provider_permits SET lease_until = ?5 + CASE"));
-            }
+        let failing = match renewal {
+            Renewal::FailsOnce => RENEW,
+            _ => TAKE,
+        };
+        *sql.fail_matching.borrow_mut() = Some((failing, 0));
+        if renewal == Renewal::Hangs {
+            hangs.set(true);
+            sql.hang_exec_matching.set(Some(RENEW));
         }
         rig.bridge.clock.advance_ms(IDLE_MS.into());
         idle.notify_waiters();
-        if !renews {
-            eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
-            sql.hang_exec_matching.set(None);
-            hangs.set(false);
+        match renewal {
+            Renewal::Works => goodbye.send(()).unwrap(),
+            Renewal::FailsOnce => {
+                eventually("p0 is to renew again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = Some((TAKE, 0));
+                goodbye.send(()).unwrap();
+            }
+            Renewal::Hangs => {
+                eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
+                sql.hang_exec_matching.set(None);
+                hangs.set(false);
+                goodbye.send(()).unwrap();
+                eventually("a slot is asked for again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = None;
+            }
         }
-        goodbye.send(()).unwrap();
 
         let answer = answer.await.unwrap();
         answer.expect(200);
